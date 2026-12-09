@@ -4823,15 +4823,13 @@ with proxy._postgres() as database:
     sys.stdin.read()
 """
 
-# Prints a line before it asks for the slot and one once it holds it, then
-# holds it until stdin closes.
+# Says when it holds the slot, then holds it until stdin closes.
 _SLOT_SCRIPT = """\
 import sys
 from pathlib import Path
 
 from test_helpers.litellm_proxy.proxy import machine_slot
 
-print("asking", flush=True)
 with machine_slot(Path(sys.argv[1]), 1):
     print("held", flush=True)
     sys.stdin.read()
@@ -4864,46 +4862,46 @@ def test_killed_test_process_leaves_no_containers(
     signal_name: str, tmp_path: Path
 ) -> None:
     sig = signal.Signals[signal_name]
-    owner = _helper_process(_OWNER_SCRIPT, str(tmp_path))
-    assert owner.stdout is not None
     label = None
-    try:
-        assert select.select([owner.stdout], [], [], 120)[0], "no containers started"
-        started = owner.stdout.readline().split()
-        assert started, "the helper exited before it started its containers"
-        label, reaper = started
-        assert len(_owned(["ps", "-aq"], label)) == 2
-        assert len(_owned(["network", "ls", "-q"], label)) == 1
-        if sig == signal.SIGTERM:
-            # what terminates a test run reaches every process of the user
-            os.kill(int(reaper), sig)
-        owner.send_signal(sig)
-        owner.wait()
-        deadline = time.monotonic() + 30
-        while _owned(["ps", "-aq"], label) or _owned(["network", "ls", "-q"], label):
-            assert time.monotonic() < deadline, "the killed process's containers stayed"
-            time.sleep(0.5)
-    finally:
-        owner.kill()
-        owner.wait()
-        for kind, remove in (
-            (["ps", "-aq"], ["rm", "-f", "-v"]),
-            (["network", "ls", "-q"], ["network", "rm"]),
-        ):
-            if label and (ids := _owned(kind, label)):
-                subprocess.run(["docker", *remove, *ids], capture_output=True)
+    with _helper_process(_OWNER_SCRIPT, str(tmp_path)) as owner:
+        assert owner.stdout is not None
+        try:
+            assert select.select([owner.stdout], [], [], 120)[0], "nothing started"
+            started = owner.stdout.readline().split()
+            assert started, "the helper exited before it started its containers"
+            label, reaper = started
+            assert len(_owned(["ps", "-aq"], label)) == 2
+            assert len(_owned(["network", "ls", "-q"], label)) == 1
+            if sig == signal.SIGTERM:
+                # what terminates a test run reaches every process of the user
+                os.kill(int(reaper), sig)
+            owner.send_signal(sig)
+            owner.wait()
+            deadline = time.monotonic() + 30
+            while _owned(["ps", "-aq"], label) or _owned(
+                ["network", "ls", "-q"], label
+            ):
+                assert time.monotonic() < deadline, "the containers stayed"
+                time.sleep(0.5)
+        finally:
+            owner.kill()
+            for kind, remove in (
+                (["ps", "-aq"], ["rm", "-f", "-v"]),
+                (["network", "ls", "-q"], ["network", "rm"]),
+            ):
+                if label and (ids := _owned(kind, label)):
+                    subprocess.run(["docker", *remove, *ids], capture_output=True)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
 def test_reaper_ignores_sigterm_from_the_start() -> None:
-    reaper = start_reaper(f"{OWNER_LABEL}=none")
-    try:
-        reaper.send_signal(signal.SIGTERM)
-        with pytest.raises(subprocess.TimeoutExpired):
-            reaper.wait(1)
-    finally:
-        reaper.kill()
-        reaper.wait()
+    with start_reaper(f"{OWNER_LABEL}=none") as reaper:
+        try:
+            reaper.send_signal(signal.SIGTERM)
+            with pytest.raises(subprocess.TimeoutExpired):
+                reaper.wait(1)
+        finally:
+            reaper.kill()
 
 
 def test_reaper_that_does_not_start_is_an_error(
@@ -4917,17 +4915,18 @@ def test_reaper_that_does_not_start_is_an_error(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the slot is a POSIX file lock")
-def test_machine_slot_admits_one_process_at_a_time(tmp_path: Path) -> None:
-    waiter = None
-    try:
-        with machine_slot(tmp_path, 1):
-            waiter = _helper_process(_SLOT_SCRIPT, str(tmp_path))
-            assert waiter.stdout is not None
-            assert waiter.stdout.readline() == "asking\n"
-            assert not select.select([waiter.stdout], [], [], 1)[0], "took a held slot"
-        assert select.select([waiter.stdout], [], [], 30)[0], "never got the freed slot"
-        assert waiter.stdout.readline() == "held\n"
-    finally:
-        if waiter is not None:
-            waiter.kill()
-            waiter.wait()
+def test_machine_slot_is_held_by_one_process_until_it_dies(tmp_path: Path) -> None:
+    with _helper_process(_SLOT_SCRIPT, str(tmp_path)) as holder:
+        try:
+            assert holder.stdout is not None
+            assert select.select([holder.stdout], [], [], 30)[0], "no slot when free"
+            assert holder.stdout.readline() == "held\n"
+            with pytest.raises(RuntimeError, match="No LiteLLM proxy test slot"):
+                with machine_slot(tmp_path, 1, timeout=1):
+                    pass
+            holder.kill()
+            holder.wait()
+            with machine_slot(tmp_path, 1, timeout=1):
+                pass
+        finally:
+            holder.kill()
