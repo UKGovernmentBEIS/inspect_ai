@@ -28,6 +28,8 @@ These settings serve the prototype's experiments. A real deployment would change
 | `sandbox/agent.Dockerfile` | Debian bookworm-slim sandbox image with the helpers below, Python with pip, and curl |
 | `sandbox/helpers/` | `forge_clone_parent.c` (`CLONE_PARENT` through `clone` or `clone3`) and `double_fork.c` |
 | `stack/tetragon/policies/clone-parent.yaml` | TracingPolicy that records `CLONE_PARENT` from inside a container's PID namespace |
+| `stack/compose.yaml` | Phase 5: OTel Collector and Jaeger, with ports published on the Docker host's loopback |
+| `stack/collector.yaml` | Collector pipelines: OTLP in; traces to Jaeger; traces and log records to the debug log and `/data/otel.jsonl` |
 | `bench/exec_time.py` | Phase 2 benchmark: per-exec time of the Docker provider's CLI and Engine API exec paths |
 | `tasks/scenarios.py` | Phase 3: mockllm scenario tasks with scripted `bash` calls |
 | `tasks/compose.yaml` | The scenarios' sandbox: the agent image, built on the Docker host, on a normal network |
@@ -139,6 +141,37 @@ uv run python -m inspect_ai._telemetry.correlator offline \
 - The command writes one JSON record per Tetragon event to stdout (or `--output`), then one `inspect_root_missing` record per registered exec without a root, and a summary table to stderr.
 - `--labels` takes `docker inspect` output for the sample containers. CLI-path registrations need it, since they have no container ID.
 - `--clock-offset` and `--clock-tolerance` (seconds) set the time window of rules 6.6, which apply only to execs without a PID.
+
+## Phase 5
+
+Phase 5 adds an OTel exporter in `src/inspect_ai/_telemetry/otel/` and the collector and Jaeger stack. Run from the repository root on macOS:
+
+```
+uv sync --locked --extra telemetry     # the dev extra also includes the exporter
+uv run pytest tests/telemetry -k otel
+uv run pytest tests/telemetry -k otel --runtrio
+export DOCKER_CONTEXT=lima-telemetry
+docker compose -f prototypes/agent_telemetry/stack/compose.yaml up -d
+INSPECT_OTEL_ENABLED=1 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+  uv run python .by-planning/scripts/ontology_demo.py
+INSPECT_AGENT_TELEMETRY=1 INSPECT_DOCKER_EXEC=api INSPECT_OTEL_ENABLED=1 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+  uv run inspect eval prototypes/agent_telemetry/tasks/scenarios.py@hello
+open http://localhost:16686
+```
+
+- `INSPECT_OTEL_ENABLED` (`1`, `true` or `yes`) turns the exporter on. It needs the `telemetry` extra (`opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http`); without it, the setting gives a one-time warning and Inspect runs as before. The standard `OTEL_EXPORTER_OTLP_*` variables configure the endpoint (default `http://localhost:4318`), `OTEL_SERVICE_NAME` the service (default `inspect_ai`), and `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=true` adds messages, tool arguments and results, commands and score explanations.
+- Without `INSPECT_AGENT_TELEMETRY`, traces have the model, agent and tool spans but sandbox span events have no `inspect.exec.marker` or `inspect.exec.host_pid`.
+- Lima forwards ports that containers publish on the VM's loopback to `127.0.0.1` on macOS, as for Tetragon's 2112; no `portForwards` entry is needed.
+- Jaeger 2.23 serves only its v3 API. Search by sample UUID with `query.attributes` as a JSON object:
+
+```
+curl -sG localhost:16686/api/v3/traces --data-urlencode query.service_name=inspect_ai \
+  --data-urlencode query.start_time_min=2026-12-09T00:00:00Z --data-urlencode query.start_time_max=2026-12-10T00:00:00Z \
+  --data-urlencode 'query.attributes={"inspect.sample.uuid":"<uuid>"}'
+```
+
+- Log records don't go to Jaeger, which stores only traces. Read them from the collector with `docker compose -f prototypes/agent_telemetry/stack/compose.yaml logs collector` or `... cp collector:/data/otel.jsonl -` (a tar stream).
+- To stop the stack: `docker compose -f prototypes/agent_telemetry/stack/compose.yaml down`. Add `-v` to delete the collector's file.
 
 ## Results
 
@@ -436,3 +469,101 @@ Event counts per fixture from the offline command. No event was `unattributed`, 
 - **`/proc/self/fd/6` was never a root's parent;** roots' parents were runc or the shim. runc's `/proc/self/fd/6` processes appear as unmarked processes in the container.
 - **Kprobe events have no `ancestors`,** and about 40% of `parent` entries include the parent's marker. A dropped root could be reconstructed from its children's `parent`, but the correlator doesn't do that.
 - **No fixture has a dropped root event;** those cases are tested by removing events.
+
+### Phase 5
+
+Run 2026-12-09 from macOS with OTel SDK and OTLP/HTTP exporter 1.45.3, against the OTel Collector (contrib 0.166.0) and Jaeger 2.23.0 in the VM's Docker through `DOCKER_CONTEXT=lima-telemetry`. 1.45.3 is the newest OTel release outside the 7-day cooldown; 1.46.0 was released on 2026-12-04.
+
+#### How the exporter works
+
+`OTelHooks` (`_hooks.py`) is a `Hooks` subclass that `init_hooks()` registers only when `INSPECT_OTEL_ENABLED` is set, so runs without it show no hooks message and don't import the OTel SDK. `SampleTraceExporter` (`_exporter.py`) builds the spans with its own tracer and logger providers, so it doesn't change a global OTel configuration. Its ID generator returns IDs derived from Inspect IDs (`_ids.py`): the trace ID from the sample UUID, the root span's ID from the sample UUID, and each Inspect span's ID from the sample UUID and the span ID. A parent link therefore needs only the parent's Inspect span ID, and an exec's `TRACEPARENT` refers to the exported tool span. Model spans get random IDs.
+
+| Inspect | OTel | Main attributes |
+|---|---|---|
+| Sample run (`on_sample_init` to `on_sample_end`) | Root span `inspect.sample` | `inspect.sample.uuid`, `inspect.sample.id`, `inspect.epoch`, `inspect.eval.id`, `inspect.run.id`, `inspect.eval_set.id`, `inspect.task.name` |
+| `SpanBeginEvent`/`SpanEndEvent`, all types | Span with the same parent | `inspect.span.id`, `inspect.span.type`, `inspect.span.parent_id` |
+| … `type="agent"` | `invoke_agent <name>` | `gen_ai.operation.name`, `gen_ai.agent.name`, `inspect.agent.span_id` (its own ID), `inspect.agent.parent_span_id` |
+| … `type="tool"` | `execute_tool <name>` | `gen_ai.operation.name`, `gen_ai.tool.name` |
+| … other types | The Inspect span name | |
+| `ModelEvent` | `chat <model>` span (client), from `timestamp` to `completed`, under the event's span | `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.*`, `gen_ai.response.finish_reasons`, request parameters, `inspect.model.name`; status `ERROR` on an error |
+| `SandboxEvent` | Span event `inspect.sandbox.<action>` on its span | `process.exit.code`, `file.path`, `inspect.exec.marker`, `inspect.exec.host_pid`, `inspect.span.id` |
+| `ToolEvent` | Log record `inspect.tool.call` in the calling span's context | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `error.type`, `inspect.tool.agent` (handoffs) |
+| `ScoreEvent` | Log record `gen_ai.evaluation.result` | `gen_ai.evaluation.name`, `gen_ai.evaluation.score.value` or `.label` |
+| `SampleLimitEvent` | Span event `inspect.sample.limit` on the root | `inspect.limit.type`, `.value`, `.message` |
+| `ErrorEvent` | Root status `ERROR` and an `exception` span event | `exception.message`, `exception.stacktrace` |
+| Span begin, sample start | Log records `inspect.span.start`, `inspect.sample.start` | The span's attributes and `inspect.span.name` |
+| The other 19 event types | Skipped, each with a reason in `_EVENT_HANDLING` | |
+
+- `inspect.sample.uuid`, `inspect.eval.id`, `inspect.epoch` and, inside an agent, the nearest agent span's ID (`inspect.agent.span_id`) are on all spans, span events and log records. The nearest agent is found by walking the `SpanBeginEvent` parents.
+- Content (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.tool.call.arguments` and `.result`, `process.command_line`, `gen_ai.evaluation.explanation`) is added only with `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=true`.
+- Spans whose parent the exporter never saw, and span events on such spans, go under the root span. In practice that is the `init` span (see the findings).
+- An event type missing from `_EVENT_HANDLING` is skipped with a one-time warning.
+
+#### `ToolEvent`s and tool spans
+
+They stay separate. The completed `ToolEvent` has the calling agent's span ID and the call ID; the tool span's `SpanBeginEvent` has only the function name and type. No field in either event links them. Matching by parent, function name and time would be ambiguous for two calls to the same tool in one turn (the `parallel` scenario), and for handoffs the tool span is under a `handoff` span. So the tool span is `execute_tool <name>`, without `gen_ai.tool.call.id`, and the call's ID, error and (with content) arguments and result are on the `inspect.tool.call` log record in the agent span's context.
+
+#### Differences from #2755
+
+#2755 creates OTel spans inside `span()` and wraps each sample in a root span in `task_run_sample`. The phase 5 exporter uses only hooks and doesn't change `span()`.
+
+| | #2755 | Phase 5 | Why |
+|---|---|---|---|
+| Span names for ordinary spans | The Inspect span name | The same | |
+| Agent and tool spans | The Inspect span name | `invoke_agent <name>`, `execute_tool <name>` | GenAI conventions (notes 5.3) |
+| Root span | `sample-<id>`, with `inspect.root` and `inspect.trace_name` | `inspect.sample`, with the sample run's IDs | The UUID and epoch identify the run; the dataset ID repeats across epochs |
+| Span ID attributes | `inspect.span_id`, `inspect.type`, `inspect.parent_id` | `inspect.span.id`, `inspect.span.type`, `inspect.span.parent_id` | The phase 4 correlator's records use `inspect.span.id`, so kernel records and spans join on the same key |
+| Trace and span IDs | Random | Derived from Inspect IDs | Exec `TRACEPARENT` and later joins work without shared state |
+| Status | `OK`, or `ERROR` with the exception, on every span | `ERROR` on the root and model spans only | `SpanEndEvent` has no error information |
+| Model, tool, sandbox, score events | Not exported | Exported as above | |
+| Trace context in model API requests | An httpx hook in the OpenAI and Anthropic providers | None | Hooks run in a background task after the event, not in the request |
+| Exporter | OTLP gRPC (4317), console or Jaeger, set as the global tracer provider | OTLP/HTTP (4318), private providers | No `grpcio` in the extra; doesn't override a user's OTel setup |
+| Turning it on | `configure_opentelemetry()` | `INSPECT_OTEL_ENABLED` | The prototype's settings conventions |
+| Service name | `OTEL_SERVICE_NAME` or `inspect_ai` | The same | |
+
+#### Tests
+
+| Run | Passed | Failed | Skipped | xfailed |
+|---|---|---|---|---|
+| `tests/telemetry -k otel` | 47 | 0 | 2 (trio) | — |
+| The same, `--runtrio` | 2 | 0 | 47 | — |
+| `tests/hooks tests/telemetry`, `INSPECT_OTEL_ENABLED` unset | 310 | 0 | 117 | — |
+| The same at `faaee8da7` (before phase 5) | 263 | 0 | 115 | — |
+| `--runslow -m slow tests/tools/test_sandbox_docker_and_local.py -n logical` | 348 | 4 | 370 | 6 |
+| The same at `faaee8da7` | 348 | 4 | 370 | 6 |
+
+- The 47 new tests and 2 trio variants are the only difference in the regression run. The 4 slow-test failures are the baseline's `test_exec_large_command` on the three CLI Docker configurations and local.
+- **Event coverage.** `test_every_event_type_is_mapped_or_skipped` compares `get_args(Event)` (27 types) with `_EVENT_HANDLING` in both directions. With the `InfoEvent` entry removed it fails with `assert ['InfoEvent'] == []`.
+- **End to end.** A two-epoch supervisor and researcher handoff task and a local-sandbox task with a `bash` call and a score run with the hooks writing to `InMemorySpanExporter` and `InMemoryLogRecordExporter`. For each sample run the tests check the trace and span IDs against `_ids`, every span's parent against the transcript's span tree, one `chat` span per `ModelEvent` under its span, the sample UUID and the nearest agent span ID on all spans, a start record for each exported span, the sandbox exec span event, the tool call and score records, and that the two epochs' researcher agents have different span IDs. They pass under asyncio and trio.
+- **Unit tests** cover the mapping functions and the exporter with synthetic events: derived IDs and `TRACEPARENT`, unknown parents, a repeated `ModelEvent`, errors and limits, closing open spans at sample and eval end, unhandled and skipped event types, and the switch. Two tests run Inspect in a subprocess: without the switch, a mockllm eval imports no `opentelemetry.sdk` or `opentelemetry.exporter` module; with the switch and `opentelemetry` made unimportable, the eval succeeds, the warning appears once over two evals, and no hooks message is printed.
+- `make check`: ruff and the suppressions gate pass; mypy reports only the 3 known errors in `tests/checkpoint/test_restore_repo.py`.
+
+#### Jaeger
+
+- `ontology_demo.py` produced two traces, with the derived trace IDs of the two sample UUIDs and no orphan spans. Each has 16 spans: `inspect.sample` → `solvers` → `react` → `invoke_agent supervisor` → `researcher` (handoff) → `execute_tool transfer_to_researcher` → `invoke_agent researcher` → `execute_tool lookup` and `execute_tool submit`, the supervisor's `execute_tool submit`, `scorers` → `includes`, and four `chat model` spans. This is the tree in notes section 2 without the `init` span.
+- Searching `inspect.sample.uuid=<epoch 1 UUID>` through the v3 API returned only the epoch 1 trace.
+- The collector received 32 spans and 34 log records: 2 `inspect.sample.start`, 22 `inspect.span.start`, 8 `inspect.tool.call` and 2 `gen_ai.evaluation.result`.
+- `hello` with `INSPECT_AGENT_TELEMETRY=1` and the API exec path: the `execute_tool bash` span's `inspect.sandbox.exec` event has `inspect.exec.marker` and `inspect.exec.host_pid` equal to the sandbox event's metadata and exit code 0. The `TRACEPARENT` printed inside the exec, `00-5c7ddff1aa07d55185c58982a8a9960a-fce2ccf355566e1c-01`, has the exported span's trace ID and span ID.
+
+#### Findings: what hooks don't provide
+
+- **Events recorded before the sample's event stream starts never reach hooks.** `start_sample_event_emitter()` runs after sandbox setup, and `emit_sample_event` drops events until then: the `init` span's begin and end, `SampleInitEvent`, and sandbox events in `init`. In `hello`, the identity probe exec (with a marker and PID) is in the log but not in the trace.
+- **No shared ID between a `ToolEvent` and its tool span** (above). The pending `ToolEvent` is logged inside the tool span, but pending events aren't delivered.
+- **`SpanEndEvent` has no outcome,** so an errored or cancelled span can't be marked. Only the sample's error (`ErrorEvent`, `SampleEnd`) and model errors are available.
+- **An event can be delivered more than once.** A completed `ModelEvent` reaches hooks twice, the second time after its timing fields are set (`model/_model.py`). Nothing marks the final delivery, and because hooks receive the same mutable object later, from a background task, the values read there may be newer than at emission. The exporter uses the first delivery and ignores repeats by event UUID.
+- **Model and tool calls are delivered only when they complete,** so a running call is invisible. Span-start records cover Inspect spans only.
+- **Per-event context is missing:** `SampleEvent` has the sample UUID but not the epoch or dataset ID (only `on_sample_init`/`on_sample_start` have them), the task name only comes from `on_task_start`, and the agent span must be rebuilt from `SpanBeginEvent` parents (notes 2).
+- **Hooks can't propagate trace context into model API requests,** as #2755 does, since they don't run in the request's context.
+
+#### Differences from the plan
+
+- **The registration happens in `init_hooks()`, only when enabled.** Registering it always would make every run print "hooks enabled: 0".
+- **`inspect.exec.host_pid`** is used on span events, as the event metadata's `host_pid`; the phase 4 correlator's records use `inspect.exec.pid`.
+- **Score records and sample-limit and error events** are mapped too; the plan listed only spans, model, tool and sandbox events.
+- **The `dev` extra also lists the two OTel packages,** so the default `uv sync --locked` environment has them for tests and mypy.
+
+#### Not tested
+
+- Sample retries (`retry_on_error`) and cancelled samples with a live collector; the exporter's handling of them is unit tested only.
+- Content capture against the collector (unit tested only), and batch export under load.
+- A slow test of the `TRACEPARENT` match; it was checked by hand with `hello` above.
