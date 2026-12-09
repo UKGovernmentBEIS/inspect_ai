@@ -111,7 +111,7 @@ class EvalSetCaptureTask(BaseModel):
     complete: bool | None = None
     """Whether an unsharded `eval_set` would count `log` complete: `True` means it would not rerun the task, `False` that it would resume it from `log`, and `None` that it has no log to use and would run the task fresh. Added in version 4.
 
-    A `started` log is `False` whatever `incomplete_action` says, whether it crashed or a live worker is still writing it, since capture never recovers a log.
+    The verdict covers the evaluation, not scanning: while the eval set's scan is unfinished, `eval_set` still resumes a complete log to scan it. A `started` log is `False` whatever `incomplete_action` says, whether it crashed or a live worker is still writing it, since capture never recovers a log.
     """
 
 

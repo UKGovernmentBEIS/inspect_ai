@@ -3,12 +3,14 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import zipfile
 from pathlib import Path
 from typing import Any, Literal
 
 import pytest
+from test_helpers.buffer import simulate_crashed_buffer_db
 
-from inspect_ai import Task, TaskSource, eval_set, task
+from inspect_ai import Task, TaskSource, eval, eval_set, task
 from inspect_ai._eval.eval_set_manifest import (
     EVAL_SET_CAPTURE_VERSION,
     INSPECT_EVAL_SET_CAPTURE,
@@ -20,9 +22,15 @@ from inspect_ai._eval.eval_set_manifest import (
 from inspect_ai._eval.evalset import TASK_IDENTIFIER_VERSION
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import local_path
+from inspect_ai._util.json import to_json_str_safe
 from inspect_ai.dataset import Sample
+from inspect_ai.event import SampleInitEvent
 from inspect_ai.log import read_eval_log, write_eval_log
-from inspect_ai.scorer import exact
+from inspect_ai.log._log import EvalSampleSummary
+from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
+from inspect_ai.log._recorders.eval import LogStart
+from inspect_ai.log._recorders.types import SampleEvent
+from inspect_ai.scorer import Score, exact
 from inspect_ai.solver import generate
 
 
@@ -136,6 +144,16 @@ def test_eval_set_capture_max_samples(
     capture = capture_eval_set(monkeypatch, tmp_path, max_samples=25)
 
     assert capture.options["max_samples"] == 25
+
+
+def test_eval_set_capture_incomplete_action(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # a `completion="definition"` worker refuses "error", so a runner needs to
+    # see it before it starts workers
+    capture = capture_eval_set(monkeypatch, tmp_path, incomplete_action="error")
+
+    assert capture.options["incomplete_action"] == "error"
 
 
 def test_eval_set_capture_model_roles(
@@ -464,6 +482,86 @@ def test_eval_set_capture_verdict_default_log_dir(
     assert capture.options["log_dir"] is None
     assert capture.tasks[0].log == location
     assert capture.tasks[0].complete is True
+
+
+def crash_log(task: Task, log_dir: Path) -> SampleBufferDatabase:
+    """Leave a crashed (`started`) log of a two-sample `task` in `log_dir`.
+
+    Sample 1 completed and sample 2 was in progress at the crash, both only in
+    the sample buffer, which the caller cleans up.
+    """
+    started_log = eval(
+        task, model="mockllm/model", log_dir=str(log_dir), run_samples=False
+    )[0]
+    with zipfile.ZipFile(local_path(started_log.location), "w") as zf:
+        zf.writestr(
+            "_journal/start.json",
+            to_json_str_safe(
+                LogStart(
+                    version=started_log.version,
+                    eval=started_log.eval,
+                    plan=started_log.plan,
+                )
+            ),
+        )
+    buffer = SampleBufferDatabase(started_log.location)
+    now = "2026-01-01T00:00:00+00:00"
+    completed = EvalSampleSummary(
+        id=1,
+        epoch=1,
+        input="Say hello",
+        target="hello",
+        scores={"accuracy": Score(value="C", answer="hello")},
+        started_at=now,
+        completed_at=now,
+    )
+    in_progress = EvalSampleSummary(
+        id=2, epoch=1, input="Say hello", target="hello", started_at=now
+    )
+    for summary in (completed, in_progress):
+        buffer.start_sample(summary)
+        buffer.log_events(
+            [
+                SampleEvent(
+                    id=summary.id,
+                    epoch=1,
+                    event=SampleInitEvent(
+                        sample=Sample(id=summary.id, input="Say hello"), state={}
+                    ),
+                )
+            ]
+        )
+    buffer.complete_sample(completed, sample_metadata=None)
+    simulate_crashed_buffer_db(buffer)
+    return buffer
+
+
+def test_capture_reports_a_crashed_log_incomplete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Capture never recovers a log: a crashed one stays its task's incomplete `log`, even under `incomplete_action="error"`, with which `eval_set()` finalizes it."""
+
+    def crashed() -> Task:
+        return Task(
+            dataset=[
+                Sample(id=1, input="Say hello", target="hello"),
+                Sample(id=2, input="Say hello", target="hello"),
+            ],
+            name="crashed",
+        )
+
+    log_dir = tmp_path / "logs"
+    buffer = crash_log(crashed(), log_dir)
+    try:
+        [log_file] = log_dir.glob("*.eval")
+        captured = capture_logs(
+            monkeypatch, tmp_path, log_dir, [crashed()], incomplete_action="error"
+        )["crashed"]
+    finally:
+        buffer.cleanup()
+
+    assert captured.log == log_file.as_uri()
+    assert captured.complete is False
 
 
 def test_samples_for_limit() -> None:

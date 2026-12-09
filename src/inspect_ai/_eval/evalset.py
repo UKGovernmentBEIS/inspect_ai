@@ -813,6 +813,9 @@ def eval_set(
         fail_on_error=fail_on_error,
         continue_on_fail=continue_on_fail,
         retry_on_error=retry_on_error,
+        # `completion="definition"` refuses "error", so a runner needs to see
+        # it before it starts workers
+        incomplete_action=incomplete_action,
         # whether the definition scans. workers scan record-only, so a runner
         # needs to learn this at enumeration time to lay the scan directory
         # down before its first worker starts (the serialized spec it does
@@ -1057,17 +1060,19 @@ def eval_set(
             cost_limit=cost_limit,
         )
 
-        if selection.completion == "definition":
-            from inspect_ai.log._recover import resolve_incomplete_max
-
-            incomplete_max = resolve_incomplete_max(incomplete_action, incomplete_max)
+        if selection.completion == "definition" and incomplete_action != "retry":
+            raise PrerequisiteError(
+                '[bold]ERROR[/bold]: A selection with `completion="definition"` '
+                f'cannot run an eval set with `incomplete_action="{incomplete_action}"`: '
+                "a worker recovers a crashed `resume` log with the default "
+                "disposition."
+            )
 
         # same run-boundary cleanup the eval-set path does in its own `finally`
         # below: the inner eval() runs with eval_set_id set, so it leaves both
         # the keep-alive park and the registry reset to its caller.
         def run_selection(selection_input: Tasks) -> tuple[bool, list[EvalLog]]:
             resolved = resolve_selection_tasks(selection_input)
-            task_names = resolved_task_names(resolved)
             return _run_eval_set_selection(
                 selection,
                 resolved,
@@ -1075,7 +1080,7 @@ def eval_set(
                 lambda worker_eval_set_id, worker_tasks: run_eval(
                     worker_eval_set_id,
                     worker_tasks,
-                    task_names,
+                    resolved_task_names(resolved),
                     selection_completion=selection.completion or "runner",
                     # after matching, which used the definition's solver
                     solver_override=empty_attempt()
@@ -1083,17 +1088,6 @@ def eval_set(
                     else None,
                 ),
                 log_dir,
-                _DefinitionCompletion(
-                    incomplete_action=incomplete_action,
-                    incomplete_max=incomplete_max,
-                    epochs=resolve_epochs(epochs),
-                    limit=limit,
-                    sample_id=sample_id,
-                    sample_shuffle=sample_shuffle,
-                    task_names=task_names,
-                )
-                if selection.completion == "definition"
-                else None,
             )
 
         try:
@@ -1796,19 +1790,6 @@ def _recover_crashed_log(
 # the protocol these implement.
 
 
-class _DefinitionCompletion(NamedTuple):
-    """The definition's settings a `completion="definition"` worker recovers and classifies a `resume` log with."""
-
-    incomplete_action: IncompleteAction
-    incomplete_max: int | float | None
-    epochs: Epochs | None
-    limit: int | tuple[int, int] | None
-    sample_id: str | int | list[str] | list[int] | list[str | int] | None
-    sample_shuffle: bool | int | None
-    task_names: list[str]
-    """Names of every task in the eval set, for `task:id` sample selectors."""
-
-
 class PrunedTaskMissing(Exception):
     """A selected task was absent from a resolution that skipped tasks.
 
@@ -1826,7 +1807,6 @@ def _run_eval_set_selection(
     eval_set_args: EvalSetArgsInTaskIdentifier,
     run_eval: Callable[[str, list[ResolvedTask | PreviousTask]], list[EvalLog]],
     log_dir: str,
-    definition: _DefinitionCompletion | None = None,
 ) -> tuple[bool, list[EvalLog]]:
     """Run a worker's share of an eval set.
 
@@ -1842,22 +1822,16 @@ def _run_eval_set_selection(
         eval_set_args: Eval-set level args that participate in task identity.
         run_eval: Runs the selected tasks under an eval set id, returning their logs.
         log_dir: Log directory (for the keep-alive park's launch handoff).
-        definition: The definition's settings under `completion="definition"`, or `None` under `completion="runner"`.
 
     Returns:
-        Whether every selected task succeeded, and their logs: those returned without a run first, then those of the tasks that ran.
+        Whether every selected task succeeded, and the logs they produced.
 
     Raises:
         PrerequisiteError: If the selection does not correspond to this eval set's tasks.
     """
-    selected = _selected_eval_set_tasks(
-        resolved_tasks, selection, eval_set_args, definition
-    )
+    selected = _selected_eval_set_tasks(resolved_tasks, selection, eval_set_args)
     set_eval_set_id_display(selection.eval_set_id)
-    logs = [task for task in selected if isinstance(task, EvalLog)]
-    to_run = [task for task in selected if not isinstance(task, EvalLog)]
-    if to_run:
-        logs += run_eval(selection.eval_set_id, to_run)
+    logs = run_eval(selection.eval_set_id, selected)
 
     # keep-alive: park exactly as the eval-set path does — after the run, with
     # the task display closed. A worker binds its own (pid-keyed) socket, so
@@ -1873,18 +1847,16 @@ def _selected_eval_set_tasks(
     resolved_tasks: list[ResolvedTask],
     selection: EvalSetSelection,
     eval_set_args: EvalSetArgsInTaskIdentifier,
-    definition: _DefinitionCompletion | None = None,
-) -> list[ResolvedTask | PreviousTask | EvalLog]:
+) -> list[ResolvedTask | PreviousTask]:
     """Pick the tasks named by a worker's selection out of the resolved eval set.
 
     Args:
         resolved_tasks: All tasks resolved by this eval set (tasks × models).
         selection: Selection naming tasks by `task_identifier`.
         eval_set_args: Eval-set level args that participate in task identity.
-        definition: The definition's settings under `completion="definition"` (see `_resumed_task`).
 
     Returns:
-        The selected tasks, in selection order, with any task carrying a `resume` location wrapped as a `PreviousTask` so its completed samples are reused, or, under `completion="definition"`, whatever `_resumed_task` makes of it.
+        The selected tasks, in selection order, with any task carrying a `resume` location wrapped as a `PreviousTask` so its completed samples are reused.
 
     Raises:
         PrerequisiteError: If an identifier matches no resolved task or more than one of them, or if a `resume` log is missing or belongs to a different task.
@@ -1901,7 +1873,7 @@ def _selected_eval_set_tasks(
             continue
         by_identifier.setdefault(task_identifier(task, eval_set_args), []).append(task)
 
-    matched: list[ResolvedTask] = []
+    selected: list[ResolvedTask | PreviousTask] = []
     for entry in selection.tasks:
         matches = by_identifier.get(entry.identifier, [])
         # `pruning_active()` as well as `pruned_anything()`, and the retry is
@@ -1931,32 +1903,22 @@ def _selected_eval_set_tasks(
                 f"matches {len(matches)} tasks in this eval set. Tasks in an "
                 "eval set must be uniquely identified."
             )
-        matched.append(matches[0])
+        selected.append(
+            _resumed_task(matches[0], entry.identifier, entry.resume)
+            if entry.resume is not None
+            else matches[0]
+        )
 
-    # only once every entry is matched: after `PrunedTaskMissing` the caller
-    # resolves again and calls this a second time, and a recovery that
-    # finalized a log must not be attempted twice
-    return [
-        _resumed_task(task, entry.identifier, entry.resume, definition)
-        if entry.resume is not None
-        else task
-        for entry, task in zip(selection.tasks, matched)
-    ]
+    return selected
 
 
-def _resumed_task(
-    task: ResolvedTask,
-    identifier: str,
-    resume: str,
-    definition: _DefinitionCompletion | None = None,
-) -> ResolvedTask | PreviousTask | EvalLog:
-    """What a worker runs for a task whose selection entry names a `resume` log.
+def _resumed_task(task: ResolvedTask, identifier: str, resume: str) -> PreviousTask:
+    """Build the PreviousTask for a worker resuming from the `resume` log.
 
-    Without `definition`, the log is recovered with the default "retry"
-    disposition and always resumed. With it, the log is treated as on the
-    eval-set path: recovered with the definition's `incomplete_action` and
-    `incomplete_max`, returned in place of a run when complete, and not used
-    (the task runs fresh) when of another sample shuffle under a `limit`.
+    Recovery here deliberately uses the default "retry" disposition rather
+    than threading `incomplete_action` through: in selection (worker) mode the
+    external runner that assigned this resume owns retry/completion decisions,
+    so a worker never resolves stalled samples on its own.
     """
     from inspect_ai.log._file import log_file_info
 
@@ -1976,32 +1938,7 @@ def _resumed_task(
             f"'{identifier}' belongs to a different task ('{log_identifier}')."
         )
 
-    if definition is None:
-        # the runner that assigned this resume owns completion decisions, so
-        # the worker never resolves stalled samples on its own
-        eval_log, log_info = _recover_crashed_log(eval_log, log_info)
-    elif shuffle_changed(
-        definition.sample_shuffle, eval_log.eval.config, definition.limit
-    ):
-        return task
-    else:
-        eval_log, log_info = _recover_crashed_log(
-            eval_log,
-            log_info,
-            incomplete_action=definition.incomplete_action,
-            incomplete_max=definition.incomplete_max,
-        )
-        if log_complete(
-            Log(info=log_info, header=eval_log, task_identifier=identifier),
-            [(identifier, task)],
-            definition.task_names,
-            epochs=definition.epochs,
-            limit=definition.limit,
-            sample_id=definition.sample_id,
-        ):
-            # returned without the scan catch-up eval_set() gives a reused log:
-            # the runner clears the flag that gates it before workers start
-            return eval_log
+    eval_log, log_info = _recover_crashed_log(eval_log, log_info)
     return PreviousTask(
         id=eval_log.eval.task_id,
         task=task.task,
@@ -2117,11 +2054,24 @@ def list_latest_eval_logs(
     complete_logs: list[Log] = []
     incomplete_logs: list[Log] = []
     task_names = resolved_task_names([task for _, task in all_tasks])
+    # epochs_changed is applied per task inside log_samples_complete, where
+    # the eval-level epochs can be merged with the task's own reducer
     for log in latest_logs:
-        if log_complete(log, all_tasks, task_names, epochs, limit, sample_id):
-            complete_logs.append(log)
-        else:
+        if log.header.status != "success":
             incomplete_logs.append(log)
+        elif log.header.invalidated:
+            incomplete_logs.append(log)
+        elif not log_samples_complete(
+            log,
+            all_tasks,
+            task_names,
+            epochs=epochs,
+            limit=limit,
+            sample_id=sample_id,
+        ):
+            incomplete_logs.append(log)
+        else:
+            complete_logs.append(log)
 
     # separate eval()/eval_set() runs of one task each get their own task_id,
     # so the per-task_id selection above can hold several logs for one task
@@ -2132,31 +2082,6 @@ def list_latest_eval_logs(
         for tid, task in all_tasks
     }
     return one_log_per_task_identifier(complete_logs, incomplete_logs, requested)
-
-
-def log_complete(
-    log: Log,
-    all_tasks: list[tuple[str, ResolvedTask]],
-    task_names: list[str],
-    epochs: Epochs | None,
-    limit: int | tuple[int, int] | None,
-    sample_id: str | int | list[str] | list[int] | list[str | int] | None,
-) -> bool:
-    """Whether the eval-set path counts `log` as finished, so its task does not run again."""
-    # epochs_changed is applied per task inside log_samples_complete, where
-    # the eval-level epochs can be merged with the task's own reducer
-    return (
-        log.header.status == "success"
-        and not log.header.invalidated
-        and log_samples_complete(
-            log,
-            all_tasks,
-            task_names,
-            epochs=epochs,
-            limit=limit,
-            sample_id=sample_id,
-        )
-    )
 
 
 def log_samples_complete(

@@ -62,9 +62,9 @@ outside the process. That is a property of the transport rather than a
 judgement about the field.
 
 Fields the rule admits but selection mode has already decided are excluded
-with their reason recorded in `NOT_OVERRIDABLE`: `fail_on_error`, task retry
-and crashed-log recovery follow the selection's `completion`, and the other
-eval-set orchestration arguments (`retry_wait`, `retry_connections`,
+with their reason recorded in `NOT_OVERRIDABLE`: `fail_on_error` and task
+retry follow the selection's `completion`, and the other eval-set
+orchestration arguments (`retry_wait`, `retry_connections`,
 `retry_cleanup`, `bundle_*`, `log_dir_allow_dirty`, `embed_viewer`) never
 reach a worker at all.
 
@@ -456,8 +456,8 @@ NOT_OVERRIDABLE: dict[str, str] = {
     "retry_connections": "eval-set retry orchestration, which a worker never performs",
     "retry_cleanup": "eval-set retry orchestration, which a worker never performs",
     "retry_immediate": "decided by the selection's `completion`: unused, or only sets the attempt count",
-    "incomplete_action": "decided by the selection's `completion`: the default disposition, or the definition's",
-    "incomplete_max": "decided by the selection's `completion`: the default disposition, or the definition's",
+    "incomplete_action": "eval-set recovery orchestration, which a worker never performs",
+    "incomplete_max": "eval-set recovery orchestration, which a worker never performs",
     "bundle_dir": "eval-set bundling, which a worker skips",
     "bundle_overwrite": "eval-set bundling, which a worker skips",
     "embed_viewer": "eval-set bundling, which a worker skips",

@@ -86,8 +86,8 @@ in the capture manifest's `options`, so a runner can see what it is honouring
 and what is being overridden.
 
 That is `completion="runner"`, the default. Under `completion="definition"`
-(version 9) a worker keeps the definition's own completion policy; see
-`EvalSetSelection.completion`.
+(version 9) a worker keeps the definition's failure thresholds and retry
+budget; see `EvalSetSelection.completion`.
 
 Scanning in selection mode is **record-only**: a worker dispatches scanners
 per settled sample and writes scout's per-transcript buffer, but never touches
@@ -219,11 +219,13 @@ class EvalSetSelection(BaseModel):
     """
 
     completion: Literal["runner", "definition"] | None = None
-    """Who decides whether a selected task is complete (`None` is `"runner"`).
+    """Whose failure and retry policy a worker applies (`None` is `"runner"`).
 
-    `"runner"`: the worker forces `fail_on_error=False`, does no task retry and recovers a crashed `resume` log with the default disposition, then runs the task; the runner decides from the log what to rerun.
+    `"runner"`: the worker forces `fail_on_error=False` and does no task retry; the runner decides from the log what to rerun.
 
-    `"definition"`: the worker keeps `eval_set()`'s failure thresholds (`fail_on_error`, `continue_on_fail`), retry budget and treatment of a `resume` log. A crashed log is recovered with `incomplete_action` and `incomplete_max`; a log that is complete, on entry or once recovered, is returned without running the task; a log of another sample shuffle under a `limit` is ignored. Unlike `eval_set()`, the worker does not resume a complete log to catch up a scanner (dispatch the task under `"runner"` for that). Retries are immediate and rerun the same task object, so `retry_wait` and `retry_connections` do not apply, and with `retry_immediate=False` there are at most `retry_attempts` attempts in all (at least one); each failed attempt leaves its `error` log. Capture again before re-dispatching a task whose worker died: its `resume` log may be stale.
+    `"definition"`: the worker keeps `eval_set()`'s failure thresholds (`fail_on_error`, `continue_on_fail`) and retry budget. Retries are immediate and rerun the same task object, so `retry_wait` and `retry_connections` do not apply, and with `retry_immediate=False` there are at most `retry_attempts` attempts in all (at least one); each failed attempt leaves its `error` log. An eval set with `incomplete_action="error"` is refused; a capture's `options` records the value.
+
+    Either way a `resume` log is always resumed, recovered first with the default disposition if it crashed: which logs to resume is the runner's decision, for example from a capture's `log` and `complete`.
     """
 
 
