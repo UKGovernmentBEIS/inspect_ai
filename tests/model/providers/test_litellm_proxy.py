@@ -8,12 +8,19 @@ Reasoning round trips through a proxy are in `test_litellm_proxy_reasoning.py`.
 """
 
 import json
+import os
+import select
+import signal
 import socket
+import subprocess
+import sys
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, NamedTuple
 
@@ -28,11 +35,16 @@ from test_helpers.litellm_proxy.errors import (
 )
 from test_helpers.litellm_proxy.proxy import (
     CALL_ID_HEADER,
+    OWNER_LABEL,
     LiteLLMProxy,
     isolate_model_info,
+    machine_slot,
+    proxy_slot,
     run_litellm_proxy,
     skip_if_no_litellm_proxy,
     skip_if_no_litellm_proxy_database,
+    start_reaper,
+    take_slot,
     upstream_exchange,
 )
 from test_helpers.litellm_proxy.stubs import (
@@ -302,9 +314,13 @@ def test_litellm_proxy_model_info_unknown_key(
             base_url=litellm_proxy.base_url,
             api_key="sk-wrong-key",
         )
-    # the test proxy has no database, so it cannot check keys other than the
-    # master key (a proxy with one returns 401)
-    assert "HTTP 400: No connected db." in str(ex.value.message)
+    # the test proxy has no database to check keys other than the master key:
+    # LiteLLM answers 401 from 1.112, and 400 up to 1.110
+    message = str(ex.value.message)
+    assert (
+        "HTTP 401; the proxy rejected the API key" in message
+        or "HTTP 400: No connected db." in message
+    )
 
 
 @skip_if_no_openai_package
@@ -347,6 +363,18 @@ KEY_NOT_FOUND = (
 )
 """LiteLLM's /key/info answer for the master key (no key record)."""
 
+UNEXPLAINED_500 = (
+    500,
+    {
+        "error": {
+            "message": "Internal server error from /key/info. Details are in "
+            "the proxy server logs.",
+            "type": "internal_error",
+        }
+    },
+)
+"""LiteLLM's /key/info answer (1.109 and later) for a failure it doesn't explain, including the master key on a proxy without a database."""
+
 
 @dataclass
 class ModelInfoStub:
@@ -360,6 +388,8 @@ class ModelInfoStub:
     """Status and body for /key/info."""
     team_info: tuple[int, Any] = KEY_NOT_FOUND
     """Status and body for /team/info."""
+    readiness: tuple[int, Any] | None = (200, {"status": "healthy", "db": "connected"})
+    """Status and body for /health/readiness (bytes are sent as they are; `None` closes the connection)."""
 
     def model_info_requests(self) -> list[dict[str, str]]:
         return [r for r in self.requests if r["path"].endswith("/model/info")]
@@ -377,9 +407,18 @@ def model_info_stub(clear_model_info_cache: None) -> Iterator[ModelInfoStub]:
                 stub.release.wait()
                 return
             status, body = stub.status, stub.body
-            if "/key/info" in self.path or "/team/info" in self.path:
-                reply = stub.key_info if "/key/info" in self.path else stub.team_info
-                status, body = reply[0], json.dumps(reply[1]).encode()
+            replies = {
+                "/key/info": stub.key_info,
+                "/team/info": stub.team_info,
+                "/health/readiness": stub.readiness,
+            }
+            for path, reply in replies.items():
+                if path in self.path:
+                    if reply is None:
+                        return
+                    status, body = reply
+                    if not isinstance(body, bytes):
+                        body = json.dumps(body).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -640,6 +679,43 @@ def test_no_aliases_is_not_an_error(
 
 
 @skip_if_no_openai_package
+def test_unexplained_key_info_500_without_a_database_is_no_aliases(
+    model_info_stub: ModelInfoStub,
+) -> None:
+    model_info_stub.key_info = UNEXPLAINED_500
+    model_info_stub.readiness = (200, {"status": "healthy", "db": "Not connected"})
+    with pytest.raises(PrerequisiteError) as ex:
+        _key_alias_provider(model_info_stub, "unlisted")
+    assert "not an alias of the API key or its team" in str(ex.value)
+    assert "could not be read" not in str(ex.value)
+    paths = [r["path"] for r in model_info_stub.requests]
+    assert paths == ["/v1/model/info", "/key/info", "/health/readiness"]
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "readiness",
+    [
+        # a gateway that doesn't serve it
+        (404, {"detail": "Not Found"}),
+        (200, b"<html></html>"),
+        (200, ["ok"]),
+        # no answer
+        None,
+    ],
+)
+def test_unexplained_key_info_500_is_reported_when_readiness_says_nothing(
+    model_info_stub: ModelInfoStub, readiness: tuple[int, Any] | None
+) -> None:
+    model_info_stub.key_info = UNEXPLAINED_500
+    model_info_stub.readiness = readiness
+    with pytest.raises(PrerequisiteError) as ex:
+        _key_alias_provider(model_info_stub, "unlisted")
+    assert "could not be read" in str(ex.value)
+    assert "HTTP 500: Internal server error" in str(ex.value)
+
+
+@skip_if_no_openai_package
 @pytest.mark.parametrize(
     "key_info,team_info,cause",
     [
@@ -653,6 +729,11 @@ def test_no_aliases_is_not_an_error(
         ),
         # a 404 that isn't LiteLLM's "no key record" (e.g. from a gateway)
         ((404, {"detail": "Not Found"}), KEY_NOT_FOUND, "HTTP 404"),
+        # a proxy that has a database and fails
+        (UNEXPLAINED_500, KEY_NOT_FOUND, "HTTP 500: Internal server error"),
+        # a 500 that isn't LiteLLM's (e.g. from a gateway)
+        ((500, {"detail": "Bad Gateway"}), KEY_NOT_FOUND, "HTTP 500"),
+        ((403, UNEXPLAINED_500[1]), KEY_NOT_FOUND, "HTTP 403"),
     ],
 )
 def test_alias_read_failure_reported(
@@ -677,6 +758,9 @@ def test_alias_read_failure_reported(
     [warning] = warnings
     assert "Could not read the key and team model aliases" in warning
     assert cause in warning
+    # only LiteLLM's unexplained 500 leaves the cause open
+    asked = any("/health/readiness" in r["path"] for r in model_info_stub.requests)
+    assert asked == (key_info == UNEXPLAINED_500)
 
 
 @skip_if_no_openai_package
@@ -1177,6 +1261,24 @@ def test_model_info_fetch_connection_refused(clear_model_info_cache: None) -> No
         ),
         "ConnectError",
     )
+
+
+@skip_if_no_openai_package
+def test_model_info_fetch_error_redacts_url_credentials(
+    clear_model_info_cache: None,
+) -> None:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with pytest.raises(PrerequisiteError) as ex:
+        get_model(
+            "litellm-proxy/claude",
+            base_url=f"http://user:URLSECRET@127.0.0.1:{port}/v1",
+            api_key="sk-stub",
+        )
+    message = str(ex.value.message)
+    assert f"http://<redacted>@127.0.0.1:{port}/v1/model/info" in message
+    assert "URLSECRET" not in message
 
 
 def _assert_fetch_error(construct: Any, cause: str) -> None:
@@ -2312,7 +2414,7 @@ def test_chat_refusal_from_provider_specific_fields(message: dict[str, Any]) -> 
     assert choice.stop_details is not None and choice.stop_details.type == "refusal"
 
 
-def _bad_request(message: str) -> BadRequestError:
+def _bad_request(message: str, param: str | None = None) -> BadRequestError:
     request = httpx2.Request("POST", "http://proxy/v1/chat/completions")
     return BadRequestError(
         f"Error code: 400 - {message}",
@@ -2320,7 +2422,7 @@ def _bad_request(message: str) -> BadRequestError:
         body={
             "message": message,
             "type": "invalid_request_error",
-            "param": None,
+            "param": param,
             "code": "400",
         },
     )
@@ -2655,10 +2757,44 @@ PARAMETER_REJECTED = (
             "high",
             None,
         ),
+        # LiteLLM 1.110 checks a Responses effort against its model map
+        (
+            "litellm.UnsupportedParamsError: reasoning.effort=none is not "
+            "supported for gpt-5. To drop unsupported params set "
+            "`litellm.drop_params = True`",
+            "none",
+            "value",
+        ),
+        # LiteLLM 1.114, for a Claude model that always thinks
+        (
+            "litellm.BadRequestError: claude-opus-5-5 does not support "
+            "reasoning_effort=none. This model cannot disable thinking.",
+            "none",
+            "value",
+        ),
     ],
 )
 def test_rejected_effort(message: str, sent: str, kind: str | None) -> None:
     rejection = rejected_effort(message, sent)
+    assert (rejection.kind if rejection else None) == kind
+
+
+# LiteLLM from 1.112 reports OpenAI's Responses rejection without the error JSON
+OPENAI_RESPONSES_VALUE_REJECTED = (
+    "litellm.BadRequestError: OpenAIException - Unsupported value: 'xhigh' is "
+    "not supported with the 'gpt-5' model. Supported values are: 'minimal', "
+    "'low', 'medium', and 'high'."
+)
+
+
+@pytest.mark.parametrize(
+    "param,kind",
+    [("reasoning.effort", "value"), ("temperature", None), (None, None)],
+)
+def test_rejected_effort_named_by_error_param(
+    param: str | None, kind: str | None
+) -> None:
+    rejection = rejected_effort(OPENAI_RESPONSES_VALUE_REJECTED, "xhigh", param)
     assert (rejection.kind if rejection else None) == kind
 
 
@@ -3974,6 +4110,34 @@ async def test_effort_refused_hint_only_for_adaptive_claude(
 
 
 @skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "param,lowered", [("reasoning.effort", True), ("temperature", False)]
+)
+async def test_effort_rejection_named_by_error_param_is_lowered(
+    monkeypatch: pytest.MonkeyPatch, param: str, lowered: bool
+) -> None:
+    efforts: list[str | None] = []
+
+    async def generate(
+        self: Any, input: Any, tools: Any, tool_choice: Any, config: GenerateConfig
+    ) -> ModelOutput | BadRequestError:
+        efforts.append(config.reasoning_effort)
+        if config.reasoning_effort == "xhigh":
+            return _bad_request(OPENAI_RESPONSES_VALUE_REJECTED, param)
+        return ModelOutput.from_content("gpt-5", "Hi")
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    result = await _alias_provider("gpt-5").generate(
+        [ChatMessageUser(content="Hi")],
+        [],
+        "none",
+        GenerateConfig(reasoning_effort="xhigh"),
+    )
+    assert isinstance(result, ModelOutput if lowered else BadRequestError)
+    assert efforts == (["xhigh", "high"] if lowered else ["xhigh"])
+
+
+@skip_if_no_openai_package
 def test_claude_keeps_full_tool_schemas() -> None:
     assert _alias_provider("claude-metis").schema_exclude_fields is None
     assert _alias_provider("gpt-5").schema_exclude_fields is not None
@@ -4793,3 +4957,129 @@ def test_fallback_pool_priced_as_alias_is_when_called(
     called = _served_cost(pool_stub, pool, pool)
     assert called is not None
     assert _served_cost(pool_stub, "primary", pool) == pytest.approx(called)
+
+
+# --- the test helper's own containers ----------------------------------------
+
+TESTS_DIR = Path(__file__).parents[2]
+
+# Starts a database and a proxy without waiting for a machine slot, prints its
+# owner label and its reaper's pid, then waits to be killed.
+_OWNER_SCRIPT = """\
+import sys
+from pathlib import Path
+
+from test_helpers.litellm_proxy import proxy
+
+with proxy._postgres() as database:
+    proxy._start_proxy(Path(sys.argv[1]), None, (), database)
+    print(proxy.owner_label(), proxy._reapers[0].pid, flush=True)
+    sys.stdin.read()
+"""
+
+# Says when it holds the slot, then holds it until stdin closes.
+_SLOT_SCRIPT = """\
+import sys
+from pathlib import Path
+
+from test_helpers.litellm_proxy.proxy import machine_slot
+
+with machine_slot(Path(sys.argv[1]), 1):
+    print("held", flush=True)
+    sys.stdin.read()
+"""
+
+
+def _helper_process(script: str, *args: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, "-c", script, *args],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        cwd=TESTS_DIR,
+    )
+
+
+def _owned(kind: list[str], label: str) -> list[str]:
+    return subprocess.run(
+        ["docker", *kind, "--filter", f"label={label}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+
+
+@skip_if_no_litellm_proxy_database
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGKILL"])
+def test_killed_test_process_leaves_no_containers(
+    signal_name: str, tmp_path: Path
+) -> None:
+    sig = signal.Signals[signal_name]
+    label = None
+    # the helper's proxy runs under this process's slot
+    with proxy_slot(), _helper_process(_OWNER_SCRIPT, str(tmp_path)) as owner:
+        assert owner.stdout is not None
+        try:
+            assert select.select([owner.stdout], [], [], 120)[0], "nothing started"
+            started = owner.stdout.readline().split()
+            assert started, "the helper exited before it started its containers"
+            label, reaper = started
+            assert len(_owned(["ps", "-aq"], label)) == 2
+            assert len(_owned(["network", "ls", "-q"], label)) == 1
+            if sig == signal.SIGTERM:
+                # what terminates a test run reaches every process of the user
+                os.kill(int(reaper), sig)
+            owner.send_signal(sig)
+            owner.wait()
+            deadline = time.monotonic() + 30
+            while _owned(["ps", "-aq"], label) or _owned(
+                ["network", "ls", "-q"], label
+            ):
+                assert time.monotonic() < deadline, "the containers stayed"
+                time.sleep(0.5)
+        finally:
+            owner.kill()
+            for kind, remove in (
+                (["ps", "-aq"], ["rm", "-f", "-v"]),
+                (["network", "ls", "-q"], ["network", "rm"]),
+            ):
+                if label and (ids := _owned(kind, label)):
+                    subprocess.run(["docker", *remove, *ids], capture_output=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
+def test_reaper_ignores_sigterm_from_the_start() -> None:
+    with start_reaper(f"{OWNER_LABEL}=none") as reaper:
+        try:
+            reaper.send_signal(signal.SIGTERM)
+            with pytest.raises(subprocess.TimeoutExpired):
+                reaper.wait(1)
+        finally:
+            reaper.kill()
+
+
+def test_reaper_that_does_not_start_is_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "test_helpers.litellm_proxy.proxy._REAPER_SOURCE", "raise SystemExit(1)"
+    )
+    with pytest.raises(RuntimeError, match="reaper did not start"):
+        start_reaper(f"{OWNER_LABEL}=none")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the slot is a POSIX file lock")
+def test_machine_slot_is_held_by_one_process_until_it_dies(tmp_path: Path) -> None:
+    with _helper_process(_SLOT_SCRIPT, str(tmp_path)) as holder:
+        try:
+            assert holder.stdout is not None
+            assert select.select([holder.stdout], [], [], 30)[0], "no slot when free"
+            assert holder.stdout.readline() == "held\n"
+            assert take_slot(tmp_path, 1) is None
+            holder.kill()
+            holder.wait()
+            with machine_slot(tmp_path, 1):
+                pass
+        finally:
+            holder.kill()

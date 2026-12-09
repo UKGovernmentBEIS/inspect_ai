@@ -42,11 +42,6 @@ from inspect_ai.model._providers.anthropic import (
     AnthropicAPI,
     _content_list,
 )
-from inspect_ai.model._providers.util import (
-    is_claude_fable_5_1_model,
-    is_claude_opus_5_5_model,
-    is_claude_sonnet_5_5_model,
-)
 from inspect_ai.solver import generate, use_tools
 from inspect_ai.tool import ToolCall, ToolFunction, ToolInfo, code_execution, memory
 from inspect_ai.tool._tool_params import ToolParam, ToolParams
@@ -2848,6 +2843,17 @@ def test_anthropic_5_5_computer_use_on_bedrock(model_name: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _reads_as(api: AnthropicAPI, lines: set[str], minor: int) -> bool:
+    """Whether the model is read as a Claude 5 release of `lines` at `minor` or later."""
+    model = parse_claude_model(api.model_family())
+    return (
+        model is not None
+        and model.major == 5
+        and model.line in lines
+        and (model.minor or 0) >= minor
+    )
+
+
 @pytest.mark.parametrize(
     "model_name,expected",
     [
@@ -2875,9 +2881,12 @@ def test_anthropic_5_5_computer_use_on_bedrock(model_name: str) -> None:
         ("claude-fable-5-20260609", False),
     ],
 )
-def test_is_claude_fable_5_1_model(model_name: str, expected: bool) -> None:
+def test_anthropic_fable_or_mythos_5_1_or_later_rejects_forced_tool_choice(
+    model_name: str, expected: bool
+) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert is_claude_fable_5_1_model(api.model_family()) is expected
+    assert _reads_as(api, {"fable", "mythos"}, 1) is expected
+    assert (api.resolved_tool_choice("any") == "auto") is expected
 
 
 @pytest.mark.parametrize(
@@ -2935,14 +2944,14 @@ def test_anthropic_fable_5_2_or_later_takes_the_toolset_on_foundry(
         ("claude-opus-5-20260922", False),
     ],
 )
-def test_is_claude_opus_5_5_model(model_name: str, expected: bool) -> None:
+def test_anthropic_opus_5_5_or_later_rejects_forced_tool_choice(
+    model_name: str, expected: bool
+) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert is_claude_opus_5_5_model(api.model_family()) is expected
-    if expected:
-        # 5.5 is still a Claude 5 model for the shared gates
-        model = parse_claude_model(api.model_family())
-        assert model is not None and model.major == 5
-        assert is_claude_fable_5_1_model(api.model_family()) is False
+    assert _reads_as(api, {"opus"}, 5) is expected
+    # two of the other rows reject it as their own releases
+    rejects = expected or model_name in ("claude-sonnet-5-5", "claude-fable-5-1")
+    assert (api.resolved_tool_choice("any") == "auto") is rejects
 
 
 @pytest.mark.parametrize(
@@ -2969,14 +2978,14 @@ def test_is_claude_opus_5_5_model(model_name: str, expected: bool) -> None:
         ("claude-sonnet-5-20260629", False),
     ],
 )
-def test_is_claude_sonnet_5_5_model(model_name: str, expected: bool) -> None:
+def test_anthropic_sonnet_5_5_or_later_rejects_forced_tool_choice(
+    model_name: str, expected: bool
+) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert is_claude_sonnet_5_5_model(api.model_family()) is expected
-    if expected:
-        # 5.5 is still a Claude 5 model for the shared gates
-        model = parse_claude_model(api.model_family())
-        assert model is not None and model.major == 5
-        assert is_claude_opus_5_5_model(api.model_family()) is False
+    assert _reads_as(api, {"sonnet"}, 5) is expected
+    # Opus 5.5 rejects it as its own release
+    rejects = expected or model_name == "claude-opus-5-5"
+    assert (api.resolved_tool_choice("any") == "auto") is rejects
 
 
 @pytest.mark.parametrize(
@@ -3003,15 +3012,10 @@ def test_is_claude_sonnet_5_5_model(model_name: str, expected: bool) -> None:
 )
 def test_anthropic_reads_haiku_5_5_or_later(model_name: str, expected: bool) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    model = parse_claude_model(api.model_family())
-    assert model is not None
-    is_haiku_5_5 = (model.line, model.major) == ("haiku", 5) and (model.minor or 0) >= 5
-    assert is_haiku_5_5 is expected
-    if expected:
-        # 5.5 is still a Claude 5 model for the shared gates
-        assert model.major == 5
-        assert is_claude_sonnet_5_5_model(api.model_family()) is False
-        assert is_claude_opus_5_5_model(api.model_family()) is False
+    assert _reads_as(api, {"haiku"}, 5) is expected
+    # Haiku 5.5 takes a forced tool choice; Sonnet 5.5 is the one row that doesn't
+    rejects = model_name == "claude-sonnet-5-5"
+    assert (api.resolved_tool_choice("any") == "auto") is rejects
 
 
 @pytest.mark.parametrize(
@@ -3188,30 +3192,29 @@ def test_anthropic_claude_4_0_base_name_uses_extended_thinking(model_name: str) 
 @pytest.mark.parametrize(
     "model_name",
     [
-        "bedrock/anthropic.claude-fable-5-1",
         "vertex/claude-fable-5-1",
         "azure/claude-fable-5-1",
-        "bedrock/anthropic.claude-fable-5-2",
         "vertex/claude-fable-5-2",
         "azure/claude-fable-5-2",
-        "bedrock/anthropic.claude-opus-5-5",
         "vertex/claude-opus-5-5",
         "azure/claude-opus-5-5",
         "vertex/claude-sonnet-5-5",
         "azure/claude-sonnet-5-5",
-        "bedrock/anthropic.claude-haiku-5-5",
         "vertex/claude-haiku-5-5",
         "azure/claude-haiku-5-5",
+        # Bedrock is not assumed to offer the beta for a name the table
+        # doesn't list
         "bedrock/anthropic.claude-saga-5",
+        "bedrock/anthropic.claude-opus-4-9",
+        "bedrock/anthropic.claude-saga",
         "vertex/claude-saga-5",
         "azure/claude-saga-5",
-        "bedrock/anthropic.claude-mythos-5-2",
         "vertex/claude-mythos-5-2",
         "azure/claude-mythos-5-2",
     ],
 )
 def test_anthropic_no_binding_off_first_party(model_name: str) -> None:
-    """The thinking-binding beta is first-party only, except Sonnet 5.5 on Bedrock."""
+    """Vertex and Foundry get no thinking-binding beta, and Bedrock only for the releases AWS lists."""
     setenv_if_unset("AWS_REGION", "us-east-1")
     setenv_if_unset("AWS_ACCESS_KEY_ID", "fake")
     setenv_if_unset("AWS_SECRET_ACCESS_KEY", "fake")
@@ -3262,10 +3265,15 @@ def test_anthropic_disabled_thinking_has_no_binding_config(model_name: str) -> N
     [
         "bedrock/anthropic.claude-sonnet-5-5",
         "bedrock/global.anthropic.claude-sonnet-5-5",
+        "bedrock/anthropic.claude-opus-5-5",
+        "bedrock/anthropic.claude-haiku-5-5",
+        "bedrock/anthropic.claude-fable-5-1",
+        "bedrock/anthropic.claude-fable-5-2",
+        "bedrock/anthropic.claude-mythos-5-2",
     ],
 )
-def test_anthropic_sonnet_5_5_binding_on_bedrock(model_name: str) -> None:
-    """Bedrock offers the thinking-binding beta for Sonnet 5.5."""
+def test_anthropic_binding_on_bedrock(model_name: str) -> None:
+    """Bedrock offers the thinking-binding beta for the releases that bind."""
     setenv_if_unset("AWS_REGION", "us-east-1")
     setenv_if_unset("AWS_ACCESS_KEY_ID", "fake")
     setenv_if_unset("AWS_SECRET_ACCESS_KEY", "fake")
@@ -3639,12 +3647,21 @@ async def test_anthropic_bound_thinking_drop_reported_live(
 
 @pytest.mark.anyio
 @skip_if_no_bedrock
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "global.anthropic.claude-sonnet-5-5",
+        "us.anthropic.claude-opus-5-5",
+        "us.anthropic.claude-haiku-5-5",
+    ],
+)
 async def test_anthropic_bound_thinking_drop_reported_bedrock_live(
+    model_name: str,
     _warn_once_messages: list[str],
 ) -> None:
-    """Sonnet 5.5 on Bedrock drops a prefix-mismatched thinking block (not 400s)."""
+    """A 5.5 model on Bedrock drops a prefix-mismatched thinking block (not 400s)."""
     await _check_bound_thinking_drop(
-        "anthropic/bedrock/global.anthropic.claude-sonnet-5-5", _warn_once_messages
+        f"anthropic/bedrock/{model_name}", _warn_once_messages
     )
 
 
@@ -5553,6 +5570,69 @@ def test_anthropic_text_editor_tool_version(
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     param = api.text_editor_tool_param(_text_editor_tool())
     assert (param["type"] if param else None) == expected
+
+
+@pytest.mark.parametrize(
+    "model,thinking_first",
+    [
+        # Claude 3 has no interleaved thinking, so its thinking goes first
+        ("claude-3-7-sonnet-20250219", True),
+        ("us.anthropic.claude-3-7-sonnet-20250219-v1:0", True),
+        ("claude-3.7-sonnet", True),
+        ("claude-sonnet-4-5", False),
+        ("claude-opus-5", False),
+        ("gpt-5", False),
+        (None, False),
+    ],
+)
+async def test_anthropic_claude_3_message_replays_thinking_first(
+    model: str | None, thinking_first: bool
+) -> None:
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    message = ChatMessageAssistant(
+        content=[
+            ContentText(text="answer"),
+            ContentReasoning(reasoning="sig", summary="thought"),
+            ContentText(text="more"),
+        ],
+        model=model,
+    )
+    blocks = await assistant_message_block_params(message)
+    assert (blocks[0]["type"] == "thinking") is thinking_first
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["claude-3-7-sonnet-20250219", "us.anthropic.claude-3-7-sonnet-20250219-v1:0"],
+)
+async def test_anthropic_claude_3_message_keeps_its_first_thinking_block_first(
+    model: str,
+) -> None:
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    message = ChatMessageAssistant(
+        content=[
+            ContentReasoning(reasoning="sig", summary="thought"),
+            ContentReasoning(reasoning="", redacted=True, signature="data"),
+            ContentText(text="answer"),
+        ],
+        model=model,
+    )
+    blocks = await assistant_message_block_params(message)
+    assert [block["type"] for block in blocks] == [
+        "thinking",
+        "redacted_thinking",
+        "text",
+    ]
 
 
 @pytest.mark.parametrize(

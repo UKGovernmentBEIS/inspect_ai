@@ -3632,7 +3632,7 @@ def test_http_log_read_redirect_log_omits_url_secrets(
 
     class mapping_policy(FileMappingPolicy):
         async def map(self, request: Request, file: str) -> str:
-            return f"{redirector.url}/{file}?sig=request-secret"
+            return f"{redirector.url}/{file}?sig=request-secret&part=2"
 
         async def unmap(self, request: Request, file: str) -> str:
             return file
@@ -3646,8 +3646,12 @@ def test_http_log_read_redirect_log_omits_url_secrets(
         redirector.close()
     assert resp.status_code == 502
     assert target.requests == []
-    assert "was not followed" in caplog.text
-    assert redirector.url in caplog.text
+    # both URLs keep their parameters, with credentials redacted by name
+    shown_target = target.url.replace("http://", "http://<redacted>@")
+    assert (
+        f"HTTP redirect from {redirector.url}/{fname}?sig=<redacted>&part=2 "
+        f"to {shown_target}/{fname}?sig=<redacted>&part=2 was not followed."
+    ) in caplog.text
     assert "secret" not in caplog.text
 
 

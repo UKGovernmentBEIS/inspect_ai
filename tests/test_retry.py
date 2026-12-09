@@ -260,9 +260,15 @@ def test_eval_retry_refuses_redacted_credentials(
         eval_retry(log.location, log_dir=str(tmp_path))
     message = str(ex.value.message)
     assert "extra_headers.Authorization" in message
-    if credentials_of != "eval":
+    if credentials_of == "eval":
+        # headers and model args can be given again
+        assert "--extra-headers" in message
+    else:
         assert "base_url" in message
         assert "model_args.default_headers.X-Api-Key" in message
+        # a base URL cannot, so the refusal does not suggest it
+        assert "run the eval again" in message
+        assert "--extra-headers" not in message
     assert "X-Team" not in message and "secret" not in message
 
     # it is refused before a log is started or a sample runs
@@ -571,6 +577,42 @@ def test_eval_retry_does_not_take_credentials_from_the_task(
         ("grader", None, {"auth_token": "ARG-SECRET"}),
     ]
     assert "SECRET" not in written_text(tmp_path)
+
+
+_KEYED_BASE_URL = "https://model-test.invalid/v1?api-key=secret"
+
+
+@task
+def _task_with_its_own_model(model: Model | None = None) -> Task:
+    # the task's own code creates its model, unless the task is given one
+    return Task(
+        dataset=[Sample(input="Say hello", target="hello")],
+        solver=_fails_in_outage(),
+        model=model or get_model("mockllm/model", base_url=_KEYED_BASE_URL),
+    )
+
+
+@pytest.mark.parametrize("model_from", ["task code", "task argument"])
+def test_eval_retry_with_redacted_base_url_of_the_task_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, model_from: str
+) -> None:
+    model = (
+        get_model("mockllm/model", base_url=_KEYED_BASE_URL)
+        if model_from == "task argument"
+        else None
+    )
+    log = _log_of_outage(monkeypatch, tmp_path, _task_with_its_own_model(model))
+    assert log.eval.model_base_url == "https://model-test.invalid/v1?api-key=<redacted>"
+
+    if model_from == "task code":
+        # a retry runs the task's code again, and that creates the model
+        retried = eval_retry(log.location, log_dir=str(tmp_path))[0]
+        assert retried.status == "success"
+    else:
+        # a model passed as an argument is created from the log
+        with pytest.raises(PrerequisiteError, match="base_url"):
+            eval_retry(log.location, log_dir=str(tmp_path))
+    assert "secret" not in written_text(tmp_path)
 
 
 def test_eval_retry_with_credentials_after_recovery(

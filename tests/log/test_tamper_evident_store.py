@@ -1014,10 +1014,10 @@ def test_unsupported_setup_refused(
 def test_score_api_written_to_json(
     evalhost_env: MotoStore, tmp_path: Path, rescored: bool
 ) -> None:
-    """write_eval_log() refuses a .json file for a log that score() rescored with the store.
+    """write_eval_log() writes a store-run log to .json, rescored with the store or not.
 
-    A store-run log without that rescore writes to .json, which the checker
-    does not read, and the .eval file still has no findings.
+    The checker does not read the .json copy, and the .eval file still has no
+    findings.
     """
     log_dir = tmp_path / "logs"
     assert plain_setup(evalhost_env, log_dir, tmp_path)
@@ -1032,19 +1032,8 @@ def test_score_api_written_to_json(
             tamper_evident_store=evalhost_env.url if rescored else None,
         )
     output = tmp_path / "scored.json"
-    if rescored:
-        with pytest.raises(
-            PrerequisiteError,
-            match=re.escape(
-                "The tamper-evident store does not support this setup: "
-                "rescored_log_format "
-            ),
-        ):
-            write_eval_log(scored, str(output))
-        assert not output.exists()
-    else:
-        write_eval_log(scored, str(output))
-        assert read_eval_log(str(output)).samples
+    write_eval_log(scored, str(output))
+    assert read_eval_log(str(output)).samples
     report = tamper_check(evalhost_env, log_dir)
     assert report.findings == [], report
 

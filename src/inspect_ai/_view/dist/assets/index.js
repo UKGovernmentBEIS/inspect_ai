@@ -33795,7 +33795,7 @@ function toNumber(value) {
 * }, _.now());
 * // => Logs the number of milliseconds it took for the deferred invocation.
 */
-var now = function() {
+var now$1 = function() {
 	return root$7.Date.now();
 };
 // ../../node_modules/.pnpm/lodash-es@4.18.1/node_modules/lodash-es/debounce.js
@@ -33888,7 +33888,7 @@ function debounce$1(func, wait, options) {
 		return lastCallTime === void 0 || timeSinceLastCall >= wait || timeSinceLastCall < 0 || maxing && timeSinceLastInvoke >= maxWait;
 	}
 	function timerExpired() {
-		var time = now();
+		var time = now$1();
 		if (shouldInvoke(time)) return trailingEdge(time);
 		timerId = setTimeout(timerExpired, remainingWait(time));
 	}
@@ -33904,10 +33904,10 @@ function debounce$1(func, wait, options) {
 		lastArgs = lastCallTime = lastThis = timerId = void 0;
 	}
 	function flush() {
-		return timerId === void 0 ? result : trailingEdge(now());
+		return timerId === void 0 ? result : trailingEdge(now$1());
 	}
 	function debounced() {
-		var time = now(), isInvoking = shouldInvoke(time);
+		var time = now$1(), isInvoking = shouldInvoke(time);
 		lastArgs = arguments;
 		lastThis = this;
 		lastCallTime = time;
@@ -40966,7 +40966,7 @@ var useCollapsibleIds = (key) => {
 	]);
 };
 // ../../packages/react/src/hooks/useStatefulScrollPosition.ts
-var log$6 = createLogger("scrolling");
+var log$8 = createLogger("scrolling");
 function useStatefulScrollPosition(elementRef, elementKey, t0, t1) {
 	const $ = (0, import_compiler_runtime.c)(21);
 	const delay = t0 === void 0 ? 1e3 : t0;
@@ -40991,7 +40991,7 @@ function useStatefulScrollPosition(elementRef, elementKey, t0, t1) {
 	let t4;
 	if ($[3] !== elementKey || $[4] !== setScrollPosition) {
 		t4 = (position) => {
-			log$6.debug("Storing scroll position", elementKey, position);
+			log$8.debug("Storing scroll position", elementKey, position);
 			setScrollPosition(position);
 		};
 		$[3] = elementKey;
@@ -41038,16 +41038,16 @@ function useStatefulScrollPosition(elementRef, elementKey, t0, t1) {
 		t8 = () => {
 			const element_0 = elementRef.current;
 			if (!element_0 || !scrollable) return;
-			log$6.debug("Restore Scroll Hook", elementKey);
+			log$8.debug("Restore Scroll Hook", elementKey);
 			let pollTimer;
 			const savedPosition_0 = scrollPositionRef.current;
 			if (savedPosition_0 !== void 0) {
-				log$6.debug("Restoring scroll position", savedPosition_0);
+				log$8.debug("Restoring scroll position", savedPosition_0);
 				const tryRestoreScroll = () => {
 					if (element_0.scrollHeight > element_0.clientHeight) {
 						if (element_0.scrollTop !== savedPosition_0) {
 							element_0.scrollTop = savedPosition_0;
-							log$6.debug(`Scroll position restored to ${savedPosition_0}`);
+							log$8.debug(`Scroll position restored to ${savedPosition_0}`);
 						}
 						return true;
 					}
@@ -41057,7 +41057,7 @@ function useStatefulScrollPosition(elementRef, elementKey, t0, t1) {
 					let attempts = 0;
 					const pollForRender = () => {
 						if (tryRestoreScroll() || attempts >= 20) {
-							if (attempts >= 20) log$6.debug("Failed to restore scroll after 20 attempts");
+							if (attempts >= 20) log$8.debug("Failed to restore scroll after 20 attempts");
 							return;
 						}
 						attempts = attempts + 1;
@@ -57235,12 +57235,270 @@ var AppDatabase = class extends Dexie {
 */ var deleteLegacyDatabases = () => {
 	Promise.resolve().then(() => indexedDB.databases()).then((databases) => Promise.all(databases.map((info) => info.name).filter((name) => !!name?.startsWith(`${DB_NAME}_`)).map((name) => Dexie.delete(name).catch(() => {})))).catch(() => {});
 };
-// src/client/database/service.ts
-var log$5 = createLogger("OpenDatabase");
-var newRow$1 = (handle) => ({
+// src/client/database/records.ts
+var newRecord = (handle, now) => toLogRecord({
 	...handle,
 	depth: "listed"
+}, void 0, now);
+/** The rows a listing rewrites: new files get listed-depth rows, and known
+*  files only the rows whose identity moved (a complete listing names every
+*  file, most of them unchanged, and each row carries its header). */ var listedRecords = (handles, stored, now) => handles.flatMap((handle) => {
+	const existing = stored.get(handle.name);
+	if (!existing) return [newRecord(handle, now)];
+	const next = withListingIdentity(existing, handle);
+	return next === existing ? [] : [{
+		...next,
+		cached_at: now
+	}];
 });
+/** Per-file row patches merged over the stored rows, creating listed-depth
+*  rows for unknown files (e.g. single-file mode). Depth ratchets, never
+*  lowers. */ var mergedRecords = (patches, stored, now) => Object.entries(patches).map(([file, patch]) => {
+	const current = stored.get(file);
+	const base = current ?? newRecord({ name: file }, now);
+	return {
+		...base,
+		...patch,
+		depth: maxDepth(base.depth, patch.depth ?? base.depth),
+		file_path: file,
+		id: current?.id,
+		cached_at: now
+	};
+});
+var mapValues = (record, map) => Object.fromEntries(Object.entries(record).map(([key, value]) => [key, map(value)]));
+var previewPatches = (previews) => mapValues(previews, previewTier);
+var detailPatches = (details) => mapValues(details, ({ patch }) => patch);
+/** A row back at listed depth: identity kept, content dropped. */ var resetRecord = (record, now) => toLogRecord({
+	name: record.file_path,
+	task: record.task,
+	task_id: record.task_id,
+	mtime: record.mtime,
+	depth: "listed"
+}, record.id, now);
+var summaryRecords = (filePath, { summaries }, now) => summaries.map(({ summary, derived }) => ({
+	file_path: filePath,
+	id: summary.id,
+	epoch: summary.epoch,
+	summary,
+	derived,
+	cached_at: now
+}));
+/** Listing order: newest mtime first, or insertion order where a row has no
+*  mtime. Note: != null (not !==) catches both null and undefined. */ var byListingOrder = (a, b) => {
+	if (a.mtime != null && b.mtime != null) return b.mtime - a.mtime;
+	if (a.id != null && b.id != null) return a.id - b.id;
+	return 0;
+};
+var isCompleted = (record) => record !== void 0 && record.summary.completed !== false;
+// src/client/database/memory.ts
+var log$7 = createLogger("MemoryDatabase");
+var Commit = class {
+	changed = /* @__PURE__ */ new Set();
+	undo = [];
+	set(rows, key, value, table) {
+		const before = rows.get(key);
+		if (value === void 0) {
+			if (!rows.delete(key)) return;
+		} else rows.set(key, value);
+		this.undo.push(() => {
+			if (before === void 0) rows.delete(key);
+			else rows.set(key, before);
+		});
+		if (table) this.changed.add(table);
+	}
+	rollback() {
+		this.undo.reverse().forEach((undo) => undo());
+	}
+};
+var now = () => (/* @__PURE__ */ new Date()).toISOString();
+var compareText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+/**
+* The same database as the IndexedDB one, held in this page's memory. Reads
+* return the stored records themselves, not copies: nothing may change a
+* record in place.
+*/ var MemoryDatabase = class {
+	logs = /* @__PURE__ */ new Map();
+	summaries = /* @__PURE__ */ new Map();
+	scopes = /* @__PURE__ */ new Map();
+	listeners = {
+		logs: /* @__PURE__ */ new Set(),
+		sample_summaries: /* @__PURE__ */ new Set()
+	};
+	nextId = 1;
+	close() {}
+	onLogRowsChanged(listener) {
+		return this.onTableChanged("logs", listener);
+	}
+	onSampleSummariesChanged(listener) {
+		return this.onTableChanged("sample_summaries", listener);
+	}
+	onTableChanged(table, listener) {
+		this.listeners[table].add(listener);
+		return () => this.listeners[table].delete(listener);
+	}
+	write(change) {
+		return new Promise((resolve) => {
+			const commit = new Commit();
+			try {
+				change(commit);
+			} catch (error) {
+				commit.rollback();
+				throw error;
+			}
+			resolve();
+			for (const table of commit.changed) this.listeners[table].forEach((listener) => {
+				try {
+					listener();
+				} catch (error) {
+					log$7.error(`A ${table} change listener failed:`, error);
+				}
+			});
+		});
+	}
+	writeLogs(handles) {
+		return this.write((commit) => this.list(commit, handles));
+	}
+	list(commit, handles) {
+		this.putLogs(commit, listedRecords(handles, this.logs, now()));
+	}
+	putLogs(commit, records) {
+		for (const record of records) {
+			if (record.id !== void 0) {
+				commit.set(this.logs, record.file_path, record, "logs");
+				continue;
+			}
+			if (this.logs.has(record.file_path)) throw new Error(`A row for ${record.file_path} is already stored`);
+			const stored = {
+				...record,
+				id: this.nextId++
+			};
+			commit.set(this.logs, record.file_path, stored, "logs");
+		}
+	}
+	pathsUnder(rows, dir) {
+		const prefix = scopePrefix(dir);
+		return [...rows.keys()].filter((path) => path.startsWith(prefix)).sort(compareText);
+	}
+	readLogs(scope) {
+		const records = this.pathsUnder(this.logs, scope.prefix).flatMap((path) => this.logs.get(path) ?? []);
+		return Promise.resolve(records.sort(byListingOrder).map(fromLogRecord));
+	}
+	readLogRow(filePath) {
+		const record = this.logs.get(filePath);
+		return Promise.resolve(record ? fromLogRecord(record) : null);
+	}
+	readLogRows(filePaths) {
+		const result = {};
+		for (const filePath of filePaths) {
+			const record = this.logs.get(filePath);
+			if (record) result[filePath] = fromLogRecord(record);
+		}
+		return Promise.resolve(result);
+	}
+	merge(commit, patches) {
+		this.putLogs(commit, mergedRecords(patches, this.logs, now()));
+	}
+	writeLogPreviews(previews) {
+		return this.write((commit) => this.merge(commit, previewPatches(previews)));
+	}
+	writeLogDetails(details) {
+		return this.write((commit) => {
+			this.merge(commit, detailPatches(details));
+			for (const [filePath, prepared] of Object.entries(details)) {
+				const records = summaryRecords(filePath, prepared, now());
+				commit.set(this.summaries, filePath, records.length > 0 ? records : void 0, "sample_summaries");
+			}
+		});
+	}
+	readSampleSummaries(scope) {
+		const files = "file" in scope ? [scope.file] : this.pathsUnder(this.summaries, scope.prefix);
+		return Promise.resolve(files.flatMap((file) => this.summaries.get(file) ?? []));
+	}
+	hasCompletedSampleSummary(filePath, id, epoch) {
+		const text = String(id);
+		return Promise.resolve((this.summaries.get(filePath) ?? []).some((record) => record.epoch === epoch && String(record.id) === text && isCompleted(record)));
+	}
+	resetDepth(filePaths) {
+		return this.write((commit) => this.reset(commit, filePaths));
+	}
+	reset(commit, filePaths) {
+		const time = now();
+		for (const filePath of filePaths) {
+			const record = this.logs.get(filePath);
+			if (record) this.putLogs(commit, [resetRecord(record, time)]);
+			commit.set(this.summaries, filePath, void 0, "sample_summaries");
+		}
+	}
+	applyListing(scope, update) {
+		return this.write((commit) => {
+			update.deleted.forEach((filePath) => this.clear(commit, filePath));
+			this.reset(commit, update.invalidated);
+			if (update.listing) {
+				this.list(commit, update.listing);
+				this.markSynced(commit, scope.prefix);
+			}
+		});
+	}
+	clearCacheForFile(filePath) {
+		return this.write((commit) => this.clear(commit, filePath));
+	}
+	clear(commit, filePath) {
+		commit.set(this.logs, filePath, void 0, "logs");
+		commit.set(this.summaries, filePath, void 0, "sample_summaries");
+	}
+	clearAllData() {
+		return this.write((commit) => {
+			[...this.logs.keys()].forEach((path) => this.clear(commit, path));
+			[...this.summaries.keys()].forEach((path) => this.clear(commit, path));
+			[...this.scopes.keys()].forEach((key) => commit.set(this.scopes, key, void 0));
+		});
+	}
+	clearScope(scope) {
+		return this.write((commit) => {
+			const { prefix } = scope;
+			this.pathsUnder(this.logs, prefix).forEach((path) => this.clear(commit, path));
+			this.pathsUnder(this.summaries, prefix).forEach((path) => this.clear(commit, path));
+			this.pathsUnder(this.scopes, prefix).forEach((key) => commit.set(this.scopes, key, void 0));
+		});
+	}
+	touchSyncScope(prefix) {
+		return this.write((commit) => {
+			const key = scopePrefix(prefix);
+			commit.set(this.scopes, key, {
+				...this.scopes.get(key),
+				prefix: key,
+				last_accessed: now()
+			});
+		});
+	}
+	getSyncScope(prefix) {
+		return Promise.resolve(this.scopes.get(scopePrefix(prefix)));
+	}
+	markScopeSynced(prefix) {
+		return this.write((commit) => this.markSynced(commit, prefix));
+	}
+	markSynced(commit, prefix) {
+		const key = scopePrefix(prefix);
+		const time = now();
+		commit.set(this.scopes, key, {
+			prefix: key,
+			last_accessed: this.scopes.get(key)?.last_accessed ?? time,
+			last_synced: time
+		});
+	}
+	getCacheStats(scope) {
+		const depths = this.pathsUnder(this.logs, scope.prefix).map((path) => this.logs.get(path)?.depth);
+		const detailed = depths.filter((depth) => depth === "detailed").length;
+		return Promise.resolve({
+			logFiles: depths.length,
+			logSummaries: detailed + depths.filter((depth) => depth === "previewed").length,
+			logHeaders: detailed,
+			sampleSummaries: this.pathsUnder(this.summaries, scope.prefix).reduce((count, path) => count + (this.summaries.get(path)?.length ?? 0), 0)
+		});
+	}
+};
+// src/client/database/service.ts
+var log$6 = createLogger("OpenDatabase");
 /** IndexedDB distinguishes numeric and string keys, while sample identity
 *  compares their string forms. Probe both equivalent key forms. */ var sampleIdsForLookup = (id) => {
 	const text = String(id);
@@ -57248,30 +57506,30 @@ var newRow$1 = (handle) => ({
 	const numeric = Number(id);
 	return !Number.isNaN(numeric) && String(numeric) === id ? [id, numeric] : [id];
 };
+var byPath = (records) => new Map(records.map((record) => [record.file_path, record]));
 /**
-* The read/write surface over the (single, per-origin) database. Constructed
-* only with a live connection — obtaining one proves an open succeeded, so
-* consumers holding an `OpenDatabase` never need an "is it open?" check
-* (sessions without persistence hold `null` instead; see #518 for the bug
-* class this shape rules out).
-*/ var OpenDatabase = class OpenDatabase {
+* The read/write surface over the (single, per-origin) IndexedDB database.
+* Constructed only with a live connection — obtaining one proves an open
+* succeeded, so consumers holding an `OpenDatabase` never need an "is it
+* open?" check (see #518 for the bug class this shape rules out).
+*/ var IndexedDatabase = class IndexedDatabase {
 	db;
 	constructor(db) {
 		this.db = db;
 	}
 	/** Open the (unified) database and wrap the live connection. */ static async open() {
 		if (await AppDatabase.checkVersionMismatch()) {
-			log$5.info("Recreating database due to version mismatch");
+			log$6.info("Recreating database due to version mismatch");
 			await Dexie.delete(DB_NAME);
 		}
 		const db = new AppDatabase();
 		try {
 			await db.open();
-			log$5.debug("Successfully opened database");
+			log$6.debug("Successfully opened database");
 			deleteLegacyDatabases();
-			return new OpenDatabase(db);
+			return new IndexedDatabase(db);
 		} catch (error) {
-			log$5.error("Failed to open database:", error);
+			log$6.error("Failed to open database:", error);
 			throw error;
 		}
 	}
@@ -57306,20 +57564,10 @@ var newRow$1 = (handle) => ({
 	*/ async writeLogs(handles) {
 		const db = this.db;
 		const now = (/* @__PURE__ */ new Date()).toISOString();
-		log$5.debug(`Upserting ${handles.length} log rows (identity tier)`);
+		log$6.debug(`Upserting ${handles.length} log rows (identity tier)`);
 		await db.transaction("rw", db.logs, async () => {
 			const existingRecords = await db.logs.where("file_path").anyOf(handles.map((handle) => handle.name)).toArray();
-			const existingByPath = new Map(existingRecords.map((record) => [record.file_path, record]));
-			const records = handles.flatMap((handle) => {
-				const existing = existingByPath.get(handle.name);
-				if (!existing) return [toLogRecord(newRow$1(handle), void 0, now)];
-				const next = withListingIdentity(existing, handle);
-				return next === existing ? [] : [{
-					...next,
-					cached_at: now
-				}];
-			});
-			await this.putLogRecords(records);
+			await this.putLogRecords(listedRecords(handles, byPath(existingRecords), now));
 		});
 	}
 	async putLogRecords(records) {
@@ -57328,15 +57576,11 @@ var newRow$1 = (handle) => ({
 	async readLogs(scope) {
 		try {
 			const records = await this.db.logs.where("file_path").startsWith(scopePrefix(scope.prefix)).toArray();
-			records.sort((a, b) => {
-				if (a.mtime != null && b.mtime != null) return b.mtime - a.mtime;
-				if (a.id != null && b.id != null) return a.id - b.id;
-				return 0;
-			});
-			log$5.debug(`Retrieved ${records.length} log rows`);
+			records.sort(byListingOrder);
+			log$6.debug(`Retrieved ${records.length} log rows`);
 			return records.map(fromLogRecord);
 		} catch (error) {
-			log$5.error("Error retrieving log rows:", error);
+			log$6.error("Error retrieving log rows:", error);
 			return null;
 		}
 	}
@@ -57345,7 +57589,7 @@ var newRow$1 = (handle) => ({
 			const record = await this.db.logs.where("file_path").equals(filePath).first();
 			return record ? fromLogRecord(record) : null;
 		} catch (error) {
-			log$5.error(`Error retrieving log row for ${filePath}:`, error);
+			log$6.error(`Error retrieving log row for ${filePath}:`, error);
 			return null;
 		}
 	}
@@ -57356,39 +57600,24 @@ var newRow$1 = (handle) => ({
 			for (const record of records) result[record.file_path] = fromLogRecord(record);
 			return result;
 		} catch (error) {
-			log$5.error("Error retrieving log rows:", error);
+			log$6.error("Error retrieving log rows:", error);
 			return {};
 		}
 	}
-	/** Merge a set of per-file row patches, creating listed-depth rows for
-	*  unknown files (e.g. single-file mode). Depth ratchets, never lowers.
-	*  The read and put share a transaction so a concurrent write to the same
-	*  rows can't land in between and be overwritten by the stale read. */ async mergeRows(patches) {
+	/** Merge a set of per-file row patches (see `mergedRecords`). The read and
+	*  put share a transaction so a concurrent write to the same rows can't
+	*  land in between and be overwritten by the stale read. */ async mergeRows(patches) {
 		const db = this.db;
 		const now = (/* @__PURE__ */ new Date()).toISOString();
 		const files = Object.keys(patches);
 		await db.transaction("rw", db.logs, async () => {
 			const existing = await db.logs.where("file_path").anyOf(files).toArray();
-			const byPath = new Map(existing.map((record) => [record.file_path, record]));
-			const records = files.map((file) => {
-				const patch = patches[file] ?? {};
-				const current = byPath.get(file);
-				const base = current ?? toLogRecord(newRow$1({ name: file }), void 0, now);
-				return {
-					...base,
-					...patch,
-					depth: maxDepth(base.depth, patch.depth ?? base.depth),
-					file_path: file,
-					id: current?.id,
-					cached_at: now
-				};
-			});
-			await this.putLogRecords(records);
+			await this.putLogRecords(mergedRecords(patches, byPath(existing), now));
 		});
 	}
 	async writeLogPreviews(previews) {
-		log$5.debug(`Upserting ${Object.keys(previews).length} log rows (previewed tier)`);
-		await this.mergeRows(Object.fromEntries(Object.entries(previews).map(([file, preview]) => [file, previewTier(preview)])));
+		log$6.debug(`Upserting ${Object.keys(previews).length} log rows (previewed tier)`);
+		await this.mergeRows(previewPatches(previews));
 	}
 	/**
 	* Ingest prepared details payloads (`prepareLogDetails` — the seam
@@ -57400,19 +57629,12 @@ var newRow$1 = (handle) => ({
 		const db = this.db;
 		const now = (/* @__PURE__ */ new Date()).toISOString();
 		const entries = Object.entries(details);
-		log$5.debug(`Ingesting ${entries.length} log details (split)`);
+		log$6.debug(`Ingesting ${entries.length} log details (split)`);
 		await db.transaction("rw", db.logs, db.sample_summaries, async () => {
-			await this.mergeRows(Object.fromEntries(entries.map(([file, { patch }]) => [file, patch])));
+			await this.mergeRows(detailPatches(details));
 			const files = entries.map(([filePath]) => filePath);
 			await db.sample_summaries.where("file_path").anyOf(files).delete();
-			const records = entries.flatMap(([filePath, { summaries }]) => summaries.map(({ summary, derived }) => ({
-				file_path: filePath,
-				id: summary.id,
-				epoch: summary.epoch,
-				summary,
-				derived,
-				cached_at: now
-			})));
+			const records = entries.flatMap(([filePath, prepared]) => summaryRecords(filePath, prepared, now));
 			if (records.length > 0) await db.sample_summaries.bulkPut(records);
 		});
 	}
@@ -57427,7 +57649,7 @@ var newRow$1 = (handle) => ({
 			sampleId,
 			epoch
 		]);
-		return (await db.sample_summaries.bulkGet(keys)).some((record) => record !== void 0 && record.summary.completed !== false);
+		return (await db.sample_summaries.bulkGet(keys)).some(isCompleted);
 	}
 	/**
 	* mtime invalidation: the row keeps its identity but drops content back
@@ -57437,12 +57659,7 @@ var newRow$1 = (handle) => ({
 		const now = (/* @__PURE__ */ new Date()).toISOString();
 		await db.transaction("rw", db.logs, db.sample_summaries, async () => {
 			const records = await db.logs.where("file_path").anyOf(filePaths).toArray();
-			await this.putLogRecords(records.map((record) => toLogRecord(newRow$1({
-				name: record.file_path,
-				task: record.task,
-				task_id: record.task_id,
-				mtime: record.mtime
-			}), record.id, now)));
+			await this.putLogRecords(records.map((record) => resetRecord(record, now)));
 			await db.sample_summaries.where("file_path").anyOf(filePaths).delete();
 		});
 	}
@@ -57468,7 +57685,7 @@ var newRow$1 = (handle) => ({
 	}
 	/** Remove a deleted file's row and its sample summaries. */ async clearCacheForFile(filePath) {
 		const db = this.db;
-		log$5.debug(`Clearing cache for file: ${filePath}`);
+		log$6.debug(`Clearing cache for file: ${filePath}`);
 		await db.transaction("rw", [db.logs, db.sample_summaries], () => Promise.all([db.logs.where("file_path").equals(filePath).delete(), db.sample_summaries.where("file_path").equals(filePath).delete()]));
 	}
 	/**
@@ -57477,7 +57694,7 @@ var newRow$1 = (handle) => ({
 	* scope's namespace (see `serveFromRowList` in logsContent).
 	*/ async clearAllData() {
 		const db = this.db;
-		log$5.debug("Clearing all cached data");
+		log$6.debug("Clearing all cached data");
 		await db.transaction("rw", [
 			db.logs,
 			db.sample_summaries,
@@ -57494,7 +57711,7 @@ var newRow$1 = (handle) => ({
 	*/ async clearScope(scope) {
 		const db = this.db;
 		const prefix = scopePrefix(scope.prefix);
-		log$5.debug(`Clearing caches under: ${prefix}`);
+		log$6.debug(`Clearing caches under: ${prefix}`);
 		await db.transaction("rw", [
 			db.logs,
 			db.sample_summaries,
@@ -57554,6 +57771,10 @@ var newRow$1 = (handle) => ({
 		};
 	}
 };
+var OpenDatabase = {
+	open: () => IndexedDatabase.open(),
+	/** A database that lives in this page's memory and is gone with it. */ openInMemory: () => new MemoryDatabase()
+};
 // src/log_data/databaseListings.ts
 var databaseLogsListingKeyRoot = [
 	"log_data",
@@ -57569,6 +57790,7 @@ var databaseLogsListingKey = (universe, accessorsKey, filter, orderBy, paginatio
 	pagination ?? null
 ];
 /** Every samples listing, for any log dir. */ var samplesListingKeyRoot = ["log_data", "samples"];
+/** Every log's own entry, for any log dir. */ var logEntryKeyRoot = ["log_data", "log"];
 /** The universe slot of a {@link databaseLogsListingKey} — for same-universe
 *  checks (placeholders) without hard-coding the key shape at call sites. */ var listingKeyUniverse = (queryKey) => queryKey[databaseLogsListingKeyRoot.length];
 /**
@@ -57619,6 +57841,26 @@ var sampleListings = listingRefetcher(samplesListingKeyRoot);
 /** The rows the sample lists read have changed. */ var sampleRowsChanged = () => {
 	sampleListings.changed();
 };
+var namesFile = (scope) => typeof scope === "object" && scope !== null && "file" in scope && typeof scope.file === "string";
+var shownLog = (queryKey) => {
+	if (!Array.isArray(queryKey)) return;
+	const [root, kind, , subject] = queryKey;
+	if (root !== "log_data") return;
+	if (kind === logEntryKeyRoot[1]) return typeof subject === "string" ? subject : void 0;
+	if (kind === samplesListingKeyRoot[1]) return namesFile(subject) ? subject.file : void 0;
+};
+/**
+* Call `forget` with a log once the query cache has dropped the last entry
+* that showed it. Returns the unsubscribe. Garbage collection never drops
+* an entry on screen, so it never forgets a log in view.
+*/ var onLogLeftCache = (forget) => {
+	const cache = queryClient.getQueryCache();
+	return cache.subscribe((event) => {
+		if (event.type !== "removed") return;
+		const logFile = shownLog(event.query.queryKey);
+		if (logFile !== void 0 && !cache.getAll().some((query) => shownLog(query.queryKey) === logFile)) forget(logFile);
+	});
+};
 /** The database is readable: retry the mounted log lists whose read failed. */ var logRowsReadable = () => {
 	if (queryClient.getQueryCache().findAll({
 		queryKey: databaseLogsListingKeyRoot,
@@ -57627,18 +57869,25 @@ var sampleListings = listingRefetcher(samplesListingKeyRoot);
 	}).length > 0) logListings.changed();
 };
 // src/log_data/databaseInstance.ts
+var log$5 = createLogger("databaseInstance");
 var current$1 = null;
 var opening = null;
 /**
 * Open the app database once and share the handle; concurrent callers
 * coalesce onto the in-flight open, and a failed open clears it so the next
 * acquisition retries (activation relies on this — see `engineReady`).
-*/ async function acquireDatabase() {
+* The first acquisition decides where the session's database lives.
+*/ async function acquireDatabase({ inMemory } = { inMemory: false }) {
 	if (current$1) return current$1;
-	opening ??= OpenDatabase.open().then((db) => {
+	opening ??= (inMemory ? Promise.resolve(OpenDatabase.openInMemory()) : OpenDatabase.open()).then((db) => {
 		current$1 = db;
 		opening = null;
-		db.onLogRowsChanged(logRowsChanged), db.onSampleSummariesChanged(sampleRowsChanged);
+		const stops = [db.onLogRowsChanged(logRowsChanged), db.onSampleSummariesChanged(sampleRowsChanged)];
+		if (inMemory) stops.push(onLogLeftCache((logFile) => {
+			db.clearCacheForFile(logFile).catch((error) => {
+				log$5.error(`Failed to forget ${logFile}:`, error);
+			});
+		}));
 		return db;
 	}, (error) => {
 		opening = null;
@@ -57646,11 +57895,7 @@ var opening = null;
 	});
 	return opening;
 }
-/**
-* The shared open handle, or null when this session has none — before the
-* first successful open, and forever in single-file sessions (which never
-* open one; their reads miss and writes stay cache-only).
-*/ var currentDatabase = () => current$1;
+/** The shared open handle, or null before the first successful open. */ var currentDatabase = () => current$1;
 // src/log_data/listingSync.ts
 /**
 * Directory discovery: list the log dir, diff it against the engine's known
@@ -57789,7 +58034,7 @@ var readSamplesListing = async (params) => {
 * Non-React snapshot of a file's settled summaries (no pending merge) — for
 * the running-sample tick/finalize decisions. `logFile` must be the listed
 * name. Reads the store; falls back to the observed file-scope cache entry
-* in db-less sessions.
+* before the database has opened.
 */ var readSettledSummaries = async (logDir, logFile) => {
 	const scope = { file: logFile };
 	const db = currentDatabase();
@@ -57811,8 +58056,8 @@ var readSamplesListing = async (params) => {
 * log view's running→complete handoff atomic: the status flip (header push)
 * and the settled rows land in the same update, so a sample that existed
 * only in the pending buffer never vanishes while an invalidation refetch is
-* in flight. In db-less sessions this push is the only source of settled
-* rows.
+* in flight. Before the database has opened this push is the only source of
+* settled rows.
 *
 * `rows` replaces the entry outright — it must be every row for the file,
 * not a delta; use `mergeSampleSummaries` for partial/incremental updates.
@@ -57853,8 +58098,7 @@ var logsKey = (logDir) => [
 	logDir
 ];
 var logKey = (logDir, name) => [
-	"log_data",
-	"log",
+	...logEntryKeyRoot,
 	logDir,
 	name
 ];
@@ -57922,11 +58166,7 @@ var mergePreviews = (logDir, previews) => {
 };
 var clearCache = (logDir) => {
 	putLogs(logDir, EMPTY_LOGS);
-	queryClient.removeQueries({ queryKey: [
-		"log_data",
-		"log",
-		logDir
-	] });
+	queryClient.removeQueries({ queryKey: [...logEntryKeyRoot, logDir] });
 	removeSamplesListings(logDir);
 };
 /**
@@ -57958,8 +58198,7 @@ var clearCache = (logDir) => {
 *   replicated rows and is the row source.
 * - null: the row list above is the row source. This serves the
 *   out-of-namespace degrade (listing persistence skipped — see
-*   `serveFromRowList`) and db-less sessions (the database failed to open;
-*   single-file mode renders no log list at all).
+*   `serveFromRowList`) and a list mounted before the database has opened.
 */ var logsListingDatabase = (logDir) => isCacheOnlyListingScope(logDir) ? null : currentDatabase();
 var misnamedHandle = (logDir, handles) => {
 	const prefix = scopePrefix(logDir);
@@ -58133,9 +58372,9 @@ var useLogs = (logDir) => {
 	return getLogRows(logDir).find((row) => row.name.endsWith(logFile))?.name ?? logFile;
 };
 // src/log_data/replicationControl.ts
-var openLogDirDatabase = async (logDir) => {
+var openLogDirDatabase = async (logDir, inMemory) => {
 	try {
-		const database = await acquireDatabase();
+		const database = await acquireDatabase({ inMemory });
 		await database.touchSyncScope(logDir);
 		return database;
 	} catch (e) {
@@ -58147,16 +58386,7 @@ var startEngine = async (config, seq) => {
 	const { api, logDir } = config;
 	fetchEngine.stop();
 	const epoch = fetchEngine.epoch();
-	if (config.singleFileMode) {
-		await fetchEngine.start({
-			api,
-			database: null,
-			sink: createLogsContentSink(null, logDir),
-			logDir
-		});
-		return;
-	}
-	const opened = await openLogDirDatabase(logDir);
+	const opened = await openLogDirDatabase(logDir, config.singleFileMode);
 	if (fetchEngine.epoch() !== epoch) {
 		const current = activation;
 		if (current && current.seq > seq && current.config.logDir === logDir) return current.promise;
@@ -58165,7 +58395,7 @@ var startEngine = async (config, seq) => {
 	if (!opened) throw new Error("Database service not available");
 	await fetchEngine.start({
 		api,
-		database: opened,
+		database: config.singleFileMode ? null : opened,
 		sink: createLogsContentSink(opened, logDir),
 		logDir
 	});
@@ -85164,12 +85394,12 @@ function convertServerSpan(server, lookup) {
 			return;
 		}
 		const items = next?.branchedFrom ? node.content.slice(0, forkIndex(node, next.branchedFrom) + 1) : node.content;
-		for (const item of items) content.push(item.type === "event" ? new TimelineEvent(stripSuffix(item.event, `:${node.id}`, node.id)) : item);
+		for (const item of items.flatMap(unwrapUtilityRequest)) content.push(item.type === "event" ? new TimelineEvent(stripSuffix(item.event, `:${node.id}`, node.id)) : item);
 	});
 	const events = content.flatMap((c) => c.type === "event" ? [c.event] : []);
-	if (events.length === content.length) return buildTimeline(events);
+	if (events.length === content.length) return wrapUtilityRequests(buildTimeline(events));
 	const host = path[0];
-	return {
+	return wrapUtilityRequests({
 		name: host.name,
 		description: "",
 		root: new TimelineSpan({
@@ -85178,7 +85408,7 @@ function convertServerSpan(server, lookup) {
 			spanType: host.spanType,
 			content: rebuildEventRuns(content)
 		})
-	};
+	});
 }
 function rebuildEventRuns(content) {
 	const result = [];
@@ -85737,10 +85967,72 @@ function eventToNode(event) {
 */ function isAgentTurn(origin) {
 	return origin === "agent";
 }
-/**
-* An agent turn by its recorded origin, or a call that records none.
-*/ function mayBeTurn(event) {
+/** An agent turn by its recorded origin, or a call that records none. */ function mayBeTurn(event) {
 	return event.origin == null || isAgentTurn(event.origin);
+}
+/**
+* Whether a model call used a tool: a tool call, or a provider-side tool
+* use (web search, code execution, remote MCP) recorded in its content, in
+* any of its choices.
+*/ function acts(event) {
+	return event.output.choices.some(({ message }) => {
+		if ((message.tool_calls?.length ?? 0) > 0) return true;
+		const content = message.content;
+		return Array.isArray(content) && content.some((part) => part.type === "tool_use");
+	});
+}
+/**
+* A timeline with each agent turn recorded with `utility` set that used no
+* tool shown as a utility span, for display.
+*
+* A bridged agent classifies a request as utility (a summary, a title). The
+* classification comes from the request, which the sandbox can shape, so a
+* call that acts is not hidden by it, and a span whose every model call
+* would be hidden keeps its last. Neither timeline builder reads the
+* classification, since scans and replay read Python's tree, so this also
+* applies to the timelines a log stores.
+*/ function wrapUtilityRequests(timeline) {
+	return {
+		...timeline,
+		root: wrapUtilityRequestsIn(timeline.root)
+	};
+}
+/**
+* The call a wrapUtilityRequests wrapper holds, so a timeline rebuilt from
+* shown content (spliceToTimeline) sees the events the builder saw. The
+* wrapper is known by its shape, which copies of the span keep: its id is
+* made from its one call, which was recorded in another span.
+*/ function unwrapUtilityRequest(item) {
+	if (item.type !== "span" || !item.utility || item.content.length !== 1) return [item];
+	const [wrapped] = item.content;
+	return wrapped?.type === "event" && wrapped.event.event === "model" && wrapped.event.utility === true && wrapped.event.uuid != null && wrapped.event.span_id !== item.id && item.id === `utility-request-${wrapped.event.uuid}` ? [wrapped] : [item];
+}
+function wrapUtilityRequestsIn(span) {
+	if (span.utility) return span;
+	const hides = (item) => item.type === "event" && item.event.event === "model" && item.event.utility === true && !acts(item.event);
+	const calls = span.content.flatMap((item, index) => item.type === "event" && item.event.event === "model" ? [index] : []);
+	const kept = calls.every((index) => {
+		const item = span.content[index];
+		return item !== void 0 && hides(item);
+	}) ? calls.at(-1) : void 0;
+	const content = span.content.map((item, index) => {
+		if (item.type === "span") return wrapUtilityRequestsIn(item);
+		if (!hides(item) || index === kept) return item;
+		return createTimelineSpan(`utility-request-${item.event.uuid ?? `${span.id}-${index}`}`, "utility", "agent", [item], true);
+	});
+	return new TimelineSpan({
+		id: span.id,
+		name: span.name,
+		spanType: span.spanType,
+		content,
+		branches: span.branches.map(wrapUtilityRequestsIn),
+		branchedFrom: span.branchedFrom,
+		description: span.description,
+		utility: span.utility,
+		toolInvoked: span.toolInvoked,
+		agentResult: span.agentResult,
+		outline: span.outline
+	});
 }
 function isWarmupCall(event) {
 	if (event.config.max_tokens == null || event.config.max_tokens > 1) return false;
@@ -85950,9 +86242,9 @@ function buildTimeline(events) {
 		}
 		if (agentNode) {
 			agentNode.name = "main";
+			extractAgentResults(agentNode);
 			wrapUtilityEvents(agentNode);
 			classifyUtilityAgents(agentNode);
-			extractAgentResults(agentNode);
 			if (initSpanObj) agentNode.content = [initSpanObj, ...agentNode.content];
 			if (scoringSpan) agentNode.content.push(scoringSpan);
 			root = agentNode;
@@ -85970,9 +86262,9 @@ function buildTimeline(events) {
 	} else {
 		const agentRoot = buildAgentFromTree(tree);
 		if (agentRoot) {
+			extractAgentResults(agentRoot);
 			wrapUtilityEvents(agentRoot);
 			classifyUtilityAgents(agentRoot);
-			extractAgentResults(agentRoot);
 			root = agentRoot;
 		} else root = new TimelineSpan({
 			id: "root",
@@ -91487,7 +91779,7 @@ function useTimelineConfig(t0) {
 	} : tl);
 }
 function useTimelinesArray(events, serverTimelines, options) {
-	const $ = (0, import_compiler_runtime.c)(15);
+	const $ = (0, import_compiler_runtime.c)(17);
 	const showEmptyBranches = options?.showEmptyBranches ?? false;
 	let t0;
 	if ($[0] !== events) {
@@ -91520,15 +91812,21 @@ function useTimelinesArray(events, serverTimelines, options) {
 		$[10] = withOrphans;
 		$[11] = t3;
 	} else t3 = $[11];
-	const resolved = t3;
 	let t4;
-	if ($[12] !== resolved || $[13] !== showEmptyBranches) {
-		t4 = showEmptyBranches ? resolved : resolved.map(filterEmptyBranches);
-		$[12] = resolved;
-		$[13] = showEmptyBranches;
-		$[14] = t4;
-	} else t4 = $[14];
-	return t4;
+	if ($[12] !== t3) {
+		t4 = t3.map(wrapUtilityRequests);
+		$[12] = t3;
+		$[13] = t4;
+	} else t4 = $[13];
+	const resolved = t4;
+	let t5;
+	if ($[14] !== resolved || $[15] !== showEmptyBranches) {
+		t5 = showEmptyBranches ? resolved : resolved.map(filterEmptyBranches);
+		$[14] = resolved;
+		$[15] = showEmptyBranches;
+		$[16] = t5;
+	} else t5 = $[16];
+	return t5;
 }
 // ../../packages/inspect-components/src/transcript/timeline/hooks/useTranscriptTimeline.ts
 /**

@@ -28,6 +28,7 @@ from inspect_ai.event._timeline import (
     TimelineSpan,
     _call_failed,
     _timeline_build,
+    is_utility_wrapper,
 )
 from inspect_ai.event._tool import ToolEvent
 from inspect_ai.model._chat_message import (
@@ -179,7 +180,7 @@ def steps_from_events(
             "steps_from_events requires an Inspect log written by inspect_ai "
             "0.3.100 or later. Replay this transcript from its messages instead."
         )
-    conversations = _timeline_conversations(timeline) if timeline else None
+    conversations = _timeline_conversations(timeline, events) if timeline else None
     pool: list[ChatMessage] | Sequence[ChatMessage] = message_pool
     if any(isinstance(e, ModelEvent) and e.input_refs is None for e in events):
         condensed, pool = _condensed(events, message_pool)
@@ -2816,14 +2817,43 @@ def _event_key(event: Event) -> object:
     return event.uuid if event.uuid is not None else id(event)
 
 
-def _timeline_conversations(timeline: Timeline) -> dict[object, str]:
-    """The conversation of each event a stored timeline holds."""
+def _timeline_conversations(
+    timeline: Timeline, events: Sequence[Event]
+) -> dict[object, str]:
+    """The conversation of each event a stored timeline holds.
+
+    A call the timeline wrapped (a warm-up, a helper under another system prompt) stays in the conversation of the agent span holding it when it was recorded in that span, as live it was made there. One recorded outside the span (a solver's warm-up beside the sole agent the timeline made its root) keeps the wrapper's conversation.
+    """
     conversations: dict[object, str] = {}
+    parents = {e.id: e.parent_id for e in events if isinstance(e, SpanBeginEvent)}
+
+    def recorded_in(event: Event, conversation: str) -> bool:
+        """Whether `event` was recorded in the span `conversation` names; True when it names no recorded span (a root or branch the timeline made)."""
+        if conversation not in parents:
+            return True
+        span_id = event.span_id
+        seen: set[str] = set()
+        while span_id is not None and span_id not in seen:
+            if span_id == conversation:
+                return True
+            seen.add(span_id)
+            span_id = parents.get(span_id)
+        return False
+
+    def wrapper_conversation(wrapper: TimelineSpan, conversation: str) -> str:
+        wrapped = wrapper.content[0]
+        if isinstance(wrapped, TimelineEvent) and recorded_in(
+            wrapped.event, conversation
+        ):
+            return conversation
+        return wrapper.id
 
     def walk(span: TimelineSpan, conversation: str) -> None:
         for item in span.content:
             if isinstance(item, TimelineEvent):
                 conversations[_event_key(item.event)] = conversation
+            elif is_utility_wrapper(item):
+                walk(item, wrapper_conversation(item, conversation))
             else:
                 walk(
                     item,

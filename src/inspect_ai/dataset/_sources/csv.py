@@ -1,11 +1,13 @@
 import csv
 from io import TextIOWrapper
-from pathlib import Path
 from typing import Any, NoReturn, cast
 
 from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import absolute_file_path, file
-from inspect_ai.dataset._sources.util import resolve_sample_files
+from inspect_ai.dataset._sources.util import (
+    default_dataset_name,
+    resolve_sample_files,
+)
 
 from .._dataset import (
     Dataset,
@@ -140,7 +142,7 @@ def csv_dataset(
                 _raise_ragged_row(data, csv_file, reader.line_num)
             if any(value.strip() for value in data.values()):
                 valid_data.append(data)
-        name = name if name else Path(csv_file).stem
+        name = name if name else default_dataset_name(csv_file)
         dataset = MemoryDataset(
             samples=data_to_samples(valid_data, data_to_sample, auto_id),
             name=name,

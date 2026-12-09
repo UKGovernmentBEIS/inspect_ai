@@ -925,14 +925,14 @@ async def _eval_async_inner(
                 resolved_task.model.config.merge(
                     resolved_task.task.config.merge(GenerateConfig(**kwargs))
                 ),
-                hint=_RETRY_CREDENTIALS_HINT,
+                hint=_retry_hint(resolved_task.model),
             )
             for role_models in (resolved_task.model_roles or {}).values():
                 for role_model in (
                     role_models if isinstance(role_models, list) else [role_models]
                 ):
                     role_model._refuse_redacted_credentials(
-                        role_model.config, hint=_RETRY_CREDENTIALS_HINT
+                        role_model.config, hint=_retry_hint(role_model)
                     )
 
         # make every resolved task's model addressable by the model pause
@@ -1632,6 +1632,17 @@ _RETRY_CREDENTIALS_HINT = (
     " A retry can take headers and model args again, in `extra_headers`, "
     "`model_args` or `model_roles` (`--extra-headers`, `-M`, `--model-role`)."
 )
+_RETRY_BASE_URL_HINT = (
+    " A retry cannot take a base URL again: run the eval again, or use an eval "
+    "set, which takes its models from the call."
+)
+
+
+def _retry_hint(model: Model) -> str:
+    """How to give a model its redacted credentials again, for its refusal."""
+    if "base_url" in model._redacted:
+        return _RETRY_BASE_URL_HINT
+    return _RETRY_CREDENTIALS_HINT
 
 
 def _fill_headers(
