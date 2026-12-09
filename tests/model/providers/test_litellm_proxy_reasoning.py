@@ -1308,7 +1308,7 @@ LIVE_EFFORT_SENT: dict[str, dict[str, str | None]] = {
     "grok": {"none": None, "max": "xhigh"},
     "meta": {"none": None},
 }
-"""Efforts the upstream rejects, and what is sent instead (None: no effort)."""
+"""Efforts not sent as requested, and what is sent instead (None: no effort)."""
 
 
 @skip_if_no_openai_package
