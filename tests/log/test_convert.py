@@ -28,7 +28,11 @@ from inspect_ai.event import (
 )
 from inspect_ai.log import EvalError, EvalRetryError
 from inspect_ai.log._condense import MAX_JSON_VALUE_DEPTH, resolve_sample_attachments
-from inspect_ai.log._convert import convert_eval_logs
+from inspect_ai.log._convert import (
+    _is_same_log_file,
+    _stream_convert_file_in_place,
+    convert_eval_logs,
+)
 from inspect_ai.log._edit import (
     MetadataEdit,
     ProvenanceData,
@@ -568,23 +572,136 @@ def test_stream_convert_in_place_failure_leaves_input_unchanged(
     assert sorted(path.name for path in tmp_path.iterdir()) == [source_file.name]
 
 
+@pytest.mark.parametrize(
+    "source_file,output_dir",
+    [
+        ("memory://logs/log.eval", "memory://logs"),
+        ("memory:///logs/log.eval", "memory://logs"),
+        ("memory://logs/log.eval", "memory:///logs/"),
+    ],
+    ids=["same-spelling", "source-root-slash", "output-root-slash"],
+)
 def test_stream_convert_remote_in_place_is_refused(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, source_file: str, output_dir: str
 ) -> None:
     memory_fs = filesystem("memory://").fs
     monkeypatch.setattr(type(memory_fs), "store", {})
     monkeypatch.setattr(type(memory_fs), "pseudo_dirs", [""])
-    source_file = "memory://logs/log.eval"
     _write_four_sample_log(source_file)
     original = memory_fs.cat_file("/logs/log.eval")
 
     with pytest.raises(PrerequisiteError, match="in place"):
-        convert_eval_logs(
-            source_file, "eval", "memory://logs", overwrite=True, stream=1
-        )
+        convert_eval_logs(source_file, "eval", output_dir, overwrite=True, stream=1)
 
     assert memory_fs.cat_file("/logs/log.eval") == original
     assert memory_fs.find("/logs") == ["/logs/log.eval"]
+
+
+@pytest.mark.parametrize(
+    "input_file,output_file,same",
+    [
+        ("s3://bucket/logs/log.eval", "s3a://bucket/logs/log.eval", True),
+        ("s3://bucket/logs/log.eval", "s3://bucket/logs/other.eval", False),
+        ("s3://bucket/logs/log.eval", "s3://other/logs/log.eval", False),
+        ("memory://bucket/logs/log.eval", "s3://bucket/logs/log.eval", False),
+    ],
+    ids=["protocol-alias", "different-key", "different-bucket", "different-store"],
+)
+def test_is_same_log_file_remote(input_file: str, output_file: str, same: bool) -> None:
+    assert _is_same_log_file(input_file, output_file) is same
+
+
+def _home_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> pathlib.Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    return home
+
+
+def _local_spelling(spelling: str, path: pathlib.Path, home: pathlib.Path) -> str:
+    if spelling == "tilde":
+        return "~/" + path.relative_to(home).as_posix()
+    return "local://" + path.as_posix()
+
+
+# The spelling tests use JSON logs: the streaming .eval reader does not open
+# `~` or `local://` paths, whether or not the conversion is in place.
+@pytest.mark.parametrize("spelling", ["tilde", "local-url"])
+def test_stream_convert_in_place_local_spellings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, spelling: str
+) -> None:
+    home = _home_dir(monkeypatch, tmp_path)
+    source_file = home / "logs" / "log.json"
+    source_file.parent.mkdir()
+    _write_four_sample_log(str(source_file))
+
+    convert_eval_logs(
+        _local_spelling(spelling, source_file, home),
+        "json",
+        _local_spelling(spelling, source_file.parent, home),
+        overwrite=True,
+        stream=1,
+    )
+
+    converted = read_eval_log(str(source_file))
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+    assert converted.status == "success"
+    assert sorted(path.name for path in source_file.parent.iterdir()) == [
+        source_file.name
+    ]
+
+
+@pytest.mark.parametrize("spelling", ["tilde", "local-url"])
+def test_stream_convert_file_in_place_resolves_output_spelling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, spelling: str
+) -> None:
+    home = _home_dir(monkeypatch, tmp_path)
+    source_file = home / "logs" / "log.json"
+    source_file.parent.mkdir()
+    _write_four_sample_log(str(source_file))
+    monkeypatch.chdir(tmp_path)
+
+    _stream_convert_file_in_place(
+        str(source_file),
+        _local_spelling(spelling, source_file, home),
+        resolve_attachments=False,
+        stream=1,
+    )
+
+    converted = read_eval_log(str(source_file))
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+    assert sorted(path.name for path in source_file.parent.iterdir()) == [
+        source_file.name
+    ]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["home"]
+
+
+@pytest.mark.parametrize("spelling", ["tilde", "local-url"])
+def test_stream_convert_local_spellings_to_existing_destination(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, spelling: str
+) -> None:
+    home = _home_dir(monkeypatch, tmp_path)
+    source_file = home / "logs" / "log.json"
+    source_file.parent.mkdir()
+    _write_four_sample_log(str(source_file))
+    original = source_file.read_bytes()
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    output_file = output_dir / "log.json"
+    output_file.write_bytes(b"stale")
+
+    convert_eval_logs(
+        _local_spelling(spelling, source_file, home),
+        "json",
+        str(output_dir),
+        overwrite=True,
+        stream=1,
+    )
+
+    converted = read_eval_log(str(output_file))
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+    assert source_file.read_bytes() == original
 
 
 @pytest.mark.parametrize("stream", [True, False], ids=["stream", "no-stream"])

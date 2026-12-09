@@ -128,13 +128,29 @@ def convert_eval_logs(
 
 
 def _is_same_log_file(input_file: str, output_file: str) -> bool:
-    """Whether writing `output_file` would replace `input_file`."""
-    if filesystem(input_file).is_local() and filesystem(output_file).is_local():
-        output_path = local_path(output_file)
+    """Whether writing `output_file` would replace `input_file`.
+
+    Local paths are resolved with `resolve_local_path()` (so `~`, `file://`
+    and `local://` spellings and symlinks are handled) and compared with
+    `os.path.samefile()`, which also detects hard links. Remote paths are
+    the same file when they use the same fsspec filesystem class (which
+    covers protocol aliases such as `s3://` and `s3a://`) and the backend
+    normalizes them to the same path (so `memory://logs/x` and
+    `memory:///logs/x` match).
+    """
+    input_fs = filesystem(input_file)
+    output_fs = filesystem(output_file)
+    if input_fs.is_local() and output_fs.is_local():
+        output_path = resolve_local_path(output_file)
         return os.path.exists(output_path) and os.path.samefile(
-            local_path(input_file), output_path
+            resolve_local_path(input_file), output_path
         )
-    return input_file == output_file
+    if type(input_fs.fs) is not type(output_fs.fs):
+        return False
+    return bool(
+        input_fs.fs._strip_protocol(input_file)
+        == output_fs.fs._strip_protocol(output_file)
+    )
 
 
 def _stream_convert_file_in_place(
@@ -161,14 +177,14 @@ def _stream_convert_file_in_place(
             "or convert without --stream."
         )
 
-    output_path = local_path(output_file)
-    # replace a symlink's referent rather than the link, as atomic_write does
-    target = os.path.realpath(output_path)
+    # resolved the same way as in _is_same_log_file(); a symlink resolves to
+    # its referent, which is replaced rather than the link, as atomic_write does
+    target = resolve_local_path(output_file)
     # a temporary directory keeps the log file name (and so its format) and
     # sits on the same filesystem as the target, so os.replace() is atomic
     temp_dir = tempfile.mkdtemp(prefix=".inspect_convert_", dir=os.path.dirname(target))
     try:
-        temp_file = os.path.join(temp_dir, os.path.basename(output_path))
+        temp_file = os.path.join(temp_dir, os.path.basename(local_path(output_file)))
         run_coroutine(
             _stream_convert_file(
                 input_file, temp_file, temp_dir, resolve_attachments, stream
