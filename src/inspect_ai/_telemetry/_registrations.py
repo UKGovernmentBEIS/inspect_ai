@@ -1,7 +1,8 @@
 """Exec registration records, which a correlator joins with kernel events.
 
 With `INSPECT_AGENT_TELEMETRY` set, a sandbox provider calls `register_exec()`
-before it runs a command and `exec_finished()` after. Both do nothing unless
+before it runs a command, `exec_started()` once it knows the command's host PID,
+and `exec_finished()` after. Both do nothing unless
 `INSPECT_EXEC_REGISTRATIONS` is set, and neither raises: a failed write is
 logged once per path and the exec goes on.
 """
@@ -42,6 +43,20 @@ class ExecRegistration(BaseModel):
     """Docker Compose service."""
     exec_path: Literal["cli", "api"] | None
     """How the Docker provider ran the exec: `docker compose exec` or the Engine API."""
+
+
+class ExecStarted(BaseModel):
+    """Written once an exec's first process has started (Engine API path only)."""
+
+    type: Literal["exec_started"] = "exec_started"
+    marker: str
+    time: datetime
+    pid: int
+    """Host PID of the exec's first process."""
+    exec_id: str
+    """Docker exec ID."""
+    container_id: str
+    """Full container ID."""
 
 
 class ExecFinished(BaseModel):
@@ -97,6 +112,33 @@ def register_exec(
             project=project,
             service=service,
             exec_path=exec_path,
+        )
+        _append(path, record)
+    except Exception as ex:
+        _log_failure_once(path, ex)
+
+
+def exec_started(marker: str, *, pid: int, exec_id: str, container_id: str) -> None:
+    """Record that the exec with `marker` has started, with its host PID.
+
+    A correlator can then accept the exec's root process while it runs.
+
+    Args:
+        marker: The exec's marker.
+        pid: Host PID of the exec's first process.
+        exec_id: Docker exec ID.
+        container_id: Container the exec runs in.
+    """
+    path = exec_registrations_path()
+    if path is None:
+        return
+    try:
+        record = ExecStarted(
+            marker=marker,
+            time=datetime.now(timezone.utc),
+            pid=pid,
+            exec_id=exec_id,
+            container_id=container_id,
         )
         _append(path, record)
     except Exception as ex:

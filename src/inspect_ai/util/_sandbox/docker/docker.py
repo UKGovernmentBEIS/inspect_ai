@@ -25,7 +25,11 @@ from inspect_ai._telemetry._ids import (
     traceparent,
 )
 from inspect_ai._telemetry._labels import sample_container_labels
-from inspect_ai._telemetry._registrations import exec_finished, register_exec
+from inspect_ai._telemetry._registrations import (
+    exec_finished,
+    exec_started,
+    register_exec,
+)
 from inspect_ai._telemetry._settings import agent_telemetry_enabled
 from inspect_ai._util.cpu import effective_cpu_count
 from inspect_ai._util.error import PrerequisiteError
@@ -424,6 +428,14 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                 service=self._service,
                 exec_path="cli" if socket_path is None else "api",
             )
+        started_pid: int | None = None
+
+        def report_started(pid: int, exec_id: str, container_id: str) -> None:
+            nonlocal started_pid
+            assert marker is not None
+            started_pid = pid
+            exec_started(marker, pid=pid, exec_id=exec_id, container_id=container_id)
+
         start_time = time.monotonic()
         try:
             if socket_path is None:
@@ -448,6 +460,7 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                     user=user,
                     timeout=host_timeout,
                     timeout_retry=timeout_retry,
+                    on_started=report_started if marker is not None else None,
                 )
         except TimeoutError as ex:
             if marker is not None:
@@ -463,6 +476,14 @@ class DockerSandboxEnvironment(SandboxEnvironment):
             raise
         exec_result = outcome.result
         if marker is not None:
+            if (
+                outcome.pid is not None
+                and outcome.pid != started_pid
+                and outcome.exec_id is not None
+                and outcome.container_id is not None
+            ):
+                # The exec ended before its PID was seen while it ran.
+                report_started(outcome.pid, outcome.exec_id, outcome.container_id)
             exec_finished(
                 marker,
                 exit_code=exec_result.returncode,
@@ -543,6 +564,7 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         user: str | None,
         timeout: int | None,
         timeout_retry: bool,
+        on_started: Callable[[int, str, str], None] | None = None,
     ) -> "_ExecOutcome":
         """Run `cmd` through the Docker Engine API instead of `docker compose exec`.
 
@@ -563,6 +585,9 @@ class DockerSandboxEnvironment(SandboxEnvironment):
             EngineAPIProtocolError: A failure the daemon did not report, such
                 as a malformed or cut-off response. The command's outcome is
                 unknown.
+
+        `on_started` is called with the host PID, exec ID and container ID
+        once each attempt's process has started.
         """
         input_bytes = input.encode() if isinstance(input, str) else input
 
@@ -576,6 +601,11 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                 user=user,
                 workdir=cwd,
                 output_limit=SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE,
+                on_started=(
+                    (lambda pid, exec_id: on_started(pid, exec_id, container_id))
+                    if on_started is not None
+                    else None
+                ),
             )
 
         async def attempt() -> EngineExecResult | None:

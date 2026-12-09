@@ -82,9 +82,11 @@ def test_scenario_registrations(
     assert all(e.error is None for e in tool_events)
 
     registered = {r["marker"]: r for r in records if r["type"] == "register"}
+    started = {r["marker"]: r for r in records if r["type"] == "exec_started"}
     finished = {r["marker"]: r for r in records if r["type"] == "exec_finished"}
-    assert len(registered) + len(finished) == len(records)
+    assert len(registered) + len(started) + len(finished) == len(records)
     assert registered.keys() == finished.keys()
+    assert started.keys() == (registered.keys() if path == "api" else set())
     for record in registered.values():
         assert record["sample_uuid"] == sample.uuid
         assert record["epoch"] == 1
@@ -107,6 +109,9 @@ def test_scenario_registrations(
             assert done["pid"] == event.metadata["host_pid"]
             assert done["pid"] > 0
             assert done["container_id"]
+            assert started[marker]["pid"] == done["pid"]
+            assert started[marker]["container_id"] == done["container_id"]
+            assert record["time"] <= started[marker]["time"] <= done["time"]
         else:
             assert "host_pid" not in event.metadata
             assert done["pid"] is None

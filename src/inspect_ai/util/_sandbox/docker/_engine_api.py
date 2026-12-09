@@ -14,7 +14,7 @@ import os
 import socket
 import struct
 from logging import getLogger
-from typing import Any, Literal, NamedTuple
+from typing import Any, Callable, Literal, NamedTuple
 from urllib.parse import quote
 
 import anyio
@@ -37,6 +37,11 @@ _RECEIVE_BYTES = 64 * 1024
 # Polling for an exec's exit code after its output ends.
 _EXIT_CODE_POLL_INTERVAL = 0.05
 _EXIT_CODE_POLL_ATTEMPTS = 100
+
+# Polling for an exec's PID after it starts. Docker sets `Pid` once the
+# process has started, which is usually after the start request's response.
+_PID_POLL_INTERVAL = 0.005
+_PID_POLL_ATTEMPTS = 400
 
 # Seconds an exec's streams may run after a cancellation shuts the connection
 # down, before they are cancelled.
@@ -329,6 +334,7 @@ async def exec_in_container(
     user: str | None,
     workdir: str | None,
     output_limit: int,
+    on_started: Callable[[int, str], None] | None = None,
 ) -> EngineExecResult:
     """Run a command in a container and wait for it to exit.
 
@@ -348,6 +354,9 @@ async def exec_in_container(
         workdir: Working directory; the container's default when `None`.
         output_limit: Bytes of stdout and of stderr to keep. Earlier output is
             discarded.
+        on_started: Called with the host PID and exec ID once the process has
+            started, while it runs. Not called if the exec ends before its PID
+            is seen, or if inspecting it fails. Exceptions it raises are logged.
 
     Returns:
         The exit code, output, host PID and exec ID.
@@ -382,7 +391,7 @@ async def exec_in_container(
                 f"malformed exec create response: {_excerpt(json.dumps(created))}"
             )
         exec_id = created["Id"]
-        output = await _attach(socket_path, exec_id, input, output_limit)
+        output = await _attach(socket_path, exec_id, input, output_limit, on_started)
         returncode, pid = await _exit_status(
             socket_path, exec_id, connection_reset=output.connection_reset
         )
@@ -406,7 +415,11 @@ class _Output(NamedTuple):
 
 
 async def _attach(
-    socket_path: str, exec_id: str, input: bytes | None, output_limit: int
+    socket_path: str,
+    exec_id: str,
+    input: bytes | None,
+    output_limit: int,
+    on_started: Callable[[int, str], None] | None,
 ) -> _Output:
     """Start an exec, write its stdin, and read its output until it ends.
 
@@ -479,6 +492,9 @@ async def _attach(
         output_error: EngineAPIError | EngineAPIProtocolError | None = None
         async with anyio.create_task_group() as watcher:
             watcher.start_soon(shut_down_on_cancel)
+            if on_started is not None:
+                # Outside the shielded scope, so it stops when the output ends.
+                watcher.start_soon(_report_pid, socket_path, exec_id, on_started)
             with streaming_scope:
                 async with anyio.create_task_group() as tg:
                     tg.start_soon(write_stdin)
@@ -494,6 +510,30 @@ async def _attach(
     if output_error is not None:
         raise output_error
     return _Output(stdout.getvalue(), stderr.getvalue(), connection_reset)
+
+
+async def _report_pid(
+    socket_path: str, exec_id: str, on_started: Callable[[int, str], None]
+) -> None:
+    """Call `on_started` with the exec's PID once `ExecInspect` reports it."""
+    for _ in range(_PID_POLL_ATTEMPTS):
+        try:
+            info = await _request_json(socket_path, "GET", f"/exec/{exec_id}/json")
+        except (EngineAPIError, EngineAPIProtocolError, DaemonUnreachableError) as ex:
+            logger.debug(f"Inspecting exec {exec_id} for its PID failed: {ex}")
+            return
+        if not isinstance(info, dict):
+            return
+        pid = info.get("Pid")
+        if isinstance(pid, int) and pid > 0:
+            try:
+                on_started(pid, exec_id)
+            except Exception as ex:
+                logger.warning(f"Reporting the PID of exec {exec_id} failed: {ex!r}")
+            return
+        if info.get("ExitCode") is not None:
+            return
+        await anyio.sleep(_PID_POLL_INTERVAL)
 
 
 def _shut_down(connection: SocketStream) -> None:

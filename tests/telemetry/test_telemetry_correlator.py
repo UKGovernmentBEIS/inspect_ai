@@ -5,7 +5,11 @@ from typing import NamedTuple
 
 import pytest
 
-from inspect_ai._telemetry._registrations import ExecFinished, ExecRegistration
+from inspect_ai._telemetry._registrations import (
+    ExecFinished,
+    ExecRegistration,
+    ExecStarted,
+)
 from inspect_ai._telemetry.correlator.__main__ import main
 from inspect_ai._telemetry.correlator._attribute import (
     ProcessAttribution,
@@ -15,6 +19,7 @@ from inspect_ai._telemetry.correlator._attribute import (
 from inspect_ai._telemetry.correlator._records import correlation_records
 from inspect_ai._telemetry.correlator._registry import (
     ContainerLabels,
+    RegistrationRecord,
     build_registry,
     find_container,
     read_container_labels,
@@ -33,13 +38,13 @@ def read_events(path: Path) -> list[str]:
     return path.read_text().splitlines()
 
 
-def read_records(path: Path) -> list[ExecRegistration | ExecFinished]:
+def read_records(path: Path) -> list[RegistrationRecord]:
     return read_registrations(path.read_text().splitlines())
 
 
 class Fixture(NamedTuple):
     events: list[Event]
-    records: list[ExecRegistration | ExecFinished]
+    records: list[RegistrationRecord]
 
 
 def load(name: str) -> Fixture:
@@ -55,8 +60,8 @@ def load(name: str) -> Fixture:
 
 
 def without_pids(
-    records: list[ExecRegistration | ExecFinished], *, containers: bool = False
-) -> list[ExecRegistration | ExecFinished]:
+    records: list[RegistrationRecord], *, containers: bool = False
+) -> list[RegistrationRecord]:
     """The records as the CLI path writes them: no PID and, optionally, no container."""
     update: dict[str, None] = {"pid": None, "exec_id": None}
     if containers:
@@ -130,6 +135,18 @@ def finished(
         exec_id=None,
         container_id=container_id,
         error=None,
+    )
+
+
+def started(
+    marker: str, *, pid: int, container_id: str, second: int = 50
+) -> ExecStarted:
+    return ExecStarted(
+        marker=marker,
+        time=datetime(2026, 12, 8, 21, 54, second, 500000, tzinfo=timezone.utc),
+        pid=pid,
+        exec_id=f"exec-{marker}",
+        container_id=container_id,
     )
 
 
@@ -248,6 +265,29 @@ def test_registry_rejects_duplicate_markers_and_conflicting_samples() -> None:
             [register("m"), finished("m", container_id="c" * 64)],
             [ContainerLabels("c" * 64, {"inspect.sample_uuid": "other"})],
         )
+
+
+def test_registry_takes_the_pid_and_container_from_exec_started() -> None:
+    registry = build_registry(
+        [
+            register("m"),
+            started("m", pid=7, container_id="c" * 64),
+            register("n"),
+            started("n", pid=8, container_id="d" * 64),
+            started("n", pid=9, container_id="d" * 64, second=55),
+            finished("n", pid=9),
+        ]
+    )
+    m, n = registry.execs["m"], registry.execs["n"]
+    assert (m.pid, m.container_id, m.finished) == (7, "c" * 64, None)
+    # A retried exec starts twice; the last start is the one that finished.
+    assert (n.pid, n.container_id) == (9, "d" * 64)
+    assert set(registry.containers) == {"c" * 64, "d" * 64}
+    lines = [
+        r.model_dump_json()
+        for r in [register("m"), started("m", pid=7, container_id="c")]
+    ]
+    assert read_registrations(lines)[1] == started("m", pid=7, container_id="c")
 
 
 def test_registry_counts_finished_records_without_registration() -> None:

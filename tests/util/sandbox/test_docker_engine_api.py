@@ -236,6 +236,8 @@ class _FakeDaemon:
         self.requests: list[tuple[str, str, object]] = []
         self.inspections = 0
         self.hung_exec_closed = anyio.Event()
+        self.pid_reported = anyio.Event()
+        self.started_inspections = 0
 
     async def handle(self, stream: SocketStream) -> None:
         async with stream:
@@ -272,6 +274,28 @@ class _FakeDaemon:
             await stream.send(_chunked_response(200, containers))
         elif path == "/v1.44/containers/c1/exec":
             await stream.send(_response(201, {"Id": "e1"}))
+        elif path == "/v1.44/containers/c2/exec":
+            await stream.send(_response(201, {"Id": "e2"}))
+        elif path == "/v1.44/exec/e2/start":
+            # The output ends only after the client has reported the PID.
+            await stream.send(b"HTTP/1.1 101 UPGRADED\r\n\r\n")
+            await self.pid_reported.wait()
+            await stream.send(_frame(1, b"done"))
+        elif path == "/v1.44/exec/e2/json":
+            self.started_inspections += 1
+            # The first inspection comes before the process has started.
+            pid = 55 if self.started_inspections > 1 else 0
+            running = not self.pid_reported.is_set()
+            await stream.send(
+                _response(
+                    200,
+                    {
+                        "Running": running,
+                        "ExitCode": None if running else 0,
+                        "Pid": pid,
+                    },
+                )
+            )
         elif path == "/v1.44/containers/slow/exec":
             await stream.send(_response(201, {"Id": "hang"}))
         elif path == "/v1.44/exec/hang/start":
@@ -467,6 +491,32 @@ async def test_engine_api_exec_round_trip(fake_daemon_socket: str) -> None:
         {"Detach": False, "Tty": False},
     )
     assert daemon.inspections == 3
+
+
+async def test_engine_api_exec_reports_the_pid_while_running(
+    fake_daemon_socket: str,
+) -> None:
+    started: list[tuple[int, str]] = []
+    async with _serving(fake_daemon_socket) as daemon:
+
+        def on_started(pid: int, exec_id: str) -> None:
+            started.append((pid, exec_id))
+            daemon.pid_reported.set()
+
+        with anyio.fail_after(5):
+            result = await exec_in_container(
+                fake_daemon_socket,
+                "c2",
+                ["true"],
+                input=None,
+                env=None,
+                user=None,
+                workdir=None,
+                output_limit=1024,
+                on_started=on_started,
+            )
+    assert started == [(55, "e2")]
+    assert (result.pid, result.stdout) == (55, b"done")
 
 
 async def test_engine_api_exec_keeps_the_end_of_long_output(
@@ -841,6 +891,8 @@ async def test_engine_api_exec_passes_the_cli_arguments(
         "user": "u",
         "workdir": "/work/sub",
         "output_limit": SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE,
+        # Without agent telemetry, the exec isn't inspected for its PID.
+        "on_started": None,
     }
     assert engine.execs[1]["cmd"] == ["true"]
 

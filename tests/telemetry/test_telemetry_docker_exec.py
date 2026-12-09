@@ -31,6 +31,8 @@ class FakeDocker:
     def __init__(self, path: Literal["cli", "api"], returncode: int = 0) -> None:
         self.path = path
         self.returncode = returncode
+        self.report_start = True
+        """Whether the API exec reports its PID while it runs."""
         self.envs: list[dict[str, str]] = []
         self.error: BaseException | None = None
 
@@ -61,6 +63,9 @@ class FakeDocker:
         if self.error is not None:
             raise self.error
         self.envs.append(dict(kwargs["env"] or {}))
+        on_started = kwargs.get("on_started")
+        if self.report_start and on_started is not None:
+            on_started(4242, "exec-1")
         return EngineExecResult(
             returncode=self.returncode,
             stdout=b"",
@@ -139,8 +144,20 @@ async def test_execs_are_registered_with_spans_and_pid(
             tool_span = current_span_id()
             await sandbox().exec(["true"])
 
-    registered, finished = read_records(registrations)
+    records = read_records(registrations)
     marker = docker.envs[0]["INSPECT_EXEC_ID"]
+    if docker.path == "api":
+        registered, started, finished = records
+        assert started == {
+            "type": "exec_started",
+            "marker": marker,
+            "time": started["time"],
+            "pid": 4242,
+            "exec_id": "exec-1",
+            "container_id": "c" * 64,
+        }
+    else:
+        registered, finished = records
     assert registered["type"] == "register"
     assert registered["marker"] == marker
     assert registered["span_id"] == tool_span
@@ -164,13 +181,28 @@ async def test_execs_are_registered_with_spans_and_pid(
         assert finished["container_id"] is None
 
 
+async def test_an_api_exec_that_ends_before_its_pid_is_seen_still_reports_its_start(
+    docker: FakeDocker, registrations: Path
+) -> None:
+    if docker.path == "cli":
+        pytest.skip("only the API path has a PID")
+    docker.report_start = False
+    await sandbox().exec(["true"])
+    types = [(r["type"], r.get("pid")) for r in read_records(registrations)]
+    assert types == [
+        ("register", None),
+        ("exec_started", 4242),
+        ("exec_finished", 4242),
+    ]
+
+
 async def test_failed_commands_record_their_exit_code(
     docker: FakeDocker, registrations: Path
 ) -> None:
     docker.returncode = 3
     result = await sandbox().exec(["false"])
     assert result.returncode == 3
-    assert read_records(registrations)[1]["exit_code"] == 3
+    assert read_records(registrations)[-1]["exit_code"] == 3
 
 
 async def test_an_exec_that_raises_is_recorded_as_finished(

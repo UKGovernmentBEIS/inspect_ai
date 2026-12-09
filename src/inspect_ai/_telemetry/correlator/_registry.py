@@ -5,14 +5,17 @@ from datetime import datetime, timezone
 from typing import Iterable, Mapping, NamedTuple
 
 from .._labels import SAMPLE_UUID_LABEL
-from .._registrations import ExecFinished, ExecRegistration
+from .._registrations import ExecFinished, ExecRegistration, ExecStarted
 
 COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
 COMPOSE_SERVICE_LABEL = "com.docker.compose.service"
 
 
+RegistrationRecord = ExecRegistration | ExecStarted | ExecFinished
+
+
 class ExecInfo(NamedTuple):
-    """A registered exec, joined with its `exec_finished` record when there is one."""
+    """A registered exec, joined with its `exec_started` and `exec_finished` records."""
 
     marker: str
     sample_uuid: str | None
@@ -24,7 +27,8 @@ class ExecInfo(NamedTuple):
     pid: int | None
     """Host PID of the exec's first process (Engine API path only)."""
     container_id: str | None
-    """Full container ID, from `exec_finished` or from labels by Compose project and service."""
+    """Full container ID, from `exec_started` or `exec_finished`, or from labels by
+    Compose project and service."""
 
 
 class Container(NamedTuple):
@@ -47,13 +51,15 @@ class Registry(NamedTuple):
 
 
 def build_registry(
-    records: Iterable[ExecRegistration | ExecFinished],
+    records: Iterable[RegistrationRecord],
     labels: Iterable[ContainerLabels] = (),
 ) -> Registry:
-    """Join registrations with their `exec_finished` records and map containers to samples.
+    """Join registrations with their other records and map containers to samples.
 
     Args:
-        records: Registration records, in any order.
+        records: Registration records, in any order. Files written before
+            `exec_started` records existed have the PID and container ID only in
+            `exec_finished`; both shapes are accepted.
         labels: Labels of sample containers, e.g. from `docker inspect`. They map
             containers to samples and, for execs whose `exec_finished` record has no
             container ID (the CLI path), the Compose project and service to a container.
@@ -63,8 +69,16 @@ def build_registry(
             give a container different samples.
     """
     registered: dict[str, ExecRegistration] = {}
+    started: dict[str, ExecStarted] = {}
     finished: dict[str, ExecFinished] = {}
     for record in records:
+        if isinstance(record, ExecStarted):
+            # A retried exec starts again with the same marker; its last start
+            # is the one that finished.
+            known = started.get(record.marker)
+            if known is None or known.time <= record.time:
+                started[record.marker] = record
+            continue
         if record.marker in (
             registered if isinstance(record, ExecRegistration) else finished
         ):
@@ -104,29 +118,53 @@ def build_registry(
 
     execs: dict[str, ExecInfo] = {}
     for marker, reg in registered.items():
-        fin = finished.get(marker)
-        container_id = fin.container_id if fin is not None else None
-        if container_id is None and reg.project is not None and reg.service is not None:
+        info = exec_info(reg, started.get(marker), finished.get(marker))
+        if (
+            info.container_id is None
+            and reg.project is not None
+            and reg.service is not None
+        ):
             matches = by_service.get((reg.project, reg.service), [])
             # Several replicas leave the container unknown.
-            container_id = matches[0] if len(matches) == 1 else None
-        if container_id is not None:
-            add_container(container_id, reg.sample_uuid)
-        execs[marker] = ExecInfo(
-            marker=marker,
-            sample_uuid=reg.sample_uuid,
-            span_id=reg.span_id,
-            agent_span_id=reg.agent_span_id,
-            registered=datetime_ns(reg.time),
-            finished=datetime_ns(fin.time) if fin is not None else None,
-            pid=fin.pid if fin is not None else None,
-            container_id=container_id,
-        )
+            if len(matches) == 1:
+                info = info._replace(container_id=matches[0])
+        if info.container_id is not None:
+            add_container(info.container_id, reg.sample_uuid)
+        execs[marker] = info
 
     return Registry(
         execs=execs,
         containers=containers,
         finished_without_registration=len(finished.keys() - registered.keys()),
+    )
+
+
+def exec_info(
+    reg: ExecRegistration, started: ExecStarted | None, finished: ExecFinished | None
+) -> ExecInfo:
+    """Join an exec's records. The PID and container come from `exec_started` if any.
+
+    Args:
+        reg: The exec's registration.
+        started: Its latest `exec_started` record, if any.
+        finished: Its `exec_finished` record, if any.
+    """
+    pid = started.pid if started is not None else None
+    container_id = started.container_id if started is not None else None
+    if finished is not None:
+        pid = pid if pid is not None else finished.pid
+        container_id = (
+            container_id if container_id is not None else finished.container_id
+        )
+    return ExecInfo(
+        marker=reg.marker,
+        sample_uuid=reg.sample_uuid,
+        span_id=reg.span_id,
+        agent_span_id=reg.agent_span_id,
+        registered=datetime_ns(reg.time),
+        finished=datetime_ns(finished.time) if finished is not None else None,
+        pid=pid,
+        container_id=container_id,
     )
 
 
@@ -149,7 +187,7 @@ def find_container(registry: Registry, docker: str | None) -> Container | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def read_registrations(lines: Iterable[str]) -> list[ExecRegistration | ExecFinished]:
+def read_registrations(lines: Iterable[str]) -> list[RegistrationRecord]:
     """Parse a registrations JSONL file.
 
     Args:
@@ -158,22 +196,31 @@ def read_registrations(lines: Iterable[str]) -> list[ExecRegistration | ExecFini
     Raises:
         ValueError: A line isn't a valid registration record.
     """
-    records: list[ExecRegistration | ExecFinished] = []
+    records: list[RegistrationRecord] = []
     for number, line in enumerate(lines, start=1):
         if not line.strip():
             continue
         try:
-            obj = json.loads(line)
-            kind = obj.get("type") if isinstance(obj, dict) else None
-            if kind == "register":
-                records.append(ExecRegistration.model_validate(obj))
-            elif kind == "exec_finished":
-                records.append(ExecFinished.model_validate(obj))
-            else:
-                raise ValueError(f"unknown record type {kind!r}")
+            records.append(parse_registration(json.loads(line)))
         except ValueError as ex:
             raise ValueError(f"Registrations line {number}: {ex}") from ex
     return records
+
+
+def parse_registration(obj: object) -> RegistrationRecord:
+    """Validate one registration record from its JSON object.
+
+    Raises:
+        ValueError: The object isn't a valid registration record.
+    """
+    kind = obj.get("type") if isinstance(obj, dict) else None
+    if kind == "register":
+        return ExecRegistration.model_validate(obj)
+    if kind == "exec_started":
+        return ExecStarted.model_validate(obj)
+    if kind == "exec_finished":
+        return ExecFinished.model_validate(obj)
+    raise ValueError(f"unknown record type {kind!r}")
 
 
 def read_container_labels(text: str) -> list[ContainerLabels]:
