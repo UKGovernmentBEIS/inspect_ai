@@ -346,8 +346,8 @@ rules hold for every transport:
   are answered to the transport as an error response and cancel the block
   at once through the session's failure monitor; the session then raises
   the error in place of what the block unwound with, even when the agent
-  returned normally first. The transport's reply can be pre-empted by that
-  cancellation, as a requested failure's can today. When both happen, a
+  returned normally first. That cancellation can cut off the transport's
+  reply, as it can a requested failure's reply today. When both happen, a
   termination wins over a requested failure, whichever came first, as a
   termination in the escaping exception wins today.
 - **Enclosing cancellation** passes through unchanged, as today.
@@ -522,9 +522,11 @@ The `sandbox_agent_bridge()` refactor is covered by the existing Docker
 tests in `tests/agent/` (`test_bridge_tool_grants.py`,
 `test_bridge_provider_errors.py`, `test_bridge_refusals.py`,
 `test_bridge_headers.py`, `test_bridge_peer_check.py`, and others), which
-CI does not run; they are run locally with `--runslow` as AGENTS.md's
-gated-test table says for agent code, and some also need an OpenAI or
-Anthropic key. The CI `log` slow-test area runs on changes under
+CI does not run; they are run locally with `--runslow --runapi` as
+AGENTS.md's gated-test table says for agent code. `--runapi` is needed
+as well as the provider credentials: without it the live-provider cases
+(such as the live host-ID tests in `test_bridge_approval.py`) are skipped
+even with `--runslow`, and some cases need an OpenAI or Anthropic key. The CI `log` slow-test area runs on changes under
 `src/inspect_ai/agent/_bridge/sandbox/` and exercises a
 `sandbox_agent_bridge()` in Docker. No new job or secret.
 
