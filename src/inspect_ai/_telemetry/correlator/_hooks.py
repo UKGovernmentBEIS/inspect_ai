@@ -122,14 +122,13 @@ async def start_correlator() -> None:
         PrerequisiteError: A prerequisite is missing, or the child didn't
             become ready.
     """
-    global _supervisor
     if not correlator_enabled():
         return
     source = await check_correlator_prerequisites()
     # Registered here as well, for runs that didn't go through `init_hooks()`.
     register_correlator_hooks()
-    if _supervisor is not None:
-        await stop_correlator()
+    from ._export import OTelGapExporter
+
     command = [
         sys.executable,
         "-m",
@@ -139,15 +138,34 @@ async def start_correlator() -> None:
         "--source",
         source,
     ]
-    from ._export import OTelGapExporter
+    await run_correlator(CorrelatorSupervisor(command, gap_exporter=OTelGapExporter()))
 
-    supervisor = CorrelatorSupervisor(command, gap_exporter=OTelGapExporter())
+
+async def run_correlator(
+    supervisor: CorrelatorSupervisor, ready_timeout: float = READY_TIMEOUT
+) -> None:
+    """Start `supervisor` as the run's correlator, once its child is ready.
+
+    Raises:
+        PrerequisiteError: The child didn't become ready in time.
+    """
+    global _supervisor
+    if _supervisor is not None:
+        await stop_correlator()
     supervisor.start()
-    if not await anyio.to_thread.run_sync(supervisor.wait_ready, READY_TIMEOUT):
+    try:
+        ready = await anyio.to_thread.run_sync(
+            supervisor.wait_ready, ready_timeout, abandon_on_cancel=True
+        )
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(supervisor.stop)
+        raise
+    if not ready:
         await anyio.to_thread.run_sync(supervisor.stop)
         raise PrerequisiteError(
             f"{CORRELATOR_ENV} is set, but the correlator didn't start reading "
-            f"Tetragon's events within {READY_TIMEOUT:g} seconds. Its log messages "
+            f"Tetragon's events within {ready_timeout:g} seconds. Its log messages "
             "are above."
         )
     _supervisor = supervisor
