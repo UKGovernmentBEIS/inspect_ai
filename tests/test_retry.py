@@ -579,6 +579,42 @@ def test_eval_retry_does_not_take_credentials_from_the_task(
     assert "SECRET" not in written_text(tmp_path)
 
 
+_KEYED_BASE_URL = "https://model-test.invalid/v1?api-key=secret"
+
+
+@task
+def _task_with_its_own_model(model: Model | None = None) -> Task:
+    # the task's own code creates its model, unless the task is given one
+    return Task(
+        dataset=[Sample(input="Say hello", target="hello")],
+        solver=_fails_in_outage(),
+        model=model or get_model("mockllm/model", base_url=_KEYED_BASE_URL),
+    )
+
+
+@pytest.mark.parametrize("model_from", ["task code", "task argument"])
+def test_eval_retry_with_redacted_base_url_of_the_task_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, model_from: str
+) -> None:
+    model = (
+        get_model("mockllm/model", base_url=_KEYED_BASE_URL)
+        if model_from == "task argument"
+        else None
+    )
+    log = _log_of_outage(monkeypatch, tmp_path, _task_with_its_own_model(model))
+    assert log.eval.model_base_url == "https://model-test.invalid/v1?api-key=<redacted>"
+
+    if model_from == "task code":
+        # a retry runs the task's code again, and that creates the model
+        retried = eval_retry(log.location, log_dir=str(tmp_path))[0]
+        assert retried.status == "success"
+    else:
+        # a model passed as an argument is created from the log
+        with pytest.raises(PrerequisiteError, match="base_url"):
+            eval_retry(log.location, log_dir=str(tmp_path))
+    assert "secret" not in written_text(tmp_path)
+
+
 def test_eval_retry_with_credentials_after_recovery(
     sent: list[tuple[str, Any, Any]],
 ) -> None:
