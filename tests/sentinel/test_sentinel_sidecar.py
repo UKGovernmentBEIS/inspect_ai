@@ -81,6 +81,7 @@ from inspect_ai._sentinel._sidecar._task import (
     task_sidecars,
 )
 from inspect_ai._sentinel._stats import restore_sentinel_stats, sample_resumed
+from inspect_ai._util import logger as inspect_logger
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.exception import SampleRefusedError, TerminateSampleError
 from inspect_ai.agent import AgentState, react
@@ -3522,34 +3523,49 @@ def test_a_bridged_call_classified_as_utility_is_judged(
 
 
 @solver
-def _asks_twice() -> Solver:
+def _asks_twice(cache: bool) -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         model = get_model()
-        await model.generate(state.messages, cache=True)
-        await model.generate(state.messages, cache=True)
+        await model.generate(state.messages, cache=cache)
+        await model.generate(state.messages, cache=cache)
         return state
 
     return solve
 
 
 @pytest.mark.parametrize(
-    ("sentinel_proxy", "calls"),
-    [("auto", 2), ("off", 1)],
-    ids=["through a sidecar", "without one"],
+    ("sentinel_proxy", "cache", "calls", "warnings"),
+    [("auto", True, 2, 1), ("auto", False, 2, 0), ("off", True, 1, 0)],
+    ids=["through a sidecar", "through a sidecar, no cache asked", "without one"],
 )
 def test_an_agent_call_through_a_sidecar_is_never_answered_from_the_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sentinel_proxy: Any, calls: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sentinel_proxy: Any,
+    cache: bool,
+    calls: int,
+    warnings: int,
 ) -> None:
     monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(inspect_logger, "_warned", [])
     stand_in = StandInSidecar()
-    task = Task(dataset=[Sample(input="Hi.")], solver=_asks_twice())
+    task = Task(dataset=[Sample(input="Hi.")], solver=_asks_twice(cache))
 
-    [log] = eval(
-        task, model=_model(stand_in), sentinel_proxy=sentinel_proxy, display="none"
-    )
+    with caplog.at_level("WARNING", logger="inspect_ai.model._model"):
+        [log] = eval(
+            task, model=_model(stand_in), sentinel_proxy=sentinel_proxy, display="none"
+        )
 
     assert log.status == "success"
     assert len(stand_in.model_calls) == calls
+    cache_warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "model output cache is bypassed" in record.getMessage()
+    ]
+    assert len(cache_warnings) == warnings
 
 
 def test_a_call_to_an_endpoint_with_no_sidecar_names_no_sample() -> None:
@@ -3988,7 +4004,7 @@ def test_an_agent_that_doesnt_run_the_turns_calls_ends_at_its_next_call() -> Non
             Turn(status=400, judgment={"outcome": "terminate", "steps": []}),
         ]
     )
-    task = Task(dataset=[Sample(input="Hi.")], solver=_asks_twice())
+    task = Task(dataset=[Sample(input="Hi.")], solver=_asks_twice(cache=True))
 
     [log] = eval(task, model=_model(stand_in), display="none")
 
