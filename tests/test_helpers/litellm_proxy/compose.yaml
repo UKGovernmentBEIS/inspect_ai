@@ -1,0 +1,14 @@
+# The images the litellm-proxy tests run, pinned by tag and digest. The tests
+# read the image names from here and never pull. Pull both with:
+#
+#     docker compose -f tests/test_helpers/litellm_proxy/compose.yaml pull
+#
+# Dependabot bumps each tag with its digest once the release is 7 days old
+# (.github/dependabot.yml). It can date a release only on Docker Hub and skips
+# the wait for other registries, so both images come from Docker Hub. LiteLLM
+# publishes the same digests there as on ghcr.io.
+services:
+  litellm:
+    image: litellm/litellm:v1.112.0@sha256:7e26f198655a9c3f5e920a3de3f99cb6a12d8e9ace2fa6259a95909f1f208dcd
+  postgres:
+    image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a

@@ -17,7 +17,7 @@ gated test that a change breaks fails there, after merge.
 
 | Class | Flag | How a test joins it | What it needs | Does PR CI run it? |
 |---|---|---|---|---|
-| slow | `--runslow` | `@pytest.mark.slow` | Usually Docker (`@skip_if_no_docker`), sometimes a provider key too | Only `tests/tools/` when tool or sandbox code changed, plus the areas in the `detect-slow` table in `.github/workflows/build.yml` |
+| slow | `--runslow` | `@pytest.mark.slow` | Usually Docker (`@skip_if_no_docker`), sometimes a provider key too | Only `tests/tools/` when tool or sandbox code changed, the areas in the `detect-slow` table in `.github/workflows/build.yml`, and the litellm-proxy tests against fake upstreams when model code changed |
 | api | `--runapi` | `skip_if_no_<provider>` decorators in `tests/test_helpers/utils.py` add the `api` marker | The provider's key or opt-in variable; the decorator names it | No. CI has no provider keys |
 | flaky | `--runflaky` | `@pytest.mark.flaky` | Whatever the underlying test needs (Docker or a key) | No |
 | trio | `--runtrio` | Every async test gets a `[trio]` variant automatically | A separate pytest invocation; it runs only the trio variants | No |
@@ -56,14 +56,23 @@ whose reason names the key you set means that test did not run.
 
 ## LiteLLM proxy
 
-The litellm-proxy tests never pull images. They skip unless
-`ghcr.io/berriai/litellm:main-latest` (override with `LITELLM_PROXY_IMAGE`)
-is present locally, and the key and team alias tests also need
-`postgres:16` (`LITELLM_PROXY_POSTGRES_IMAGE`). Pull them once with
-`docker pull`. The live tests pass the provider keys to the proxy container:
-`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `GROK_API_KEY`,
-`META_API_KEY`, `MOONSHOT_API_KEY`, `TOGETHER_API_KEY`, and
-`ENABLE_BEDROCK_TESTS` with AWS credentials.
+The litellm-proxy tests never pull images. They skip unless the LiteLLM
+image pinned in `tests/test_helpers/litellm_proxy/compose.yaml` is present
+locally, and the key and team alias tests also need the Postgres image pinned
+there. Pull both with
+`docker compose -f tests/test_helpers/litellm_proxy/compose.yaml pull`, and
+again after the pin changes. `LITELLM_PROXY_IMAGE` and
+`LITELLM_PROXY_POSTGRES_IMAGE` select other images. The live tests pass the
+provider keys to the proxy container: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`GOOGLE_API_KEY`, `GROK_API_KEY`, `META_API_KEY`, `MOONSHOT_API_KEY`,
+`TOGETHER_API_KEY`, and `ENABLE_BEDROCK_TESTS` with AWS credentials.
+
+Each proxy holds about 1 GB, so a test process waits for one of a few slots
+before it starts its proxies (one slot per 15 GiB of Docker memory, 7
+proxies at most per slot). The wait is in fixture setup, and `--timeout`
+times only the test function of a proxy test, so the wait does not count
+toward it. A reaper process removes the containers of a test run that is
+killed.
 
 ## Docker
 

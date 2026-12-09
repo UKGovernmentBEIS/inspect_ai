@@ -8181,7 +8181,7 @@
         "type": "object"
       },
       "ModelConfig": {
-        "description": "Model config.",
+        "description": "Model config.\n\nSerialized forms (eval logs, `model_dump()`) have credentials in `config`,\n`base_url` and `args` redacted; the object itself keeps them.",
         "properties": {
           "args": {
             "additionalProperties": true,
@@ -8479,6 +8479,17 @@
               }
             ],
             "title": "Traceback Ansi"
+          },
+          "utility": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Utility"
           },
           "uuid": {
             "anyOf": [

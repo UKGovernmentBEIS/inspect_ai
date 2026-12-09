@@ -1315,6 +1315,19 @@ def test_score_logs_log_model_base_url(
     assert f"base URL {LOG_BASE_URL}" in caplog.text
 
 
+def test_log_model_record_redacts_url_credentials(scorer_file: pathlib.Path) -> None:
+    from inspect_ai._eval.score import log_model_record
+
+    # a log written before base URL credentials were redacted
+    log = _scorer_log("name", task_file=scorer_file)
+    log.eval.model_base_url = "https://user:SECRET@scoring.invalid/v1?api-key=SECRET"
+
+    assert log_model_record(log) == (
+        "Scoring model mockllm/model from the log, "
+        "base URL https://<redacted>@scoring.invalid/v1?api-key=<redacted>."
+    )
+
+
 def test_records_escape_control_characters_from_the_log(
     scorer_file: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -2331,6 +2344,83 @@ def test_score_records_grader_role_usage(tmp_path: pathlib.Path) -> None:
     assert score_events[0].role_usage is not None
     assert score_events[0].role_usage["grader"].total_tokens == 50
     assert rescored.stats.role_usage["grader"].total_tokens == 50
+
+
+async def test_score_accumulates_sample_model_fallbacks(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Rescoring keeps the sample's fallbacks and adds the grader's."""
+    from inspect_ai.model import ModelFallback, get_model
+    from inspect_ai.solver import Generate, Solver, solver
+
+    def with_fallback(primary: str, backup: str, content: str) -> ModelOutput:
+        output = ModelOutput.from_content(backup, content)
+        output.fallback = ModelFallback(model=primary, fallback_model=backup)
+        return output
+
+    solver_model = get_model(
+        "mockllm/solver",
+        memoize=False,
+        custom_outputs=[
+            with_fallback("solver/primary", "solver/backup", "draft"),
+            with_fallback("shared/primary", "shared/backup", "revision"),
+            with_fallback("shared/primary", "shared/backup", "final"),
+        ],
+    )
+    grader_model = get_model(
+        "mockllm/grader",
+        memoize=False,
+        custom_outputs=[with_fallback("shared/primary", "shared/backup", "GRADE: C")],
+    )
+
+    @solver
+    def three_turn_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await get_model().generate("first")
+            await get_model().generate("second")
+            state.output = await get_model().generate("third")
+            return state
+
+        return solve
+
+    @scorer(metrics=[accuracy()])
+    def fallback_grader() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            result = await grader_model.generate("Grade")
+            return Score(value=1.0 if "C" in result.completion else 0.0)
+
+        return score
+
+    plain = (
+        await eval_async(
+            Task(
+                dataset=[Sample(id="s1", input="2+2?", target="4")],
+                solver=three_turn_solver(),
+            ),
+            model=solver_model,
+            log_dir=str(tmp_path),
+        )
+    )[0]
+    assert plain.samples is not None
+    expected_initial = [
+        ModelFallback(model="solver/primary", fallback_model="solver/backup", count=1),
+        ModelFallback(model="shared/primary", fallback_model="shared/backup", count=2),
+    ]
+    assert plain.samples[0].model_fallbacks == expected_initial
+
+    rescored = await score_async(
+        log=plain,
+        scorers=[fallback_grader()],
+        action="overwrite",
+        display="none",
+    )
+
+    assert plain.samples[0].model_fallbacks == expected_initial
+    assert rescored.samples is not None
+    assert rescored.samples[0].model_fallbacks == [
+        ModelFallback(model="solver/primary", fallback_model="solver/backup", count=1),
+        ModelFallback(model="shared/primary", fallback_model="shared/backup", count=3),
+    ]
 
 
 def test_score_preserves_generate_config_precedence(tmp_path: pathlib.Path) -> None:

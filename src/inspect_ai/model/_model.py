@@ -1301,6 +1301,15 @@ class Model:
         through_sidecar = await sidecar_call(self)
         if through_sidecar is not None:
             config = through_sidecar.config(config)
+            if cache:
+                warn_once(
+                    logger,
+                    "Inspect's model output cache is bypassed for an agent's model "
+                    "calls that go through a sentinel sidecar, so that the sidecar "
+                    "judges each one. Other model calls, such as a scorer's, follow "
+                    "their own cache settings. The provider's own prompt caching is "
+                    "unaffected.",
+                )
             cache = False
 
         # enforce concurrency limits
@@ -2837,7 +2846,7 @@ class Model:
         Callable[[ModelOutput | Exception, ModelCall | None], None],
         BaseModel,
     ]:
-        from inspect_ai._sentinel._scope import current_origin
+        from inspect_ai._sentinel._scope import classified_utility, current_origin
         from inspect_ai.event._model import ModelEvent
         from inspect_ai.log._transcript import transcript
 
@@ -2851,6 +2860,7 @@ class Model:
             role=self.role,
             requested_model=_requested_model.get(),
             origin=current_origin(),
+            utility=classified_utility() or None,
             input=snapshot,
             tools=tools,
             tool_choice=tool_choice,
@@ -4273,15 +4283,20 @@ def init_sample_model_usage(
 def init_sample_model_data(
     initial_model_usage: dict[str, ModelUsage] | None = None,
     initial_role_usage: dict[str, ModelUsage] | None = None,
+    initial_model_fallbacks: dict[tuple[str, str], int] | None = None,
 ) -> None:
     """Initialize all per-sample model accumulators (usage, role usage, fallbacks)."""
     init_sample_model_usage(initial_model_usage)
     init_sample_role_usage(initial_role_usage)
-    init_sample_model_fallbacks()
+    init_sample_model_fallbacks(initial_model_fallbacks)
 
 
-def init_sample_model_fallbacks() -> None:
-    sample_model_fallbacks_context_var.set({})
+def init_sample_model_fallbacks(
+    initial_fallbacks: dict[tuple[str, str], int] | None = None,
+) -> None:
+    sample_model_fallbacks_context_var.set(
+        dict(initial_fallbacks) if initial_fallbacks is not None else {}
+    )
 
 
 def init_role_usage(initial_usage: dict[str, ModelUsage] | None = None) -> None:

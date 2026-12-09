@@ -36,6 +36,7 @@ from inspect_ai._eval.task.task import resolve_scorer, resolve_scorer_metrics
 from inspect_ai._sentinel._scope import sentinel_scope
 from inspect_ai._util._async import configured_async_backend, run_coroutine, tg_collect
 from inspect_ai._util.platform import platform_init, running_in_notebook
+from inspect_ai._util.redact import redact_url
 from inspect_ai._util.registry import (
     LOG_METRIC_OPTION_TYPES,
     DisallowedRegistryArg,
@@ -87,6 +88,7 @@ from inspect_ai.model._model import (
     init_sample_model_data,
     model_usage,
     role_usage,
+    sample_model_fallbacks,
     sample_model_usage,
     sample_role_usage,
     set_model_usage,
@@ -663,6 +665,10 @@ def task_state_from_sample(
     init_sample_model_data(
         initial_model_usage=resolved_sample.model_usage,
         initial_role_usage=resolved_sample.role_usage,
+        initial_model_fallbacks={
+            (fallback.model, fallback.fallback_model): fallback.count
+            for fallback in resolved_sample.model_fallbacks or []
+        },
     )
     init_subtask_store(state.store)
 
@@ -814,6 +820,7 @@ async def _run_score_task(
 
     sample.model_usage = sample_model_usage()
     sample.role_usage = sample_role_usage()
+    sample.model_fallbacks = sample_model_fallbacks() or None
     sample.scores = _get_updated_scores(sample, results, action=action)
     sample.events = _get_updated_events(sample, new_events, action=action)
 
@@ -1095,7 +1102,7 @@ def log_model_record(log: EvalLog) -> str | None:
         return None
     return escape_control_characters(
         f"Scoring model {log.eval.model} from the log, "
-        f"base URL {log.eval.model_base_url}."
+        f"base URL {redact_url(log.eval.model_base_url)}."
     )
 
 

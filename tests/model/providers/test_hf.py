@@ -41,23 +41,16 @@ def model():
 
 
 @pytest.fixture
-def model_with_stop_seqs():
-    DEFAULT_CHAT_TEMPLATE = (
-        "{% for message in messages %}{{ message.content }}{% endfor %}"
-    )
-    model = get_model(
+def greedy_model():
+    return get_model(
         "hf/EleutherAI/pythia-70m",
-        config=GenerateConfig(
-            max_tokens=5,
-            seed=42,
-            temperature=0.001,
-            stop_seqs=["w3"],
-        ),
+        config=GenerateConfig(max_tokens=5),
         # this allows us to run base models with the chat message scaffolding:
-        chat_template=DEFAULT_CHAT_TEMPLATE,
+        chat_template="{% for message in messages %}{{ message.content }}{% endfor %}",
         tokenizer_call_args={"truncation": True, "max_length": 10},
+        # greedy decoding, so that two calls generate the same tokens
+        do_sample=False,
     )
-    return model
 
 
 @pytest.mark.anyio
@@ -75,11 +68,43 @@ async def test_hf_api(model) -> None:
 @skip_if_github_action
 @skip_if_no_transformers
 @skip_if_no_accelerate
-async def test_hf_api_with_stop_seqs(model_with_stop_seqs) -> None:
-    # This generates "https://www.w3.org" with pythia-70m greedy decoding
+async def test_hf_api_with_stop_seqs(greedy_model) -> None:
+    """Generation ends on the token that completes a stop sequence.
+
+    The stop sequence is taken from what the model generates without one,
+    because that text differs between transformers versions.
+    """
     message = ChatMessageUser(content="https://")
-    response = await model_with_stop_seqs.generate(input=[message])
-    assert response.completion == "www.w3"
+    full = await greedy_model.generate(
+        input=[message], config=GenerateConfig(logprobs=True)
+    )
+    assert full.choices[0].logprobs is not None
+    # logprob tokens are raw tokenizer pieces (e.g. "Ġ" for a leading space),
+    # so turn each one into the text it stands for
+    from inspect_ai.model._providers.hf import HuggingFaceAPI
+
+    tokenizer = cast(HuggingFaceAPI, greedy_model.api).tokenizer
+    tokens = [
+        tokenizer.convert_tokens_to_string([logprob.token])
+        for logprob in full.choices[0].logprobs.content
+    ]
+    assert "".join(tokens) == full.completion
+
+    # completed by the third token at the latest, which leaves tokens to cut
+    assert len(tokens) > 3
+    stop_seq = "".join(tokens[1:3])
+    if not stop_seq.strip():
+        pytest.skip(f"generated tokens 2-3 are whitespace only: {stop_seq!r}")
+    expected_tokens = next(
+        n for n in range(1, len(tokens) + 1) if stop_seq in "".join(tokens[:n])
+    )
+
+    response = await greedy_model.generate(
+        input=[message], config=GenerateConfig(stop_seqs=[stop_seq])
+    )
+    assert response.completion == "".join(tokens[:expected_tokens])
+    assert response.usage.output_tokens == expected_tokens
+    assert len(response.completion) < len(full.completion)
 
 
 @pytest.mark.anyio
@@ -304,10 +329,6 @@ def test_hf_auto_model_class_selects_alternate_loader(monkeypatch) -> None:
     AutoModelForCausalLM and must be loaded with e.g.
     AutoModelForImageTextToText.
     """
-    # unused-ignore is listed because the ignore is environment-dependent:
-    # it fires only when transformers is not installed.
-    import transformers  # type: ignore[import-not-found,import-untyped,unused-ignore]
-
     from inspect_ai.model._providers.hf import HuggingFaceAPI
 
     causal_calls: list[dict] = []
@@ -323,13 +344,17 @@ def test_hf_auto_model_class_selects_alternate_loader(monkeypatch) -> None:
             alternate_calls.append({"args": args, "kwargs": kwargs})
             return MagicMock()
 
+    # The provider uses the names and the module object it imported. After a
+    # real model load, sys.modules["transformers"] can be a different object,
+    # so patch everything through the provider module.
+    provider = importlib.import_module(HuggingFaceAPI.__module__)
+    monkeypatch.setattr(provider.AutoModelForCausalLM, "from_pretrained", fake_causal)
     monkeypatch.setattr(
-        "transformers.AutoModelForCausalLM.from_pretrained", fake_causal
+        provider.AutoTokenizer, "from_pretrained", lambda *a, **k: MagicMock()
     )
     monkeypatch.setattr(
-        "transformers.AutoTokenizer.from_pretrained", lambda *a, **k: MagicMock()
+        provider.transformers, "FakeAltModel", FakeAltModel, raising=False
     )
-    monkeypatch.setattr(transformers, "FakeAltModel", FakeAltModel, raising=False)
 
     HuggingFaceAPI(model_name="EleutherAI/pythia-70m", auto_model_class="FakeAltModel")
 
@@ -1237,7 +1262,13 @@ def _patch_hf_loaders(
 
 
 def _repo_generation_config() -> Any:
-    from transformers import GenerationConfig
+    # unused-ignore is listed because the ignore is environment-dependent:
+    # it fires only when transformers is not installed. mypy reports the
+    # missing module only on the first transformers import in this file, so
+    # the suppression has to stay on this one.
+    from transformers import (  # type: ignore[import-not-found,import-untyped,unused-ignore]
+        GenerationConfig,
+    )
 
     return GenerationConfig(
         eos_token_id=2,

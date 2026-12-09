@@ -248,6 +248,40 @@ async def test_single_message_marks_only_the_static_prefix() -> None:
     assert not any("cachePoint" in b for m in request["messages"] for b in m["content"])
 
 
+@pytest.mark.parametrize(
+    "model_name,signature",
+    [("anthropic.claude-sonnet-4-6", "sig-1"), ("amazon.nova-2-lite-v1:0", None)],
+)
+async def test_no_cache_point_after_a_reasoning_block(
+    model_name: str, signature: str | None
+) -> None:
+    """Converse: "Cache point cannot be inserted after reasoning block"."""
+    from inspect_ai._util.content import ContentReasoning
+
+    request = await _request(
+        model_name=model_name,
+        input=[
+            ChatMessageUser(content="question"),
+            # the model spent its whole output on reasoning
+            ChatMessageAssistant(
+                content=[
+                    ContentReasoning(
+                        reasoning="plan",
+                        internal={"bedrock_reasoning_signature": signature}
+                        if signature
+                        else None,
+                    )
+                ]
+            ),
+            ChatMessageUser(content="go on"),
+        ],
+    )
+
+    assistant, user = request["messages"][1:]
+    assert [next(iter(block)) for block in assistant["content"]] == ["reasoningContent"]
+    assert user["content"][-1] == CACHE_POINT
+
+
 async def test_falls_back_to_tools_when_there_is_no_system_prompt() -> None:
     request = await _request(input=CONVERSATION[1:], tools=[_lookup_tool()])
 

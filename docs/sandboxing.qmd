@@ -199,6 +199,10 @@ The value of the `dict` can be either the file contents, a file path, or a base6
 
 If there is a Sample `setup` bash script it will be executed within the default sandbox environment after any Sample `files` are copied into the environment. The `setup` field can be either the script contents, a file path containing the script, or a base64 encoded [Data URL](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/Data_URLs).
 
+### Samples Read from Datasets
+
+When samples are read from a data file (e.g. `json_dataset()`, `csv_dataset()`, or `hf_dataset()`), their `sandbox`, `files` and `setup` fields are ignored unless you name them in a `FieldSpec` (e.g. `FieldSpec(sandbox="sandbox", files="files", setup="setup")`). These fields can run code and read files on the host, so mapping them means you trust the dataset as you would your task code. See [Sandbox Fields](datasets.qmd#sandbox-fields) for details.
+
 ## Docker Configuration {#sec-docker-configuration}
 
 ### Installation
@@ -452,7 +456,7 @@ This opt-in is also required for `volumes_from` and volumes with custom names or
 
 ### Project Names
 
-Inspect names each Docker Compose project `inspect-<task>-i<id>`, where `<id>` is random. Docker derives container, network and volume names from the project name, and a process inside the sandbox can read them (for example, through reverse DNS lookups or the mount table). To keep "inspect" and the task name out of these names, set a project prefix in your Compose file:
+Inspect names each Docker Compose project `inspect-<task>-i<id>`, where `<id>` is random. Docker derives container, network and volume names from the project name, and a process inside the sandbox can read them (for example, through reverse DNS lookups or the mount table). To keep the task name out of these names, set a project prefix in your Compose file:
 
 ``` {.yaml filename="compose.yaml"}
 x-inspect_docker_sandbox:
@@ -464,9 +468,9 @@ services:
     command: tail -f /dev/null
 ```
 
-Projects are then named `ws-i<id>`, without "inspect" or the task name. The random `<id>` stays, so samples and epochs running in parallel do not collide. The prefix must be a literal string (no environment or sample metadata interpolation) of 1 to 20 lowercase letters, digits, dashes and underscores, and must start and end with a letter or digit. You can also set it in a `ComposeConfig`, as an `x-inspect_docker_sandbox` extension field. A Dockerfile alone cannot set a prefix: use a Compose file or a `ComposeConfig`.
+Projects are then named `ws-i<id>`. The random `<id>` stays, so samples and epochs running in parallel do not collide. The prefix must be a literal string (no environment or sample metadata interpolation) of 1 to 20 lowercase letters, digits, dashes and underscores, and must start and end with a letter or digit. You can also set it in a `ComposeConfig`, as an `x-inspect_docker_sandbox` extension field. A Dockerfile alone cannot set a prefix: use a Compose file or a `ComposeConfig`.
 
-This removes one way an agent can tell it is being evaluated, and is not sufficient on its own to hide that.
+An agent may still be able to tell from inside the sandbox that it is running under Inspect. For example, `text_editor()` and `bash_session()` install Inspect's sandbox tools in it. Inspect does not currently try to hide these signs.
 
 `inspect sandbox cleanup docker` recognizes a prefixed project through the Compose file that `docker compose ls` reports for it. For a `ComposeConfig` this is the file Inspect generates, which is recognized by its path even after it is removed. For your own Compose file, keep the `project_prefix` setting in it while the project exists, or cleanup will not find the project.
 

@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.3.297](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.296...0.3.297) (2026-12-09)
+
+
+### Breaking Changes
+
+* **dataset:** datasets that rely on the default `FieldSpec` to read `sandbox`, `files`, or `setup` must now map those fields explicitly, and datasets read with a `FieldSpec` or a Hugging Face `eval.yaml` can no longer reference input media files outside the dataset's directory.
+* An eval whose model base URL has a credential-named query parameter (such as `?api-key=...`) can no longer be retried from its log with `eval_retry()` when the retry creates that model from the log: the log records `<redacted>` in its place, and a retry cannot take the base URL again. Run the eval again, or use an eval set; the refusal now says so. Scoring such a log with a scorer that uses the model (`inspect score`, `score()`) needs the model passed again. When a scorer was given its own model with such a base URL, `inspect score` needs the scorer given again with `--scorer`. Persisted task identifiers must be recomputed, because `TASK_IDENTIFIER_VERSION` is now 5.
+
+### Security
+
+* credentials in a URL's query parameters are redacted in eval logs and in Inspect's HTTP log and error messages ([#7202](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7202)) ([2b5a82b](https://github.com/UKGovernmentBEIS/inspect_ai/commit/2b5a82b4f7fbd9bd23f325cb318b03b954bb4e1c))
+* **dataset:** datasets set sample sandbox, files, and setup only when mapped, and input media must be inside the dataset's directory ([#7281](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7281)) ([e0f3aaa](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e0f3aaa1b3c5941b7526bc8cc35f8468ccc8f8f3))
+
+
+### Features
+
+* **view:** log viewer shows a generate's sentinel reports inside its model event ([#7272](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7272)) ([38b91c7](https://github.com/UKGovernmentBEIS/inspect_ai/commit/38b91c7e841046d3cec6e44b9fe62a0bb933193e))
+
+
+### Bug Fixes
+
+* --run-config now applies -S solver args and keeps the file's epochs reducer with --epochs ([#7234](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7234)) ([edef726](https://github.com/UKGovernmentBEIS/inspect_ai/commit/edef7264c38e380743c0d2c1f694fe3bd120b303))
+* add seed option so bootstrap_stderr and bootstrap ci are reproducible ([#7173](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7173)) ([b1c6107](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b1c61076325b38a09372559c36dfe59625f2afba))
+* bash and python commands containing code fences can no longer add markdown to the approval prompt ([#6921](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6921)) ([835ce19](https://github.com/UKGovernmentBEIS/inspect_ai/commit/835ce197a65e4c5bada164691606a66e89b8c24e))
+* **bedrock:** Claude with a thinking budget now thinks on every request of a tool loop, not only the first ([#7215](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7215)) ([76c72da](https://github.com/UKGovernmentBEIS/inspect_ai/commit/76c72daf0ad1fcb31490dd85c7dffb946eda57a8))
+* **checkpoint:** retention "delete" removes an eval's checkpoints after it succeeds ([#7194](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7194)) ([f957d01](https://github.com/UKGovernmentBEIS/inspect_ai/commit/f957d011d5b73630ee60e878ed0de16471f541b1))
+* **eval_set:** keep task pruning active when selection entries share facets ([#7150](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7150)) ([6f82fbc](https://github.com/UKGovernmentBEIS/inspect_ai/commit/6f82fbc295f339efd052b852bebfe605fbe7ce76))
+* exported run config fails to load when the eval used a --limit range ([#7239](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7239)) ([ca40a82](https://github.com/UKGovernmentBEIS/inspect_ai/commit/ca40a82c5f4d08bd83835ce90ee3e6f6901ff257))
+* **litellm-proxy:** a malformed Gemini function call without streaming is recovered again on LiteLLM 1.112 and later ([#7246](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7246)) ([32fb813](https://github.com/UKGovernmentBEIS/inspect_ai/commit/32fb8139e520aed593cc6f9bafd81c1b1abb77aa))
+* **litellm-proxy:** a reasoning_effort the model refuses no longer fails with a 400 on LiteLLM 1.110 and later ([#7243](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7243)) ([0c35703](https://github.com/UKGovernmentBEIS/inspect_ai/commit/0c35703ca790b2849ff71be52f45798b498e54d8))
+* **litellm-proxy:** no false "could not read aliases" warning for a proxy without a database on LiteLLM 1.109 and later ([#7245](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7245)) ([a4983ca](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a4983ca3eebb67ef502808c68365e3bf469f411b))
+* math() no longer scores `11010_{2}` as incorrect against the target `11010_2` ([#7258](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7258)) ([b5dfb85](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b5dfb85f3bc86baf33f44467d90344ac29014505))
+* **mcp:** MCP tool arguments typed as pydantic models reach the model with their full schema instead of an empty one ([#7260](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7260)) ([f4d62b4](https://github.com/UKGovernmentBEIS/inspect_ai/commit/f4d62b471d891481d6369ef531a47817d01b1089))
+* reading a log header no longer expands an oversized header into memory ([#6909](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6909)) ([e7a8b6b](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e7a8b6bcca0813222f7f3212f5ccd61d364560da))
+* samples_df(full=True) returns full values for custom metadata columns ([#7082](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7082)) ([e742735](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e7427351624c8cbdb093c01301649e9919a17323))
+* **score:** rescoring keeps model fallbacks from graders ([#7228](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7228)) ([34a490f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/34a490fcbb320cfa8834d53f832b1bb8e4a92845))
+
 ## [0.3.296](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.295...0.3.296) (2026-12-08)
 
 
