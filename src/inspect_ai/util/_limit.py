@@ -35,6 +35,7 @@ from inspect_ai._util.working import SampleTiming, sample_timing, sample_wait
 
 if TYPE_CHECKING:
     # These imports are used as type hints only - prevent circular imports.
+    from inspect_ai.log._samples import ActiveSample
     from inspect_ai.model._model import Model
     from inspect_ai.model._model_output import ModelUsage
     from inspect_ai.solver._task_state import TaskState
@@ -1268,13 +1269,23 @@ def working_limit(limit: float | None) -> _WorkingLimit:
 
     These limits can be stacked.
 
-    When a limit is exceeded, a `LimitExceededError` is raised.
+    When a limit is exceeded, the code block is cancelled using anyio's cancellation
+    scopes and a `LimitExceededError` is raised at the level that the `working_limit()`
+    context manager was opened (mirroring `time_limit()`). During a sample's solver
+    phase, active scoped limits are checked by the sample's working-limit monitor
+    against sample working time; outside a monitored sample (such as standalone calls
+    or scorers), wall clock time is used.
 
     Args:
       limit: The maximum number of seconds of working that can pass while the context
         manager is open. A value of None means unlimited time.
     """
     return _WorkingLimit(limit)
+
+
+def sample_working_limit(limit: float | None) -> _WorkingLimit:
+    """Create the sample-root working limit enforced by `monitor_working_limit()`."""
+    return _WorkingLimit(limit, _is_sample_root=True)
 
 
 def suspend_working_limit() -> AbstractContextManager[None]:
@@ -1341,6 +1352,9 @@ def check_working_limit() -> None:
         raise error
 
 
+_MIN_WORKING_MONITOR_INTERVAL = 0.001
+
+
 def monitor_working_limit(interval: float = 1) -> None:
     from inspect_ai.log._samples import sample_active
 
@@ -1355,22 +1369,126 @@ def monitor_working_limit(interval: float = 1) -> None:
             "monitor_working_limit() must be called after sample has been started."
         )
 
-    # check every second
+    node = working_limit_tree.get()
+    root = node._sample_root() if node is not None else None
+    timing = root._timing if root is not None else sample_timing()
+    if root is not None:
+        root._monitor_active = True
+
     async def run() -> None:
-        while True:
-            await anyio.sleep(interval)
+        if root is not None and timing is not None:
+            timing._on_working_resumed = root._notify_monitor
+        try:
+            while True:
+                # Install a fresh wake event before inspecting the tree so any
+                # scoped limit entry or wait-end occurring during or after the
+                # check wakes the wait immediately without missing a signal.
+                wake = anyio.Event()
+                if root is not None:
+                    root._wake = wake
 
-            # don't continue after the sample is completed
-            if sample.completed:
-                return
+                # don't continue after the sample is completed
+                if sample.completed:
+                    return
 
-            error = working_limit_exceeded()
-            if error is not None:
-                sample.limit_exceeded(error)
-                return
+                delay = _check_working_limits(sample, root, interval)
+                if delay is None:
+                    return
+
+                with anyio.move_on_after(delay):
+                    await wake.wait()
+        finally:
+            if root is not None:
+                root._monitor_active = False
+                root._wake = None
+                # Arm wall-clock fallback deadlines on any still-open scopes
+                # (e.g. shielded cleanup scopes or background tasks) so they
+                # remain bounded after the sample monitor exits.
+                now_anyio = anyio.current_time()
+                for active in list(root._active_scopes):
+                    cancel_scope = active._cancel_scope
+                    if (
+                        cancel_scope is not None
+                        and not cancel_scope.cancel_called
+                        and active._limit is not None
+                    ):
+                        cancel_scope.deadline = now_anyio + max(
+                            active._limit - active.usage, 0.0
+                        )
+            if (
+                timing is not None
+                and root is not None
+                and timing._on_working_resumed == root._notify_monitor
+            ):
+                timing._on_working_resumed = None
 
     # kick it off
-    sample.tg.start_soon(run)
+    try:
+        sample.tg.start_soon(run)
+    except BaseException:
+        if root is not None:
+            root._monitor_active = False
+        raise
+
+
+def _check_working_limits(
+    sample: ActiveSample,
+    root: _WorkingLimit | None,
+    interval: float,
+) -> float | None:
+    """Check the sample root and all active scoped working limits.
+
+    Checks the sample root first so a sample-level limit always takes precedence
+    over any inner scoped limit, then checks each active scoped limit in entry
+    order and cancels its cancel scope when exceeded. When an outer and inner
+    unshielded scope are both cancelled, anyio delivers only the outermost
+    cancel scope; shielded cleanup scopes and detached background tasks still
+    enforce their own limits independently.
+
+    Returns the delay (in seconds) until the next check, or `None` if the
+    sample root limit was exceeded and `sample.limit_exceeded()` was called.
+    """
+    if root is None:
+        return interval
+
+    root_error = root._check_self()
+    if root_error is not None:
+        sample.limit_exceeded(root_error)
+        return None
+
+    min_remaining: float | None = None
+    if root._limit is not None:
+        min_remaining = max(root._limit - root.usage, 0.0)
+
+    for node in list(root._active_scopes):
+        cancel_scope = node._cancel_scope
+        if cancel_scope is None or cancel_scope.cancel_called:
+            continue
+        error = node._check_self()
+        if error is not None:
+            node._exceeded_error = error
+            cancel_scope.cancel()
+        elif node._limit is not None:
+            remaining = max(node._limit - node.usage, 0.0)
+            if min_remaining is None or remaining < min_remaining:
+                min_remaining = remaining
+
+    if min_remaining is None:
+        return interval
+
+    timing = root._timing
+    if timing is not None and timing.is_waiting():
+        return interval
+
+    # Add a small margin so the next wake lands past `>` on the first try
+    # rather than waking microseconds early and re-looping.
+    return min(
+        interval,
+        max(
+            min_remaining + _MIN_WORKING_MONITOR_INTERVAL,
+            _MIN_WORKING_MONITOR_INTERVAL,
+        ),
+    )
 
 
 def working_limit_exceeded() -> LimitExceededError | None:
@@ -1937,7 +2055,7 @@ class _TimeLimit(Limit, _Node):
 
 
 class _WorkingLimit(Limit, _Node):
-    def __init__(self, limit: float | None) -> None:
+    def __init__(self, limit: float | None, *, _is_sample_root: bool = False) -> None:
         super().__init__()
         _validate_time_limit("Working time", limit)
         self._limit = limit
@@ -1949,12 +2067,66 @@ class _WorkingLimit(Limit, _Node):
         self._timing: SampleTiming | None = None
         # working time of prior attempts, restored on a normal resume
         self._prior_usage = 0.0
+        # True on the sample root entered by the sample runner and enforced via
+        # monitor_working_limit() -> ActiveSample.limit_exceeded()
+        self._is_sample_root = _is_sample_root
+        # True while monitor_working_limit() is actively running for this root
+        self._monitor_active = False
+        # cancel scope for scoped working limits (and unmonitored limits outside
+        # a sample solver phase); None on the sample root
+        self._cancel_scope: anyio.CancelScope | None = None
+        # exceeded error captured by monitor_working_limit() when cancelling
+        self._exceeded_error: LimitExceededError | None = None
+        # active scoped descendants registered on a monitored sample root
+        # (insertion order guarantees ancestors precede descendants)
+        self._active_scopes: dict[_WorkingLimit, None] = {}
+        # wake event owned by monitor_working_limit() while running on this root
+        self._wake: anyio.Event | None = None
 
     def __enter__(self) -> Limit:
         super()._check_reuse()
         self._timing = sample_timing()
         self._start_time = self._now()
+        parent = working_limit_tree.get()
+        monitored_root = (
+            parent._sample_root()
+            if (
+                self._timing is not None
+                and parent is not None
+                and parent._timing is self._timing
+            )
+            else None
+        )
+        is_monitored_child = (
+            monitored_root is not None and monitored_root._monitor_active
+        )
+
+        # Enter the cancel scope before pushing onto working_limit_tree so an
+        # entry failure cannot strand `self` on the tree.
+        cancel_scope: anyio.CancelScope | None = None
+        if self._limit is not None and not self._is_sample_root:
+            try:
+                cancel_scope = anyio.CancelScope()
+            except anyio.NoEventLoopError:
+                cancel_scope = None
+            if cancel_scope is not None:
+                cancel_scope.__enter__()
+                if not is_monitored_child:
+                    # Use anyio's clock epoch directly (Trio's clock epoch
+                    # differs from time.monotonic() used by SampleTiming).
+                    deadline_base = (
+                        self._start_time
+                        if self._timing is None
+                        else anyio.current_time()
+                    )
+                    cancel_scope.deadline = deadline_base + self._limit
+                self._cancel_scope = cancel_scope
+
         working_limit_tree.push(self)
+        if is_monitored_child and cancel_scope is not None:
+            assert monitored_root is not None
+            monitored_root._active_scopes[self] = None
+            monitored_root._notify_monitor()
         return self
 
     def __exit__(
@@ -1963,8 +2135,53 @@ class _WorkingLimit(Limit, _Node):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        self._end_time = self._now()
-        self._pop_and_check_identity(working_limit_tree)
+        from inspect_ai.event._sample_limit import SampleLimitEvent
+        from inspect_ai.log._transcript import transcript
+
+        cancel_scope = self._cancel_scope
+        try:
+            if cancel_scope is not None:
+                cancel_scope.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self._end_time = self._now()
+            sample_root = self._sample_root()
+            if sample_root is not self:
+                sample_root._active_scopes.pop(self, None)
+            self._pop_and_check_identity(working_limit_tree)
+
+        if (
+            cancel_scope is not None
+            and cancel_scope.cancelled_caught
+            and self._limit is not None
+        ):
+            error = self._exceeded_error
+            if error is None:
+                message = f"Working time limit exceeded. limit: {self._limit} seconds"
+                error = LimitExceededError(
+                    "working",
+                    value=self.usage,
+                    limit=self._limit,
+                    message=message,
+                    source=self,
+                )
+            transcript()._event(
+                SampleLimitEvent(
+                    type="working", message=error.message, limit=error.limit
+                )
+            )
+            raise error from exc_val
+
+    def _sample_root(self) -> _WorkingLimit:
+        if self._timing is None:
+            return self
+        node = self
+        while node.parent is not None and node.parent._timing is self._timing:
+            node = node.parent
+        return node
+
+    def _notify_monitor(self) -> None:
+        if self._wake is not None:
+            self._wake.set()
 
     @property
     def limit(self) -> float | None:

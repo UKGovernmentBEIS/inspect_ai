@@ -6,15 +6,16 @@ import json
 import random
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Generator, Literal, overload
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
 import pytest
 from tenacity import retry
 from test_helpers.utils import skip_if_no_docker
 
-from inspect_ai import eval
+from inspect_ai import eval, eval_async
 from inspect_ai._eval.task.task import Task
 from inspect_ai._sentinel._sidecar._judging import count_judging_as_waiting
 from inspect_ai._sentinel._sidecar._lookup import Looked
@@ -36,28 +37,49 @@ from inspect_ai._util.working import (
     sample_working_time,
     untracked_sandbox_execs,
 )
-from inspect_ai.agent import sandbox_agent_bridge
-from inspect_ai.agent._agent import AgentState
+from inspect_ai.agent import (
+    Agent,
+    AgentState,
+    agent,
+    as_tool,
+    deepagent,
+    handoff,
+    run,
+    sandbox_agent_bridge,
+    subagent,
+)
 from inspect_ai.agent._bridge.sandbox.service import call_tool
 from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
-from inspect_ai.model._chat_message import ChatMessage, ChatMessageUser
+from inspect_ai.dataset import Sample
+from inspect_ai.event._sample_limit import SampleLimitEvent
+from inspect_ai.log import read_eval_log_async
+from inspect_ai.model._chat_message import ChatMessage, ChatMessageTool, ChatMessageUser
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model import Model, ModelAPI, get_model
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelOutput, ModelUsage
 from inspect_ai.model._registry import modelapi
 from inspect_ai.model._retry import batch_admin_retry_config, model_retry_config
-from inspect_ai.solver._solver import generate
+from inspect_ai.scorer import Score, Scorer, Target, scorer
+from inspect_ai.solver._solver import Generate, Solver, generate, solver
+from inspect_ai.solver._task_state import TaskState
 from inspect_ai.solver._use_tools import use_tools
 from inspect_ai.tool._tool import Tool, tool
 from inspect_ai.tool._tool_choice import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tools._execute import bash
+from inspect_ai.util._background import background
 from inspect_ai.util._limit import (
     LimitExceededError,
+    _check_working_limits,
+    _tree_root,
+    apply_limits,
     check_working_limit,
+    sample_working_limit,
     suspend_working_limit,
+    time_limit,
     working_limit,
+    working_limit_tree,
 )
 from inspect_ai.util._sandbox.environment import (
     SandboxEnvironment,
@@ -2086,6 +2108,972 @@ def check_working_limit_interrupts_sandbox_exec(sandbox: str):
     assert log.samples
     assert log.samples[0].limit
     assert log.samples[0].limit.type == "working"
+
+
+@pytest.mark.parametrize("limit,sleep_for", [(0.5, 2.5), (0.1, 0.5)])
+async def test_scoped_working_limit_fires_in_eval(
+    tmp_path: Path, limit: float, sleep_for: float
+) -> None:
+    """Scoped working_limit() inside a solver interrupts work when exceeded (#5228)."""
+
+    @solver
+    def work_inside_scoped_working_limit() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with working_limit(limit):
+                await anyio.sleep(sleep_for)
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(
+                dataset=[Sample(input="x")],
+                solver=work_inside_scoped_working_limit(),
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.limit is not None
+    assert sample.limit.type == "working"
+    assert sample.limit.limit == limit
+    assert sample.working_time is not None
+    assert sample.working_time < sleep_for
+    limit_events = [
+        e
+        for e in sample.events
+        if isinstance(e, SampleLimitEvent) and e.type == "working"
+    ]
+    assert len(limit_events) == 1
+    assert limit_events[0].limit == limit
+
+
+async def test_scoped_working_limit_exits_cleanly_when_under_limit(
+    tmp_path: Path,
+) -> None:
+    observed_active_after_exit: list[int] = []
+
+    @solver
+    def under_limit_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with working_limit(2.0) as wl:
+                await anyio.sleep(0.05)
+            assert 0.0 < wl.usage < 2.0
+            root = _tree_root(working_limit_tree)
+            assert root is not None
+            observed_active_after_exit.append(len(root._active_scopes))
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(dataset=[Sample(input="x")], solver=under_limit_solver()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert log.samples[0].limit is None
+    assert observed_active_after_exit == [0]
+
+
+async def test_scoped_working_limit_excludes_waiting_time(tmp_path: Path) -> None:
+    """Suspended waiting time does not count against a scoped working_limit()."""
+
+    @solver
+    def wait_then_finish() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with working_limit(0.25):
+                with suspend_working_limit():
+                    await anyio.sleep(0.4)
+                await anyio.sleep(0.05)
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(dataset=[Sample(input="x")], solver=wait_then_finish()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.limit is None
+    assert sample.total_time is not None and sample.total_time >= 0.4
+    assert sample.working_time is not None and sample.working_time < 0.25
+
+
+async def test_scoped_working_limit_fires_after_waiting_ends(tmp_path: Path) -> None:
+    """A scoped working_limit() stays quiet while waiting, then fires once working resumes."""
+
+    @solver
+    def wait_then_exceed() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with working_limit(0.15):
+                with suspend_working_limit():
+                    await anyio.sleep(0.3)
+                await anyio.sleep(1.5)
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(dataset=[Sample(input="x")], solver=wait_then_exceed()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.limit is not None
+    assert sample.limit.type == "working"
+    assert sample.limit.limit == 0.15
+    assert sample.total_time is not None and sample.total_time >= 0.4
+    assert sample.working_time is not None and sample.working_time < 0.8
+
+
+async def test_scoped_working_limit_zero_waits_while_suspended_then_fires(
+    tmp_path: Path,
+) -> None:
+    """A 0s scoped working_limit() does not fire during suspension, then fires on work."""
+
+    @solver
+    def zero_limit_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with suspend_working_limit():
+                with working_limit(0):
+                    await anyio.sleep(0.15)
+            with working_limit(0):
+                await anyio.sleep(1.0)
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(dataset=[Sample(input="x")], solver=zero_limit_solver()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.limit is not None
+    assert sample.limit.type == "working"
+    assert sample.limit.limit == 0
+    assert sample.total_time is not None and sample.total_time >= 0.15
+    assert sample.working_time is not None and sample.working_time < 0.5
+
+
+async def test_scoped_working_limit_fires_when_known_work_runs_during_wait(
+    tmp_path: Path,
+) -> None:
+    """Known work in a sibling overrides an open wait and trips a scoped working_limit()."""
+
+    @solver
+    def work_during_wait_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            wait_open = anyio.Event()
+            worker_done = anyio.Event()
+            worker_error: list[LimitExceededError | None] = []
+
+            async def waiter() -> None:
+                with suspend_working_limit():
+                    wait_open.set()
+                    await worker_done.wait()
+
+            async def worker() -> None:
+                await wait_open.wait()
+                wl = working_limit(0.15)
+                with apply_limits([wl], catch_errors=True) as scope:
+                    with known_work():
+                        await anyio.sleep(1.5)
+                worker_error.append(scope.limit_error)
+                worker_done.set()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(waiter)
+                tg.start_soon(worker)
+
+            assert len(worker_error) == 1
+            assert worker_error[0] is not None
+            assert worker_error[0].type == "working"
+            assert worker_error[0].limit == 0.15
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(dataset=[Sample(input="x")], solver=work_during_wait_solver()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert log.samples[0].limit is None
+
+
+async def test_scoped_working_limit_nested_outer_and_inner(tmp_path: Path) -> None:
+    """Nested scoped working limits fire the tighter scope, including inside working_limit(None)."""
+
+    @solver
+    def nested_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            # Outer tighter than inner: outer wins.
+            with pytest.raises(LimitExceededError) as outer_exc:
+                with working_limit(0.15) as outer:
+                    with working_limit(2.0):
+                        await anyio.sleep(2.0)
+            assert outer_exc.value.type == "working"
+            assert outer_exc.value.source is outer
+
+            # Inner tighter than outer: inner wins and outer continues cleanly.
+            with working_limit(2.0):
+                with pytest.raises(LimitExceededError) as inner_exc:
+                    with working_limit(0.15) as inner:
+                        await anyio.sleep(2.0)
+                assert inner_exc.value.type == "working"
+                assert inner_exc.value.source is inner
+
+            # Scoped limit inside an unlimited working_limit(None) still fires.
+            with working_limit(None):
+                with pytest.raises(LimitExceededError) as under_none_exc:
+                    with working_limit(0.15) as under_none:
+                        await anyio.sleep(2.0)
+                assert under_none_exc.value.type == "working"
+                assert under_none_exc.value.source is under_none
+
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(dataset=[Sample(input="x")], solver=nested_solver()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert log.samples[0].limit is None
+
+
+async def test_sample_working_limit_wins_over_looser_scoped_limit(
+    tmp_path: Path,
+) -> None:
+    """The sample-level working_limit takes precedence over a looser inner scoped limit."""
+
+    @solver
+    def looser_inner_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with working_limit(5.0):
+                await anyio.sleep(5.0)
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(dataset=[Sample(input="x")], solver=looser_inner_solver()),
+            model="mockllm/model",
+            working_limit=1,
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.limit is not None
+    assert sample.limit.type == "working"
+    assert sample.limit.limit == 1
+
+
+async def test_scoped_working_limit_apply_limits_and_run_do_not_kill_sample(
+    tmp_path: Path,
+) -> None:
+    """apply_limits(catch_errors=True) and run(limits=...) catch scoped working limits."""
+
+    @agent
+    def slow_agent() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            await anyio.sleep(2.0)
+            return state
+
+        return execute
+
+    @solver
+    def caller_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            wl = working_limit(0.15)
+            with apply_limits([wl], catch_errors=True) as scope:
+                await anyio.sleep(2.0)
+            assert scope.limit_error is not None
+            assert scope.limit_error.type == "working"
+            assert scope.limit_error.source is wl
+            assert wl.usage >= 0.15
+
+            run_wl = working_limit(0.15)
+            _, err = await run(slow_agent(), "hi", limits=[run_wl])
+            assert err is not None
+            assert err.type == "working"
+            assert err.source is run_wl
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(dataset=[Sample(input="x")], solver=caller_solver()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert log.samples[0].limit is None
+
+
+async def test_scoped_working_limit_as_tool_and_handoff(tmp_path: Path) -> None:
+    """as_tool(limits=[working_limit(...)]) and handoff(limits=[working_limit(...)]) fire."""
+
+    @agent(name="slow_worker", description="Slow worker agent.")
+    def slow_worker() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            await anyio.sleep(2.0)
+            return state
+
+        return execute
+
+    # as_tool
+    log_tool = (
+        await eval_async(
+            Task(
+                dataset=[Sample(input="go")],
+                solver=[
+                    use_tools(as_tool(slow_worker(), limits=[working_limit(0.15)])),
+                    generate(),
+                ],
+            ),
+            model=get_model(
+                "mockllm/model",
+                custom_outputs=[
+                    ModelOutput.for_tool_call(
+                        model="mockllm/model",
+                        tool_name="slow_worker",
+                        tool_arguments={"input": "work"},
+                    ),
+                    ModelOutput.from_content("mockllm/model", "recovered"),
+                ],
+            ),
+            log_dir=str(tmp_path / "tool"),
+        )
+    )[0]
+
+    assert log_tool.status == "success"
+    assert log_tool.samples
+    tool_sample = log_tool.samples[0]
+    assert tool_sample.limit is None
+    tool_messages = [m for m in tool_sample.messages if isinstance(m, ChatMessageTool)]
+    assert len(tool_messages) == 1
+    assert tool_messages[0].error is not None
+    assert tool_messages[0].error.type == "limit"
+    assert "working" in tool_messages[0].error.message
+
+    # handoff
+    log_handoff = (
+        await eval_async(
+            Task(
+                dataset=[Sample(input="go")],
+                solver=[
+                    use_tools(handoff(slow_worker(), limits=[working_limit(0.15)])),
+                    generate(),
+                ],
+            ),
+            model=get_model(
+                "mockllm/model",
+                custom_outputs=[
+                    ModelOutput.for_tool_call(
+                        model="mockllm/model",
+                        tool_name="transfer_to_slow_worker",
+                        tool_arguments={},
+                    ),
+                    ModelOutput.from_content("mockllm/model", "recovered"),
+                ],
+            ),
+            log_dir=str(tmp_path / "handoff"),
+        )
+    )[0]
+
+    assert log_handoff.status == "success"
+    assert log_handoff.samples
+    handoff_sample = log_handoff.samples[0]
+    assert handoff_sample.limit is None
+    assert any(
+        isinstance(m, ChatMessageUser) and "exceeded its working limit" in m.text
+        for m in handoff_sample.messages
+    )
+
+
+@pytest.mark.parametrize("is_background", [False, True])
+async def test_scoped_working_limit_deepagent_subagent(
+    tmp_path: Path, is_background: bool
+) -> None:
+    """subagent(limits=[working_limit(...)]) enforces the limit in sync and background dispatch."""
+
+    @tool
+    def slow_tool() -> Tool:
+        async def execute() -> str:
+            """Sleep longer than the subagent working limit."""
+            await anyio.sleep(2.5)
+            return "finished"
+
+        return execute
+
+    child_model = get_model(
+        "mockllm/model",
+        custom_outputs=[
+            ModelOutput.for_tool_call(
+                model="mockllm/model",
+                tool_name="slow_tool",
+                tool_arguments={},
+            ),
+            ModelOutput.from_content("mockllm/model", "done"),
+        ],
+    )
+    sa = subagent(
+        name="worker",
+        description="Slow worker.",
+        prompt="Call slow_tool.",
+        tools=[slow_tool()],
+        model=child_model,
+        limits=[working_limit(0.15)],
+    )
+    if is_background:
+        parent_outputs = [
+            ModelOutput.for_tool_call(
+                model="mockllm/model",
+                tool_name="agent",
+                tool_arguments={"prompt": "go", "background": True},
+            ),
+            ModelOutput.for_tool_call(
+                model="mockllm/model",
+                tool_name="agent_wait",
+                tool_arguments={"agent_ids": ["AGENT-1"]},
+            ),
+            ModelOutput.for_tool_call(
+                model="mockllm/model",
+                tool_name="submit",
+                tool_arguments={"answer": "ok"},
+            ),
+        ]
+    else:
+        parent_outputs = [
+            ModelOutput.for_tool_call(
+                model="mockllm/model",
+                tool_name="agent",
+                tool_arguments={"prompt": "go"},
+            ),
+            ModelOutput.for_tool_call(
+                model="mockllm/model",
+                tool_name="submit",
+                tool_arguments={"answer": "ok"},
+            ),
+        ]
+
+    log = (
+        await eval_async(
+            Task(
+                dataset=[Sample(input="run worker")],
+                solver=deepagent(subagents=[sa], background=is_background, submit=True),
+            ),
+            model=get_model("mockllm/model", custom_outputs=parent_outputs),
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.limit is None
+    assert sample.working_time is not None and sample.working_time < 1.5
+    tool_texts = [m.text for m in sample.messages if isinstance(m, ChatMessageTool)]
+    assert any("Working time limit exceeded" in text for text in tool_texts)
+
+
+async def test_scoped_working_limit_parallel_siblings_isolated(tmp_path: Path) -> None:
+    """Exceeding one sibling task's working_limit() does not cancel an independent sibling."""
+
+    @solver
+    def parallel_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            a_started = anyio.Event()
+            b_started = anyio.Event()
+            a_done = anyio.Event()
+            errors: dict[str, LimitExceededError | None] = {}
+
+            async def task_a() -> None:
+                a_started.set()
+                await b_started.wait()
+                wl = working_limit(0.15)
+                with apply_limits([wl], catch_errors=True) as scope:
+                    await anyio.sleep(2.0)
+                errors["a"] = scope.limit_error
+                a_done.set()
+
+            async def task_b() -> None:
+                b_started.set()
+                await a_started.wait()
+                wl = working_limit(2.0)
+                with apply_limits([wl], catch_errors=True) as scope:
+                    await a_done.wait()
+                    await anyio.sleep(0.05)
+                errors["b"] = scope.limit_error
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(task_a)
+                tg.start_soon(task_b)
+
+            assert errors["a"] is not None and errors["a"].type == "working"
+            assert errors["b"] is None
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(dataset=[Sample(input="x")], solver=parallel_solver()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert log.samples[0].limit is None
+
+
+async def test_scoped_working_limit_background_task_outliving_parent_scope(
+    tmp_path: Path,
+) -> None:
+    """A background task's working_limit() still fires after its spawning parent scope exits."""
+
+    @solver
+    def bg_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            parent_exited = anyio.Event()
+            bg_done = anyio.Event()
+            bg_error: list[LimitExceededError | None] = []
+
+            async def bg_worker() -> None:
+                await parent_exited.wait()
+                wl = working_limit(0.15)
+                with apply_limits([wl], catch_errors=True) as scope:
+                    await anyio.sleep(2.0)
+                bg_error.append(scope.limit_error)
+                bg_done.set()
+
+            with working_limit(2.0):
+                background(bg_worker)
+            parent_exited.set()
+            await bg_done.wait()
+
+            assert len(bg_error) == 1
+            assert bg_error[0] is not None and bg_error[0].type == "working"
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(dataset=[Sample(input="x")], solver=bg_solver()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert log.samples[0].limit is None
+
+
+async def test_scoped_working_limit_cleanup_exception_and_external_cancel(
+    tmp_path: Path,
+) -> None:
+    """Cleanup exceptions are not masked and external cancellation cleans up registration."""
+
+    @solver
+    def cleanup_and_cancel_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            # Non-cancelled exception raised in finally after working_limit fires
+            # must propagate instead of being masked by LimitExceededError.
+            with pytest.raises(RuntimeError, match="cleanup crashed"):
+                with working_limit(0.1):
+                    try:
+                        await anyio.sleep(2.0)
+                    finally:
+                        raise RuntimeError("cleanup crashed")
+
+            # External cancellation from an enclosing time_limit must not be
+            # misattributed to the inner working_limit and must unregister it.
+            with pytest.raises(LimitExceededError) as exc_info:
+                with time_limit(0.1):
+                    with working_limit(2.0):
+                        await anyio.sleep(2.0)
+            assert exc_info.value.type == "time"
+
+            root = _tree_root(working_limit_tree)
+            assert root is not None
+            assert not root._active_scopes
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(dataset=[Sample(input="x")], solver=cleanup_and_cancel_solver()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert log.samples[0].limit is None
+
+
+async def test_standalone_working_limit_outside_sample() -> None:
+    """Outside a sample, working_limit() enforces wall-clock time on asyncio and trio."""
+    with pytest.raises(LimitExceededError) as exc_info:
+        with working_limit(0.1) as limit:
+            await anyio.sleep(0.5)
+    assert exc_info.value.type == "working"
+    assert exc_info.value.source is limit
+    assert 0.05 < limit.usage < 0.5
+
+    with pytest.raises(LimitExceededError) as zero_exc:
+        with working_limit(0):
+            await anyio.sleep(0.2)
+    assert zero_exc.value.type == "working"
+
+    # Outer tighter than inner
+    with pytest.raises(LimitExceededError) as outer_exc:
+        with working_limit(0.1) as outer:
+            with working_limit(2.0):
+                await anyio.sleep(0.5)
+    assert outer_exc.value.source is outer
+
+    # Inner tighter than outer
+    with working_limit(2.0):
+        with pytest.raises(LimitExceededError) as inner_exc:
+            with working_limit(0.1) as inner:
+                await anyio.sleep(0.5)
+        assert inner_exc.value.source is inner
+
+    # Cleanup exception is not masked
+    with pytest.raises(RuntimeError, match="cleanup crashed"):
+        with working_limit(0.05):
+            try:
+                await anyio.sleep(1.0)
+            finally:
+                raise RuntimeError("cleanup crashed")
+
+
+async def test_scoped_working_limit_fires_in_scorer(tmp_path: Path) -> None:
+    """Scoped working_limit() (top-level and nested) fires during scoring on asyncio and trio."""
+    scorer_results: list[tuple[str, LimitExceededError | None]] = []
+
+    @scorer(metrics=[])
+    def limited_scorer() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            top = working_limit(0.1)
+            with apply_limits([top], catch_errors=True) as top_scope:
+                await anyio.sleep(1.0)
+            scorer_results.append(("top", top_scope.limit_error))
+            assert top_scope.limit_error is not None
+            assert top_scope.limit_error.source is top
+
+            with working_limit(2.0):
+                inner = working_limit(0.1)
+                with apply_limits([inner], catch_errors=True) as inner_scope:
+                    await anyio.sleep(1.0)
+                scorer_results.append(("nested", inner_scope.limit_error))
+                assert inner_scope.limit_error is not None
+                assert inner_scope.limit_error.source is inner
+
+            return Score(value=1.0)
+
+        return score
+
+    @solver
+    def noop_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(
+                dataset=[Sample(input="x")],
+                solver=noop_solver(),
+                scorer=limited_scorer(),
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert [name for name, _ in scorer_results] == ["top", "nested"]
+    assert all(err is not None and err.type == "working" for _, err in scorer_results)
+
+
+async def test_scoped_working_limit_shielded_finally_and_background_parent_unwind(
+    tmp_path: Path,
+) -> None:
+    """Shielded cleanup and background children enforce their own working_limit() while parent unwinds."""
+
+    @solver
+    def shielded_and_bg_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            # 1. Inner working_limit inside a shielded finally still fires.
+            cleanup_errors: list[LimitExceededError | None] = []
+            with pytest.raises(LimitExceededError) as outer_exc:
+                with working_limit(0.1) as outer:
+                    try:
+                        await anyio.sleep(2.0)
+                    finally:
+                        with anyio.CancelScope(shield=True):
+                            cleanup_wl = working_limit(0.1)
+                            with apply_limits(
+                                [cleanup_wl], catch_errors=True
+                            ) as cleanup_scope:
+                                await anyio.sleep(2.0)
+                            cleanup_errors.append(cleanup_scope.limit_error)
+            assert outer_exc.value.source is outer
+            assert len(cleanup_errors) == 1
+            assert cleanup_errors[0] is not None
+            assert cleanup_errors[0].type == "working"
+
+            # 2. A background task whose spawning parent is unwinding in a
+            # shielded finally waiting on it must not deadlock.
+            bg_done = anyio.Event()
+            bg_errors: list[LimitExceededError | None] = []
+
+            async def bg_worker() -> None:
+                bg_wl = working_limit(0.15)
+                with apply_limits([bg_wl], catch_errors=True) as bg_scope:
+                    await anyio.sleep(2.0)
+                bg_errors.append(bg_scope.limit_error)
+                bg_done.set()
+
+            with pytest.raises(LimitExceededError) as bg_outer_exc:
+                with working_limit(0.1) as bg_outer:
+                    background(bg_worker)
+                    try:
+                        await anyio.sleep(2.0)
+                    finally:
+                        with anyio.CancelScope(shield=True):
+                            await bg_done.wait()
+            assert bg_outer_exc.value.source is bg_outer
+            assert len(bg_errors) == 1
+            assert bg_errors[0] is not None and bg_errors[0].type == "working"
+
+            # 3. Unshielded equal nested limits: outermost still wins.
+            with pytest.raises(LimitExceededError) as eq_exc:
+                with working_limit(0.1) as eq_outer:
+                    with working_limit(0.1):
+                        await anyio.sleep(2.0)
+            assert eq_exc.value.source is eq_outer
+
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(dataset=[Sample(input="x")], solver=shielded_and_bg_solver()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert log.samples[0].limit is None
+
+
+async def test_scoped_working_limit_around_eval_does_not_misattribute_to_sample(
+    tmp_path: Path,
+) -> None:
+    """A sample's working-limit monitor checks only its own root, not an enclosing outer limit."""
+    # Direct check: an already-exceeded outer working_limit across a SampleTiming
+    # boundary must not cause the inner sample's monitor to fail the inner sample.
+    outer_clock = _MockTime()
+    inner_clock = _MockTime()
+    outer_token = _sample_timing.set(
+        SampleTiming(start_time=0.0, clock=outer_clock.get_time)
+    )
+    try:
+        with working_limit(1.0):
+            outer_clock.advance(5.0)
+            inner_token = _sample_timing.set(
+                SampleTiming(start_time=0.0, clock=inner_clock.get_time)
+            )
+            try:
+                inner_root = sample_working_limit(None)
+                with inner_root:
+                    fake_sample = MagicMock()
+                    delay = _check_working_limits(fake_sample, inner_root, interval=1.0)
+                    assert delay == 1.0
+                    fake_sample.limit_exceeded.assert_not_called()
+            finally:
+                _sample_timing.reset(inner_token)
+    finally:
+        _sample_timing.reset(outer_token)
+
+    # End-to-end: wrapping eval_async() in a standalone working_limit(0.8)
+    # lets the inner sample start and run under its own monitor, then cancels
+    # the eval via the outer scope without misattributing a sample working limit.
+    solver_started = False
+
+    @solver
+    def inner_sleep_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            nonlocal solver_started
+            solver_started = True
+            await anyio.sleep(5.0)
+            return state
+
+        return solve
+
+    with apply_limits([working_limit(0.8)], catch_errors=True):
+        logs = await eval_async(
+            Task(dataset=[Sample(input="inner")], solver=inner_sleep_solver()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+
+    assert solver_started
+    assert all(
+        log.status == "cancelled" and (not log.samples or log.samples[0].limit is None)
+        for log in logs
+    )
+    eval_files = list(tmp_path.glob("*.eval"))
+    assert len(eval_files) == 1
+    written = await read_eval_log_async(str(eval_files[0]))
+    assert written.status == "cancelled"
+    assert not written.samples or written.samples[0].limit is None
+
+
+async def test_scoped_working_limit_fires_in_shielded_cleanup_after_sample_limit(
+    tmp_path: Path,
+) -> None:
+    """Scoped working_limit() still fires when monitor_working_limit() exits."""
+    # 1. Newly entered working_limit() inside shielded finally after sample root limit fires.
+    cleanup_errors: list[LimitExceededError | None] = []
+
+    @solver
+    def shielded_cleanup_after_sample_limit() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            try:
+                await anyio.sleep(5.0)
+            finally:
+                with anyio.CancelScope(shield=True):
+                    cleanup_wl = working_limit(0.1)
+                    with apply_limits([cleanup_wl], catch_errors=True) as scope:
+                        await anyio.sleep(2.0)
+                    cleanup_errors.append(scope.limit_error)
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(
+                dataset=[Sample(input="x")],
+                solver=shielded_cleanup_after_sample_limit(),
+            ),
+            model="mockllm/model",
+            working_limit=1,
+            log_dir=str(tmp_path / "after_limit"),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert log.samples[0].limit is not None
+    assert log.samples[0].limit.type == "working"
+    assert log.samples[0].limit.limit == 1
+    assert len(cleanup_errors) == 1
+    assert cleanup_errors[0] is not None
+    assert cleanup_errors[0].type == "working"
+    assert cleanup_errors[0].limit == 0.1
+
+    # 2. Already-open shielded working_limit() in a background task receives a
+    # fallback deadline when plan() exits and cancels sample.tg (stopping the monitor).
+    bg_entered = anyio.Event()
+    bg_errors: list[LimitExceededError | None] = []
+
+    @solver
+    def shielded_bg_on_plan_exit() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            async def shielded_bg() -> None:
+                with anyio.CancelScope(shield=True):
+                    bg_wl = working_limit(0.15)
+                    with apply_limits([bg_wl], catch_errors=True) as bg_scope:
+                        bg_entered.set()
+                        await anyio.sleep(2.0)
+                    bg_errors.append(bg_scope.limit_error)
+
+            background(shielded_bg)
+            await bg_entered.wait()
+            return state
+
+        return solve
+
+    log_bg = (
+        await eval_async(
+            Task(
+                dataset=[Sample(input="x")],
+                solver=shielded_bg_on_plan_exit(),
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path / "bg_fallback"),
+        )
+    )[0]
+
+    assert log_bg.status == "success"
+    assert log_bg.samples
+    assert log_bg.samples[0].limit is None
+    assert len(bg_errors) == 1
+    assert bg_errors[0] is not None
+    assert bg_errors[0].type == "working"
+    assert bg_errors[0].limit == 0.15
 
 
 class _MockTime:

@@ -263,6 +263,8 @@ def restore_sample_runtime(value: JsonValue | None, *, check: bool) -> None:
             raise
         if time_root is not None:
             time_root._refresh_deadline()
+        if isinstance(working_root, _WorkingLimit):
+            working_root._notify_monitor()
 
 
 class _PriorAttempts(NamedTuple):
