@@ -360,9 +360,16 @@ path an in-process `agent_bridge()` takes when the scaffold's own task is
 cancelled. What the bridge recorded before the cancellation stays, as it
 does today for a response lost before it reached the scaffold. (Execution
 grants for bridged host tools belong to the sandbox transport's private
-path, which does not cancel its handlers this way.) A transport that wants
-today's sandbox behaviour, where the proxy giving up does not stop the
-host's work, does not cancel the handler.
+path, which does not cancel its handlers this way.) A generation cancelled
+before its output returns is not metered: Inspect charges token, cost and
+turn usage from the returned output, so provider work already under way
+is outside those meters and limits (what the provider itself bills for
+an abandoned request is its own matter). A transport that lets a client's
+disconnect cancel the handler therefore lets that client spend model work
+the limits do not see. A transport that wants today's sandbox behaviour,
+where the proxy giving up does not stop the host's work and every
+generation is metered, does not cancel the handler when its client goes
+away, and bounds it with its own request deadline instead.
 
 ### Sample-ending errors
 
@@ -609,7 +616,10 @@ What the session does not do, and a transport must:
   peer check is described in
   [Sandbox identity scopes and the peer check](agent-bridge-trust-model.md#sandbox-identity-scopes-and-the-peer-check).
 - **Resource limits.** Body size, request rate, concurrency and timeouts.
-  The session processes what it is given.
+  The session processes what it is given. Cancelling a handler leaves a
+  generation in flight unmetered (see [Cancellation](#cancellation)), so a
+  transport that relies on Inspect's token and cost limits as caps does
+  not cancel handlers on client disconnect.
 - **Reply content.** Error bodies carry provider and Inspect messages, as
   the proxy's do; tracebacks stay in the host log, as today.
 
@@ -668,11 +678,14 @@ same Docker coverage. No new job or secret.
    example), the reference pages, the refused
    `agent_bridge_session()` in the Supported Setups table and prose of
    `docs/tamper-evident-logs.qmd`, the session/transport split in
-   `design/agent-bridge-trust-model.md`, and the working-time
-   descriptions that name `sandbox_agent_bridge()` as untracked
-   (`working_limit()` and `suspend_working_limit()` in
-   `ai/util/_limit.py`, the two working-time fields in `ai/log/_log.py`,
-   `ai/event/_subtask.py`), which gain `agent_bridge_session()`. The
+   `design/agent-bridge-trust-model.md`, and every authored working-time
+   description that names `sandbox_agent_bridge()` as untracked, which
+   gains `agent_bridge_session()`: `working_limit()` and
+   `suspend_working_limit()` in `ai/util/_limit.py`, the two working-time
+   fields in `ai/log/_log.py`, `ai/event/_subtask.py`,
+   `ai/event/_tool.py`, `docs/_working_limits.md`,
+   `docs/setting-limits.qmd` (Working Limit) and `docs/dataframe.qmd`
+   (`working_time`). The
    `log/_log.py` change is description-only; the repo's schema and type
    generation process governs whether generated files follow.
 
