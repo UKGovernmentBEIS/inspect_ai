@@ -20,6 +20,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 from opentelemetry.trace import StatusCode
 
+from inspect_ai import Task, eval_async
 from inspect_ai._telemetry._ids import (
     otel_sample_span_id,
     otel_span_id,
@@ -35,8 +36,15 @@ from inspect_ai._telemetry.otel._hooks import (
     otel_enabled,
     register_otel_hooks,
 )
-from inspect_ai._telemetry.otel._mapping import SampleIds
+from inspect_ai._telemetry.otel._mapping import (
+    SampleIds,
+    SpanInfo,
+    nearest_agent_span_id,
+)
 from inspect_ai._util.error import EvalError
+from inspect_ai._util.registry import RegistryInfo, set_registry_info
+from inspect_ai.agent import handoff, react
+from inspect_ai.dataset import Sample
 from inspect_ai.event import (
     ErrorEvent,
     Event,
@@ -49,9 +57,12 @@ from inspect_ai.event import (
     SpanEndEvent,
     ToolEvent,
 )
+from inspect_ai.hooks import _hooks as hooks_module
 from inspect_ai.hooks._hooks import get_all_hooks
-from inspect_ai.model import GenerateConfig, ModelOutput
-from inspect_ai.scorer import Score
+from inspect_ai.log import EvalSample
+from inspect_ai.model import GenerateConfig, Model, ModelOutput, get_model
+from inspect_ai.scorer import Score, includes
+from inspect_ai.tool import Tool, bash, tool
 
 UUID = "sample-uuid-1"
 IDS = SampleIds(
@@ -486,3 +497,201 @@ def test_switch_without_the_extra_warns_once(tmp_path: object) -> None:
     output = result.stdout + result.stderr
     assert output.count("INSPECT_OTEL_ENABLED is ignored") == 1
     assert "hooks enabled" not in output
+
+
+# End to end: mockllm tasks run with the hooks and in-memory exporters.
+
+
+@tool
+def lookup() -> Tool:
+    async def execute(query: str) -> str:
+        """Look up a fact.
+
+        Args:
+          query: What to look up.
+        """
+        return "Paris"
+
+    return execute
+
+
+@pytest.fixture
+def otel_eval(monkeypatch: pytest.MonkeyPatch) -> Exported:
+    spans = InMemorySpanExporter()
+    logs = InMemoryLogRecordExporter()
+    exporter = SampleTraceExporter(
+        SimpleSpanProcessor(spans), SimpleLogRecordProcessor(logs)
+    )
+    hook = OTelHooks(exporter)
+    set_registry_info(
+        hook, RegistryInfo(type="hooks", name="otel_test", metadata={"description": ""})
+    )
+    monkeypatch.setenv(OTEL_ENABLED_ENV, "1")
+    # Keeps init_hooks() from registering a second, OTLP-backed instance.
+    monkeypatch.setattr(otel_hooks, "_registered", True)
+    monkeypatch.setattr(hooks_module, "get_all_hooks", lambda: [hook])
+    return Exported(exporter, spans, logs)
+
+
+def handoff_task() -> Task:
+    researcher = react(
+        name="researcher", description="Looks things up", tools=[lookup()]
+    )
+    supervisor = react(name="supervisor", tools=[handoff(researcher)])
+    return Task(
+        dataset=[Sample(id="france", input="Capital of France?", target="Paris")],
+        solver=supervisor,
+        scorer=includes(),
+        epochs=2,
+    )
+
+
+def handoff_model() -> Model:
+    one_run = [
+        ModelOutput.for_tool_call("mockllm/model", "transfer_to_researcher", {}),
+        ModelOutput.for_tool_call("mockllm/model", "lookup", {"query": "France"}),
+        ModelOutput.for_tool_call("mockllm/model", "submit", {"answer": "Paris"}),
+        ModelOutput.for_tool_call("mockllm/model", "submit", {"answer": "Paris"}),
+    ]
+    return get_model("mockllm/model", custom_outputs=one_run * 2)
+
+
+def sandbox_task() -> Task:
+    return Task(
+        dataset=[Sample(input="Say hi", target="hi")],
+        solver=react(tools=[bash()]),
+        scorer=includes(),
+        sandbox="local",
+    )
+
+
+def sandbox_model() -> Model:
+    return get_model(
+        "mockllm/model",
+        custom_outputs=[
+            ModelOutput.for_tool_call("mockllm/model", "bash", {"command": "echo hi"}),
+            ModelOutput.for_tool_call("mockllm/model", "submit", {"answer": "hi"}),
+        ],
+    )
+
+
+def check_trace(exported: Exported, sample: EvalSample) -> list[ReadableSpan]:
+    """Check a sample run's trace against its transcript; return its spans."""
+    uuid = sample.uuid
+    assert uuid is not None
+    trace_id = int(otel_trace_id(uuid), 16)
+    spans = [s for s in exported.finished_spans() if s.context.trace_id == trace_id]
+    begins = [e for e in sample.events if isinstance(e, SpanBeginEvent)]
+    tree = {e.id: SpanInfo(e.id, e.parent_id, e.name, e.type) for e in begins}
+
+    def otel_id(inspect_id: str) -> int:
+        return int(otel_span_id(uuid, inspect_id), 16)
+
+    (root,) = [s for s in spans if s.name == "inspect.sample"]
+    assert root.parent is None
+    assert (root.attributes or {})["inspect.epoch"] == sample.epoch
+    by_inspect_id = {
+        str((s.attributes or {})["inspect.span.id"]): s
+        for s in spans
+        if s.attributes and "inspect.span.id" in s.attributes
+    }
+    # The init span and its children are recorded before hooks receive events.
+    missing = {id for id in tree if id not in by_inspect_id}
+    assert {tree[id].type for id in missing} <= {"init"}
+    for id, span in by_inspect_id.items():
+        info = tree[id]
+        assert span.context.span_id == otel_id(id)
+        assert span.parent is not None
+        if info.parent_id in by_inspect_id:
+            assert span.parent.span_id == otel_id(info.parent_id)
+        else:
+            assert span.parent.span_id == root.context.span_id
+
+    models = [e for e in sample.events if isinstance(e, ModelEvent)]
+    model_spans = [s for s in spans if s.name == "chat model"]
+    assert len(model_spans) == len(models)
+    assert sorted(s.parent.span_id for s in model_spans if s.parent) == sorted(
+        otel_id(e.span_id) for e in models if e.span_id
+    )
+
+    for span in spans:
+        attributes = span.attributes or {}
+        assert attributes["inspect.sample.uuid"] == uuid
+        own_id = attributes.get("inspect.span.id")
+        parent_id = None
+        if span.parent is not None:
+            parent_id = next(
+                (
+                    i
+                    for i, s in by_inspect_id.items()
+                    if s.context.span_id == span.parent.span_id
+                ),
+                None,
+            )
+        start_from = own_id if isinstance(own_id, str) else parent_id
+        assert attributes.get("inspect.agent.span_id") == nearest_agent_span_id(
+            start_from, tree
+        )
+
+    starts = [
+        r.log_record
+        for r in exported.records("inspect.span.start")
+        if r.log_record.trace_id == trace_id
+    ]
+    assert sorted(r.span_id or 0 for r in starts) == sorted(
+        otel_id(id) for id in by_inspect_id
+    )
+    return spans
+
+
+async def test_handoff_traces(otel_eval: Exported) -> None:
+    (log,) = await eval_async(
+        handoff_task(),
+        model=handoff_model(),
+        max_samples=1,
+    )
+    assert log.status == "success"
+    assert log.samples is not None and len(log.samples) == 2
+    researchers: list[str] = []
+    for sample in log.samples:
+        spans = check_trace(otel_eval, sample)
+        names = [s.name for s in spans]
+        for name in [
+            "solvers",
+            "react",
+            "invoke_agent supervisor",
+            "researcher",
+            "execute_tool transfer_to_researcher",
+            "invoke_agent researcher",
+            "execute_tool lookup",
+            "scorers",
+            "includes",
+        ]:
+            assert name in names
+        (researcher,) = [s for s in spans if s.name == "invoke_agent researcher"]
+        attributes = researcher.attributes or {}
+        assert attributes["gen_ai.agent.name"] == "researcher"
+        assert attributes["inspect.agent.span_id"] == attributes["inspect.span.id"]
+        researchers.append(str(attributes["inspect.agent.span_id"]))
+    assert len(set(researchers)) == 2
+
+    tool_calls = otel_eval.records("inspect.tool.call")
+    assert sorted(
+        str((r.log_record.attributes or {})["gen_ai.tool.name"]) for r in tool_calls
+    ) == sorted(["transfer_to_researcher", "lookup", "submit", "submit"] * 2)
+    assert len(otel_eval.records("gen_ai.evaluation.result")) == 2
+    assert len(otel_eval.records("inspect.sample.start")) == 2
+
+
+async def test_sandbox_exec_and_score_traces(otel_eval: Exported) -> None:
+    (log,) = await eval_async(sandbox_task(), model=sandbox_model())
+    assert log.status == "success"
+    assert log.samples is not None
+    (sample,) = log.samples
+    spans = check_trace(otel_eval, sample)
+    (bash_span,) = [s for s in spans if s.name == "execute_tool bash"]
+    execs = [e for e in bash_span.events if e.name == "inspect.sandbox.exec"]
+    assert len(execs) == 1
+    assert (execs[0].attributes or {})["process.exit.code"] == 0
+    (score,) = otel_eval.records("gen_ai.evaluation.result")
+    assert (score.log_record.attributes or {})["gen_ai.evaluation.name"] == "includes"
