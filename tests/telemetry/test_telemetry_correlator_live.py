@@ -356,6 +356,49 @@ def test_a_root_is_missing_once_its_exec_has_finished_and_the_grace_has_passed(
     assert len(live.sink.missing) == 1
 
 
+def test_a_root_still_queued_behind_a_backlog_is_not_missing(live: Live) -> None:
+    registered(live)
+    live.correlator.exec_finished(finished("m", 100))
+    live.clock.now += 3.1
+    live.correlator.tick(caught_up=False)
+    assert live.sink.missing == []
+    live.correlator.event(root())
+    live.correlator.tick(caught_up=False)
+    live.correlator.close()
+    assert live.sink.missing == []
+    assert live.sink.attributions() == [(100, "root")]
+
+
+def test_a_root_is_missing_once_the_stream_has_passed_the_grace(live: Live) -> None:
+    registered(live)
+    live.correlator.exec_finished(finished("m", 100))
+    # The exec finished at 12:00:00, by Inspect's clock.
+    live.correlator.event(tetragon("process_exec", 300, parent=1, time=2))
+    live.correlator.tick(caught_up=False)
+    assert live.sink.missing == []
+    live.correlator.event(tetragon("process_exec", 301, parent=1, time=3))
+    live.correlator.tick(caught_up=False)
+    (missing,) = live.sink.missing
+    assert missing.missing.exec.marker == "m"
+
+
+def test_a_late_root_withdraws_its_missing_record(live: Live) -> None:
+    registered(live)
+    live.correlator.exec_finished(finished("m", 100))
+    live.clock.now += 3.1
+    live.correlator.tick()
+    live.correlator.event(root())
+    live.correlator.tick()
+    reported, withdrawn = live.sink.missing
+    assert not reported.withdrawn and withdrawn.withdrawn
+    assert withdrawn.record["inspect.correction"] is True
+    assert withdrawn.record["inspect.root_missing.withdrawn"] is True
+    assert withdrawn.record["inspect.exec.marker"] == "m"
+    assert live.correlator.counts["roots_missing_withdrawn"] == 1
+    live.correlator.close()
+    assert len(live.sink.missing) == 2
+
+
 def test_an_exec_whose_process_never_started_is_not_missing_a_root(live: Live) -> None:
     live.correlator.register(registration("m"))
     live.correlator.exec_finished(finished("m", None))
@@ -464,7 +507,15 @@ def test_live_attribution_of_fixtures_matches_offline(
             # Host processes, and events in unknown containers, are dropped.
             assert expected.attribution == "unattributed"
     expected_missing = [m.exec.marker for m in offline.roots.missing]
-    assert [m.missing.exec.marker for m in sink.missing] == expected_missing
+    # With events in reverse, stream time passes the grace before a root event
+    # arrives, so a root can be reported missing and then withdrawn.
+    withdrawn = [m.missing.exec.marker for m in sink.missing if m.withdrawn]
+    reported = [m.missing.exec.marker for m in sink.missing if not m.withdrawn]
+    for marker in withdrawn:
+        reported.remove(marker)
+    assert reported == expected_missing
+    if order != "reversed":
+        assert withdrawn == []
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
@@ -822,6 +873,18 @@ def test_forged_markers_corrections_and_missing_roots_are_exported(
     assert missing.attributes["inspect.exec.marker"] == "n"
     assert missing.attributes["inspect.exec.pid"] == 200
     assert len(exported.records("inspect_root_missing")) == 1
+
+    # The root of n arrives late: a correction, and no second span.
+    correlator.event(root(pid=200, marker="n"))
+    correlator.tick()
+    withdrawn = [
+        r
+        for r in exported.records("inspect.process.correction")
+        if r.log_record.attributes is not None
+        and r.log_record.attributes.get("inspect.root_missing.withdrawn") is True
+    ]
+    assert len(withdrawn) == 1
+    exported.span("inspect_root_missing")
 
 
 def test_closing_the_sink_waits_only_briefly_for_an_unreachable_collector(

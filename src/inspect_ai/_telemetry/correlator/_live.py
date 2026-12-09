@@ -16,7 +16,10 @@ What differs from offline is when records are emitted:
 - A process span is emitted once the process has exited, or been replaced by
   `execve`, and its exec event has been emitted.
 - An exec's root is declared missing when the exec has finished, its PID is
-  known, and no root event has arrived `root_grace` seconds later.
+  known, and no root event has arrived by `root_grace` seconds after its end,
+  as shown either by Tetragon's stream (an event that late has been processed)
+  or, when the worker has caught up with its queue, by the clock. If the root
+  event arrives later, a record withdrawing the missing root is emitted.
 - A sample's state is kept until `sample_grace` seconds after Inspect reports
   its end, or `max_sample_age` seconds after it was first seen.
 """
@@ -73,6 +76,8 @@ class ProcessSpan(NamedTuple):
 class RootMissingOutput(NamedTuple):
     record: dict[str, Any]
     missing: RootMissing
+    withdrawn: bool = False
+    """Whether this withdraws a missing root reported earlier, since it was found."""
 
 
 class RecordSink(Protocol):
@@ -164,7 +169,8 @@ class LiveCorrelator:
                 still running when their sample's state is discarded.
             hold: Seconds an event without a link waits for one.
             root_grace: Seconds after an exec finishes before its root is
-                declared missing.
+                declared missing, by Tetragon's event times or, when the
+                worker has caught up, by `clock`.
             sample_grace: Seconds after a sample ends before its state is discarded.
             max_sample_age: Seconds after a sample is first seen before its state
                 is discarded, whether or not it has ended.
@@ -174,6 +180,8 @@ class LiveCorrelator:
         self._wall_clock_ns = wall_clock_ns
         self._hold = hold
         self._root_grace = root_grace
+        self._stream_ns: int | None = None
+        """Tetragon's timestamp of the latest event added."""
         self._sample_grace = sample_grace
         self._max_sample_age = max_sample_age
         self._execs: dict[str, _ExecRecords] = {}
@@ -234,6 +242,10 @@ class LiveCorrelator:
     def event(self, event: Event) -> None:
         """Add a Tetragon event. Events outside any container are dropped."""
         self.counts["events"] += 1
+        if event.time is not None and (
+            self._stream_ns is None or event.time > self._stream_ns
+        ):
+            self._stream_ns = event.time
         prefix = event.process.container
         if prefix is None:
             self.counts["host_events"] += 1
@@ -246,8 +258,13 @@ class LiveCorrelator:
 
     # Output.
 
-    def tick(self) -> None:
-        """Emit what is ready, and discard expired state. Call regularly."""
+    def tick(self, caught_up: bool = True) -> None:
+        """Emit what is ready, and discard expired state. Call regularly.
+
+        Args:
+            caught_up: Whether all events read from Tetragon so far have been
+                added, so the clock can show that a root event isn't coming.
+        """
         now = self._clock()
         expired = [e for t, e in self._pending if now - t >= self._hold]
         if expired:
@@ -261,9 +278,10 @@ class LiveCorrelator:
             if (
                 finish
                 or sample.dirty
+                or sample.awaiting_root
                 or (sample.wake_at is not None and now >= sample.wake_at)
             ):
-                self._process(sample, now, finish)
+                self._process(sample, now, finish, caught_up)
             if finish:
                 if sample.ended_at is None:
                     self.counts["samples_expired"] += 1
@@ -273,7 +291,7 @@ class LiveCorrelator:
         """Emit everything held and discard all state, as at the end of a run."""
         now = self._clock()
         for sample in list(self._samples.values()):
-            self._process(sample, now, finish=True)
+            self._process(sample, now, finish=True, caught_up=True)
             self._discard(sample)
         self.counts["unknown_container_events"] += len(self._pending)
         self._pending = []
@@ -366,7 +384,9 @@ class LiveCorrelator:
         elif event.clone_parent:
             sample.clone_parent.add(exec_id)
 
-    def _process(self, sample: _Sample, now: float, finish: bool) -> None:
+    def _process(
+        self, sample: _Sample, now: float, finish: bool, caught_up: bool
+    ) -> None:
         sample.dirty = False
         sample.wake_at = None
         attribution = sample.attribution
@@ -403,6 +423,16 @@ class LiveCorrelator:
 
         self._emit_spans(sample, finish)
 
+        for marker in sorted(changes.roots, key=sample.markers.__getitem__):
+            if marker in sample.missing_reported and marker in attribution.accepted:
+                sample.missing_reported.discard(marker)
+                self.counts["roots_missing_withdrawn"] += 1
+                missing = RootMissing(attribution.execs[marker], "no_root_event")
+                record = root_missing_record(missing)
+                record["inspect.correction"] = True
+                record["inspect.root_missing.withdrawn"] = True
+                self._sink.root_missing(RootMissingOutput(record, missing, True))
+
         markers = sample.markers if finish else sample.awaiting_root
         for marker in sorted(markers, key=sample.markers.__getitem__):
             info = attribution.execs[marker]
@@ -417,8 +447,15 @@ class LiveCorrelator:
                 # Looked at again when the exec's records change.
                 sample.awaiting_root.discard(marker)
                 continue
+            # The root event may still be queued behind other events, so the
+            # clock counts only once the worker has caught up.
             due = (known.finished_at or now) + self._root_grace
-            if finish or now >= due:
+            streamed_past = (
+                self._stream_ns is not None
+                and info.finished is not None
+                and self._stream_ns >= info.finished + round(self._root_grace * 1e9)
+            )
+            if finish or streamed_past or (caught_up and now >= due):
                 sample.awaiting_root.discard(marker)
                 sample.missing_reported.add(marker)
                 self.counts["roots_missing"] += 1

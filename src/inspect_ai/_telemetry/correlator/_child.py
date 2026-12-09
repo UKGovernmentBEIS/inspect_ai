@@ -241,7 +241,7 @@ def run_child(
                 progress.processed += 1
             now = time.monotonic()
             if now >= next_tick:
-                correlator.tick()
+                correlator.tick(caught_up=items.empty())
                 next_tick = now + tick_interval
             if now >= next_stats:
                 counts = dict(

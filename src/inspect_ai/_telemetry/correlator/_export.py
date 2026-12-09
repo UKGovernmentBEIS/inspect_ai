@@ -144,6 +144,17 @@ class OTelSink:
         parent = self._parent(
             exec.sample_uuid, ProcessAttribution("root", exec.sample_uuid, exec)
         )
+        if output.withdrawn:
+            # The span reporting the missing root was exported and can't be removed.
+            self._providers.logger.emit(
+                timestamp=exec.finished or exec.registered,
+                context=parent,
+                severity_number=SeverityNumber.INFO,
+                event_name=CORRECTION_EVENT,
+                body=json.dumps(output.record),
+                attributes=attributes,
+            )
+            return
         otel_span = self._providers.start_span(
             ROOT_MISSING_SPAN,
             trace_id=_trace_id(exec.sample_uuid),
