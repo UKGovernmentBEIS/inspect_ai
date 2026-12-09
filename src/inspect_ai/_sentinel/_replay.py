@@ -28,7 +28,6 @@ from inspect_ai.event._timeline import (
     TimelineSpan,
     _call_failed,
     _timeline_build,
-    is_origin_utility_wrapper,
     is_utility_wrapper,
 )
 from inspect_ai.event._tool import ToolEvent
@@ -2823,9 +2822,7 @@ def _timeline_conversations(
 ) -> dict[object, str]:
     """The conversation of each event a stored timeline holds.
 
-    A call recorded as `"utility"` that the timeline wrapped for that origin (`is_origin_utility_wrapper`) is in the conversation it would be in unwrapped, the one holding its wrapper: recording the origin moves no call to another conversation.
-
-    A call the timeline wrapped by its other rules (a warm-up, a helper under another system prompt) stays in the conversation of the agent span holding it when it was recorded in that span, as live it was made there. One recorded outside the span (a solver's warm-up beside the sole agent the timeline made its root) keeps the wrapper's conversation.
+    A call the timeline wrapped (a warm-up, a helper under another system prompt) stays in the conversation of the agent span holding it when it was recorded in that span, as live it was made there. One recorded outside the span (a solver's warm-up beside the sole agent the timeline made its root) keeps the wrapper's conversation.
     """
     conversations: dict[object, str] = {}
     parents = {e.id: e.parent_id for e in events if isinstance(e, SpanBeginEvent)}
@@ -2845,9 +2842,8 @@ def _timeline_conversations(
 
     def wrapper_conversation(wrapper: TimelineSpan, conversation: str) -> str:
         wrapped = wrapper.content[0]
-        if is_origin_utility_wrapper(wrapper) or (
-            isinstance(wrapped, TimelineEvent)
-            and recorded_in(wrapped.event, conversation)
+        if isinstance(wrapped, TimelineEvent) and recorded_in(
+            wrapped.event, conversation
         ):
             return conversation
         return wrapper.id

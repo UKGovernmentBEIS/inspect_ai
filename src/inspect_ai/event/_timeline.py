@@ -41,7 +41,6 @@ from inspect_ai.model import (
     ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
-    ContentToolUse,
 )
 from inspect_ai.util._span import AgentSpans
 
@@ -594,13 +593,12 @@ def _classify_spans(
 
     Agent results are extracted first, while every model call is still in its span's content: a result can reach only a call that is then wrapped as utility, such as a summary call just after the sub-agent finished.
 
-    Calls recorded as `"utility"` are wrapped last (`_wrap_origin_utility_events`). Every pass before it gives such a call the rules of one recorded as `"agent"`, so recording that origin changes nothing in the tree but the wrapper around the call.
+    A call recorded as `"utility"` gets the rules of one recorded as `"agent"` in every pass (`_may_be_turn`), so recording that origin changes nothing in the tree.
     """
     _extract_agent_results(root, inputs)
     turns = _continuity(root, inputs) if continuity else None
     _wrap_utility_events(root, inputs, turns)
     _classify_utility_agents(root, inputs)
-    _wrap_origin_utility_events(root)
 
 
 def _unwrap_solver_span(span: EventTreeSpan) -> EventTreeSpan:
@@ -1961,18 +1959,6 @@ def _has_tool_calls(event: ModelEvent) -> bool:
     return False
 
 
-def _acts(event: ModelEvent) -> bool:
-    """Whether a model call used a tool: a tool call, or a provider-side tool use (web search, code execution, remote MCP) recorded in its content, in any of its choices."""
-    if any(choice.message.tool_calls for choice in event.output.choices):
-        return True
-    return any(
-        isinstance(part, ContentToolUse)
-        for choice in event.output.choices
-        if not isinstance(choice.message.content, str)
-        for part in choice.message.content
-    )
-
-
 def _wrap_utility_events(
     agent: TimelineSpan,
     inputs: _Inputs,
@@ -1997,7 +1983,7 @@ def _wrap_utility_events(
     recorded as ``"agent"`` goes through the rules above, as a call with no
     ``origin`` does, since a bridged agent's warm-ups and helper calls are
     recorded as ``"agent"``. So does a call recorded as ``"utility"``
-    (``_may_be_turn``), which ``_wrap_origin_utility_events`` wraps later.
+    (``_may_be_turn``).
 
     With `turns` (replay's log driver only: `_continuity`), where calls
     record no ``origin`` and one of a conversation's calls continues another,
@@ -2093,7 +2079,6 @@ def _wrap_utility_events(
 
 
 _UTILITY_WRAPPER_PREFIX = "utility-"
-_ORIGIN_UTILITY_WRAPPER_PREFIX = "utility-origin-"
 _UTILITY_WRAPPER_NAME = "utility"
 
 
@@ -2113,100 +2098,17 @@ def is_utility_wrapper(span: TimelineSpan) -> bool:
     event = span.content[0].event
     if event.span_id == span.id:
         return False
-    return event.uuid is None or span.id in (
-        f"{_UTILITY_WRAPPER_PREFIX}{event.uuid}",
-        f"{_ORIGIN_UTILITY_WRAPPER_PREFIX}{event.uuid}",
-    )
-
-
-def is_origin_utility_wrapper(span: TimelineSpan) -> bool:
-    """Whether `span` is the wrapper `_wrap_origin_utility_events` made for a call recorded as `"utility"`.
-
-    Without it the call is a direct event of the span holding the wrapper, as it was before bridged requests recorded that origin.
-    """
-    return is_utility_wrapper(span) and span.id.startswith(
-        _ORIGIN_UTILITY_WRAPPER_PREFIX
-    )
+    return event.uuid is None or span.id == f"{_UTILITY_WRAPPER_PREFIX}{event.uuid}"
 
 
 def _may_be_turn(event: ModelEvent, inputs: _Inputs) -> bool:
     """An agent turn by its recorded origin, or a call that records none and is not in `inputs.outside`.
 
-    A call recorded as `"utility"` is judged as one recorded as `"agent"`: before bridged requests recorded that origin it was `"agent"`, and `_wrap_origin_utility_events` wraps it afterwards.
+    A call recorded as `"utility"` is judged as one recorded as `"agent"`, which it was before bridged requests recorded that origin. Depth-limited scans and replay read this tree, so the classification, which comes from a request the sandbox can shape, does not change it. The viewer shows these calls as utility.
     """
     if event.origin is None:
         return id(event) not in inputs.outside
     return event.origin == "utility" or is_agent_turn(event.origin)
-
-
-def _wrap_origin_utility_events(span: TimelineSpan) -> None:
-    """Wrap each call recorded as `"utility"` that used no tool as a synthetic utility span.
-
-    A bridged agent classifies a request as utility (a summary, a title). The classification comes from the request, which the sandbox can shape, so a call that acts (`_acts`) is not hidden by it. Runs after every other pass (`_classify_spans`), on the calls still in their span's content: one that `_wrap_utility_events` wrapped keeps that wrapper.
-
-    A call is not wrapped where scans read this span through it (`_calls_scans_read`). Depth-limited scans count the spans that hold model calls (Inspect Scout's `llm_scanner(depth=)`, Inspect Sentinel's `as_scanner(depth=)`), and Scout's `llm_scanner` reads a span's conversation from the last call of each compaction region and the first after a trim. So they count the same levels and read the same messages as with those calls recorded as `"agent"`.
-
-    Operates recursively on the entire span tree.
-    """
-    original_spans = [
-        item
-        for item in span.content
-        if isinstance(item, TimelineSpan) and not is_utility_wrapper(item)
-    ]
-
-    def wraps(event: Event) -> bool:
-        return (
-            isinstance(event, ModelEvent)
-            and event.origin == "utility"
-            and not _acts(event)
-        )
-
-    read = _calls_scans_read(span)
-    new_content: list[TimelineEvent | TimelineSpan] = []
-    for index, item in enumerate(span.content):
-        if isinstance(item, TimelineEvent) and wraps(item.event) and index not in read:
-            wrapper = TimelineSpan(
-                id=f"{_ORIGIN_UTILITY_WRAPPER_PREFIX}{item.event.uuid or f'{span.id}-{index}'}",
-                name=_UTILITY_WRAPPER_NAME,
-                span_type="agent",
-                content=[item],
-            )
-            wrapper.utility = True
-            new_content.append(wrapper)
-        else:
-            new_content.append(item)
-    span.content = new_content
-    for item in original_spans:
-        _wrap_origin_utility_events(item)
-    for branch in span.branches:
-        _wrap_origin_utility_events(branch)
-
-
-def _calls_scans_read(span: TimelineSpan) -> set[int]:
-    """Indexes in a span's content of the model calls scans read it through.
-
-    The last call of each recorded span, the last before each compaction and the end, and the first after each compaction, whose input shows what a trim dropped.
-    """
-    of_recorded: dict[str | None, int] = {}
-    read: set[int] = set()
-    last: int | None = None
-    compacted = False
-    for index, item in enumerate(span.content):
-        if not isinstance(item, TimelineEvent):
-            continue
-        if isinstance(item.event, ModelEvent):
-            of_recorded[item.event.span_id] = index
-            last = index
-            if compacted:
-                read.add(index)
-                compacted = False
-        elif isinstance(item.event, CompactionEvent):
-            compacted = True
-            if last is not None:
-                read.add(last)
-    if last is not None:
-        read.add(last)
-    return read | set(of_recorded.values())
 
 
 def _is_warmup_call(event: ModelEvent, inputs: _Inputs) -> bool:

@@ -85395,12 +85395,12 @@ function convertServerSpan(server, lookup) {
 			return;
 		}
 		const items = next?.branchedFrom ? node.content.slice(0, forkIndex(node, next.branchedFrom) + 1) : node.content;
-		for (const item of items) content.push(item.type === "event" ? new TimelineEvent(stripSuffix(item.event, `:${node.id}`, node.id)) : item);
+		for (const item of items.flatMap(unwrapUtilityRequest)) content.push(item.type === "event" ? new TimelineEvent(stripSuffix(item.event, `:${node.id}`, node.id)) : item);
 	});
 	const events = content.flatMap((c) => c.type === "event" ? [c.event] : []);
-	if (events.length === content.length) return buildTimeline(events);
+	if (events.length === content.length) return wrapUtilityRequests(buildTimeline(events));
 	const host = path[0];
-	return {
+	return wrapUtilityRequests({
 		name: host.name,
 		description: "",
 		root: new TimelineSpan({
@@ -85409,7 +85409,7 @@ function convertServerSpan(server, lookup) {
 			spanType: host.spanType,
 			content: rebuildEventRuns(content)
 		})
-	};
+	});
 }
 function rebuildEventRuns(content) {
 	const result = [];
@@ -85919,7 +85919,7 @@ function eventToNode(event) {
 * the primary prompt. A call recorded as "agent" goes through the rules
 * above, as a call with no `origin` does, since a bridged agent's warm-ups
 * and helper calls are recorded as "agent". So does a call recorded as
-* "utility" (mayBeTurn), which wrapOriginUtilityEvents wraps later.
+* "utility" (mayBeTurn).
 *
 * Operates recursively on the entire span tree.
 */ function wrapUtilityEvents(agent) {
@@ -85972,9 +85972,9 @@ function eventToNode(event) {
 /**
 * An agent turn by its recorded origin, or a call that records none.
 *
-* A call recorded as "utility" is judged as one recorded as "agent": before
-* bridged requests recorded that origin it was "agent", and
-* wrapOriginUtilityEvents wraps it afterwards.
+* A call recorded as "utility" is judged as one recorded as "agent", which
+* it was before bridged requests recorded that origin, so buildTimeline
+* matches Python's timeline_build. wrapUtilityRequests shows it as utility.
 */ function mayBeTurn(event) {
 	return event.origin == null || event.origin === "utility" || isAgentTurn(event.origin);
 }
@@ -85990,78 +85990,56 @@ function eventToNode(event) {
 	});
 }
 /**
-* Whether `span` is a span the timeline made to hold one utility call of
-* the agent span it sits in, rather than an agent span of the log: its id is
-* made from the call's uuid, and the call was recorded outside a span with
-* that id.
-*/ function isUtilityWrapper(span) {
-	const wrapped = span.content[0];
-	if (!span.utility || span.name !== "utility" || !span.id.startsWith("utility-") || span.content.length !== 1 || wrapped?.type !== "event") return false;
-	const { uuid, span_id } = wrapped.event;
-	return span_id !== span.id && (uuid == null || span.id === `utility-${uuid}` || span.id === `utility-origin-${uuid}`);
-}
-/**
-* Wrap each call recorded as "utility" that used no tool as a synthetic
-* utility span.
+* A timeline with each model call recorded as "utility" that used no tool
+* shown as a utility span, for display.
 *
 * A bridged agent classifies a request as utility (a summary, a title). The
 * classification comes from the request, which the sandbox can shape, so a
-* call that acts is not hidden by it. Runs after every other pass, on the
-* calls still in their span's content: one that wrapUtilityEvents wrapped
-* keeps that wrapper. Every pass before it gives such a call the rules of
-* one recorded as "agent", so recording that origin changes nothing in the
-* tree but the wrapper around the call.
-*
-* A call is not wrapped where scans read this span through it
-* (callsScansRead). Depth-limited scans count the spans that hold model
-* calls, and Inspect Scout's llm_scanner reads a span's conversation from the
-* last call of each compaction region and the first after a trim. So they
-* count the same levels and read the same messages as with those calls
-* recorded as "agent".
-*
-* Operates recursively on the entire span tree.
-*/ function wrapOriginUtilityEvents(span) {
-	const originalSpans = span.content.filter((item) => item.type === "span" && !isUtilityWrapper(item));
-	const wraps = (event) => event.origin === "utility" && !acts(event);
-	const read = callsScansRead(span);
-	span.content = span.content.map((item, index) => {
-		if (item.type === "event" && item.event.event === "model" && wraps(item.event) && !read.has(index)) {
-			const wrapper = createTimelineSpan(`utility-origin-${item.event.uuid ?? `${span.id}-${index}`}`, "utility", "agent", [item]);
-			wrapper.utility = true;
-			return wrapper;
-		}
-		return item;
-	});
-	for (const item of originalSpans) wrapOriginUtilityEvents(item);
-	for (const branch of span.branches) wrapOriginUtilityEvents(branch);
+* call that acts is not hidden by it, and a span whose every model call
+* would be hidden keeps its last. Python's timeline_build does not wrap
+* these calls, since scans and replay read its tree, so this also applies to
+* the timelines a log stores.
+*/ function wrapUtilityRequests(timeline) {
+	return {
+		...timeline,
+		root: wrapUtilityRequestsIn(timeline.root)
+	};
 }
+var utilityRequestWrappers = /* @__PURE__ */ new WeakSet();
 /**
-* Indexes in a span's content of the model calls scans read it through: the
-* last call of each recorded span, the last before each compaction and the
-* end, and the first after each compaction, whose input shows what a trim
-* dropped.
-*/ function callsScansRead(span) {
-	const ofRecorded = /* @__PURE__ */ new Map();
-	const read = /* @__PURE__ */ new Set();
-	let last = null;
-	let compacted = false;
-	for (const [index, item] of span.content.entries()) {
-		if (item.type !== "event") continue;
-		if (item.event.event === "model") {
-			ofRecorded.set(item.event.span_id ?? null, index);
-			last = index;
-			if (compacted) {
-				read.add(index);
-				compacted = false;
-			}
-		} else if (item.event.event === "compaction") {
-			compacted = true;
-			if (last !== null) read.add(last);
-		}
-	}
-	if (last !== null) read.add(last);
-	for (const index of ofRecorded.values()) read.add(index);
-	return read;
+* The call a wrapUtilityRequests wrapper holds, so a timeline rebuilt from
+* shown content (spliceToTimeline) sees the events the builder saw.
+*/ function unwrapUtilityRequest(item) {
+	return item.type === "span" && utilityRequestWrappers.has(item) ? item.content : [item];
+}
+function wrapUtilityRequestsIn(span) {
+	if (span.utility) return span;
+	const hides = (item) => item.type === "event" && item.event.event === "model" && item.event.origin === "utility" && !acts(item.event);
+	const calls = span.content.flatMap((item, index) => item.type === "event" && item.event.event === "model" ? [index] : []);
+	const kept = calls.every((index) => {
+		const item = span.content[index];
+		return item !== void 0 && hides(item);
+	}) ? calls.at(-1) : void 0;
+	const content = span.content.map((item, index) => {
+		if (item.type === "span") return wrapUtilityRequestsIn(item);
+		if (!hides(item) || index === kept) return item;
+		const wrapper = createTimelineSpan(`utility-origin-${item.event.uuid ?? `${span.id}-${index}`}`, "utility", "agent", [item], true);
+		utilityRequestWrappers.add(wrapper);
+		return wrapper;
+	});
+	return new TimelineSpan({
+		id: span.id,
+		name: span.name,
+		spanType: span.spanType,
+		content,
+		branches: span.branches.map(wrapUtilityRequestsIn),
+		branchedFrom: span.branchedFrom,
+		description: span.description,
+		utility: span.utility,
+		toolInvoked: span.toolInvoked,
+		agentResult: span.agentResult,
+		outline: span.outline
+	});
 }
 function isWarmupCall(event) {
 	if (event.config.max_tokens == null || event.config.max_tokens > 1) return false;
@@ -86274,7 +86252,6 @@ function buildTimeline(events) {
 			extractAgentResults(agentNode);
 			wrapUtilityEvents(agentNode);
 			classifyUtilityAgents(agentNode);
-			wrapOriginUtilityEvents(agentNode);
 			if (initSpanObj) agentNode.content = [initSpanObj, ...agentNode.content];
 			if (scoringSpan) agentNode.content.push(scoringSpan);
 			root = agentNode;
@@ -86295,7 +86272,6 @@ function buildTimeline(events) {
 			extractAgentResults(agentRoot);
 			wrapUtilityEvents(agentRoot);
 			classifyUtilityAgents(agentRoot);
-			wrapOriginUtilityEvents(agentRoot);
 			root = agentRoot;
 		} else root = new TimelineSpan({
 			id: "root",
@@ -91810,7 +91786,7 @@ function useTimelineConfig(t0) {
 	} : tl);
 }
 function useTimelinesArray(events, serverTimelines, options) {
-	const $ = (0, import_compiler_runtime.c)(15);
+	const $ = (0, import_compiler_runtime.c)(17);
 	const showEmptyBranches = options?.showEmptyBranches ?? false;
 	let t0;
 	if ($[0] !== events) {
@@ -91843,15 +91819,21 @@ function useTimelinesArray(events, serverTimelines, options) {
 		$[10] = withOrphans;
 		$[11] = t3;
 	} else t3 = $[11];
-	const resolved = t3;
 	let t4;
-	if ($[12] !== resolved || $[13] !== showEmptyBranches) {
-		t4 = showEmptyBranches ? resolved : resolved.map(filterEmptyBranches);
-		$[12] = resolved;
-		$[13] = showEmptyBranches;
-		$[14] = t4;
-	} else t4 = $[14];
-	return t4;
+	if ($[12] !== t3) {
+		t4 = t3.map(wrapUtilityRequests);
+		$[12] = t3;
+		$[13] = t4;
+	} else t4 = $[13];
+	const resolved = t4;
+	let t5;
+	if ($[14] !== resolved || $[15] !== showEmptyBranches) {
+		t5 = showEmptyBranches ? resolved : resolved.map(filterEmptyBranches);
+		$[14] = resolved;
+		$[15] = showEmptyBranches;
+		$[16] = t5;
+	} else t5 = $[16];
+	return t5;
 }
 // ../../packages/inspect-components/src/transcript/timeline/hooks/useTranscriptTimeline.ts
 /**

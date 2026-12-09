@@ -768,12 +768,12 @@ async def test_utility_request_outside_the_solve_is_setup() -> None:
 
 
 @pytest.mark.parametrize("acts", [None, "tool_call", "server_tool_use"])
-async def test_utility_request_is_a_utility_span_in_the_timeline(
+async def test_utility_request_stays_in_its_agent_s_timeline_span(
     acts: str | None,
 ) -> None:
-    """A utility call sharing the agent's system prompt: a utility span, unless it uses a tool.
+    """A utility call sharing the agent's system prompt stays in the agent's span, whether or not it uses a tool.
 
-    Its classification comes from the bridged request, which the sandbox can shape, so a utility call that makes a tool call, or whose content records a provider-side tool use, stays on the main thread rather than being hidden.
+    Its classification comes from the bridged request, which the sandbox can shape, and scans and replay read the timeline, so it is placed as a call recorded as an agent turn is.
     """
     from inspect_ai._sentinel._scope import sentinel_solving
     from inspect_ai.event import SpanBeginEvent, SpanEndEvent, timeline_build
@@ -878,9 +878,7 @@ async def test_utility_request_is_a_utility_span_in_the_timeline(
     events = [*first, *utility, *second]
     assert [event.origin for event in events] == ["agent", "utility", "agent"]
     assert bool(utility[0].output.message.tool_calls) == (acts == "tool_call")
-    assert build(events) == ([] if acts else [utility[0].uuid])
-    # recorded as an agent turn (as before), the shared system prompt leaves it
-    # on the main thread
+    assert build(events) == []
     as_agent = [event.model_copy(update={"origin": "agent"}) for event in events]
     assert build(as_agent) == []
 

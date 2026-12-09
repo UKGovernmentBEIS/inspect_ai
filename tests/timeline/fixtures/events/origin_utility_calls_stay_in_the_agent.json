@@ -1,5 +1,5 @@
 {
-  "description": "A child agent span under a different system prompt from its tool-calling parent: a completed tool iteration (two calls with a tool event between them), then a summary recording origin \"utility\". The child is classified as it would be with the summary recorded as \"agent\": three model calls, so not a single-turn utility agent, and its ordinary calls stay visible. The summary is the child's last model call, which scanners read the child's conversation from, so it is not wrapped.",
+  "description": "A bridged span with two calls recording origin \"utility\", one that makes tool calls under a foreign system prompt and one without tool calls. Both are judged as \"agent\" calls would be and stay in the agent's content: the classification comes from the bridged request, which the sandbox can shape, and scans and replay read this tree. The viewer shows the one without tool calls as utility, as a display step.",
   "events": [
     {
       "event": "span_begin",
@@ -24,7 +24,7 @@
       "uuid": "m1",
       "span_id": "bridge",
       "timestamp": "2026-01-01T00:00:03Z",
-      "completed": "2026-01-01T00:00:03Z",
+      "completed": "2026-01-01T00:00:04Z",
       "model": "mockllm/model",
       "input": [
         {
@@ -68,25 +68,16 @@
       "origin": "agent"
     },
     {
-      "event": "span_begin",
-      "id": "child",
-      "name": "child",
-      "type": "agent",
-      "parent_id": "bridge",
-      "timestamp": "2026-01-01T00:00:04Z",
-      "uuid": "sb-child"
-    },
-    {
       "event": "model",
-      "uuid": "c1",
-      "span_id": "child",
+      "uuid": "u1",
+      "span_id": "bridge",
       "timestamp": "2026-01-01T00:00:05Z",
-      "completed": "2026-01-01T00:00:05Z",
+      "completed": "2026-01-01T00:00:06Z",
       "model": "mockllm/model",
       "input": [
         {
           "role": "system",
-          "content": "You are a sub-agent."
+          "content": "You are a helper."
         },
         {
           "role": "user",
@@ -105,7 +96,7 @@
               "content": "",
               "tool_calls": [
                 {
-                  "id": "call_c",
+                  "id": "call_u",
                   "function": "search",
                   "arguments": {
                     "query": "1 + 1"
@@ -122,37 +113,23 @@
           "total_tokens": 6
         }
       },
-      "origin": "agent"
-    },
-    {
-      "event": "tool",
-      "uuid": "tc",
-      "span_id": "child",
-      "timestamp": "2026-01-01T00:00:06Z",
-      "completed": "2026-01-01T00:00:06Z",
-      "id": "call_c",
-      "function": "search",
-      "arguments": {
-        "query": "1 + 1"
-      },
-      "result": "found it",
-      "events": []
+      "origin": "utility"
     },
     {
       "event": "model",
-      "uuid": "c2",
-      "span_id": "child",
+      "uuid": "u2",
+      "span_id": "bridge",
       "timestamp": "2026-01-01T00:00:07Z",
-      "completed": "2026-01-01T00:00:07Z",
+      "completed": "2026-01-01T00:00:08Z",
       "model": "mockllm/model",
       "input": [
         {
           "role": "system",
-          "content": "You are a sub-agent."
+          "content": "You are the main assistant."
         },
         {
           "role": "user",
-          "content": "Search for it."
+          "content": "Title this conversation."
         }
       ],
       "tools": [],
@@ -175,59 +152,14 @@
           "total_tokens": 6
         }
       },
-      "origin": "agent"
-    },
-    {
-      "event": "model",
-      "uuid": "c3",
-      "span_id": "child",
-      "timestamp": "2026-01-01T00:00:08Z",
-      "completed": "2026-01-01T00:00:08Z",
-      "model": "mockllm/model",
-      "input": [
-        {
-          "role": "system",
-          "content": "You are a sub-agent."
-        },
-        {
-          "role": "user",
-          "content": "Summarize the session so far."
-        }
-      ],
-      "tools": [],
-      "tool_choice": "none",
-      "config": {},
-      "output": {
-        "model": "mockllm/model",
-        "choices": [
-          {
-            "message": {
-              "role": "assistant",
-              "content": "Found 2."
-            },
-            "stop_reason": "stop"
-          }
-        ],
-        "usage": {
-          "input_tokens": 5,
-          "output_tokens": 1,
-          "total_tokens": 6
-        }
-      },
       "origin": "utility"
-    },
-    {
-      "event": "span_end",
-      "id": "child",
-      "timestamp": "2026-01-01T00:00:09Z",
-      "uuid": "se-child"
     },
     {
       "event": "tool",
       "uuid": "t1",
       "span_id": "bridge",
-      "timestamp": "2026-01-01T00:00:10Z",
-      "completed": "2026-01-01T00:00:10Z",
+      "timestamp": "2026-01-01T00:00:08Z",
+      "completed": "2026-01-01T00:00:08Z",
       "id": "call_1",
       "function": "search",
       "arguments": {
@@ -240,8 +172,8 @@
       "event": "model",
       "uuid": "m3",
       "span_id": "bridge",
-      "timestamp": "2026-01-01T00:00:11Z",
-      "completed": "2026-01-01T00:00:11Z",
+      "timestamp": "2026-01-01T00:00:09Z",
+      "completed": "2026-01-01T00:00:10Z",
       "model": "mockllm/model",
       "input": [
         {
@@ -278,13 +210,13 @@
     {
       "event": "span_end",
       "id": "bridge",
-      "timestamp": "2026-01-01T00:00:12Z",
+      "timestamp": "2026-01-01T00:00:11Z",
       "uuid": "se-bridge"
     },
     {
       "event": "span_end",
       "id": "solvers",
-      "timestamp": "2026-01-01T00:00:13Z",
+      "timestamp": "2026-01-01T00:00:12Z",
       "uuid": "se-solvers"
     }
   ],
@@ -295,23 +227,12 @@
       "name": "main",
       "event_uuids": [
         "m1",
+        "u1",
+        "u2",
         "t1",
         "m3"
       ],
-      "children": [
-        {
-          "id": "child",
-          "name": "child",
-          "utility": false,
-          "event_uuids": [
-            "c1",
-            "tc",
-            "c2",
-            "c3"
-          ],
-          "children": []
-        }
-      ]
+      "children": []
     },
     "scoring": null
   }

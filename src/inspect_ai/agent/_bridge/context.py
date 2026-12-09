@@ -24,8 +24,9 @@ class AgentBridgeContext:
       approval review, internal helper models) — no delegated goal or thread.
       Matches the timeline's utility-agent concept. A request set to
       "utility" with `set_agent_bridge_context()` records its model calls
-      with `origin="utility"` rather than `"agent"`: the timeline shows them
-      as utility, and sentinels still check them as agent turns.
+      with `origin="utility"` rather than `"agent"`: the log viewer shows
+      those that use no tool as utility, and sentinels still check them as
+      agent turns.
     - "unknown": the bridge could not determine the calling agent.
     """
 
@@ -125,8 +126,8 @@ def set_agent_bridge_context(context: AgentBridgeContext) -> None:
 
     A "utility" context records the model calls made for the rest of the
     request's attempt with `origin="utility"` rather than `"agent"`, so the
-    timeline shows them as utility (sentinels still check them as agent
-    turns): the bridge's generation, calls the filter makes after setting it,
+    log viewer shows those that use no tool as utility (sentinels still check
+    them as agent turns): the bridge's generation, calls the filter makes after setting it,
     and the response filter's calls. Each attempt (a refusal retry, a
     regeneration after an approval rejection) starts as "unknown" and runs
     the filter again, which classifies it anew. A call made within a region
