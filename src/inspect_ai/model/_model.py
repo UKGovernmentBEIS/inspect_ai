@@ -1301,6 +1301,15 @@ class Model:
         through_sidecar = await sidecar_call(self)
         if through_sidecar is not None:
             config = through_sidecar.config(config)
+            if cache:
+                warn_once(
+                    logger,
+                    "Inspect's model output cache is bypassed for an agent's model "
+                    "calls that go through a sentinel sidecar, so that the sidecar "
+                    "judges each one. Other model calls, such as a scorer's, follow "
+                    "their own cache settings. The provider's own prompt caching is "
+                    "unaffected.",
+                )
             cache = False
 
         # enforce concurrency limits
