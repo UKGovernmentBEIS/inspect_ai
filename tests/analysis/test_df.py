@@ -649,7 +649,7 @@ def test_evals_df_multiple_eval_logs():
     assert len(df) == 4
 
 
-def test_messages_df_eval_log_resolves_attachments(tmp_path: Path):
+def test_dataframes_resolve_eval_log_attachments(tmp_path: Path):
     text = " ".join(["attachment content"] * 100)
     log = eval(
         Task(dataset=[Sample(input=text)]),
@@ -657,6 +657,9 @@ def test_messages_df_eval_log_resolves_attachments(tmp_path: Path):
         display="none",
         log_dir=str(tmp_path),
     )[0]
+
+    assert log.samples is not None
+    assert log.samples[0].attachments
 
     path_content = messages_df(log.location, quiet=True)["content"].iloc[0]
     object_content = messages_df(log, quiet=True)["content"].iloc[0]

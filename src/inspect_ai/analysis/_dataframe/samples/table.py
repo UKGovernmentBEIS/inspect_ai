@@ -341,7 +341,7 @@ def _read_samples_df_serial(
                 samples: Iterable[EvalSample | EvalSampleSummary] = eval_log.samples
                 if require_full_samples:
                     samples = [
-                        resolve_sample_attachments(sample, True)
+                        resolve_sample_attachments(sample, "full")
                         if isinstance(sample, EvalSample)
                         else sample
                         for sample in samples
