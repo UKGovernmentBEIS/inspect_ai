@@ -260,9 +260,15 @@ def test_eval_retry_refuses_redacted_credentials(
         eval_retry(log.location, log_dir=str(tmp_path))
     message = str(ex.value.message)
     assert "extra_headers.Authorization" in message
-    if credentials_of != "eval":
+    if credentials_of == "eval":
+        # headers and model args can be given again
+        assert "--extra-headers" in message
+    else:
         assert "base_url" in message
         assert "model_args.default_headers.X-Api-Key" in message
+        # a base URL cannot, so the refusal does not suggest it
+        assert "run the eval again" in message
+        assert "--extra-headers" not in message
     assert "X-Team" not in message and "secret" not in message
 
     # it is refused before a log is started or a sample runs

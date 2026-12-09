@@ -145,19 +145,21 @@ def fill_redacted(
 # a URL's userinfo is what precedes the last `@` of its authority, which
 # follows `//` and ends at the first `/`, `?` or `#`
 _URL_USERINFO = re.compile(r"^([^/?#]*//)([^/?#]*)@")
-# its query and fragment start at the first `?` or `#`
-_URL_PARAMETERS = re.compile(r"[?#]")
-# a `name=value` parameter of a query or fragment. A name stops at a `?`, so
-# that a run of them is not searched again from each one.
-_URL_PARAMETER = re.compile(r"(?<=[?&#])([^=&#?]*)=([^&#]+)")
-# a signed link's signature (`X-Amz-Signature`, `sig`) is its credential, and
-# so is a `jwt` parameter. In a model arg or header these words name other
-# things, so only URLs match them.
-_URL_CREDENTIAL_SUFFIXES = ("sig", "signature", "jwt")
+# a `name=value` parameter of a query or of a fragment (see `_url_parts()`). A
+# value ends at the next `&`, so a fragment's value can hold a `#`. A name
+# stops at a `?`, so that a run of them is not searched again from each one.
+_URL_PARAMETER = re.compile(r"(?<=[?&#])([^=&#?]*)=([^&]+)")
+# a signed link's signature (`X-Amz-Signature`, `sig`, `hmac`) is its
+# credential, and so is a `jwt` parameter. In a model arg or header these
+# words name other things, so only URLs match them. The short forms of
+# `password` are matched here too, and not in `is_credential_name()`, so that
+# the names matched in model args and headers stay as they are.
+_URL_CREDENTIAL_SUFFIXES = ("sig", "signature", "hmac", "jwt", "passwd", "pwd")
 # a `code` parameter is an access key (Azure Functions) or an OAuth
-# authorization code. Only the whole name counts: `postcode` and `error_code`
-# name other things.
-_URL_CREDENTIAL_NAMES = ("code",)
+# authorization code, and a `sign` parameter is a signature. Only the whole
+# name counts, compared as the other names are (`Code`, `_code`): `postcode`,
+# `error_code` and `design` name other things.
+_URL_CREDENTIAL_NAMES = ("code", "sign")
 
 
 def redact_url(url: str) -> str:
@@ -165,17 +167,20 @@ def redact_url(url: str) -> str:
 
     `user:password@` becomes `<redacted>@`. A parameter of the query or
     fragment keeps its name and has the marker as its value when its name
-    `is_credential_name()`, ends with `sig`, `signature` or `jwt`, or is
-    `code`. Nothing else changes, and nothing is parsed or encoded again, so
-    any string is accepted: a URL with no scheme or host has its parameters
+    `is_credential_name()` or, compared in the same way, ends with `sig`,
+    `signature`, `hmac`, `jwt`, `passwd` or `pwd`, or is `code` or `sign`.
+    Nothing else changes, and nothing is parsed or encoded again, so any
+    string is accepted: a URL with no scheme or host has its parameters
     redacted.
     Matching is by name only, so a credential under another name, in a
     parameter with no name or in the path is not redacted. Redacting twice
     gives the same result.
     """
     url = _URL_USERINFO.sub(lambda match: f"{match[1]}{REDACTED}@", url)
-    start = _parameters_start(url)
-    return url[:start] + _URL_PARAMETER.sub(_redacted_parameter, url[start:])
+    start, query, fragment = _url_parts(url)
+    return start + "".join(
+        _URL_PARAMETER.sub(_redacted_parameter, part) for part in (query, fragment)
+    )
 
 
 def is_redacted_url(url: str | None) -> bool:
@@ -189,15 +194,23 @@ def is_redacted_url(url: str | None) -> bool:
     if not url:
         return False
     userinfo = _URL_USERINFO.match(url)
+    _, query, fragment = _url_parts(url)
     return (userinfo is not None and unquote(userinfo[2]) == REDACTED) or any(
         unquote(parameter[2]) == REDACTED
-        for parameter in _URL_PARAMETER.finditer(url[_parameters_start(url) :])
+        for part in (query, fragment)
+        for parameter in _URL_PARAMETER.finditer(part)
     )
 
 
-def _parameters_start(url: str) -> int:
-    match = _URL_PARAMETERS.search(url)
-    return match.start() if match else len(url)
+def _url_parts(url: str) -> tuple[str, str, str]:
+    """`url` as the text before its query, its query and its fragment.
+
+    The fragment starts at the first `#` and the query at the first `?` before
+    it. Each keeps that character, and is empty when the URL has none.
+    """
+    rest, hash, fragment = url.partition("#")
+    start, mark, query = rest.partition("?")
+    return start, mark + query, hash + fragment
 
 
 def _redacted_parameter(parameter: re.Match[str]) -> str:

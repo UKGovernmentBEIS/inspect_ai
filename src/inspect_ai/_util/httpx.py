@@ -74,9 +74,10 @@ def httpx_raise_for_status(response: httpx.Response) -> None:
     Use in place of `response.raise_for_status()` for a caller-supplied URL.
     httpx's message holds the final request's whole URL: its userinfo and
     query, and after a redirect a URL the caller never supplied. This message
-    has the same form, but names the requested URL and a redirect's target
-    through `redact_url()`. It gives the standard reason phrase for the status
-    code, because a server's own phrase can repeat the request target.
+    has the same form, but names the requested URL, a followed redirect's
+    target and an unfollowed redirect's location through `redact_url()`. It
+    gives the standard reason phrase for the status code, because a server's
+    own phrase can repeat the request target.
 
     The error is built here rather than rewritten from httpx's, which would
     stay on the traceback with its message.
@@ -92,6 +93,9 @@ def httpx_raise_for_status(response: httpx.Response) -> None:
     )
     if response.history:
         message += f" (redirected to {redact_url(str(response.url))})"
+    if response.has_redirect_location:
+        location = redact_url(response.headers["location"])
+        message += f"\nRedirect location: '{location}'"
     message += (
         "\nFor more information check: "
         f"https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/{status}"

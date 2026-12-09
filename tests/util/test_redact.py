@@ -173,10 +173,23 @@ def test_redacted_names_finds_what_redact_credentials_redacted() -> None:
             f"https://d1.cloudfront.net/f?Policy=p&Signature={REDACTED}&Key-Pair-Id=K",
         ),
         ("https://user:pw@:8443/f.bin", f"https://{REDACTED}@:8443/f.bin"),
-        # a URL with no scheme or host, such as a redirect's target
         (
             "https://h.example/f.bin?jwt=SECRET&v=2",
             f"https://h.example/f.bin?jwt={REDACTED}&v=2",
+        ),
+        # other names of a signature, and the short forms of `password`
+        (
+            "https://cdn.example/f.bin?expires=60&hmac=SECRET&X-Hmac=SECRET",
+            f"https://cdn.example/f.bin?expires=60&hmac={REDACTED}&X-Hmac={REDACTED}",
+        ),
+        (
+            "https://h.example/join?user=u&passwd=SECRET&pwd=SECRET&old_pwd=SECRET",
+            f"https://h.example/join?user=u&passwd={REDACTED}&pwd={REDACTED}&old_pwd={REDACTED}",
+        ),
+        # `sign` is a credential only as a parameter's whole name
+        (
+            "https://cdn.example/f.bin?t=60&Sign=SECRET&design=1&assign=2",
+            f"https://cdn.example/f.bin?t=60&Sign={REDACTED}&design=1&assign=2",
         ),
         # `code` is a credential only as a parameter's whole name
         (
@@ -188,6 +201,20 @@ def test_redacted_names_finds_what_redact_credentials_redacted() -> None:
             "https://h.example/v1?%74oken=SECRET&token%5B%5D=SECRET&v=2",
             f"https://h.example/v1?%74oken={REDACTED}&token%5B%5D={REDACTED}&v=2",
         ),
+        # a fragment starts at the first `#`, so a later one is part of a value
+        (
+            "https://h.example/cb#access_token=SEC#RET&state=1",
+            f"https://h.example/cb#access_token={REDACTED}&state=1",
+        ),
+        (
+            "https://h.example/cb#access_token=#SECRET",
+            f"https://h.example/cb#access_token={REDACTED}",
+        ),
+        (
+            "https://h.example/x?token=SECRET#top#more",
+            f"https://h.example/x?token={REDACTED}#top#more",
+        ),
+        # a URL with no scheme or host, such as a redirect's target
         ("/files/f.bin?sig=SECRET&v=2", f"/files/f.bin?sig={REDACTED}&v=2"),
         ("h.example/v1?key=SECRET", f"h.example/v1?key={REDACTED}"),
         ("?a?key=SECRET", f"?a?key={REDACTED}"),
@@ -207,10 +234,13 @@ def test_redact_url(url: str, expected: str) -> None:
         "HTTP://Example.COM:8080/Path/",
         "https://h.example/v1?api-version=2&page=3#top",
         "https://h.example/v1?postcode=1&status_code=2&codec=3",
+        "https://h.example/v1?design=1&signal=2&signed=3&cwd=/tmp",
         "https://files.example/data.zip?",
         "https://:8443/docs/manual",
         # only a parameter's own name counts, and an empty value is kept
         "https://h.example/x?next=//u:p@h/?key=1&q=key&key=&key",
+        # only `&` separates a fragment's parameters
+        "https://h.example/cb#state=1#key=2",
         # a credential that has no name, or is not in a URL's own userinfo or
         # parameters, is not recognised
         "https://files.example/data.zip?SECRET",
@@ -231,7 +261,7 @@ def test_redact_url_returns_other_strings_as_given(url: str) -> None:
 
 def test_redact_url_takes_time_linear_in_the_length_of_a_url() -> None:
     # no pattern may search the rest of the string again from every position
-    for run in ("?", "&", "=", "@", "#", "/", ":", "a=b&", "?a", "a@", "//"):
+    for run in ("?", "&", "=", "@", "#", "/", ":", "a=b&", "?a", "a@", "//", "#a="):
         for prefix in ("", "https://", "https://h.example/x?"):
             url = prefix + run * 100_000
             start = time.perf_counter()

@@ -1762,6 +1762,7 @@ def test_csv_dataset_rejects_duplicate_column_names(tmp_path: Path) -> None:
         ("HTTPS://h.example/data/d.csv#key=a.b", "d"),
         # with no filename, the host names it
         ("http://localhost:8123", "localhost:8123"),
+        ("https://api.example.com/", "api.example.com"),
         ("http://user:pass@localhost:8123/?token=a.b", "localhost:8123"),
         # elsewhere `?` and `#` are ordinary characters
         ("s3://bucket/data/d#1?.jsonl", "d#1?"),
