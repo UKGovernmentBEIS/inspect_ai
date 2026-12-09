@@ -114,11 +114,12 @@ Phase 3 adds exec telemetry to the Docker provider and scenario tasks that exerc
 uv run pytest tests/telemetry                                       # unit tests, no Docker needed
 export DOCKER_CONTEXT=lima-telemetry
 uv run pytest --runslow -m slow tests/telemetry -n 4                # scenarios on both exec paths
-INSPECT_DOCKER_EXEC=api INSPECT_EXEC_REGISTRATIONS=/tmp/registrations.jsonl \
+INSPECT_AGENT_TELEMETRY=1 INSPECT_DOCKER_EXEC=api INSPECT_EXEC_REGISTRATIONS=/tmp/registrations.jsonl \
   uv run inspect eval prototypes/agent_telemetry/tasks/scenarios.py@hello
 bash prototypes/agent_telemetry/tasks/capture_fixtures.sh [SCENARIO...]   # Tetragon running
 ```
 
+- Exec telemetry is off unless `INSPECT_AGENT_TELEMETRY` is `1`, `true` or `yes`: without it, execs get no marker or `TRACEPARENT`, `compose up` gets no labels override, sandbox events get no metadata, and `INSPECT_EXEC_REGISTRATIONS` is ignored with a warning. The scenario tests and `capture_fixtures.sh` turn it on.
 - The scenarios' compose file builds `agent-telemetry/agent:dev` from `sandbox/` on the Docker host when the task starts, so the image doesn't have to be built beforehand.
 - `capture_fixtures.sh` writes to `tests/telemetry/fixtures/scenarios/<name>/`. It records the Tetragon log position in the VM before each run, then collects the events with the run's markers or in its containers once no new ones arrive for 3 seconds.
 
