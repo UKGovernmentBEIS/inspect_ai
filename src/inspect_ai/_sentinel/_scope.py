@@ -1,7 +1,10 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
+
+if TYPE_CHECKING:
+    from inspect_ai.event._model import ModelEvent
 
 ModelOrigin = Literal[
     "agent",
@@ -17,6 +20,10 @@ ModelOrigin = Literal[
     "setup",
 ]
 """Where a model call was made (`ModelEvent.origin`); only `"agent"` is an agent turn."""
+
+# the name of an agent bridge's tool-stage check span (type `sentinel`), which
+# replay never assigns to a native call
+BRIDGE_CHECK_SPAN = "sentinel_bridge"
 
 
 class _Scope(NamedTuple):
@@ -65,6 +72,21 @@ def is_agent_turn(origin: str | None) -> bool:
     The one rule, live and from a log: a kind added later reads as not a turn.
     """
     return origin == "agent"
+
+
+def adds_no_turn(event: "ModelEvent") -> bool:
+    """Whether a model call returned no message outside the agent's turns.
+
+    Native compaction's events have no message and a non-agent origin, which
+    is `"compaction"` or, inside a final scope such as a scorer's, that
+    scope's origin. An agent turn with no message (e.g. a sentinel's refusal)
+    and logs that predate `origin` are kept.
+    """
+    return (
+        event.output.empty
+        and event.origin is not None
+        and not is_agent_turn(event.origin)
+    )
 
 
 def in_final_scope() -> bool:

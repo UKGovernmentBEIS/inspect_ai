@@ -1,10 +1,12 @@
 from typing import Any, Literal
 
+import anyio
 import httpx2
 import pytest
 from openai import (
     APIError,
     APIStatusError,
+    BadRequestError,
     ContentFilterFinishReasonError,
     LengthFinishReasonError,
 )
@@ -12,7 +14,6 @@ from openai.types.chat import ChatCompletionChunk
 from test_helpers.utils import (
     skip_if_no_openai,
     skip_if_no_together,
-    skip_if_no_together_base_url,
 )
 
 from inspect_ai._util.environ import environ_var
@@ -39,10 +40,10 @@ from inspect_ai.tool import ToolInfo
 
 
 @skip_if_no_together
-@skip_if_no_together_base_url
-async def test_openai_compatible() -> None:
+async def test_openai_compatible_together() -> None:
     model = get_model(
-        "openai-api/together/MiniMaxAI/MiniMax-M2.7",
+        "openai-api/together/Qwen/Qwen3.5-9B",
+        base_url="https://api.together.xyz/v1",
         config=GenerateConfig(
             frequency_penalty=0.0,
             stop_seqs=None,
@@ -52,6 +53,8 @@ async def test_openai_compatible() -> None:
             seed=None,
             temperature=0.0,
             top_p=1.0,
+            # reasoning would otherwise consume the small max_tokens budget
+            extra_body={"reasoning": {"enabled": False}},
         ),
     )
 
@@ -121,7 +124,7 @@ async def test_responses_phase_model_arg(monkeypatch: pytest.MonkeyPatch) -> Non
 @skip_if_no_openai
 async def test_openai_responses_compatible() -> None:
     with environ_var("OPENAI_BASE_URL", "https://api.openai.com/v1"):
-        model = get_model("openai-api/openai/gpt-5", responses_api=True)
+        model = get_model("openai-api/openai/gpt-6-luna", responses_api=True)
         message = ChatMessageUser(content="This is a test string. What are you?")
         response = await model.generate(input=[message])
         assert len(response.completion) >= 1
@@ -251,6 +254,52 @@ def test_handle_bad_request_content_filter(
         assert isinstance(response, APIStatusError)
 
 
+def test_handle_bad_request_moonshot_content_filter_type() -> None:
+    """Moonshot's content-filter 400 uses type=content_filter and a numeric code.
+
+    The body in https://github.com/UKGovernmentBEIS/inspect_ai/issues/6801 is:
+
+        {'error': {'code': 400, 'message': 'The request was rejected because it
+        was considered high risk', 'param': 'prompt', 'type': 'content_filter'}}
+
+    The OpenAI SDK unwraps the nested `error` object before constructing
+    BadRequestError, so `.type` is `content_filter` and `.code` is `"400"`.
+    That shape missed both the `code == "content_filter"` branch and the
+    `invalid_request_error` + "blocked" heuristic, and was re-raised.
+    """
+    message = "The request was rejected because it was considered high risk"
+    raw_body: dict[str, dict[str, object]] = {
+        "error": {
+            "code": 400,
+            "message": message,
+            "param": "prompt",
+            "type": "content_filter",
+        }
+    }
+    api = OpenAICompatibleAPI(
+        model_name="openai-api/kimi-k2.6",
+        api_key="test",
+        base_url="https://api.moonshot.ai/v1",
+    )
+    request = httpx2.Request(
+        method="POST", url="https://api.moonshot.ai/v1/chat/completions"
+    )
+    response = httpx2.Response(status_code=400, json=raw_body, request=request)
+    inner = raw_body["error"]
+    error = BadRequestError(
+        f"Error code: 400 - {message}",
+        response=response,
+        body=inner,
+    )
+    assert error.code == "400"
+    assert error.type == "content_filter"
+
+    mapped = api.handle_bad_request(error)
+    assert isinstance(mapped, ModelOutput)
+    assert mapped.stop_reason == "content_filter"
+    assert message in mapped.completion
+
+
 async def test_initialize_recreates_closed_http_client() -> None:
     api = OpenAICompatibleAPI(
         model_name="openai-api/openai/gpt-5",
@@ -355,7 +404,7 @@ def test_stream_model_arg_normalized() -> None:
 
 @skip_if_no_together
 async def test_together_stream_end_to_end() -> None:
-    # Use a generous max_tokens: reasoning models (e.g. gpt-oss) spend their
+    # Use a generous max_tokens: reasoning models (e.g. Qwen3.5) spend their
     # budget on the reasoning channel and emit no answer content if it is too
     # low, producing an empty completion (regardless of streaming).
     events: list[Any] = []
@@ -364,7 +413,7 @@ async def test_together_stream_end_to_end() -> None:
         events.append(event)
 
     model = get_model(
-        "together/openai/gpt-oss-20b",
+        "together/Qwen/Qwen3.5-9B",
         stream=True,
         config=GenerateConfig(max_tokens=1024, temperature=0.0),
     )
@@ -596,6 +645,113 @@ async def test_openai_compatible_streaming_raises_unrecognized_mid_stream_error(
                 config=GenerateConfig(),
             )
         assert excinfo.value is error
+    finally:
+        await api.aclose()
+
+
+_USAGE = dict(prompt_tokens=10, completion_tokens=3, total_tokens=13)
+_ROLE_ONLY = dict(
+    choices=[
+        dict(
+            index=0,
+            delta=dict(role="assistant", content="", refusal=None),
+            finish_reason=None,
+        )
+    ]
+)
+_CONTENT = dict(choices=[dict(index=0, delta=dict(content="par"), finish_reason=None)])
+_TOKEN_LOGPROB = dict(token="par", logprob=-0.1, bytes=None, top_logprobs=[])
+
+
+def _role_only_with_logprobs(content: list[dict[str, Any]]) -> dict[str, Any]:
+    choice = dict(_ROLE_ONLY["choices"][0], logprobs=dict(content=content))
+    return dict(choices=[choice])
+
+
+_USAGE_ONLY = dict(choices=[], usage=_USAGE)
+_BLOCK = dict(
+    message="Your prompt was blocked by our content policy.",
+    type="invalid_request_error",
+    code="content_policy_violation",
+)
+
+
+def _status_error(status_code: int) -> APIStatusError:
+    response = httpx2.Response(
+        status_code=status_code,
+        request=httpx2.Request(method="POST", url="https://example.com"),
+    )
+    if status_code == 400:
+        return BadRequestError(message="blocked", response=response, body=_BLOCK)
+    return APIStatusError(message="blocked", response=response, body=_BLOCK)
+
+
+@pytest.mark.parametrize(
+    "chunks,status_code,rejection,output_tokens",
+    [
+        pytest.param(None, 400, True, None, id="status-400"),
+        pytest.param(None, 413, True, None, id="status-413"),
+        pytest.param([], None, True, None, id="stream-error-first"),
+        pytest.param([_ROLE_ONLY], None, True, None, id="after-role-only"),
+        pytest.param([_ROLE_ONLY, _CONTENT], None, False, None, id="after-output"),
+        pytest.param(
+            [_role_only_with_logprobs([])], None, True, None, id="after-empty-logprobs"
+        ),
+        pytest.param(
+            [_role_only_with_logprobs([_TOKEN_LOGPROB])],
+            None,
+            False,
+            None,
+            id="after-logprobs",
+        ),
+        pytest.param([_USAGE_ONLY], None, False, 3, id="after-usage"),
+        pytest.param(
+            [_CONTENT, _USAGE_ONLY, _ROLE_ONLY], None, False, 3, id="usage-kept"
+        ),
+    ],
+)
+async def test_openai_compatible_converted_error_rejection_and_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[dict[str, Any]] | None,
+    status_code: int | None,
+    rejection: bool,
+    output_tokens: int | None,
+) -> None:
+    """A converted error is a rejection only before any output or usage, and carries the stream's usage."""
+    api = OpenAICompatibleAPI(
+        model_name="openai-api/openai/gpt-5",
+        api_key="test",
+        base_url="https://example.com",
+        stream=chunks is not None,
+    )
+
+    async def fake_create(**kwargs: Any) -> _ErroringChunkStream:
+        if status_code is not None:
+            raise _status_error(status_code)
+        assert chunks is not None
+        return _ErroringChunkStream(
+            [_chunk(c) for c in chunks], _mid_stream_error(_BLOCK)
+        )
+
+    monkeypatch.setattr(api.client.chat.completions, "create", fake_create)
+
+    try:
+        result = await api.generate(
+            input=[ChatMessageUser(content="hi")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+        assert isinstance(result, tuple)
+        output = result[0]
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "content_filter"
+        assert output._rejection is rejection
+        if output_tokens is None:
+            assert output.usage is None
+        else:
+            assert output.usage is not None
+            assert output.usage.output_tokens == output_tokens
     finally:
         await api.aclose()
 
@@ -874,6 +1030,225 @@ async def test_chat_completion_stream_empty_raises() -> None:
     fake_stream: Any = _FakeChunkStream([])
     with pytest.raises(NoStreamDataError, match="without delivering any chunks"):
         await openai_chat_completion_stream_final(fake_stream)
+
+
+async def test_chat_completion_stream_keeps_usage_after_usage_less_chunk() -> None:
+    """A usage-less chunk after the usage chunk does not drop the stream's usage.
+
+    The SDK accumulator takes each chunk's usage, `None` included.
+    """
+    fake_stream: Any = _FakeChunkStream(
+        [
+            _chunk(
+                dict(
+                    choices=[
+                        dict(index=0, delta=dict(content="hi"), finish_reason="stop")
+                    ]
+                )
+            ),
+            _chunk(
+                dict(
+                    choices=[],
+                    usage=dict(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+                )
+            ),
+            _chunk(dict(choices=[])),
+        ]
+    )
+    completion = await openai_chat_completion_stream_final(fake_stream)
+    assert completion.usage is not None
+    assert completion.usage.total_tokens == 7
+
+
+async def test_converted_error_refuses_unnormalized_cache_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Usage reporting cache writes only as cache_creation_input_tokens is refused rather than carried to a converted error as uncached input."""
+    api = OpenAICompatibleAPI(
+        model_name="openai-api/openai/gpt-5",
+        api_key="test",
+        base_url="https://example.com",
+        stream=True,
+    )
+    usage = dict(
+        prompt_tokens=2100,
+        completion_tokens=3,
+        total_tokens=2103,
+        cache_creation_input_tokens=2000,
+    )
+
+    async def fake_create(**kwargs: Any) -> _ErroringChunkStream:
+        return _ErroringChunkStream(
+            [_chunk(_CONTENT), _chunk(dict(choices=[], usage=usage))],
+            _mid_stream_error(_BLOCK),
+        )
+
+    monkeypatch.setattr(api.client.chat.completions, "create", fake_create)
+
+    try:
+        with pytest.raises(ValueError, match="cache_creation_input_tokens"):
+            await api.generate(
+                input=[ChatMessageUser(content="hi")],
+                tools=[],
+                tool_choice="auto",
+                config=GenerateConfig(),
+            )
+    finally:
+        await api.aclose()
+
+
+async def test_chat_completion_stream_refuses_usage_back_to_zero() -> None:
+    """A stream that reports usage and then zero usage is refused."""
+    fake_stream: Any = _FakeChunkStream(
+        [
+            _chunk(dict(choices=[], usage=_USAGE)),
+            _chunk(
+                dict(
+                    choices=[],
+                    usage=dict(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+                )
+            ),
+        ]
+    )
+    with pytest.raises(ValueError, match="reported usage and then reported zero"):
+        await openai_chat_completion_stream_final(fake_stream)
+
+
+class _ScriptedChunkStream(_FakeChunkStream):
+    """Yields its chunks, sets `sent`, then waits for `proceed` before raising `error`."""
+
+    def __init__(
+        self,
+        chunks: list[ChatCompletionChunk],
+        sent: anyio.Event,
+        proceed: anyio.Event,
+        error: APIError,
+    ) -> None:
+        super().__init__(chunks)
+        self._sent = sent
+        self._proceed = proceed
+        self._error = error
+        self.closed = False
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.closed = True
+
+    def __aiter__(self) -> Any:
+        async def gen() -> Any:
+            for chunk in self._chunks:
+                yield chunk
+            self._sent.set()
+            await self._proceed.wait()
+            raise self._error
+
+        return gen()
+
+
+async def test_stream_receipts_isolated_across_concurrent_and_cancelled_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each request settles from its own stream, also when a concurrent one is cancelled mid-stream or a request raises."""
+    from inspect_ai.model._openai import (
+        _chat_completion_stream_receipt,
+        chat_completion_stream_receipt,
+    )
+
+    api = OpenAICompatibleAPI(
+        model_name="openai-api/openai/gpt-5",
+        api_key="test",
+        base_url="https://example.com",
+        stream=True,
+    )
+    a_sent, b_sent, c_sent, never = (anyio.Event() for _ in range(4))
+    block = _mid_stream_error(_BLOCK)
+
+    def usage_chunk(model: str, completion_tokens: int) -> ChatCompletionChunk:
+        usage = dict(
+            prompt_tokens=10,
+            completion_tokens=completion_tokens,
+            total_tokens=10 + completion_tokens,
+        )
+        return _chunk(dict(model=model, choices=[], usage=usage))
+
+    streams = {
+        # no output and no usage, and raises only once b has output and usage
+        "a": _ScriptedChunkStream([_chunk(_ROLE_ONLY)], a_sent, b_sent, block),
+        # output and usage from another model, then cancelled mid-stream
+        "b": _ScriptedChunkStream(
+            [_chunk(dict(_CONTENT, model="served-b")), usage_chunk("served-b", 5)],
+            b_sent,
+            never,
+            block,
+        ),
+        "c": _ScriptedChunkStream([usage_chunk("served-c", 3)], c_sent, c_sent, block),
+        # an error that is not converted
+        "d": _ScriptedChunkStream(
+            [usage_chunk("served-d", 7)],
+            anyio.Event(),
+            c_sent,
+            _mid_stream_error(dict(message="oops", type="server_error")),
+        ),
+    }
+
+    async def fake_create(**kwargs: Any) -> _ScriptedChunkStream:
+        return streams[kwargs["messages"][0]["content"]]
+
+    monkeypatch.setattr(api.client.chat.completions, "create", fake_create)
+
+    async def generate(text: str) -> ModelOutput:
+        result = await api.generate(
+            input=[ChatMessageUser(content=text)],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+        assert isinstance(result, tuple)
+        assert isinstance(result[0], ModelOutput)
+        return result[0]
+
+    outputs: dict[str, ModelOutput] = {}
+    a_done = anyio.Event()
+    b_scope = anyio.CancelScope()
+
+    async def run_a() -> None:
+        outputs["a"] = await generate("a")
+        a_done.set()
+
+    async def run_b() -> None:
+        with b_scope:
+            outputs["b"] = await generate("b")
+
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_a)
+            tg.start_soon(run_b)
+            await a_done.wait()
+            b_scope.cancel()
+
+        # a saw b's output and usage arrive before its own error
+        assert outputs["a"].stop_reason == "content_filter"
+        assert outputs["a"]._rejection is True
+        assert outputs["a"].usage is None
+        assert outputs["a"].model == "openai/gpt-5"
+        # b was cancelled mid-stream, and its stream closed
+        assert "b" not in outputs
+        assert streams["b"].closed
+        # a later request settles from its own stream only
+        outputs["c"] = await generate("c")
+        assert outputs["c"]._rejection is False
+        assert outputs["c"].usage is not None
+        assert outputs["c"].usage.output_tokens == 3
+        assert outputs["c"].model == "served-c"
+        # an error that is not converted restores the enclosing receipt
+        with chat_completion_stream_receipt() as enclosing:
+            with pytest.raises(APIError):
+                await generate("d")
+            assert _chat_completion_stream_receipt.get() is enclosing
+        assert enclosing.usage is None
+        assert not enclosing.output
+        assert _chat_completion_stream_receipt.get() is None
+    finally:
+        await api.aclose()
 
 
 async def test_streaming_requests_usage(monkeypatch: pytest.MonkeyPatch) -> None:

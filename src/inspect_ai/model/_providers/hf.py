@@ -5,6 +5,7 @@ import concurrent.futures
 import copy
 import functools
 import gc
+import hashlib
 import json
 import os
 import time
@@ -14,16 +15,18 @@ from logging import getLogger
 from queue import Empty, Queue
 from threading import Thread
 from types import MethodType
-from typing import Any, Hashable, Literal, Protocol, cast
+from typing import Any, Hashable, Literal, NamedTuple, Protocol, cast
 
 import anyio
 import numpy as np
 import torch  # type: ignore
 import transformers  # type: ignore
+from pydantic import BaseModel
 from torch import Tensor  # type: ignore
 from transformers import (  # type: ignore
     AutoModelForCausalLM,
     AutoTokenizer,
+    GenerationConfig,
     PreTrainedTokenizerBase,
     set_seed,
 )
@@ -74,6 +77,40 @@ def hub_token(api_key: str | None) -> str | None:
     return None if api_key == MODEL_INFO_LOOKUP_API_KEY else api_key
 
 
+class HFChatTemplateInfo(BaseModel):
+    """Chat template used to render prompts."""
+
+    source: Literal["tokenizer", "model_arg"] | None
+    """`tokenizer` (the tokenizer's template), `model_arg` (the `chat_template` model arg), or `None` when no template is applied."""
+
+    name: str | None = None
+    """Name of the tokenizer template selected by the `chat_template` model arg."""
+
+    sha256: str | None
+    """SHA-256 of the template text. When the tokenizer has named templates and none is selected, the full set is hashed as sorted JSON."""
+
+
+class HFGenerationConfigInfo(BaseModel):
+    """Generation config the model applies before Inspect's `GenerateConfig`."""
+
+    source: str
+    """Value of the `generation_config` model arg: `auto`, `default`, a path or Hub id, or `object` for a `transformers.GenerationConfig`."""
+
+    values: dict[str, Any]
+    """Fields that differ from the `transformers` defaults."""
+
+
+class HFModelConfig(BaseModel):
+    """Model repository inputs that shape prompts and sampling.
+
+    Recorded in `ModelOutput.metadata["hf_model_config"]`.
+    """
+
+    chat_template: HFChatTemplateInfo
+    generation_config: HFGenerationConfigInfo
+    trust_remote_code: bool
+
+
 class HuggingFaceAPI(ModelAPI):
     def __init__(
         self,
@@ -122,6 +159,22 @@ class HuggingFaceAPI(ModelAPI):
             trust_remote_code = False
         if not isinstance(trust_remote_code, bool):
             raise ValueError("trust_remote_code must be a bool")
+        self.trust_remote_code = trust_remote_code
+        generation_config = collect_model_arg("generation_config")
+        if generation_config is None:
+            generation_config = "auto"
+        if isinstance(generation_config, str):
+            self.generation_config_source = generation_config
+        elif isinstance(generation_config, GenerationConfig):
+            # from_pretrained() uses it in place of the repository's config
+            model_args["generation_config"] = generation_config
+            self.generation_config_source = "object"
+        else:
+            raise ValueError(
+                "generation_config must be 'auto', 'default', a path or "
+                "Hugging Face Hub id to load a generation config from, or a "
+                "transformers.GenerationConfig"
+            )
 
         # select the transformers auto-class used to load the model. Some
         # architectures (e.g. the Mistral 3 series and other image-text-to-text
@@ -198,6 +251,13 @@ class HuggingFaceAPI(ModelAPI):
         self.tokenizer.pad_token = self.tokenizer.eos_token
         self.tokenizer.padding_side = "left"
 
+        if isinstance(generation_config, str) and generation_config != "auto":
+            self.model.generation_config = resolve_generation_config(
+                generation_config,
+                self.model.generation_config,
+                token=hub_token(self.api_key),
+            )
+
     @override
     def close(self) -> None:
         self.model = None
@@ -220,16 +280,29 @@ class HuggingFaceAPI(ModelAPI):
         chat = self.hf_chat(input, tools)
 
         assert isinstance(self.tokenizer_call_args, dict)
+        # A rendered chat template may already contain the model's special
+        # tokens (e.g. BOS for Gemma and Llama 3), so tokenizing it must not
+        # add them a second time. An explicit tokenizer_call_args value still wins.
+        tokenizer_call_args = dict(self.tokenizer_call_args)
+        if (
+            "add_special_tokens" not in tokenizer_call_args
+            and self._effective_chat_template() is not None
+        ):
+            tokenizer_call_args["add_special_tokens"] = False
         # prepare tokenizer
         tokenizer = functools.partial(  # type: ignore[misc]
             self.tokenizer,
             return_tensors="pt",
             padding=True,
-            **self.tokenizer_call_args,
+            **tokenizer_call_args,
         )
 
         # prepare generator
         kwargs: dict[str, Any] = dict(do_sample=self.do_sample)
+        # Keep the padding of finished sequences in sync with tokenization.
+        pad_token_id = self.tokenizer.pad_token_id
+        if pad_token_id is not None:
+            kwargs["pad_token_id"] = pad_token_id
         if config.max_tokens is not None:
             kwargs["max_new_tokens"] = config.max_tokens
         if config.temperature is not None:
@@ -269,6 +342,7 @@ class HuggingFaceAPI(ModelAPI):
                 generator=generator,
                 decoder=decoder,
                 batch_size=config.max_connections or self.max_connections(),
+                end_tokens=self._end_tokens(),
             )
         )
 
@@ -310,12 +384,89 @@ class HuggingFaceAPI(ModelAPI):
                 total_tokens=response.total_tokens,
             ),
             time=response.time,
-            metadata=(
-                {"hidden_states": response.hidden_states}
-                if response.hidden_states is not None
-                else None
-            ),
+            metadata=self._output_metadata(response),
         )
+
+    def _output_metadata(self, response: GenerateOutput) -> dict[str, Any]:
+        metadata: dict[str, Any] = {"hf_model_config": self.repo_config.model_dump()}
+        if response.hidden_states is not None:
+            metadata["hidden_states"] = response.hidden_states
+        return metadata
+
+    @functools.cached_property
+    def repo_config(self) -> HFModelConfig:
+        """Record the model-repository inputs that shape prompts and sampling.
+
+        A model repository's chat template and `generation_config.json` change
+        what the model is prompted with and how it samples, independent of its
+        weights. Recording their effective values lets a reader of the log see
+        what the repository contributed to a result.
+        """
+        chat_template = self._effective_chat_template()
+        tokenizer_templates = self.tokenizer.chat_template
+        template_name: str | None = None
+        template_source: Literal["tokenizer", "model_arg"] | None
+        if chat_template is None:
+            template_source = None
+        elif (
+            isinstance(self.chat_template, str)
+            and isinstance(tokenizer_templates, dict)
+            and self.chat_template in tokenizer_templates
+        ):
+            # transformers treats the model arg as a template name here
+            template_name = self.chat_template
+            chat_template = tokenizer_templates[template_name]
+            template_source = "tokenizer"
+        elif isinstance(self.chat_template, str):
+            template_source = "model_arg"
+        else:
+            template_source = "tokenizer"
+        values = {
+            name: value
+            for name, value in json.loads(
+                self.model.generation_config.to_json_string(use_diff=True)
+            ).items()
+            if name != "transformers_version" and not name.startswith("_")
+        }
+        return HFModelConfig(
+            chat_template=HFChatTemplateInfo(
+                source=template_source,
+                name=template_name,
+                sha256=chat_template_sha256(chat_template),
+            ),
+            generation_config=HFGenerationConfigInfo(
+                source=self.generation_config_source, values=values
+            ),
+            trust_remote_code=self.trust_remote_code,
+        )
+
+    def _end_tokens(self) -> "EndTokens":
+        """Token ids `model.generate` ends and pads a sequence with.
+
+        EOS ids come from the model's generation config. The pad id is the
+        tokenizer's when it has one (`generate` is passed it explicitly), else
+        the generation config's, else the first EOS id, as `generate` does.
+        When the generation config has no `eos_token_id`, `generate` has no EOS
+        stopping criterion and doesn't pad finished rows, so the pad id is None
+        and no tokens are trimmed.
+        """
+        generation_config = getattr(self.model, "generation_config", None)
+        eos = getattr(generation_config, "eos_token_id", None)
+        if eos is None:
+            return EndTokens(eos_token_ids=frozenset(), pad_token_id=None)
+        eos_ids = (
+            [eos]
+            if isinstance(eos, int)
+            else [v for v in eos if isinstance(v, int)]
+            if isinstance(eos, list | tuple)
+            else []
+        )
+        pad = self.tokenizer.pad_token_id
+        if not isinstance(pad, int):
+            pad = getattr(generation_config, "pad_token_id", None)
+        if not isinstance(pad, int):
+            pad = eos_ids[0] if eos_ids else None
+        return EndTokens(eos_token_ids=frozenset(eos_ids), pad_token_id=pad)
 
     @override
     def max_tokens(self) -> int | None:
@@ -330,6 +481,17 @@ class HuggingFaceAPI(ModelAPI):
     @override
     def collapse_user_messages(self) -> bool:
         return True
+
+    def _effective_chat_template(self) -> str | None:
+        """Chat template `hf_chat` will apply, or `None` for the manual fallback."""
+        chat_template = (
+            self.chat_template
+            if isinstance(self.chat_template, str)
+            else self.tokenizer.chat_template
+        )
+        if self.use_chat_template is False:
+            return None
+        return chat_template
 
     def hf_chat(self, messages: list[ChatMessage], tools: list[ToolInfo]) -> str:
         # convert to hf format
@@ -348,13 +510,7 @@ class HuggingFaceAPI(ModelAPI):
                 hf_messages = inspect_tools_to_string(hf_messages)
 
         hf_messages = message_content_to_string(hf_messages)
-        chat_template = (
-            self.chat_template
-            if isinstance(self.chat_template, str)
-            else self.tokenizer.chat_template
-        )
-        if self.use_chat_template is False:
-            chat_template = None
+        chat_template = self._effective_chat_template()
 
         # apply chat template
         if chat_template is not None:
@@ -419,6 +575,60 @@ class HuggingFaceAPI(ModelAPI):
                 **template_args,
             ),
         )
+
+
+def chat_template_sha256(chat_template: str | dict[str, str] | None) -> str | None:
+    """Hash a chat template; a set of named templates is hashed as sorted JSON."""
+    if chat_template is None:
+        return None
+    if not isinstance(chat_template, str):
+        chat_template = json.dumps(chat_template, sort_keys=True)
+    return hashlib.sha256(chat_template.encode()).hexdigest()
+
+
+GENERATION_SPECIAL_TOKENS = (
+    "bos_token_id",
+    "eos_token_id",
+    "pad_token_id",
+    "decoder_start_token_id",
+)
+
+
+def resolve_generation_config(
+    source: str, repo_config: GenerationConfig, token: str | None
+) -> GenerationConfig:
+    """Build the generation config used in place of the model repository's.
+
+    `"default"` uses the `transformers` defaults. Any other value is a local
+    path or Hub id to load the config from, using the model's generation config
+    class. In both cases the special token ids come from the repository, since
+    they refer to its tokenizer's vocabulary and generation needs the EOS token
+    to stop.
+
+    Raises:
+        ValueError: `"default"` was requested for a model whose generation
+            config is a `GenerationConfig` subclass. Such models (e.g. diffusion
+            models) need model-specific settings that have no defaults.
+    """
+    config_class = type(repo_config)
+    if source == "default":
+        if config_class is not GenerationConfig:
+            raise ValueError(
+                "generation_config='default' is not supported for models that "
+                f"use {config_class.__name__}, whose settings are model-specific. "
+                "Pass a path or Hugging Face Hub id to a generation config you "
+                "trust instead."
+            )
+        config = GenerationConfig.from_dict({})
+    else:
+        config = config_class.from_pretrained(source, token=token)
+    for name in GENERATION_SPECIAL_TOKENS:
+        setattr(config, name, getattr(repo_config, name, None))
+    # transformers 4.x regenerates a config marked as derived from the model
+    # config from the model's config.json on generate(), which would restore
+    # the repository's legacy generation parameters
+    config._from_model_config = False
+    return config
 
 
 def message_content_to_string(messages: list[ChatMessage]) -> list[ChatMessage]:
@@ -535,6 +745,13 @@ class Decoder(Protocol):
     def __call__(self, sequences: Tensor) -> list[str]: ...
 
 
+class EndTokens(NamedTuple):
+    """Token ids `model.generate` ends a sequence with and pads it with."""
+
+    eos_token_ids: frozenset[int]
+    pad_token_id: int | None
+
+
 @dataclass
 class GenerateInput:
     input: str
@@ -543,6 +760,8 @@ class GenerateInput:
     generator: Generator
     decoder: Decoder
     batch_size: int
+    end_tokens: EndTokens
+    """EOS and padding ids, used to find where each sample's output ends."""
 
 
 @dataclass
@@ -711,12 +930,20 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
             assert logprobs.shape[1] == generated_tokens.shape[1]
         outputs = decoder(sequences=generated_tokens)
 
+        # inputs are padded to the longest prompt and outputs to the longest
+        # generation in the batch, so count each sample's own tokens
+        input_lengths = attention_mask.sum(dim=1).tolist()
+        output_lengths = [
+            _output_length(row, first_input.end_tokens)
+            for row in generated_tokens.tolist()
+        ]
+
         # call back futures
         total_time = time.monotonic() - start_time
         for i, output in enumerate(outputs):
             future = batch[i].future
-            input_tokens = input_ids.size(dim=1)
-            output_tokens = generate_ids.size(dim=1) - input_ids.size(dim=1)
+            input_tokens = int(input_lengths[i])
+            output_tokens = output_lengths[i]
 
             # asyncio futures are not thread safe, so we need to pass the event loop
             # down to this point, so we can mark the future as done in a thread safe manner.
@@ -727,7 +954,9 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     total_tokens=input_tokens + output_tokens,
-                    logprobs=logprobs[i] if logprobs is not None else None,
+                    logprobs=(
+                        logprobs[i][:output_tokens] if logprobs is not None else None
+                    ),
                     # slice this sample out of the batch dimension and
                     # materialize to lists here (off the event loop) so each
                     # sample records only its own activations, once
@@ -744,6 +973,35 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
             # exception on it would raise and stop the batch thread
             if not item.future.done():
                 item.future.set_exception(ex)
+
+
+def _output_length(tokens: list[int], end_tokens: EndTokens) -> int:
+    """Number of tokens a sample generated, excluding batch padding.
+
+    `generate` pads a finished sequence with a trailing run of pad ids, so the
+    count ends at the first EOS id (inclusive) or where that trailing run
+    starts, whichever is first. A pad id generated mid-text is counted. When
+    the pad id is also an EOS id, a sample that ended on a stop string and was
+    then padded can't be told apart from one that ended on EOS, so it counts
+    one token too many. When the pad id is not an EOS id, a sample whose real
+    output ends with the pad id has those tokens dropped, since they look like
+    padding.
+    """
+    length = len(tokens)
+    for i, token in enumerate(tokens):
+        if token in end_tokens.eos_token_ids:
+            length = i + 1
+            break
+    pad = end_tokens.pad_token_id
+    if pad is not None:
+        unpadded = len(tokens)
+        while unpadded > 0 and tokens[unpadded - 1] == pad:
+            unpadded -= 1
+        if pad in end_tokens.eos_token_ids and unpadded < len(tokens):
+            # the first token of the run is the sequence's own EOS
+            unpadded += 1
+        length = min(length, unpadded)
+    return length
 
 
 def extract_logprobs(

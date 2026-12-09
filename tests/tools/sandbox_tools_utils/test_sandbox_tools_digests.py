@@ -118,7 +118,9 @@ class _FakeStream:
     """Drop-in replacement for the context manager returned by httpx.stream."""
 
     def __init__(self, status_code: int, content: bytes):
-        self._status_code = status_code
+        self._response = httpx.Response(
+            status_code, request=httpx.Request("GET", "http://test.example")
+        )
         self._content = content
 
     def __enter__(self) -> "_FakeStream":
@@ -127,13 +129,9 @@ class _FakeStream:
     def __exit__(self, *_exc: object) -> None:
         return None
 
-    def raise_for_status(self) -> None:
-        if self._status_code >= 400:
-            request = httpx.Request("GET", "http://test.example")
-            response = httpx.Response(self._status_code, request=request)
-            raise httpx.HTTPStatusError(
-                f"HTTP {self._status_code}", request=request, response=response
-            )
+    def __getattr__(self, name: str) -> Any:
+        # status, URL and redirect history come from a real response
+        return getattr(self._response, name)
 
     def iter_bytes(self, chunk_size: int | None = None) -> Iterator[bytes]:
         size = chunk_size or 1024
@@ -303,6 +301,9 @@ async def test_open_executable_pypi_missing_glibc_binary_raises(
     binaries: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _install_state(monkeypatch, "pypi")
+    monkeypatch.setattr(
+        sandbox_module, "_record_lists_binary", lambda name: name == _GLIBC
+    )
 
     with pytest.raises(PrerequisiteError, match="missing from the PyPI package"):
         await _open()
@@ -601,12 +602,22 @@ def test_committed_package_data_globs_match_source_files(
             assert any(regex.fullmatch(f) for f in files), pattern
 
 
-def _write_dist(dist: Path, wheel_version: str, sdist_version: str) -> None:
+def _write_dist(
+    dist: Path,
+    wheel_version: str,
+    sdist_version: str,
+    sdist_files: tuple[str, ...] = (),
+) -> None:
     dist.mkdir()
     _write_wheel(
         dist / f"inspect_ai-{wheel_version}-py3-none-any.whl", _wheel_members()
     )
-    (dist / f"inspect_ai-{sdist_version}.tar.gz").write_bytes(b"sdist")
+    root = f"inspect_ai-{sdist_version}"
+    with tarfile.open(dist / f"{root}.tar.gz", "w:gz") as sdist:
+        for name in ["PKG-INFO", *sdist_files]:
+            info = tarfile.TarInfo(f"{root}/{name}")
+            info.size = len(name)
+            sdist.addfile(info, io.BytesIO(name.encode()))
 
 
 @pytest.fixture
@@ -656,6 +667,16 @@ def test_pypi_verify_dist_rejects_unexpected_files(
     (dist / "inspect_ai-0.3.277.tar.gz").write_bytes(b"stale sdist")
     with pytest.raises(RuntimeError, match="exactly one wheel and one sdist"):
         pypi_release.verify_dist(dist, "0.3.278", "9")
+
+
+@pytest.mark.usefixtures("wheel_globs")
+def test_pypi_verify_dist_rejects_binaries_in_sdist(
+    pypi_release: ModuleType, tmp_path: Path
+) -> None:
+    binary = "src/inspect_ai/binaries/inspect-sandbox-tools-amd64-v9"
+    _write_dist(tmp_path / "dist", "0.3.278", "0.3.278", (binary,))
+    with pytest.raises(RuntimeError, match="must not contain the sandbox tools"):
+        pypi_release.verify_dist(tmp_path / "dist", "0.3.278", "9")
 
 
 @pytest.mark.usefixtures("wheel_globs")
@@ -1146,7 +1167,6 @@ def test_pypi_verify_parity_rejects_digest_mismatch(
 
 _RELEASE_SCRIPT = Path(__file__).parents[3] / "scripts" / "pypi-release.py"
 _COMMANDS = [
-    "release",
     "sandbox-tools-download",
     "prepare",
     "verify-dist",
@@ -1181,13 +1201,19 @@ def test_pypi_read_package_data_globs_without_a_toml_library(
 
 
 @pytest.mark.skipif(shutil.which("python3.10") is None, reason="needs python3.10")
-@pytest.mark.parametrize("command", ["sandbox-tools-download", "release"])
-def test_pypi_release_script_runs_on_bare_python_310(command: str) -> None:
-    """Python 3.10 with no site-packages (so no tomli), as for local releases."""
+def test_pypi_release_script_runs_on_bare_python_310() -> None:
+    """Python 3.10 with no site-packages (so no tomli), as for a local download."""
     python310 = shutil.which("python3.10")
     assert python310
     result = subprocess.run(
-        [python310, "-I", "-S", str(_RELEASE_SCRIPT), command, "--help"],
+        [
+            python310,
+            "-I",
+            "-S",
+            str(_RELEASE_SCRIPT),
+            "sandbox-tools-download",
+            "--help",
+        ],
         capture_output=True,
         text=True,
     )

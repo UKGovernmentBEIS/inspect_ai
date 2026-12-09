@@ -71,12 +71,16 @@ from inspect_ai.model._stream import (
     report_model_stream_progress,
     report_model_stream_start,
 )
-from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
-from inspect_ai.tool._mcp._remote import is_mcp_server_tool
+from inspect_ai.tool._mcp._remote import (
+    is_mcp_server_tool,
+    mcp_server_config,
+    redact_grok_mcp_tools,
+)
 from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.util._json import json_schema_dump, json_schema_to_base_model
+from inspect_ai.util._limit import usage_reported
 
 from .._generate_config import GenerateConfig, normalized_batch_config
 from .._model_output import (
@@ -281,7 +285,7 @@ class GrokAPI(ModelAPI):
         (e.g. `sherlock-think`) that match none of the known naming
         conventions. Treat any such unrecognized name as the latest model so it
         gets frontier behavior. Mirrors OpenAI's `is_latest_model()` and
-        Anthropic's `is_claude_latest()`.
+        the Anthropic provider's unlisted releases.
         """
         name = self.model_family().lower()
         if any(token in name for token in _NON_GENERATIVE_TOKENS):
@@ -374,10 +378,15 @@ class GrokAPI(ModelAPI):
             )
 
         model_call = set_active_model_event_call(
-            request=request,
+            request=redact_grok_mcp_tools(request),
             filter=_grok_media_filter,
         )
 
+        # what a stream delivered before it ended or failed: whether any output
+        # arrived, and the last usage it reported (xai_sdk's accumulator copies
+        # every chunk's usage, so a later chunk without usage would zero it)
+        stream_output = False
+        stream_usage: ModelUsage | None = None
         try:
             if self._batcher:
                 # Batch requests carry response_format/schema to xAI; parse() is only
@@ -408,6 +417,14 @@ class GrokAPI(ModelAPI):
                         streamed_response: Response | None = None
                         async for streamed_response, chunk in chat.stream():
                             await _report_grok_stream_chunk(chunk)
+                            stream_output = stream_output or _grok_chunk_has_output(
+                                chunk
+                            )
+                            chunk_usage = _model_usage_from_sampling_usage(
+                                chunk.proto.usage
+                            )
+                            if usage_reported(chunk_usage):
+                                stream_usage = chunk_usage
                         if streamed_response is None:
                             raise NoStreamDataError(
                                 "No response chunks received from streaming "
@@ -422,23 +439,30 @@ class GrokAPI(ModelAPI):
                 MessageToDict(chat_response._proto), time.monotonic() - start_time
             )
 
-            # return
-            return self._model_output_from_response(chat_response, tools), model_call
+            output = self._model_output_from_response(chat_response, tools)
+            if stream_usage is not None:
+                output.usage = stream_usage
+            return output, model_call
         except grpc.RpcError as ex:
             model_call.set_error(
                 {"error": {"code": str(ex.code()), "details": ex.details()}},
                 time.monotonic() - start_time,
             )
+            converted: ModelOutput | Exception
             if ex.code() == grpc.StatusCode.PERMISSION_DENIED:
                 handled = self._handle_grpc_permission_denied(ex)
                 if handled:
-                    return handled, model_call
+                    converted = handled
                 else:
                     raise ex
             elif ex.code() == grpc.StatusCode.INVALID_ARGUMENT:
-                return self._handle_grpc_bad_request(ex), model_call
+                converted = self._handle_grpc_bad_request(ex)
             else:
                 raise ex
+            if isinstance(converted, ModelOutput):
+                converted.usage = stream_usage
+                converted._rejection = not stream_output and stream_usage is None
+            return converted, model_call
 
     def _resolve_streaming(self, config: GenerateConfig) -> bool:
         """Whether to stream this generate call.
@@ -592,7 +616,7 @@ class GrokAPI(ModelAPI):
         elif self._is_internal_code_execution_tool(tool_info):
             return code_execution()
         elif is_mcp_server_tool(tool_info):
-            mcp_config = MCPServerConfigHTTP.model_validate(tool_info.options)
+            mcp_config = mcp_server_config(tool_info)
             return mcp(
                 server_url=mcp_config.url,
                 server_label=mcp_config.name,
@@ -842,6 +866,23 @@ async def _report_grok_stream_chunk(chunk: Chunk) -> None:
         report_model_stream_progress()
 
 
+def _grok_chunk_has_output(chunk: Chunk) -> bool:
+    """Whether a streamed chunk delivered any output, in any of its outputs.
+
+    Text, reasoning (plain or encrypted), tool calls and citations (inline or
+    on the chunk) count; a chunk that only carries the role, a finish reason
+    or usage does not.
+    """
+    return bool(chunk.proto.citations) or any(
+        output.delta.content
+        or output.delta.reasoning_content
+        or output.delta.encrypted_content
+        or output.delta.tool_calls
+        or output.delta.citations
+        for output in chunk.proto.outputs
+    )
+
+
 def _tool_call_from_grok_call(
     tool_call: chat_pb2.ToolCall, tools: list[ToolInfo]
 ) -> ToolCall:
@@ -901,9 +942,20 @@ def _logprobs_from_grok_logprobs(grok_logprobs: chat_pb2.LogProbs) -> Logprobs |
 
 def _model_usage_from_sampling_usage(usage: usage_pb2.SamplingUsage) -> ModelUsage:
     cached = usage.cached_prompt_text_tokens or 0
+    # xAI has been observed to report reasoning outside completion_tokens
+    # (total = prompt + completion + reasoning). Fold it into output_tokens, as
+    # for Google, so output limits and cost count it; the total check leaves
+    # usage that already includes it (or reports no total) unchanged.
+    reasoning = usage.reasoning_tokens or 0
+    output_tokens = usage.completion_tokens
+    if (
+        reasoning > 0
+        and usage.total_tokens >= usage.prompt_tokens + output_tokens + reasoning
+    ):
+        output_tokens += reasoning
     return ModelUsage(
         input_tokens=usage.prompt_tokens - cached,
-        output_tokens=usage.completion_tokens,
+        output_tokens=output_tokens,
         total_tokens=usage.total_tokens,
         input_tokens_cache_read=usage.cached_prompt_text_tokens,
         reasoning_tokens=usage.reasoning_tokens,

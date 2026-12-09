@@ -3,7 +3,7 @@ import json
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 
@@ -24,16 +24,18 @@ def parse_sample_metadata(
     *,
     id: str | int,
     epoch: int,
+    field: str = "metadata",
 ) -> dict[str, Any] | None:
-    """Parse persisted sample metadata, warning when it is not a JSON object."""
+    """Parse persisted sample metadata (or another sample `field`), warning when it is not a JSON object."""
     try:
         value = json.loads(contents)
         if not isinstance(value, dict):
-            raise ValueError("sample metadata must be a JSON object")
+            raise ValueError(f"sample {field} must be a JSON object")
         return value
     except ValueError as ex:
         logger.warning(
-            "Unable to read sample metadata for id=%s epoch=%s: %s",
+            "Unable to read sample %s for id=%s epoch=%s: %s",
+            field,
             id,
             epoch,
             ex,
@@ -101,6 +103,51 @@ class CallPoolData(BaseModel):
     epoch: int
     hash: str
     data: str
+
+
+class BufferRowMarks(NamedTuple):
+    """Highest row id already read, per table, for one sample."""
+
+    events: int = 0
+    attachments: int = 0
+    message_pool: int = 0
+    call_pool: int = 0
+
+
+class BufferEventRow(BaseModel):
+    event_id: str
+    data: str
+
+
+class BufferAttachmentRow(BaseModel):
+    hash: str
+    content: str
+
+
+class BufferPoolRow(BaseModel):
+    key: str
+    """``msg_id`` for the message pool, ``hash`` for the call pool."""
+
+    data: str
+
+
+class BufferRows(BaseModel):
+    """One sample's buffer rows, in insertion order, in the buffer's own format."""
+
+    events: list[BufferEventRow] = []
+    attachments: list[BufferAttachmentRow] = []
+    message_pool: list[BufferPoolRow] = []
+    call_pool: list[BufferPoolRow] = []
+
+    def empty(self) -> bool:
+        return not (
+            self.events or self.attachments or self.message_pool or self.call_pool
+        )
+
+
+class SampleRowsAfter(NamedTuple):
+    rows: BufferRows
+    marks: BufferRowMarks
 
 
 class SampleData(BaseModel):
@@ -182,6 +229,11 @@ class SampleBuffer(abc.ABC):
     @abc.abstractmethod
     def get_sample_metadata(self, id: str | int, epoch: int) -> dict[str, Any] | None:
         """Get the full metadata persisted for a sample, if available."""
+        ...
+
+    @abc.abstractmethod
+    def get_sample_store(self, id: str | int, epoch: int) -> dict[str, Any] | None:
+        """Get the final store persisted for a completed sample, if available."""
         ...
 
     @abc.abstractmethod

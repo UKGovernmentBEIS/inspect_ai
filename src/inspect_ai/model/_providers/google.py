@@ -9,7 +9,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from io import BytesIO
 from logging import getLogger
-from typing import Any, Literal, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, Sequence, cast
 
 # SDK Docs: https://googleapis.github.io/python-genai/
 import aiohttp
@@ -41,6 +41,7 @@ from google.genai.types import (
     HarmBlockThreshold,
     HarmCategory,
     HttpOptions,
+    HttpRetryOptions,
     Image,
     Language,
     Outcome,
@@ -117,13 +118,26 @@ from inspect_ai.model._providers._google_citations import (
 )
 from inspect_ai.model._providers._google_computer_use import (
     computer_tool_result_parts,
-    gemini_action_from_tool_call,
+    gemini_replay_action_name,
+    gemini_replay_args,
     maybe_computer_use_tool,
     tool_call_from_gemini_computer_action,
 )
+from inspect_ai.model._providers._google_computer_use_name import (
+    GEMINI_COMPUTER_ACTIONS,
+)
 from inspect_ai.model._providers._google_reasoning import (
+    GEMINI_COMPUTER_ACTION_KEY,
+    GEMINI_COMPUTER_ARGS_KEY,
+    GEMINI_FUNCTION_CALL_ID_KEY,
+    GEMINI_FUNCTION_KEY,
     gemini_3_plus,
+    gemini_anchor_fits,
+    gemini_anchors_with_functions,
+    gemini_computer_actions,
+    gemini_computer_calls,
     gemini_is_latest,
+    gemini_shared_call_ids,
     gemini_supports_minimal_thinking,
     gemini_thinking_budget,
     gemini_thinking_level,
@@ -157,6 +171,7 @@ from inspect_ai.tool import (
     ToolInfo,
 )
 from inspect_ai.util._json import json_schema_dump
+from inspect_ai.util._limit import usage_reported
 
 from ._first_party import FRONTIER_MODELS
 from ._gemini_function_calling import (
@@ -198,7 +213,7 @@ DEFAULT_GOOGLE_HTTP_TIMEOUT = 60 * 60
 # to the function_call whose thought_signature it carries. Used to preserve
 # part ordering on replay when a function_call appears at a specific position
 # relative to other content blocks (visible thought, server tool calls).
-_GEMINI_FUNCTION_CALL_ID_KEY = "gemini_function_call_id"
+_GEMINI_FUNCTION_CALL_ID_KEY = GEMINI_FUNCTION_CALL_ID_KEY
 
 # Server-side tool_call types that we round-trip as ContentToolUse(tool_type="web_search").
 # Anything outside this set is warned-and-skipped by server_tool_use_from_tool_call.
@@ -234,13 +249,20 @@ class _ContinuationChain:
     """The requests sent so far for one generate call (continuations and retries)."""
 
     responses: list[GenerateContentResponse] = field(default_factory=list)
-    """Response of each request that returned one, in order."""
+    """Response of each request of this call that returned one, in order."""
 
     usage: ModelUsage | None = None
-    """Usage summed over those requests (each one is billed)."""
+    """Usage reported by every request of this call so far.
+
+    That includes a stream that failed (its last report). It is summed because
+    each request is billed.
+    """
 
     input_context_tokens: int | None = None
     """Input size of the first request, the one built from the generate input."""
+
+    delivered: bool = False
+    """Whether any request of this call so far delivered output or reported usage."""
 
     http_hooks: HttpHooks | None = None
     """Hooks tracking the requests under `request_id`."""
@@ -251,17 +273,43 @@ class _ContinuationChain:
     time: float = 0
     """Time spent on the requests that returned responses."""
 
-    def add(self, response: GenerateContentResponse) -> None:
-        """Add a request's response."""
+    def add(
+        self, response: GenerateContentResponse, delivered: bool | None = None
+    ) -> None:
+        """Add a request's response.
+
+        Args:
+            response: The response.
+            delivered: Whether the request delivered output or reported usage
+                (by default, whether the response has output, see
+                `_has_output`, or reported usage).
+        """
         self.responses.append(response)
         usage = usage_metadata_to_model_usage(response.usage_metadata)
         self.usage = sum_usage(self.usage, usage)
         if len(self.responses) == 1:
             self.input_context_tokens = usage_input_tokens(usage)
+        self.delivered = self.delivered or (
+            _has_output(response) or usage_reported(usage)
+            if delivered is None
+            else delivered
+        )
         # the next request (a continuation or a malformed function call retry)
         # is a new one, not an HTTP retry of this one
         if self.http_hooks is not None and self.request_id is not None:
             self.time += self.http_hooks.restart_request(self.request_id)
+
+    def add_failed(self, leg: "_StreamedLeg") -> None:
+        """Add a streamed request that ended in an error, with what it received.
+
+        Its usage is the last the stream reported. As the first request, that
+        usage gives the call's input size.
+        """
+        usage = usage_metadata_to_model_usage(leg.usage)
+        self.usage = sum_usage(self.usage, usage)
+        if not self.responses:
+            self.input_context_tokens = usage_input_tokens(usage)
+        self.delivered = self.delivered or leg.delivered
 
     def end_request(self) -> float:
         """End the request id, returning the time spent on all its requests.
@@ -301,6 +349,8 @@ class _StreamedLeg:
         self.checkpoint_usage: GenerateContentResponseUsageMetadata | None = None
         self.prompt_feedback: GenerateContentResponsePromptFeedback | None = None
         self.last_chunk: GenerateContentResponse | None = None
+        # whether a chunk carried output or reported usage
+        self.delivered = False
 
     @property
     def finished(self) -> bool:
@@ -318,6 +368,10 @@ class _StreamedLeg:
         self.last_chunk = chunk
         if chunk.usage_metadata is not None:
             self.usage = chunk.usage_metadata
+        if _has_output(chunk) or usage_reported(
+            usage_metadata_to_model_usage(chunk.usage_metadata)
+        ):
+            self.delivered = True
         if chunk.prompt_feedback is not None:
             self.prompt_feedback = chunk.prompt_feedback
 
@@ -426,6 +480,18 @@ class _StreamedLeg:
                 - _output_token_count(self.usage),
             }
         )
+
+
+def _has_output(response: GenerateContentResponse) -> bool:
+    """Whether a response or chunk has output: a candidate's part or finish reason.
+
+    A candidate with neither only announces the message.
+    """
+    return any(
+        (candidate.content is not None and bool(candidate.content.parts))
+        or candidate.finish_reason is not None
+        for candidate in response.candidates or []
+    )
 
 
 def _output_token_count(usage: GenerateContentResponseUsageMetadata | None) -> int:
@@ -563,6 +629,9 @@ class GoogleGenAIAPI(ModelAPI):
 
         # record api version
         self.api_version = api_version
+
+        # the endpoint a client of this model resolves (`_client_endpoint`)
+        self._resolved_endpoint: str | None = None
 
         # set when the countTokens endpoint returns 404 (no route for this
         # configuration); later counts use the local estimate
@@ -743,9 +812,17 @@ class GoogleGenAIAPI(ModelAPI):
         return "v1beta"
 
     def _http_options(self, config: GenerateConfig | None = None) -> HttpOptions:
+        """HTTP options for a client that sends requests.
+
+        `retry_options` with one attempt turns off google-genai's own retries:
+        without it, the SDK's aiohttp transport retries a failed connection
+        once, after a sleep, where Inspect's retry loop never sees it.
+        `should_retry()` handles the connection error instead.
+        """
         http_options = HttpOptions(
             base_url=self.base_url,
             api_version=self._effective_api_version(),
+            retry_options=HttpRetryOptions(attempts=1),
         )
 
         if config is not None and config.timeout is not None:
@@ -821,6 +898,7 @@ class GoogleGenAIAPI(ModelAPI):
                     candidate_count=config.num_choices,
                     presence_penalty=config.presence_penalty,
                     frequency_penalty=config.frequency_penalty,
+                    seed=config.seed,
                     response_logprobs=config.logprobs,
                     logprobs=config.top_logprobs,
                     safety_settings=safety_settings_to_list(self.safety_settings),
@@ -854,10 +932,6 @@ class GoogleGenAIAPI(ModelAPI):
                 # of each) is billed; the first one is the request built from
                 # the input
                 chain = _ContinuationChain(http_hooks=http_hooks, request_id=request_id)
-                # usage of the retry loop's completed attempts: as in the SDK, a
-                # continued attempt that fails partway fails like one request
-                attempts_usage: ModelUsage | None = None
-                attempts_input_context_tokens: int | None = None
 
                 try:
                     # google sometimes requires retries for malformed function calls
@@ -867,8 +941,6 @@ class GoogleGenAIAPI(ModelAPI):
                         legs = await self._generate_with_continuations(
                             client, gemini_contents, parameters, chain
                         )
-                        attempts_usage = chain.usage
-                        attempts_input_context_tokens = chain.input_context_tokens
                         response = _merge_continuation_legs(legs)
                         # retry for MALFORMED_FUNCTION_CALL
                         if (
@@ -906,8 +978,12 @@ class GoogleGenAIAPI(ModelAPI):
                     )
                     handled = self.handle_client_error(ex)
                     if isinstance(handled, ModelOutput):
-                        handled.usage = attempts_usage
-                        handled.input_context_tokens = attempts_input_context_tokens
+                        # every request of the call is billed, the failed one
+                        # included; it is a rejection only if none of them
+                        # delivered output or usage
+                        handled.usage = chain.usage
+                        handled.input_context_tokens = chain.input_context_tokens
+                        handled._rejection = not chain.delivered
                     return handled, model_call
 
                 assert response is not None  # mypy confused by retry loop
@@ -1038,14 +1114,19 @@ class GoogleGenAIAPI(ModelAPI):
                 state,
                 leg,
             )
-            # several candidates are never continued (see `_continuation_token`),
-            # so a stream that drops or ends early is not resumed either
-            if len(leg.parts) > 1 or (parameters.candidate_count or 1) > 1:
-                if error is not None:
-                    raise error
-                resume = False
-            else:
-                resume = state.end_hop(error)
+            try:
+                # several candidates are never continued (see
+                # `_continuation_token`), so a stream that drops or ends early is
+                # not resumed either
+                if len(leg.parts) > 1 or (parameters.candidate_count or 1) > 1:
+                    if error is not None:
+                        raise error
+                    resume = False
+                else:
+                    resume = state.end_hop(error)
+            except Exception:
+                chain.add_failed(leg)
+                raise
             cut_off = resume and not leg.finished
             response = leg.response(cut_off=cut_off, continued=resume or bool(legs))
             if response is None:
@@ -1056,7 +1137,7 @@ class GoogleGenAIAPI(ModelAPI):
                     f"{self.service_model_name()}"
                 )
             legs.append(response)
-            chain.add(response)
+            chain.add(response, delivered=leg.delivered)
             if not resume:
                 _continuation_token(response, parameters)
                 return legs
@@ -1135,10 +1216,10 @@ class GoogleGenAIAPI(ModelAPI):
                 for m in input
             ]
             count_contents = [
-                await content(
-                    client, m, emulate_reasoning=not self.is_gemini_thinking()
+                await content(client, m, not self.is_gemini_thinking(), computer_action)
+                for m, computer_action in zip(
+                    count_messages, computer_result_actions(count_messages)
                 )
-                for m in count_messages
             ]
             acknowledge_safety_decisions(count_contents)
             contents: list[ContentUnion] = list(count_contents)
@@ -1202,7 +1283,7 @@ class GoogleGenAIAPI(ModelAPI):
         # predeployment/codename models are treated as the current frontier;
         # restricted to the dev endpoint (vertex custom endpoints/deployments
         # have arbitrary names that say nothing about the model behind them).
-        # Mirrors OpenAI's is_latest_model() / Anthropic's is_claude_latest().
+        # Mirrors OpenAI's is_latest_model() and Anthropic's unlisted releases.
         if self.is_vertex():
             return False
         return gemini_is_latest(self.model_family())
@@ -1263,8 +1344,8 @@ class GoogleGenAIAPI(ModelAPI):
             if ex.code == 503 and "RESOURCE_EXHAUSTED" in status.upper():
                 return RetryDecision.rate_limit(retry_after=retry_after)
             return RetryDecision.transient(retry_after=retry_after)
-        # genai's _async_request_once retries these exactly once inline;
-        # without this branch a second failure terminates the sample.
+        # connection errors on genai's aiohttp transport; its own retry of
+        # them is off (see _http_options), so they are retried here
         if isinstance(
             ex,
             (
@@ -1286,6 +1367,16 @@ class GoogleGenAIAPI(ModelAPI):
         ):
             return RetryDecision.transient()
         return RetryDecision.no()
+
+    @override
+    def _client_endpoint(self) -> str | None:
+        # a client is constructed per call; one constructed here only reads
+        # the endpoint it resolves, and sends nothing
+        if self._resolved_endpoint is None:
+            client = self.model_client()
+            self._resolved_endpoint = client._api_client._http_options.base_url
+            client.close()
+        return self._resolved_endpoint
 
     @override
     def connection_key(self) -> str:
@@ -1723,8 +1814,10 @@ async def as_chat_messages(
 
     # build google chat messages
     chat_messages = [
-        await content(client, message, emulate_reasoning)
-        for message in supported_messages
+        await content(client, message, emulate_reasoning, action)
+        for message, action in zip(
+            supported_messages, computer_result_actions(supported_messages)
+        )
     ]
 
     # combine consecutive tool messages
@@ -1736,6 +1829,44 @@ async def as_chat_messages(
 
     # return messages
     return chat_messages
+
+
+def computer_result_actions(messages: Sequence[ChatMessage]) -> list[str | None]:
+    """For each message, the action of the computer call it is the result of.
+
+    A result's response is named as its call replays
+    (`gemini_replay_action_name`): a call of the latest earlier message with
+    calls under its id. Calls sharing the id pair with its results by
+    occurrence: the nth result answers the nth computer call. A result past
+    the last of several such calls can't be told apart and gets None, as
+    do other messages.
+    """
+    actions: dict[str, list[str]] = {}
+    answered: dict[str, int] = {}
+    results: list[str | None] = []
+    for message in messages:
+        if isinstance(message, ChatMessageAssistant):
+            sent = gemini_computer_actions(message)
+            calls = message.tool_calls or []
+            for call in calls:
+                actions[call.id] = []
+                answered[call.id] = 0
+            for call in calls:
+                if call.function == "computer":
+                    actions[call.id].append(
+                        gemini_replay_action_name(call, sent.get(call.id))
+                    )
+        action: str | None = None
+        if isinstance(message, ChatMessageTool) and message.function == "computer":
+            call_id = message.tool_call_id or ""
+            called = actions.get(call_id, [])
+            if len(called) == 1:
+                action = called[0]
+            elif answered.get(call_id, 0) < len(called):
+                action = called[answered[call_id]]
+                answered[call_id] += 1
+        results.append(action)
+    return results
 
 
 def acknowledge_safety_decisions(contents: list[Content]) -> None:
@@ -1796,7 +1927,13 @@ async def content(
     client: Client,
     message: ChatMessageUser | ChatMessageAssistant | ChatMessageTool,
     emulate_reasoning: bool = False,
+    computer_action: str | None = None,
 ) -> Content:
+    """The Gemini content for a message.
+
+    `computer_action` is the action of the computer call a result answers
+    (`computer_result_actions`), which names its response.
+    """
     working_reasoning_block = None
     if isinstance(message, ChatMessageUser):
         if isinstance(message.content, str):
@@ -1810,20 +1947,27 @@ async def content(
             ),
         )
     elif isinstance(message, ChatMessageAssistant):
+        if (derived := gemini_anchors_with_functions(message)) is not None:
+            message = message.model_copy(update={"content": derived})
         content_parts: list[Part] = []
-        emitted_tool_call_ids: set[str] = set()
+        # by object, as calls can share an id: an anchor takes the next call
+        # under its id, and one naming an id several calls or anchors share
+        # gives it no signature, as the signatures can't be told apart by call
+        emitted_tool_calls: set[int] = set()
+        shared_ids = gemini_shared_call_ids(message)
+        sent_calls = gemini_computer_calls(message)
 
         def part_from_tool_call(tool_call: ToolCall) -> Part:
             if tool_call.function == "computer":
-                action_name = (
-                    tool_call.id.rsplit("_", 1)[0] if tool_call.id else "computer"
+                sent = sent_calls.get(tool_call.id)
+                action_name = gemini_replay_action_name(
+                    tool_call, sent.action if sent else None
                 )
-                _, action_args = gemini_action_from_tool_call(tool_call)
                 return Part(
                     function_call=FunctionCall(
                         id=tool_call.id,
                         name=action_name,
-                        args=action_args,
+                        args=gemini_replay_args(action_name, tool_call, sent),
                     )
                 )
             else:
@@ -1886,33 +2030,39 @@ async def content(
                                 if isinstance(content.internal, dict)
                                 else None
                             )
-                            if (
-                                isinstance(function_call_id, str)
-                                and message.tool_calls is not None
-                            ):
+                            if isinstance(function_call_id, str):
                                 tool_call = next(
                                     (
                                         tool_call
-                                        for tool_call in message.tool_calls
+                                        for tool_call in message.tool_calls or []
                                         if tool_call.id == function_call_id
+                                        and id(tool_call) not in emitted_tool_calls
                                     ),
                                     None,
                                 )
-                                if tool_call is not None:
-                                    part = part_from_tool_call(tool_call)
-                                    if content.reasoning:
-                                        apply_reasoning_signature(part, content)
-                                    # else: an unsigned call is a parallel
-                                    # sibling of the step's first (signed) call.
-                                    # Gemini accepts it unsigned at its original
-                                    # position and rejects any borrowed
-                                    # signature ("Corrupted thought signature",
-                                    # "Tool type of function_call part does not
-                                    # match with tool call context").
-                                    content_parts.append(part)
-                                    emitted_tool_call_ids.add(tool_call.id)
+                                # an anchor's signature and position are its
+                                # call's: with no call to its function under
+                                # its id, they go on no part, and no signature
+                                # before it is pending
+                                if tool_call is None or not gemini_anchor_fits(
+                                    content, tool_call
+                                ):
                                     working_reasoning_block = None
                                     continue
+                                part = part_from_tool_call(tool_call)
+                                if content.reasoning and tool_call.id not in shared_ids:
+                                    apply_reasoning_signature(part, content)
+                                # else: an unsigned call is a parallel
+                                # sibling of the step's first (signed) call.
+                                # Gemini accepts it unsigned at its original
+                                # position and rejects any borrowed
+                                # signature ("Corrupted thought signature",
+                                # "Tool type of function_call part does not
+                                # match with tool call context").
+                                content_parts.append(part)
+                                emitted_tool_calls.add(id(tool_call))
+                                working_reasoning_block = None
+                                continue
                             working_reasoning_block = content
                         else:
                             # unencrypted reasoning (for older models or debugging)
@@ -1972,13 +2122,14 @@ async def content(
             # New captures anchor every function_call by id in the content list,
             # so this loop is a fallback path for tool_calls that did NOT get
             # an anchor — typically legacy eval logs from before
-            # anchors-for-all, or any captured function_call without a name.
+            # anchors-for-all, any captured function_call without a name, or a
+            # call whose anchor is for another function (`gemini_anchor_fits`).
             #
             # If a working_reasoning_block is in flight (visible thought-text
             # consolidation), its signature goes on the first call; the rest
             # stay unsigned, as Gemini sends parallel calls.
             for tool_call in message.tool_calls:
-                if tool_call.id in emitted_tool_call_ids:
+                if id(tool_call) in emitted_tool_calls:
                     continue
 
                 part = part_from_tool_call(tool_call)
@@ -2000,7 +2151,7 @@ async def content(
                 "safety_acknowledgement": "true",
                 "url": "",
             }
-            response_name = (
+            response_name = computer_action or (
                 message.tool_call_id.rsplit("_", 1)[0]
                 if message.tool_call_id
                 else "computer"
@@ -2260,11 +2411,31 @@ def completion_choice_from_candidate(
                         if part.thought_signature is not None
                         else ""
                     )
+                    internal: dict[str, JsonValue] = {
+                        _GEMINI_FUNCTION_CALL_ID_KEY: function_call_id,
+                        GEMINI_FUNCTION_KEY: part.function_call.name,
+                    }
+                    if (
+                        computer_use
+                        and part.function_call.name in GEMINI_COMPUTER_ACTIONS
+                    ):
+                        internal[GEMINI_FUNCTION_KEY] = "computer"
+                        # the Inspect call can't tell some actions apart
+                        # (`go_back`, `search`), so the anchor keeps the one sent
+                        internal[GEMINI_COMPUTER_ACTION_KEY] = part.function_call.name
+                        # and its arguments, with fields the Inspect call drops
+                        # (`intent`), for replay (`gemini_replay_args`); as for
+                        # other calls read from a response, not `safety_decision`
+                        internal[GEMINI_COMPUTER_ARGS_KEY] = {
+                            key: value
+                            for key, value in (part.function_call.args or {}).items()
+                            if key != "safety_decision"
+                        }
                     content.append(
                         ContentReasoning(
                             reasoning=signature_b64,
                             redacted=True,
-                            internal={_GEMINI_FUNCTION_CALL_ID_KEY: function_call_id},
+                            internal=internal,
                         )
                     )
                     working_reasoning_block = None
@@ -2416,23 +2587,11 @@ def completion_choice_from_candidate(
                         working_reasoning_block.redacted = True
                         working_reasoning_block = None
 
-                if computer_use and part.function_call.name in {
-                    "click_at",
-                    "type_text_at",
-                    "hover_at",
-                    "key_combination",
-                    "scroll_document",
-                    "scroll_at",
-                    "drag_and_drop",
-                    "navigate",
-                    "go_back",
-                    "go_forward",
-                    "open_web_browser",
-                    "search",
-                    "wait_5_seconds",
-                }:
+                if computer_use and part.function_call.name in GEMINI_COMPUTER_ACTIONS:
                     tool_calls.append(
-                        tool_call_from_gemini_computer_action(part.function_call)
+                        tool_call_from_gemini_computer_action(
+                            part.function_call, function_call_ids.get(i)
+                        )
                     )
                 else:
                     if part.function_call.args:
@@ -2604,6 +2763,10 @@ def usage_metadata_to_model_usage(
     # cached count from `input_tokens` and surface it separately.
     cached = metadata.cached_content_token_count or 0
     prompt = metadata.prompt_token_count or 0
+    # Prompt tokens from built-in tool results (search, code execution, URL
+    # context) are reported outside `prompt_token_count` but are input the
+    # model read, and are part of `total_token_count`.
+    tool_use_prompt = metadata.tool_use_prompt_token_count or 0
     # Gemini also reports thoughts separately from candidates. Fold them into
     # `output_tokens` to match the OpenAI/Anthropic convention — reasoning is
     # included in output (Gemini bills thinking at the output rate), with
@@ -2611,7 +2774,7 @@ def usage_metadata_to_model_usage(
     # token limits (`token_limit(type="output")`) counting thinking tokens.
     thoughts = metadata.thoughts_token_count or 0
     return ModelUsage(
-        input_tokens=max(prompt - cached, 0),
+        input_tokens=max(prompt - cached, 0) + tool_use_prompt,
         output_tokens=(metadata.candidates_token_count or 0) + thoughts,
         total_tokens=metadata.total_token_count or 0,
         input_tokens_cache_read=cached or None,
@@ -2787,6 +2950,9 @@ def finish_reason_to_stop_reason(finish_reason: FinishReason) -> StopReason:
             | FinishReason.BLOCKLIST
             | FinishReason.PROHIBITED_CONTENT
             | FinishReason.SPII
+            | FinishReason.IMAGE_SAFETY
+            | FinishReason.IMAGE_PROHIBITED_CONTENT
+            | FinishReason.IMAGE_RECITATION
         ):
             return "content_filter"
         case _:
@@ -3102,7 +3268,7 @@ def _merge_continuation_legs(
                 }
             )
         shifted_legs.append(leg)
-        text_length += len(_output_text(leg))
+        text_length += len(_output_text(leg).encode("utf-8"))
 
     merged = merge_continuation_responses(shifted_legs)
     if not merged.candidates:

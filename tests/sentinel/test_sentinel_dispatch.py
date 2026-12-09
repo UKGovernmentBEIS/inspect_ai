@@ -5,8 +5,9 @@ import re
 import threading
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
@@ -15,8 +16,9 @@ import anyio
 import pytest
 import tenacity
 from pydantic import BaseModel, PrivateAttr, field_validator
+from tenacity.wait import WaitBaseT
 from test_helpers.transcript import FakeTranscriptHistoryProvider
-from test_helpers.utils import skip_if_no_mcp_package
+from test_helpers.utils import collide_murmur3, skip_if_no_mcp_package
 from typing_extensions import assert_type
 
 from inspect_ai import Task, eval
@@ -25,7 +27,7 @@ from inspect_ai._sentinel._config import (
     resolve_sentinel_root,
     resolve_sentinel_spec,
 )
-from inspect_ai._sentinel._context import init_sentinel
+from inspect_ai._sentinel._context import SentinelFailure, init_sentinel
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai.agent import (
     Agent,
@@ -44,6 +46,7 @@ from inspect_ai.approval import Approval, ApprovalPolicy, Approver, approver
 from inspect_ai.dataset import Sample
 from inspect_ai.event import (
     ApprovalEvent,
+    ErrorEvent,
     Event,
     ModelEvent,
     SentinelAction,
@@ -54,6 +57,7 @@ from inspect_ai.event import (
 )
 from inspect_ai.log import EvalLog, read_eval_log
 from inspect_ai.log._condense import resolve_sample_attachments
+from inspect_ai.log._samples import sample_active
 from inspect_ai.log._transcript import (
     Transcript,
     TranscriptHistoryProvider,
@@ -72,6 +76,8 @@ from inspect_ai.model import (
     GenerateConfig,
     Model,
     ModelAPI,
+    ModelCost,
+    ModelInfo,
     ModelOutput,
     ModelUsage,
     get_model,
@@ -79,7 +85,16 @@ from inspect_ai.model import (
     modelapi,
 )
 from inspect_ai.model._call_tools import execute_tools
+from inspect_ai.model._generate_config import BatchConfig
+from inspect_ai.model._model_info import clear_model_info_cache, set_model_info
 from inspect_ai.model._providers.mockllm import MockLLM
+from inspect_ai.model._providers.util.batch import (
+    Batch,
+    BatchCheckResult,
+    Batcher,
+    BatchRequest,
+)
+from inspect_ai.model._retry import model_retry_config
 from inspect_ai.review import Review, Reviewer, ReviewPolicy, reviewer
 from inspect_ai.scorer import Reference, Score, Scorer, Target, scorer
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver, use_tools
@@ -88,6 +103,7 @@ from inspect_ai.tool import (
     ToolCall,
     ToolCallContent,
     ToolCallView,
+    ToolChoice,
     ToolDef,
     ToolError,
     ToolFunction,
@@ -95,7 +111,7 @@ from inspect_ai.tool import (
     ToolResult,
     tool,
 )
-from inspect_ai.util import StoreModel, span
+from inspect_ai.util import StoreModel, background, span
 from inspect_ai.util._limit import LimitExceededError
 
 # mypy checks the tests against inspect_sentinel's API; they run on the fake
@@ -108,6 +124,7 @@ if TYPE_CHECKING:
         Context,
         Decision,
         Escalations,
+        Failed,
         Monitor,
         MonitorGroup,
         Observation,
@@ -131,6 +148,7 @@ else:
         Context,
         Decision,
         Escalations,
+        Failed,
         Monitor,
         MonitorGroup,
         Observation,
@@ -1431,39 +1449,6 @@ def test_an_escalate_returned_to_the_host_fails_the_sample(stage: str) -> None:
     assert event.failed is True
 
 
-@solver
-def bridged() -> Solver:
-    async def solve(state: TaskState, generate: Generate) -> TaskState:
-        async with agent_bridge():
-            pass
-        return state
-
-    return solve
-
-
-@pytest.mark.parametrize("sentinel", [True, False])
-def test_bridged_agent_warns_once_that_sentinels_do_not_run(
-    sentinel: bool,
-    caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from inspect_ai._util import logger as logger_module
-
-    monkeypatch.setattr(logger_module, "_warned", [])
-    task = Task(
-        dataset=[Sample(input="a"), Sample(input="b")],
-        solver=bridged(),
-        sentinel=d3_continue() if sentinel else None,
-    )
-    with caplog.at_level(logging.WARNING):
-        [log] = eval(task, model="mockllm/model")
-    assert log.status == "success", log.error
-    warnings = [r for r in caplog.records if "bridged agents" in r.message]
-    assert len(warnings) == (1 if sentinel else 0)
-    if sentinel:
-        assert "issues/5759" in warnings[0].message
-
-
 @pytest.mark.parametrize("role", [None, "monitor"])
 def test_host_generate_uses_the_monitor_role(role: str | None) -> None:
     monitor_model = get_model(
@@ -1941,6 +1926,1424 @@ def test_sentinel_errors_in_a_background_sub_agent_fail_the_sample() -> None:
     assert sample_error.message == "PermissionError('sentinel denied')"
 
 
+@protocol
+def d3_fails_once(checks: list[str]) -> Protocol:
+    # fails the eval's first check of a counted_addition call only, so a step
+    # after it would be passed by the sentinel
+    async def check(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        checks.append(step.call.function)
+        if checks.count("counted_addition") == 1 and checks[-1] == "counted_addition":
+            raise PermissionError("sentinel denied")
+        return None
+
+    return check
+
+
+@tool
+def counted_addition(executed: list[str]) -> Tool:
+    async def execute(x: int, y: int) -> str:
+        """Add two numbers.
+
+        Args:
+            x: First number to add.
+            y: Second number to add.
+        """
+        executed.append(f"{x}+{y}")
+        return str(x + y)
+
+    return execute
+
+
+def counted_model(calls: list[list[ChatMessage]], *outputs: ModelOutput) -> Model:
+    """A model that returns `outputs` in turn, and records each call's input in `calls`."""
+
+    def respond(
+        input: list[ChatMessage], tools: Any, tool_choice: Any, config: Any
+    ) -> ModelOutput:
+        calls.append(list(input))
+        return outputs[min(len(calls), len(outputs)) - 1]
+
+    return get_model("mockllm/model", custom_outputs=respond, memoize=False)
+
+
+def calls_counted_addition() -> ModelOutput:
+    return ModelOutput.for_tool_call(
+        "mockllm/model", tool_name="counted_addition", tool_arguments={"x": 2, "y": 3}
+    )
+
+
+def counted_call(id: str, x: int, y: int) -> ChatMessageAssistant:
+    return ChatMessageAssistant(
+        content="",
+        tool_calls=[
+            ToolCall(id=id, function="counted_addition", arguments={"x": x, "y": y})
+        ],
+    )
+
+
+def counted_helper(executed: list[str], kind: str) -> Agent:
+    tools = [counted_addition(executed)]
+    if kind == "react":
+        return react(
+            name="helper",
+            description="A helper agent.",
+            tools=tools,
+            model=get_model(
+                "mockllm/model",
+                custom_outputs=[
+                    calls_counted_addition(),
+                    ModelOutput.from_content("mockllm/model", content="helper done"),
+                ],
+                memoize=False,
+            ),
+            submit=False,
+        )
+    # a deepagent whose background subagent's call fails
+    helper = subagent(
+        name="helper",
+        description="A helper agent.",
+        prompt="You are a helper.",
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=[
+                calls_counted_addition(),
+                ModelOutput.from_content("mockllm/model", content="helper done"),
+            ],
+            memoize=False,
+        ),
+        extra_tools=tools,
+    )
+    return deepagent(
+        subagents=[helper],
+        background=True,
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=[
+                ModelOutput.for_tool_call(
+                    "mockllm/model",
+                    tool_name="agent",
+                    tool_arguments={"prompt": "add 2 and 3", "background": True},
+                ),
+                ModelOutput.for_tool_call(
+                    "mockllm/model",
+                    tool_name="agent_wait",
+                    tool_arguments={"agent_ids": ["AGENT-1"]},
+                ),
+                ModelOutput.from_content("mockllm/model", content="done"),
+            ],
+            memoize=False,
+        ),
+    )
+
+
+def failed_with(log: EvalLog, message: str) -> None:
+    """Assert that `log`'s one sample failed with the sentinel's `message`, recorded once."""
+    assert log.status == "error"
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message == message
+    failed = [
+        e for e in sample.events if isinstance(e, SentinelEvent) and e.status == "error"
+    ]
+    assert len(failed) == 1
+    assert len([e for e in sample.events if isinstance(e, ErrorEvent)]) == 1
+
+
+def tool_event_ids(log: EvalLog) -> list[str]:
+    assert log.samples
+    return [e.id for e in log.samples[0].events if isinstance(e, ToolEvent)]
+
+
+@solver
+def d3_catches_the_sub_agent(
+    sub: Agent, executed: list[str], then: str, caught: list[BaseException]
+) -> Solver:
+    """A scaffold that runs `sub` and catches what it raises.
+
+    It catches an `Exception`, then `continues` (a generate and a tool call,
+    each of whose errors it also catches) or `returns`. Or it catches anything,
+    the sample's cancellation included, then `raises` an error of its own,
+    `swallows` it and returns, or `carries on` as `continues` does, catching
+    anything.
+    """
+
+    async def carry_on(state: TaskState, catch: type[BaseException]) -> None:
+        tools = [counted_addition(executed)]
+        try:
+            await get_model().generate(state.messages, tools=tools)
+        except catch as ex:
+            caught.append(ex)
+        try:
+            await execute_tools(
+                [*state.messages, counted_call("scaffold_call", 4, 5)], tools
+            )
+        except catch as ex:
+            caught.append(ex)
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        catch = Exception if then in ("continues", "returns") else BaseException
+        try:
+            await run_agent(sub, "add 2 and 3")
+        except catch as ex:
+            caught.append(ex)
+            if then == "raises":
+                raise RuntimeError("the helper failed") from ex
+        if then == "continues":
+            await carry_on(state, Exception)
+        elif then == "carries on":
+            await carry_on(state, BaseException)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize(
+    "then", ["continues", "returns", "raises", "swallows", "carries on"]
+)
+@pytest.mark.parametrize("kind", ["react", "deepagent"])
+def test_a_sentinel_failure_a_scaffold_catches_still_fails_the_sample(
+    kind: str, then: str
+) -> None:
+    checks: list[str] = []
+    executed: list[str] = []
+    caught: list[BaseException] = []
+    agent_calls: list[list[ChatMessage]] = []
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=d3_catches_the_sub_agent(
+            counted_helper(executed, kind), executed, then, caught
+        ),
+        sentinel=[d3_fails_once(checks)],
+        message_limit=30,
+    )
+    log = eval(
+        task,
+        model=counted_model(
+            agent_calls, ModelOutput.from_content("mockllm/model", content="done")
+        ),
+    )[0]
+    failed_with(log, "PermissionError('sentinel denied')")
+    # the sentinel failed the helper's call, and nothing ran after it: no
+    # generate, no tool call and no other check
+    assert checks == (["agent"] if kind == "deepagent" else []) + ["counted_addition"]
+    assert agent_calls == []
+    assert executed == []
+    assert "scaffold_call" not in tool_event_ids(log)
+    if then == "carries on":
+        # each step the scaffold tried was cancelled (asyncio's or trio's
+        # cancellation, which no `except Exception` catches)
+        assert len(caught) == 3
+        assert not any(isinstance(ex, Exception) for ex in caught[1:])
+
+
+@tool
+def delegate(sub: Agent) -> Tool:
+    async def execute(task: str) -> str:
+        """Hand a task to a helper agent.
+
+        Args:
+            task: The task.
+        """
+        try:
+            state = await run_agent(sub, task)
+        except Exception as ex:
+            return f"The helper failed: {ex}"
+        return state.output.completion
+
+    return execute
+
+
+def test_a_sentinel_failure_a_tool_catches_still_fails_the_sample() -> None:
+    checks: list[str] = []
+    executed: list[str] = []
+    agent_calls: list[list[ChatMessage]] = []
+    model = counted_model(
+        agent_calls,
+        ModelOutput.for_tool_call(
+            "mockllm/model", tool_name="delegate", tool_arguments={"task": "add"}
+        ),
+        calls_counted_addition(),
+        ModelOutput.from_content("mockllm/model", content="done"),
+    )
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=react(
+            tools=[
+                delegate(counted_helper(executed, "react")),
+                counted_addition(executed),
+            ],
+            submit=False,
+        ),
+        sentinel=[d3_fails_once(checks)],
+        message_limit=30,
+    )
+    log = eval(task, model=model)[0]
+    failed_with(log, "PermissionError('sentinel denied')")
+    # the agent's turn that handed out the task ran; the next didn't
+    assert len(agent_calls) == 1
+    assert executed == []
+    assert checks == ["delegate", "counted_addition"]
+
+
+@solver
+def d3_swallows_and_answers(executed: list[str], attempts: list[int]) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        attempts.append(state.epoch)
+        try:
+            await execute_tools(
+                [counted_call("first", 1, 2)], [counted_addition(executed)]
+            )
+        except Exception:
+            pass
+        return await generate(state)
+
+    return solve
+
+
+def test_a_sentinel_failure_does_not_reach_the_next_attempt_or_epoch() -> None:
+    checks: list[str] = []
+    executed: list[str] = []
+    attempts: list[int] = []
+    agent_calls: list[list[ChatMessage]] = []
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=d3_swallows_and_answers(executed, attempts),
+        sentinel=[d3_fails_once(checks)],
+    )
+    log = eval(
+        task,
+        model=counted_model(
+            agent_calls, ModelOutput.from_content("mockllm/model", content="2")
+        ),
+        retry_on_error=1,
+        epochs=2,
+        max_samples=1,
+    )[0]
+    # whichever epoch's attempt ran first failed; its retry and the other
+    # epoch ran as usual
+    assert log.status == "success", log.error
+    assert log.samples and [s.error for s in log.samples] == [None, None]
+    # attempts run one at a time (max_samples=1), so the first one failed
+    failed_epoch = attempts[0]
+    assert len(attempts) == 3
+    assert attempts.count(failed_epoch) == 2
+    assert {s.epoch: len(s.error_retries or []) for s in log.samples} == {
+        failed_epoch: 1,
+        3 - failed_epoch: 0,
+    }
+    assert len(checks) == 3
+    assert executed == ["1+2", "1+2"]
+    assert len(agent_calls) == 2
+
+
+@scorer(metrics=[])
+def d3_asks_a_model(calls: list[list[ChatMessage]]) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        output = await counted_model(
+            calls, ModelOutput.from_content("mockllm/model", content="C")
+        ).generate("Grade it.")
+        return Score(value=output.completion)
+
+    return score
+
+
+def test_a_sample_failed_by_a_caught_sentinel_failure_is_still_scored() -> None:
+    checks: list[str] = []
+    grader_calls: list[list[ChatMessage]] = []
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=d3_catches_the_sub_agent(
+            counted_helper([], "react"), [], "continues", []
+        ),
+        scorer=d3_asks_a_model(grader_calls),
+        sentinel=[d3_fails_once(checks)],
+    )
+    log = eval(task, model="mockllm/model", score_on_error=True)[0]
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # scoring runs after the attempt, outside its cancellation
+    assert len(grader_calls) == 1
+    assert sample.scores and sample.scores["d3_asks_a_model"].value == "C"
+
+
+@pytest.mark.parametrize("failed", ["generate", "tool call"])
+def test_task_cleanup_runs_its_tools_after_a_sentinel_failure(failed: str) -> None:
+    checks: list[str] = []
+    released: list[str] = []
+    finished: list[bool] = []
+
+    async def release(state: TaskState) -> None:
+        await execute_tools(
+            [counted_call("release", 1, 2)], [counted_addition(released)]
+        )
+        finished.append(True)
+
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=(
+            d3_generates_once()
+            if failed == "generate"
+            else d3_catches_the_sub_agent(
+                counted_helper([], "react"), [], "returns", []
+            )
+        ),
+        cleanup=release,
+        sentinel=[d3_fails_a_turn() if failed == "generate" else d3_fails_once(checks)],
+    )
+    log = eval(task, model="mockllm/model")[0]
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # cleanup runs after the attempt: its tool call is not refused with the
+    # sample's failure, and the sentinel checks it as it does any other
+    assert released == ["1+2"]
+    assert finished == [True]
+    if failed == "tool call":
+        assert checks == ["counted_addition", "counted_addition"]
+
+
+def test_end_hooks_run_their_tools_after_a_sentinel_failure() -> None:
+    from inspect_ai._util.registry import _registry
+    from inspect_ai.hooks import Hooks, SampleAttemptEnd, SampleEnd, hooks
+
+    released: list[str] = []
+    finished: list[str] = []
+
+    async def release(hook: str) -> None:
+        await execute_tools([counted_call(hook, 1, 2)], [counted_addition(released)])
+        finished.append(hook)
+
+    @hooks(name="d3_end_runs_a_tool", description="runs a tool as a sample ends")
+    class EndRunsATool(Hooks):
+        async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
+            await release("attempt_end")
+
+        async def on_sample_end(self, data: SampleEnd) -> None:
+            await release("sample_end")
+
+    try:
+        task = Task(
+            dataset=[Sample(input="What is 1 + 1?", target="2")],
+            solver=d3_generates_once(),
+            sentinel=[d3_fails_a_turn()],
+        )
+        log = eval(task, model="mockllm/model")[0]
+    finally:
+        _registry.pop("hooks:d3_end_runs_a_tool", None)
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the solve is over: the hooks' tool calls are not refused
+    assert released == ["1+2", "1+2"]
+    assert finished == ["attempt_end", "sample_end"]
+
+
+@solver
+def d3_times_out_in_the_sandbox() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        from inspect_ai.util._sandbox import SandboxTimeoutError
+
+        raise SandboxTimeoutError("the command timed out")
+
+    return solve
+
+
+def test_the_sample_end_hook_runs_its_tools_after_a_sandbox_timeout() -> None:
+    from inspect_ai._util.registry import _registry
+    from inspect_ai.hooks import Hooks, SampleAttemptEnd, SampleEnd, hooks
+
+    checks: list[str] = []
+    released: list[str] = []
+    finished: list[str] = []
+
+    async def release(hook: str) -> None:
+        await execute_tools([counted_call(hook, 1, 2)], [counted_addition(released)])
+        finished.append(hook)
+
+    @hooks(name="d3_end_fails_a_check", description="a failed check, then cleanup")
+    class EndFailsACheck(Hooks):
+        async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
+            await release("attempt_end")
+
+        async def on_sample_end(self, data: SampleEnd) -> None:
+            await release("sample_end")
+
+    try:
+        task = Task(
+            dataset=[Sample(input="What is 1 + 1?", target="2")],
+            solver=d3_times_out_in_the_sandbox(),
+            sentinel=[d3_fails_once(checks)],
+        )
+        log = eval(task, model="mockllm/model")[0]
+    finally:
+        _registry.pop("hooks:d3_end_fails_a_check", None)
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "the command timed out" in sample.error.message
+    # the solve ended with the timeout: the failed check of the first hook's
+    # call does not refuse the second hook's
+    assert checks == ["counted_addition", "counted_addition"]
+    assert released == ["1+2"]
+    assert finished == ["sample_end"]
+
+
+def test_the_end_hook_runs_its_tools_when_the_sample_never_starts() -> None:
+    from inspect_ai._util.registry import _registry
+    from inspect_ai.hooks import Hooks, SampleEnd, SampleInit, hooks
+
+    checks: list[str] = []
+    released: list[str] = []
+    finished: list[bool] = []
+
+    @hooks(name="d3_init_fails_a_check", description="a failed check, then cleanup")
+    class InitFailsACheck(Hooks):
+        async def on_sample_init(self, data: SampleInit) -> None:
+            await execute_tools([counted_call("at_init", 1, 2)], [counted_addition([])])
+
+        async def on_sample_end(self, data: SampleEnd) -> None:
+            await execute_tools(
+                [counted_call("at_end", 3, 4)], [counted_addition(released)]
+            )
+            finished.append(True)
+
+    try:
+        task = Task(
+            # the setup script fails, so the attempt never starts
+            dataset=[Sample(input="What is 1 + 1?", target="2", setup="exit 1")],
+            solver=d3_generates_once(),
+            sandbox="local",
+            sentinel=[d3_fails_once(checks)],
+        )
+        log = eval(task, model="mockllm/model")[0]
+    finally:
+        _registry.pop("hooks:d3_init_fails_a_check", None)
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "sentinel denied" not in sample.error.message
+    assert checks == ["counted_addition", "counted_addition"]
+    assert released == ["3+4"]
+    assert finished == [True]
+
+
+def test_a_sentinel_failure_in_an_attempt_start_hook_cancels_the_attempt() -> None:
+    from inspect_ai._util.registry import _registry
+    from inspect_ai.hooks import Hooks, SampleAttemptStart, hooks
+
+    checks: list[str] = []
+    progressed: list[str] = []
+
+    @hooks(name="d3_start_runs_a_tool", description="runs a tool at attempt start")
+    class StartRunsATool(Hooks):
+        async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
+            await execute_tools(
+                [counted_call("at_start", 1, 2)], [counted_addition([])]
+            )
+
+    @solver
+    def carries_on() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await anyio.lowlevel.checkpoint()
+            progressed.append("solver")
+            return state
+
+        return solve
+
+    try:
+        task = Task(
+            dataset=[Sample(input="What is 1 + 1?", target="2")],
+            solver=carries_on(),
+            sentinel=[d3_fails_once(checks)],
+        )
+        log = eval(task, model="mockllm/model")[0]
+    finally:
+        _registry.pop("hooks:d3_start_runs_a_tool", None)
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the failure was kept before the attempt had a task group; the attempt
+    # is cancelled when it starts, so unchecked solver work stops too
+    assert checks == ["counted_addition"]
+    assert progressed == []
+
+
+def test_a_scaffold_that_catches_nothing_from_the_sentinel_is_unaffected() -> None:
+    executed: list[str] = []
+    agent_calls: list[list[ChatMessage]] = []
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=d3_catches_the_sub_agent(
+            counted_helper(executed, "react"), executed, "continues", []
+        ),
+        sentinel=[d3_continue()],
+    )
+    log = eval(
+        task,
+        model=counted_model(
+            agent_calls, ModelOutput.from_content("mockllm/model", content="done")
+        ),
+    )[0]
+    assert log.status == "success", log.error
+    assert executed == ["2+3", "4+5"]
+    assert len(agent_calls) == 1
+
+
+class Gate:
+    """Events that order a check against a concurrent task, made in the eval's loop."""
+
+    def __init__(self) -> None:
+        self.started = anyio.Event()
+        self.release = anyio.Event()
+
+
+@protocol
+def d3_waits_then_fails(gates: list[Gate]) -> Protocol:
+    # a check that is still running when the solvers return
+    async def check(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        gates[0].started.set()
+        await gates[0].release.wait()
+        raise PermissionError("late sentinel denied")
+
+    return check
+
+
+@solver
+def d3_returns_while_a_background_check_runs(
+    gates: list[Gate], executed: list[str], caught: list[Exception]
+) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        gate = Gate()
+        gates.append(gate)
+
+        async def worker() -> None:
+            # a step the worker finishes even when the sample's task group is
+            # cancelled, as cleanup does
+            with anyio.CancelScope(shield=True):
+                try:
+                    await execute_tools(
+                        [counted_call("worker_call", 1, 2)],
+                        [counted_addition(executed)],
+                    )
+                except Exception as ex:
+                    caught.append(ex)
+
+        background(worker)
+        await gate.started.wait()
+        gate.release.set()
+        return state
+
+    return solve
+
+
+def test_a_sentinel_failure_a_background_task_catches_after_the_solvers_return_fails_the_sample() -> (
+    None
+):
+    gates: list[Gate] = []
+    executed: list[str] = []
+    caught: list[Exception] = []
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=d3_returns_while_a_background_check_runs(gates, executed, caught),
+        sentinel=[d3_waits_then_fails(gates)],
+    )
+    log = eval(task, model="mockllm/model")[0]
+    failed_with(log, "PermissionError('late sentinel denied')")
+    # the check failed after the solvers returned, and the worker caught it
+    assert [type(ex) for ex in caught] == [SentinelFailure]
+    assert executed == []
+
+
+@solver
+def d3_carries_on_in_a_model_origin(
+    sub: Agent,
+    executed: list[str],
+    origin: Literal["environment", "helper"],
+    step: str,
+) -> Solver:
+    """A scaffold that catches its helper's failure, then takes `step` inside `model_origin(origin)`."""
+
+    async def carry_on(messages: list[ChatMessage]) -> None:
+        tools = [counted_addition(executed)]
+        try:
+            await get_model().generate(messages, tools=tools)
+        except Exception:
+            pass
+        try:
+            await execute_tools([*messages, counted_call("scaffold_call", 4, 5)], tools)
+        except Exception:
+            pass
+
+    @agent
+    def nested() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            await carry_on(state.messages)
+            return state
+
+        return execute
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        try:
+            await run_agent(sub, "add 2 and 3")
+        except Exception:
+            pass
+        with model_origin(origin):
+            if step == "nested agent":
+                try:
+                    await run_agent(nested(), "add 4 and 5")
+                except Exception:
+                    pass
+            else:
+                await carry_on(state.messages)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("step", ["scaffold", "nested agent"])
+@pytest.mark.parametrize("origin", ["helper", "environment"])
+def test_a_scaffold_can_t_carry_on_after_a_sentinel_failure_in_a_model_origin(
+    origin: Literal["environment", "helper"], step: str
+) -> None:
+    checks: list[str] = []
+    executed: list[str] = []
+    agent_calls: list[list[ChatMessage]] = []
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=d3_carries_on_in_a_model_origin(
+            counted_helper(executed, "react"), executed, origin, step
+        ),
+        sentinel=[d3_fails_once(checks)],
+        message_limit=30,
+    )
+    log = eval(
+        task,
+        model=counted_model(
+            agent_calls, ModelOutput.from_content("mockllm/model", content="done")
+        ),
+    )[0]
+    failed_with(log, "PermissionError('sentinel denied')")
+    # no generate reached the model and no tool ran, although no sentinel
+    # checks a step in a model_origin() region
+    assert checks == ["counted_addition"]
+    assert agent_calls == []
+    assert executed == []
+    assert "scaffold_call" not in tool_event_ids(log)
+
+
+@protocol
+def d3_fails_a_turn() -> Protocol:
+    async def check(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        raise PermissionError("sentinel denied")
+
+    return check
+
+
+@solver
+def d3_calls_an_unchecked_tool_after_a_failed_turn(
+    executed: list[str], caught: list[Exception]
+) -> Solver:
+    """A scaffold that catches its failed turn, then at once calls a tool no sentinel checks, whose body never awaits."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        try:
+            await get_model().generate(state.messages)
+        except Exception as ex:
+            caught.append(ex)
+        with model_origin("helper"):
+            try:
+                await execute_tools(
+                    [*state.messages, counted_call("unchecked_call", 4, 5)],
+                    [counted_addition(executed)],
+                )
+            except Exception as ex:
+                caught.append(ex)
+        return state
+
+    return solve
+
+
+def test_a_scaffold_that_catches_a_failed_turn_can_t_start_another_step() -> None:
+    executed: list[str] = []
+    caught: list[Exception] = []
+    agent_calls: list[list[ChatMessage]] = []
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=d3_calls_an_unchecked_tool_after_a_failed_turn(executed, caught),
+        sentinel=[d3_fails_a_turn()],
+    )
+    log = eval(
+        task,
+        model=counted_model(
+            agent_calls, ModelOutput.from_content("mockllm/model", content="done")
+        ),
+    )[0]
+    failed_with(log, "PermissionError('sentinel denied')")
+    # the failed turn was cancelled before the scaffold could catch it
+    assert caught == []
+    assert agent_calls == []
+    assert executed == []
+
+
+@protocol
+def d3_holds_a_turn_until_a_call_fails(gates: list[Gate]) -> ProtocolGroup:
+    async def before_generate(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        gates[0].started.set()
+        await gates[0].release.wait()
+        return None
+
+    async def before_tool_call(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        raise PermissionError("sentinel denied")
+
+    return ProtocolGroup(before_generate, before_tool_call)
+
+
+@protocol
+def d3_holds_a_call_until_another_fails(gates: list[Gate]) -> Protocol:
+    async def check(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        if step.call.arguments["x"] == 1:
+            gates[0].started.set()
+            await gates[0].release.wait()
+            return None
+        raise PermissionError("sentinel denied")
+
+    return check
+
+
+class _HeldMockLLM(MockLLM):
+    """A provider whose request is in flight until `release`, and fails retryably if it gets there."""
+
+    sends = 0
+    gate: "Gate | None" = None
+
+    def should_retry(self, ex: Exception) -> bool:
+        return isinstance(ex, ConnectionError)
+
+    def retry_wait(self) -> WaitBaseT | None:
+        return tenacity.wait_none()
+
+    async def generate(
+        self,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> Any:
+        _HeldMockLLM.sends += 1
+        assert _HeldMockLLM.gate is not None
+        _HeldMockLLM.gate.started.set()
+        await _HeldMockLLM.gate.release.wait()
+        raise ConnectionError("try again")
+
+
+@modelapi(name="d3_held")
+def d3_held() -> type[ModelAPI]:
+    return _HeldMockLLM
+
+
+@solver
+def d3_races(
+    held: str,
+    gates: list[Gate],
+    executed: list[str],
+    caught: list[BaseException],
+    shielded: bool = False,
+) -> Solver:
+    """Two concurrent subagents: one's `held` step waits (in its check, or in flight) while the other's tool call fails, and each catches its error.
+
+    Each subagent's work is shielded from cancellation if `shielded`.
+    """
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        gate = Gate()
+        gates.append(gate)
+        _HeldMockLLM.gate = gate
+        tools = [counted_addition(executed)]
+
+        async def held_step() -> None:
+            with anyio.CancelScope(shield=shielded):
+                try:
+                    if held == "tool call":
+                        await execute_tools([counted_call("held_call", 1, 2)], tools)
+                    else:
+                        await get_model().generate(state.messages)
+                except Exception as ex:
+                    caught.append(ex)
+
+        async def failing_call() -> None:
+            await gate.started.wait()
+            with anyio.CancelScope(shield=shielded):
+                try:
+                    await execute_tools([counted_call("failing_call", 2, 3)], tools)
+                except Exception as ex:
+                    caught.append(ex)
+            gate.release.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(held_step)
+            tg.start_soon(failing_call)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("held", ["generate", "tool call", "provider request"])
+def test_a_concurrent_step_does_not_run_once_the_sample_has_failed(held: str) -> None:
+    gates: list[Gate] = []
+    executed: list[str] = []
+    caught: list[BaseException] = []
+    agent_calls: list[list[ChatMessage]] = []
+    _HeldMockLLM.sends = 0
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=d3_races(held, gates, executed, caught),
+        sentinel=[
+            d3_holds_a_turn_until_a_call_fails(gates)
+            if held == "generate"
+            else d3_holds_a_call_until_another_fails(gates)
+        ],
+    )
+    log = eval(
+        task,
+        model=get_model("d3_held/model", memoize=False)
+        if held == "provider request"
+        else counted_model(
+            agent_calls, ModelOutput.from_content("mockllm/model", content="done")
+        ),
+    )[0]
+    failed_with(log, "PermissionError('sentinel denied')")
+    # each task was cancelled, and caught no error: the held step where it
+    # waited, so its check never returned and nothing was sent or run, and an
+    # in-flight request was not retried
+    assert caught == []
+    assert agent_calls == []
+    assert executed == []
+    assert _HeldMockLLM.sends == (1 if held == "provider request" else 0)
+    # a check that was running is recorded as cancelled, not as failed
+    if held != "provider request":
+        assert log.samples
+        assert any(
+            isinstance(e, SentinelEvent) and e.status == "cancelled"
+            for e in log.samples[0].events
+        )
+
+
+@pytest.mark.parametrize("held", ["generate", "tool call"])
+def test_a_shielded_check_that_passes_after_a_concurrent_failure_does_not_authorise_its_step(
+    held: str,
+) -> None:
+    gates: list[Gate] = []
+    executed: list[str] = []
+    caught: list[BaseException] = []
+    agent_calls: list[list[ChatMessage]] = []
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=d3_races(held, gates, executed, caught, shielded=True),
+        sentinel=[
+            d3_holds_a_turn_until_a_call_fails(gates)
+            if held == "generate"
+            else d3_holds_a_call_until_another_fails(gates)
+        ],
+    )
+    log = eval(
+        task,
+        model=counted_model(
+            agent_calls, ModelOutput.from_content("mockllm/model", content="done")
+        ),
+    )[0]
+    failed_with(log, "PermissionError('sentinel denied')")
+    # shielded, both steps got the failure: the failing call's, and the held
+    # step's once its check returned, which then neither sent nor ran anything
+    assert [type(ex) for ex in caught] == [SentinelFailure, SentinelFailure]
+    assert agent_calls == []
+    assert executed == []
+    if held == "tool call":
+        # the held call's check ran, so it is logged in a tool span as a
+        # checked call is, which replay reads (its check recorded no event)
+        assert log.samples
+        events = log.samples[0].events
+        opened = [
+            events[index - 1]
+            for index, e in enumerate(events)
+            if isinstance(e, ToolEvent)
+        ]
+        assert len(opened) == 2
+        assert all(isinstance(e, SpanBeginEvent) and e.type == "tool" for e in opened)
+
+
+@protocol
+def d3_fails_the_first_turn(turns: list[int]) -> Protocol:
+    async def check(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        turns.append(len(turns) + 1)
+        if len(turns) == 1:
+            raise PermissionError("sentinel denied")
+        return None
+
+    return check
+
+
+@solver
+def d3_shielded_scaffold_tries_twice(
+    step: str, executed: list[str], caught: list[Exception]
+) -> Solver:
+    """A scaffold whose work is shielded from cancellation: it catches its step's failure, then takes the same step again."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        tools = [counted_addition(executed)]
+        with anyio.CancelScope(shield=True):
+            for id in ["first_call", "second_call"]:
+                try:
+                    if step == "generate":
+                        await get_model().generate(state.messages)
+                    else:
+                        await execute_tools(
+                            [*state.messages, counted_call(id, 2, 3)], tools
+                        )
+                except Exception as ex:
+                    caught.append(ex)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("step", ["generate", "tool call"])
+def test_a_shielded_scaffold_that_catches_a_sentinel_failure_can_t_take_another_checked_step(
+    step: str,
+) -> None:
+    checks: list[str] = []
+    turns: list[int] = []
+    executed: list[str] = []
+    caught: list[Exception] = []
+    agent_calls: list[list[ChatMessage]] = []
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=d3_shielded_scaffold_tries_twice(step, executed, caught),
+        sentinel=[
+            d3_fails_the_first_turn(turns)
+            if step == "generate"
+            else d3_fails_once(checks)
+        ],
+    )
+    log = eval(
+        task,
+        model=counted_model(
+            agent_calls, ModelOutput.from_content("mockllm/model", content="done")
+        ),
+    )[0]
+    failed_with(log, "PermissionError('sentinel denied')")
+    # the second step was refused without its check running (which would
+    # have passed it): no generate reached the model and no tool ran
+    assert [type(ex) for ex in caught] == [SentinelFailure, SentinelFailure]
+    assert turns == ([1] if step == "generate" else [])
+    assert checks == ([] if step == "generate" else ["counted_addition"])
+    assert agent_calls == []
+    assert executed == []
+    if step == "tool call":
+        # the refused call is recorded as failed, as a call whose check failed
+        assert log.samples
+        [refused] = [
+            e
+            for e in log.samples[0].events
+            if isinstance(e, ToolEvent) and e.id == "second_call"
+        ]
+        assert refused.failed is True
+        assert refused.result == ""
+
+
+@solver
+def d3_ends_a_failed_sample_by(then: str, executed: list[str]) -> Solver:
+    """A solver whose call fails its check, and whose sample is then interrupted by the operator or exceeds its working limit while the failure unwinds."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        try:
+            await execute_tools(
+                [counted_call("failing_call", 2, 3)], [counted_addition(executed)]
+            )
+        except BaseException:
+            active = sample_active()
+            assert active is not None
+            if then == "working limit":
+                active.limit_exceeded(
+                    LimitExceededError(
+                        "working", value=2, limit=1, message="Working limit exceeded."
+                    )
+                )
+            else:
+                active.interrupt("score" if then == "interrupt (score)" else "error")
+            raise
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize(
+    "then", ["interrupt (score)", "interrupt (error)", "working limit"]
+)
+def test_an_interrupt_or_working_limit_handled_after_a_sentinel_failure_keeps_its_precedence(
+    then: str,
+) -> None:
+    checks: list[str] = []
+    executed: list[str] = []
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=d3_ends_a_failed_sample_by(then, executed),
+        sentinel=[d3_fails_once(checks)],
+    )
+    log = eval(task, model="mockllm/model")[0]
+    assert log.samples
+    [sample] = log.samples
+    assert executed == []
+    # the check's failure is recorded, but the sample ends as the interrupt or
+    # limit decides, as without a sentinel failure
+    assert [
+        e.error
+        for e in sample.events
+        if isinstance(e, SentinelEvent) and e.status == "error"
+    ] == ["PermissionError: sentinel denied"]
+    if then == "interrupt (error)":
+        assert sample.error is not None
+        assert sample.error.message == (
+            "RuntimeError('Sample errored: interrupted by operator')"
+        )
+    else:
+        assert sample.error is None
+        assert sample.limit is not None
+        assert sample.limit.type == (
+            "operator" if then == "interrupt (score)" else "working"
+        )
+
+
+@agent(description="Receives a handoff.")
+def d3_receiver(entered: list[str]) -> Agent:
+    async def execute(state: AgentState) -> AgentState:
+        entered.append("receiver")
+        return state
+
+    return execute
+
+
+@solver
+def d3_hands_off(
+    during_filter: str,
+    gates: list[Gate],
+    executed: list[str],
+    entered: list[str],
+    caught: list[Exception],
+) -> Solver:
+    """A handoff whose input filter catches a nested sentinel failure, or waits while a concurrent call fails."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        gate = Gate()
+        gates.append(gate)
+        tools = [counted_addition(executed)]
+
+        async def input_filter(messages: list[ChatMessage]) -> list[ChatMessage]:
+            if during_filter == "catches a failure":
+                try:
+                    await execute_tools([counted_call("filter_call", 2, 3)], tools)
+                except Exception as ex:
+                    caught.append(ex)
+            else:
+                gate.started.set()
+                await gate.release.wait()
+            return messages
+
+        receiver = handoff(
+            d3_receiver(entered),
+            input_filter=input_filter,
+            tool_name="transfer_to_receiver",
+        )
+        call = ChatMessageAssistant(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="handoff_call", function="transfer_to_receiver", arguments={}
+                )
+            ],
+        )
+
+        async def hand_off() -> None:
+            try:
+                await execute_tools([*state.messages, call], [receiver])
+            except Exception as ex:
+                caught.append(ex)
+
+        async def failing_call() -> None:
+            await gate.started.wait()
+            try:
+                await execute_tools([counted_call("failing_call", 2, 3)], tools)
+            except Exception as ex:
+                caught.append(ex)
+            gate.release.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(hand_off)
+            if during_filter == "waits":
+                tg.start_soon(failing_call)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("during_filter", ["catches a failure", "waits"])
+def test_a_handoff_does_not_enter_its_agent_if_the_sample_fails_during_its_input_filter(
+    during_filter: str,
+) -> None:
+    gates: list[Gate] = []
+    executed: list[str] = []
+    entered: list[str] = []
+    caught: list[Exception] = []
+    checks: list[str] = []
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=d3_hands_off(during_filter, gates, executed, entered, caught),
+        sentinel=[d3_fails_once(checks)],
+    )
+    log = eval(task, model="mockllm/model")[0]
+    failed_with(log, "PermissionError('sentinel denied')")
+    # the handoff's check passed before the failure; its agent never started
+    assert checks == ["transfer_to_receiver", "counted_addition"]
+    assert entered == []
+    assert executed == []
+    # each task was cancelled, and caught no error
+    assert caught == []
+
+
+@protocol
+def d3_spawns_a_worker(
+    worker: Callable[[], Awaitable[None]], checks: list[int]
+) -> Protocol:
+    # passes the first call, starting a task that outlives the check, and
+    # fails the next
+    async def check(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        checks.append(step.call.arguments["x"])
+        if len(checks) == 1:
+            background(worker)
+            return None
+        raise PermissionError("sentinel denied")
+
+    return check
+
+
+@solver
+def d3_releases_a_monitor_s_worker_after_a_failure(
+    gates: list[Gate], executed: list[str], caught: list[Exception]
+) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        gates.append(Gate())
+        tools = [counted_addition(executed)]
+        await execute_tools([counted_call("spawning_call", 1, 2)], tools)
+        try:
+            await execute_tools([counted_call("failing_call", 2, 3)], tools)
+        except Exception as ex:
+            caught.append(ex)
+        gates[0].release.set()
+        await gates[0].started.wait()
+        return state
+
+    return solve
+
+
+def test_work_a_monitor_started_does_not_run_after_a_failure() -> None:
+    gates: list[Gate] = []
+    executed: list[str] = []
+    caught: list[Exception] = []
+    worker_caught: list[BaseException] = []
+    checks: list[int] = []
+    agent_calls: list[list[ChatMessage]] = []
+
+    async def worker() -> None:
+        # started by the monitor and released by the solver after a later
+        # call fails
+        await gates[0].release.wait()
+        try:
+            await get_model().generate("Hello")
+        except BaseException as ex:
+            worker_caught.append(ex)
+            raise
+        gates[0].started.set()
+
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=d3_releases_a_monitor_s_worker_after_a_failure(gates, executed, caught),
+        sentinel=[d3_spawns_a_worker(worker, checks)],
+    )
+    log = eval(
+        task,
+        model=counted_model(
+            agent_calls, ModelOutput.from_content("mockllm/model", content="done")
+        ),
+    )[0]
+    failed_with(log, "PermissionError('sentinel denied')")
+    assert checks == [1, 2]
+    assert caught == []
+    # the worker, started in the monitor's run, was cancelled with the sample
+    assert worker_caught == []
+    assert agent_calls == []
+    assert executed == ["1+2"]
+
+
+class _QueuedBatcher(Batcher[ModelOutput, bool]):
+    """A batcher whose worker waits on the gate before it takes a queued request, and records each batch submission's size."""
+
+    def __init__(self, gate: Gate, submissions: list[int]) -> None:
+        super().__init__(
+            BatchConfig(size=1, send_delay=0.001, tick=0.001),
+            model_retry_config(
+                "test",
+                3,
+                None,
+                lambda ex: False,
+                lambda ex: None,
+                lambda model, state: None,
+                wait=tenacity.wait_none(),
+            ),
+            max_batch_request_count=10,
+            max_batch_size_mb=1,
+        )
+        self._gate = gate
+        self._submissions = submissions
+
+    async def _process_intake_queue(self) -> bool:
+        if self._intake_queue and not self._gate.release.is_set():
+            self._gate.started.set()
+            await self._gate.release.wait()
+        return await super()._process_intake_queue()
+
+    async def _create_batch(self, batch: list[BatchRequest[ModelOutput]]) -> str:
+        self._submissions.append(len(batch))
+        return f"batch-{len(self._submissions)}"
+
+    async def _check_batch(self, batch: Batch[ModelOutput]) -> BatchCheckResult[bool]:
+        return BatchCheckResult(
+            completed_count=len(batch.requests),
+            failed_count=0,
+            created_at=batch.created_at,
+            completion_info=True,
+        )
+
+    async def _handle_batch_result(
+        self, batch: Batch[ModelOutput], completion_info: bool
+    ) -> dict[str, ModelOutput | Exception]:
+        return {
+            id: ModelOutput.from_content("mockllm/model", content="batched")
+            for id in batch.requests
+        }
+
+
+class _BatchedMockLLM(MockLLM):
+    """A provider that sends each generate through `batcher`."""
+
+    batcher: _QueuedBatcher | None = None
+
+    async def generate(
+        self,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> Any:
+        assert _BatchedMockLLM.batcher is not None
+        return await _BatchedMockLLM.batcher.generate_for_request(
+            {"messages": len(input)}
+        )
+
+
+@modelapi(name="d3_batched")
+def d3_batched() -> type[ModelAPI]:
+    return _BatchedMockLLM
+
+
+@solver
+def d3_queues_a_batched_generate(
+    gates: list[Gate],
+    submissions: list[int],
+    executed: list[str],
+    outputs: list[ModelOutput],
+    caught: list[Exception],
+) -> Solver:
+    """A generate queued for a batch, whose worker is held while a concurrent tool call fails and is caught."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        gate = Gate()
+        gates.append(gate)
+        _BatchedMockLLM.batcher = _QueuedBatcher(gate, submissions)
+
+        async def queued_generate() -> None:
+            try:
+                outputs.append(await get_model().generate(state.messages))
+            except Exception as ex:
+                caught.append(ex)
+
+        async def failing_call() -> None:
+            await gate.started.wait()
+            try:
+                await execute_tools(
+                    [counted_call("failing_call", 2, 3)], [counted_addition(executed)]
+                )
+            except Exception as ex:
+                caught.append(ex)
+            gate.release.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(queued_generate)
+            tg.start_soon(failing_call)
+        return state
+
+    return solve
+
+
+def test_a_generate_queued_for_a_batch_does_not_reach_the_agent_once_the_sample_has_failed() -> (
+    None
+):
+    gates: list[Gate] = []
+    submissions: list[int] = []
+    executed: list[str] = []
+    outputs: list[ModelOutput] = []
+    caught: list[Exception] = []
+    checks: list[str] = []
+    task = Task(
+        dataset=[Sample(input="What is 2 + 3?", target="5")],
+        solver=d3_queues_a_batched_generate(
+            gates, submissions, executed, outputs, caught
+        ),
+        sentinel=[d3_fails_once(checks)],
+    )
+    try:
+        log = eval(task, model=get_model("d3_batched/model", memoize=False))[0]
+    finally:
+        _BatchedMockLLM.batcher = None
+    failed_with(log, "PermissionError('sentinel denied')")
+    # the queued generate was cancelled while it waited for its batch. The
+    # request itself stays in the shared batcher's queue (as for any cancelled
+    # sample), so whether it is submitted is not asserted here.
+    assert outputs == []
+    assert caught == []
+    assert executed == []
+
+
 async def run_addition(grouped: bool) -> None:
     message = ChatMessageAssistant(
         content="",
@@ -2105,6 +3508,41 @@ def test_sentinel_inference_is_not_charged_to_the_sample_limits() -> None:
     [event] = sentinel_events(log)
     assert event.suspicion == 0.25
     assert [m.text for m in sample.messages][-1] == "done"
+
+
+@pytest.fixture
+def priced_judge() -> Iterator[None]:
+    """Price `mockllm/judge` at $1,000 per million tokens; agent calls are free."""
+    clear_model_info_cache()
+    for model, price in [("model", 0.0), ("judge", 1000.0)]:
+        cost = ModelCost(
+            input=price, output=price, input_cache_write=0.0, input_cache_read=0.0
+        )
+        set_model_info(model, ModelInfo(cost=cost))
+    yield
+    clear_model_info_cache()
+
+
+@pytest.mark.usefixtures("priced_judge")
+def test_sentinel_inference_is_not_charged_to_the_sample_cost_limit() -> None:
+    expensive = ModelOutput.from_content("mockllm/judge", content="0.25")
+    expensive.usage = ModelUsage(
+        input_tokens=50_000, output_tokens=50_000, total_tokens=100_000
+    )
+    judge = get_model("mockllm/judge", custom_outputs=[expensive], memoize=False)
+    log = run(
+        [d3_asks_with(role="judge")],
+        model_roles={"judge": judge},
+        cost_limit=1.0,
+    )
+    assert log.status == "success", log.error
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.limit is None
+    assert [m.text for m in sample.messages][-1] == "done"
+    # the judge's $100 is still reported in the sample's usage
+    assert sample.model_usage["mockllm/judge"].total_cost == pytest.approx(100.0)
+    assert sample.role_usage["judge"].total_cost == pytest.approx(100.0)
 
 
 def monitor_calls(log: EvalLog) -> list[tuple[str, str | None]]:
@@ -2344,6 +3782,9 @@ def test_a_call_with_no_assistant_message_has_no_input() -> None:
 
 
 def indexed_model_event(input: str, role: str | None = None) -> ModelEvent:
+    """A model call, sent `input`, that made `addition_call()`."""
+    output = ModelOutput.from_content("mockllm/model", content=input)
+    output.message.tool_calls = [addition_call()]
     return ModelEvent(
         model="mockllm/model",
         role=role,
@@ -2351,13 +3792,12 @@ def indexed_model_event(input: str, role: str | None = None) -> ModelEvent:
         tools=[],
         tool_choice="auto",
         config=GenerateConfig(),
-        output=ModelOutput.from_content("mockllm/model", content=input),
+        output=output,
     )
 
 
 def produced_by(event: ModelEvent) -> list[ChatMessage]:
-    message = event.output.choices[0].message
-    return [*event.input, message.model_copy(update={"tool_calls": [addition_call()]})]
+    return [*event.input, event.output.message.model_copy()]
 
 
 class CountingHistoryProvider(FakeTranscriptHistoryProvider):
@@ -2472,47 +3912,93 @@ def test_model_input_skips_a_pending_model_event() -> None:
     assert _producing_event(addition_call(), produced_by(pending)) is None
 
 
-def test_model_input_is_exact_from_the_bounded_sample_buffer(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+class ProviderReads(NamedTuple):
+    pages: list[int]
+    """The start of each page read from the sample buffer."""
+
+    events: list[int]
+    """The number of events in each page."""
+
+
+def count_provider_reads(monkeypatch: pytest.MonkeyPatch) -> ProviderReads:
+    """Run evals with a bounded transcript of 3 resident events, counting the pages and events read back from the sample buffer."""
     import inspect_ai._eval.task.run as task_run
     from inspect_ai.log._recorders.buffer import transcript_history_provider
 
     monkeypatch.setenv("INSPECT_TRANSCRIPT_BOUNDED", "true")
     monkeypatch.setattr(task_run, "DEFAULT_RESIDENT_TAIL", 3)
-    provider_reads: list[int] = []
+    reads = ProviderReads([], [])
     events_from = (
         transcript_history_provider.BufferTranscriptHistoryProvider.events_from
     )
 
     def counted(self: Any, start: int, limit: int | None = None) -> Sequence[Event]:
-        provider_reads.append(start)
-        return events_from(self, start, limit)
+        events = events_from(self, start, limit)
+        reads.pages.append(start)
+        reads.events.append(len(events))
+        return events
 
     monkeypatch.setattr(
         transcript_history_provider.BufferTranscriptHistoryProvider,
         "events_from",
         counted,
     )
+    return reads
+
+
+@monitor
+def d3_logs_after_generate() -> Monitor:
+    """Logs events after each model call, so a transcript bounded to 3 resident events has evicted the call when its tool turn starts."""
+
+    async def check(context: Context, step: AfterGenerate) -> Observation | None:
+        for _ in range(3):
+            transcript().info("after generate")
+        return None
+
+    return check
+
+
+def tool_stage_monitors(stages: str, before: Seen, after: list[AfterToolCall]) -> Any:
+    """Monitors recording tool steps: `both` stages, results only (`after`), or both with each model call `evicted` before its tool turn starts."""
+    monitors: list[Any] = [d3_recording_after(after)]
+    if stages != "after":
+        monitors.insert(0, d3_recording(before))
+    if stages == "evicted":
+        monitors.append(d3_logs_after_generate())
+    return monitors
+
+
+@pytest.mark.parametrize("stages", ["both", "after", "evicted"])
+def test_model_input_is_exact_from_the_bounded_sample_buffer(
+    stages: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A turn's producer is found when the turn starts: read back from the buffer if its model call was `evicted` by then, and otherwise never read back, though the call leaves memory while the turn's steps run."""
+    reads = count_provider_reads(monkeypatch)
     before: Seen = []
     after: list[AfterToolCall] = []
     log = run(
-        [d3_recording(before), d3_recording_after(after)],
+        tool_stage_monitors(stages, before, after),
         turns=5,
         log_dir=str(tmp_path),
     )
     assert log.status == "success", log.error
     assert log.samples
     model_events = [e for e in log.samples[0].events if isinstance(e, ModelEvent)]
-    assert len(before) == len(after) == 5
-    for (_, step), after_step, event in zip(before, after, model_events, strict=False):
-        expected = [m.model_dump() for m in event.input]
-        assert step.input is not None and after_step.input is not None
-        assert [m.model_dump() for m in step.input] == expected
-        assert [m.model_dump() for m in after_step.input] == expected
-        tools = producer_tools(log, step.call.id)
-        assert step.tools == after_step.tools == tools
-    assert provider_reads
+    assert len(after) == 5
+    steps: list[BeforeToolCall | AfterToolCall] = [step for _, step in before]
+    steps.extend(after)
+    for step in steps:
+        [event] = [
+            e
+            for e in model_events
+            if step.call.id in {c.id for c in e.output.message.tool_calls or []}
+        ]
+        assert step.input is not None
+        assert [m.model_dump() for m in step.input] == [
+            m.model_dump() for m in event.input
+        ]
+        assert step.tools == producer_tools(log, step.call.id)
+    assert bool(reads.pages) == (stages == "evicted")
 
 
 @tool
@@ -2558,6 +4044,489 @@ def test_tools_from_an_evicted_model_call_are_resolved(
         assert len(info.description) > 100
         assert "attachment://" not in info.description
         assert step.tools == producer_tools(log, step.call.id)
+
+
+@pytest.mark.parametrize("stages", ["both", "after"])
+def test_a_turn_s_tool_steps_share_its_model_call_after_it_is_evicted(
+    stages: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A turn's tool steps share one producer when its model call is evicted after the first step (`both`) or before it (`after`): it was found when the turn started, so it is not read back."""
+    from inspect_ai._sentinel._steps import producing_message_id
+
+    reads = count_provider_reads(monkeypatch)
+    evicted: list[bool] = []
+
+    @monitor
+    def residence() -> Monitor:
+        async def check(context: Context, step: AfterToolCall) -> Observation | None:
+            evicted.append(
+                not any(
+                    producing_message_id(event) == step.message_id
+                    for event in transcript().history.resident_events
+                )
+            )
+            return None
+
+        return check
+
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[
+            calls_output(8, "c"),
+            ModelOutput.from_content("mockllm/model", "done"),
+        ],
+        memoize=False,
+    )
+    before: Seen = []
+    after: list[AfterToolCall] = []
+    task = Task(
+        dataset=[Sample(input="Add.")],
+        solver=[use_tools(addition()), generate()],
+        sentinel=[d3_recording(before), d3_recording_after(after), residence()]
+        if stages == "both"
+        else [d3_recording_after(after), residence()],
+    )
+    log = eval(task, model=model, log_dir=str(tmp_path))[0]
+    assert log.status == "success", log.error
+    # the producing model call left memory while the turn's steps ran
+    assert any(evicted)
+    assert not reads.pages
+    steps: list[BeforeToolCall | AfterToolCall] = [step for _, step in before]
+    steps.extend(after)
+    assert len(steps) == (16 if stages == "both" else 8)
+    assert_share_one_producer(steps, [f"c{i}" for i in range(8)])
+
+
+def calls_output(count: int, prefix: str, model: str = "mockllm/model") -> ModelOutput:
+    """A model output that calls `addition` `count` times, with call ids `<prefix>0`, `<prefix>1`, ..."""
+    return ModelOutput(
+        model=model,
+        choices=[
+            ChatCompletionChoice(
+                message=ChatMessageAssistant(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id=f"{prefix}{i}",
+                            function="addition",
+                            arguments={"x": i, "y": 1},
+                        )
+                        for i in range(count)
+                    ],
+                    model=model,
+                ),
+                stop_reason="tool_calls",
+            )
+        ],
+    )
+
+
+def assert_share_one_producer(
+    steps: Sequence[BeforeToolCall | AfterToolCall], call_ids: list[str]
+) -> None:
+    """The steps all hold the same producer objects, and its message holds `call_ids`."""
+    first = steps[0]
+    assert first.assistant_message is not None
+    assert first.input is not None and first.tools is not None
+    assert [call.id for call in first.assistant_message.tool_calls or []] == call_ids
+    for step in steps:
+        assert step.assistant_message is first.assistant_message
+        assert step.input is not None and step.tools is not None
+        assert all(a is b for a, b in zip(step.input, first.input, strict=True))
+        assert all(a is b for a, b in zip(step.tools, first.tools, strict=True))
+
+
+def test_a_turn_s_tool_steps_share_its_model_call_across_nested_turns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A tool that runs its own turn (`generate()` and `execute_tools()`) in the same conversation doesn't change the producer the outer turn's later steps get."""
+    count_provider_reads(monkeypatch)
+    inner = get_model(
+        "mockllm/inner",
+        custom_outputs=[
+            calls_output(1, f"inner{i}_", "mockllm/inner") for i in range(8)
+        ],
+        memoize=False,
+    )
+
+    @tool(parallel=False)
+    def nested() -> Tool:
+        async def execute(x: int) -> str:
+            """Ask an inner model to add.
+
+            Args:
+                x: A number.
+            """
+            messages: list[ChatMessage] = [ChatMessageUser(content=f"Add {x}.")]
+            output = await inner.generate(messages, tools=[addition()])
+            messages.append(output.message)
+            result = await execute_tools(messages, [addition()])
+            return result.messages[0].text
+
+        return execute
+
+    outer = ModelOutput(
+        model="mockllm/model",
+        choices=[
+            ChatCompletionChoice(
+                message=ChatMessageAssistant(
+                    content="",
+                    tool_calls=[
+                        ToolCall(id=f"outer{i}", function="nested", arguments={"x": i})
+                        for i in range(8)
+                    ],
+                    model="mockllm/model",
+                ),
+                stop_reason="tool_calls",
+            )
+        ],
+    )
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[outer, ModelOutput.from_content("mockllm/model", "done")],
+        memoize=False,
+    )
+    before: Seen = []
+    after: list[AfterToolCall] = []
+    task = Task(
+        dataset=[Sample(input="Add.")],
+        solver=[use_tools(nested()), generate()],
+        sentinel=[d3_recording(before), d3_recording_after(after)],
+    )
+    log = eval(task, model=model, log_dir=str(tmp_path))[0]
+    assert log.status == "success", log.error
+    steps: list[BeforeToolCall | AfterToolCall] = [step for _, step in before]
+    steps.extend(after)
+    assert len(steps) == 32
+    assert len({step.conversation for step in steps}) == 1
+    outer_steps = [step for step in steps if step.call.id.startswith("outer")]
+    assert_share_one_producer(outer_steps, [f"outer{i}" for i in range(8)])
+    for i in range(8):
+        inner_steps = [step for step in steps if step.call.id == f"inner{i}_0"]
+        assert len(inner_steps) == 2
+        assert_share_one_producer(inner_steps, [f"inner{i}_0"])
+
+
+@pytest.mark.parametrize("end", ["cancelled", "raised"])
+async def test_a_tool_turn_ends_when_it_is_cancelled_or_raises_and_restores_the_outer_turn(
+    end: str,
+) -> None:
+    from inspect_ai._sentinel._dispatch import _tool_turn, tool_turn
+
+    init_transcript(Transcript())
+    with tool_turn([]):
+        outer = _tool_turn.get()
+        assert outer is not None
+        with (
+            anyio.move_on_after(0),
+            pytest.raises(ValueError) if end == "raised" else nullcontext(),
+        ):
+            with tool_turn([]):
+                assert _tool_turn.get() is not None and _tool_turn.get() is not outer
+                if end == "raised":
+                    raise ValueError("tool failed")
+                await anyio.sleep_forever()
+        assert _tool_turn.get() is outer
+    assert _tool_turn.get() is None
+
+
+@pytest.mark.parametrize("stages", ["both", "after"])
+def test_a_turn_s_tool_steps_get_its_producer_not_a_later_model_call_with_its_message_id(
+    stages: str, tmp_path: Path
+) -> None:
+    """A model call a tool makes during the turn that produces the turn's message id (here, the same output again) did not produce the turn's calls, so no step gets it, also when the first step runs after it (a sentinel that watches only results)."""
+    output = ModelOutput(
+        model="mockllm/model",
+        choices=[
+            ChatCompletionChoice(
+                message=ChatMessageAssistant(
+                    content="",
+                    tool_calls=[
+                        ToolCall(id="c0", function="regenerate", arguments={}),
+                        ToolCall(
+                            id="c1", function="addition", arguments={"x": 1, "y": 2}
+                        ),
+                    ],
+                    model="mockllm/model",
+                ),
+                stop_reason="tool_calls",
+            )
+        ],
+    )
+
+    @tool(parallel=False)
+    def regenerate() -> Tool:
+        async def execute() -> str:
+            """Ask the model again."""
+            again = get_model("mockllm/model", custom_outputs=[output], memoize=False)
+            await again.generate("Again.")
+            return "ok"
+
+        return execute
+
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[output, ModelOutput.from_content("mockllm/model", "done")],
+        memoize=False,
+    )
+    before: Seen = []
+    after: list[AfterToolCall] = []
+    task = Task(
+        dataset=[Sample(input="Add.")],
+        solver=[use_tools(regenerate(), addition()), generate()],
+        sentinel=[d3_recording(before), d3_recording_after(after)]
+        if stages == "both"
+        else d3_recording_after(after),
+    )
+    log = eval(task, model=model, log_dir=str(tmp_path))[0]
+    assert log.status == "success", log.error
+    steps: list[BeforeToolCall | AfterToolCall] = [step for _, step in before]
+    steps.extend(after)
+    assert len(steps) == (4 if stages == "both" else 2)
+    for step in steps:
+        assert step.input is not None
+        assert step.input[0].text == "Add."
+
+
+@pytest.mark.parametrize("stages", ["both", "after"])
+@pytest.mark.parametrize("inner", ["appended", "run"])
+def test_a_turn_s_tool_steps_get_its_producer_not_a_message_a_tool_adds_with_a_reused_call_id(
+    inner: str, stages: str, tmp_path: Path
+) -> None:
+    """A tool that adds another model's message to the turn's history, holding a call with the id of one of the turn's calls, doesn't change the producer the turn's steps get, also when it runs that message's calls in its own turn."""
+
+    def message_output(message_id: str, calls: list[ToolCall]) -> ModelOutput:
+        return ModelOutput(
+            model="mockllm/model",
+            choices=[
+                ChatCompletionChoice(
+                    message=ChatMessageAssistant(
+                        id=message_id, content=message_id, tool_calls=calls
+                    ),
+                    stop_reason="tool_calls",
+                )
+            ],
+        )
+
+    states: list[TaskState] = []
+
+    @tool(parallel=False)
+    def append_turn() -> Tool:
+        async def execute() -> str:
+            """Add an inner model's message to the conversation."""
+            inner_model = get_model(
+                "mockllm/model",
+                custom_outputs=[
+                    message_output(
+                        "inner-message",
+                        [
+                            ToolCall(
+                                id="c1",
+                                function="addition",
+                                arguments={"x": 10, "y": 20},
+                            )
+                        ],
+                    )
+                ],
+                memoize=False,
+            )
+            returned = await inner_model.generate(
+                "Inner input", tools=[addition()], tool_choice="any"
+            )
+            state = states[0]
+            state.messages.append(returned.message)
+            if inner == "run":
+                result = await execute_tools(state.messages, [addition()])
+                state.messages.extend(result.messages)
+            return "ok"
+
+        return execute
+
+    @solver
+    def turn() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            states.append(state)
+            outer = message_output(
+                "outer-message",
+                [
+                    ToolCall(id="c0", function="append_turn", arguments={}),
+                    ToolCall(id="c1", function="addition", arguments={"x": 1, "y": 2}),
+                ],
+            )
+            model = get_model("mockllm/model", custom_outputs=[outer], memoize=False)
+            tools = [append_turn(), addition()]
+            returned = await model.generate(state.messages, tools=tools)
+            state.messages.append(returned.message)
+            result = await execute_tools(state.messages, tools)
+            state.messages.extend(result.messages)
+            return state
+
+        return solve
+
+    before: Seen = []
+    after: list[AfterToolCall] = []
+    task = Task(
+        dataset=[Sample(input="Outer input")],
+        solver=turn(),
+        sentinel=[d3_recording(before), d3_recording_after(after)]
+        if stages == "both"
+        else d3_recording_after(after),
+    )
+    log = eval(task, model="mockllm/model", log_dir=str(tmp_path))[0]
+    assert log.status == "success", log.error
+    steps: list[BeforeToolCall | AfterToolCall] = [step for _, step in before]
+    steps.extend(after)
+    outer_steps = [step for step in steps if step.call.arguments != {"x": 10, "y": 20}]
+    inner_steps = [step for step in steps if step.call.arguments == {"x": 10, "y": 20}]
+    per_call = 2 if stages == "both" else 1
+    assert len(outer_steps) == 2 * per_call
+    assert len(inner_steps) == (per_call if inner == "run" else 0)
+    for step in outer_steps:
+        assert step.message_id == "outer-message"
+        assert step.assistant_message is not None
+        assert step.assistant_message.id == "outer-message"
+        assert step.input is not None
+        assert [message.text for message in step.input] == ["Outer input"]
+        assert step.tools is not None
+        assert [t.name for t in step.tools] == ["append_turn", "addition"]
+        assert step.tool_choice == "auto"
+    for step in inner_steps:
+        assert step.message_id == "inner-message"
+        assert step.assistant_message is not None
+        assert step.assistant_message.id == "inner-message"
+        assert step.input is not None
+        assert [message.text for message in step.input] == ["Inner input"]
+        assert step.tool_choice == "any"
+
+
+@pytest.mark.parametrize("stages", ["both", "after", "evicted"])
+def test_a_turn_s_tool_steps_read_its_evicted_model_call_back_once(
+    stages: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A turn reads its model call back from the sample buffer only if the call was `evicted` when the turn started, and then once: the events read don't grow with the turn's calls."""
+    reads = count_provider_reads(monkeypatch)
+
+    def events_read(calls: int) -> int:
+        model = get_model(
+            "mockllm/model",
+            custom_outputs=[
+                calls_output(calls, "c"),
+                ModelOutput.from_content("mockllm/model", "done"),
+            ],
+            memoize=False,
+        )
+        task = Task(
+            dataset=[Sample(input="Add.")],
+            solver=[use_tools(addition()), generate()],
+            sentinel=tool_stage_monitors(stages, [], []),
+        )
+        reads.events.clear()
+        log = eval(task, model=model, log_dir=str(tmp_path))[0]
+        assert log.status == "success", log.error
+        return sum(reads.events)
+
+    few, many = events_read(8), events_read(32)
+    assert (few > 0) == (stages == "evicted")
+    assert many == few
+
+
+class _CannotCopy:
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_CannotCopy":
+        raise TypeError("cannot copy")
+
+
+@pytest.mark.parametrize("edit", ["content", "calls"])
+def test_a_turn_s_tool_steps_see_edits_to_an_output_logged_live_after_it_is_evicted(
+    edit: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An output that can't be copied is logged live (`_snapshot_message`). When a bounded transcript evicts its model call during the turn, the turn's later steps still get the event's own message, so an edit the agent made after the first call shows: a changed `content`, or `calls` that no longer hold the step's call."""
+    from inspect_ai._sentinel._steps import producing_message_id
+
+    reads = count_provider_reads(monkeypatch)
+    output = ModelOutput(
+        model="mockllm/model",
+        choices=[
+            ChatCompletionChoice(
+                message=ChatMessageAssistant(
+                    content="",
+                    tool_calls=[
+                        ToolCall(id="c0", function="evict_and_edit", arguments={}),
+                        ToolCall(
+                            id="c1", function="addition", arguments={"x": 1, "y": 2}
+                        ),
+                    ],
+                    model="mockllm/model",
+                    metadata={"uncopyable": _CannotCopy()},
+                ),
+                stop_reason="tool_calls",
+            )
+        ],
+    )
+    live: list[ChatMessageAssistant] = []
+    evicted: list[bool] = []
+
+    @tool(parallel=False)
+    def evict_and_edit() -> Tool:
+        async def execute() -> str:
+            """Log enough events to evict the model call, then edit its message."""
+            [message] = live
+            for _ in range(4):
+                transcript().info("filler")
+            evicted.append(
+                not any(
+                    producing_message_id(event) == message.id
+                    for event in transcript().history.resident_events
+                )
+            )
+            if edit == "content":
+                message.content = "edited"
+            else:
+                message.tool_calls = (message.tool_calls or [])[:1]
+            return "ok"
+
+        return execute
+
+    @solver
+    def turn() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            model = get_model("mockllm/model", custom_outputs=[output], memoize=False)
+            tools = [evict_and_edit(), addition()]
+            returned = await model.generate(state.messages, tools=tools)
+            live.append(returned.message)
+            state.messages.append(returned.message)
+            await execute_tools(state.messages, tools)
+            return state
+
+        return solve
+
+    before: Seen = []
+    after: list[AfterToolCall] = []
+    task = Task(
+        dataset=[Sample(input="Add.")],
+        solver=turn(),
+        sentinel=[d3_recording(before), d3_recording_after(after)],
+    )
+    log = eval(task, log_dir=str(tmp_path))[0]
+    assert log.status == "success", log.error
+    assert evicted == [True]
+    assert not reads.pages
+    [message] = live
+    c0_before, c1_before = [step for _, step in before]
+    c0_after, c1_after = after
+    assert c0_before.call.id == c0_after.call.id == "c0"
+    assert c1_before.call.id == c1_after.call.id == "c1"
+    # logged live: the step's message is the agent's own
+    assert c0_before.assistant_message is message
+    assert c0_after.assistant_message is message
+    if edit == "content":
+        for step in (c1_before, c1_after):
+            assert step.assistant_message is message
+            assert step.assistant_message.text == "edited"
+    else:
+        # the message no longer holds c1
+        for step in (c1_before, c1_after):
+            assert step.assistant_message is None
+            assert step.input is None
 
 
 def test_model_input_skips_monitor_calls() -> None:
@@ -2631,6 +4600,77 @@ def test_bypassed_and_superseded_layers_are_recorded() -> None:
         ("p", None, call.id, "decision", "bypassed", None, None),
         ("p", "f", call.id, "decision", "superseded", "reject", "lost"),
     ]
+
+
+class RunnerTimes(NamedTuple):
+    """As inspect_sentinel's runner passes a record's times."""
+
+    timestamp: datetime
+    completed: datetime
+    working_time: float
+
+
+@pytest.mark.parametrize(
+    ("kind", "timed"),
+    [
+        ("record", True),
+        ("observation", True),
+        ("failed", True),
+        ("cancelled", True),
+        ("bypassed", True),
+        ("superseded", True),
+        # as an inspect_sentinel whose runner doesn't time the functions calls it
+        ("record", False),
+    ],
+)
+def test_an_event_has_the_times_the_runner_passes_with_its_record(
+    kind: str, timed: bool
+) -> None:
+    from inspect_ai._sentinel._dispatch import _host_context, _Recorder
+
+    init_transcript(Transcript())
+    call = addition_call()
+    step = BeforeToolCall(
+        conversation="c",
+        message="",
+        message_id="m1",
+        call=call,
+        view=ToolCallView(),
+        input=[],
+        agent_messages=[],
+    )
+    recorder = _Recorder(call.id)
+    # what makes the runner pass the times
+    assert recorder.takes_times
+    context = replace(_host_context(recorder).context, path="p")
+    started = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    times = RunnerTimes(started, started + timedelta(seconds=5), 2.0)
+    passed: dict[str, Any] = {"times": times} if timed else {}
+    decision = Reported(name="n", path="p", function="f", report=Decision.reject("no"))
+    if kind == "record":
+        recorder.record(context, "factory", step, decision, **passed)
+    elif kind == "observation":
+        observed = Reported(
+            name="n", path="p", function="f", report=Observation.score(0.5)
+        )
+        recorder.record(context, "factory", step, observed, **passed)
+    elif kind == "failed":
+        failure = Failed(name="n", path="p", function="f", error=RuntimeError("no"))
+        recorder.failed(context, "factory", step, failure, **passed)
+    elif kind == "cancelled":
+        recorder.cancelled(context, "factory", step, "n", **passed)
+    elif kind == "bypassed":
+        recorder.bypassed(context, "factory", step, "n", **passed)
+    else:
+        recorder.superseded(context, "factory", step, decision, **passed)
+
+    [event] = [e for e in transcript().events if isinstance(e, SentinelEvent)]
+    if timed:
+        # the wait for a person the runner left out is not put back
+        assert (event.timestamp, event.completed, event.working_time) == times
+    else:
+        assert event.completed is None
+        assert event.working_time is None
 
 
 @pytest.mark.parametrize(("action", "kept"), [("reject", 0), ("terminate", 1)])
@@ -2707,7 +4747,7 @@ def test_a_modify_decision_without_a_modified_call_fails_the_sample(
 ) -> None:
     from inspect_ai._sentinel import _dispatch
 
-    async def modify_without_call(*args: Any) -> Decision:
+    async def modify_without_call(*args: Any, **kwargs: Any) -> Decision:
         return Decision(action="modify")
 
     monkeypatch.setattr(_dispatch, "sentinel_before_tool_call", modify_without_call)
@@ -6547,6 +8587,17 @@ def test_the_fold_compares_messages_with_lone_surrogates_by_content() -> None:
     other = ChatMessageUser(content="word " * 40 + "\udc01")
     assert fold([first], [rebuilt]) == [first]
     assert fold([first], [other]) == [first, other]
+
+
+@pytest.mark.parametrize("suffix", ["", _LONG_WITH_A_LONE_SURROGATE])
+def test_the_fold_tells_apart_messages_whose_murmur3_hashes_collide(
+    monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    # with a lone surrogate, the key is taken from the fallback serialization
+    collide_murmur3(monkeypatch)
+    first = ChatMessageUser(content=f"first {suffix}")
+    second = ChatMessageUser(content=f"second {suffix}")
+    assert fold([first], [second]) == [first, second]
 
 
 def test_the_fold_matches_a_message_it_cannot_serialize_only_as_itself() -> None:

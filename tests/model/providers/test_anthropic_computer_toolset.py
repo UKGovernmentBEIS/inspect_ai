@@ -106,6 +106,11 @@ def first_block(param: MessageParam) -> dict[str, Any]:
         ("claude-mythos-5", TOOLSET),
         ("claude-mythos-5-1", TOOLSET),
         ("vertex/claude-fable-5-1", TOOLSET),
+        # Fable 5.2 rejects the legacy tool everywhere except Bedrock
+        ("claude-fable-5-2", TOOLSET),
+        ("vertex/claude-fable-5-2", TOOLSET),
+        ("azure/claude-fable-5-2", TOOLSET),
+        ("bedrock/anthropic.claude-fable-5-2", LEGACY),
         # forward-compat: an unknown Claude 5 codename gets the toolset
         ("claude-saga-5", TOOLSET),
         # everything else keeps the legacy tool (prior behavior)
@@ -116,7 +121,15 @@ def first_block(param: MessageParam) -> dict[str, Any]:
         ("claude-sonnet-4-6", LEGACY),
         ("vertex/claude-opus-5", LEGACY),
         ("bedrock/anthropic.claude-opus-5", LEGACY),
+        ("claude-opus-4-7", LEGACY),
         ("claude-sonnet-4-5", "computer_20250124"),
+        ("claude-3-7-sonnet-20250219", "computer_20250124"),
+        ("claude-3-haiku-20240307", "computer_20250124"),
+        # the model is read from the last Claude token in a deployment name
+        ("azure/claude-3-migration-claude-fable-5-2", TOOLSET),
+        ("azure/claude-fable-5-2-claude-code-5", TOOLSET),
+        # a name that is no known release keeps the legacy tool too
+        ("claude-saga-6", LEGACY),
     ],
 )
 def test_computer_use_mode_by_model_and_platform(
@@ -131,11 +144,21 @@ def test_computer_use_mode_by_model_and_platform(
         "claude-opus-5",
         "claude-sonnet-5",
         "claude-opus-4-8",
+        "claude-sonnet-4-8",
         "vertex/claude-sonnet-5",
+        # a name that is no known release is assumed to support the toolset
+        "claude-saga-6",
+        # so is a Claude 4 name whose version can't be read
+        "claude-opus-4.8",
     ],
 )
 def test_computer_toolset_model_arg_forces_toolset(model_name: str) -> None:
     assert computer_param(model_name, computer_toolset=True)["type"] == TOOLSET
+
+
+def test_claude_3_5_gets_no_native_computer_tool() -> None:
+    api = anthropic_api("claude-3-5-sonnet-20241022")
+    assert api.computer_use_tool_param(computer_tool_info()) is None
 
 
 @pytest.mark.parametrize(
@@ -172,7 +195,10 @@ def test_fable_mythos_fall_back_to_legacy_off_claude_api_and_vertex(
     assert computer_param(model_name)["type"] == LEGACY
 
 
-@pytest.mark.parametrize("model_name", ["claude-opus-4-6", "claude-sonnet-4-5"])
+@pytest.mark.parametrize(
+    "model_name",
+    ["claude-opus-4-6", "claude-sonnet-4-5", "claude-opus-4-7", "claude-sonnet-4-7"],
+)
 def test_computer_toolset_model_arg_rejected_on_unsupported_model(
     model_name: str,
 ) -> None:
@@ -191,6 +217,8 @@ def test_computer_toolset_model_arg_rejected_on_unsupported_model(
         # Fable/Mythos accept the legacy tool (computer-use docs, earlier tool versions)
         ("claude-fable-5-1", LEGACY),
         ("vertex/claude-mythos-5", LEGACY),
+        # Bedrock still accepts the legacy tool on Fable 5.2
+        ("bedrock/anthropic.claude-fable-5-2", LEGACY),
     ],
 )
 def test_computer_toolset_false_keeps_legacy_where_supported(
@@ -208,6 +236,10 @@ def test_computer_toolset_false_keeps_legacy_where_supported(
         "vertex/claude-sonnet-5-5",
         "claude-haiku-5-5",
         "vertex/claude-haiku-5-5",
+        # Fable 5.2 rejects the legacy tool everywhere except Bedrock
+        "claude-fable-5-2",
+        "vertex/claude-fable-5-2",
+        "azure/claude-fable-5-2",
     ],
 )
 def test_computer_toolset_false_rejected_where_legacy_unsupported(
@@ -218,6 +250,8 @@ def test_computer_toolset_false_rejected_where_legacy_unsupported(
     message = str(exc_info.value.message)
     assert "computer_20251124" in message
     assert "computer_toolset=false" in message
+    # the error names the service model (no platform prefix)
+    assert model_name.split("/")[-1] in message
 
 
 @pytest.mark.parametrize(

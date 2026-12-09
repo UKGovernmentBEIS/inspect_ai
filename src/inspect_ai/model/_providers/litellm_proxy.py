@@ -1,6 +1,6 @@
 import os
 import re
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, AsyncIterator
 from contextvars import ContextVar
 from logging import getLogger
 from typing import Any, Literal, NamedTuple
@@ -23,10 +23,12 @@ from typing_extensions import override
 
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
+from inspect_ai._util.redact import is_redacted_url, redacted_names
 from inspect_ai.log._samples import sample_active
 from inspect_ai.tool import ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.tool._tool_info import INTERNAL_TOOL_TYPE
 from inspect_ai.tool._tools._computer._computer import is_computer_tool_info
+from inspect_ai.util._limit import usage_reported
 
 from .._chat_message import ChatMessage
 from .._generate_config import GenerateConfig
@@ -50,11 +52,11 @@ from .._model_output import (
 from .._openai import (
     OpenAIResponseError,
     chat_choices_from_openai,
-    is_gpt_5_model,
-    is_o_series_model,
     openai_chat_completion_stream_final,
     openai_refusal_model_output,
+    record_chat_completion_chunks,
 )
+from .._openai_models import is_gpt_5_model, is_o_series_model
 from .._openai_responses import (
     RESPONSES_VERBATIM,
     _maybe_native_tool_param,
@@ -64,11 +66,8 @@ from .._reasoning import (
     clamp_reasoning_effort_to_minimal_low_medium_high,
 )
 from .._stream import report_model_stream_restart
-from ._anthropic_max_tokens import (
-    ANTHROPIC_HIGH_EFFORT_MAX_TOKENS,
-    ANTHROPIC_MAX_TOKENS,
-    anthropic_effort_max_tokens,
-)
+from ._anthropic_max_tokens import ANTHROPIC_HIGH_EFFORT_MAX_TOKENS
+from ._claude import default_max_tokens, named_claude_capabilities
 from ._gemini_function_calling import MAX_TOOL_CALLING_ATTEMPTS
 from ._google_reasoning import (
     gemini_3_plus,
@@ -297,9 +296,16 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         # couldn't be read
         self._alias_target: str | None = None
         self._alias_error: str | None = None
-        if fetch_model_info and self.api_key != MODEL_INFO_LOOKUP_API_KEY:
+        headers = dict(self.model_args.get("default_headers") or {})
+        # headers and a base URL read back from an eval log are redacted, and
+        # can't authenticate the lookup either
+        if (
+            fetch_model_info
+            and self.api_key != MODEL_INFO_LOOKUP_API_KEY
+            and not redacted_names(headers)
+            and not is_redacted_url(self.base_url)
+        ):
             assert self.base_url is not None and self.api_key is not None
-            headers = dict(self.model_args.get("default_headers") or {})
             deployments = proxy_deployments(self.base_url, self.api_key, headers)
             aliases = proxy_aliases(self.base_url, self.api_key, headers)
             alias = self.service_model_name()
@@ -592,23 +598,33 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
 
     @override
     def max_tokens_for_config(self, config: GenerateConfig) -> int | None:
-        """For Claude, sized as the native provider does for adaptive thinking.
+        """For Claude, the native provider's default for the reasoning effort.
 
         Anthropic requires max_tokens, and LiteLLM sends 4096 when it lacks
-        one for the model. The model's registered output limit caps it. The
-        64k floor keys on `reasoning_effort`, which LiteLLM maps to Anthropic's
-        effort (the native provider keys it on `config.effort`, which this
-        provider does not send).
+        one for the model. The model's registered output limit caps it, and
+        so does the limit the proxy reports for its deployments. Only
+        `reasoning_effort` counts, because it is the only thinking setting
+        this provider sends.
+
+        An alias need not name its model, so a name that is no known release
+        gets at most 64k, where the native provider assumes a 128k limit.
         """
         if not self._is_claude():
             return super().max_tokens_for_config(config)
-        effort = config.reasoning_effort
-        max_tokens = ANTHROPIC_MAX_TOKENS + anthropic_effort_max_tokens(effort)
-        if effort in ("xhigh", "max"):
-            max_tokens = max(max_tokens, ANTHROPIC_HIGH_EFFORT_MAX_TOKENS)
-        info = _get_custom_model_info(self._model_info_key())
-        if info is not None and info.output_tokens:
-            max_tokens = min(max_tokens, info.output_tokens)
+        caps = named_claude_capabilities(self.model_family())
+        max_tokens = default_max_tokens(
+            caps, GenerateConfig(reasoning_effort=config.reasoning_effort)
+        )
+        if caps.unknown_release:
+            max_tokens = min(max_tokens, ANTHROPIC_HIGH_EFFORT_MAX_TOKENS)
+        # the registered limit can be Inspect's entry for the model, which
+        # wins over a lower one the proxy reports for the deployment
+        for info in (
+            _get_custom_model_info(self._model_info_key()),
+            proxy_model_info(self._deployments or []),
+        ):
+            if info is not None and info.output_tokens:
+                max_tokens = min(max_tokens, info.output_tokens)
         return max_tokens
 
     @override
@@ -623,7 +639,12 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     @override
     def on_response(self, response: dict[str, Any]) -> None:
         usage = response.get("usage")
-        if not self._is_claude() or not isinstance(usage, dict):
+        if isinstance(usage, dict):
+            self._record_cache_write_ttl(usage)
+
+    def _record_cache_write_ttl(self, usage: dict[str, Any]) -> None:
+        """Record the TTL of the cache writes a Claude response's usage reports."""
+        if not self._is_claude():
             return
         ttl = cache_write_ttl(usage)
         _cache_write_ttl.set(ttl)
@@ -845,9 +866,26 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     ) -> ChatCompletion:
         accumulators: dict[int, ThinkingBlocksAccumulator] = {}
         completion = await openai_chat_completion_stream_final(
-            without_thinking_block_deltas(stream, accumulators)
+            without_thinking_block_deltas(
+                self._with_cache_write_ttl(record_chat_completion_chunks(stream)),
+                accumulators,
+            )
         )
         return with_streamed_thinking_blocks(completion, accumulators)
+
+    async def _with_cache_write_ttl(
+        self, stream: AsyncIterable[ChatCompletionChunk]
+    ) -> AsyncIterator[ChatCompletionChunk]:
+        """Pass chunks through, recording the cache-write TTL their usage reports.
+
+        `on_response()` records it from a completed response; this also covers
+        usage carried to an error converted after the usage chunk, so that it
+        is priced at the same rate.
+        """
+        async for chunk in stream:
+            if chunk.usage is not None:
+                self._record_cache_write_ttl(chunk.usage.model_dump())
+            yield chunk
 
     @override
     async def generate(
@@ -887,6 +925,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         gemini_tools = self._vendor == "google" and len(tools) > 0
         tool_calling_attempts = 0
         discarded_usage: ModelUsage | None = None
+        discarded_output = False
         # the first attempt is the request built from the input
         input_context_tokens: int | None = None
         # ends: each rejection is recorded, so the next attempt sends a value
@@ -959,6 +998,11 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                             # of this attempt is stale
                             await report_model_stream_restart()
                             discarded_usage = sum_usage(discarded_usage, output.usage)
+                            discarded_output = (
+                                discarded_output
+                                or not output.empty
+                                or usage_reported(output.usage)
+                            )
                             input = input + malformed_function_retry(malformed)
                             if tool_choice == "auto":
                                 tool_choice = "any"
@@ -975,6 +1019,11 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                                 },
                             }
                         )
+                        # a discarded attempt that delivered a choice or
+                        # reported usage means the call is not a rejection,
+                        # whatever its last attempt was
+                        if discarded_output:
+                            output._rejection = False
                         result = (output, call) if call is not None else output
                 if self._vendor == "meta" and isinstance(output, ModelOutput):
                     _flag_refusal_stop(output)
@@ -1057,7 +1106,8 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
 
         Gemini 1.5 and 2.0 take none, and thinking-only (Pro) models cannot
         turn thinking off. Gemini 3 and later (including codenames) take
-        `minimal` (where supported) to `high`. Gemini 2.5 gets a thinking
+        `minimal` (where supported) to `high`; LiteLLM rejects `xhigh` even
+        for models that accept it natively. Gemini 2.5 gets a thinking
         budget instead (see `_thinking_for`), or, if the proxy rejects that,
         the effort with `xhigh` and `max` lowered to `high`. Other Google
         models (e.g. Gemma) get `requested`.
@@ -1085,7 +1135,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                     f"Model {self.service_model_name()} does not support "
                     "minimal thinking; using low instead.",
                 )
-            return level
+            return "high" if level == "xhigh" else level
         if self._gemini_thinking_budget(requested, config) is not None:
             return None
         return clamp_reasoning_effort_to_minimal_low_medium_high(requested)

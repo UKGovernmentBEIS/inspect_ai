@@ -37,7 +37,7 @@ def check_images(model):
 
 @skip_if_no_google
 def test_google_images():
-    check_images("google/gemini-2.5-flash")
+    check_images("google/gemini-3.5-flash-lite")
 
 
 @skip_if_no_openai
@@ -52,7 +52,7 @@ def test_openai_responses_images():
 
 @skip_if_no_anthropic
 def test_anthropic_images():
-    check_images("anthropic/claude-sonnet-4-5")
+    check_images("anthropic/claude-sonnet-5-5")
 
 
 @skip_if_no_mistral

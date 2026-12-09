@@ -267,6 +267,12 @@ def render_model_event(event: ModelEvent) -> EventDisplay | None:
         content.extend(render_message(message))
         content.append(Text())
 
+    # a call with no choices (e.g. a native compaction request) has no
+    # assistant message: say what happened to it instead
+    if event.output.empty:
+        content.append(_no_message_status(event))
+        return EventDisplay(f"model: {event.model}", Group(*content))
+
     # display assistant message
     if event.output.message and event.output.message.text:
         content.extend(render_message(event.output.message))
@@ -281,6 +287,20 @@ def render_model_event(event: ModelEvent) -> EventDisplay | None:
         f"model: {event.model}",
         Group(*content),
     )
+
+
+def _no_message_status(event: ModelEvent) -> Text:
+    """The status and token usage of a model call that returned no message."""
+    request = f"{event.origin} request" if event.origin else "request"
+    if event.pending:
+        status = "in progress"
+    elif event.error is not None:
+        status = "failed"
+    else:
+        status = "returned no message"
+    usage = event.output.usage
+    tokens = f", {usage.total_tokens:,} tokens" if usage is not None else ""
+    return Text(f"({request} {status}{tokens})", style="italic")
 
 
 def render_tool_event(event: ToolEvent) -> EventDisplay | None:

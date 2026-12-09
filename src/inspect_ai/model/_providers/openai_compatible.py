@@ -26,6 +26,7 @@ from inspect_ai._util.logger import warn_once
 from inspect_ai.log._samples import set_active_model_event_call
 from inspect_ai.model._openai import (
     chat_choices_from_openai,
+    chat_completion_stream_receipt,
     openai_chat_completion_stream_final,
     openai_classify_retry,
 )
@@ -49,10 +50,6 @@ from .._model_call import ModelCall, as_error_response
 from .._model_output import ChatCompletionChoice, ModelOutput
 from .._openai import (
     OpenAIResponseError,
-    always_reasons_model,
-    is_gpt_5_model,
-    is_gpt_5_plus_model,
-    is_o_series_model,
     messages_to_openai,
     model_output_from_openai,
     needs_max_completion_tokens,
@@ -63,6 +60,13 @@ from .._openai import (
     openai_handle_stream_error,
     openai_media_filter,
     reasons_by_default_model,
+)
+from .._openai_models import (
+    TopEffort,
+    always_reasons_model,
+    is_gpt_5_model,
+    is_gpt_5_plus_model,
+    is_o_series_model,
     supports_native_max_reasoning_effort,
 )
 from .._stream import model_stream_requested
@@ -136,8 +140,15 @@ class OpenAICompatibleAPI(ModelAPI):
                 )
 
         # use service prefix to lookup base_url
+        base_url_var = f"{service_env_name}_BASE_URL"
+        # a sentinel sidecar is looked for only behind a URL someone set, as
+        # an argument or in the environment, never the service's own address
+        # (which a subclass may pass as the base_url argument too)
+        set_url = model_base_url(base_url, [base_url_var])
+        self._explicit_base_url: str | None = (
+            set_url if set_url is not None and set_url != service_base_url else None
+        )
         if not self.base_url:
-            base_url_var = f"{service_env_name}_BASE_URL"
             self.base_url = model_base_url(base_url, [base_url_var]) or service_base_url
             if not self.base_url:
                 raise environment_prerequisite_error(
@@ -221,6 +232,15 @@ class OpenAICompatibleAPI(ModelAPI):
     async def aclose(self) -> None:
         await self.client.close()
 
+    async def proxy_endpoint(self) -> tuple[AsyncOpenAI, str] | None:
+        """The SDK client and the base URL a sentinel sidecar may sit behind: the URL someone set, or None where the model is called at its provider's own address.
+
+        Awaited, so a provider that builds its client lazily may do that here as it does before a generate.
+        """
+        if self._explicit_base_url is None:
+            return None
+        return self.client, self._explicit_base_url
+
     def uses_responses_api(self, tools: list[ToolInfo], config: GenerateConfig) -> bool:
         """Whether `generate()` sends a request with these tools to the Responses API."""
         return bool(self.responses_api)
@@ -273,7 +293,10 @@ class OpenAICompatibleAPI(ModelAPI):
                 input = chat_api_messages_for_handler(input, tools, handler)
 
             # allocate request_id (so we can see it from ModelCall)
-            with self._http_hooks.request() as request_id:
+            with (
+                self._http_hooks.request() as request_id,
+                chat_completion_stream_receipt() as receipt,
+            ):
                 # get completion params (slice off service from model name)
                 completion_params = self.completion_params(
                     config=config,
@@ -348,7 +371,9 @@ class OpenAICompatibleAPI(ModelAPI):
                         as_error_response(ex.body),
                         self._http_hooks.end_request(request_id),
                     )
-                    return self.handle_bad_request(ex), model_call
+                    handled = self.handle_bad_request(ex)
+                    receipt.settle(handled)
+                    return handled, model_call
                 except APIStatusError as ex:
                     # 413 (payload too large) has no dedicated SDK exception type but
                     # is a bad-request-class error (e.g. CloudFlare signals context
@@ -358,7 +383,9 @@ class OpenAICompatibleAPI(ModelAPI):
                             as_error_response(ex.body),
                             self._http_hooks.end_request(request_id),
                         )
-                        return self.handle_bad_request(ex), model_call
+                        handled = self.handle_bad_request(ex)
+                        receipt.settle(handled)
+                        return handled, model_call
                     raise
                 except APIError as ex:
                     output = self.handle_stream_error(ex)
@@ -368,6 +395,7 @@ class OpenAICompatibleAPI(ModelAPI):
                         as_error_response(ex.body),
                         self._http_hooks.end_request(request_id),
                     )
+                    receipt.settle(output)
                     return output, model_call
 
     def resolve_tools(
@@ -422,6 +450,10 @@ class OpenAICompatibleAPI(ModelAPI):
     def should_retry(self, ex: BaseException) -> bool | RetryDecision:
         decision = openai_classify_retry(ex)
         return decision if decision is not None else RetryDecision.no()
+
+    @override
+    def _client_endpoint(self) -> str | None:
+        return str(self.client.base_url)
 
     @override
     def connection_key(self) -> str:
@@ -660,6 +692,9 @@ class ModelInfo(ResponsesModelInfo):
         if self._supports_max_reasoning_effort is not None:
             return self._supports_max_reasoning_effort
         return supports_native_max_reasoning_effort(self.model_family)
+
+    def top_reasoning_effort(self) -> TopEffort:
+        return "max" if self.supports_max_reasoning_effort() else "xhigh"
 
     def reasons_by_default(self) -> bool:
         return reasons_by_default_model(self.model_family) and not self.is_gpt_5_chat()

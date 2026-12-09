@@ -1,19 +1,21 @@
 (function() {
-	//#region \0rolldown/runtime.js
+	// \0rolldown/runtime.js
 	var __create = Object.create;
 	var __defProp = Object.defineProperty;
 	var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 	var __getOwnPropNames = Object.getOwnPropertyNames;
 	var __getProtoOf = Object.getPrototypeOf;
 	var __hasOwnProp = Object.prototype.hasOwnProperty;
-	var __commonJSMin = (cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod), cb = null), mod.exports);
+	var __commonJSMin = (cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod, mod.exports), cb = null), mod.exports);
 	var __copyProps = (to, from, except, desc) => {
-		if (from && typeof from === "object" || typeof from === "function") for (var keys = __getOwnPropNames(from), i = 0, n = keys.length, key; i < n; i++) {
-			key = keys[i];
-			if (!__hasOwnProp.call(to, key) && key !== except) __defProp(to, key, {
-				get: ((k) => from[k]).bind(null, key),
-				enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable
-			});
+		if (from && typeof from === "object" || typeof from === "function") {
+			for (let key of __getOwnPropNames(from)) if (!__hasOwnProp.call(to, key) && key !== except) {
+				desc = __getOwnPropDesc(from, key);
+				__defProp(to, key, {
+					get: desc && desc.get && !desc.configurable ? desc.get : () => from[key],
+					enumerable: !desc || desc.enumerable
+				});
+			}
 		}
 		return to;
 	};
@@ -21,22 +23,22 @@
 		value: mod,
 		enumerable: true
 	}) : target, mod));
-	//#endregion
-	//#region ../../node_modules/.pnpm/json5@2.2.3/node_modules/json5/dist/index.js
-	var require_dist = /* @__PURE__ */ __commonJSMin(((exports, module) => {
+	// ../../node_modules/.pnpm/json5@2.2.3/node_modules/json5/dist/index.js
+	var require_dist = /* @__PURE__ */ __commonJSMin(((exports, module, this$1) => {
+		var define;
 		(function(global, factory) {
 			typeof exports === "object" && typeof module !== "undefined" ? module.exports = factory() : typeof define === "function" && define.amd ? define(factory) : global.JSON5 = factory();
-		})(exports, (function() {
+		})(this$1, (function() {
 			"use strict";
-			function createCommonjsModule(fn, module$1) {
-				return module$1 = { exports: {} }, fn(module$1, module$1.exports), module$1.exports;
+			function createCommonjsModule(fn, module) {
+				return module = { exports: {} }, fn(module, module.exports), module.exports;
 			}
-			var _global = createCommonjsModule(function(module$2) {
-				var global = module$2.exports = typeof window != "undefined" && window.Math == Math ? window : typeof self != "undefined" && self.Math == Math ? self : Function("return this")();
+			var _global = createCommonjsModule(function(module) {
+				var global = module.exports = typeof window != "undefined" && window.Math == Math ? window : typeof self != "undefined" && self.Math == Math ? self : Function("return this")();
 				if (typeof __g == "number") __g = global;
 			});
-			var _core = createCommonjsModule(function(module$3) {
-				var core = module$3.exports = { version: "2.6.5" };
+			var _core = createCommonjsModule(function(module) {
+				var core = module.exports = { version: "2.6.5" };
 				if (typeof __e == "number") __e = core;
 			});
 			_core.version;
@@ -113,10 +115,10 @@
 				return "Symbol(".concat(key === void 0 ? "" : key, ")_", (++id + px).toString(36));
 			};
 			var _library = false;
-			var _functionToString = createCommonjsModule(function(module$4) {
+			var _functionToString = createCommonjsModule(function(module) {
 				var SHARED = "__core-js_shared__";
 				var store = _global[SHARED] || (_global[SHARED] = {});
-				(module$4.exports = function(key, value) {
+				(module.exports = function(key, value) {
 					return store[key] || (store[key] = value !== void 0 ? value : {});
 				})("versions", []).push({
 					version: _core.version,
@@ -124,14 +126,14 @@
 					copyright: "© 2019 Denis Pushkarev (zloirock.ru)"
 				});
 			})("native-function-to-string", Function.toString);
-			var _redefine = createCommonjsModule(function(module$5) {
+			var _redefine = createCommonjsModule(function(module) {
 				var SRC = _uid("src");
 				var TO_STRING = "toString";
 				var TPL = ("" + _functionToString).split(TO_STRING);
 				_core.inspectSource = function(it) {
 					return _functionToString.call(it);
 				};
-				(module$5.exports = function(O, key, val, safe) {
+				(module.exports = function(O, key, val, safe) {
 					var isFunction = typeof val == "function";
 					if (isFunction) _has(val, "name") || _hide(val, "name", key);
 					if (O[key] === val) return;
@@ -176,8 +178,8 @@
 				var IS_PROTO = type & $export.P;
 				var IS_BIND = type & $export.B;
 				var target = IS_GLOBAL ? _global : IS_STATIC ? _global[name] || (_global[name] = {}) : (_global[name] || {})[PROTOTYPE];
-				var exports$1 = IS_GLOBAL ? _core : _core[name] || (_core[name] = {});
-				var expProto = exports$1[PROTOTYPE] || (exports$1[PROTOTYPE] = {});
+				var exports = IS_GLOBAL ? _core : _core[name] || (_core[name] = {});
+				var expProto = exports[PROTOTYPE] || (exports[PROTOTYPE] = {});
 				var key, own, out, exp;
 				if (IS_GLOBAL) source = name;
 				for (key in source) {
@@ -185,7 +187,7 @@
 					out = (own ? target : source)[key];
 					exp = IS_BIND && own ? _ctx(out, _global) : IS_PROTO && typeof out == "function" ? _ctx(Function.call, out) : out;
 					if (target) _redefine(target, key, out, type & $export.U);
-					if (exports$1[key] != out) _hide(exports$1, key, exp);
+					if (exports[key] != out) _hide(exports, key, exp);
 					if (IS_PROTO && expProto[key] != out) expProto[key] = out;
 				}
 			};
@@ -475,7 +477,7 @@
 						case "I":
 							read();
 							literal("nfinity");
-							return newToken("numeric", Infinity);
+							return newToken("numeric", 1e400);
 						case "N":
 							read();
 							literal("aN");
@@ -559,7 +561,7 @@
 						case "I":
 							read();
 							literal("nfinity");
-							return newToken("numeric", sign * Infinity);
+							return newToken("numeric", sign * 1e400);
 						case "N":
 							read();
 							literal("aN");
@@ -1175,8 +1177,7 @@
 			};
 		}));
 	}));
-	//#endregion
-	//#region ../../packages/util/src/json-parse-shared.ts
+	// ../../packages/util/src/json-parse-shared.ts
 	const makeSentinels = () => {
 		const nonce = Math.random().toString(36).slice(2);
 		return {
@@ -1186,7 +1187,7 @@
 		};
 	};
 	const repairWithSentinels = (source, sentinels) => repairNonFiniteJson(source, `"${sentinels.nan}"`, `"${sentinels.inf}"`, `"${sentinels.ninf}"`);
-	const restoreRootSentinel = (value, sentinels) => value === sentinels.nan ? NaN : value === sentinels.inf ? Infinity : value === sentinels.ninf ? -Infinity : value;
+	const restoreRootSentinel = (value, sentinels) => value === sentinels.nan ? NaN : value === sentinels.inf ? 1e400 : value === sentinels.ninf ? -1e400 : value;
 	const kReparseThresholdChars = 1e7;
 	const repairNonFiniteJson = (source, nanToken, infToken, negInfToken) => {
 		const n = source.length;
@@ -1271,8 +1272,7 @@
 			key: null,
 			prev: null
 		}];
-		while (stack.length > 0) {
-			const frame = stack.pop();
+		for (let frame = stack.pop(); frame; frame = stack.pop()) {
 			const node = frame.node;
 			if (typeof node === "string") {
 				if (node === sentinels.nan || node === sentinels.inf || node === sentinels.ninf) {
@@ -1303,7 +1303,7 @@
 	};
 	const replaceSentinelsInPlace = (root, sentinels) => {
 		const isRecord = (v) => typeof v === "object" && v !== null;
-		const restore = (v) => v === sentinels.nan ? NaN : v === sentinels.inf ? Infinity : v === sentinels.ninf ? -Infinity : v;
+		const restore = (v) => v === sentinels.nan ? NaN : v === sentinels.inf ? 1e400 : v === sentinels.ninf ? -1e400 : v;
 		const stack = [root];
 		while (stack.length > 0) {
 			const node = stack.pop();
@@ -1345,8 +1345,7 @@
 		}
 		return seps / n > .05;
 	};
-	//#endregion
-	//#region ../../packages/util/src/json-parse-worker-scope.ts
+	// ../../packages/util/src/json-parse-worker-scope.ts
 	var import_dist = /* @__PURE__ */ __toESM(require_dist(), 1);
 	const decoder = new TextDecoder();
 	const parseFallback = (source, big) => {
@@ -1422,10 +1421,8 @@
 		});
 		scope.postMessage({ type: "ready" });
 	};
-	//#endregion
-	//#region src/client/json-parse.worker.ts
+	// src/client/json-parse.worker.ts
 	serveJsonParseRequests(self);
-	//#endregion
 })();
 
 //# sourceMappingURL=json-parse.worker.js.map
