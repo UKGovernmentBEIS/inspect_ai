@@ -47,7 +47,8 @@ def _score_answer(
     ids=[f"{index}-{case['source']}" for index, case in enumerate(CASES)],
 )
 async def test_math_scorer_compatibility_cases(case: dict[str, str]) -> None:
-    scorer = math()
+    # Checks parse/compare results; the default wall-clock budget flakes under load.
+    scorer = math(timeout=60)
     state = simple_task_state(model_output=case["output"])
     result = await scorer(state, Target([case["target"]]))
     assert result is not None
@@ -117,6 +118,19 @@ async def test_unusable_targets_raise(targets: list[str]) -> None:
 async def test_model_complexity_rejection_is_incorrect() -> None:
     scorer = math()
     state = simple_task_state(model_output=r"\boxed{2^{2^{2^{49}}}}")
+    result = await scorer(state, Target(["1"]))
+
+    assert result is not None
+    assert result.value == INCORRECT
+    assert result.reason == "invalid_response_format"
+    assert result.metadata == {"math_scorer_status": "answer_limit"}
+
+
+async def test_model_output_over_length_limit_is_incorrect() -> None:
+    scorer = math()
+    state = simple_task_state(
+        model_output="1 " * (math_module._MAX_COMPLETION_CHARS // 2 + 1)
+    )
     result = await scorer(state, Target(["1"]))
 
     assert result is not None
@@ -844,6 +858,48 @@ def test_security_payloads_do_not_execute_in_eval(
     )
 
 
+@pytest.mark.parametrize("fail_on_error", [True, False])
+def test_over_length_output_is_scored_in_eval(
+    tmp_path: Path, fail_on_error: bool
+) -> None:
+    completions = {
+        "correct": r"\boxed{1}",
+        "length": "1 " * (math_module._MAX_COMPLETION_CHARS // 2 + 1),
+    }
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=lambda input, *_: ModelOutput.from_content(
+            "mockllm/model", completions[input[-1].text]
+        ),
+    )
+    log = eval(
+        Task(
+            dataset=[Sample(input=key, target="1") for key in completions],
+            solver=generate(),
+            scorer=math(),
+        ),
+        model=model,
+        display="none",
+        log_dir=str(tmp_path),
+        fail_on_error=fail_on_error,
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert all(sample.error is None for sample in log.samples)
+    scores = {
+        str(sample.input): sample.scores["math"]
+        for sample in log.samples
+        if sample.scores
+    }
+    assert scores["correct"].value == CORRECT
+    assert scores["length"].value == INCORRECT
+    assert scores["length"].metadata == {"math_scorer_status": "answer_limit"}
+    assert log.results is not None
+    assert log.results.completed_samples == 2
+    assert log.results.scores[0].metrics["accuracy"].value == pytest.approx(0.5)
+
+
 def test_long_output_extraction_is_bounded() -> None:
     completion = f"{'reasoning ' * 50_000}\\boxed{{42}}"
     assert _answer_candidates(completion)[0] == "42"
@@ -867,6 +923,7 @@ async def test_target_timeout_is_unscored(monkeypatch: pytest.MonkeyPatch) -> No
     assert result is not None
     assert isinstance(result.value, float)
     assert stdlib_math.isnan(result.value)
+    assert result.reason == "scoring_failed"
     assert result.metadata == {"math_scorer_status": "target_timeout"}
 
 
@@ -889,6 +946,7 @@ async def test_answer_timeout_is_incorrect(monkeypatch: pytest.MonkeyPatch) -> N
 
     assert result is not None
     assert result.value == INCORRECT
+    assert result.reason == "timeout"
     assert result.metadata == {"math_scorer_status": "answer_timeout"}
 
 

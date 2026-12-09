@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
 from typing import (
@@ -20,7 +21,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from inspect_ai.scorer._scorers import Scorers
+    from inspect_ai.scorer._scorers import NamedScorers
 
 import anyio
 
@@ -49,6 +50,7 @@ from inspect_ai._util.registry import (
 )
 from inspect_ai._util.rich import escape_control_characters
 from inspect_ai.event._event import Event
+from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._score import ScoreEvent
 from inspect_ai.event._tree import (
     EventTreeSpan,
@@ -59,14 +61,36 @@ from inspect_ai.event._tree import (
 from inspect_ai.log import (
     EvalLog,
 )
-from inspect_ai.log._condense import resolve_sample_attachments
+from inspect_ai.log._condense import (
+    attachment_refs_from_object,
+    attachment_state,
+    escape_literal_event_refs,
+    resolve_event_calls,
+    resolve_sample_attachments,
+)
 from inspect_ai.log._headline import headline_metric_ref, resolve_headline_metric
-from inspect_ai.log._log import EvalMetricDefinition, EvalSample
+from inspect_ai.log._log import EvalMetricDefinition, EvalSample, EvalScorer
 from inspect_ai.log._resolve import rebind_sample_timelines
 from inspect_ai.log._score import _find_scorers_span
+from inspect_ai.log._tamper_evident import RescoreRecordWriter, store_from_url
+from inspect_ai.log._tamper_evident._records import latest_marker
+from inspect_ai.log._tamper_evident._supported import check_supported
+from inspect_ai.log._tamper_evident._writer import rescore_nonce
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import ModelName
-from inspect_ai.model._model import Model, ModelRoles, get_model
+from inspect_ai.model._model import (
+    Model,
+    ModelRoles,
+    get_model,
+    init_model_usage,
+    init_role_usage,
+    init_sample_model_data,
+    model_usage,
+    role_usage,
+    sample_model_usage,
+    sample_role_usage,
+    set_model_usage,
+)
 from inspect_ai.model._model_config import model_roles_config_to_model_roles
 from inspect_ai.model._util import resolve_model_roles
 from inspect_ai.scorer import Metric, Scorer, Target
@@ -81,6 +105,7 @@ from inspect_ai.scorer._scorer import ScorerSpec, as_scorer_spec, unique_scorer_
 from inspect_ai.solver import TaskState
 from inspect_ai.util._display import (
     DisplayType,
+    display_type,
     display_type_initialized,
     init_display_type,
 )
@@ -97,7 +122,7 @@ ScoreAction = Literal["append", "overwrite"]
 
 def score(
     log: EvalLog,
-    scorers: "Scorers",
+    scorers: "NamedScorers",
     metrics: list[Metric | dict[str, list[Metric]]]
     | dict[str, list[Metric]]
     | None = None,
@@ -107,6 +132,7 @@ def score(
     action: ScoreAction | None = None,
     display: DisplayType | None = None,
     copy: bool = True,
+    tamper_evident_store: str | None = None,
 ) -> EvalLog:
     """Score an evaluation log.
 
@@ -116,13 +142,16 @@ def score(
 
     Args:
        log (EvalLog): Evaluation log.
-       scorers (Scorer): List of Scorers to apply to log
+       scorers: List of Scorers to apply to log, or a dict of scorers
+           keyed by score name.
        metrics (list[Metric | dict[str, list[Metric]]] | dict[str, list[Metric]] | None):
            Alternative metrics (overrides the metrics provided by the
            specified scorer and log).
        epochs_reducer (ScoreReducers | None):
            Reducer function(s) for aggregating scores in each sample.
-           Defaults to previously used reducer(s).
+           Defaults to previously used reducer(s). When appending to existing
+           scores, reducer names, parameters, and order must match those
+           reconstructed from the log (mean by default), or `ValueError` is raised.
        model: Optional. Model used for re-scoring (replaces the primary
            model reconstructed from the log header).
        model_roles: Optional. Named model roles used for re-scoring
@@ -130,6 +159,13 @@ def score(
        action: Whether to append or overwrite this score
        display: Progress/status display
        copy: Whether to deepcopy the log before scoring.
+       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`) of a
+           tamper-evident log, as `eval()` takes it. The rescore writes its
+           new scores and events there, so tamper-check finds no
+           evidence of tampering in the rescored log.
+           Requires the eval's nonce in the `INSPECT_TAMPER_EVIDENT_NONCE`
+           environment variable. Experimental: not yet a stable API; may
+           change without notice.
 
     Returns:
        Log with scores yielded by scorer.
@@ -137,8 +173,8 @@ def score(
     # standard platform init for top level entry points
     platform_init()
 
-    # initialize display type
-    init_display_type(display)
+    # initialize display type (keeping the current one by default, as eval does)
+    init_display_type(display or display_type())
 
     # resolve scorers into a list
     scorers = [scorers] if isinstance(scorers, Scorer) else scorers
@@ -154,6 +190,7 @@ def score(
                 model_roles=model_roles,
                 action=action,
                 copy=copy,
+                tamper_evident_store=tamper_evident_store,
             )
         )
     else:
@@ -164,6 +201,7 @@ def score(
                 model_roles=model_roles,
                 action=action,
                 copy=copy,
+                tamper_evident_store=tamper_evident_store,
             ),
             log,
             scorers,
@@ -233,7 +271,7 @@ def _get_updated_events(
 
 async def score_async(
     log: EvalLog,
-    scorers: "Scorers",
+    scorers: "NamedScorers",
     metrics: list[Metric | dict[str, list[Metric]]]
     | dict[str, list[Metric]]
     | None = None,
@@ -244,6 +282,7 @@ async def score_async(
     display: DisplayType | None = None,
     copy: bool = True,
     samples: Callable[[int], AsyncContextManager[EvalSample]] | None = None,
+    tamper_evident_store: str | None = None,
     *,
     _log_scorers: bool = False,
 ) -> EvalLog:
@@ -257,13 +296,16 @@ async def score_async(
        log (EvalLog):
          Evaluation log. Only the headers are needed if `samples`
          is passed as well.
-       scorers (list[Scorer]): Scorers to apply to log
+       scorers: Scorers to apply to log, or a dict of scorers
+         keyed by score name.
        metrics (list[Metric | dict[str, list[Metric]]] | dict[str, list[Metric]] | None):
          Alternative metrics (overrides the metrics provided by the
          specified scorer and log).
        epochs_reducer (ScoreReducers  | None):
          Reducer function(s) for aggregating scores in each sample.
-         Defaults to previously used reducer(s).
+         Defaults to previously used reducer(s). When appending to existing
+         scores, reducer names, parameters, and order must match those
+         reconstructed from the log (mean by default), or `ValueError` is raised.
        model: Optional. Model used for re-scoring (replaces the primary
          model reconstructed from the log header).
        model_roles: Optional. Named model roles used for re-scoring
@@ -275,15 +317,80 @@ async def score_async(
          Function to read samples from the log, which accepts the
          sample index and async yields an EvalSample. Can be used to
          stream samples without loading the entire log into memory.
+       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`) of a
+         tamper-evident log, as `eval()` takes it. The rescore writes its new
+         scores and events there before each sample is yielded back, so
+         tamper-check finds no evidence of tampering in the rescored log.
+         Requires the eval's nonce in the
+         `INSPECT_TAMPER_EVIDENT_NONCE` environment variable. Experimental:
+         not yet a stable API; may change without notice.
 
     Returns:
        Log with scores yielded by scorer.
     """
     if samples is None and log.samples is None:
         raise ValueError("There are no samples to score in the log.")
+    if tamper_evident_store is not None:
+        check_supported(rescore_file=log.location)
+    nonce = rescore_nonce() if tamper_evident_store is not None else None
 
-    # resolve scorers
-    resolved_scorers = resolve_scorer(scorers)
+    # Resolve scorers and their score names once, before any sample is scored.
+    # When appending, the header is validated and the names it records count as
+    # taken, and a header that records names keeps recording them, so a list
+    # appended to it gets generated names chosen once for the whole run.
+    appending = (action or "append") == "append"
+    header = log.eval.scorers or []
+    existing: set[str] = set()
+    if appending:
+        _header_score_names(header)
+        existing = _existing_score_names(log, header)
+    records_names = appending and any(_score_name(s) is not None for s in header)
+    if isinstance(scorers, Mapping):
+        score_names: list[str] | None = list(scorers.keys())
+        resolved_scorers = resolve_scorer(list(scorers.values()))
+        _validate_score_names(list(scorers.keys()), existing)
+    else:
+        resolved_scorers = resolve_scorer(scorers)
+        score_names = (
+            _generated_score_names(resolved_scorers, existing)
+            if records_names
+            else None
+        )
+
+    action = action or "append"
+    reducers = create_reducers(epochs_reducer)
+    if (
+        action == "append"
+        and reducers is not None
+        and log.results is not None
+        and (log.results.scores or log.reductions)
+    ):
+        recorded = log.eval.config.epochs_reducer
+        names = ["mean"] if recorded is None else recorded
+        requested_names = reducer_log_names(reducers)
+        remedy = (
+            "Omit epochs_reducer to keep the existing reduction, or use "
+            "action='overwrite' with all scorers to change it."
+        )
+        if requested_names != names:
+            reason = (
+                f"the log uses {names!r}"
+                if names
+                else "epoch reduction is disabled in the log"
+            )
+            raise ValueError(
+                f"Cannot append scores with epochs_reducer names {requested_names!r}: "
+                f"{reason}. {remedy}"
+            )
+        if [registry_params(r) for r in reducers] != [
+            registry_params(r) for r in create_reducers(names)
+        ]:
+            raise ValueError(
+                f"Cannot append scores: epochs_reducer parameters for {names!r} "
+                f"differ from those reconstructed from the log. {remedy}"
+            )
+        # Preserve the header, including the unnamed result view for implicit mean.
+        reducers = None
 
     # resolve the active model and model_roles for the scoring task context.
     # caller-supplied overrides win; otherwise reconstruct from the log header
@@ -327,8 +434,16 @@ async def score_async(
     if not display_type_initialized():
         init_display_type(display or "plain")
 
-    # prime the scoring tasks
-    action = action or "append"
+    tamper_evident = (
+        await RescoreRecordWriter.start(
+            store_from_url(tamper_evident_store),
+            log.eval.eval_id,
+            nonce,
+            action,
+        )
+        if tamper_evident_store is not None and nonce is not None
+        else None
+    )
 
     # collect metrics from EvalLog (they may overlap w/ the scorer metrics,
     # that will be taken care of in eval_results). For append, the new scorer
@@ -353,12 +468,14 @@ async def score_async(
         # tally the per-sample error state as we go so an overwrite can restate
         # completed_samples exactly rather than falling back to len(scores)
         sample_completed: list[bool] = [False] * total_samples
+        sample_held_scores: list[bool] = [False] * total_samples
 
         async def _score_sample(idx_sample: int) -> None:
             nonlocal scorer_names
             sample_score: dict[str, SampleScore] = {}
 
             async with samples(idx_sample) as sample:
+                sample_held_scores[idx_sample] = bool(sample.scores)
                 # run the task, capturing the resulting sample scores
                 # and sample names for later use. The sample scores
                 # returned here are only the _newly created_ scores
@@ -369,8 +486,19 @@ async def score_async(
                 # since the sample score carries the scorer name that generated
                 # it (so using sample.scores directly isn't enough)
                 sample_score, names = await _run_score_task(
-                    log, sample, resolved_scorers, active_model, active_roles, action
+                    log,
+                    sample,
+                    resolved_scorers,
+                    active_model,
+                    active_roles,
+                    action,
+                    tamper_evident,
+                    score_names=score_names,
                 )
+                for model_name, usage in model_usage().items():
+                    set_model_usage(model_name, usage, log.stats.model_usage)
+                for role_name, usage in role_usage().items():
+                    set_model_usage(role_name, usage, log.stats.role_usage)
 
             assert sample.scores is not None
             scores[idx_sample] = sample_score
@@ -389,21 +517,20 @@ async def score_async(
         # resolve the scorer metrics onto the scorers
         resolved_scorers = resolve_scorer_metrics(resolved_scorers, log_metrics) or []
 
-        # override epochs_reducer if specified
-        epochs_reducer = create_reducers(epochs_reducer)
-        if epochs_reducer is not None:
-            log.eval.config.epochs_reducer = reducer_log_names(epochs_reducer)
+        # Only first scoring and overwrite can record a new reduction.
+        if reducers is None:
+            reducers = reducers_from_log_header(log)
         else:
-            epochs_reducer = reducers_from_log_header(log)
+            log.eval.config.epochs_reducer = reducer_log_names(reducers)
 
         # compute metrics
         results, reductions = eval_results(
             total_samples,
             list(filter(None, scores)),
-            epochs_reducer,
+            reducers,
             resolved_scorers,
             log_metrics,
-            scorer_names,
+            scorer_names if scorer_names is not None else score_names,
             early_stopping=log.results.early_stopping if log.results else None,
             metadata=log.results.metadata if log.results else None,
             # eval-set completeness contract (see EvalResults.logged_samples):
@@ -422,11 +549,25 @@ async def score_async(
         applied_eval_scorers = (
             resolve_eval_scorers([as_scorer_spec(s) for s in resolved_scorers]) or []
         )
+        if score_names is not None:
+            applied_eval_scorers = [
+                _with_score_name(eval_scorer, score_name)
+                for eval_scorer, score_name in zip(
+                    applied_eval_scorers, score_names, strict=True
+                )
+            ]
 
         # Since the metrics calculation above is only be done using the scorers
         # and scores that were generated during this scoring run, we need to process
         # the results carefully, depending upon whether the action was "append" or "overwrite"
-        if action == "overwrite" or log.results is None:
+        # A header that records names was written by score(): its scorers may
+        # have run without leaving a score, so an append never replaces it.
+        replace_header = (
+            bool(score_names)
+            and not records_names
+            and _held_no_scores(log, sample_held_scores)
+        )
+        if action == "overwrite" or log.results is None or replace_header:
             # Completely replace the results (and reductions) with the new ones
             log.reductions = reductions
             log.results = results
@@ -448,6 +589,9 @@ async def score_async(
         log.results.headline = (
             headline_metric_ref(resolved_headline) if resolved_headline else None
         )
+
+    if tamper_evident is not None:
+        await tamper_evident.close(log.results)
 
     return log
 
@@ -512,8 +656,14 @@ def task_state_from_sample(
         sample_uuid=resolved_sample.uuid,
     )
 
-    # initialize active model and store
+    # initialize active model, usage accumulators, and store
     init_task_context(model, model_roles)
+    init_model_usage({})
+    init_role_usage({})
+    init_sample_model_data(
+        initial_model_usage=resolved_sample.model_usage,
+        initial_role_usage=resolved_sample.role_usage,
+    )
     init_subtask_store(state.store)
 
     # load a copy of the current sample events into the transcript
@@ -536,6 +686,8 @@ async def _run_score_task(
     model: Model,
     model_roles: dict[str, Model | list[Model]],
     action: ScoreAction,
+    tamper_evident: RescoreRecordWriter | None = None,
+    score_names: list[str] | None = None,
 ) -> Tuple[dict[str, SampleScore], list[str]]:
     state, target, resolved_sample = task_state_from_sample(
         sample,
@@ -548,13 +700,57 @@ async def _run_score_task(
     if state.scores is None:
         state.scores = {}
     existing_score_names = [*state.scores]
+    if score_names is not None:
+        taken = [name for name in score_names if name in existing_score_names]
+        if taken:
+            raise ValueError(
+                f"Score names already on sample {state.sample_id}: "
+                f"{', '.join(taken)}. Choose other names or use action='overwrite'."
+            )
 
     results: dict[str, SampleScore] = {}
     scorer_names: list[str] = []
+
+    # A sample whose monitor state a sentinel sidecar kept, and whose copy of
+    # it failed when the sample was saved, runs no scorer: no copy is possible
+    # now, and a scorer would read defaults as nothing flagged. Its scores and
+    # events are still updated as the action says, so an overwrite leaves it
+    # with none, as the metrics count it.
+    from inspect_ai._sentinel._sidecar._state import monitor_state_missing
+
+    missing = monitor_state_missing(state.store)
+    not_scored = (
+        None
+        if missing is None
+        else f"The sample isn't scored, as its monitor state wasn't copied from the sentinel sidecar: {missing}."
+    )
+    if not_scored is not None:
+        for i, scorer in enumerate(scorers):
+            scorer_names.append(
+                score_names[i]
+                if score_names is not None
+                else unique_scorer_name(
+                    scorer, list({*existing_score_names, *scorer_names})
+                )
+            )
+
+    latest = latest_marker(sample.events)
     async with span(name=SCORERS_SPAN_NAME):
-        for scorer in scorers:
-            scorer_name = unique_scorer_name(
-                scorer, list({*existing_score_names, *results})
+        if tamper_evident is not None:
+            transcript()._event(tamper_evident.marker(latest))
+        if not_scored is not None:
+            # said in the scorers' span, where the scores would be, which an
+            # overwrite replaces and an append adds to; the warning is recorded
+            # in the transcript too, so it is said here as well
+            logger.warning(f"Sample {sample.id} (epoch {sample.epoch}): {not_scored}")
+            transcript()._event(
+                InfoEvent(source="sentinel_sidecar", data={"not_scored": not_scored})
+            )
+        for i, scorer in enumerate(scorers if not_scored is None else []):
+            scorer_name = (
+                score_names[i]
+                if score_names is not None
+                else unique_scorer_name(scorer, list({*existing_score_names, *results}))
             )
             scorer_names.append(scorer_name)
             async with span(name=scorer_name, type=SCORER_SPAN_TYPE):
@@ -575,8 +771,8 @@ async def _run_score_task(
                             scorer_args=registry_params(scorer)
                             if has_registry_params(scorer)
                             else None,
-                            model_usage=resolved_sample.model_usage or None,
-                            role_usage=resolved_sample.role_usage or None,
+                            model_usage=dict(sample_model_usage()) or None,
+                            role_usage=dict(sample_role_usage()) or None,
                         )
                     )
 
@@ -587,9 +783,37 @@ async def _run_score_task(
                         scorer=registry_unqualified_name(scorer),
                     )
 
-    # slice off only the newly added events
-    new_events = transcript().events[len(resolved_sample.events) :]
+    # slice off only the newly added events. They are raw except for model
+    # calls (scoring keeps error calls), which the scoring transcript condensed
+    # into its own attachments; bring both to the state of the sample they join
+    scoring_transcript = transcript()
+    scored_events = list(scoring_transcript.events[len(resolved_sample.events) :])
+    new_events = scored_events
+    if attachment_state(sample) == "full":
+        new_events = resolve_event_calls(new_events, scoring_transcript.attachments)
+    else:
+        attachments = dict(sample.attachments)
+        if attachment_state(sample) == "condensed":
+            new_events = escape_literal_event_refs(new_events, attachments)
+        call_refs = attachment_refs_from_object(new_events)
+        attachments.update(
+            (hash, value)
+            for hash, value in scoring_transcript.attachments.items()
+            if hash in call_refs
+        )
+        sample.attachments = attachments
 
+    if tamper_evident is not None:
+        await tamper_evident.write_sample(
+            sample.id,
+            sample.epoch,
+            latest.rescore if latest else None,
+            results,
+            resolve_event_calls(scored_events, scoring_transcript.attachments),
+        )
+
+    sample.model_usage = sample_model_usage()
+    sample.role_usage = sample_role_usage()
     sample.scores = _get_updated_scores(sample, results, action=action)
     sample.events = _get_updated_events(sample, new_events, action=action)
 
@@ -923,6 +1147,22 @@ def resolve_scorers(
     )
 
 
+def named_scorers_from_log_header(
+    log: EvalLog, scorers: list[Scorer]
+) -> list[Scorer] | dict[str, Scorer]:
+    """Scorers rebuilt from the log header, keyed by score name if it records any.
+
+    `scorers` are those `resolve_scorers()` rebuilt from this log's header, in
+    header order. They are returned as a dict keyed by their score names when the
+    header records names, so rescoring keeps them, and unchanged
+    otherwise.
+    """
+    score_names = score_names_from_log_header(log)
+    if score_names is None:
+        return scorers
+    return dict(zip(score_names, scorers, strict=True))
+
+
 def resolve_scorers_info(
     log: EvalLog, *, task_import: LogTaskFileImport | None = None
 ) -> list[ScorerInfo]:
@@ -967,3 +1207,125 @@ def resolve_scorers_info(
         )
         for s in log.eval.scorers
     ]
+
+
+def _with_score_name(eval_scorer: EvalScorer, score_name: str) -> EvalScorer:
+    """Record a score name on a log header scorer."""
+    return eval_scorer.model_copy(update={"score_name": score_name})
+
+
+def _score_name(eval_scorer: EvalScorer) -> str | None:
+    """Score name recorded on a log header scorer, if any.
+
+    Raises `ValueError` if the recorded name is empty, which no scoring run writes.
+    """
+    if eval_scorer.score_name == "":
+        raise ValueError(
+            f"Invalid score name recorded for scorer '{eval_scorer.name}': ''"
+        )
+    return eval_scorer.score_name
+
+
+def score_names_from_log_header(log: EvalLog) -> list[str] | None:
+    """Score name of each log header scorer, or `None` if the header records none.
+
+    Returning `None` for logs without recorded names leaves their metrics
+    recomputation unchanged.
+    """
+    if log.eval.scorers is None or all(
+        _score_name(eval_scorer) is None for eval_scorer in log.eval.scorers
+    ):
+        return None
+    return _header_score_names(log.eval.scorers)
+
+
+def _header_score_names(eval_scorers: list[EvalScorer]) -> list[str]:
+    """Score name of each log header scorer: recorded, or generated in header order.
+
+    Generated names avoid every recorded name as well as the names before them: a
+    recorded name is the one its scores carry, while a scorer without one may have
+    recorded no scores at all (a `--no-score` eval rescored under its own name).
+
+    Raises `ValueError` if a recorded name is invalid or the names aren't unique.
+    """
+    recorded = [_score_name(eval_scorer) for eval_scorer in eval_scorers]
+    reserved = [score_name for score_name in recorded if score_name is not None]
+    score_names: list[str] = []
+    for eval_scorer, score_name in zip(eval_scorers, recorded, strict=True):
+        score_names.append(
+            score_name
+            if score_name is not None
+            else unique_scorer_name(eval_scorer.name, [*reserved, *score_names])
+        )
+    duplicates = sorted({name for name in score_names if score_names.count(name) > 1})
+    if duplicates:
+        raise ValueError(
+            f"Log header records duplicate score names: {', '.join(duplicates)}."
+        )
+    return score_names
+
+
+def _held_no_scores(log: EvalLog, sample_held_scores: list[bool]) -> bool:
+    """Whether `log` held no scores before this run, as after an eval run without scoring.
+
+    Appending recorded names to such a log replaces its header, as appending to a
+    log without results does: its scorers never ran, and replaying them next to
+    the recorded names would add an empty result before the new scores. Whether
+    each sample held scores is recorded as it is read, so loaded and streamed
+    samples are treated alike. An append that applies no scorers keeps the header,
+    as an empty list does.
+    """
+    return not (log.results and log.results.scores) and not any(sample_held_scores)
+
+
+def _existing_score_names(log: EvalLog, header: list[EvalScorer]) -> set[str]:
+    """Names a new score can't take when appending to `log`.
+
+    The names the header records, the name and scorer of each result (which cover
+    scores without a scorer and dict-valued scores), and the score names on
+    loaded samples. A header scorer without a recorded name reserves nothing by
+    itself: its scores, if any, are on the results or samples, so a scorer that
+    never scored (a `--no-score` eval) leaves its name free. Streamed samples are
+    checked as each is scored.
+    """
+    existing: set[str] = set()
+    for eval_scorer in header:
+        score_name = _score_name(eval_scorer)
+        if score_name is not None:
+            existing.add(score_name)
+    if log.results is not None:
+        for eval_score in log.results.scores:
+            existing.update((eval_score.name, eval_score.scorer))
+    for sample in log.samples or []:
+        existing.update(sample.scores or {})
+    return existing
+
+
+def _generated_score_names(scorers: list[Scorer], existing: set[str]) -> list[str]:
+    """Generated score names for `scorers`, chosen once and unique among `existing`."""
+    score_names: list[str] = []
+    for scorer in scorers:
+        score_names.append(unique_scorer_name(scorer, [*existing, *score_names]))
+    return score_names
+
+
+def _validate_score_names(score_names: list[str], existing: set[str]) -> None:
+    """Reject caller-chosen score names that can't be recorded unambiguously.
+
+    Runs before any sample is scored, so a bad name fails before scoring work.
+    """
+    invalid = [
+        repr(score_name)
+        for score_name in score_names
+        if not isinstance(score_name, str) or not score_name
+    ]
+    if invalid:
+        raise ValueError(
+            f"Score names must be non-empty strings: {', '.join(invalid)}."
+        )
+    clashes = [score_name for score_name in score_names if score_name in existing]
+    if clashes:
+        raise ValueError(
+            f"Score names already in the log: {', '.join(clashes)}. "
+            "Choose other names or use action='overwrite'."
+        )

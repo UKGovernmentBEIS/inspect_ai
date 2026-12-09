@@ -45,7 +45,7 @@ from google.genai.types import (
 )
 from google.genai.types import ToolCall as GeminiToolCall
 from openai.types.chat import ChatCompletionAssistantMessageParam
-from test_helpers.utils import skip_if_no_google
+from test_helpers.utils import skip_if_no_google, skip_if_trio
 
 from inspect_ai import Task, eval
 from inspect_ai._util._async import tg_collect
@@ -72,14 +72,17 @@ from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageTool,
     ModelOutput,
+    ModelUsage,
     messages_from_google,
 )
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.model._generate_config import BatchConfig, GenerateConfig
 from inspect_ai.model._model import ModelAPI, RetryDecision
+from inspect_ai.model._model_output import usage_input_tokens
 from inspect_ai.model._openai import messages_from_openai, openai_chat_choices
 from inspect_ai.model._providers import google as google_provider
 from inspect_ai.model._providers._google_citations import (
+    _char_offset,
     distribute_citations_to_text_parts,
 )
 from inspect_ai.model._providers.google import (
@@ -91,6 +94,7 @@ from inspect_ai.model._providers.google import (
     chat_content_to_part,
     completion_choice_from_candidate,
     content,
+    finish_reason_to_stop_reason,
 )
 from inspect_ai.model._providers.util import OAUTH_PLACEHOLDER_API_KEY
 from inspect_ai.model._providers.util.hooks import HttpHooks
@@ -128,7 +132,7 @@ def test_google_safety_settings():
             dataset=[Sample(input="What is 1 + 1?", target=["2", "2.0", "Two"])],
             scorer=includes(),
         ),
-        model="google/gemini-2.5-flash",
+        model="google/gemini-3.5-flash-lite",
         model_args=dict(safety_settings=safety_settings),
     )
 
@@ -147,6 +151,25 @@ def test_google_block_reason():
     # TODO: comment in once we have an input that triggers the filter
     # assert log.samples
     # assert log.samples[0].output.stop_reason == "content_filter"
+
+
+@pytest.mark.parametrize(
+    "finish_reason",
+    [
+        FinishReason.SAFETY,
+        FinishReason.RECITATION,
+        FinishReason.BLOCKLIST,
+        FinishReason.PROHIBITED_CONTENT,
+        FinishReason.SPII,
+        FinishReason.IMAGE_SAFETY,
+        FinishReason.IMAGE_PROHIBITED_CONTENT,
+        FinishReason.IMAGE_RECITATION,
+    ],
+)
+def test_finish_reason_safety_blocks_are_content_filter(
+    finish_reason: FinishReason,
+) -> None:
+    assert finish_reason_to_stop_reason(finish_reason) == "content_filter"
 
 
 def test_completion_choice_malformed_function_call():
@@ -675,6 +698,102 @@ def test_distribute_citations_multiple_text_parts():
     assert len(result[2].citations) == 1
     assert result[2].citations[0].url == "https://example.com/third"
     assert result[2].citations[0].cited_text == (0, 10)  # Adjusted from (25, 35)
+
+
+def _web_grounded_candidate(text: str, cited: list[str]) -> Candidate:
+    """A candidate citing each of `cited` with UTF-8 byte offsets, as Gemini does."""
+    encoded = text.encode("utf-8")
+    chunks: list[GroundingChunk] = []
+    supports: list[GroundingSupport] = []
+    for i, sentence in enumerate(cited):
+        start = encoded.index(sentence.encode("utf-8"))
+        chunks.append(
+            GroundingChunk(
+                web=GroundingChunkWeb(uri=f"https://example.com/{i}", title=str(i))
+            )
+        )
+        supports.append(
+            GroundingSupport(
+                grounding_chunk_indices=[i],
+                segment=Segment(
+                    start_index=start,
+                    end_index=start + len(sentence.encode("utf-8")),
+                    text=sentence,
+                ),
+            )
+        )
+    return Candidate(
+        content=Content(role="model", parts=[Part(text=text)]),
+        finish_reason=FinishReason.STOP,
+        grounding_metadata=GroundingMetadata(
+            grounding_chunks=chunks, grounding_supports=supports
+        ),
+    )
+
+
+def _cited_spans(candidate: Candidate) -> list[str]:
+    content = completion_choice_from_candidate("test-model", candidate).message.content
+    assert isinstance(content, list) and isinstance(content[0], ContentText)
+    text = content[0].text
+    spans: list[str] = []
+    for citation in content[0].citations or []:
+        assert isinstance(citation.cited_text, tuple)
+        start, end = citation.cited_text
+        spans.append(text[start:end])
+    return spans
+
+
+def test_citation_offsets_after_non_ascii_text():
+    """Gemini segment offsets count UTF-8 bytes, not characters."""
+    candidate = _web_grounded_candidate(
+        "Café prices in Zürich rose 5%. The Eiffel Tower is 330 m tall.",
+        ["The Eiffel Tower is 330 m tall."],
+    )
+
+    assert _cited_spans(candidate) == ["The Eiffel Tower is 330 m tall."]
+
+
+def test_citations_in_cjk_text_are_kept():
+    """Byte offsets past the character length must not drop citations."""
+    sentences = ["东京是日本的首都。", "巴黎是法国的首都。", "柏林是德国的首都。"]
+    candidate = _web_grounded_candidate("".join(sentences), sentences)
+
+    assert _cited_spans(candidate) == sentences
+
+
+@pytest.mark.parametrize(
+    "byte_offset,char_offset",
+    [
+        (0, 0),
+        (1, 1),  # start of "é"
+        (2, 1),  # inside "é": rounds down to its start
+        (3, 2),  # start of the 4-byte emoji
+        (5, 2),  # inside the emoji
+        (7, 3),  # start of "中"
+        (10, 4),  # start of "z"
+        (11, 5),  # end of text
+        (13, 7),  # past the end by 2: stays past the end by 2
+        (-2, -2),  # negative: unchanged, so the citation is dropped
+    ],
+)
+def test_char_offset(byte_offset: int, char_offset: int) -> None:
+    """UTF-8 byte offsets map to character offsets in 1 to 4 byte characters."""
+    assert _char_offset("aé😀中z".encode("utf-8"), byte_offset) == char_offset
+
+
+def test_distribute_citations_after_non_ascii_reasoning():
+    """Non-ASCII reasoning text is not counted in the byte offsets."""
+    content = [
+        ContentText(text="Intro. "),
+        ContentReasoning(reasoning="Überlegung und Schlüsse"),
+        ContentText(text="Paris is the capital."),
+    ]
+    citations = [UrlCitation(url="https://example.com", cited_text=(7, 12))]
+
+    result = distribute_citations_to_text_parts(content, citations)
+
+    assert isinstance(result[2], ContentText) and result[2].citations is not None
+    assert result[2].citations[0].cited_text == (0, 5)
 
 
 def test_distribute_citations_with_reasoning():
@@ -1264,6 +1383,31 @@ async def test_google_generate_preserves_request_extra_headers() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("seed", [42, None])
+async def test_google_generate_sends_seed(seed: int | None) -> None:
+    mock_generate = AsyncMock(return_value=GenerateContentResponse(candidates=[]))
+    mock_client = _create_mock_google_client(mock_generate)
+
+    with patch("inspect_ai.model._providers.google.Client", return_value=mock_client):
+        api = GoogleGenAIAPI(
+            model_name="gemini-2.0-flash",
+            base_url=None,
+            api_key="test-key",
+        )
+
+        await api.generate(
+            input=[ChatMessageUser(content="Hello")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(seed=seed, temperature=0.7),
+        )
+
+    request_config = mock_generate.call_args.kwargs["config"]
+    assert isinstance(request_config, GenerateContentConfig)
+    assert request_config.seed == seed
+
+
+@pytest.mark.anyio
 async def test_malformed_function_call_retry_succeeds():
     """Test that retry succeeds after initial MALFORMED_FUNCTION_CALL."""
     # First call returns malformed, second call succeeds
@@ -1525,6 +1669,8 @@ async def test_malformed_function_call_retry_error_keeps_earlier_usage():
     assert output.usage.input_tokens == 9
     assert output.usage.output_tokens == 2
     assert output.input_context_tokens == 10
+    # an earlier attempt delivered output, so the call is not a rejection
+    assert not output._rejection
 
 
 def _leg(
@@ -1658,8 +1804,8 @@ async def test_continuation_failing_partway_fails_like_one_request(
 ) -> None:
     """A continuation that fails fails the call as a single request would.
 
-    As in the SDK, the earlier legs and their usage are not kept, and only the
-    error is logged.
+    As in the SDK, the earlier legs are not kept, and only the error is logged.
+    A converted error keeps their usage, as each leg is billed.
     """
     calls = _capture_model_calls(monkeypatch)
     first = _leg([_thought("a")], FinishReason.CONTINUATION, b"t1", (10, 2, 30))
@@ -1689,8 +1835,11 @@ async def test_continuation_failing_partway_fails_like_one_request(
             mock_client, model_args=dict(streaming=streaming)
         )
         assert output.stop_reason == "model_length"
-        assert output.usage is None
-        assert output.input_context_tokens is None
+        assert output.usage is not None
+        assert output.usage.input_tokens == 9
+        assert output.usage.output_tokens == 32
+        assert output.input_context_tokens == 10
+        assert not output._rejection
         assert model_call.error is True
         assert model_call.response == {
             "error": {
@@ -2476,6 +2625,29 @@ async def test_continuation_citations_follow_their_leg() -> None:
 
 
 @pytest.mark.anyio
+async def test_continuation_citations_follow_their_leg_non_ascii() -> None:
+    """Each leg's byte offsets map to characters, after a non-ASCII leg too."""
+    output, _, _ = await _generate_with_legs(
+        [
+            _grounded_leg(
+                [Part(text="Café")],
+                "https://a",
+                0,
+                len("Café".encode("utf-8")),
+                FinishReason.CONTINUATION,
+                b"t1",
+            ),
+            _grounded_leg([Part(text="Bravo")], "https://b", 0, 5, FinishReason.STOP),
+        ]
+    )
+
+    assert _citations(output) == [
+        ("Café", [("https://a", (0, 4))]),
+        ("Bravo", [("https://b", (0, 5))]),
+    ]
+
+
+@pytest.mark.anyio
 async def test_continuation_citations_after_reasoning() -> None:
     """A later leg's citations stay on its text when reasoning comes before it."""
     output, _, _ = await _generate_with_legs(
@@ -2772,6 +2944,278 @@ async def test_dropped_stream_resumes_from_its_checkpoint() -> None:
     )
     assert output.completion == "kept rest"
     assert len(model_call.response["responses"]) == 2
+
+
+def _too_long_error() -> ClientError:
+    return ClientError(
+        400,
+        {
+            "error": {
+                "code": 400,
+                "message": "input exceeds the maximum number of tokens",
+                "status": "INVALID_ARGUMENT",
+            }
+        },
+    )
+
+
+def _failing_leg(chunks: list[GenerateContentResponse]) -> Any:
+    """A streamed leg that raises a context overflow after its chunks."""
+
+    async def stream() -> Any:
+        for chunk in chunks:
+            yield chunk
+        raise _too_long_error()
+
+    return stream()
+
+
+def _usage(prompt: int, candidates: int, thoughts: int, cached: int = 1) -> ModelUsage:
+    """The ModelUsage of a Google usage report (see `_with_usage`)."""
+    return ModelUsage(
+        input_tokens=prompt - cached,
+        output_tokens=candidates + thoughts,
+        total_tokens=prompt + candidates + thoughts,
+        input_tokens_cache_read=cached or None,
+        reasoning_tokens=thoughts,
+    )
+
+
+class _FailedRequest(NamedTuple):
+    chunks: list[GenerateContentResponse] | None
+    """Chunks streamed before the error; None when the request itself fails."""
+
+    rejection: bool
+    usage: ModelUsage | None
+    streamed: bool = True
+    num_choices: int | None = None
+
+
+_FAILED_REQUESTS: dict[str, _FailedRequest] = {
+    "status": _FailedRequest(None, True, None, streamed=False),
+    "stream-status": _FailedRequest(None, True, None),
+    "first-event": _FailedRequest([], True, None),
+    # zero counts are not reported usage
+    "zero-usage": _FailedRequest(
+        [
+            GenerateContentResponse(
+                usage_metadata=GenerateContentResponseUsageMetadata(
+                    prompt_token_count=0, total_token_count=0
+                )
+            )
+        ],
+        True,
+        ModelUsage(reasoning_tokens=0),
+    ),
+    "after-part": _FailedRequest([_chunk([Part(text="partial")])], False, None),
+    # a candidate with no part or finish reason only announces the message
+    "after-role-only-candidate": _FailedRequest([_chunk([])], True, None),
+    # a part with no text is output
+    "after-empty-part": _FailedRequest([_chunk([Part()])], False, None),
+    # output stays delivered across a later empty chunk
+    "after-part-then-empty-chunk": _FailedRequest(
+        [_chunk([Part(text="partial")]), GenerateContentResponse()], False, None
+    ),
+    "after-usage": _FailedRequest(
+        [_with_usage(GenerateContentResponse(), 10, 0, 0)], False, _usage(10, 0, 0)
+    ),
+    # a later chunk without usage keeps the usage reported before it
+    "after-part-and-usage": _FailedRequest(
+        [_chunk([Part(text="partial")], usage=(10, 2, 3)), _chunk([Part(text=" b")])],
+        False,
+        _usage(10, 2, 3),
+    ),
+    # usage reports are cumulative: the last one is the request's
+    "after-two-usage-reports": _FailedRequest(
+        [
+            _chunk([Part(text="partial")], usage=(10, 2, 0)),
+            _chunk([Part(text=" more")], usage=(10, 6, 3)),
+        ],
+        False,
+        _usage(10, 6, 3),
+    ),
+    # output on a later candidate, after a role-only first one
+    "output-on-later-candidate": _FailedRequest(
+        [
+            GenerateContentResponse(
+                candidates=[
+                    Candidate(content=Content(role="model", parts=[]), index=0),
+                    Candidate(
+                        content=Content(role="model", parts=[Part(text="partial")]),
+                        index=1,
+                    ),
+                ]
+            )
+        ],
+        False,
+        None,
+        num_choices=2,
+    ),
+    # a request for several candidates is never resumed
+    "several-candidates": _FailedRequest(
+        [_chunk([Part(text="partial")], usage=(10, 2, 3))],
+        False,
+        _usage(10, 2, 3),
+        num_choices=2,
+    ),
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", list(_FAILED_REQUESTS))
+async def test_converted_error_is_a_rejection_only_before_output_or_usage(
+    case: str,
+) -> None:
+    """A converted error is a rejection when its request delivered nothing.
+
+    Once it delivered output or usage, it is not, and it carries the last
+    usage the stream reported.
+    """
+    failed = _FAILED_REQUESTS[case]
+    mock_client = _create_mock_google_client(AsyncMock(side_effect=_too_long_error()))
+    mock_client.aio.models.generate_content_stream = AsyncMock(
+        side_effect=_too_long_error()
+        if failed.chunks is None
+        else [_failing_leg(failed.chunks)]
+    )
+
+    output, model_call = await _generate_with_client(
+        mock_client,
+        model_args=dict(streaming=failed.streamed),
+        config=GenerateConfig(num_choices=failed.num_choices),
+    )
+
+    assert output.stop_reason == "model_length"
+    assert model_call.error is True
+    assert output._rejection is failed.rejection
+    assert output.usage == failed.usage
+    assert output.input_context_tokens == usage_input_tokens(failed.usage)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+async def test_converted_error_after_unmetered_output_is_not_a_rejection(
+    streaming: bool,
+) -> None:
+    """An earlier request's output without usage makes the call no rejection."""
+    malformed = GenerateContentResponse(
+        candidates=[
+            Candidate(
+                content=Content(role="model", parts=[]),
+                finish_reason=FinishReason.MALFORMED_FUNCTION_CALL,
+                index=0,
+            )
+        ]
+    )
+    mock = AsyncMock(
+        side_effect=[
+            _leg_chunks([malformed]) if streaming else malformed,
+            _too_long_error(),
+        ]
+    )
+    mock_client = _create_mock_google_client(mock)
+    if streaming:
+        mock_client.aio.models.generate_content_stream = mock
+
+    output, _ = await _generate_with_client(
+        mock_client, tools=[_create_test_tool()], model_args=dict(streaming=streaming)
+    )
+
+    assert mock.call_count == 2
+    assert output.stop_reason == "model_length"
+    assert not output._rejection
+    assert output.usage is None
+
+
+@pytest.mark.anyio
+async def test_converted_error_carries_every_request_of_the_call() -> None:
+    """A converted error carries the usage of every request of the call.
+
+    That is every attempt of the malformed-function-call loop, the failed
+    attempt's completed legs and the failing leg's own streamed usage. The
+    input size stays the first request's.
+    """
+    mock_stream = AsyncMock(
+        side_effect=[
+            _leg_chunks(
+                [_chunk([], FinishReason.MALFORMED_FUNCTION_CALL, usage=(10, 2, 0))]
+            ),
+            _leg_chunks([_leg([_thought("a")], FinishReason.CONTINUATION, b"t1")]),
+            _failing_leg([_chunk([Part(text="b")], usage=(30, 6, 0))]),
+        ]
+    )
+    mock_client = _create_mock_google_client(AsyncMock())
+    mock_client.aio.models.generate_content_stream = mock_stream
+
+    output, _ = await _generate_with_client(
+        mock_client,
+        tools=[_create_test_tool()],
+        model_args=dict(streaming=True),
+    )
+
+    assert mock_stream.call_count == 3
+    assert output.stop_reason == "model_length"
+    assert not output._rejection
+    assert output.usage is not None
+    # each request's prompt less its 1 cached token
+    assert output.usage.input_tokens == 9 + 9 + 29
+    assert output.usage.output_tokens == 2 + 5 + 6
+    assert output.input_context_tokens == 10
+
+
+@pytest.mark.anyio
+async def test_converted_error_after_trimmed_output_is_not_a_rejection() -> None:
+    """Output a cut-off request trimmed away still makes the call no rejection.
+
+    The first request's checkpoint covers no part, so its kept response has
+    no output, but the text after the checkpoint was received.
+    """
+    mock_stream = AsyncMock(
+        side_effect=[
+            _leg_chunks([_chunk([], token=b"t1"), _chunk([Part(text="lost")])]),
+            _failing_leg([]),
+        ]
+    )
+    mock_client = _create_mock_google_client(AsyncMock())
+    mock_client.aio.models.generate_content_stream = mock_stream
+
+    output, _ = await _generate_with_client(
+        mock_client, model_args=dict(streaming=True)
+    )
+
+    tokens = [c.kwargs["config"].continuation_token for c in mock_stream.call_args_list]
+    assert tokens == [None, b"t1"]
+    assert output.stop_reason == "model_length"
+    assert not output._rejection
+    assert output.usage is None
+
+
+@pytest.mark.anyio
+async def test_converted_error_after_unmeasured_head_leaves_input_size_unset() -> None:
+    """A first request cut off before it reported usage gives no input size.
+
+    The model layer then derives it from the summed usage, as for a chain
+    that succeeds.
+    """
+    mock_stream = AsyncMock(
+        side_effect=[
+            _leg_chunks([_chunk([Part(text="kept")], token=b"t1")]),
+            _failing_leg([_chunk([Part(text=" more")], usage=(20, 1, 0))]),
+        ]
+    )
+    mock_client = _create_mock_google_client(AsyncMock())
+    mock_client.aio.models.generate_content_stream = mock_stream
+
+    output, _ = await _generate_with_client(
+        mock_client, model_args=dict(streaming=True)
+    )
+
+    assert mock_stream.call_count == 2
+    assert output.stop_reason == "model_length"
+    assert not output._rejection
+    assert output.usage is not None
+    assert output.usage.input_tokens == 19
+    assert output.input_context_tokens is None
 
 
 def _capture_model_calls(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
@@ -3389,7 +3833,7 @@ def test_google_batch_with_thinking_model():
                 dataset=[Sample(input="What is 2+2?", target="4")],
                 scorer=includes(),
             ),
-            model="google/gemini-2.5-flash",
+            model="google/gemini-3.5-flash-lite",
             batch=BatchConfig(size=1, send_delay=0, tick=0.1),
             fail_on_error=True,
         )
@@ -3720,6 +4164,96 @@ def test_should_retry_unrelated_error_not_retried():
     assert not decision.retry
 
 
+@skip_if_trio
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streamed", "streamed"])
+async def test_dropped_connection_is_retried_by_inspect(
+    streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A connection closed before any response is retried by Inspect and reported.
+
+    google-genai's aiohttp transport (asyncio only) would otherwise retry it
+    itself, after a sleep, with no retry reported.
+    """
+    import inspect_ai.model._model as model_module
+    from inspect_ai.model import get_model
+
+    response = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": "hello"}]},
+                "finishReason": "STOP",
+                "index": 0,
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 5,
+            "candidatesTokenCount": 1,
+            "totalTokenCount": 6,
+        },
+    }
+    if streaming:
+        body = b"data: " + json.dumps(response).encode() + b"\r\n\r\n"
+        content_type = "text/event-stream"
+    else:
+        body = json.dumps(response).encode()
+        content_type = "application/json"
+    paths: list[str] = []
+
+    async def handle(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+            length = 0
+            for line in head.split("\r\n")[1:]:
+                name, _, value = line.partition(":")
+                if name.strip().lower() == "content-length":
+                    length = int(value)
+            await reader.readexactly(length)
+            paths.append(head.split(" ", 2)[1].split("?")[0])
+            # the first request's connection is closed with no response
+            if len(paths) > 1:
+                writer.write(
+                    (
+                        f"HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\n"
+                        f"content-length: {len(body)}\r\nconnection: close\r\n\r\n"
+                    ).encode()
+                    + body
+                )
+                await writer.drain()
+        finally:
+            writer.close()
+
+    retries: list[str] = []
+
+    def record_retry(kind: str = "transient", *args: Any, **kwargs: Any) -> None:
+        retries.append(kind)
+
+    monkeypatch.setattr(model_module, "report_http_retry", record_retry)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        model = get_model(
+            "google/gemini-2.5-flash",
+            base_url=f"http://127.0.0.1:{port}",
+            api_key="test-key",
+            config=GenerateConfig(max_retries=2, timeout=30),
+            memoize=False,
+            streaming=streaming,
+        )
+        output = await model.generate("Say hello.")
+
+    method = "streamGenerateContent" if streaming else "generateContent"
+    assert paths == [f"/v1beta/models/gemini-2.5-flash:{method}"] * 2
+    assert retries == ["transient"]
+    assert output.completion == "hello"
+
+
 def test_usage_metadata_folds_thoughts_into_output_tokens():
     from google.genai.types import GenerateContentResponseUsageMetadata
 
@@ -3759,8 +4293,60 @@ def test_usage_metadata_without_thoughts():
     )
 
     assert usage is not None
+    assert usage.input_tokens == 10
     assert usage.output_tokens == 5
     assert usage.reasoning_tokens == 0
+
+
+def test_usage_metadata_includes_tool_use_prompt_tokens_in_input():
+    from google.genai.types import GenerateContentResponseUsageMetadata
+
+    from inspect_ai.model._providers.google import usage_metadata_to_model_usage
+
+    usage = usage_metadata_to_model_usage(
+        GenerateContentResponseUsageMetadata(
+            prompt_token_count=1000,
+            tool_use_prompt_token_count=4000,
+            candidates_token_count=200,
+            thoughts_token_count=300,
+            total_token_count=5500,
+        )
+    )
+
+    assert usage is not None
+    assert usage.input_tokens == 5000
+    assert usage.input_tokens_cache_read is None
+    assert usage.output_tokens == 500
+    assert usage.total_tokens == 5500
+    assert usage.input_tokens + usage.output_tokens == usage.total_tokens
+
+
+def test_usage_metadata_tool_use_prompt_tokens_with_cache():
+    from google.genai.types import GenerateContentResponseUsageMetadata
+
+    from inspect_ai.model._providers.google import usage_metadata_to_model_usage
+
+    usage = usage_metadata_to_model_usage(
+        GenerateContentResponseUsageMetadata(
+            prompt_token_count=1000,
+            cached_content_token_count=600,
+            tool_use_prompt_token_count=4000,
+            candidates_token_count=200,
+            thoughts_token_count=300,
+            total_token_count=5500,
+        )
+    )
+
+    assert usage is not None
+    # cached tokens are part of prompt_token_count only, so they come out
+    # of input_tokens once and tool-use tokens are added in full
+    assert usage.input_tokens == 4400
+    assert usage.input_tokens_cache_read == 600
+    assert usage.output_tokens == 500
+    assert (
+        usage.input_tokens + (usage.input_tokens_cache_read or 0) + usage.output_tokens
+        == usage.total_tokens
+    )
 
 
 # ---- OAuth / ADC credentials for the Gemini Developer API ----
@@ -4630,3 +5216,42 @@ def test_google_api_version_vertex_uses_sdk_default(
     )
     assert api.is_vertex()
     assert _sdk_api_version(api) == "v1beta1"
+
+
+@pytest.mark.parametrize("kept", ["both", "last"])
+async def test_calls_sharing_an_id_replay_in_order_without_signatures(
+    kept: str,
+) -> None:
+    candidate = Candidate(
+        content=Content(
+            role="model",
+            parts=[
+                Part(
+                    function_call=FunctionCall(
+                        id="shared", name="read_file", args={"path": "old.txt"}
+                    ),
+                    thought_signature=b"old-signature",
+                ),
+                Part(
+                    function_call=FunctionCall(
+                        id="shared", name="read_file", args={"path": "new.txt"}
+                    )
+                ),
+            ],
+        ),
+        finish_reason=FinishReason.STOP,
+    )
+    message = completion_choice_from_candidate("test-model", candidate).message
+    if kept == "last":
+        # a filter keeping one of the calls leaves both anchors naming its id
+        message.tool_calls = (message.tool_calls or [])[-1:]
+
+    replayed = await content(MagicMock(), message)
+
+    calls = [
+        (part.function_call.args, part.thought_signature)
+        for part in replayed.parts or []
+        if part.function_call is not None
+    ]
+    paths = ["old.txt", "new.txt"] if kept == "both" else ["new.txt"]
+    assert calls == [({"path": path}, None) for path in paths]

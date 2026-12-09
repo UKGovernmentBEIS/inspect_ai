@@ -213,18 +213,20 @@ def _read_samples_df(
 
         # recombine df
         df = pd.concat(
-            _reconcile_string_columns(cast(list[pd.DataFrame], df_results)),
+            _reconcile_null_columns(
+                _reconcile_string_columns(cast(list[pd.DataFrame], df_results))
+            ),
             ignore_index=True,
         )
-        subset = f"{detail.name}_id" if detail else SAMPLE_ID
+        subset = [SAMPLE_ID, f"{detail.name}_id"] if detail else SAMPLE_ID
         try:
-            df.drop_duplicates(subset=subset, ignore_index=True, inplace=True)
+            df = df.drop_duplicates(subset=subset, ignore_index=True)
         except Exception as e:
             # Check if it's specifically the pyarrow offset overflow error
             if "offset overflow" in str(e):
                 # Convert to large_string and retry
                 df = _convert_to_large_string(df)
-                df.drop_duplicates(subset=subset, ignore_index=True, inplace=True)
+                df = df.drop_duplicates(subset=subset, ignore_index=True)
             else:
                 raise
 
@@ -437,17 +439,26 @@ def _read_samples_df_serial(
 
     # normalize records and produce samples table
     samples_table = records_to_pandas(sample_records)
-    samples_table.drop_duplicates(
-        "sample_id", keep="first", inplace=True, ignore_index=True
+    samples_table = samples_table.drop_duplicates(
+        "sample_id", keep="first", ignore_index=True
     )
 
     # if we have detail records then join them into the samples table
+    has_samples = len(samples_table) > 0
     if detail is not None:
-        details_table = records_to_pandas(detail_records)
-        details_table.drop_duplicates(
-            f"{detail.name}_id", keep="first", inplace=True, ignore_index=True
+        if detail_records or not has_samples:
+            details_table = records_to_pandas(detail_records)
+        else:
+            # nothing matched the filter: no rows, with the columns asked for
+            details_table = _empty_details(
+                detail.name, columns_detail, samples_table[SAMPLE_ID].dtype
+            )
+        details_table = details_table.drop_duplicates(
+            [SAMPLE_ID, f"{detail.name}_id"],
+            keep="first",
+            ignore_index=True,
         )
-        if len(details_table) > 0:
+        if len(details_table.columns) > 0:
             samples_table = details_table.merge(
                 samples_table,
                 on=SAMPLE_ID,
@@ -456,7 +467,7 @@ def _read_samples_df_serial(
             )
 
     # join eval_records
-    if len(samples_table) > 0:
+    if has_samples:
         samples_table = samples_table.merge(
             evals_table, on=EVAL_ID, how="left", suffixes=(SAMPLE_SUFFIX, EVAL_SUFFIX)
         )
@@ -592,6 +603,48 @@ def reorder_samples_df_columns(
 
     # reorder the DataFrame
     return df[ordered_columns]
+
+
+def _empty_details(
+    name: str, columns: Sequence[Column], sample_id_dtype: Any
+) -> "pd.DataFrame":
+    # typed as records_to_pandas() types a column with no values
+    names = [f"{name}_id", *(c.name for c in columns if "*" not in c.name), "order"]
+    empty = records_to_pandas([dict.fromkeys(names)]).iloc[:0]
+    empty[SAMPLE_ID] = empty[f"{name}_id"].astype(sample_id_dtype)
+    return empty
+
+
+def _reconcile_null_columns(dfs: list["pd.DataFrame"]) -> list["pd.DataFrame"]:
+    """Give a column with no values in a frame the type it has in those with values.
+
+    Each parallel worker types its columns from its own log, and one whose column has no values types it as strings, which a concatenation would make an object column of. A serial read of the same logs takes the type from the values.
+    """
+    import pandas as pd
+
+    # where the frames with values differ, the concatenation resolves them
+    found: dict[str, set[Any]] = {}
+    for df in dfs:
+        for col in df.columns:
+            if df[col].notna().any():
+                found.setdefault(col, set()).add(df[col].dtype)
+    dtypes = {col: types.pop() for col, types in found.items() if len(types) == 1}
+
+    reconciled: list[pd.DataFrame] = []
+    for df in dfs:
+        mismatched = [
+            col
+            for col in df.columns
+            if col in dtypes and df[col].dtype != dtypes[col] and df[col].isna().all()
+        ]
+        if mismatched:
+            df = df.copy()
+            for col in mismatched:
+                df[col] = pd.Series(
+                    [pd.NA] * len(df), index=df.index, dtype=dtypes[col]
+                )
+        reconciled.append(df)
+    return reconciled
 
 
 def _reconcile_string_columns(dfs: list["pd.DataFrame"]) -> list["pd.DataFrame"]:

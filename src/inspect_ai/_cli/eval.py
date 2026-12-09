@@ -23,7 +23,7 @@ from inspect_ai._eval.handoff import (
     set_ctl_pointer_armed,
     set_launch_handoff_listener,
 )
-from inspect_ai._sentinel._config import sentinel_with_args
+from inspect_ai._sentinel._config import SentinelProxy, sentinel_with_args
 from inspect_ai._util.config import parse_cli_args, resolve_args
 from inspect_ai._util.constants import (
     ALL_LOG_LEVELS,
@@ -43,6 +43,7 @@ from inspect_ai._util.file import filesystem
 from inspect_ai._util.generate_config_args import (
     _parse_adaptive_connections_cli,
     config_from_locals,
+    parse_extra_headers,
 )
 from inspect_ai._util.samples import parse_sample_id, parse_samples_limit
 from inspect_ai.approval._policy import ApprovalPolicyConfig
@@ -74,6 +75,7 @@ from .util import (
     int_bool_or_str_retry_flag_callback,
     int_or_bool_flag_callback,
     parse_cli_config,
+    parse_model_role_bindings,
     parse_model_role_cli_args,
     parse_model_spec_cli_args,
     parse_sandbox,
@@ -146,7 +148,7 @@ MAX_RETRIES_HELP = (
 TIMEOUT_HELP = "Model API request timeout in seconds (defaults to no timeout)"
 ATTEMPT_TIMEOUT_HELP = "Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries)."
 STREAM_IDLE_TIMEOUT_HELP = "Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries). Setting it requests streaming; it has no effect on calls that do not stream."
-CACHE_HELP = "Policy for caching of model generations. Specify --cache to cache with 7 day expiration (7D). Specify an explicit duration (e.g. (e.g. 1h, 3d, 6M) to set the expiration explicitly (durations can be expressed as s, m, h, D, W, M, or Y). Alternatively, pass the file path to a YAML or JSON config file with a full `CachePolicy` configuration."
+CACHE_HELP = "Policy for caching of model generations. Specify --cache to cache with 7 day expiration (7D). Specify a duration (e.g. 1h, 3D, 6M) to set the expiration. Supported units are s, m, h, D, W, M, and Y. Alternatively, pass the path to a YAML or JSON file containing a `CachePolicy` configuration."
 BATCH_HELP = "Batch requests together to reduce API calls when using a model that supports batching (by default, no batching). Specify --batch to batch with default configuration,  specify a batch size e.g. `--batch=1000` to configure batches of 1000 requests, or pass the file path to a YAML or JSON config file with batch configuration."
 CHECKPOINT_HELP = "Periodically checkpoint sample state so the eval can be resumed via `inspect eval retry`. Specify --checkpoint for the default (every 500k tokens), --checkpoint=token:N{k,m,b} / time:N{s,m,h,d} / turn:N / manual for a shorthand trigger, or pass a YAML/JSON file path for a full CheckpointConfig."
 INCOMPLETE_ACTION_HELP = "Disposition applied when recovering a crashed log, for samples that were in progress at crash: 'retry' (default) re-runs them; 'error' resolves them as operator terminations — if that leaves every expected sample final, the recovered log finalizes with status 'success' and is not re-run."
@@ -279,51 +281,72 @@ def scanner_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
     return wrapper
 
 
-def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
-    @click.option(
-        "--model",
-        type=str,
-        help="Model used to evaluate tasks.",
-        envvar="INSPECT_EVAL_MODEL",
-    )
-    @click.option(
-        "--model-base-url",
-        type=str,
-        help="Base URL for for model API",
-    )
-    @click.option(
-        "-M",
-        multiple=True,
-        type=str,
-        envvar="INSPECT_EVAL_MODEL_ARGS",
-        help="One or more native model arguments (e.g. -M arg=value)",
-    )
-    @click.option(
-        "--model-config",
-        type=str,
-        envvar="INSPECT_EVAL_MODEL_CONFIG",
-        help="YAML or JSON config file with model arguments.",
-    )
-    @click.option(
-        "--model-spec",
-        multiple=True,
-        type=str,
-        envvar="INSPECT_EVAL_MODEL_SPEC",
-        help='Model to evaluate along with its own generate config, model args, and base url, as inline YAML or JSON, e.g. --model-spec "{model: openai/gpt-6-luna, reasoning_effort: low}" (same fields as --model-role, plus base_url). Repeat the option to evaluate several models, each with its own options. Cannot be combined with --model, --model-base-url, --model-config, or -M.',
-    )
-    @click.option(
-        "--run-config",
-        type=str,
-        envvar="INSPECT_EVAL_RUN_CONFIG",
-        help="YAML or JSON file with full run configuration (task, model, model roles, generate config, solver, eval config). CLI flags override values from this file. Cannot be combined with --generate-config, --task-config, or --solver-config.",
-    )
+def model_options(
+    model_base_url_envvar: str | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., click.Context]]:
+    """`--model`, `--model-base-url`, `-M` and `--model-config`.
+
+    Args:
+        model_base_url_envvar: Environment variable that `--model-base-url`
+            names. `inspect eval` and `inspect eval-set` name none and read it
+            through click's automatic prefix.
+    """
+
+    def decorator(func: Callable[..., Any]) -> Callable[..., click.Context]:
+        @click.option(
+            "--model",
+            type=str,
+            help="Model used to evaluate tasks.",
+            envvar="INSPECT_EVAL_MODEL",
+        )
+        @click.option(
+            "--model-base-url",
+            type=str,
+            help="Base URL for for model API",
+            envvar=model_base_url_envvar,
+        )
+        @click.option(
+            "-M",
+            multiple=True,
+            type=str,
+            envvar="INSPECT_EVAL_MODEL_ARGS",
+            help="One or more native model arguments (e.g. -M arg=value)",
+        )
+        @click.option(
+            "--model-config",
+            type=str,
+            envvar="INSPECT_EVAL_MODEL_CONFIG",
+            help="YAML or JSON config file with model arguments.",
+        )
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> click.Context:
+            return cast(click.Context, func(*args, **kwargs))
+
+        return wrapper
+
+    return decorator
+
+
+def model_role_option(func: Callable[..., Any]) -> Callable[..., click.Context]:
+    """`--model-role`."""
+
     @click.option(
         "--model-role",
         multiple=True,
         type=str,
         envvar="INSPECT_EVAL_MODEL_ROLE",
-        help='Named model role with model name or YAML/JSON config, e.g. --model-role critic=openai/gpt-6-luna or --model-role grader="{model: mockllm/model, temperature: 0.5}". Bind multiple models to a role with a comma-separated list of names or a YAML/JSON list of configs, e.g. --model-role grader=openai/gpt-6-luna,google/gemini-2.0-flash',
+        help='Named model role with model name or YAML/JSON config, e.g. --model-role critic=openai/gpt-6-luna or --model-role grader="{model: mockllm/model, temperature: 0.5}". Bind multiple models to a role with a comma-separated list of names or a YAML/JSON list of configs, e.g. --model-role grader=openai/gpt-6-luna,google/gemini-3.6-flash',
     )
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> click.Context:
+        return cast(click.Context, func(*args, **kwargs))
+
+    return wrapper
+
+
+def task_args_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
+    """`-T` and `--task-config`."""
+
     @click.option(
         "-T",
         multiple=True,
@@ -337,6 +360,61 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         envvar="INSPECT_EVAL_TASK_CONFIG",
         help="YAML or JSON config file with task arguments.",
     )
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> click.Context:
+        return cast(click.Context, func(*args, **kwargs))
+
+    return wrapper
+
+
+def epochs_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
+    """`--epochs`, `--epochs-reducer` and `--no-epochs-reducer`."""
+
+    @click.option(
+        "--epochs",
+        type=int,
+        help=f"Number of times to repeat dataset (defaults to {DEFAULT_EPOCHS}) ",
+        envvar="INSPECT_EVAL_EPOCHS",
+    )
+    @click.option(
+        "--epochs-reducer",
+        type=str,
+        is_flag=False,
+        help="Method for reducing per-epoch sample scores into a single score. Built in reducers include 'mean', 'median', 'mode', 'max', and 'at_least_{n}'.",
+        envvar="INSPECT_EVAL_EPOCHS_REDUCER",
+    )
+    @click.option(
+        "--no-epochs-reducer",
+        type=bool,
+        is_flag=True,
+        default=False,
+        help="Do not reduce per-epoch sample scores.",
+        envvar="INSPECT_EVAL_NO_EPOCHS_REDUCER",
+    )
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> click.Context:
+        return cast(click.Context, func(*args, **kwargs))
+
+    return wrapper
+
+
+def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
+    @model_options()
+    @click.option(
+        "--model-spec",
+        multiple=True,
+        type=str,
+        envvar="INSPECT_EVAL_MODEL_SPEC",
+        help='Model to evaluate along with its own generate config, model args, and base url, as inline YAML or JSON, e.g. --model-spec "{model: openai/gpt-6-luna, reasoning_effort: low}" (same fields as --model-role, plus base_url). Repeat the option to evaluate several models, each with its own options. Cannot be combined with --model, --model-base-url, --model-config, or -M.',
+    )
+    @click.option(
+        "--run-config",
+        type=str,
+        envvar="INSPECT_EVAL_RUN_CONFIG",
+        help="YAML or JSON file with full run configuration (task, model, model roles, generate config, solver, eval config). CLI flags override values from this file. Cannot be combined with --generate-config, --task-config, or --solver-config.",
+    )
+    @model_role_option
+    @task_args_options
     @click.option(
         "--solver",
         type=str,
@@ -394,7 +472,6 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         "--sentinel",
         type=str,
         envvar="INSPECT_EVAL_SENTINEL",
-        hidden=True,
         help="Config file or registered protocol name of the monitors and protocols that watch the agent's steps (requires inspect_sentinel).",
     )
     @click.option(
@@ -403,8 +480,20 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         multiple=True,
         type=str,
         envvar="INSPECT_EVAL_SENTINEL_ARGS",
-        hidden=True,
         help="One or more arguments for the registered monitor or protocol named by --sentinel (e.g. --sentinel-arg key=value).",
+    )
+    @click.option(
+        "--sentinel-proxy",
+        type=click.Choice(["auto", "required", "off"]),
+        envvar="INSPECT_EVAL_SENTINEL_PROXY",
+        hidden=True,
+        help="Whether to look for a sentinel sidecar behind each model's proxy: off (the default) never looks, auto uses one it finds, and required fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed.",
+    )
+    @click.option(
+        "--tamper-evident-store",
+        type=str,
+        default=None,
+        help="URL of the tamper-evident store (s3://bucket/prefix). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental.",
     )
     @click.option(
         "--notification",
@@ -474,7 +563,8 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
             "clients (e.g. the `inspect acp` command). Bare flag enables a "
             "default AF_UNIX socket; pass an integer to bind a TCP loopback "
             "port (e.g. `--acp-server=4444`); pass `host:port` to bind on a "
-            "specific interface (e.g. `--acp-server=0.0.0.0:4444`); pass a "
+            "specific interface (e.g. `--acp-server=0.0.0.0:4444`; the server "
+            "has no authentication, so only do this on a trusted network); pass a "
             "filesystem path for a custom UNIX socket. When this flag is set, "
             "all human-in-the-loop interactions (`approver: human` and the "
             "`ask_user` tool) route exclusively through attached ACP clients; "
@@ -525,27 +615,7 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         help="Shuffle order of samples (pass a seed to make the order deterministic)",
         envvar=["INSPECT_EVAL_SAMPLE_SHUFFLE"],
     )
-    @click.option(
-        "--epochs",
-        type=int,
-        help=f"Number of times to repeat dataset (defaults to {DEFAULT_EPOCHS}) ",
-        envvar="INSPECT_EVAL_EPOCHS",
-    )
-    @click.option(
-        "--epochs-reducer",
-        type=str,
-        is_flag=False,
-        help="Method for reducing per-epoch sample scores into a single score. Built in reducers include 'mean', 'median', 'mode', 'max', and 'at_least_{n}'.",
-        envvar="INSPECT_EVAL_EPOCHS_REDUCER",
-    )
-    @click.option(
-        "--no-epochs-reducer",
-        type=bool,
-        is_flag=True,
-        default=False,
-        help="Do not reduce per-epoch sample scores.",
-        envvar="INSPECT_EVAL_NO_EPOCHS_REDUCER",
-    )
+    @epochs_options
     @click.option(
         "--max-connections",
         type=int,
@@ -1042,10 +1112,23 @@ def eval_command(ctx: click.Context, /, **params: Any) -> None:
         # unset. Common-options env vars (INSPECT_LOG_LEVEL, INSPECT_LOG_DIR,
         # ...) are never cleared — they describe how the run is
         # logged/displayed, not what is run.
+        run_params: dict[str, Any] = {}
         if params.get("run_config"):
             from click.core import ParameterSource
 
-            run_params = parse_run_config(params["run_config"])
+            run_params = parse_run_config(
+                params["run_config"],
+                cache_overridden=(
+                    params.get("cache") is not None
+                    and ctx.get_parameter_source("cache") == ParameterSource.COMMANDLINE
+                ),
+                model_role_overrides=(
+                    params["model_role"]
+                    if ctx.get_parameter_source("model_role")
+                    == ParameterSource.COMMANDLINE
+                    else ()
+                ),
+            )
 
             # Map Click parameter name -> the cli_params key it ultimately
             # produces in eval_exec. Most are identity; these are the
@@ -1076,7 +1159,7 @@ def eval_command(ctx: click.Context, /, **params: Any) -> None:
                 value = params.get(name)
                 params[name] = () if isinstance(value, tuple) else None
 
-        _eval_command_impl(**params)
+        _eval_command_impl(run_params=run_params, **params)
 
 
 @contextlib.contextmanager
@@ -1129,6 +1212,7 @@ def _json_prerequisite_errors_to_stderr(json_output: bool) -> Iterator[None]:
 
 
 def _eval_command_impl(
+    run_params: dict[str, Any],
     tasks: tuple[str, ...] | None,
     solver: str | None,
     model: str | None,
@@ -1162,6 +1246,8 @@ def _eval_command_impl(
     review: str | None,
     sentinel: str | None,
     sentinel_arg: tuple[str, ...] | None,
+    sentinel_proxy: SentinelProxy | None,
+    tamper_evident_store: str | None,
     notification: bool | str | None,
     sandbox: str | None,
     no_sandbox_cleanup: bool | None,
@@ -1276,6 +1362,7 @@ def _eval_command_impl(
         model_config=model_config,
         model_spec=model_spec,
         run_config=run_config,
+        run_params=run_params,
         model_role=model_role,
         t=t,
         task_config=task_config,
@@ -1301,6 +1388,8 @@ def _eval_command_impl(
         review=review,
         sentinel=sentinel,
         sentinel_arg=sentinel_arg,
+        sentinel_proxy=sentinel_proxy,
+        tamper_evident_store=tamper_evident_store,
         notification=notification,
         sandbox=sandbox,
         no_sandbox_cleanup=no_sandbox_cleanup,
@@ -1463,6 +1552,8 @@ def eval_set_command(
     review: str | None,
     sentinel: str | None,
     sentinel_arg: tuple[str, ...] | None,
+    sentinel_proxy: SentinelProxy | None,
+    tamper_evident_store: str | None,
     notification: bool | str | None,
     model: str | None,
     model_base_url: str | None,
@@ -1648,6 +1739,8 @@ def eval_set_command(
             review=review,
             sentinel=sentinel,
             sentinel_arg=sentinel_arg,
+            sentinel_proxy=sentinel_proxy,
+            tamper_evident_store=tamper_evident_store,
             notification=notification,
             sandbox=sandbox,
             no_sandbox_cleanup=no_sandbox_cleanup,
@@ -1839,10 +1932,54 @@ class RunConfigInput(BaseModel):
         return params
 
 
-def parse_run_config(config: str) -> dict[str, Any]:
+def _without_model_cache(model: Any) -> Any:
+    # Copy nested mappings so YAML aliases in other roles keep their policies.
+    if isinstance(model, dict) and isinstance(config := model.get("config"), dict):
+        return {
+            **model,
+            "config": {key: value for key, value in config.items() if key != "cache"},
+        }
+    return model
+
+
+def parse_run_config(
+    config: str,
+    *,
+    cache_overridden: bool = False,
+    model_role_overrides: tuple[str, ...] = (),
+) -> dict[str, Any]:
     from jsonschema import Draft7Validator
 
     config_dict = resolve_args(config)
+    generate_config = config_dict.get("generate_config")
+    # Match to_params(): a top-level cache value overrides the model's cache,
+    # including false, while null falls back to the model's policy.
+    if "model" in config_dict and (
+        cache_overridden
+        or (
+            isinstance(generate_config, dict)
+            and generate_config.get("cache") is not None
+        )
+    ):
+        config_dict["model"] = _without_model_cache(config_dict["model"])
+    if cache_overridden and isinstance(generate_config, dict):
+        config_dict["generate_config"] = {
+            key: value for key, value in generate_config.items() if key != "cache"
+        }
+
+    model_roles = config_dict.get("model_roles")
+    if model_role_overrides and isinstance(model_roles, dict):
+        roles = model_roles.copy()
+        overridden_roles = parse_model_role_bindings(model_role_overrides).keys()
+        for role in overridden_roles & roles.keys():
+            binding = roles[role]
+            roles[role] = (
+                [_without_model_cache(model) for model in binding]
+                if isinstance(binding, list)
+                else _without_model_cache(binding)
+            )
+        config_dict["model_roles"] = roles
+
     try:
         run_config = RunConfigInput.model_validate(config_dict)
     except ValidationError as ex:
@@ -1949,6 +2086,25 @@ def resolve_model_spec(
     return parse_model_spec_cli_args(model_spec)
 
 
+def parse_epochs_options(
+    epochs: int | None, epochs_reducer: str | None, no_epochs_reducer: bool | None
+) -> Epochs | None:
+    """The `Epochs` that `--epochs`, `--epochs-reducer` and `--no-epochs-reducer` give.
+
+    `None` without `--epochs`, so `--epochs-reducer` alone is ignored.
+    """
+    return (
+        Epochs(
+            epochs,
+            []
+            if no_epochs_reducer
+            else create_reducers(parse_comma_separated(epochs_reducer)),
+        )
+        if epochs
+        else None
+    )
+
+
 def eval_exec(
     tasks: tuple[str, ...] | None,
     solver: str | None,
@@ -1987,6 +2143,8 @@ def eval_exec(
     review: str | None,
     sentinel: str | None,
     sentinel_arg: tuple[str, ...] | None,
+    sentinel_proxy: SentinelProxy | None,
+    tamper_evident_store: str | None,
     notification: bool | str | None,
     sandbox: str | None,
     no_sandbox_cleanup: bool | None,
@@ -2041,6 +2199,7 @@ def eval_exec(
     embed_viewer: bool = False,
     log_dir_allow_dirty: bool | None = None,
     eval_set_id: str | None = None,
+    run_params: dict[str, Any] | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> bool:
     if run_config and is_eval_set:
@@ -2050,7 +2209,7 @@ def eval_exec(
     if run_config and solver_config:
         raise PrerequisiteError("--run-config cannot be used with --solver-config.")
 
-    run_params = parse_run_config(run_config) if run_config else {}
+    run_params = run_params or {}
 
     # parse task, solver, and model args
     task_args = parse_cli_config(t, task_config)
@@ -2112,16 +2271,7 @@ def eval_exec(
     eval_metadata = parse_cli_args(metadata)
 
     # resolve epochs
-    eval_epochs = (
-        Epochs(
-            epochs,
-            []
-            if no_epochs_reducer
-            else create_reducers(parse_comma_separated(epochs_reducer)),
-        )
-        if epochs
-        else None
-    )
+    eval_epochs = parse_epochs_options(epochs, epochs_reducer, no_epochs_reducer)
 
     # resolve range and sample id
     eval_limit = parse_samples_limit(limit)
@@ -2172,6 +2322,8 @@ def eval_exec(
             approval=approval,
             review=review,
             sentinel=eval_sentinel,
+            sentinel_proxy=sentinel_proxy,
+            tamper_evident_store=tamper_evident_store,
             notification=notification,
             sandbox=parse_sandbox(sandbox),
             sandbox_cleanup=sandbox_cleanup,
@@ -2584,7 +2736,8 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
         "Override the original eval's Agent Client Protocol server. "
         "Bare flag enables a default AF_UNIX socket; pass an integer "
         "to bind a TCP loopback port; pass `host:port` to bind on a "
-        "specific interface (e.g. `0.0.0.0:4444`); pass a filesystem "
+        "specific interface (e.g. `0.0.0.0:4444`; the server has no "
+        "authentication, so only do this on a trusted network); pass a filesystem "
         "path for a custom UNIX socket; pass `false` to disable. Omit "
         "to replay whatever transport the original log used."
     ),
@@ -2668,6 +2821,50 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
     help=INCOMPLETE_MAX_HELP,
     envvar="INSPECT_EVAL_INCOMPLETE_MAX",
 )
+@click.option(
+    "--model-cost-config",
+    type=str,
+    help="YAML or JSON file with model prices for cost tracking.",
+    envvar="INSPECT_EVAL_MODEL_COST_CONFIG",
+)
+@click.option(
+    "--sentinel-proxy",
+    type=click.Choice(["auto", "required", "off"]),
+    envvar="INSPECT_EVAL_SENTINEL_PROXY",
+    hidden=True,
+    help="Whether to look for a sentinel sidecar behind each model's proxy, as for eval. Defaults to what the log records.",
+)
+@click.option(
+    "--tamper-evident-store",
+    type=str,
+    default=None,
+    help="URL of the tamper-evident store (s3://bucket/prefix), as for eval. The log doesn't record it, so a retry is told again.",
+)
+# `-M`, `--extra-headers` and `--model-role` take credentials. A retry sends
+# them to the model endpoint recorded in the log, and a log can come from
+# someone else, so they are sent only when passed: none is read from the
+# environment. `allow_from_autoenv=False` turns off the variable names Click
+# derives from the root's `INSPECT` prefix.
+@click.option(
+    "-M",
+    multiple=True,
+    type=str,
+    allow_from_autoenv=False,
+    help="Values for model arguments the log has redacted (e.g. -M auth_token=value). Other arguments are not added or changed.",
+)
+@click.option(
+    "--extra-headers",
+    type=str,
+    allow_from_autoenv=False,
+    help="Values for request headers the log has redacted, as a JSON or YAML mapping. Other headers are not added or changed.",
+)
+@click.option(
+    "--model-role",
+    multiple=True,
+    type=str,
+    allow_from_autoenv=False,
+    help='Values for headers and model arguments the log has redacted in a model role, e.g. --model-role grader="{model: openai/gpt-6-luna, extra_headers: {X-Api-Key: value}}". Nothing else about the role is changed. Not supported for a role with more than one model.',
+)
 @scanner_options
 @common_options
 def eval_retry_command(
@@ -2707,6 +2904,12 @@ def eval_retry_command(
     checkpoint: str | None,
     incomplete_action: IncompleteAction,
     incomplete_max: float | None,
+    model_cost_config: str | None,
+    sentinel_proxy: SentinelProxy | None,
+    tamper_evident_store: str | None,
+    m: tuple[str, ...] | None,
+    extra_headers: str | None,
+    model_role: tuple[str, ...] | None,
     scanner: str | None,
     scanner_arg: tuple[str, ...] | None,
     scans: str | None,
@@ -2728,6 +2931,9 @@ def eval_retry_command(
     an `hf/` task the Hugging Face repo it names, whose `eval.yaml` chooses the
     dataset and the solver and scorer arguments) and uses the model endpoint,
     sandbox and other settings recorded in it. Only run it on logs you trust.
+
+    `-M`, `--extra-headers` and `--model-role` are not read from environment
+    variables.
 
     Monitor a running eval from another shell with `inspect ctl`
     (see `inspect ctl --help`).
@@ -2862,6 +3068,14 @@ def eval_retry_command(
                 checkpoint=parse_checkpoint(checkpoint),
                 incomplete_action=incomplete_action,
                 incomplete_max=incomplete_max,
+                model_cost_config=model_cost_config,
+                sentinel_proxy=sentinel_proxy,
+                tamper_evident_store=tamper_evident_store,
+                extra_headers=(
+                    parse_extra_headers(extra_headers) if extra_headers else None
+                ),
+                model_args=parse_cli_config(m, None),
+                model_roles=parse_model_role_cli_args(model_role),
             )
 
         if json_output:

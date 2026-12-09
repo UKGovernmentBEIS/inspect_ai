@@ -14,19 +14,23 @@ import json
 import logging
 import os
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
+import anyio
 import pytest
 from pydantic import JsonValue
+from test_helpers.checkpoint import RecordingCheckpointer
 from test_helpers.transcript import FakeTranscriptHistoryProvider, make_model_event
 
 from inspect_ai._util.content import ContentImage, ContentText
+from inspect_ai.agent import AgentState
+from inspect_ai.agent._bridge.types import AgentBridge
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.event._event import Event
 from inspect_ai.event._info import InfoEvent
@@ -45,7 +49,7 @@ from inspect_ai.model._chat_message import (
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelOutput
-from inspect_ai.util import current_checkpointer
+from inspect_ai.util import Limit, current_checkpointer
 from inspect_ai.util._checkpoint import (
     Manual,
     TimeInterval,
@@ -104,7 +108,7 @@ def _fake_summary(checkpoint_id: int) -> ResticBackupSummary:
         backup_start="2026-01-01T00:00:00Z",  # type: ignore[arg-type]
         backup_end="2026-01-01T00:00:00Z",  # type: ignore[arg-type]
         total_duration=0.0,
-        snapshot_id=f"fake-snap-{checkpoint_id:05d}",
+        snapshot_id=f"{checkpoint_id:064x}",
     )
 
 
@@ -427,7 +431,7 @@ async def test_fire_emits_checkpoint_event(dirs: _Dirs) -> None:
     # Flattened checkpoint fields carry full per-repo info; with no real
     # restic the stub values from `_CountingCheckpointer._backup_host`
     # round-trip.
-    assert first.host.snapshot_id.startswith("fake-snap-")
+    assert first.host.snapshot_id == f"{1:064x}"
 
 
 async def test_fire_includes_events_emitted_before_checkpointer_construction(
@@ -715,6 +719,129 @@ def test_wrap_prior_run_reparents_existing_wraps_across_resumes() -> None:
     assert first_child.id == "checkpoint-2"
     assert first_child.parent_id == new_wrap.id
     _assert_spans_balanced(wrapped)
+
+
+def test_wrap_prior_run_reparents_only_references_outside_the_wrap() -> None:
+    """Pins the full output for nested, non-interleaved checkpoint spans.
+
+    Scaffolding before the first checkpoint span is dropped. Checkpoint spans
+    and events whose span began before the slice (or that carry no span) are
+    moved under the new wrap. Nested spans and the events inside them keep
+    their ids, as does a late event naming a span that already ended.
+    """
+    from inspect_ai.util._checkpoint.hydrate import _wrap_prior_run
+
+    def ckpt_event(checkpoint_id: int) -> CheckpointEvent:
+        return CheckpointEvent.from_details(_make_checkpoint(checkpoint_id)).model_copy(
+            update={"span_id": "agent0"}
+        )
+
+    ckpt_1, no_span, ckpt_2 = ckpt_event(1), InfoEvent(data="no span"), ckpt_event(2)
+    restored_events: list[Event] = [
+        SpanBeginEvent(id="agent0", name="react", type="agent"),
+        InfoEvent(data="setup", span_id="agent0"),
+        SpanBeginEvent(
+            id="checkpoint-1",
+            name="checkpoint 1",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        InfoEvent(data="work 1", span_id="checkpoint-1"),
+        SpanBeginEvent(id="tool-1", name="bash", type="tool", parent_id="checkpoint-1"),
+        SpanBeginEvent(id="inner-1", name="inner", parent_id="tool-1"),
+        InfoEvent(data="inner work", span_id="inner-1"),
+        SpanEndEvent(id="inner-1"),
+        InfoEvent(data="tool work", span_id="tool-1"),
+        SpanEndEvent(id="tool-1"),
+        SpanEndEvent(id="checkpoint-1"),
+        InfoEvent(data="late approval", span_id="tool-1"),
+        ckpt_1,
+        no_span,
+        SpanBeginEvent(
+            id="checkpoint-2",
+            name="checkpoint 2",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        InfoEvent(data="work 2", span_id="checkpoint-2"),
+        SpanEndEvent(id="checkpoint-2"),
+        ckpt_2,
+    ]
+
+    wrapped = _wrap_prior_run(restored_events, parent_span_id="current")
+
+    wrap, *inside, wrap_end = wrapped
+    assert isinstance(wrap, SpanBeginEvent)
+    assert (wrap.type, wrap.name, wrap.parent_id) == (
+        "prior_run",
+        "checkpoint restore 1",
+        "current",
+    )
+    assert isinstance(wrap_end, SpanEndEvent) and wrap_end.id == wrap.id
+
+    moved_to_wrap = (ckpt_1, no_span, ckpt_2)
+    expected = [
+        e.model_copy(update={"parent_id": wrap.id})
+        if isinstance(e, SpanBeginEvent) and e.type == "checkpoint"
+        else e.model_copy(update={"span_id": wrap.id})
+        if any(e is m for m in moved_to_wrap)
+        else e
+        for e in restored_events[2:]
+    ]
+    assert [e.model_dump() for e in inside] == [e.model_dump() for e in expected]
+
+
+def test_wrap_prior_run_reparents_checkpoint_spans_rotated_inside_a_tool() -> None:
+    """A checkpoint fired inside a tool rotates spans while the tool span is open.
+
+    ``checkpoint 2`` begins before ``tool-1`` ends, so the span events
+    interleave. Its stale parent (the prior attempt's agent span, which is
+    sliced away) must still be rewritten to the wrap.
+    """
+    from inspect_ai.util._checkpoint.hydrate import _wrap_prior_run
+
+    restored_events: list[Event] = [
+        SpanBeginEvent(id="agent0", name="react", type="agent"),
+        SpanBeginEvent(
+            id="checkpoint-1",
+            name="checkpoint 1",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        SpanBeginEvent(
+            id="tool-1", name="save_point", type="tool", parent_id="checkpoint-1"
+        ),
+        SpanEndEvent(id="checkpoint-1"),
+        SpanBeginEvent(
+            id="checkpoint-2",
+            name="checkpoint 2",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        SpanEndEvent(id="tool-1"),
+        SpanBeginEvent(
+            id="tool-2", name="save_point", type="tool", parent_id="checkpoint-2"
+        ),
+        SpanEndEvent(id="checkpoint-2"),
+    ]
+
+    wrapped = _wrap_prior_run(restored_events, parent_span_id="current")
+
+    wrap = next(
+        e for e in wrapped if isinstance(e, SpanBeginEvent) and e.type == "prior_run"
+    )
+    checkpoint_parents = {
+        e.id: e.parent_id
+        for e in wrapped
+        if isinstance(e, SpanBeginEvent) and e.type == "checkpoint"
+    }
+    assert checkpoint_parents == {"checkpoint-1": wrap.id, "checkpoint-2": wrap.id}
+    tool_parents = {
+        e.id: e.parent_id
+        for e in wrapped
+        if isinstance(e, SpanBeginEvent) and e.type == "tool"
+    }
+    assert tool_parents == {"tool-1": "checkpoint-1", "tool-2": "checkpoint-2"}
 
 
 def test_validate_resume_state_accepts_wrapped_checkpoint_shape(tmp_path: Path) -> None:
@@ -1526,7 +1653,7 @@ async def test_write_host_context_condenses_and_round_trips(tmp_path: Path) -> N
         resume_checkpoint=None,
     )
     for event in events:
-        cp._track_transcript_event(event)
+        cp._track_transcript_event(event, {})
     await cp._write_host_context(str(work), Store())
 
     assert (work / "events.json").is_file()
@@ -1863,40 +1990,105 @@ async def test_resume_for_scoring_over_limit_does_not_raise(tmp_path: Path) -> N
         setup.close()
 
 
-async def test_resume_over_limit_raises(tmp_path: Path) -> None:
-    """Normal resume calls check() after restore and raises when already over limit."""
+def _resume_over_limit(
+    tmp_path: Path, on_resume: AsyncMock, kind: Literal["token", "time"] = "token"
+) -> tuple[_CheckpointerSetup, HydrationResult, Limit]:
+    """A normal resume whose checkpoint restores more than the returned limit allows."""
     from inspect_ai.model._model_output import ModelUsage
-    from inspect_ai.util._limit import (
-        LimitExceededError,
-        record_model_usage,
-        token_limit,
-    )
+    from inspect_ai.util._checkpoint.sample_runtime import dump_sample_runtime
+    from inspect_ai.util._limit import record_model_usage, time_limit, token_limit
 
-    with token_limit(10):
-        record_model_usage(ModelUsage(total_tokens=11))
-        from inspect_ai.util._checkpoint.sample_runtime import dump_sample_runtime
-
-        payload = dump_sample_runtime()
+    payload: JsonValue
+    limit: Limit
+    if kind == "token":
+        with token_limit(10):
+            record_model_usage(ModelUsage(total_tokens=11))
+            payload = dump_sample_runtime()
+        limit = token_limit(10)
+    else:
+        payload = {"time_elapsed": 45.0}
+        limit = time_limit(30)
 
     hydration = _fake_hydration(str(tmp_path / "ckpts"), str(tmp_path / "work"))
     hydration.host.sample_runtime = payload
     setup = _CheckpointerSetup(
-        config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
+        config=ResolvedCheckpointConfig(
+            trigger=TurnInterval(every=1), on_resume=on_resume
+        ),
         log_location=str(tmp_path / "t.eval"),
         sample_id="s",
         epoch=0,
         resume_checkpoint=ResumeCheckpoint(attempt="resume"),
     )
+    return setup, hydration, limit
+
+
+@pytest.mark.parametrize("kind", ["token", "time"])
+async def test_resume_over_limit_is_a_scoring_resume_that_ends_on_the_limit(
+    tmp_path: Path, kind: Literal["token", "time"]
+) -> None:
+    """The agent is told to restore and return; the limit is raised as it leaves."""
+    from inspect_ai.event._sample_limit import SampleLimitEvent
+    from inspect_ai.util._limit import LimitExceededError
+
+    on_resume = AsyncMock(return_value=None)
+    setup, hydration, limit_scope = _resume_over_limit(tmp_path, on_resume, kind)
+    recorded = Transcript()
+    init_transcript(recorded)
     with (
-        token_limit(10),
+        limit_scope,
         patch(
             "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
             return_value=hydration,
         ),
-        pytest.raises(LimitExceededError) as exc_info,
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.sample_state",
+            return_value=MagicMock(),
+        ),
+    ):
+        cp = await setup.__aenter__()
+        assert cp.attempt == "resume_for_scoring"
+        # a spent deadline left armed would cancel the scope here
+        await anyio.sleep(0.05)
+        with pytest.raises(LimitExceededError) as exc_info:
+            await setup.__aexit__(None, None, None)
+        # raised once
+        await setup.__aexit__(None, None, None)
+    assert exc_info.value.type == kind
+    limit, resume = [
+        e for e in recorded.events if isinstance(e, (SampleLimitEvent, InfoEvent))
+    ]
+    assert isinstance(limit, SampleLimitEvent) and limit.type == kind
+    assert isinstance(resume, InfoEvent) and resume.source == "checkpoint"
+    assert resume.data == {
+        "event": "resume",
+        "attempt": "resume_for_scoring",
+        "report": None,
+    }
+    on_resume.assert_awaited_once_with(ANY, "resume_for_scoring")
+    setup.close()
+
+
+async def test_resume_over_limit_does_not_replace_the_agents_own_error(
+    tmp_path: Path,
+) -> None:
+    setup, hydration, limit_scope = _resume_over_limit(
+        tmp_path, AsyncMock(return_value=None)
+    )
+    init_transcript(Transcript())
+    with (
+        limit_scope,
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
+            return_value=hydration,
+        ),
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.sample_state",
+            return_value=MagicMock(),
+        ),
     ):
         await setup.__aenter__()
-    assert exc_info.value.type == "token"
+        await setup.__aexit__(RuntimeError, RuntimeError("agent failed"), None)
     setup.close()
 
 
@@ -2080,7 +2272,7 @@ async def test_write_host_context_accumulates_across_fires(tmp_path: Path) -> No
         store = Store()
         store.set("store_message", msg_sys)
         for event in fire1_events:
-            cp._track_transcript_event(event)
+            cp._track_transcript_event(event, {})
         await cp._write_host_context(str(work), store)
         store_json = json.loads((work / "store.json").read_text())
         agent_state = json.loads((work / "agent_state.json").read_text())
@@ -2098,7 +2290,7 @@ async def test_write_host_context_accumulates_across_fires(tmp_path: Path) -> No
         assert len(events_after_1) == 2
 
         for event in fire2_events:
-            cp._track_transcript_event(event)
+            cp._track_transcript_event(event, {})
         await cp._write_host_context(str(work), Store())
         pool_after_2 = json.loads((work / "events_data.json").read_text())["messages"]
         events_after_2 = json.loads((work / "events.json").read_text())
@@ -2263,7 +2455,7 @@ async def test_fire_retains_attachment_from_evicted_event(
         "inspect_ai.util._checkpoint.checkpointer_impl.transcript",
         return_value=transcript,
     ):
-        transcript._subscribe(cp._track_transcript_event)
+        transcript._subscribe_store(cp._track_transcript_event)
         transcript._event(evicted)
         transcript._event(InfoEvent(data="resident"))
 
@@ -2358,11 +2550,11 @@ async def test_checkpointer_setup_reconstruct_preserves_transcript_store(
     ):
         async with setup as first:
             assert isinstance(first, _EnteredCheckpointer)
-            first._track_transcript_event(InfoEvent(data="first"))
+            first._track_transcript_event(InfoEvent(data="first"), {})
 
         async with setup as second:
             assert isinstance(second, _EnteredCheckpointer)
-            second._track_transcript_event(InfoEvent(data="second"))
+            second._track_transcript_event(InfoEvent(data="second"), {})
             work = tmp_path / "snapshot"
             work.mkdir()
             await second._write_host_context(str(work), Store())
@@ -2385,14 +2577,17 @@ def _finalize_setup(
     tmp_path: Path,
     *,
     attempt: Literal["initial", "resume", "resume_for_scoring"] | None = None,
+    agent_state: dict[str, JsonValue] | None = None,
 ) -> Iterator[_CheckpointerSetup]:
     """Yield a patched `_CheckpointerSetup`.
 
     `hydrate` and `transcript` are stubbed (no real I/O). Pass `attempt`
-    to simulate a resumed session.
+    to simulate a resumed session, and `agent_state` for the tracked state
+    it restores.
     """
     fake_transcript = Transcript(bounded=False)
     hydration = _fake_hydration(str(tmp_path / "ckpts"), str(tmp_path / "work"))
+    hydration.host.agent_state = agent_state
     Path(hydration.sample_checkpoints_dir).mkdir(parents=True)
     Path(hydration.context_dir).mkdir(parents=True)
     resume = ResumeCheckpoint(attempt=attempt) if attempt is not None else None
@@ -2481,6 +2676,42 @@ async def test_finalize_idempotent_across_reentry(tmp_path: Path) -> None:
         fire.assert_awaited_once_with("agent_complete", final=True)
 
 
+async def test_final_checkpoint_of_a_resumed_bridge_without_a_generation_keeps_its_state(
+    tmp_path: Path,
+) -> None:
+    """A bridge resumed and finished before a generation writes the state it restored.
+
+    The final checkpoint holds the restored main thread and output, matching
+    the tracking state it also holds, while the scaffold starts from its
+    initial prompt.
+    """
+    task = ChatMessageUser(content="Main task.")
+    answer = ChatMessageAssistant(content="Unique main answer.")
+    recording = RecordingCheckpointer()
+    bridge = AgentBridge(AgentState(messages=[task]), checkpointer=recording)
+    await bridge._track_state([task], ModelOutput.from_message(answer), [])
+    written = tmp_path / "written"
+    written.mkdir()
+
+    async def write(cp: _EnteredCheckpointer, trigger: str, *, final: bool) -> None:
+        await cp._write_host_context(str(written), Store())
+
+    with _finalize_setup(
+        tmp_path, attempt="resume", agent_state=recording.snapshot()
+    ) as setup:
+        with patch.object(_EnteredCheckpointer, "_fire", write):
+            async with setup as cp:
+                resumed = AgentBridge(AgentState(messages=[task]), checkpointer=cp)
+                assert [m.id for m in resumed.state.messages] == [task.id]
+
+    agent_state = json.loads((written / "agent_state.json").read_text())
+    assert [m["id"] for m in agent_state["bridge_messages"]] == [task.id, answer.id]
+    output = ModelOutput.model_validate(agent_state["bridge_output"])
+    assert output.message.id == answer.id
+    assert output.completion == answer.text
+    assert agent_state["bridge_placement"]["tracking"] is not None
+
+
 async def test_resume_ignores_transcript_store_restored_into_context_dir(
     tmp_path: Path,
 ) -> None:
@@ -2515,7 +2746,7 @@ async def test_resume_ignores_transcript_store_restored_into_context_dir(
     ):
         cp = await setup.__aenter__()
         assert isinstance(cp, _EnteredCheckpointer)
-        cp._track_transcript_event(InfoEvent(data="new"))
+        cp._track_transcript_event(InfoEvent(data="new"), {})
         snapshot = tmp_path / "snapshot"
         snapshot.mkdir()
         await cp._write_host_context(str(snapshot), Store())
@@ -2561,10 +2792,12 @@ def test_resume_seed_skips_restored_resident_events(
 def test_checkpointer_tracks_event_emitted_during_history_export(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    callbacks: list[Callable[[Event], None]] = []
+    callbacks: list[Callable[[Event, Mapping[str, str]], None]] = []
     emitted = InfoEvent(uuid="during-seed", data="during-seed")
 
-    def subscribe(callback: Callable[[Event], None]) -> Callable[[], None]:
+    def subscribe(
+        callback: Callable[[Event, Mapping[str, str]], None],
+    ) -> Callable[[], None]:
         callbacks.append(callback)
         return lambda: callbacks.remove(callback)
 
@@ -2573,7 +2806,7 @@ def test_checkpointer_tracks_event_emitted_during_history_export(
             self, transcript_store: TranscriptEventStore
         ) -> int:
             for callback in callbacks:
-                callback(emitted)
+                callback(emitted, {})
             return 0
 
     class History:
@@ -2589,7 +2822,9 @@ def test_checkpointer_tracks_event_emitted_during_history_export(
         def __init__(self, provider: Provider) -> None:
             self.history = History(provider)
 
-        def _subscribe(self, callback: Callable[[Event], None]) -> Callable[[], None]:
+        def _subscribe_store(
+            self, callback: Callable[[Event, Mapping[str, str]], None]
+        ) -> Callable[[], None]:
             return subscribe(callback)
 
     provider = Provider()
@@ -2627,7 +2862,7 @@ async def test_resume_seed_preserves_message_pool_positions(tmp_path: Path) -> N
         hydration=_fake_hydration(str(tmp_path / "ckpts"), str(tmp_path / "state1")),
         resume_checkpoint=None,
     )
-    first_cp._track_transcript_event(make_model_event([msg_sys, msg_u1, msg_a1]))
+    first_cp._track_transcript_event(make_model_event([msg_sys, msg_u1, msg_a1]), {})
     await first_cp._write_host_context(str(first_work), Store())
 
     from inspect_ai.util._checkpoint._layout import host_context
@@ -2647,7 +2882,7 @@ async def test_resume_seed_preserves_message_pool_positions(tmp_path: Path) -> N
 
     resumed_work = tmp_path / "resumed"
     resumed_work.mkdir()
-    resumed_cp._track_transcript_event(make_model_event([msg_u2]))
+    resumed_cp._track_transcript_event(make_model_event([msg_u2]), {})
     await resumed_cp._write_host_context(str(resumed_work), Store())
 
     resumed_data = json.loads((resumed_work / "events_data.json").read_text())
@@ -2684,7 +2919,7 @@ async def test_materialize_pooled_model_event_expands_seed_payload(
         hydration=_fake_hydration(str(tmp_path / "ckpts"), str(tmp_path / "state")),
         resume_checkpoint=None,
     )
-    cp._track_transcript_event(restored)
+    cp._track_transcript_event(restored, {})
     await cp._write_host_context(str(work), Store())
     cp.close()
 
@@ -2769,7 +3004,7 @@ async def test_resume_delivers_restored_events_with_attachments_resolved(
     ]
     writer = _make_cp()
     for event in first_attempt:
-        writer._track_transcript_event(event)
+        writer._track_transcript_event(event, {})
     await writer._write_host_context(str(context_dir), Store())
     writer.close()
     _write_checkpoint_files(sample_root, 1)
@@ -2849,6 +3084,236 @@ async def test_resume_delivers_restored_events_with_attachments_resolved(
     assert "attachment://" not in next_json
     for content in (prompt, answer, command, image, tool_image):
         assert content in next_json
+
+
+async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
+    """Text that names one of the sample's attachments reads back as written after a resume.
+
+    The checkpoint transcript store takes the run's events as the transcript
+    gives them to subscribers that keep their own attachment store. The
+    resume restores them, and the finished sample, the sample buffer and the
+    next checkpoint keep the literal, while the pooled system prompt still
+    resolves.
+    """
+    from types import SimpleNamespace
+
+    from inspect_ai._util.hash import mm3_hash
+    from inspect_ai.event._pool import materialize_pooled_events
+    from inspect_ai.log._condense import (
+        ATTACHMENT_PROTOCOL,
+        condense_sample,
+        mark_attachments_resolved,
+        resolve_events_attachments,
+        resolve_sample_attachments,
+    )
+    from inspect_ai.log._log import EvalSample, EvalSampleSummary
+    from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
+    from inspect_ai.log._recorders.types import SampleEvent
+    from inspect_ai.log._recover._reconstruct import reconstruct_events
+    from inspect_ai.log._transcript import _transcript
+    from inspect_ai.model._model import get_model
+    from inspect_ai.util._checkpoint._layout import host_context
+    from inspect_ai.util._checkpoint.hydrate import _load_host_state, _push_host_state
+
+    prompt = "You are a careful assistant who answers in full. " * 4
+    literal = f"{ATTACHMENT_PROTOCOL}{mm3_hash(prompt)}"
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[ModelOutput.from_content("mockllm/model", literal)],
+        memoize=False,
+    )
+
+    def assert_literals(events: list[Event]) -> None:
+        [event] = [e for e in events if isinstance(e, ModelEvent)]
+        assert [message.text for message in event.input] == [prompt, literal]
+        assert event.output.message.text == literal
+        assert event.call is not None
+        request_messages = event.call.request["messages"]
+        assert isinstance(request_messages, list)
+        assert [
+            message["content"]
+            for message in request_messages
+            if isinstance(message, dict)
+        ] == [prompt, literal]
+        assert event.call.response == {"content": literal}
+
+    # the first attempt commits checkpoint 1 holding the model call
+    sample_root = tmp_path / "sample"
+    context_dir = sample_root / "context"
+    context_dir.mkdir(parents=True)
+    live = Transcript(log_model_api=True)
+    writer = _make_cp()
+    live._subscribe_store(writer._track_transcript_event)
+    token = _transcript.set(None)
+    try:
+        init_transcript(live)
+        live._event(
+            SpanBeginEvent(id="checkpoint-1", name="checkpoint 1", type="checkpoint")
+        )
+        await model.generate(
+            [ChatMessageSystem(content=prompt), ChatMessageUser(content=literal)]
+        )
+        live._event(SpanEndEvent(id="checkpoint-1"))
+    finally:
+        _transcript.reset(token)
+    await writer._write_host_context(str(context_dir), Store())
+    writer.close()
+    _write_checkpoint_files(sample_root, 1)
+
+    # the resume restores it into a transcript the sample buffer subscribes to
+    resumed = Transcript(log_model_api=True)
+    buffer = SampleBufferDatabase(str(tmp_path / "test.eval"), db_dir=tmp_path)
+    buffer.start_sample(EvalSampleSummary(id="s1", epoch=1, input="in", target="t"))
+    resumed._subscribe_store(
+        lambda e, attachments: buffer.log_events(
+            [SampleEvent(id="s1", epoch=1, event=e)], attachments
+        )
+    )
+    token = _transcript.set(None)
+    try:
+        init_transcript(resumed)
+        host = _load_host_state(str(context_dir), str(sample_root), 1, None)
+        with patch(
+            "inspect_ai.util._checkpoint.hydrate.sample_state",
+            return_value=SimpleNamespace(store=Store()),
+        ):
+            _push_host_state(host, str(sample_root), 1)
+
+        # the next checkpoint is seeded from the restored events
+        hydration = _fake_hydration(str(sample_root), str(tmp_path / "resumed-state"))
+        hydration.host = host
+        resumed_cp = _EnteredCheckpointer(
+            config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
+            hydration=hydration,
+            resume_checkpoint=ResumeCheckpoint(attempt="resume"),
+        )
+        snapshot = tmp_path / "snapshot"
+        snapshot.mkdir()
+        await resumed_cp._write_host_context(str(snapshot), Store())
+        resumed_cp.close()
+    finally:
+        _transcript.reset(token)
+
+    # the finished sample
+    sample = mark_attachments_resolved(
+        EvalSample(
+            id="s1",
+            epoch=1,
+            input="in",
+            target="t",
+            events=list(resumed.events),
+            attachments=dict(resumed.attachments),
+        ),
+        "core",
+    )
+    assert_literals(resolve_sample_attachments(condense_sample(sample), "full").events)
+
+    # the sample buffer
+    data = buffer.get_sample_data("s1", 1)
+    assert data is not None
+    buffered = {attachment.hash: attachment.content for attachment in data.attachments}
+    assert_literals(
+        resolve_events_attachments(reconstruct_events(data), buffered, "full")
+    )
+
+    # the next checkpoint
+    next_context = host_context.read(str(snapshot))
+    assert_literals(
+        resolve_events_attachments(
+            materialize_pooled_events(
+                next_context.condensed_events,
+                next_context.msg_pool,
+                next_context.call_pool,
+            ),
+            next_context.attachments,
+            "full",
+        )
+    )
+
+
+@pytest.mark.parametrize("source", ["resident", "buffer"])
+async def test_checkpoint_seed_keeps_literal_reference_text(
+    tmp_path: Path, source: Literal["resident", "buffer"]
+) -> None:
+    """Seeding the checkpoint transcript store keeps literals and genuine references.
+
+    The store is seeded from the transcript's resident events, or from the
+    sample buffer once a bounded transcript has evicted events.
+    """
+    from inspect_ai._util.hash import mm3_hash
+    from inspect_ai.event._pool import materialize_pooled_events
+    from inspect_ai.log._condense import (
+        ATTACHMENT_PROTOCOL,
+        resolve_events_attachments,
+    )
+    from inspect_ai.log._log import EvalSampleSummary
+    from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
+    from inspect_ai.log._recorders.buffer.transcript_history_provider import (
+        BufferTranscriptHistoryProvider,
+    )
+    from inspect_ai.log._recorders.types import SampleEvent
+    from inspect_ai.log._transcript import _transcript
+    from inspect_ai.model._model import get_model
+    from inspect_ai.util._checkpoint._layout import host_context
+
+    prompt = "You are a careful assistant who answers in full. " * 4
+    literal = f"{ATTACHMENT_PROTOCOL}{mm3_hash(prompt)}"
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[ModelOutput.from_content("mockllm/model", literal)],
+        memoize=False,
+    )
+    buffer = SampleBufferDatabase(str(tmp_path / "test.eval"), db_dir=tmp_path)
+    buffer.start_sample(EvalSampleSummary(id="s1", epoch=1, input="in", target="t"))
+    live = Transcript(
+        log_model_api=True,
+        bounded=source == "buffer",
+        resident_tail=1,
+        history_provider=BufferTranscriptHistoryProvider(buffer, "s1", 1),
+    )
+    live._subscribe_store(
+        lambda e, attachments: buffer.log_events(
+            [SampleEvent(id="s1", epoch=1, event=e)], attachments
+        )
+    )
+    token = _transcript.set(None)
+    try:
+        init_transcript(live)
+        await model.generate(
+            [ChatMessageSystem(content=prompt), ChatMessageUser(content=literal)]
+        )
+        live._event(InfoEvent(data="later"))
+        assert live.history.resident_events_truncated == (source == "buffer")
+
+        cp = _make_cp()
+        snapshot = tmp_path / "snapshot"
+        snapshot.mkdir()
+        await cp._write_host_context(str(snapshot), Store())
+        cp.close()
+    finally:
+        _transcript.reset(token)
+
+    context = host_context.read(str(snapshot))
+    [event] = [
+        e
+        for e in resolve_events_attachments(
+            materialize_pooled_events(
+                context.condensed_events, context.msg_pool, context.call_pool
+            ),
+            context.attachments,
+            "full",
+        )
+        if isinstance(e, ModelEvent)
+    ]
+    assert [message.text for message in event.input] == [prompt, literal]
+    assert event.output.message.text == literal
+    assert event.call is not None
+    request_messages = event.call.request["messages"]
+    assert isinstance(request_messages, list)
+    assert [
+        message["content"] for message in request_messages if isinstance(message, dict)
+    ] == [prompt, literal]
+    assert event.call.response == {"content": literal}
 
 
 def test_resume_report_defaults_and_coercion() -> None:
