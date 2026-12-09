@@ -1,10 +1,12 @@
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
 from inspect_ai._telemetry._registrations import ExecFinished, ExecRegistration
+from inspect_ai._telemetry.correlator._attribute import accept_roots
 from inspect_ai._telemetry.correlator._registry import (
     ContainerLabels,
     build_registry,
@@ -12,9 +14,13 @@ from inspect_ai._telemetry.correlator._registry import (
     read_container_labels,
     read_registrations,
 )
-from inspect_ai._telemetry.correlator._tetragon import parse_events, parse_time
+from inspect_ai._telemetry.correlator._tetragon import Event, parse_events, parse_time
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+SCENARIOS = sorted(p.name for p in (FIXTURES / "scenarios").iterdir() if p.is_dir())
+PHASE1 = ["clone-parent", "fork-no-exec", "orphans", "replaced-timeout"]
+ALL_FIXTURES = SCENARIOS + [f"phase1-{name}" for name in PHASE1]
 
 
 def read_events(path: Path) -> list[str]:
@@ -23,6 +29,50 @@ def read_events(path: Path) -> list[str]:
 
 def read_records(path: Path) -> list[ExecRegistration | ExecFinished]:
     return read_registrations(path.read_text().splitlines())
+
+
+class Fixture(NamedTuple):
+    events: list[Event]
+    records: list[ExecRegistration | ExecFinished]
+
+
+def load(name: str) -> Fixture:
+    if name.startswith("phase1-"):
+        events = FIXTURES / f"tetragon/{name}.jsonl"
+        records = FIXTURES / f"tetragon/{name}-registrations.jsonl"
+    else:
+        events = FIXTURES / f"scenarios/{name}/tetragon.jsonl"
+        records = FIXTURES / f"scenarios/{name}/registrations.jsonl"
+    parsed = parse_events(read_events(events))
+    assert not parsed.skipped
+    return Fixture(parsed.events, read_records(records))
+
+
+def without_pids(
+    records: list[ExecRegistration | ExecFinished], *, containers: bool = False
+) -> list[ExecRegistration | ExecFinished]:
+    """The records as the CLI path writes them: no PID and, optionally, no container."""
+    update: dict[str, None] = {"pid": None, "exec_id": None}
+    if containers:
+        update["container_id"] = None
+    return [
+        r.model_copy(update=update) if isinstance(r, ExecFinished) else r
+        for r in records
+    ]
+
+
+def without_events(events: list[Event], exec_id: str) -> list[Event]:
+    return [e for e in events if e.process.exec_id != exec_id]
+
+
+def exec_event(events: list[Event], pid: int, binary: str) -> Event:
+    return next(
+        e
+        for e in events
+        if e.kind == "process_exec"
+        and e.process.pid == pid
+        and e.process.binary == binary
+    )
 
 
 def register(
@@ -194,3 +244,111 @@ def test_invalid_registration_lines_raise_with_the_line_number() -> None:
         read_registrations(["", '{"type": "other"}'])
     with pytest.raises(ValueError, match="line 1"):
         read_registrations(['{"type": "register", "marker": "m"}'])
+
+
+@pytest.mark.parametrize("name", ALL_FIXTURES)
+def test_pid_rule_accepts_a_root_for_every_registered_exec(name: str) -> None:
+    fixture = load(name)
+    registry = build_registry(fixture.records)
+    roots = accept_roots(fixture.events, registry)
+    assert roots.missing == []
+    assert roots.by_pid == registry.execs.keys()
+    for marker, root in roots.accepted.items():
+        assert root.kind == "process_exec"
+        assert root.process.pid == registry.execs[marker].pid
+        assert root.process.marker == marker
+
+
+@pytest.mark.parametrize("name", ALL_FIXTURES)
+def test_rules_6_6_accept_the_same_roots_without_pids(name: str) -> None:
+    fixture = load(name)
+    by_pid = accept_roots(fixture.events, build_registry(fixture.records))
+    by_rules = accept_roots(
+        fixture.events, build_registry(without_pids(fixture.records))
+    )
+    assert by_rules.missing == []
+    assert by_rules.by_pid == set()
+    assert by_rules.accepted == by_pid.accepted
+
+
+def test_rules_6_6_find_cli_containers_through_labels() -> None:
+    fixture = load("hello")
+    expected = accept_roots(fixture.events, build_registry(fixture.records)).accepted
+    labels = [
+        ContainerLabels(
+            "fb3de315c9293ccc8920928f702d20ea704cf730a66e8ead8c3a8d3bee4b1d92",
+            {
+                "com.docker.compose.project": "inspect-hello-ivf9qkes56ht6kg5n",
+                "com.docker.compose.service": "default",
+                "inspect.sample_uuid": "NBhRWuFmAdp2pwS8Lw3Lvh",
+            },
+        )
+    ]
+    records = without_pids(fixture.records, containers=True)
+
+    with_labels = accept_roots(fixture.events, build_registry(records, labels))
+    assert with_labels.accepted == expected
+
+    without_labels = accept_roots(fixture.events, build_registry(records))
+    assert without_labels.accepted == {}
+    assert {m.reason for m in without_labels.missing} == {"container_unknown"}
+
+
+def test_clone_parent_child_of_a_live_root_is_not_accepted() -> None:
+    # The forged /bin/true passes rules 1-4: marker, container, and the shim as its parent.
+    fixture = load("phase1-clone-parent")
+    forged = exec_event(fixture.events, 1812016, "/bin/true")
+    assert forged.parent is not None
+    assert forged.parent.binary == "/usr/bin/containerd-shim-runc-v2"
+    marker = "b0bca054aa358e6a076a9a85d760fabe"
+    assert forged.process.marker == marker
+
+    for records in (fixture.records, without_pids(fixture.records)):
+        root = accept_roots(fixture.events, build_registry(records)).accepted[marker]
+        assert root.process.pid == 1812009
+        assert root.process.binary == "/usr/local/bin/forge_clone_parent"
+
+
+def test_a_missing_root_event_accepts_nothing_with_a_pid() -> None:
+    fixture = load("phase1-clone-parent")
+    marker = "b0bca054aa358e6a076a9a85d760fabe"
+    real = exec_event(fixture.events, 1812009, "/usr/local/bin/forge_clone_parent")
+    events = without_events(fixture.events, real.process.exec_id)
+
+    roots = accept_roots(events, build_registry(fixture.records))
+    assert marker not in roots.accepted
+    assert [(m.exec.marker, m.reason) for m in roots.missing] == [
+        (marker, "no_root_event")
+    ]
+
+    # Without the PID, rules 6.6 accept the forged child: why 6.7 comes first.
+    fallback = accept_roots(events, build_registry(without_pids(fixture.records)))
+    assert fallback.accepted[marker].process.pid == 1812016
+
+
+def test_a_root_without_parent_data_is_not_accepted() -> None:
+    fixture = load("hello")
+    marker = "551b0a9941b4c46b8ce227317b917737"
+    events = [
+        e._replace(parent=None) if e.process.pid == 1599250 else e
+        for e in fixture.events
+    ]
+    roots = accept_roots(events, build_registry(fixture.records))
+    assert [(m.exec.marker, m.reason) for m in roots.missing] == [
+        (marker, "no_root_event")
+    ]
+
+
+def test_rules_6_6_apply_the_registered_time_window() -> None:
+    fixture = load("hello")
+    registry = build_registry(without_pids(fixture.records))
+    early = accept_roots(fixture.events, registry, clock_offset=-2_000_000_000)
+    assert early.accepted == {}
+    assert {m.reason for m in early.missing} == {"no_candidate"}
+    # The VM's clock was 67-99 ms ahead of the registrations' during this run.
+    exact = accept_roots(fixture.events, registry, clock_tolerance=0)
+    assert exact.missing != []
+    shifted = accept_roots(
+        fixture.events, registry, clock_offset=80_000_000, clock_tolerance=20_000_000
+    )
+    assert shifted.missing == []
