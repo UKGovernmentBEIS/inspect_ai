@@ -110,6 +110,18 @@ async def test_non_numeric_match_plain():
         ("\u7b54\u6848\u662f-5%", ["5", "5%"], "end", INCORRECT),
         ("(-3%,-5%)", ["5", "5%"], "end", INCORRECT),
         ("2,-5 degrees", ["-5 degrees"], "end", CORRECT),
+        (r"The loss was -\$5 million", ["$5 million"], "end", INCORRECT),
+        (r"The loss was -\$5 million", ["-$5 million"], "end", CORRECT),
+        ("The change was -**5%**", ["5%"], "end", INCORRECT),
+        ("The change was -**5%**", ["-5%"], "end", CORRECT),
+        ("2*3 meters", ["23 meters"], "exact", INCORRECT),
+        ("2*3 meters", ["23 meters"], "end", INCORRECT),
+        (".5%", ["-.5%"], "exact", INCORRECT),
+        ("The result was .5%", ["-.5%"], "end", INCORRECT),
+        ("-.5%", [".5%"], "end", INCORRECT),
+        ("The result was -.5%", ["-.5%"], "end", CORRECT),
+        ("The values were 3%,-$5 million", ["$5 million"], "end", INCORRECT),
+        ("The values were 3%,-$5 million", ["-$5 million"], "end", CORRECT),
     ],
 )
 async def test_numeric_text_target_does_not_split_number(

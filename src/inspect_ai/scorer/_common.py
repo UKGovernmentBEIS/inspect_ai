@@ -88,14 +88,14 @@ def match_str(
         v = v.casefold()
         t = t.casefold()
     if numeric:
-        t = strip_numeric_punctuation(_SEPARATOR_BEFORE_MINUS.sub(" ", t))
-    if numeric and _is_number(t):
+        numeric_target = strip_numeric_punctuation(t)
+    if numeric and _is_number(numeric_target):
         # the target is a number: extract the relevant number(s) from the
         # value, normalize both, and compare for numeric equality. we do
         # NOT fall through to the text comparison below because e.g.
         # "25".endswith("5") is True but 25 != 5.
         v = strip_numeric_punctuation(v)
-        t = normalize_number(t)
+        t = normalize_number(numeric_target)
         words = re.split(r"\s+", v)
         if location == "begin":
             v = first_number_normalized(words)
@@ -116,9 +116,7 @@ def match_str(
         return answer, v == t
     elif ignore_punctuation:
         if numeric:
-            # the target already had its numeric punctuation stripped above
-            v = _SEPARATOR_BEFORE_MINUS.sub(" ", v)
-            v = _strip_punctuation_keep_sign(strip_numeric_punctuation(v))
+            v = _strip_punctuation_keep_sign(v)
             t = _strip_punctuation_keep_sign(t)
         else:
             v = strip_punctuation(v)
@@ -163,13 +161,13 @@ def _match_text_at_number_boundary(
     if location == "exact":
         return value == target
     before = ""
-    if target.startswith("-") and target[1:2].isdigit():
+    if re.match(r"^-\.?\d", target):
         # a minus right after an ASCII letter, digit, "%" or "°" is a hyphen
         # ("GPT-5", "40-5%"); text without spaces such as CJK keeps the sign
         before = r"(?<![A-Za-z\d%°])"
-    elif target[:1].isdigit():
+    elif re.match(r"^\.?\d", target):
         # any other minus right before the digits makes the number negative
-        before = r"(?<!\d)(?<!\d[.,])(?<!^-)(?<![^A-Za-z\d%°]-)"
+        before = r"(?<!\d)(?<!\d,)(?<!\.)(?<!^-)(?<![^A-Za-z\d%°]-)"
     after = r"(?![.,]?\d)" if target[-1].isdigit() else ""
     pattern = before + re.escape(target) + after
     if location == "begin":
@@ -182,23 +180,21 @@ def _match_text_at_number_boundary(
 
 _MINUS_TO_ASCII = str.maketrans(dict.fromkeys(_MINUS_CHARS - {"-"}, "-"))
 
-# strip_numeric_punctuation deletes these separators, which would join a
-# negative number to the text before it ("-3%,-5%" -> "-3%-5%")
-_SEPARATOR_BEFORE_MINUS = re.compile(
-    "[,*_](?=[" + re.escape("".join(sorted(_MINUS_CHARS))) + r"]\d)"
-)
-
 
 def _strip_punctuation_keep_sign(s: str) -> str:
-    """`strip_punctuation`, keeping a minus sign directly before a number.
-
-    Unicode minus signs become "-" first, as they do for numeric targets.
-    """
+    """Trim enclosing punctuation without splitting a signed or decimal number."""
     s = s.translate(_MINUS_TO_ASCII)
+    # Strip currency prefixes and thousands separators only within amounts.
+    # Deleting arbitrary punctuation would turn "2*3 meters" into "23 meters".
+    s = re.sub(r"(?<=-)(?:\*\*|__)(?=(?:\\?[$£€])?\.?\d)", "", s)
+    s = re.sub(r"(?<!\d)\\?[$£€](?=\.?\d)", "", s)
+    s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
     stripped = strip_punctuation(s)
-    leading = s[: len(s) - len(s.lstrip(string.whitespace + string.punctuation))]
-    if stripped[:1].isdigit() and leading.endswith("-"):
-        return f"-{stripped}"
+    if stripped[:1].isdigit():
+        leading = s[: len(s) - len(s.lstrip(string.whitespace + string.punctuation))]
+        prefix = re.search(r"-?\.\Z|-\Z", leading)
+        if prefix:
+            return prefix.group() + stripped
     return stripped
 
 
