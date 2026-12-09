@@ -1,14 +1,46 @@
 """The correlator's startup checks and its supervisor."""
 
+import contextlib
+import json
+import os
+import sys
+import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator, NamedTuple
 
+import anyio
 import pytest
+from opentelemetry.sdk._logs.export import (
+    InMemoryLogRecordExporter,
+    SimpleLogRecordProcessor,
+)
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 
 from inspect_ai import Task, eval
-from inspect_ai._telemetry._settings import AGENT_TELEMETRY_ENV, CORRELATOR_ENV
+from inspect_ai._telemetry._context import ExecContext
+from inspect_ai._telemetry._registrations import (
+    ExecFinished,
+    ExecRegistration,
+    ExecStarted,
+    exec_finished,
+    register_exec,
+)
+from inspect_ai._telemetry._settings import (
+    AGENT_TELEMETRY_ENV,
+    CORRELATOR_ENV,
+    EXEC_REGISTRATIONS_ENV,
+)
 from inspect_ai._telemetry.correlator import _hooks as correlator_hooks
+from inspect_ai._telemetry.correlator._protocol import SampleEnded, SampleStarted
 from inspect_ai._telemetry.correlator._source import TETRAGON_SOURCE_ENV
+from inspect_ai._telemetry.correlator._supervisor import CorrelatorSupervisor
+from inspect_ai._telemetry.otel._exporter import SampleTraceExporter
+from inspect_ai._telemetry.otel._mapping import SampleIds
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset import Sample
 from inspect_ai.solver import Generate, Solver, TaskState, solver
@@ -173,3 +205,391 @@ def test_correlator_without_the_telemetry_extra_stops_the_run(
         started = run_eval(tmp_path)
     assert "pip install inspect_ai[telemetry]" in str(excinfo.value.message)
     assert started == []
+
+
+# The supervisor, with a stub child. Its behavior in each run comes from
+# plan.json in its directory: one mode per run, the last repeating.
+
+STUB = r"""
+import json, pathlib, sys, time
+
+directory = pathlib.Path(sys.argv[1])
+plan = json.loads((directory / "plan.json").read_text())
+run = len(list(directory.glob("run-*.jsonl")))
+mode = plan[min(run, len(plan) - 1)]
+log = open(directory / f"run-{run}.jsonl", "w")
+
+def note(**fields):
+    log.write(json.dumps({"time": time.time(), **fields}) + "\n")
+    log.flush()
+
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+note(event="start", mode=mode)
+print(f"INFO stub run {run}: {mode}", file=sys.stderr, flush=True)
+if mode == "partial":
+    sys.stdout.write('{"type": "rea')
+    sys.stdout.flush()
+    note(event="exit")
+    sys.exit(4)
+if mode == "never_ready":
+    time.sleep(3600)
+send({"type": "ready"})
+if mode == "crash":
+    note(event="exit")
+    sys.exit(3)
+if mode == "hang":
+    time.sleep(3600)
+for line in sys.stdin:
+    message = json.loads(line)
+    note(event="message", message=message)
+    if message["type"] == "heartbeat_request" and mode != "silent":
+        send({"type": "heartbeat", "seq": message["seq"]})
+    elif message["type"] == "register" and mode == "crash_on_register":
+        note(event="exit")
+        sys.exit(5)
+    elif message["type"] == "shutdown":
+        if mode == "ignore_shutdown":
+            time.sleep(3600)
+        break
+send({"type": "stats", "counts": {"run": run}})
+"""
+
+DELAYS = (0.05, 0.1, 0.2, 0.4)
+
+CONTEXT = ExecContext(
+    sample_uuid="s1",
+    eval_id="e",
+    run_id="r",
+    epoch=1,
+    span_id="tool",
+    agent_span_id=None,
+)
+
+
+class Gap(NamedTuple):
+    sample_uuid: str
+    start_ns: int
+    end_ns: int
+    reason: str
+
+
+class GapRecorder:
+    def __init__(self) -> None:
+        self.gaps: list[Gap] = []
+
+    def gap(self, sample_uuid: str, start_ns: int, end_ns: int, reason: str) -> None:
+        self.gaps.append(Gap(sample_uuid, start_ns, end_ns, reason))
+
+
+class Stub(NamedTuple):
+    directory: Path
+    supervisor: CorrelatorSupervisor
+    gaps: GapRecorder
+
+    def runs(self) -> list[list[dict[str, Any]]]:
+        return [
+            [json.loads(line) for line in path.read_text().splitlines()]
+            for path in sorted(
+                self.directory.glob("run-*.jsonl"), key=lambda p: int(p.stem[4:])
+            )
+        ]
+
+    def messages(self, run: int) -> list[dict[str, Any]]:
+        runs = self.runs()
+        if run >= len(runs):
+            return []
+        return [
+            n["message"]
+            for n in runs[run]
+            if n["event"] == "message" and n["message"]["type"] != "heartbeat_request"
+        ]
+
+
+@contextlib.contextmanager
+def stub(tmp_path: Path, plan: list[str], **kwargs: Any) -> Iterator[Stub]:
+    (tmp_path / "stub.py").write_text(STUB)
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    gaps = GapRecorder()
+    options: dict[str, Any] = dict(
+        restart_delays=DELAYS,
+        heartbeat_interval=0.1,
+        shutdown_timeout=1.0,
+        gap_exporter=gaps,
+    )
+    supervisor = CorrelatorSupervisor(
+        [sys.executable, str(tmp_path / "stub.py"), str(tmp_path)],
+        **(options | kwargs),
+    )
+    supervisor.start()
+    try:
+        yield Stub(tmp_path, supervisor, gaps)
+    finally:
+        supervisor.stop()
+
+
+def wait_for(condition: Callable[[], bool], timeout: float = 15) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def registration(marker: str, sample_uuid: str = "s1") -> ExecRegistration:
+    return ExecRegistration(
+        marker=marker,
+        time=datetime.now(timezone.utc),
+        sample_uuid=sample_uuid,
+        eval_id="e",
+        run_id="r",
+        epoch=1,
+        span_id=f"tool-{marker}",
+        agent_span_id=None,
+        sandbox="docker",
+        project="p",
+        service="default",
+        exec_path="api",
+    )
+
+
+def started(marker: str, container_id: str = "c" * 64) -> ExecStarted:
+    return ExecStarted(
+        marker=marker,
+        time=datetime.now(timezone.utc),
+        pid=100,
+        exec_id="x",
+        container_id=container_id,
+    )
+
+
+def finished(marker: str) -> ExecFinished:
+    return ExecFinished(
+        marker=marker,
+        time=datetime.now(timezone.utc),
+        exit_code=0,
+        pid=100,
+        exec_id="x",
+        container_id=None,
+        error=None,
+    )
+
+
+def test_messages_reach_the_child_and_it_stops_cleanly(tmp_path: Path) -> None:
+    with stub(tmp_path, ["ok"]) as s:
+        assert s.supervisor.wait_ready(10)
+        s.supervisor.send(SampleStarted(sample_uuid="s1"))
+        s.supervisor.send(registration("m"))
+        s.supervisor.send(finished("m"))
+        wait_for(lambda: len(s.messages(0)) == 3)
+        assert s.supervisor.child_pid is not None
+    assert [m["type"] for m in s.messages(0)] == [
+        "sample_start",
+        "register",
+        "exec_finished",
+        "shutdown",
+    ]
+    assert s.supervisor.last_stats == {"run": 0}
+    assert s.supervisor.restarts == 0
+    assert s.gaps.gaps == []
+    assert s.supervisor.sample_complete("s1")
+
+
+def test_a_restarted_child_gets_running_samples_containers_and_inflight_execs(
+    tmp_path: Path,
+) -> None:
+    # A long first delay, so the messages below arrive while no child runs.
+    with stub(tmp_path, ["crash_on_register", "ok"], restart_delays=(1.0,)) as s:
+        supervisor = s.supervisor
+        assert supervisor.wait_ready(10)
+        supervisor.send(SampleStarted(sample_uuid="s1"))
+        supervisor.send(SampleStarted(sample_uuid="s2"))
+        supervisor.send(SampleEnded(sample_uuid="s2"))
+        supervisor.send(registration("done"))
+        wait_for(lambda: supervisor.child_pid is None)
+        # Tracked, and re-sent to the next child if still in flight.
+        supervisor.send(started("done", "d" * 64))
+        supervisor.send(finished("done"))
+        supervisor.send(registration("m"))
+        supervisor.send(started("m"))
+        wait_for(lambda: len(s.messages(1)) >= 4)
+        assert not supervisor.sample_complete("s1")
+        supervisor.send(SampleStarted(sample_uuid="s3"))
+        wait_for(lambda: len(s.messages(1)) >= 5)
+    resent = s.messages(1)
+    assert [m["type"] for m in resent] == [
+        "sample_start",
+        "container",
+        "container",
+        "register",
+        "exec_started",
+        "sample_start",
+        "shutdown",
+    ]
+    assert resent[0]["sample_uuid"] == "s1"
+    assert {(m["container_id"], m["sample_uuid"]) for m in resent[1:3]} == {
+        ("d" * 64, "s1"),
+        ("c" * 64, "s1"),
+    }
+    assert resent[3]["marker"] == resent[4]["marker"] == "m"
+    assert supervisor.restarts == 1
+    (gap,) = s.gaps.gaps
+    assert gap.sample_uuid == "s1" and gap.reason == "correlator_exited"
+    runs = s.runs()
+    crashed = runs[0][-1]["time"] * 1e9
+    restarted = runs[1][0]["time"] * 1e9
+    assert gap.start_ns <= crashed <= restarted <= gap.end_ns
+    assert not supervisor.sample_complete("s1")
+    assert supervisor.sample_complete("s3")
+
+
+def test_restarts_back_off_and_stop_at_the_limit(tmp_path: Path) -> None:
+    with stub(tmp_path, ["crash"]) as s:
+        supervisor = s.supervisor
+        supervisor.send(SampleStarted(sample_uuid="s1"))
+        wait_for(lambda: supervisor.failed)
+        supervisor.send(registration("m"))
+        supervisor.send(SampleStarted(sample_uuid="s2"))
+        assert not supervisor.sample_complete("s2")
+    runs = s.runs()
+    assert len(runs) == 6
+    assert supervisor.restarts == 5
+    waits = [
+        later[0]["time"] - earlier[-1]["time"] for earlier, later in zip(runs, runs[1:])
+    ]
+    for wait, delay in zip(waits, [*DELAYS, DELAYS[-1]], strict=True):
+        assert wait >= delay
+    assert waits[3] > waits[0]
+    # One gap per restart, then the one that never closed, recorded when the
+    # supervisor stops.
+    assert [(g.sample_uuid, g.reason) for g in s.gaps.gaps] == [
+        *[("s1", "correlator_exited")] * 5,
+        ("s1", "correlator_restart_limit"),
+        ("s2", "correlator_restart_limit"),
+    ]
+
+
+@pytest.mark.parametrize("mode", ["silent", "hang"])
+def test_a_stuck_child_is_killed_after_missed_heartbeats_and_restarted(
+    tmp_path: Path, mode: str
+) -> None:
+    with stub(tmp_path, [mode, "ok"]) as s:
+        s.supervisor.send(SampleStarted(sample_uuid="s1"))
+        wait_for(
+            lambda: len(s.runs()) == 2 and s.supervisor.sample_complete("s1") is False
+        )
+        wait_for(lambda: s.supervisor.stuck_kills == 1 and len(s.gaps.gaps) == 1)
+        first_heartbeats = [n for n in s.runs()[0] if n["event"] == "message"]
+        # The restarted child answers, so it isn't killed.
+        time.sleep(0.6)
+        assert s.supervisor.stuck_kills == 1
+        assert len(s.runs()) == 2
+    assert s.supervisor.restarts == 1
+    if mode == "silent":
+        requests = [n["message"]["type"] for n in first_heartbeats]
+        assert requests[:4] == ["sample_start", *["heartbeat_request"] * 3]
+    (gap,) = s.gaps.gaps
+    started_ns = s.runs()[0][0]["time"] * 1e9
+    assert gap.start_ns >= started_ns - 1e9
+    assert gap.end_ns - gap.start_ns >= 0.3e9
+
+
+def test_a_partial_line_from_a_child_is_discarded(tmp_path: Path) -> None:
+    with stub(tmp_path, ["partial", "ok"]) as s:
+        assert s.supervisor.wait_ready(10)
+        assert len(s.runs()) == 2
+    assert s.supervisor.restarts == 1
+
+
+def test_a_child_that_ignores_shutdown_is_killed(tmp_path: Path) -> None:
+    with stub(tmp_path, ["ignore_shutdown"], shutdown_timeout=0.5) as s:
+        assert s.supervisor.wait_ready(10)
+        pid = s.supervisor.child_pid
+        begun = time.monotonic()
+    assert time.monotonic() - begun < 5
+    assert pid is not None
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def stub_supervisor(tmp_path: Path, plan: list[str]) -> CorrelatorSupervisor:
+    (tmp_path / "stub.py").write_text(STUB)
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    return CorrelatorSupervisor(
+        [sys.executable, str(tmp_path / "stub.py"), str(tmp_path)],
+        restart_delays=DELAYS,
+        shutdown_timeout=0.5,
+    )
+
+
+async def test_a_running_correlator_gets_registrations_until_it_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(EXEC_REGISTRATIONS_ENV, raising=False)
+    supervisor = stub_supervisor(tmp_path, ["ok"])
+    await correlator_hooks.run_correlator(supervisor)
+    try:
+        assert correlator_hooks.current_supervisor() is supervisor
+        register_exec("m", CONTEXT, sandbox="docker")
+        exec_finished("m", exit_code=0)
+        assert correlator_hooks.telemetry_complete("s1") is True
+    finally:
+        await correlator_hooks.stop_correlator()
+    register_exec("after", CONTEXT, sandbox="docker")
+    assert correlator_hooks.telemetry_complete("s1") is None
+    runs = Stub(tmp_path, supervisor, GapRecorder()).messages(0)
+    assert [(m["type"], m.get("marker")) for m in runs] == [
+        ("register", "m"),
+        ("exec_finished", "m"),
+        ("shutdown", None),
+    ]
+
+
+async def test_a_correlator_that_is_never_ready_stops_the_run(tmp_path: Path) -> None:
+    supervisor = stub_supervisor(tmp_path, ["never_ready"])
+    with pytest.raises(PrerequisiteError, match="didn't start reading"):
+        await correlator_hooks.run_correlator(supervisor, ready_timeout=0.3)
+    assert correlator_hooks.current_supervisor() is None
+    assert supervisor.child_pid is None
+
+
+async def test_cancelling_the_start_stops_the_child(tmp_path: Path) -> None:
+    supervisor = stub_supervisor(tmp_path, ["never_ready"])
+    with anyio.move_on_after(0.3) as scope:
+        await correlator_hooks.run_correlator(supervisor)
+    assert scope.cancelled_caught
+    assert correlator_hooks.current_supervisor() is None
+    # The supervisor thread has ended, and the child with it.
+    assert supervisor.child_pid is None
+    assert not any(t.name == "correlator-supervisor" for t in threading.enumerate())
+
+
+def test_telemetry_completeness_is_set_on_the_root_span() -> None:
+    spans = InMemorySpanExporter()
+    exporter = SampleTraceExporter(
+        SimpleSpanProcessor(spans),
+        SimpleLogRecordProcessor(InMemoryLogRecordExporter()),
+    )
+    for uuid, complete in [("a", True), ("b", False), ("c", None)]:
+        exporter.sample_started(
+            SampleIds(
+                sample_uuid=uuid,
+                eval_id="e",
+                run_id="r",
+                eval_set_id=None,
+                sample_id=1,
+                epoch=1,
+                task_name="t",
+            ),
+            1,
+        )
+        exporter.sample_ended(uuid, None, 2, telemetry_complete=complete)
+    values = {
+        s.attributes["inspect.sample.uuid"]: s.attributes.get(
+            "inspect.telemetry.complete"
+        )
+        for s in spans.get_finished_spans()
+        if s.attributes is not None
+    }
+    assert values == {"a": True, "b": False, "c": None}
