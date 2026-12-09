@@ -63,8 +63,8 @@ suite too.
 The suite has four parts: **fixtures** (what a provider sends), a
 **player** (a loopback server that sends it), **adapters** (how a provider
 is pointed at the player) and **scenarios** (how a fixture is delivered and
-what Inspect must do). Fixtures and adapters are per provider; scenarios
-are written once and know nothing about any provider. The suite runs in
+what Inspect must do). Fixtures are per wire format and adapters per
+provider; scenarios are written once and know nothing about any provider. The suite runs in
 plain `pytest`, on asyncio only.
 
 | File | Holds |
