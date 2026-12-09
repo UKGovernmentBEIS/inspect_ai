@@ -16,9 +16,13 @@ likes, passes them to the session, and relays the answers.
 The session keeps every restriction and guarantee the sandbox bridge has
 today: the same withheld capabilities, model selection, header filtering
 and media rules, the sample's approvers, limits and transcript, response
-filters, and an approver's `terminate` still ends the sample whatever the
-transport does. Handlers never raise a sample-ending error: the session
-answers the request with an error response and ends the sample itself. `sandbox_agent_bridge()`
+filters, and an approver's `terminate` still ends the sample. That holds
+for any transport that keeps the one duty the session gives it, cancelling
+and joining its handler tasks before the session closes, and for code
+around the session that lets the error it raises propagate. Handlers never
+raise a sample-ending error: the session answers the request with an error
+response and ends the sample itself by raising the error when its block
+exits. `sandbox_agent_bridge()`
 becomes the session plus its existing proxy transport, with an unchanged
 signature and unchanged behaviour.
 
@@ -381,13 +385,28 @@ rules hold for every transport:
   termination is recorded, the session raises it on every way out of the
   block, including an exit by cancellation from an enclosing scope (an
   `apply_limits([time_limit(...)], catch_errors=True)` around the agent
-  whose timeout fires during teardown, say), so that scope cannot absorb
-  the cancellation and carry on with the sample. Today's rule of
+  whose timeout fires during teardown, say), so that scope does not absorb
+  the cancellation and carry on with the sample, provided the code between
+  them preserves the error (next rule). Today's rule of
   delivering a pending enclosing cancellation before the error the
   session raises (`_deliver_enclosing_cancellation` in
   `_error_after_unwind`) applies to requested failures and kept limits
   only. Mechanism: the session's exit checks for a recorded termination
   before anything else, on the cancellation path too; no timer.
+- **Callers preserve the error.** The session ends the sample the way an
+  agent does today: the error escapes as an ordinary exception and the
+  sample runner handles it when it arrives (`TerminateSampleError` in
+  `ai/_eval/task/run.py`); nothing else records it. Code between the
+  session and the runner (the transport, agent wrappers) must not catch
+  it, and must shield any cleanup that awaits in a `finally` or `except`
+  while a cancellation may be pending: an unshielded await there lets the
+  pending cancellation replace the exception, under asyncio and Trio
+  alike, and an enclosing `apply_limits(..., catch_errors=True)` then
+  catches its time limit and the sample continues. The session's guarantee
+  stops at that boundary; where an enclosing caller replaces the
+  exception, the sample is not ended, as for a `TerminateSampleError` an
+  agent raises today. The sample runner does not enforce termination
+  separately (decision: Ransom, 2026-12-09).
 - **Enclosing cancellation** otherwise passes through unchanged, as
   today.
 - **Other errors** from the block propagate unchanged.
@@ -471,12 +490,24 @@ attributes and the proxy's wire format stay.
 ## Alternatives considered
 
 **Run handlers in the session's own task group.** A handler would hand the
-work to a task the session started and wait for its result. The caller's
-cancellation would not cancel the work (today's sandbox semantics), and a
-handler could be called from any task on the loop. It loses on cost: it
-needs a result channel per call for what the caller's task already gives.
-A transport that wants work to outlive its callers can get that by not
-cancelling the handler.
+work to a dispatcher task the session starts at entry and wait for its
+result, so every request runs with the session's entry context: its
+sample, limits and approval policies, as the sandbox service's requests do
+today. That would remove the per-call limit and sample checks and the
+transport's duty to cancel and join its handler tasks, since the session
+would cancel and join its own work at exit. It costs a dispatcher and a
+result channel per call, with edge cases of their own (a caller cancelled
+as its answer arrives, the session closing with calls waiting); a limit a
+transport opens around a call would be silently not applied rather than
+refused; and model events would be recorded under the session's entry
+span rather than the caller's. It would not change how a termination
+fares under an enclosing caller's cleanup, because the transport's frames
+still enclose the session block. Declined for now (decision: Ransom,
+2026-12-09): the caller-task design's extra rules are each a comparison
+with state recorded at entry or one stated duty, and each fails loudly
+when broken. Which task runs a handler is public behaviour, so switching
+later changes which approvers, limits and spans apply to existing
+transports.
 
 **Raise a termination to the transport and keep it.** The handler would
 raise `TerminateSampleError` so the transport could answer before letting
@@ -633,7 +664,8 @@ same Docker coverage. No new job or secret.
    `inspect_ai/agent/__init__.py`.
 3. **Docs.** A "Custom transports" section in `docs/agent-bridge.qmd`
    (handler contract, what the transport owns, task ownership, the limit
-   rule, the example), the reference pages, the refused
+   rule, preserving the session's error and shielding cleanup, the
+   example), the reference pages, the refused
    `agent_bridge_session()` in the Supported Setups table and prose of
    `docs/tamper-evident-logs.qmd`, the session/transport split in
    `design/agent-bridge-trust-model.md`, and the working-time
