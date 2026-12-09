@@ -360,6 +360,13 @@ finish reason to `stop` and never reads `finishMessage` (the attempted call).
 | Candidate without content, not streamed | **no choices** | `stop` with `native_finish_reason` |
 | Streamed, either way | `stop`, reasoning deltas, nothing else | same (chunks carry no `native_finish_reason`) |
 
+From 1.113 a non-streamed candidate with no text and no tool call is an
+error instead: LiteLLM resends the request up to its `num_retries` (3
+upstream requests by default) and then answers 500 "Gemini finished with
+MALFORMED_FUNCTION_CALL and returned no output", with no usage. The provider
+treats that 500 as the malformed turn. Streams are unchanged (probed
+2026-12-08 on 1.110, 1.113 and `main-latest`).
+
 Usage shows what happened: `completion_tokens == reasoning_tokens`,
 `text_tokens: 0`. The provider therefore recognizes the turn by its shape
 (and by `native_finish_reason` when present) and runs the native provider's

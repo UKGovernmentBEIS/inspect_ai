@@ -11,6 +11,7 @@ from openai import (
     APIResponseValidationError,
     APIStatusError,
     BadRequestError,
+    InternalServerError,
     PermissionDeniedError,
 )
 from openai.types.chat import (
@@ -92,6 +93,7 @@ from ._litellm_proxy_errors import (
 )
 from ._litellm_proxy_gemini import (
     malformed_function_call,
+    malformed_function_call_reported,
     malformed_function_retry,
     with_json_tool_results_wrapped,
     with_malformed_function_apology,
@@ -940,9 +942,17 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                 update["extra_body"] = (config.extra_body or {}) | {
                     "thinking": thinking
                 }
-            result = await super().generate(
-                input, tools, tool_choice, config.model_copy(update=update)
-            )
+            try:
+                result = await super().generate(
+                    input, tools, tool_choice, config.model_copy(update=update)
+                )
+            except InternalServerError as ex:
+                if not gemini_tools or not malformed_function_call_reported(
+                    _error_message(ex)
+                ):
+                    raise
+                # an output with no choice is a malformed function call
+                result = ModelOutput(model=self.service_model_name())
             output = result[0] if isinstance(result, tuple) else result
             message = (
                 _error_message(output) if isinstance(output, BadRequestError) else None
@@ -991,7 +1001,8 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                     )
                     if malformed is not None:
                         tool_calling_attempts += 1
-                        if tool_calling_attempts == 1:
+                        # the first attempt that reports usage
+                        if input_context_tokens is None:
                             input_context_tokens = usage_input_tokens(output.usage)
                         if tool_calling_attempts < MAX_TOOL_CALLING_ATTEMPTS:
                             # the retry regenerates the turn, so streamed output

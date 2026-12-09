@@ -8,11 +8,13 @@ with reasoning but neither text nor a tool call (or, on older versions, no
 choice at all). Newer LiteLLM reports the raw reason as
 `provider_specific_fields.native_finish_reason` on non-streamed choices; older
 versions and streams report nothing, so such a turn is recognized by its
-shape. The recovery mirrors the native Google provider's: a corrective
-exchange, tool calling forced if it was `auto`, and words in the model's
-mouth when the attempts run out. No function-calling hint is added to the
-system prompt: in live trials through the proxy it made Gemini 2.5 Pro loop on
-repeated tool calls more often and did not lower MALFORMED_FUNCTION_CALL.
+shape. LiteLLM 1.113 and later answer a non-streamed turn like this with a 500
+instead (see `malformed_function_call_reported`). The recovery mirrors the
+native Google provider's: a corrective exchange, tool calling forced if it
+was `auto`, and words in the model's mouth when the attempts run out. No
+function-calling hint is added to the system prompt: in live trials through
+the proxy it made Gemini 2.5 Pro loop on repeated tool calls more often and
+did not lower MALFORMED_FUNCTION_CALL.
 
 LiteLLM embeds each Gemini tool call's thought signature in its id
 (`call_x__thought__<signature>`). Its pre-call hook strips that suffix
@@ -150,6 +152,18 @@ def malformed_function_call(
     if not text and choice.stop_reason == "stop":
         return DEFAULT_MALFORMED_FUNCTION_MESSAGE
     return None
+
+
+def malformed_function_call_reported(message: str) -> bool:
+    """Whether a 500 from the proxy is LiteLLM reporting a malformed function call.
+
+    LiteLLM 1.113 and later answer a non-streamed turn that finishes
+    MALFORMED_FUNCTION_CALL with no output this way, after resending the
+    request up to its `num_retries`. The error carries no usage.
+    """
+    return (
+        "Gemini finished with MALFORMED_FUNCTION_CALL and returned no output" in message
+    )
 
 
 def _native_finish_reason(response: dict[str, Any] | None) -> str | None:

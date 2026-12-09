@@ -15,8 +15,11 @@ import json
 from collections.abc import Iterator
 from typing import Any, NamedTuple
 
+import httpx
 import pytest
+from openai import InternalServerError
 from openai.types.chat import ChatCompletionMessageParam
+from tenacity import RetryError
 from test_helpers.litellm_proxy.proxy import (
     LiteLLMProxy,
     isolate_model_info,
@@ -26,6 +29,7 @@ from test_helpers.litellm_proxy.proxy import (
 from test_helpers.litellm_proxy.stubs import (
     SSE,
     FakeUpstream,
+    Reply,
     StubRequest,
     fake_upstream,
     gemini_response,
@@ -204,6 +208,144 @@ def test_malformed_function_call_leaves_sound_turns_alone() -> None:
     )
 
 
+# LiteLLM's 500 for a non-streamed malformed turn, against a fake proxy -------
+
+
+def litellm_500(message: str) -> Reply:
+    return Reply(
+        500,
+        {
+            "error": {
+                "message": f"litellm.InternalServerError: GeminiException "
+                f"InternalServerError - {message}\n\nLiteLLM: model group "
+                "'gemini/fake' failed with the error above. No fallback was "
+                "attempted.",
+                "type": "internal_server_error",
+                "param": None,
+                "code": "500",
+            }
+        },
+    )
+
+
+MALFORMED_500 = litellm_500(
+    "Gemini finished with MALFORMED_FUNCTION_CALL and returned no output"
+)
+"""What LiteLLM 1.113 and later answer once their own resends are used up."""
+
+
+def chat_completion(
+    text: str | None, tool_call: bool, prompt_tokens: int, completion_tokens: int
+) -> dict[str, Any]:
+    message: dict[str, Any] = {"role": "assistant", "content": text}
+    if tool_call:
+        message["tool_calls"] = [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+            }
+        ]
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "gemini/fake",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "tool_calls" if tool_call else "stop",
+                "message": message,
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+
+
+async def generate_against_fake_proxy(
+    replies: list[dict[str, Any] | Reply], model: str = "gemini/fake"
+) -> tuple[ModelOutput, list[dict[str, Any]]]:
+    """Generate one non-streamed tool turn against a proxy that answers `replies` in order."""
+    with fake_upstream(lambda request: replies.pop(0)) as proxy:
+        output = await get_model(
+            f"litellm-proxy/{model}",
+            base_url=f"http://127.0.0.1:{proxy.port}/v1",
+            api_key="sk-fake",
+            config=GenerateConfig(max_retries=0),
+            model_info=False,
+            stream=False,
+            # the OpenAI client would resend each 500 twice itself
+            max_retries=0,
+        ).generate(
+            [ChatMessageUser(content="Weather in Paris?")], tools=[get_weather()]
+        )
+        return output, [request.body for request in proxy.requests]
+
+
+@skip_if_no_openai_package
+async def test_malformed_function_call_reported_as_500_is_retried() -> None:
+    output, requests = await generate_against_fake_proxy(
+        [MALFORMED_500, chat_completion(None, True, 120, 20)]
+    )
+    assert output.message.tool_calls
+    retry = requests[1]["messages"]
+    assert retry[-2]["content"].startswith("I attempted to call a function but")
+    assert retry[-1]["content"] == MALFORMED_FUNCTION_RETRY_PROMPT
+    assert requests[0]["tool_choice"] == "auto"
+    assert requests[1]["tool_choice"] == "required"
+    assert output.metadata == {"malformed_function_call_attempts": 1}
+    # the 500 reports no usage, so only the request that answered is counted
+    assert output.usage is not None and output.usage.output_tokens == 20
+    assert output.input_context_tokens == 120
+
+
+@skip_if_no_openai_package
+async def test_malformed_function_call_reported_as_500_exhausts_attempts() -> None:
+    output, requests = await generate_against_fake_proxy([MALFORMED_500] * 3)
+    assert len(requests) == 3
+    assert "I seem to have had trouble calling a function" in output.message.text
+    assert output.metadata == {"malformed_function_call_attempts": 3}
+    assert output.usage is None
+
+
+@skip_if_no_openai_package
+async def test_context_size_is_the_first_reported_prompt() -> None:
+    # a 500, then a malformed turn LiteLLM returns (it has text), then a call
+    output, _ = await generate_against_fake_proxy(
+        [
+            MALFORMED_500,
+            chat_completion(TEXT_FUNCTION_CALL, False, 110, 5),
+            chat_completion(None, True, 130, 20),
+        ]
+    )
+    assert output.metadata == {"malformed_function_call_attempts": 2}
+    assert output.usage is not None and output.usage.input_tokens == 240
+    assert output.input_context_tokens == 110
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "reply,model",
+    [
+        # another failure of a Gemini upstream
+        (litellm_500("Gemini finished with MALFORMED_RESPONSE"), "gemini/fake"),
+        (litellm_500("The model is overloaded."), "gemini/fake"),
+        # the same words from an upstream that isn't Gemini
+        (MALFORMED_500, "openai/fake"),
+    ],
+)
+async def test_other_500s_are_still_raised(reply: Reply, model: str) -> None:
+    replies: list[dict[str, Any] | Reply] = [reply]
+    with pytest.raises(RetryError) as ex:
+        await generate_against_fake_proxy(replies, model)
+    assert isinstance(ex.value.last_attempt.exception(), InternalServerError)
+    assert replies == []
+
+
 # Docker tests against a fake Gemini upstream --------------------------------
 
 
@@ -318,6 +460,8 @@ class GeminiProxy(NamedTuple):
     proxy: LiteLLMProxy
     upstream: FakeUpstream
     script: Script
+    reports_malformed: bool
+    """Whether this LiteLLM answers a non-streamed malformed turn with a 500 (1.113 and later), which carries no usage."""
 
 
 @pytest.fixture(scope="module")
@@ -332,6 +476,9 @@ def gemini_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[GeminiPro
                         "model": "gemini/gemini-3-pro-preview",
                         "api_base": f"{upstream.docker_url}/v1beta",
                         "api_key": "fake",
+                        # LiteLLM 1.113 and later would resend a non-streamed
+                        # malformed turn twice before answering
+                        "num_retries": 0,
                     },
                 }
             ]
@@ -339,7 +486,22 @@ def gemini_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[GeminiPro
         with run_litellm_proxy(
             tmp_path_factory.mktemp("litellm-gemini"), config
         ) as proxy:
-            yield GeminiProxy(proxy=proxy, upstream=upstream, script=script)
+            script.queue = [malformed_response()]
+            probe = httpx.post(
+                f"{proxy.base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {proxy.api_key}"},
+                json={
+                    "model": "google/fake",
+                    "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                },
+                timeout=60,
+            )
+            yield GeminiProxy(
+                proxy=proxy,
+                upstream=upstream,
+                script=script,
+                reports_malformed=probe.status_code == 500,
+            )
 
 
 def gemini_model(proxy: LiteLLMProxy, stream: bool) -> Model:
@@ -349,6 +511,8 @@ def gemini_model(proxy: LiteLLMProxy, stream: bool) -> Model:
         api_key=proxy.api_key,
         config=GenerateConfig(max_retries=0),
         stream=stream,
+        # the OpenAI client would resend a 500 twice itself
+        max_retries=0,
     )
 
 
@@ -479,9 +643,11 @@ async def test_malformed_function_call_is_retried(
     assert retry["toolConfig"]["functionCallingConfig"]["mode"] == "ANY"
     assert requests[0]["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
     assert output.metadata == {"malformed_function_call_attempts": 1}
-    # usage counts the discarded attempt (7 reasoning tokens) as well
+    # usage counts the discarded attempt (7 reasoning tokens) as well, unless
+    # the proxy reported it as an error
+    reported = gemini_proxy.reports_malformed and not stream
     assert output.usage is not None
-    assert output.usage.output_tokens == 7 + 20
+    assert output.usage.output_tokens == (0 if reported else 7) + 20
     # the context size is the first request's prompt, not the sum
     assert output.input_context_tokens == 100
 
@@ -521,10 +687,13 @@ async def test_malformed_function_call_exhausts_attempts(
     assert not output.message.tool_calls
     assert "I seem to have had trouble calling a function" in output.message.text
     assert output.metadata == {"malformed_function_call_attempts": 3}
-    assert output.usage == ModelUsage(
-        input_tokens=300, output_tokens=21, total_tokens=321, reasoning_tokens=21
-    )
-    assert output.input_context_tokens == 100
+    if gemini_proxy.reports_malformed:
+        assert output.usage is None
+    else:
+        assert output.usage == ModelUsage(
+            input_tokens=300, output_tokens=21, total_tokens=321, reasoning_tokens=21
+        )
+        assert output.input_context_tokens == 100
     assert gemini_proxy.script.queue == []
 
 
