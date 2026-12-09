@@ -456,7 +456,7 @@ EVAL_CODE = """
     from inspect_ai import Task, eval
     from inspect_ai.dataset import Sample
     logs = eval(
-        Task(dataset=[Sample(input="hi")]),
+        Task(dataset=[Sample(input="hi")], **({{"solver": SOLVER}} if "SOLVER" in globals() else {{}})),
         model="mockllm/model",
         display="none",
         log_dir={log_dir!r},
@@ -478,6 +478,19 @@ BLOCK_OTEL = """
 """
 
 
+# Prints when a sample starts, so a test can check that none did.
+STARTED_SOLVER = """
+    from inspect_ai.solver import solver
+    @solver
+    def started():
+        async def solve(state, generate):
+            print("sample started")
+            return state
+        return solve
+    SOLVER = started()
+"""
+
+
 def test_eval_without_the_switch_loads_no_otel_sdk(tmp_path: object) -> None:
     result = _run_python(
         EVAL_CODE.format(log_dir=str(tmp_path)), {OTEL_ENABLED_ENV: ""}
@@ -486,17 +499,16 @@ def test_eval_without_the_switch_loads_no_otel_sdk(tmp_path: object) -> None:
     assert result.stdout.strip().splitlines()[-1] == "[]"
 
 
-def test_switch_without_the_extra_warns_once(tmp_path: object) -> None:
-    code = (
-        BLOCK_OTEL
-        + EVAL_CODE.format(log_dir=str(tmp_path))
-        + EVAL_CODE.format(log_dir=str(tmp_path))
-    )
+def test_switch_without_the_extra_stops_the_eval(tmp_path: object) -> None:
+    code = BLOCK_OTEL + STARTED_SOLVER + EVAL_CODE.format(log_dir=str(tmp_path))
     result = _run_python(code, {OTEL_ENABLED_ENV: "1"})
-    assert result.returncode == 0, result.stderr
+    assert result.returncode != 0
     output = result.stdout + result.stderr
-    assert output.count("INSPECT_OTEL_ENABLED is ignored") == 1
-    assert "hooks enabled" not in output
+    assert "PrerequisiteError" in output
+    assert (
+        "INSPECT_OTEL_ENABLED is set, but the OTel exporter isn't installed" in output
+    )
+    assert "sample started" not in output
 
 
 # End to end: mockllm tasks run with the hooks and in-memory exporters.

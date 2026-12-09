@@ -8,12 +8,11 @@ import functools
 import importlib
 import os
 import time
-from logging import getLogger
 from typing import TYPE_CHECKING
 
 import anyio
 
-from inspect_ai._util.logger import warn_once
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.hooks._hooks import (
     Hooks,
     RunEnd,
@@ -33,28 +32,21 @@ from ._mapping import SampleIds
 if TYPE_CHECKING:
     from ._exporter import SampleTraceExporter
 
-logger = getLogger(__name__)
-
 OTEL_ENABLED_ENV = "INSPECT_OTEL_ENABLED"
 OTEL_HOOKS_NAME = "otel"
 
 
-def otel_enabled() -> bool:
-    """Whether `INSPECT_OTEL_ENABLED` is `1`, `true` or `yes` and the exporter is installed.
+def otel_switch_on() -> bool:
+    """Whether `INSPECT_OTEL_ENABLED` is `1`, `true` or `yes`.
 
-    Without the `telemetry` extra, a set variable gives a one-time warning.
     Read on each call, as `INSPECT_DOCKER_EXEC` is.
     """
-    if os.environ.get(OTEL_ENABLED_ENV, "").lower() not in ("1", "true", "yes"):
-        return False
-    if not _exporter_installed():
-        warn_once(
-            logger,
-            f"{OTEL_ENABLED_ENV} is ignored because the OTel exporter isn't "
-            "installed. Install it with `pip install inspect_ai[telemetry]`.",
-        )
-        return False
-    return True
+    return os.environ.get(OTEL_ENABLED_ENV, "").lower() in ("1", "true", "yes")
+
+
+def otel_enabled() -> bool:
+    """Whether `INSPECT_OTEL_ENABLED` is set and the exporter is installed."""
+    return otel_switch_on() and exporter_installed()
 
 
 def register_otel_hooks() -> None:
@@ -62,10 +54,20 @@ def register_otel_hooks() -> None:
 
     Registering only when enabled keeps the hooks out of Inspect's startup
     message for runs that don't use them.
+
+    Raises:
+        PrerequisiteError: `INSPECT_OTEL_ENABLED` is set, and the `telemetry`
+            extra isn't installed.
     """
     global _registered
-    if _registered or not otel_enabled():
+    if _registered or not otel_switch_on():
         return
+    if not exporter_installed():
+        raise PrerequisiteError(
+            f"{OTEL_ENABLED_ENV} is set, but the OTel exporter isn't installed. "
+            "Install it with `pip install inspect_ai[telemetry]`, or unset "
+            f"{OTEL_ENABLED_ENV}."
+        )
     hooks(
         name=OTEL_HOOKS_NAME, description="Exports sample runs as OpenTelemetry traces."
     )(OTelHooks)
@@ -155,7 +157,8 @@ class OTelHooks(Hooks):
 
 
 @functools.cache
-def _exporter_installed() -> bool:
+def exporter_installed() -> bool:
+    """Whether the `telemetry` extra's OTel SDK and OTLP/HTTP exporter can be imported."""
     try:
         importlib.import_module("opentelemetry.sdk.trace")
         importlib.import_module("opentelemetry.exporter.otlp.proto.http")
