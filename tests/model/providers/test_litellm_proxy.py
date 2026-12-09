@@ -5019,16 +5019,22 @@ def _owned(kind: list[str], label: str) -> list[str]:
     ).stdout.split()
 
 
+@pytest.fixture
+def held_proxy_slot() -> Iterator[None]:
+    with proxy_slot():
+        yield
+
+
 @skip_if_no_litellm_proxy_database
 @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
 @pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGKILL"])
 def test_killed_test_process_leaves_no_containers(
-    signal_name: str, tmp_path: Path
+    signal_name: str, tmp_path: Path, held_proxy_slot: None
 ) -> None:
     sig = signal.Signals[signal_name]
     label = None
     # the helper's proxy runs under this process's slot
-    with proxy_slot(), _helper_process(_OWNER_SCRIPT, str(tmp_path)) as owner:
+    with _helper_process(_OWNER_SCRIPT, str(tmp_path)) as owner:
         assert owner.stdout is not None
         try:
             assert select.select([owner.stdout], [], [], 120)[0], "nothing started"

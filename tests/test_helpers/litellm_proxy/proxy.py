@@ -147,12 +147,22 @@ def litellm_proxy_image_available() -> bool:
     return result.returncode == 0
 
 
+_TIME_THE_TEST_ALONE = pytest.mark.timeout(func_only=True)
+"""Keeps fixture setup out of a proxy test's `--timeout`.
+
+A test waits there for a machine slot for as long as other test processes hold
+them all, which under xdist is as long as those processes' proxy tests take.
+"""
+
+
 def skip_if_no_litellm_proxy(func: F) -> F:
     return pytest.mark.slow(
-        pytest.mark.skipif(
-            not litellm_proxy_image_available(),
-            reason=f"Requires Docker and the {LITELLM_PROXY_IMAGE} image available locally.",
-        )(func)
+        _TIME_THE_TEST_ALONE(
+            pytest.mark.skipif(
+                not litellm_proxy_image_available(),
+                reason=f"Requires Docker and the {LITELLM_PROXY_IMAGE} image available locally.",
+            )(func)
+        )
     )
 
 
@@ -179,11 +189,13 @@ def postgres_image_available() -> bool:
 
 def skip_if_no_litellm_proxy_database(func: F) -> F:
     return pytest.mark.slow(
-        pytest.mark.skipif(
-            not postgres_image_available(),
-            reason=f"Requires Docker and the {LITELLM_PROXY_IMAGE} and "
-            f"{POSTGRES_IMAGE} images available locally.",
-        )(func)
+        _TIME_THE_TEST_ALONE(
+            pytest.mark.skipif(
+                not postgres_image_available(),
+                reason=f"Requires Docker and the {LITELLM_PROXY_IMAGE} and "
+                f"{POSTGRES_IMAGE} images available locally.",
+            )(func)
+        )
     )
 
 
