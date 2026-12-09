@@ -89,9 +89,12 @@ the yielded `SandboxAgentBridge`. In inspect_swe (`src/inspect_swe/`:
 `_kimi_code`, `_mini_swe_agent`, `_deepseek_harness`, `_antigravity` and
 the three `acp/_agents`), uses are `bridge.state` (27), `bridge.port` (15)
 and `bridge.mcp_server_configs` (17), plus one read of
-`bridge.bridged_tools`. The repo's own uses are `examples/evals_in_eval/claude.py`
-(`examples/http_proxy/remap.py` relays HTTP to the proxy) and tests under
-`tests/agent/` and `tests/log/`. Nothing outside Inspect calls
+`bridge.bridged_tools`. The repo's own direct uses are the examples
+`examples/evals_in_eval/claude.py` and `examples/http_proxy/claude.py`
+(`examples/http_proxy/remap.py` relays HTTP to the proxy) and tests in
+several areas, mostly `tests/agent/` with others under `tests/log/`,
+`tests/sentinel/`, `tests/tools/`, `tests/util/` and `tests/` itself.
+Nothing outside Inspect calls
 the service closures or `SandboxAgentBridge`'s constructor.
 
 ### What `sandbox_agent_bridge()` does
@@ -284,11 +287,12 @@ none was recovered: a provider error, a policy refusal
 conversion error.
 
 Request conversion errors are returned as API errors: a body the host's
-translation cannot convert (a missing `messages`, a `messages` that is not
-a list) is answered with a 400 whose message is the translation's error,
+translation cannot convert (a missing `messages`, for example) is
+answered with a 400 whose message is the translation's error,
 and the host logs a warning with its traceback, as for any non-provider
 error. Conversion does not validate the whole request, so transports must
-validate their accepted format, including model values. For example, the
+validate their accepted format, including model values and message
+shapes (a `messages` of `""` or `{}` converts to an empty conversation). For example, the
 host converts a Chat Completions, Responses or Anthropic body whose
 `model` is `null`, empty or whitespace (it coerces the value with `str()`)
 and generates with whatever model the routing rules resolve that name to,
@@ -305,9 +309,10 @@ already is, so a scaffold sees the same error from either transport.
 A handler raises only:
 
 - `RuntimeError` for misuse, before doing any work: a handler awaited after
-  the session closed, from a task whose active sample is not the one the
-  session was entered in, or with active limits other than those active
-  when the session was entered (see [Limits](#limits)).
+  the session closed, on an event loop other than the one the session was
+  entered on (another thread's, say), from a task whose active sample is
+  not the one the session was entered in, or with active limits other than
+  those active when the session was entered (see [Limits](#limits)).
 - Cancellation, when the caller's scope is cancelled.
 
 So a transport needs no knowledge of Inspect's exception types: it relays
@@ -372,7 +377,19 @@ rules hold for every transport:
   reply, as it can a requested failure's reply today. When both happen, a
   termination wins over a requested failure, whichever came first, as a
   termination in the escaping exception wins today.
-- **Enclosing cancellation** passes through unchanged, as today.
+- **A termination wins over an enclosing cancellation.** Once a
+  termination is recorded, the session raises it on every way out of the
+  block, including an exit by cancellation from an enclosing scope (an
+  `apply_limits([time_limit(...)], catch_errors=True)` around the agent
+  whose timeout fires during teardown, say), so that scope cannot absorb
+  the cancellation and carry on with the sample. Today's rule of
+  delivering a pending enclosing cancellation before the error the
+  session raises (`_deliver_enclosing_cancellation` in
+  `_error_after_unwind`) applies to requested failures and kept limits
+  only. Mechanism: the session's exit checks for a recorded termination
+  before anything else, on the cancellation path too; no timer.
+- **Enclosing cancellation** otherwise passes through unchanged, as
+  today.
 - **Other errors** from the block propagate unchanged.
 
 The sandbox transport keeps today's termination path: its dispatcher
@@ -443,9 +460,9 @@ attributes and the proxy's wire format stay.
   uses the same monitor, which must let a termination replace an earlier
   requested failure (`request_fail` keeps the first error today).
 - Error bodies: three small functions mirrored from the proxy.
-- Misuse checks: compare `sample_active()` and the innermost limit of
-  each kind with those recorded at entry, and a closed flag, all from
-  existing state.
+- Misuse checks: compare the running event loop, `sample_active()` and
+  the innermost limit of each kind with those recorded at entry, and a
+  closed flag, all from existing state.
 - Tamper-evident store: one `check_supported` call at session entry, with
   a requirement of its own that names `agent_bridge_session()` in the
   refusal, as the existing ones name `agent_bridge()` and
@@ -618,8 +635,14 @@ same Docker coverage. No new job or secret.
    (handler contract, what the transport owns, task ownership, the limit
    rule, the example), the reference pages, the refused
    `agent_bridge_session()` in the Supported Setups table and prose of
-   `docs/tamper-evident-logs.qmd`, and the session/transport split in
-   `design/agent-bridge-trust-model.md`.
+   `docs/tamper-evident-logs.qmd`, the session/transport split in
+   `design/agent-bridge-trust-model.md`, and the working-time
+   descriptions that name `sandbox_agent_bridge()` as untracked
+   (`working_limit()` and `suspend_working_limit()` in
+   `ai/util/_limit.py`, the two working-time fields in `ai/log/_log.py`,
+   `ai/event/_subtask.py`), which gain `agent_bridge_session()`. The
+   `log/_log.py` change is description-only; the repo's schema and type
+   generation process governs whether generated files follow.
 
 ## Open questions
 
