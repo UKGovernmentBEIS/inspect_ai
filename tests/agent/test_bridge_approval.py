@@ -50,6 +50,7 @@ from test_helpers.service_dispatch import (
     serve_beside_failure_monitor,
 )
 from test_helpers.utils import (
+    recorded_kind,
     skip_if_no_anthropic,
     skip_if_no_google,
     skip_if_no_openai,
@@ -14879,7 +14880,7 @@ async def test_a_regeneration_after_a_rejection_keeps_the_request_s_origin(
             ),
         )
     assert run.generations == 2
-    assert [g.event.origin for g in generations] == [origin, origin]
+    assert [recorded_kind(g.event) for g in generations] == [origin, origin]
 
 
 # ---------------------------------------------------------------------------

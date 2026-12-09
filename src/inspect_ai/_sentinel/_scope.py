@@ -18,12 +18,8 @@ ModelOrigin = Literal[
     "sentinel",
     "scorer",
     "setup",
-    "utility",
 ]
-"""Where a model call was made (`ModelEvent.origin`); only `"agent"` is an agent turn.
-
-`"utility"` is a bridged request's call that its agent classified as utility (`set_agent_bridge_context()`): not an agent turn, but checked by sentinels as one (`is_checked_turn()`).
-"""
+"""Where a model call was made (`ModelEvent.origin`); only `"agent"` is an agent turn."""
 
 # the name of an agent bridge's tool-stage check span (type `sentinel`), which
 # replay never assigns to a native call
@@ -65,22 +61,23 @@ def sentinel_scope(origin: ModelOrigin, *, final: bool = False) -> Iterator[None
 
 
 def current_origin() -> ModelOrigin:
-    """The origin of a model call made here: the innermost region's kind, `"setup"` for an agent call outside the solve.
+    """The origin of a model call made here: the innermost region's kind, `"setup"` for an agent call outside the solve."""
+    origin = _scope.get().origin
+    return "setup" if origin == "agent" and not solving() else origin
 
-    An agent call (not in a final region) made where the agent bridge context (`current_agent_bridge_context()`) is utility's is `"utility"`.
+
+def classified_utility() -> bool:
+    """Whether an agent turn made here is for a bridged request its agent classified as utility (`ModelEvent.utility`).
+
+    The agent bridge context (`current_agent_bridge_context()`) is utility's, and a model call made here is an agent turn (a final region's origin is never `"agent"`). The call is still an agent turn: the classification comes from the agent's own requests, so it changes how the call is shown and nothing a sentinel checks.
     """
     # deferred: importing it loads `inspect_ai.agent`, which imports this module
     from inspect_ai.agent._bridge.context import current_agent_bridge_context
 
-    scope = _scope.get()
-    if scope.origin != "agent":
-        return scope.origin
-    if not solving():
-        return "setup"
+    if current_origin() != "agent":
+        return False
     context = current_agent_bridge_context()
-    if not scope.final and context is not None and context.kind == "utility":
-        return "utility"
-    return "agent"
+    return context is not None and context.kind == "utility"
 
 
 def is_agent_turn(origin: str | None) -> bool:
@@ -91,27 +88,18 @@ def is_agent_turn(origin: str | None) -> bool:
     return origin == "agent"
 
 
-def is_checked_turn(origin: str | None) -> bool:
-    """Whether a sentinel checks a model call with this origin at its generate stages, live and in replay.
-
-    An agent turn, or a call its bridged agent classified as utility: the classification comes from the agent's own requests, so it shapes the timeline but does not exempt the call from monitoring.
-    """
-    return origin in ("agent", "utility")
-
-
 def adds_no_turn(event: "ModelEvent") -> bool:
     """Whether a model call returned no message outside the agent's turns.
 
     Native compaction's events have no message and a non-agent origin, which
     is `"compaction"` or, inside a final scope such as a scorer's, that
-    scope's origin. An agent turn with no message (e.g. a sentinel's refusal),
-    a bridged agent's `"utility"` request with none (a sidecar ending it) and
-    logs that predate `origin` are kept.
+    scope's origin. An agent turn with no message (e.g. a sentinel's refusal)
+    and logs that predate `origin` are kept.
     """
     return (
         event.output.empty
         and event.origin is not None
-        and not is_checked_turn(event.origin)
+        and not is_agent_turn(event.origin)
     )
 
 

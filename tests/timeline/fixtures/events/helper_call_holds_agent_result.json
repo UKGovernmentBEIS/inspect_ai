@@ -1,5 +1,5 @@
 {
-  "description": "A bridged sub-agent finishes just before a summary request its scaffold classifies as utility (recorded with origin \"utility\"), so its result reaches only that call's input, and the next call's input holds the summary instead. The sub-agent's result is still found: results are extracted while every model call is in its span's content, before calls are wrapped as utility. The summary is the last model call before the compaction, which scanners read the conversation before it from, so it is not wrapped.",
+  "description": "A sub-agent finishes just before a summary call made under another system prompt, so its result reaches only that call's input, and the next call's input holds the summary instead. The summary call is wrapped as utility, and the sub-agent's result is still found: results are extracted while every model call is in its span's content, before calls are wrapped as utility.",
   "events": [
     {
       "event": "span_begin",
@@ -215,7 +215,7 @@
       "input": [
         {
           "role": "system",
-          "content": "You are the main assistant."
+          "content": "You are a summarizer."
         },
         {
           "role": "user",
@@ -285,7 +285,7 @@
           "total_tokens": 6
         }
       },
-      "origin": "utility"
+      "origin": "agent"
     },
     {
       "event": "compaction",
@@ -360,7 +360,6 @@
         "m1",
         "t1",
         "m2",
-        "sm",
         "cmp",
         "m3"
       ],
@@ -371,6 +370,14 @@
           "agent_result": "found it",
           "event_uuids": [
             "s1"
+          ]
+        },
+        {
+          "id": "utility-sm",
+          "name": "utility",
+          "utility": true,
+          "event_uuids": [
+            "sm"
           ]
         }
       ]

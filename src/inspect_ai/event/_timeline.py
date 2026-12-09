@@ -593,7 +593,7 @@ def _classify_spans(
 
     Agent results are extracted first, while every model call is still in its span's content: a result can reach only a call that is then wrapped as utility, such as a summary call just after the sub-agent finished.
 
-    A call recorded as `"utility"` gets the rules of one recorded as `"agent"` in every pass (`_may_be_turn`), so recording that origin changes nothing in the tree.
+    A bridged request's `ModelEvent.utility` classification is not read here, so it changes nothing in the tree: depth-limited scans and replay read this tree, and the classification comes from a request the sandbox can shape. The viewer shows these calls as utility.
     """
     _extract_agent_results(root, inputs)
     turns = _continuity(root, inputs) if continuity else None
@@ -1982,8 +1982,7 @@ def _wrap_utility_events(
     ``inputs.outside``, is utility and never sets the primary prompt. A call
     recorded as ``"agent"`` goes through the rules above, as a call with no
     ``origin`` does, since a bridged agent's warm-ups and helper calls are
-    recorded as ``"agent"``. So does a call recorded as ``"utility"``
-    (``_may_be_turn``).
+    recorded as ``"agent"``.
 
     With `turns` (replay's log driver only: `_continuity`), where calls
     record no ``origin`` and one of a conversation's calls continues another,
@@ -2102,13 +2101,10 @@ def is_utility_wrapper(span: TimelineSpan) -> bool:
 
 
 def _may_be_turn(event: ModelEvent, inputs: _Inputs) -> bool:
-    """An agent turn by its recorded origin, or a call that records none and is not in `inputs.outside`.
-
-    A call recorded as `"utility"` is judged as one recorded as `"agent"`, which it was before bridged requests recorded that origin. Depth-limited scans and replay read this tree, so the classification, which comes from a request the sandbox can shape, does not change it. The viewer shows these calls as utility.
-    """
+    """An agent turn by its recorded origin, or a call that records none and is not in `inputs.outside`."""
     if event.origin is None:
         return id(event) not in inputs.outside
-    return event.origin == "utility" or is_agent_turn(event.origin)
+    return is_agent_turn(event.origin)
 
 
 def _is_warmup_call(event: ModelEvent, inputs: _Inputs) -> bool:

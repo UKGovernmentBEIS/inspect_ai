@@ -7408,10 +7408,11 @@ async def test_a_utility_bridge_request_is_checked_at_generate(kind: str) -> Non
 
     seen: list[StageSeen] = []
     await run_bridge_request(seen, filter=classifying_filter)
-    # recorded as utility, but checked as an agent turn
+    # marked utility, and checked as the agent turn it is
     assert stages(seen) == {BeforeGenerate, AfterGenerate}
-    assert [e.origin for e in transcript().events if isinstance(e, ModelEvent)] == [
-        "utility" if kind == "utility" else "agent"
+    events = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    assert [(e.origin, e.utility) for e in events] == [
+        ("agent", True if kind == "utility" else None)
     ]
 
 

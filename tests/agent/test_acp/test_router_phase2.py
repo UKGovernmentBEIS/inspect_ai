@@ -44,12 +44,7 @@ from inspect_ai.agent._acp.transport_live import LiveAcpTransport
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._tool import ToolEvent
 from inspect_ai.log._transcript import Transcript, _transcript
-from inspect_ai.model import (
-    ChatMessageAssistant,
-    ChatMessageUser,
-    ModelInfo,
-    set_model_info,
-)
+from inspect_ai.model import ChatMessageAssistant, ModelInfo, set_model_info
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import (
     ChatCompletionChoice,
@@ -585,37 +580,6 @@ def test_cache_hit_empty_output_emits_no_marker() -> None:
         # Straight to complete — no pending phase.
         tr._event(event)
         assert published == []
-    finally:
-        _transcript.reset(token)
-
-
-@pytest.mark.parametrize(
-    ("origin", "shown"), [("agent", True), ("utility", True), ("compaction", False)]
-)
-def test_an_empty_call_shows_its_new_input_unless_it_adds_no_turn(
-    origin: str, shown: bool
-) -> None:
-    """A call with no output message still shows the user message it was sent, if it is a turn.
-
-    An agent turn or a bridged agent's utility request a sentinel ended is one; a native compaction request is not.
-    """
-    tr = Transcript()
-    token = _transcript.set(tr)
-    try:
-        session = _new_session()
-        _, published = _attach_router(session)
-        tr._event(
-            ModelEvent(
-                model=_TEST_MODEL,
-                origin=origin,
-                input=[ChatMessageUser(content="Do the thing.")],
-                tools=[],
-                tool_choice="auto",
-                config=GenerateConfig(),
-                output=ModelOutput(model=_TEST_MODEL, choices=[]),
-            )
-        )
-        assert bool(published) == shown
     finally:
         _transcript.reset(token)
 

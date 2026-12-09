@@ -20,6 +20,7 @@ from test_helpers.service_dispatch import (
     serve_beside_failure_monitor,
 )
 from test_helpers.stand_in_sidecar import WINDOW, StandInSidecar, Turn
+from test_helpers.utils import recorded_kind
 
 from inspect_ai import Task, eval_async
 from inspect_ai import eval as inspect_eval
@@ -8713,7 +8714,9 @@ def test_a_sandbox_bridged_call_classified_as_utility_is_judged(
     assert log.status == "success", log.error
     assert log.samples is not None
     [sample] = log.samples
-    assert [e.origin for e in sample.events if isinstance(e, ModelEvent)] == [origin]
+    assert [recorded_kind(e) for e in sample.events if isinstance(e, ModelEvent)] == [
+        origin
+    ]
     assert [_context(r) is not None for r in stand_in.model_calls] == [True]
 
 

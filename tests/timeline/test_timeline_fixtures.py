@@ -16,7 +16,7 @@ the driver's tree as "expected_continuity".
 
 import json
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 import pytest
 from pydantic import TypeAdapter
@@ -274,7 +274,7 @@ def test_an_agent_result_only_a_utility_call_holds_is_found_with_pooled_inputs()
     from inspect_ai.event._pool import condense_model_event_inputs
     from inspect_ai.event._timeline import _timeline_build
 
-    fixture = _load_fixture("utility_request_holds_agent_result")
+    fixture = _load_fixture("helper_call_holds_agent_result")
     events = _events_adapter.validate_python(fixture["events"])
     condensed, _, entries = condense_model_event_inputs(events, 0, {})
     pool = [message for _, message in entries]
@@ -288,7 +288,7 @@ def test_an_agent_span_named_like_a_utility_wrapper_is_not_one() -> None:
     # wrapper the timeline makes for a utility call of its parent
     from inspect_ai.event._timeline import is_utility_wrapper
 
-    fixture = _load_fixture("origin_utility_calls_stay_in_the_agent")
+    fixture = _load_fixture("utility_requests_stay_in_the_agent")
     events: list[dict[str, Any]] = fixture["events"]
     answer = next(e for e in events if e.get("uuid") == "m3")
     system = {"role": "system", "content": "You are a helper."}
@@ -334,109 +334,3 @@ def test_an_agent_span_named_like_a_utility_wrapper_is_not_one() -> None:
     assert sorted(utility) == ["utility-helper", "utility-w1"]
     assert is_utility_wrapper(utility["utility-w1"])
     assert not is_utility_wrapper(utility["utility-helper"])
-
-
-# =============================================================================
-# Recording a call as "utility" does not change the timeline
-# =============================================================================
-
-
-def _model_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    found: list[dict[str, Any]] = []
-    for event in events:
-        if event["event"] == "model":
-            found.append(event)
-        found.extend(_model_events(event.get("events") or []))
-    return found
-
-
-class _Variant(NamedTuple):
-    """The same events with some model calls recorded as "agent" and as "utility"."""
-
-    name: str
-    as_agent: list[dict[str, Any]]
-    as_utility: list[dict[str, Any]]
-
-
-def _origin_variants(fixture_name: str, unrecorded: bool = False) -> list[_Variant]:
-    """A fixture's events with some of its agent calls recorded as "utility", beside the same events with those calls recorded as "agent".
-
-    The variants take every agent call, every agent call that makes no tool call, and each agent call alone. A fixture that records no origin is read with every call recorded as "agent", which `timeline_build` treats alike; with `unrecorded`, only the calls a variant takes record one, as in a log whose other calls predate `origin`.
-    """
-    import copy
-
-    raw: list[dict[str, Any]] = _load_fixture(fixture_name)["events"]
-    without_origin = _without_origin(raw)
-    base = copy.deepcopy(
-        _recorded_as_agent(raw) if without_origin and not unrecorded else raw
-    )
-    for event in _model_events(base):
-        if event.get("origin") == "utility":
-            event["origin"] = "agent"
-    calls = _model_events(base)
-    agent = [
-        index
-        for index, event in enumerate(calls)
-        if event.get("origin", "agent" if without_origin else None) == "agent"
-    ]
-
-    def recorded(indexes: list[int], origin: str) -> list[dict[str, Any]]:
-        events = copy.deepcopy(base)
-        taken = _model_events(events)
-        for index in indexes:
-            taken[index]["origin"] = origin
-        return events
-
-    def variant(name: str, indexes: list[int]) -> _Variant:
-        return _Variant(name, recorded(indexes, "agent"), recorded(indexes, "utility"))
-
-    def calls_tools(event: dict[str, Any]) -> bool:
-        return any(
-            choice["message"].get("tool_calls")
-            for choice in (event.get("output") or {}).get("choices") or []
-        )
-
-    return [
-        variant("every call", agent),
-        variant(
-            "every call without tool calls",
-            [i for i in agent if not calls_tools(calls[i])],
-        ),
-        *(variant(f"call {calls[i].get('uuid', i)}", [i]) for i in agent),
-    ]
-
-
-def _tree(span: TimelineSpan) -> Any:
-    """A span's tree, events by uuid."""
-    return (
-        span.model_dump(exclude={"content", "branches"}),
-        [
-            item.event.uuid if isinstance(item, TimelineEvent) else _tree(item)
-            for item in span.content
-        ],
-        [_tree(branch) for branch in span.branches],
-    )
-
-
-@pytest.mark.parametrize(
-    "build", ["public", "continuity", "continuity, other calls unrecorded"]
-)
-@pytest.mark.parametrize("fixture_name", _fixture_names())
-def test_recording_calls_as_utility_does_not_change_the_timeline(
-    fixture_name: str, build: str
-) -> None:
-    # a bridged agent classifies its own requests, and depth-limited scans and
-    # replay read the tree, so the classification must not change it
-    from inspect_ai.event._timeline import _timeline_build
-
-    continuity = build != "public"
-    for name, agent, utility in _origin_variants(
-        fixture_name, unrecorded=build.endswith("unrecorded")
-    ):
-        as_agent = _timeline_build(
-            _events_adapter.validate_python(agent), continuity=continuity
-        )
-        as_utility = _timeline_build(
-            _events_adapter.validate_python(utility), continuity=continuity
-        )
-        assert _tree(as_utility.root) == _tree(as_agent.root), name

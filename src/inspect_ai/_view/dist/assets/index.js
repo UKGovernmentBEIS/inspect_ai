@@ -46925,10 +46925,9 @@ function isModelEvent(event) {
 * Native compaction logs its provider requests as model events with no
 * message and a non-agent origin: "compaction", or an enclosing scope's
 * origin such as "scorer". They are not turns of the conversation. An agent
-* turn with no message (e.g. a sentinel's refusal), a bridged agent's
-* "utility" request with none (a sidecar ending it) and logs that predate
+* turn with no message (e.g. a sentinel's refusal) and logs that predate
 * `origin` still count as turns. Mirrors inspect_ai's log recovery.
-*/ var modelCallAddsNoTurn = (event) => event.output.choices.length === 0 && event.origin != null && event.origin !== "agent" && event.origin !== "utility";
+*/ var modelCallAddsNoTurn = (event) => event.output.choices.length === 0 && event.origin != null && event.origin !== "agent";
 // ../../packages/inspect-common/src/utils/modelRoles.ts
 var kModelNameSeparator = ", ";
 /**
@@ -85918,8 +85917,7 @@ function eventToNode(event) {
 * A call whose recorded `origin` is not "agent" is utility and never sets
 * the primary prompt. A call recorded as "agent" goes through the rules
 * above, as a call with no `origin` does, since a bridged agent's warm-ups
-* and helper calls are recorded as "agent". So does a call recorded as
-* "utility" (mayBeTurn).
+* and helper calls are recorded as "agent".
 *
 * Operates recursively on the entire span tree.
 */ function wrapUtilityEvents(agent) {
@@ -85969,14 +85967,8 @@ function eventToNode(event) {
 */ function isAgentTurn(origin) {
 	return origin === "agent";
 }
-/**
-* An agent turn by its recorded origin, or a call that records none.
-*
-* A call recorded as "utility" is judged as one recorded as "agent", which
-* it was before bridged requests recorded that origin, so buildTimeline
-* matches Python's timeline_build. wrapUtilityRequests shows it as utility.
-*/ function mayBeTurn(event) {
-	return event.origin == null || event.origin === "utility" || isAgentTurn(event.origin);
+/** An agent turn by its recorded origin, or a call that records none. */ function mayBeTurn(event) {
+	return event.origin == null || isAgentTurn(event.origin);
 }
 /**
 * Whether a model call used a tool: a tool call, or a provider-side tool
@@ -85990,15 +85982,15 @@ function eventToNode(event) {
 	});
 }
 /**
-* A timeline with each model call recorded as "utility" that used no tool
-* shown as a utility span, for display.
+* A timeline with each agent turn recorded with `utility` set that used no
+* tool shown as a utility span, for display.
 *
 * A bridged agent classifies a request as utility (a summary, a title). The
 * classification comes from the request, which the sandbox can shape, so a
 * call that acts is not hidden by it, and a span whose every model call
-* would be hidden keeps its last. Python's timeline_build does not wrap
-* these calls, since scans and replay read its tree, so this also applies to
-* the timelines a log stores.
+* would be hidden keeps its last. Neither timeline builder reads the
+* classification, since scans and replay read Python's tree, so this also
+* applies to the timelines a log stores.
 */ function wrapUtilityRequests(timeline) {
 	return {
 		...timeline,
@@ -86013,11 +86005,11 @@ function eventToNode(event) {
 */ function unwrapUtilityRequest(item) {
 	if (item.type !== "span" || !item.utility || item.content.length !== 1) return [item];
 	const [wrapped] = item.content;
-	return wrapped?.type === "event" && wrapped.event.event === "model" && wrapped.event.origin === "utility" && wrapped.event.uuid != null && wrapped.event.span_id !== item.id && item.id === `utility-origin-${wrapped.event.uuid}` ? [wrapped] : [item];
+	return wrapped?.type === "event" && wrapped.event.event === "model" && wrapped.event.utility === true && wrapped.event.uuid != null && wrapped.event.span_id !== item.id && item.id === `utility-request-${wrapped.event.uuid}` ? [wrapped] : [item];
 }
 function wrapUtilityRequestsIn(span) {
 	if (span.utility) return span;
-	const hides = (item) => item.type === "event" && item.event.event === "model" && item.event.origin === "utility" && !acts(item.event);
+	const hides = (item) => item.type === "event" && item.event.event === "model" && item.event.utility === true && !acts(item.event);
 	const calls = span.content.flatMap((item, index) => item.type === "event" && item.event.event === "model" ? [index] : []);
 	const kept = calls.every((index) => {
 		const item = span.content[index];
@@ -86026,7 +86018,7 @@ function wrapUtilityRequestsIn(span) {
 	const content = span.content.map((item, index) => {
 		if (item.type === "span") return wrapUtilityRequestsIn(item);
 		if (!hides(item) || index === kept) return item;
-		return createTimelineSpan(`utility-origin-${item.event.uuid ?? `${span.id}-${index}`}`, "utility", "agent", [item], true);
+		return createTimelineSpan(`utility-request-${item.event.uuid ?? `${span.id}-${index}`}`, "utility", "agent", [item], true);
 	});
 	return new TimelineSpan({
 		id: span.id,

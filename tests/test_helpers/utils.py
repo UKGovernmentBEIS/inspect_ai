@@ -23,6 +23,7 @@ from inspect_ai import Task, eval, task
 from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai._util.entrypoints import clear_entry_points_state, ensure_entry_points
 from inspect_ai.dataset import Sample
+from inspect_ai.event import ModelEvent
 from inspect_ai.model import ChatMessage, ModelName, ModelOutput
 from inspect_ai.scorer import match
 from inspect_ai.solver import Generate, TaskState, generate, solver
@@ -804,3 +805,11 @@ def written_text(directory: Path) -> str:
         else:
             text.append(path.read_bytes().decode(errors="replace"))
     return "\n".join(text)
+
+
+def recorded_kind(event: ModelEvent) -> str | None:
+    """A model call's `origin`, or `"utility"` for an agent turn recorded with `ModelEvent.utility` set."""
+    if event.utility:
+        assert event.origin == "agent"
+        return "utility"
+    return event.origin

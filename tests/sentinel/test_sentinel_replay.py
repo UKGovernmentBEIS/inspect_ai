@@ -19,7 +19,7 @@ import pytest
 import tenacity
 from pydantic import BaseModel, JsonValue, TypeAdapter
 from shortuuid import uuid
-from test_helpers.utils import collide_murmur3
+from test_helpers.utils import collide_murmur3, recorded_kind
 
 from inspect_ai import Task, eval
 from inspect_ai._sentinel._integration import (
@@ -10077,7 +10077,7 @@ def r7_bridged_utility_log(
         scaffold=openai_scaffold(filter=r7_classifies_the_first_request_as_utility()),
     )
     assert [
-        e.origin for e in logged_sample(log).events if isinstance(e, ModelEvent)
+        recorded_kind(e) for e in logged_sample(log).events if isinstance(e, ModelEvent)
     ] == ["utility", "agent"]
     return log, seen
 

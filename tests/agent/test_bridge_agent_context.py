@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 import anyio
 import pytest
+from test_helpers.utils import recorded_kind
 
 from inspect_ai.agent._agent import AgentState
 from inspect_ai.agent._bridge.anthropic_api_impl import (
@@ -620,7 +621,7 @@ def test_setter_raises_outside_scope() -> None:
         set_agent_bridge_context(AgentBridgeContext("root"))
 
 
-# --- utility requests record origin="utility" -------------------------------
+# --- utility requests record ModelEvent.utility ------------------------------
 
 
 def _classifying_filter(kind: Kind | None, generate: bool = False) -> Any:
@@ -673,20 +674,34 @@ async def _bridged_origins(
         (None, "agent"),
     ],
 )
-async def test_utility_request_records_utility_origin(
+async def test_utility_request_is_recorded_as_utility(
     kind: Kind | None, origin: str, generate: bool
 ) -> None:
-    from inspect_ai._sentinel._scope import current_origin, sentinel_solving
+    from inspect_ai._sentinel._scope import classified_utility, sentinel_solving
 
     with sentinel_solving():
         events = await _bridged_origins(_classifying_filter(kind, generate))
-        # the request's origin does not outlive it
-        assert current_origin() == "agent"
+        # the request's classification does not outlive it
+        assert not classified_utility()
     # the bridge's generation, or the one the filter made and returned
-    assert [event.origin for event in events] == [origin]
+    assert [recorded_kind(event) for event in events] == [origin]
 
 
-async def test_utility_origin_resets_with_the_context() -> None:
+async def test_the_utility_mark_survives_serialization_and_is_omitted_when_unset() -> (
+    None
+):
+    from inspect_ai._sentinel._scope import sentinel_solving
+
+    with sentinel_solving():
+        [marked] = await _bridged_origins(_classifying_filter("utility"))
+        [plain] = await _bridged_origins(_classifying_filter("root"))
+    dumped = marked.model_dump(mode="json", exclude_none=True)
+    assert (dumped["origin"], dumped["utility"]) == ("agent", True)
+    assert ModelEvent.model_validate(dumped).utility is True
+    assert "utility" not in plain.model_dump(mode="json", exclude_none=True)
+
+
+async def test_utility_recording_resets_with_the_context() -> None:
     from inspect_ai._sentinel._scope import sentinel_solving
 
     async def reclassify(
@@ -703,10 +718,10 @@ async def test_utility_origin_resets_with_the_context() -> None:
 
     with sentinel_solving():
         events = await _bridged_origins(reclassify)
-    assert [event.origin for event in events] == ["utility", "agent"]
+    assert [recorded_kind(event) for event in events] == ["utility", "agent"]
 
 
-async def test_utility_origin_does_not_reach_a_retry() -> None:
+async def test_utility_recording_does_not_reach_a_retry() -> None:
     from inspect_ai._sentinel._scope import sentinel_solving
 
     calls = {"n": 0}
@@ -741,7 +756,7 @@ async def test_utility_origin_does_not_reach_a_retry() -> None:
             GenerateConfig(),
             requested_model="scaffold-slug",
         )
-    assert [g.event.origin for g in generations] == ["agent"]
+    assert [recorded_kind(g.event) for g in generations] == ["agent"]
 
 
 @pytest.mark.parametrize("outer", ["environment", "helper"])
@@ -751,7 +766,7 @@ async def test_utility_request_keeps_an_outer_origin(outer: Any) -> None:
 
     with sentinel_solving(), model_origin(outer):
         events = await _bridged_origins(_classifying_filter("utility"))
-    assert [event.origin for event in events] == [outer]
+    assert [recorded_kind(event) for event in events] == [outer]
 
 
 async def test_utility_request_keeps_a_tool_s_origin() -> None:
@@ -759,12 +774,12 @@ async def test_utility_request_keeps_a_tool_s_origin() -> None:
 
     with sentinel_solving(), sentinel_scope("tool"):
         events = await _bridged_origins(_classifying_filter("utility"))
-    assert [event.origin for event in events] == ["tool"]
+    assert [recorded_kind(event) for event in events] == ["tool"]
 
 
 async def test_utility_request_outside_the_solve_is_setup() -> None:
     events = await _bridged_origins(_classifying_filter("utility"))
-    assert [event.origin for event in events] == ["setup"]
+    assert [recorded_kind(event) for event in events] == ["setup"]
 
 
 @pytest.mark.parametrize("acts", [None, "tool_call", "server_tool_use"])
@@ -876,11 +891,9 @@ async def test_utility_request_stays_in_its_agent_s_timeline_span(
         return found
 
     events = [*first, *utility, *second]
-    assert [event.origin for event in events] == ["agent", "utility", "agent"]
+    assert [recorded_kind(event) for event in events] == ["agent", "utility", "agent"]
     assert bool(utility[0].output.message.tool_calls) == (acts == "tool_call")
     assert build(events) == []
-    as_agent = [event.model_copy(update={"origin": "agent"}) for event in events]
-    assert build(as_agent) == []
 
 
 @pytest.mark.parametrize("kind,bridged", [("root", "agent"), ("utility", "utility")])
@@ -917,7 +930,7 @@ async def test_a_region_inside_the_filter_keeps_its_origin(
 
     with sentinel_solving():
         events = await _bridged_origins(classify_in_region)
-    assert [event.origin for event in events] == [region, region, bridged]
+    assert [recorded_kind(event) for event in events] == [region, region, bridged]
 
 
 async def test_a_utility_classification_outlives_a_span_in_the_filter() -> None:
@@ -938,7 +951,7 @@ async def test_a_utility_classification_outlives_a_span_in_the_filter() -> None:
     with sentinel_solving():
         events = await _bridged_origins(classify_in_span)
     assert current_agent_bridge_context() is None
-    assert [event.origin for event in events] == ["utility"]
+    assert [recorded_kind(event) for event in events] == ["utility"]
 
 
 @pytest.mark.parametrize(
@@ -980,12 +993,12 @@ async def test_a_nested_request_records_its_own_classification(
     with sentinel_solving():
         events = await _bridged_origins(nesting)
     # the nested request's generation, then the outer request's
-    assert [event.origin for event in events] == origins
+    assert [recorded_kind(event) for event in events] == origins
 
 
 async def test_a_task_spawned_in_a_utility_request_keeps_its_origin() -> None:
     """A spawned task keeps the context it started with, and so its origin, after the request ends."""
-    from inspect_ai._sentinel._scope import current_origin, sentinel_solving
+    from inspect_ai._sentinel._scope import classified_utility, sentinel_solving
     from inspect_ai.model._model import collect_model_events
 
     started = anyio.Event()
@@ -993,13 +1006,13 @@ async def test_a_task_spawned_in_a_utility_request_keeps_its_origin() -> None:
     seen: dict[str, Any] = {}
 
     async def later() -> None:
-        seen["during"] = current_origin()
+        seen["during"] = classified_utility()
         started.set()
         await go.wait()
-        seen["after"] = current_origin()
+        seen["after"] = classified_utility()
         with collect_model_events() as generations:
             await get_model("mockllm/model").generate("later")
-        seen["events"] = [g.event.origin for g in generations]
+        seen["events"] = [recorded_kind(g.event) for g in generations]
 
     with sentinel_solving():
         async with anyio.create_task_group() as tg:
@@ -1018,11 +1031,11 @@ async def test_a_task_spawned_in_a_utility_request_keeps_its_origin() -> None:
 
             events = await _bridged_origins(spawning)
             # the request's own task is reset with the request
-            assert current_origin() == "agent"
+            assert not classified_utility()
             go.set()
 
-    assert [event.origin for event in events] == ["utility"]
-    assert seen == {"during": "utility", "after": "utility", "events": ["utility"]}
+    assert [recorded_kind(event) for event in events] == ["utility"]
+    assert seen == {"during": True, "after": True, "events": ["utility"]}
 
 
 async def test_a_context_set_in_a_spawned_task_is_that_task_s_origin_only() -> None:
@@ -1036,7 +1049,7 @@ async def test_a_context_set_in_a_spawned_task_is_that_task_s_origin_only() -> N
         set_agent_bridge_context(AgentBridgeContext("utility"))
         with collect_model_events() as generations:
             await get_model("mockllm/model").generate("side call")
-        spawned.extend(g.event.origin for g in generations)
+        spawned.extend(recorded_kind(g.event) for g in generations)
 
     async def spawning(
         model: Model,
@@ -1052,7 +1065,7 @@ async def test_a_context_set_in_a_spawned_task_is_that_task_s_origin_only() -> N
         events = await _bridged_origins(spawning)
     assert spawned == ["utility"]
     # the spawned task's call, then the request's own generation
-    assert [event.origin for event in events] == ["utility", "agent"]
+    assert [recorded_kind(event) for event in events] == ["utility", "agent"]
 
 
 async def test_a_custom_compaction_s_own_call_is_utility() -> None:
@@ -1094,11 +1107,15 @@ async def test_a_custom_compaction_s_own_call_is_utility() -> None:
             requested_model="scaffold-slug",
         )
     # compaction's call, the request's generation, the approver's call
-    assert [g.event.origin for g in generations] == ["utility", "agent", "approval"]
+    assert [recorded_kind(g.event) for g in generations] == [
+        "utility",
+        "agent",
+        "approval",
+    ]
 
 
 async def test_a_utility_request_that_raises_leaves_the_next_request_agent() -> None:
-    from inspect_ai._sentinel._scope import current_origin, sentinel_solving
+    from inspect_ai._sentinel._scope import classified_utility, sentinel_solving
 
     async def raising(
         model: Model,
@@ -1113,9 +1130,9 @@ async def test_a_utility_request_that_raises_leaves_the_next_request_agent() -> 
     with sentinel_solving():
         with pytest.raises(ValueError):
             await _bridged_origins(raising)
-        assert current_origin() == "agent"
+        assert not classified_utility()
         events = await _bridged_origins(_classifying_filter(None))
-    assert [event.origin for event in events] == ["agent"]
+    assert [recorded_kind(event) for event in events] == ["agent"]
 
 
 async def test_a_utility_request_s_response_filter_calls_are_utility() -> None:
@@ -1143,7 +1160,7 @@ async def test_a_utility_request_s_response_filter_calls_are_utility() -> None:
             GenerateConfig(),
             requested_model="scaffold-slug",
         )
-    assert [g.event.origin for g in generations] == ["utility", "utility"]
+    assert [recorded_kind(g.event) for g in generations] == ["utility", "utility"]
 
 
 async def test_a_refused_utility_generation_is_retried_as_reclassified() -> None:
@@ -1190,4 +1207,4 @@ async def test_a_refused_utility_generation_is_retried_as_reclassified() -> None
         "content_filter",
         "stop",
     ]
-    assert [g.event.origin for g in generations] == ["utility", "agent"]
+    assert [recorded_kind(g.event) for g in generations] == ["utility", "agent"]

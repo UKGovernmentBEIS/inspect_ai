@@ -51,7 +51,7 @@ from ._provenance import (
     model_visible,
     tool_event_call,
 )
-from ._scope import BRIDGE_CHECK_SPAN, is_checked_turn
+from ._scope import BRIDGE_CHECK_SPAN, is_agent_turn
 from ._steps import (
     ConversationRecord,
     FoldInput,
@@ -771,7 +771,7 @@ _HUMAN_FACTORY = "inspect_sentinel/human"
 
 # the origins of regions that are not final, so the tool calls of a model call
 # made there are checked live
-_NON_FINAL = {"agent", "utility", "tool", "setup"}
+_NON_FINAL = {"agent", "tool", "setup"}
 
 
 class _Driver:
@@ -941,7 +941,7 @@ class _Driver:
                             _Proposal(index, message, event, tool_call, proposed_in)
                         )
                         self.proposed.setdefault(tool_call.id, []).append(index)
-                if not is_checked_turn(self._origin(event)):
+                if not is_agent_turn(self._origin(event)):
                     continue
                 conversation = self._conversation(event)
                 self._at(index, 2, partial(self._fold, conversation, event))

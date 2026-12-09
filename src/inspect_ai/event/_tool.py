@@ -99,7 +99,7 @@ class ToolEvent(BaseEvent):
     """Did the tool call fail with a hard error?."""
 
     origin: str | None = Field(default=None)
-    """Where the call ran, as `ModelEvent.origin` records where a model call was made: `"agent"`, `"utility"`, `"tool"` or `"setup"` outside every final scope, otherwise the final scope holding it (`"approval"` or `"review"` for a tool an approver or reviewer ran, `"scorer"`, `"sentinel"`, `"helper"`, ...). A sentinel checks a call, and counts its execution for a person's earlier decisions, only outside every final scope. Replay reads it, where a call may run in another region than the model call that proposed it.
+    """Where the call ran, as `ModelEvent.origin` records where a model call was made: `"agent"`, `"tool"` or `"setup"` outside every final scope, otherwise the final scope holding it (`"approval"` or `"review"` for a tool an approver or reviewer ran, `"scorer"`, `"sentinel"`, `"helper"`, ...). A sentinel checks a call, and counts its execution for a person's earlier decisions, only outside every final scope. Replay reads it, where a call may run in another region than the model call that proposed it.
 
     Set for a native call; `None` for a call an agent bridge's scaffold ran, and in logs written before this field.
 

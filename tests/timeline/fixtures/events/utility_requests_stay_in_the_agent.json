@@ -1,5 +1,5 @@
 {
-  "description": "A bridged span with two calls recording origin \"utility\", one that makes tool calls under a foreign system prompt and one without tool calls. Both are judged as \"agent\" calls would be and stay in the agent's content: the classification comes from the bridged request, which the sandbox can shape, and scans and replay read this tree. The viewer shows the one without tool calls as utility, as a display step.",
+  "description": "A bridged span with two agent turns recorded with utility set (requests the scaffold classified as utility), one that makes tool calls under a foreign system prompt and one without tool calls. The timeline does not read the classification, which comes from a request the sandbox can shape, so both stay in the agent's content as any agent turn does. The viewer shows the one without tool calls as utility, as a display step.",
   "events": [
     {
       "event": "span_begin",
@@ -113,7 +113,8 @@
           "total_tokens": 6
         }
       },
-      "origin": "utility"
+      "origin": "agent",
+      "utility": true
     },
     {
       "event": "model",
@@ -152,7 +153,8 @@
           "total_tokens": 6
         }
       },
-      "origin": "utility"
+      "origin": "agent",
+      "utility": true
     },
     {
       "event": "tool",
