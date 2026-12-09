@@ -16,11 +16,12 @@
 # from there), not a different regex.
 #
 # LETTER does not match an answer that names several letters (`A/B`, `A & B`,
-# `A or B`), so a hedged answer is not read as its first letter.
+# `A or B`), so a hedged answer is not read as its first letter. Its `[ \t]*+`
+# runs are possessive so a long run of spaces is scanned once.
 ANSWER_PATTERN_LETTER = (
     r"(?is)ANSWER\s*:\s*([A-Za-z])"
-    r"(?![ \t]*(?:[/&;+|]|or\b)[ \t]*[A-Za-z]"
-    r"(?=[ \t]*(?:[/&;+|]|or\b|[.!?]?[ \t]*(?:\r?\n|$))))"
+    r"(?![ \t]*+(?:[/&;+|]|or\b)[ \t]*+[A-Za-z]"
+    r"(?=[ \t]*+(?:[/&;+|]|or\b|[.!?]?[*_]*[.!?]?[ \t]*(?:\r?\n|$))))"
     r"(?:[^\w]|\n|$)(?!.*ANSWER\s*:)"
 )
 ANSWER_PATTERN_WORD = (

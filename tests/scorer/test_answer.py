@@ -128,6 +128,8 @@ async def test_letter_last_occurrence_wins():
         "ANSWER: A or B",
         "ANSWER: a OR b.",
         "ANSWER: A/B\nBoth seem plausible.",
+        "**ANSWER: A/B**",
+        "**ANSWER: A or B**.",
     ],
 )
 @pytest.mark.anyio
@@ -152,6 +154,7 @@ async def test_letter_hedged_answer_is_not_first_letter(model_output: str):
         "ANSWER: B; I think so",
         "ANSWER: B; A is a distractor",
         "ANSWER: B & a few others",
+        "**ANSWER: B / Paris**",
     ],
 )
 @pytest.mark.anyio
@@ -163,6 +166,31 @@ async def test_letter_followed_by_text_keeps_letter(model_output: str):
     assert result is not None
     assert result.answer == "B"
     assert result.text == CORRECT
+
+
+@pytest.mark.parametrize(
+    ("model_output", "expected"),
+    [
+        ("ANSWER: A/B" + " " * 20_000 + "\n", INCORRECT),
+        ("ANSWER: A/B" + " " * 20_000 + "x", CORRECT),
+        ("ANSWER: A or B" + " " * 20_000 + "x", CORRECT),
+    ],
+)
+@pytest.mark.anyio
+async def test_letter_hedge_check_is_linear_on_long_whitespace_runs(
+    model_output: str, expected: str
+):
+    # With a non-possessive run before the end of line, the x rows took 5s at
+    # n=20,000 (quadratic). Text after the second letter keeps the first one.
+    scorer = answer("letter")
+    state = simple_task_state(model_output=model_output)
+    start = time.perf_counter()
+    result = await scorer(state, Target(["A"]))
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 1.0, f"took {elapsed:.3f}s; the pattern is backtracking"
+    assert result is not None
+    assert result.text == expected
 
 
 @pytest.mark.anyio

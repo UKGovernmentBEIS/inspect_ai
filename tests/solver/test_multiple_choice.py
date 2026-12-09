@@ -619,6 +619,10 @@ async def test_malformed_answer_wrappers_preserve_fallback_behavior(
         ("**a" + " " * 50_000 + "!\nANSWER: B", {"choice 2"}),
         ("ANSWER: B\nANSWER: \n", set()),
         ("ANSWER: \nA!", set()),
+        # a run after the second label: 5s at n=20,000 with a non-possessive run
+        ("ANSWER: A/B" + " " * 20_000 + "!", set()),
+        ("ANSWER: A/B" + " " * 20_000 + "x", {"choice 1"}),
+        ("ANSWER: A" + " " * 20_000 + "/B" + " " * 20_000 + "x", {"choice 1"}),
     ],
 )
 @pytest.mark.anyio
@@ -673,6 +677,8 @@ async def test_answer_with_trailing_text(
         "ANSWER: A/B\n\nBoth seem plausible.",
         "ANSWER: A/B.",
         "ANSWER: A/B\r\n",
+        "**ANSWER: A/B**",
+        "**ANSWER: A & B**.",
         # D is not a choice here, but the model still named two answers
         "ANSWER: A & D",
     ],
@@ -700,6 +706,7 @@ async def test_hedged_answer_marks_no_choice(answer: str):
         ("ANSWER: A & C", {"choice 1", "choice 3"}),
         ("ANSWER: A; B; C", {"choice 1", "choice 2", "choice 3"}),
         ("ANSWER: A + C", {"choice 1", "choice 3"}),
+        ("**ANSWER: A/B**", {"choice 1", "choice 2"}),
     ],
 )
 @pytest.mark.anyio
@@ -726,6 +733,7 @@ async def test_multiple_correct_reads_every_separated_choice(
         "ANSWER: B; a reasonable guess",
         "ANSWER: B; A is a distractor",
         "ANSWER: B / A and C are wrong",
+        "**ANSWER: B / Paris**",
     ],
 )
 @pytest.mark.parametrize("multiple_correct", [False, True])

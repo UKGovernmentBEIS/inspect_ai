@@ -184,9 +184,10 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     return set()
 
 
+# Possessive `[ \t]*+` so a long run of spaces is scanned once.
 _SEPARATED_LABEL = re.compile(
-    r"[ \t]*[/&;+|][ \t]*([A-Za-z]|\d+)"
-    r"(?=[ \t]*(?:[/&;+|]|[.!?]?[ \t]*(?:\r?\n|$)))"
+    r"[ \t]*+[/&;+|][ \t]*+([A-Za-z]|\d+)"
+    r"(?=[ \t]*+(?:[/&;+|]|[.!?]?[*_]*[.!?]?[ \t]*(?:\r?\n|$)))"
 )
 
 
@@ -197,8 +198,9 @@ def _separated_choice_labels(tail: str) -> list[str]:
     `ANSWER: A/B` it extracts only `A`. Returning the remaining labels lets the
     caller treat the answer as naming several choices instead of only the first.
     A label counts only when the answer ends after it (another separator, or
-    optional `.!?` then end of line), so explanations such as
-    `B; a reasonable guess` or `B; A is a distractor` are not read as labels.
+    optional `.!?` and closing `**` or `__`, then end of line), so explanations
+    such as `B; a reasonable guess` or `B; A is a distractor` are not read as
+    labels.
     """
     labels: list[str] = []
     pos = 0
