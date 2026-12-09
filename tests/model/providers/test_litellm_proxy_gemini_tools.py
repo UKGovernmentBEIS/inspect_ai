@@ -231,7 +231,7 @@ def litellm_500(message: str) -> Reply:
 MALFORMED_500 = litellm_500(
     "Gemini finished with MALFORMED_FUNCTION_CALL and returned no output"
 )
-"""What LiteLLM 1.113 and later answer once their own resends are used up."""
+"""What LiteLLM 1.112 and later answer once their own resends are used up."""
 
 
 def chat_completion(
@@ -313,6 +313,29 @@ async def test_malformed_function_call_reported_as_500_exhausts_attempts() -> No
 
 
 @skip_if_no_openai_package
+async def test_rejection_after_malformed_function_call_reported_as_500() -> None:
+    # the corrective exchange no longer fits the context window
+    too_long = Reply(
+        400,
+        {
+            "error": {
+                "message": "litellm.ContextWindowExceededError: "
+                "litellm.BadRequestError: ContextWindowExceededError: "
+                "GeminiException - The input token count exceeds the maximum "
+                "number of tokens allowed.",
+                "type": None,
+                "code": "400",
+            }
+        },
+    )
+    output, _ = await generate_against_fake_proxy([MALFORMED_500, too_long])
+    assert output.stop_reason == "model_length"
+    # the model generated the malformed turn, whose usage the proxy withheld
+    assert output._rejection is False
+    assert output.usage is None
+
+
+@skip_if_no_openai_package
 async def test_context_size_is_the_first_reported_prompt() -> None:
     # a 500, then a malformed turn LiteLLM returns (it has text), then a call
     output, _ = await generate_against_fake_proxy(
@@ -339,6 +362,25 @@ async def test_context_size_is_the_first_reported_prompt() -> None:
             "gemini/fake",
         ),
         (litellm_500("The model is overloaded."), "gemini/fake"),
+        # an overloaded model whose fallback then made a malformed call
+        (
+            Reply(
+                500,
+                {
+                    "error": {
+                        "message": "litellm.InternalServerError: GeminiException "
+                        "InternalServerError - The model is overloaded.\n\n"
+                        "LiteLLM: model group 'gemini/fake' failed with the error "
+                        "above. Fallback to backup also failed: "
+                        "litellm.InternalServerError: GeminiException "
+                        "InternalServerError - Gemini finished with "
+                        "MALFORMED_FUNCTION_CALL and returned no output",
+                        "type": "internal_server_error",
+                    }
+                },
+            ),
+            "gemini/fake",
+        ),
         # the same words from an upstream that isn't Gemini
         (MALFORMED_500, "openai/fake"),
     ],
@@ -467,7 +509,7 @@ class GeminiProxy(NamedTuple):
     upstream: FakeUpstream
     script: Script
     reports_malformed: bool
-    """Whether this LiteLLM answers a non-streamed malformed turn with a 500 (1.113 and later), which carries no usage."""
+    """Whether this LiteLLM answers a non-streamed malformed turn with a 500 (1.112 and later), which carries no usage."""
 
 
 @pytest.fixture(scope="module")
@@ -482,7 +524,7 @@ def gemini_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[GeminiPro
                         "model": "gemini/gemini-3-pro-preview",
                         "api_base": f"{upstream.docker_url}/v1beta",
                         "api_key": "fake",
-                        # LiteLLM 1.113 and later would resend a non-streamed
+                        # LiteLLM 1.112 and later would resend a non-streamed
                         # malformed turn twice before answering
                         "num_retries": 0,
                     },

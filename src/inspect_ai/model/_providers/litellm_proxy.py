@@ -951,8 +951,10 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                     _error_message(ex)
                 ):
                     raise
-                # an output with no choice is a malformed function call
+                # an output with no choice is a malformed function call; the
+                # model generated this one, so the call is not a rejection
                 result = ModelOutput(model=self.service_model_name())
+                discarded_output = True
             output = result[0] if isinstance(result, tuple) else result
             message = (
                 _error_message(output) if isinstance(output, BadRequestError) else None

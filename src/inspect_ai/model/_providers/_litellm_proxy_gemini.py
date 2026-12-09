@@ -8,7 +8,7 @@ with reasoning but neither text nor a tool call (or, on older versions, no
 choice at all). Newer LiteLLM reports the raw reason as
 `provider_specific_fields.native_finish_reason` on non-streamed choices; older
 versions and streams report nothing, so such a turn is recognized by its
-shape. LiteLLM 1.113 and later answer a non-streamed turn like this with a 500
+shape. LiteLLM 1.112 and later answer a non-streamed turn like this with a 500
 instead (see `malformed_function_call_reported`). The recovery mirrors the
 native Google provider's: a corrective exchange, tool calling forced if it
 was `auto`, and words in the model's mouth when the attempts run out. No
@@ -56,6 +56,7 @@ from ._gemini_function_calling import (
     malformed_function_apology,
     malformed_function_attempt,
 )
+from ._litellm_proxy_errors import upstream_message
 
 THOUGHT_SIGNATURE_SEPARATOR = "__thought__"
 
@@ -157,12 +158,13 @@ def malformed_function_call(
 def malformed_function_call_reported(message: str) -> bool:
     """Whether a 500 from the proxy is LiteLLM reporting a malformed function call.
 
-    LiteLLM 1.113 and later answer a non-streamed turn that finishes
+    LiteLLM 1.112 and later answer a non-streamed turn that finishes
     MALFORMED_FUNCTION_CALL with no output this way, after resending the
-    request up to its `num_retries`. The error carries no usage.
+    request up to its `num_retries`. The error carries no usage. A failed
+    fallback's error follows the routing trailer and is not read.
     """
-    return (
-        "Gemini finished with MALFORMED_FUNCTION_CALL and returned no output" in message
+    return upstream_message(message) == (
+        "Gemini finished with MALFORMED_FUNCTION_CALL and returned no output"
     )
 
 
