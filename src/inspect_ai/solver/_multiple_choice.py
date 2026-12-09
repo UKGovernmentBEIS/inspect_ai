@@ -187,9 +187,23 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
 
 
 # Possessive `[ \t]*+` so a long run of spaces is scanned once.
-_SEPARATED_LABEL = re.compile(
-    r"[ \t]*+([/&;+|])[ \t]*+([A-Za-z]|\d+)"
-    r"(?=[ \t]*+(?:[/&;+|]|[.!?,)`]?[*_]*[.!?,)`]?[ \t]*(?:\r?\n|$)))"
+_ANSWER_END = r"[.!?,)`]?[*_]*[.!?,)`]?[ \t]*(?:\r?\n|$)"
+_STRONG_SEPARATOR = r"[/&;+|]"
+_ANY_SEPARATOR = r"(?:[/&;+|]|,(?:[ \t]*+(?i:or|and)\b)?|(?i:or|and)\b)"
+# The first label must follow `/`, `&`, `;`, `+` or `|`. Once a list has
+# started, `,`, `and` and `or` also separate labels (`A/B/C, D`, `A/B and C`).
+_FIRST_SEPARATED_LABEL = re.compile(
+    rf"[ \t]*+({_STRONG_SEPARATOR})[ \t]*+([A-Za-z]|\d+)"
+    rf"(?=[ \t]*+(?:{_ANY_SEPARATOR}|{_ANSWER_END}))"
+)
+_NEXT_SEPARATED_LABEL = re.compile(
+    rf"[ \t]*+({_ANY_SEPARATOR})[ \t]*+([A-Za-z]|\d+)"
+    rf"(?=[ \t]*+(?:{_ANY_SEPARATOR}|{_ANSWER_END}))"
+)
+# What may follow the last label of a list: the end of the answer, or a
+# separator and then words (`A/B, because ...`), but not another label.
+_LIST_END = re.compile(
+    rf"[ \t]*+(?:{_ANSWER_END}|{_ANY_SEPARATOR}[ \t]*+(?!(?:[A-Za-z]|\d+)\b))"
 )
 
 
@@ -202,26 +216,33 @@ def _separated_choice_labels(
     `ANSWER: A/B` it extracts only `A`. Returning the remaining labels lets the
     caller treat the answer as naming several choices instead of only the first.
 
-    A label counts only when the answer ends after it (another separator, or
-    optional `.!?,)` or a backtick and closing `**` or `__`, then end of line),
-    so explanations such as `B; a reasonable guess` or `B; A is a distractor`
-    are not read as labels. Every token must also be one of the allowed
-    choices: in `B / 42` or `C / x` (with four choices) the tail is an
-    explanation and the first letter stands. Repeats of the extracted answer
-    (`B/b`) are dropped.
+    A label counts only when it is followed by another separator or the end of
+    the answer (optional `.!?,)` or a backtick and closing `**` or `__`, then
+    end of line), so explanations such as `B; a reasonable guess` or
+    `B; A is a distractor` are not read as labels, and in `B / 42` or `C / x`
+    (with four choices) the first letter stands. Once a list has started,
+    `,`, `and` and `or` also separate labels, so `A/B/C, D` and `A/B/C and D`
+    are read in full.
 
-    Returns `None` for `N/A`, which is not an answer, and an empty list when
-    no other label follows.
+    Returns `None`, so that no choice is marked, when the list cannot be read
+    in full: it names a label that is not a choice (`A/B/E` with four
+    choices), or a label in it is followed by more text (`A/B/C, D is
+    wrong`). Also returns `None` for `N/A`, which is not an answer. Returns an
+    empty list when no other label follows. Repeats of the extracted answer
+    (`B/b`) are dropped.
     """
-    labels: list[str] = []
-    separators: list[str] = []
-    pos = 0
-    while match := _SEPARATED_LABEL.match(tail, pos):
+    first = _FIRST_SEPARATED_LABEL.match(tail)
+    if first is None or first.group(2).upper() not in allowed_options:
+        return []
+    separators = [first.group(1)]
+    labels = [first.group(2).upper()]
+    pos = first.end()
+    while match := _NEXT_SEPARATED_LABEL.match(tail, pos):
         separators.append(match.group(1))
         labels.append(match.group(2).upper())
         pos = match.end()
-    if not labels or not set(labels).issubset(allowed_options):
-        return []
+    if not _LIST_END.match(tail, pos) or not set(labels).issubset(allowed_options):
+        return None
     if matched == "N" and labels == ["A"] and separators == ["/"]:
         return None
     return list(dict.fromkeys(label for label in labels if label != matched))
