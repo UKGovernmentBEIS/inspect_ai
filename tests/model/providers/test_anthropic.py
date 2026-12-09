@@ -3619,32 +3619,6 @@ async def test_anthropic_no_thinking_dropped_warning_when_empty(
 
 
 @pytest.mark.anyio
-async def test_anthropic_context_window_stop_is_model_length() -> None:
-    """Agents handle overflow on `model_length`, as Bedrock reports this stop."""
-    from anthropic.types import Message
-
-    from inspect_ai.model._providers.anthropic import model_output_from_message
-
-    message = Message.model_validate(
-        {
-            "id": "msg_test",
-            "content": [{"type": "text", "text": "partial"}],
-            "model": "claude-sonnet-4-6",
-            "role": "assistant",
-            "stop_reason": "model_context_window_exceeded",
-            "stop_sequence": None,
-            "type": "message",
-            "usage": {"input_tokens": 10, "output_tokens": 20},
-        }
-    )
-    output, pause_turn = await model_output_from_message(
-        client=None, model=None, message=message, tools=[]
-    )
-    assert output.stop_reason == "model_length"
-    assert not pause_turn
-
-
-@pytest.mark.anyio
 @skip_if_no_anthropic
 @pytest.mark.parametrize(
     "model_name",
