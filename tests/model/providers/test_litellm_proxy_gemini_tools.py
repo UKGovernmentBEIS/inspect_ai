@@ -37,6 +37,8 @@ from test_helpers.litellm_proxy.stubs import (
 from test_helpers.utils import skip_if_no_openai_package
 
 from inspect_ai._util.content import ContentReasoning, ContentText
+from inspect_ai.event import ModelEvent
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
@@ -211,15 +213,14 @@ def test_malformed_function_call_leaves_sound_turns_alone() -> None:
 # LiteLLM's 500 for a non-streamed malformed turn, against a fake proxy -------
 
 
-def litellm_500(message: str) -> Reply:
+def litellm_500(message: str, routing: str = "No fallback was attempted.") -> Reply:
     return Reply(
         500,
         {
             "error": {
                 "message": f"litellm.InternalServerError: GeminiException "
                 f"InternalServerError - {message}\n\nLiteLLM: model group "
-                "'gemini/fake' failed with the error above. No fallback was "
-                "attempted.",
+                f"'gemini/fake' failed with the error above. {routing}",
                 "type": "internal_server_error",
                 "param": None,
                 "code": "500",
@@ -232,6 +233,11 @@ MALFORMED_500 = litellm_500(
     "Gemini finished with MALFORMED_FUNCTION_CALL and returned no output"
 )
 """What LiteLLM 1.112 and later answer once their own resends are used up."""
+
+FALLBACK_FAILED = (
+    "Fallback to backup also failed: litellm.InternalServerError: "
+    "GeminiException InternalServerError - "
+)
 
 
 def chat_completion(
@@ -287,9 +293,22 @@ async def generate_against_fake_proxy(
 
 
 @skip_if_no_openai_package
-async def test_malformed_function_call_reported_as_500_is_retried() -> None:
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        MALFORMED_500,
+        # the turn is the primary model's, whatever its fallback then did
+        litellm_500(
+            "Gemini finished with MALFORMED_FUNCTION_CALL and returned no output",
+            FALLBACK_FAILED + "The model is overloaded.",
+        ),
+    ],
+)
+async def test_malformed_function_call_reported_as_500_is_retried(
+    malformed: Reply,
+) -> None:
     output, requests = await generate_against_fake_proxy(
-        [MALFORMED_500, chat_completion(None, True, 120, 20)]
+        [malformed, chat_completion(None, True, 120, 20)]
     )
     assert output.message.tool_calls
     retry = requests[1]["messages"]
@@ -305,11 +324,16 @@ async def test_malformed_function_call_reported_as_500_is_retried() -> None:
 
 @skip_if_no_openai_package
 async def test_malformed_function_call_reported_as_500_exhausts_attempts() -> None:
+    init_transcript(Transcript())
     output, requests = await generate_against_fake_proxy([MALFORMED_500] * 3)
     assert len(requests) == 3
     assert "I seem to have had trouble calling a function" in output.message.text
     assert output.metadata == {"malformed_function_call_attempts": 3}
     assert output.usage is None
+    # the log keeps the proxy's answer to the last attempt
+    [event] = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    assert event.call is not None and event.call.error
+    assert event.call.response is not None and event.call.response["code"] == "500"
 
 
 @skip_if_no_openai_package
@@ -364,20 +388,10 @@ async def test_context_size_is_the_first_reported_prompt() -> None:
         (litellm_500("The model is overloaded."), "gemini/fake"),
         # an overloaded model whose fallback then made a malformed call
         (
-            Reply(
-                500,
-                {
-                    "error": {
-                        "message": "litellm.InternalServerError: GeminiException "
-                        "InternalServerError - The model is overloaded.\n\n"
-                        "LiteLLM: model group 'gemini/fake' failed with the error "
-                        "above. Fallback to backup also failed: "
-                        "litellm.InternalServerError: GeminiException "
-                        "InternalServerError - Gemini finished with "
-                        "MALFORMED_FUNCTION_CALL and returned no output",
-                        "type": "internal_server_error",
-                    }
-                },
+            litellm_500(
+                "The model is overloaded.",
+                FALLBACK_FAILED + "Gemini finished with MALFORMED_FUNCTION_CALL "
+                "and returned no output",
             ),
             "gemini/fake",
         ),
@@ -544,6 +558,7 @@ def gemini_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[GeminiPro
                 },
                 timeout=60,
             )
+            script.queue = []
             yield GeminiProxy(
                 proxy=proxy,
                 upstream=upstream,
@@ -696,7 +711,7 @@ async def test_malformed_function_call_is_retried(
     reported = gemini_proxy.reports_malformed and not stream
     assert output.usage is not None
     assert output.usage.output_tokens == (0 if reported else 7) + 20
-    # the context size is the first request's prompt, not the sum
+    # the context size is one request's prompt, not the sum
     assert output.input_context_tokens == 100
 
 
