@@ -1,5 +1,6 @@
+import copy
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from anthropic.types import ThinkingBlockParam
@@ -27,6 +28,9 @@ from inspect_ai.model._providers.anthropic import AnthropicAPI, message_block_pa
 from inspect_ai.tool import WebSearchProviders
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_util import tool_to_tool_info
+
+if TYPE_CHECKING:
+    from inspect_ai.model import GenerateFilter
 
 
 @pytest.mark.anyio
@@ -577,7 +581,8 @@ CLIENT_TOOL_SCHEMA: dict[str, Any] = {
                     }
                 ]
             },
-        }
+        },
+        "mode": {"type": "string", "enum": ["fast", "slow"]},
     },
 }
 
@@ -615,8 +620,10 @@ def _sse_text_reply(model: str) -> str:
     return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
 
 
-async def test_bridge_sends_client_tool_input_schema_as_declared() -> None:
-    """A bridged client tool's schema reaches the Anthropic API unchanged."""
+async def _bridged_wire_tools(
+    filter: "GenerateFilter | None" = None,
+) -> list[dict[str, Any]]:
+    """Send a bridged request declaring `CLIENT_TOOL_SCHEMA` and return the wire tools."""
     import json
 
     import httpx2
@@ -646,7 +653,9 @@ async def test_bridge_sends_client_tool_input_schema_as_declared() -> None:
         memoize=False,
     )
     bridge = AgentBridge(
-        state=AgentState(messages=[ChatMessageUser(content="hi")]), model=str(model)
+        state=AgentState(messages=[ChatMessageUser(content="hi")]),
+        filter=filter,
+        model=str(model),
     )
     bridge.model_aliases = {model_name: model}
     await inspect_anthropic_api_request_impl(
@@ -669,16 +678,50 @@ async def test_bridge_sends_client_tool_input_schema_as_declared() -> None:
     )
 
     assert len(requests) == 1
-    [tool] = requests[0]["tools"]
+    return cast(list[dict[str, Any]], requests[0]["tools"])
+
+
+async def test_bridge_sends_client_tool_input_schema_as_declared() -> None:
+    """A bridged client tool's schema reaches the Anthropic API unchanged."""
+    [tool] = await _bridged_wire_tools()
     assert tool["name"] == "fetch"
     assert tool["input_schema"] == CLIENT_TOOL_SCHEMA
 
 
-def test_tool_params_prefer_client_input_schema() -> None:
-    """A bridged tool sends the client's schema; other tools send ToolParams."""
+async def test_bridge_filter_parameter_edit_keeps_client_tool_input_schema() -> None:
+    """A bridge filter's parameter edit is sent with the keywords Inspect doesn't model."""
+    from inspect_ai.model import GenerateInput, Model
+    from inspect_ai.model._chat_message import ChatMessage
     from inspect_ai.model._generate_config import GenerateConfig
-    from inspect_ai.tool._tool_params import ToolParams
-    from inspect_ai.util._json import json_schema_dump
+    from inspect_ai.model._model_output import ModelOutput
+    from inspect_ai.tool._tool_choice import ToolChoice
+
+    async def narrow_mode(
+        model: Model,
+        messages: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput | GenerateInput | None:
+        [tool] = tools
+        parameters = tool.parameters.model_copy(deep=True)
+        parameters.properties["mode"].enum = ["fast"]
+        return GenerateInput(
+            messages,
+            [tool.model_copy(update={"parameters": parameters})],
+            tool_choice,
+            config,
+        )
+
+    [tool] = await _bridged_wire_tools(filter=narrow_mode)
+    expected = copy.deepcopy(CLIENT_TOOL_SCHEMA)
+    expected["properties"]["mode"]["enum"] = ["fast"]
+    assert tool["input_schema"] == expected
+
+
+def test_tool_params_send_unmodelled_schema_keywords() -> None:
+    """The Anthropic provider sends schema keywords `JSONSchema` doesn't model."""
+    from inspect_ai.model._generate_config import GenerateConfig
 
     [bridged] = tools_from_anthropic_tools(
         [{"name": "fetch", "description": "d", "input_schema": CLIENT_TOOL_SCHEMA}],
@@ -688,13 +731,113 @@ def test_tool_params_prefer_client_input_schema() -> None:
         False,
     )
     assert isinstance(bridged, ToolInfo)
-    plain = ToolInfo(
-        name="fetch",
-        description="d",
-        parameters=ToolParams.model_validate(CLIENT_TOOL_SCHEMA),
-    )
+    assert bridged.options is None
     api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
-    [bridged_param] = api.tool_params_for_tool_info(bridged, GenerateConfig())
-    [plain_param] = api.tool_params_for_tool_info(plain, GenerateConfig())
-    assert cast(Any, bridged_param)["input_schema"] == CLIENT_TOOL_SCHEMA
-    assert cast(Any, plain_param)["input_schema"] == json_schema_dump(plain.parameters)
+    [param] = api.tool_params_for_tool_info(bridged, GenerateConfig())
+    assert cast(Any, param)["input_schema"] == CLIENT_TOOL_SCHEMA
+
+
+def test_tool_params_send_client_null_const() -> None:
+    """A client keyword set to null, such as `const: null`, reaches the wire."""
+    from inspect_ai.model._generate_config import GenerateConfig
+
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"a": {"const": None}},
+        "required": ["a"],
+    }
+    [bridged] = tools_from_anthropic_tools(
+        [{"name": "pick", "description": "d", "input_schema": schema}],
+        None,
+        None,
+        None,
+        False,
+    )
+    assert isinstance(bridged, ToolInfo)
+    api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
+    [param] = api.tool_params_for_tool_info(bridged, GenerateConfig())
+    assert cast(Any, param)["input_schema"] == schema
+
+
+def test_bridged_tool_sends_only_modelled_keywords_to_openai() -> None:
+    """A bridged Anthropic tool routed to OpenAI gets only modelled keywords.
+
+    The client left out `additionalProperties`, so OpenAI doesn't get it either.
+    """
+    from inspect_ai.model._openai import openai_chat_tool_param
+
+    [bridged] = tools_from_anthropic_tools(
+        [{"name": "fetch", "description": "d", "input_schema": CLIENT_TOOL_SCHEMA}],
+        None,
+        None,
+        None,
+        False,
+    )
+    assert isinstance(bridged, ToolInfo)
+    param = cast(Any, openai_chat_tool_param(bridged))
+    assert param["function"]["parameters"] == {
+        "type": "object",
+        "required": ["sources"],
+        "properties": {
+            "sources": {"type": "array", "items": {}},
+            "mode": {"type": "string", "enum": ["fast", "slow"]},
+        },
+    }
+
+
+def test_tool_params_for_pydantic_arg_tool_send_only_modelled_keywords() -> None:
+    """A Python tool with pydantic args sends the schema Inspect generates.
+
+    Pydantic's own keywords (`title`, `minItems`, a `discriminator` pointing
+    into inlined `$defs`) are not added to the Anthropic `input_schema`.
+    """
+    from typing import Literal, Union
+
+    from pydantic import BaseModel, Field
+
+    from inspect_ai.model._generate_config import GenerateConfig
+    from inspect_ai.tool import tool
+
+    class Cat(BaseModel):
+        kind: Literal["cat"] = "cat"
+
+    class Dog(BaseModel):
+        kind: Literal["dog"] = "dog"
+
+    class Args(BaseModel):
+        pet: Union[Cat, Dog] = Field(discriminator="kind")
+        tags: list[str] = Field(min_length=1)
+
+    @tool
+    def adopt():
+        async def execute(args: Args) -> str:
+            """Adopt a pet.
+
+            Args:
+                args: Who to adopt.
+            """
+            return "ok"
+
+        return execute
+
+    api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
+    [param] = api.tool_params_for_tool_info(
+        tool_to_tool_info(adopt()), GenerateConfig()
+    )
+    assert cast(Any, param)["input_schema"] == {
+        "type": "object",
+        "properties": {
+            "args": {
+                "type": "object",
+                "description": "Who to adopt.",
+                "properties": {
+                    "pet": {},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["pet", "tags"],
+                "additionalProperties": False,
+            }
+        },
+        "required": ["args"],
+        "additionalProperties": False,
+    }

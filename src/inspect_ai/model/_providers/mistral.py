@@ -312,8 +312,8 @@ class MistralAPI(ModelAPI):
                         json_schema=MistralJSONSchema(
                             name=config.response_schema.name,
                             description=config.response_schema.description,
-                            schema_definition=config.response_schema.json_schema.model_dump(
-                                exclude_none=True
+                            schema_definition=json_schema_dump(
+                                config.response_schema.json_schema
                             ),
                             strict=config.response_schema.strict,
                         ),

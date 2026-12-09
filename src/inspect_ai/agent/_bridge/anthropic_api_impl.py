@@ -53,7 +53,6 @@ from inspect_ai.model._model_output import ModelUsage, StopReason
 from inspect_ai.model._providers._anthropic_citations import to_inspect_citation
 from inspect_ai.model._providers.anthropic import (
     _WEB_SEARCH_TOOL_TYPES,
-    ANTHROPIC_INPUT_SCHEMA,
     AnthropicAPI,
     ToolParamDef,
     advisor_tool_info,
@@ -385,6 +384,20 @@ def _eval_request_settings(model: Model) -> dict[str, Any]:
     return {"service_tier": extra_body.get("service_tier", "auto")}
 
 
+def client_tool_params(input_schema: Any) -> ToolParams:
+    """Read a client tool's `input_schema` into `ToolParams`.
+
+    Keywords `JSONSchema` has no field for are kept as extra fields, which the
+    Anthropic provider sends. `ToolParams` defaults `additionalProperties` to
+    false, so a schema that leaves it out has it reset to None and the provider
+    leaves it out too.
+    """
+    params = ToolParams.model_validate(input_schema)
+    if "additionalProperties" not in input_schema:
+        params.additionalProperties = None
+    return params
+
+
 def tools_from_anthropic_tools(
     anthropic_tools: list[ToolParamDef] | None,
     anthropic_mcp_servers: list[BetaRequestMCPServerURLDefinitionParam] | None,
@@ -416,12 +429,7 @@ def tools_from_anthropic_tools(
                 ToolInfo(
                     name=anthropic_tool["name"],
                     description=anthropic_tool["description"],
-                    parameters=ToolParams.model_validate(
-                        anthropic_tool["input_schema"]
-                    ),
-                    options={
-                        ANTHROPIC_INPUT_SCHEMA: dict(anthropic_tool["input_schema"])
-                    },
+                    parameters=client_tool_params(anthropic_tool["input_schema"]),
                 )
             )
         elif is_text_editor_tool(anthropic_tool):
