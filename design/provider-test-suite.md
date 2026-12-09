@@ -142,8 +142,11 @@ retries connections at all, and the `inspect` variant cuts the `ok` body
 part-way, which reaches Inspect once the SDK's retries are off.
 
 Neither variant uses a hand-built exception or a test seam in the provider:
-each adapter turns its SDK's retries off through settings the provider
-or its SDK already reads (see "Adapters").
+where an SDK would retry, the adapter turns those retries off through
+settings the provider or its SDK already reads (see "Adapters"). Google's
+provider already gives its SDK a single-attempt retry policy in
+production, so its adapter sets nothing and both variants run the same
+configuration.
 
 Rows 3 and 4 test the retry path, so their fault comes before any point a
 provider can resume from natively. Resuming a stream after a protocol
@@ -301,12 +304,12 @@ SDK retries or how often.
 An adapter is the only provider-specific code in the suite. It names the
 provider's wire, the model and model arguments that point it at the player,
 fake credentials (clearing environment settings that would replace them),
-its streaming modes and the argument that selects each, and how an error
-gets past its SDK's own retries. Every adapter reaches the player through
-arguments the provider already accepts, and gets an error past the SDK's
-own retries through a setting the provider or SDK already reads: a model
-argument, or an environment setting where no model argument reaches the
-SDK's retry configuration. `adapters.py` holds each adapter's settings, and
+its streaming modes and the argument that selects each, and, where the
+SDK retries in production, how an error gets past those retries. Every
+adapter reaches the player through arguments the provider already
+accepts, and turns SDK retries off only through a setting the provider or
+SDK already reads: a model argument, or an environment setting where no
+model argument reaches the SDK's retry configuration. `adapters.py` holds each adapter's settings, and
 the README explains them. Apart from zeroing retry waits, an adapter changes
 nothing in the provider or its SDK.
 
@@ -403,10 +406,9 @@ list.
   provider's real SDK, Inspect's own client construction and the HTTP or
   gRPC library used in production, with no test seam. Apart from zeroing
   retry waits and wrapping retry reporting, no provider or SDK code is
-  patched; the `inspect` variant turns SDK retries off only through
-  settings the provider or its SDK already reads (see "Which layer
-  retries"). The
-  suite wraps `report_http_retry` where `inspect_ai.model._model` and the
+  patched; where an SDK retries, the `inspect` variant turns that off
+  only through settings the provider or its SDK already reads (see "Which
+  layer retries"). The suite wraps `report_http_retry` where `inspect_ai.model._model` and the
   provider HTTP hooks call it, to record each retry's kind before calling
   the real function.
 - **Offline.** No keys, no network beyond `127.0.0.1`, no Docker; the suite
