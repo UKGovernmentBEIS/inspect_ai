@@ -8,17 +8,17 @@ agent state) and it is one particular transport (an HTTP proxy in the
 sandbox that relays requests through a file queue). This design separates
 the two. A new public async context manager, `agent_bridge_session()`,
 opens the Inspect side alone and yields a session whose methods each take
-one parsed request body (an OpenAI Chat Completions, OpenAI Responses,
-Anthropic Messages or Google `generateContent` body, or an MCP tool
-request) and return the response to send back, success or error, in that
-API's own format. A caller-supplied transport receives requests however it
+one parsed model request body (an OpenAI Chat Completions, OpenAI
+Responses, Anthropic Messages or Google `generateContent` body) and return
+the response to send back, success or error, in that API's own format. A caller-supplied transport receives requests however it
 likes, passes them to the session, and relays the answers.
 
 The session keeps every restriction and guarantee the sandbox bridge has
 today: the same withheld capabilities, model selection, header filtering
 and media rules, the sample's approvers, limits and transcript, response
-filters and execution grants, and an approver's `terminate` still ends the
-sample whatever the transport does with it. `sandbox_agent_bridge()`
+filters, and an approver's `terminate` still ends the sample whatever the
+transport does. Handlers never raise a sample-ending error: the session
+answers the request with an error response and ends the sample itself. `sandbox_agent_bridge()`
 becomes the session plus its existing proxy transport, with an unchanged
 signature and unchanged behaviour.
 
@@ -35,10 +35,10 @@ plus the method closures in `ai/agent/_bridge/sandbox/service.py`
 (`_forward_provider_errors`, `generate_completions`, ...), and the parts
 that make the bridge safe to use in an eval are in
 `sandbox_agent_bridge()` itself: the failure monitor, the kept-limit
-handling after the agent unwinds, the termination path, the tamper-evident
-store check. A transport author who copies that plumbing gets it wrong or
-falls behind it, and an approver's `terminate` or a `fail_on_refusal`
-refusal that the copy mishandles silently stops ending the sample.
+handling after the agent unwinds, the termination path. A transport
+author who copies that plumbing gets it wrong or falls behind it, and an
+approver's `terminate` or a `fail_on_refusal` refusal that the copy
+mishandles silently stops ending the sample.
 
 ## Goals and non-goals
 
@@ -47,8 +47,9 @@ Goals:
 - A public `agent_bridge_session()` that sets up the bridge's host side
   without starting a transport, configured with every
   `sandbox_agent_bridge()` parameter that is not about the proxy.
-- One handler per API the proxy serves today, taking a parsed body and
-  returning the response (status and JSON body) to relay, errors included.
+- One handler per model API the proxy serves today, taking a parsed body
+  and returning the response (status and JSON body) to relay, errors
+  included.
 - The same restrictions, recording and sample-ending behaviour for every
   transport, owned by the session rather than by each transport.
 - `sandbox_agent_bridge()` rebuilt on the session with no change a caller,
@@ -65,6 +66,12 @@ Non-goals:
 - Authentication, request size limits, timeouts and concurrency limits:
   these are the transport's job (see Security).
 - A file-based or any other new transport.
+- Public handlers for bridged host tools (`list_tools`, `call_tool`) and a
+  `bridged_tools` parameter on the session; see Not this design.
+- Request-format checks beyond what the host's translation already does
+  (the issue gives format checks to the transport).
+- Limit scopes opened by the transport around handler calls; they are
+  refused (see [Limits](#limits)).
 - Calling handlers from another thread or event loop.
 
 ## Current behaviour
@@ -119,6 +126,15 @@ Transport-independent (`ai/agent/_bridge/sandbox/bridge.py`,
   exception wins.
 - Yields inside `untracked_sandbox_execs()`, so sandbox commands in the
   block are not known work.
+
+A kept limit is raised only once the block exits. A limit scope opened
+inside the block, around a request, has closed by then, so its owner never
+sees the limit: a probe in review wrapped `_forward_provider_errors` calls
+in `apply_limits([turn_limit(1)], catch_errors=True)` and found the scope
+closed with `limit_error is None`, later requests refused, and the closed
+scope's limit returned by `_error_after_unwind`. The sandbox service runs
+its methods in tasks started before any such scope, so the sandbox bridge
+never meets this case.
 
 Transport-specific:
 
@@ -181,7 +197,6 @@ async def agent_bridge_session(
     web_search: WebSearchProviders | bool | None = None,
     code_execution: CodeExecutionProviders | bool | None = None,
     client_mcp_servers: bool | None = None,
-    bridged_tools: Sequence[BridgedToolsSpec] | None = None,
     model_event_sink: ModelEventSink | None = None,
     forward_generation_config: bool = False,
     approval: list[ApprovalPolicy] | None = None,
@@ -211,12 +226,6 @@ class AgentBridgeSession:
         self, model: str, body: dict[str, JsonValue]
     ) -> AgentBridgeResponse: ...
 
-    async def list_tools(self, server: str) -> AgentBridgeResponse: ...
-
-    async def call_tool(
-        self, server: str, tool: str, arguments: dict[str, JsonValue]
-    ) -> AgentBridgeResponse: ...
-
 
 @dataclass(frozen=True)
 class AgentBridgeResponse:
@@ -227,10 +236,10 @@ class AgentBridgeResponse:
     """Response body in the API's own format, an error body included."""
 ```
 
-The parameters are `sandbox_agent_bridge()`'s minus `sandbox`, `port` and
-`poll_timeout_recovery`, with the same defaults and meaning; their
-docstrings are shared so the two cannot drift. `AgentBridgeSession`
-instances are made only by `agent_bridge_session()`.
+The parameters are `sandbox_agent_bridge()`'s minus `sandbox`, `port`,
+`poll_timeout_recovery` and `bridged_tools`, with the same defaults and
+meaning. `AgentBridgeSession` instances are made only by
+`agent_bridge_session()`.
 
 `headers` are the client's request headers; the session forwards only what
 `forward_client_headers` allows, as the sandbox bridge does. The Google
@@ -250,57 +259,56 @@ async with agent_bridge_session(approval=policies) as session:
 ### Responses
 
 Each handler returns one `AgentBridgeResponse` for every request it
-accepts or refuses, so the transport only relays it:
+handles, so the transport only relays it. Success is 200 with the API's
+response body, as the host returns it to the proxy today (no SSE). Every
+error is the error body the proxy builds today for that API from the same
+status, message and provider body, with the provider's status or 400 when
+none was recovered: a provider error, a policy refusal
+(`BridgePolicyError`), a kept limit, a requested failure and a termination
+(see [Sample-ending errors](#sample-ending-errors)), and a malformed body.
 
-- **Model endpoints.** Success is 200 with the API's response body, as the
-  host returns it to the proxy today (no SSE). Every error the scaffold is
-  meant to see is the error body the proxy builds today for that API, with
-  the provider's status or 400 when none was recovered: a provider error, a
-  policy refusal (`BridgePolicyError`), a malformed body, a kept limit, and
-  a requested failure (below). A body missing the API's required fields
-  (`model`, and `messages` for Chat Completions and Anthropic or `input`
-  for Responses; for Google, an empty `model` argument) is refused with the
-  400 the proxy sends today, so every transport gets it.
-- **Tool endpoints.** `list_tools` returns the MCP `tools/list` result
-  (`{"tools": [...]}`); `call_tool` returns the MCP `tools/call` result
-  (`{"content": [...], "isError": ...}`), with a tool error the model would
-  see natively, a denied call without a grant, or a kept limit as
-  `isError: true` carrying the message the scaffold sees today. An unknown
-  server or tool is a 404 with `{"error": {"message": ...}}`. The JSON-RPC
-  envelope is the transport's.
+A malformed body, a missing `model` or `messages` included, fails in the
+host's translation as it does today: it is answered with a 400 whose
+message is the translation's error, and the host logs a warning with its
+traceback, as for any non-provider error. A transport that wants the
+proxy's tidier 400s checks the format itself.
 
-The error bodies are the same functions of (API, status, message, provider
-body) as the proxy's. They live host-side in `ai/agent/_bridge/_errors.py`
-beside `provider_error_payload`, mirrored in the proxy as
-`PROVIDER_ERROR_KEY` already is, and a test keeps the two equal.
-
-The session does not answer anything with a raise except the cases below,
-so a transport needs no knowledge of Inspect's exception types to relay
-errors.
+The error bodies live host-side in `ai/agent/_bridge/_errors.py` beside
+`provider_error_payload`, mirrored from the proxy's (`_openai_error_body`,
+`_anthropic_error_body`, `_google_error_body`) as `PROVIDER_ERROR_KEY`
+already is, so a scaffold sees the same error from either transport.
 
 ### Raised to the transport
 
 A handler raises only:
 
-- `TerminateSampleError`, when an approver terminates, too many
-  consecutive rejections accumulate, or a filter terminates (see
-  [Termination](#termination)). The transport may answer its client before
-  letting it propagate.
-- `RuntimeError` for misuse: a handler awaited after the session closed, or
-  from a task whose active sample is not the one the session was entered
-  in.
+- `RuntimeError` for misuse, before doing any work: a handler awaited after
+  the session closed, from a task whose active sample is not the one the
+  session was entered in, or inside a limit scope entered within the
+  session block (see [Limits](#limits)).
 - Cancellation, when the caller's scope is cancelled.
+
+So a transport needs no knowledge of Inspect's exception types: it relays
+every response and lets the two raises propagate.
 
 ### Where handlers run
 
 A handler runs in the task that awaits it. It must be awaited while the
 session is open, on the session's event loop, in the sample the session
 was entered in; a call that breaks this is refused with a `RuntimeError`
-naming the rule. A transport therefore runs its request handling in tasks
-started inside the `async with agent_bridge_session()` block, so a
-requested failure or termination that ends the block (below) cancels them
-too. A transport that serves several samples from one listener routes each
-request to a task inside the right sample's block.
+naming the rule. A transport that serves several samples from one
+listener routes each request to a task in the right sample.
+
+The transport owns the tasks that await handlers. It cancels and joins all
+of them before the session closes, on every path out of its block: normal
+exit, an error, and the cancellation the session uses to end the sample.
+Starting a task inside the block does not give this by itself (a task
+started with `asyncio.create_task()`, or on a task group opened before the
+session, outlives the block's cancellation), so a transport starts its
+handler tasks on a task group it opens inside the session block, as the
+sandbox service does with its own. A handler task that outlives the
+session is refused on its next call, but a call already running is not
+stopped by the session.
 
 Handlers may be awaited concurrently, as the sandbox service dispatches
 each queued request as its own task today.
@@ -331,56 +339,57 @@ The session, not the transport, ends the sample. It owns a task group
 around its `yield`, as `sandbox_agent_bridge()` does today, and these
 rules hold for every transport:
 
-- **Requested failures.** A refusal under `fail_on_refusal`, a
-  `ResponseFilterError`, a sentinel sidecar's sample failure, an
-  `UnmeteredCallError`, or a bug in a bridged host tool is answered to the
-  transport as an error response and cancels the block at once through the
-  session's failure monitor; the session then raises it in place of what
-  the block unwound with. The transport's reply can be pre-empted by that
-  cancellation, as today.
-- **Limits.** A limit a generation reaches, or one a host tool reaches that
-  the call does not own, is answered as an error response and kept; every
-  later request is refused with it. When the block exits, the session
-  raises the combined error of the kept limits, with any limit the block
-  unwound with added, so the scope that set each limit handles it as for a
-  native agent. This is `_error_after_unwind`'s rule today, moved into the
-  session.
+- **Requested failures and terminations.** A refusal under
+  `fail_on_refusal`, a `ResponseFilterError`, a sentinel sidecar's sample
+  failure, an `UnmeteredCallError`, and a termination (an approver's
+  `terminate`, too many consecutive rejections, a filter that terminates)
+  are answered to the transport as an error response and cancel the block
+  at once through the session's failure monitor; the session then raises
+  the error in place of what the block unwound with, even when the agent
+  returned normally first. The transport's reply can be pre-empted by that
+  cancellation, as a requested failure's can today. When both happen, a
+  termination wins over a requested failure, whichever came first, as a
+  termination in the escaping exception wins today.
 - **Enclosing cancellation** passes through unchanged, as today.
 - **Other errors** from the block propagate unchanged.
 
-<a id="termination"></a>**Termination.** A termination ends the sample
-whatever the transport does with the raised error, including catching it
-as the `RuntimeError` it is:
+The sandbox transport keeps today's termination path: its dispatcher
+answers the request with a `Terminating` reply and raises the termination
+out of the service task, so the sandbox bridge's behaviour and the
+replies existing tests assert do not change.
 
-- The handler raises it to the transport, as the sandbox service's methods
-  raise it to its dispatcher today.
-- The session keeps it. Every later handler call raises it again without
-  doing any work.
-- If the block has not unwound with it within `TERMINATING_REPLY_TIMEOUT`
-  (the bound the sandbox service gives its terminating reply), the session
-  cancels the block.
-- When the block exits, by any route, the session raises the kept
-  termination, even when the agent returned normally first (a scaffold can
-  read the error reply and exit before the termination arrives, as today).
+<a id="limits"></a>**Limits.** A limit a generation reaches is answered as
+an error response and kept; every later request is refused with it. When
+the block exits, the session raises the combined error of the kept limits,
+with any limit the block unwound with added, so the scope that set each
+limit (`run()`, the sample, an `apply_limits()` around the session) handles
+it as for a native agent. This is `_error_after_unwind`'s rule today, moved
+into the session.
 
-Mechanism: the session wraps each handler to record a termination found by
-`find_control_flow`, and a monitor task in its task group waits for one
-plus the timeout. For the sandbox transport the dispatcher re-raises the
-termination right after its reply, so the block unwinds before the
-timeout, as today.
+That rule only reaches owners whose scopes are still open when the block
+exits, so the session refuses the others: a handler awaited inside a limit
+scope (any kind) entered within the session block raises `RuntimeError`
+before doing any work, saying that limits for a bridged agent are set
+around the session. A transport that wants per-request limits applies them
+as its own checks before calling the handler. Mechanism: the session opens
+a limit scope marker (`limit_scope_marker()`) around its block, and a
+handler checks whether the innermost active limit of each kind carries it,
+as native tool calls already decide which limits a call owns
+(`entered_inside()`).
 
 ### Ownership
 
 | Work | Owner |
 |---|---|
 | Model routing, header and media rules, withheld capabilities, translation, filters, approval, grants, limits, recording, tracked state, checkpointing | Session (the existing `AgentBridge`/`SandboxAgentBridge` code and the bridge's `util` and per-API modules) |
-| Required-field checks, error bodies per API, failure monitor, kept limits and termination at exit, the tamper-evident store check, the sample check on each call | Session (new module `ai/agent/_bridge/session.py`) |
-| Receiving requests, authentication, size, rate, concurrency and timeout limits, SSE, JSON-RPC envelopes, MCP server URLs, process supervision, cleanup | Transport |
+| Error bodies per API, failure monitor (requested failures and terminations), kept limits at exit, the misuse checks on each call | Session (new module `ai/agent/_bridge/session.py`) |
+| Receiving requests, request format checks, authentication, size, rate, concurrency and timeout limits, SSE, owning and joining its handler tasks, process supervision, cleanup | Transport |
 
 `sandbox_agent_bridge()` becomes `agent_bridge_session()` plus the
 sandbox transport in `ai/agent/_bridge/sandbox/`: tool injection,
 `sandbox_service()`, the proxy and its monitors, the identity-scope wait,
-and `mcp_server_configs`. Its `SandboxAgentBridge` keeps every public
+the tamper-evident store check, bridged tools (`list_tools`, `call_tool`,
+`mcp_server_configs`), which the session holds privately for it. Its `SandboxAgentBridge` keeps every public
 attribute (`state`, `port`, `mcp_server_configs`, `bridged_tools`), and the
 service keeps the RPC result format the shipped proxy reads
 (`PROVIDER_ERROR_KEY` payloads, RPC errors for tool failures): the sandbox
@@ -394,12 +403,14 @@ attributes and the proxy's wire format stay.
 
 - Handlers in the caller's task: no new mechanism; the spike shows the
   processing already runs there.
-- Failure monitor, kept limits, termination at exit: moved from
-  `sandbox_agent_bridge()`, not new.
-- Termination kept and its timeout: one wrapper and one monitor task.
-- Error bodies: three small functions mirrored from the proxy, with an
-  equality test.
-- Sample check: compare `sample_active()` with the one at entry.
+- Failure monitor, kept limits, exit rules: moved from
+  `sandbox_agent_bridge()`, not new. A termination from a public handler
+  uses the same monitor, which must let a termination replace an earlier
+  requested failure (`request_fail` keeps the first error today).
+- Error bodies: three small functions mirrored from the proxy.
+- Misuse checks: compare `sample_active()` with the one at entry, a closed
+  flag, and the innermost limit of each kind against the session's limit
+  scope marker, all existing mechanisms.
 
 ## Alternatives considered
 
@@ -407,11 +418,30 @@ attributes and the proxy's wire format stay.
 work to a task the session started and wait for its result. The caller's
 cancellation would not cancel the work (today's sandbox semantics), and a
 handler could be called from any task on the loop. It loses on cost: it
-needs a result channel per call, and a termination raised in the session's
-group would cancel the transport before it could answer, so it needs its
-own reply grace logic for every transport, where the chosen design reuses
-the existing raise-then-reply path. A transport that wants work to outlive
-its callers can already get that by not cancelling the handler.
+needs a result channel per call for what the caller's task already gives.
+A transport that wants work to outlive its callers can get that by not
+cancelling the handler.
+
+**Raise a termination to the transport and keep it.** The handler would
+raise `TerminateSampleError` so the transport could answer before letting
+it propagate, as the sandbox dispatcher does; since a transport can catch
+it (it is a `RuntimeError`), the session would also keep it, re-raise it on
+later calls, cancel the block after a grace period and raise it at exit.
+That is a second supervision mechanism beside the failure monitor, for a
+cleaner last reply to a scaffold whose sample is ending. The failure
+monitor already handles errors the transport cannot be trusted to
+propagate.
+
+**Raise a limit to an open handler-local scope.** The handler would raise
+a limit entered within the session block to its caller, so the
+transport's `apply_limits()` sees it. It adds a raise transports must
+handle, and a limit error mixing local and outer limits would need
+splitting between two owners. No transport needs per-request Inspect
+limits, so the session refuses the case instead.
+
+**Copy the proxy's required-field checks into the session.** Tidier 400
+messages for transports that skip format checks, at the cost of three more
+mirrored bodies; the host already answers such bodies with a 400.
 
 **Return a structured error and let the transport format it.** Simpler for
 the session, but every transport would re-implement four error formats
@@ -445,13 +475,13 @@ No migration required.
   `ModelEvent`, `ApprovalEvent` and `ToolEvent`s and tracks the same
   checkpoint keys (`bridge_messages`, `bridge_output`,
   `bridge_message_ids`). No viewer type changes.
-- Tamper-evident stores: the session refuses `bridged_tools` as the
-  sandbox bridge does.
+- Tamper-evident stores: `sandbox_agent_bridge()` refuses `bridged_tools`
+  as today; the session has no bridged tools to refuse.
 
 ## Security
 
 The session's handlers take untrusted input: everything in a body, the
-headers, the Google model name, the MCP server, tool and arguments. All of
+headers and the Google model name. All of
 it reaches the same translation, routing and policy code the proxy's
 requests reach today, so the session keeps the guarantees in
 [agent-bridge-trust-model.md](agent-bridge-trust-model.md#what-it-guarantees):
@@ -459,9 +489,10 @@ the bridge does on the agent's behalf only what host configuration grants
 (withheld web search, code execution and client MCP servers; model names
 resolved by the routing rules with client-chosen names closed; only
 allowed headers forwarded; no host fetch of non-inline media), every
-generation goes through `bridge_generate()`, and a host tool runs only on a
-consumed grant unless its server opted out. Malformed bodies are answered
-as errors and never end the sample or the session.
+generation goes through `bridge_generate()`, and approval runs before a
+response is returned. A session runs no host tools, so a custom transport
+adds no host tool execution. Malformed bodies are answered as errors and
+never end the sample or the session.
 
 What the session does not do, and a transport must:
 
@@ -484,9 +515,8 @@ service queue become the sandbox transport's components.
 
 ## Test environment
 
-The session's tests need no network, Docker or provider: an in-process
-fake transport calls the handlers inside an eval on `mockllm`, so they run
-in the ordinary test job.
+The session's own behaviour needs no network, Docker or provider: it can
+be exercised inside an eval on `mockllm`, in the ordinary test job.
 
 The `sandbox_agent_bridge()` refactor is covered by the existing Docker
 tests in `tests/agent/` (`test_bridge_tool_grants.py`,
@@ -502,22 +532,22 @@ Anthropic key. The CI `log` slow-test area runs on changes under
 
 1. **Move the supervision into a session, privately.** Add
    `ai/agent/_bridge/session.py` with the session context manager, the
-   handler wrapper (termination record, sample check), the failure monitor
-   and the exit rules moved from `sandbox/bridge.py`
+   failure monitor and the exit rules moved from `sandbox/bridge.py`
    (`_monitor_failure`, `_error_after_unwind` and its helpers), and move
    the transport-independent generate methods and `_forward_provider_errors`
-   out of `sandbox/service.py`. Rebuild `sandbox_agent_bridge()` on it.
+   out of `sandbox/service.py`. Rebuild `sandbox_agent_bridge()` on it,
+   keeping bridged tools and the tamper-evident check on the sandbox side.
    Files: `ai/agent/_bridge/session.py`, `sandbox/bridge.py`,
    `sandbox/service.py`, `sandbox/types.py`, `sandbox/host_tool.py` as
-   needed. Run the gated `tests/agent/` and `tests/log/` Docker tests.
+   needed.
 2. **Public handlers and responses.** Add `AgentBridgeSession`,
-   `AgentBridgeResponse`, the required-field checks and the per-API error
-   bodies (`ai/agent/_bridge/_errors.py`, with the proxy-equality test),
-   the tool-endpoint results, and export the three names from
-   `inspect_ai/agent/__init__.py`. Tests with an in-process fake transport
-   in `tests/agent/`.
+   `AgentBridgeResponse`, the misuse checks, the termination route through
+   the failure monitor, and the per-API error bodies
+   (`ai/agent/_bridge/_errors.py`), and export the three names from
+   `inspect_ai/agent/__init__.py`.
 3. **Docs.** A "Custom transports" section in `docs/agent-bridge.qmd`
-   (handler contract, what the transport owns, the example), the reference
+   (handler contract, what the transport owns, task ownership, the limit
+   rule, the example), the reference
    pages, and the session/transport split in
    `design/agent-bridge-trust-model.md`.
 
@@ -534,5 +564,11 @@ None.
 - Moving the proxy's `parallel_tool_calls=False` Codex workaround into the
   session; it stays with the proxy because it is about streaming.
 - A restricted file-based transport, as the issue's author plans to build.
+- Public `list_tools` and `call_tool` handlers and a `bridged_tools`
+  parameter on the session, so a custom transport can serve bridged host
+  tools. They need a mapping from each error `execute_host_tool` raises to
+  an MCP result or status, which does not exist today (the proxy sends them
+  as JSON-RPC errors). Adding them later is additive.
+- Per-request Inspect limits opened by a transport around handler calls.
 - Thread-safe handler entry for transports that run their server on
   another thread.
