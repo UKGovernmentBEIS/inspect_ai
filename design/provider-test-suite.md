@@ -16,8 +16,9 @@ client setup, and checks what `Model.generate` returns, raises or retries.
 Responses come from live captures (normal responses, and errors an API
 produces on request), from reconstructions of real failures, or from a
 provider's published examples where neither exists yet. Every
-(provider, scenario, streaming mode) cell is a passing test, a tracked gap, a tracked missing fixture or a recorded "does not apply",
-and the suite fails when a cell is none of these. So when a bug found for
+(adapter, scenario, streaming mode) cell is a passing test, a tracked
+gap, a tracked missing fixture or a recorded "does not apply", and the
+suite fails when a cell is none of these. So when a bug found for
 one provider is a new kind of case, its fix adds a scenario row, and every
 other provider must then cover it or record why not.
 
@@ -80,7 +81,8 @@ plain `pytest`, on asyncio only.
 
 ### Scenarios and expected results
 
-Each scenario runs for every adapter, once per streaming mode it lists, with
+Each scenario runs for every adapter, once per streaming mode it lists
+that the adapter declares (see "The matrix"), with
 the mode selected explicitly through the adapter's streaming model
 argument. A scenario asserts only public outcomes: the `ModelOutput`
 returned, the exception raised, the retries reported through
@@ -149,7 +151,11 @@ retry, and stays with the provider's own tests.
 
 ### The matrix
 
-A cell is an (adapter, scenario, streaming mode). A cell runs one test per
+A cell is an (adapter, scenario, streaming mode) for a mode that both the
+scenario lists and the adapter declares. An adapter's declared modes bound
+the matrix: a mode the adapter leaves out has no cells, so it needs no
+entry and `test_matrix_is_complete` does not check it. "Does not apply" is
+for a cell that exists. A cell runs one test per
 eligible fixture of the case its row names, once per delivery variant; rows
 4 and 5 serve the wire's `ok` and run once per variant. A fixture is
 eligible for a cell when it is on the adapter's wire and its mode covers the
