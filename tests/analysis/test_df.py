@@ -734,16 +734,11 @@ def test_dataframe_functions_empty_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     log_dir = str(tmp_path)
+    monkeypatch.setenv("INSPECT_LOG_DIR", log_dir)
     eval(
         Task(),
         model="mockllm/model",
         log_dir=log_dir,
-    )
-    # list_eval_logs() reads INSPECT_LOG_DIR at import, so setting the env var
-    # here has no effect; point the default listing at log_dir directly
-    monkeypatch.setattr(
-        "inspect_ai.analysis._dataframe.util.list_eval_logs",
-        lambda: list_eval_logs(log_dir),
     )
     assert len(resolve_logs(None)) > 0
 
