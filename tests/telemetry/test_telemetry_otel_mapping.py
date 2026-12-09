@@ -1,8 +1,10 @@
 import json
+from typing import get_args
 
 import pytest
 
 from inspect_ai._telemetry.otel._mapping import (
+    _EVENT_HANDLING,
     CAPTURE_CONTENT_ENV,
     SampleIds,
     SpanInfo,
@@ -22,6 +24,7 @@ from inspect_ai._telemetry.otel._mapping import (
     tool_call_attributes,
 )
 from inspect_ai.event import (
+    Event,
     ModelEvent,
     SampleLimitEvent,
     SandboxEvent,
@@ -309,3 +312,11 @@ def test_capture_content_follows_otel_setting(
 ) -> None:
     monkeypatch.setenv(CAPTURE_CONTENT_ENV, value)
     assert capture_content() is expected
+
+
+def test_every_event_type_is_mapped_or_skipped() -> None:
+    # A new Inspect event type fails this until the exporter handles or skips it.
+    event_types = set(get_args(Event))
+    assert len(event_types) == len(get_args(Event))
+    assert sorted(t.__name__ for t in event_types - _EVENT_HANDLING.keys()) == []
+    assert sorted(t.__name__ for t in _EVENT_HANDLING.keys() - event_types) == []
