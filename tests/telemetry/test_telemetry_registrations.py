@@ -20,6 +20,8 @@ from inspect_ai._telemetry._settings import (
 )
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset import Sample
+from inspect_ai.hooks._startup import init_hooks
+from inspect_ai.model import get_model
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util._span import current_span_id, span
 
@@ -166,6 +168,15 @@ def test_registrations_without_agent_telemetry_stop_the_eval(
     message = str(excinfo.value.message)
     assert EXEC_REGISTRATIONS_ENV in message and AGENT_TELEMETRY_ENV in message
     assert started == []
+
+
+def test_registrations_without_agent_telemetry_dont_stop_a_model_outside_an_eval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(EXEC_REGISTRATIONS_ENV, str(tmp_path / "registrations.jsonl"))
+    monkeypatch.delenv(AGENT_TELEMETRY_ENV, raising=False)
+    init_hooks()
+    get_model("mockllm/model", memoize=False)
 
 
 def test_registrations_with_agent_telemetry_pass_the_check(

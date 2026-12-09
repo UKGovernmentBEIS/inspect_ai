@@ -15,13 +15,9 @@ _registry_hooks_loaded: bool = False
 
 
 def init_hooks() -> None:
-    from inspect_ai._telemetry._settings import (
-        check_telemetry_settings,
-        correlator_enabled,
-    )
+    from inspect_ai._telemetry._settings import correlator_enabled
     from inspect_ai._telemetry.otel._hooks import register_otel_hooks
 
-    check_telemetry_settings()
     register_otel_hooks()
     if correlator_enabled():
         from inspect_ai._telemetry.correlator._hooks import register_correlator_hooks

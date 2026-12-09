@@ -515,11 +515,24 @@ def test_switch_without_the_extra_stops_the_eval(tmp_path: object) -> None:
     result = _run_python(code, {OTEL_ENABLED_ENV: "1"})
     assert result.returncode != 0
     output = result.stdout + result.stderr
-    assert "PrerequisiteError" in output
     assert (
         "INSPECT_OTEL_ENABLED is set, but the OTel exporter isn't installed" in output
     )
     assert "sample started" not in output
+
+
+def test_switch_without_the_extra_doesnt_stop_a_model_outside_an_eval() -> None:
+    code = (
+        BLOCK_OTEL
+        + """
+    from inspect_ai.model import get_model
+    get_model("mockllm/model")
+    print("model ready")
+    """
+    )
+    result = _run_python(code, {OTEL_ENABLED_ENV: "1"})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == "model ready"
 
 
 # End to end: mockllm tasks run with the hooks and in-memory exporters.

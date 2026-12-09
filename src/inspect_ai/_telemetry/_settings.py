@@ -38,7 +38,7 @@ def correlator_enabled() -> bool:
 def check_telemetry_settings() -> None:
     """Raise if a telemetry setting is set but can't take effect.
 
-    Called at startup, so a run stops before any sample starts.
+    Called at eval startup, so a run stops before any sample starts.
 
     Raises:
         PrerequisiteError: `INSPECT_EXEC_REGISTRATIONS` or `INSPECT_CORRELATOR`

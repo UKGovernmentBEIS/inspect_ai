@@ -821,7 +821,11 @@ async def _eval_async_inner(
     task_retry_attempts: int | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
-    from inspect_ai._telemetry._settings import correlator_enabled
+    from inspect_ai._telemetry._settings import (
+        check_telemetry_settings,
+        correlator_enabled,
+    )
+    from inspect_ai._telemetry.otel._hooks import check_otel_settings
     from inspect_ai.hooks._hooks import emit_run_end, emit_run_start
 
     # only a single call to eval_async can be active at a time, this used
@@ -841,6 +845,9 @@ async def _eval_async_inner(
     # the main try/finally below clears the flag; clear it here if startup
     # fails before reaching it
     try:
+        check_telemetry_settings()
+        check_otel_settings()
+
         # if we are called outside of eval() then set display type to "plain"
         if not display_type_initialized():
             init_display_type("plain")

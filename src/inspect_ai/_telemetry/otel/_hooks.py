@@ -51,28 +51,34 @@ def otel_enabled() -> bool:
 
 
 def register_otel_hooks() -> None:
-    """Register `OTelHooks` once, if `INSPECT_OTEL_ENABLED` is set.
+    """Register `OTelHooks` once, if `INSPECT_OTEL_ENABLED` is set and the exporter is installed.
 
     Registering only when enabled keeps the hooks out of Inspect's startup
     message for runs that don't use them.
-
-    Raises:
-        PrerequisiteError: `INSPECT_OTEL_ENABLED` is set, and the `telemetry`
-            extra isn't installed.
     """
     global _registered
-    if _registered or not otel_switch_on():
+    if _registered or not otel_enabled():
         return
-    if not exporter_installed():
+    hooks(
+        name=OTEL_HOOKS_NAME, description="Exports sample runs as OpenTelemetry traces."
+    )(OTelHooks)
+    _registered = True
+
+
+def check_otel_settings() -> None:
+    """Raise if `INSPECT_OTEL_ENABLED` is set and the `telemetry` extra isn't installed.
+
+    Called at eval startup, so the run stops before any sample starts.
+
+    Raises:
+        PrerequisiteError: The exporter isn't installed.
+    """
+    if otel_switch_on() and not exporter_installed():
         raise PrerequisiteError(
             f"{OTEL_ENABLED_ENV} is set, but the OTel exporter isn't installed. "
             "Install it with `pip install inspect_ai[telemetry]`, or unset "
             f"{OTEL_ENABLED_ENV}."
         )
-    hooks(
-        name=OTEL_HOOKS_NAME, description="Exports sample runs as OpenTelemetry traces."
-    )(OTelHooks)
-    _registered = True
 
 
 class OTelHooks(Hooks):
