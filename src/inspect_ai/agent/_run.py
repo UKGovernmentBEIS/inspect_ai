@@ -57,8 +57,10 @@ async def run(
     Args:
         agent: Agent to run.
         input: Agent input (string, list of messages, or an `AgentState`).
-        limits: List of limits to apply to the agent. Should one of these limits be
-            exceeded, the `LimitExceededError` is caught and returned.
+        limits: List of limits to apply to the agent. A `LimitExceededError` whose
+            limits were all passed here or entered inside the agent is caught and
+            returned. An error that holds any other limit (e.g. a sample limit)
+            propagates. When `limits` is None, no error is caught.
         name: Optional display name for the transcript entry. If not provided, the
             agent's name as defined in the registry will be used.
         span_id: Optional span ID for the agent span. If not provided, one is
@@ -68,9 +70,10 @@ async def run(
     Returns:
         AgentState: Messages and generated output. This is all that is returned if no
             limits are supplied.
-        LimitExceededError | None: If a non-empty limits list is supplied, a tuple is
+        LimitExceededError | None: If a limits list is supplied, a tuple is
             returned. If a limit was exceeded, the second value in the tuple is the
-            exception instance. If no limit was exceeded, the second element is None.
+            exception instance, which lists every limit that raised in its `limits`. If no
+            limit was exceeded, the second element is None.
     """
     # copy input so we don't mutate it in place
     input = copy(input)
