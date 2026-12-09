@@ -2390,7 +2390,7 @@ dev = [{ name = "inspect-ai", extras = ["dev"] }]
 
 [[package]]
 name = "inspect-scout"
-version = "0.7.0"
+version = "0.7.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -2424,9 +2424,9 @@ dependencies = [
     { name = "wrapt" },
     { name = "zstandard" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2c/ac/abecc8ba9394135e46b6fb98efa937f35b968529176ce23f0fd966fc2b68/inspect_scout-0.7.0.tar.gz", hash = "sha256:6cec5f0a65bbe7fcb6775b068afe1c952bfaa545705459e6296335705c4c2eb4", size = 2625103, upload-time = "2026-12-01T18:51:44.991Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/18/51/6239feba99f97325e252ab77596081f0a8ffc6731fa5a8303bb585aa0e03/inspect_scout-0.7.1.tar.gz", hash = "sha256:b929442fd658ac75230f7213cb14959a59ac206afa89282df93faaf84eb8f82b", size = 2656660, upload-time = "2026-12-08T22:31:22.161Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8e/ca/25a3a722217fa19307e1915433abe48c86d5c0b3c619637bbafdf7460ef2/inspect_scout-0.7.0-py3-none-any.whl", hash = "sha256:20c9f7e0f02fa30d368deafa9f2c73635863c72d7768d506f956f19949f043ef", size = 2716384, upload-time = "2026-12-01T18:51:42.875Z" },
+    { url = "https://files.pythonhosted.org/packages/d0/f9/f35067656078db962a3c4eb7568988376bdb6cc76e30c1552c6ff74c1ac0/inspect_scout-0.7.1-py3-none-any.whl", hash = "sha256:8011b07cb642759dda6af59b8b0538bb2e5fc3539546b1bb1687ab18b6c6a839", size = 2751083, upload-time = "2026-12-08T22:31:20.396Z" },
 ]
 
 [[package]]
