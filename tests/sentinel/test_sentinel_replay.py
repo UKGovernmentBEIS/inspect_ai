@@ -10225,7 +10225,7 @@ def r7_calls_outside_any_agent(warm_ups: Sequence[bool]) -> Solver:
 @pytest.mark.parametrize(
     "warm_ups", [(True, True), (False, True), (True, False)], ids=str
 )
-def test_calls_made_outside_the_agent_keep_their_conversation_with_a_stored_timeline(
+def test_calls_made_outside_the_agent_keep_their_stored_timeline_conversations(
     warm_ups: tuple[bool, bool], position: Literal["before", "after"], inputs: str
 ) -> None:
     seen: dict[str, Step] = {}
@@ -10249,12 +10249,67 @@ def test_calls_made_outside_the_agent_keep_their_conversation_with_a_stored_time
     # the timeline makes the sole agent its root and puts the solver's calls
     # beside the agent's, each warm-up in a span of its own
     assert len(r7_utility_wrappers(stored)) == sum(warm_ups)
-    # the solver's calls were not made in the agent, so they stay out of its
-    # conversation and share the solver's, wrapped or not, live and replayed
-    # with the stored timeline
-    live = r7_conversations(replayed_inputs(log, inputs))
-    assert len(set(live)) == 2
-    assert r7_conversations(replayed_inputs(log, inputs, stored)) == live
+    calls = [
+        s.step.conversation
+        for s in replayed_inputs(log, inputs, stored)
+        if s.stage == "model_input"
+    ]
+    made_outside = calls[:2] if before else calls[-2:]
+    [in_agent] = set(calls[2:] if before else calls[:-2])
+    # the stored timeline names the conversations, as before utility calls
+    # were wrapped into their agent's: a warm-up the solver made is not the
+    # agent's, so its wrapper keeps a conversation of its own and stays out
+    # of the agent's history, and the solver's ordinary call is in the root
+    assert [c == in_agent for c in made_outside] == [not w for w in warm_ups]
+    assert len(set(calls)) == 1 + sum(warm_ups)
+
+
+def test_a_utility_call_recorded_outside_the_agent_stays_with_its_stored_timeline_siblings() -> (
+    None
+):
+    # two solver calls recorded outside the agent the timeline makes its
+    # root, one recording origin "utility": the timeline wraps that one, and
+    # with the stored timeline it stays in the root's conversation with the
+    # solver's ordinary call, where it was before it recorded that origin
+    import json
+
+    from pydantic import TypeAdapter
+
+    from inspect_ai._sentinel._replay import _timeline_conversations
+
+    data = json.loads(
+        (CONTINUITY_FIXTURES / "origin_utility_tool_calls_stay_turns.json").read_text()
+    )
+    raw: list[dict[str, Any]] = data["events"]
+    answer = next(e for e in raw if e.get("uuid") == "m3")
+    begin = next(i for i, e in enumerate(raw) if e.get("uuid") == "sb-bridge")
+    raw[begin:begin] = [
+        {
+            "event": "span_begin",
+            "id": "prepare",
+            "name": "prepare",
+            "type": "solver",
+            "parent_id": "solvers",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "uuid": "sb-prepare",
+        },
+        {**answer, "uuid": "o1", "span_id": "prepare"},
+        {**answer, "uuid": "x1", "span_id": "prepare", "origin": "utility"},
+        {
+            "event": "span_end",
+            "id": "prepare",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "uuid": "se-prepare",
+        },
+    ]
+    events = TypeAdapter(list[Event]).validate_python(raw)
+    stored = timeline_build(events)
+    assert stored.root.id == "bridge"
+    assert {w.id for w in r7_utility_wrappers(stored)} == {"utility-x1", "utility-u2"}
+    conversations = _timeline_conversations(stored, events)
+    assert {conversations[uuid] for uuid in ("o1", "x1", "m1", "u2", "m3")} == {
+        "bridge"
+    }
 
 
 @scorer(metrics=[])
