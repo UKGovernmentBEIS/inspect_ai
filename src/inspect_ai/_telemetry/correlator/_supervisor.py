@@ -20,6 +20,8 @@ from .._registrations import ExecFinished, ExecRegistration, ExecStarted
 from ._protocol import (
     ChildMessage,
     ContainerKnown,
+    Heartbeat,
+    HeartbeatRequest,
     ParentMessage,
     Ready,
     SampleEnded,
@@ -36,6 +38,8 @@ DEFAULT_SHUTDOWN_TIMEOUT = 10.0
 DEFAULT_RESTART_DELAYS = (1.0, 2.0, 4.0, 8.0)
 """Seconds before each restart; the last applies to any later ones."""
 DEFAULT_MAX_RESTARTS = 5
+DEFAULT_HEARTBEAT_INTERVAL = 5.0
+DEFAULT_HEARTBEAT_MISSES = 3
 
 
 GapReason = Literal["correlator_exited", "correlator_restart_limit"]
@@ -154,6 +158,10 @@ class CorrelatorSupervisor:
     gap: for each sample running during it, the gap exporter gets its start
     (when the old child was last heard from) and end (when the new child is
     reading, or the sample ended), and the sample's telemetry is incomplete.
+
+    A child that is alive but stuck is detected by heartbeats: one is requested
+    every `heartbeat_interval` seconds, and after `heartbeat_misses` requests
+    in a row go unanswered, the child is killed and restarted.
     """
 
     def __init__(
@@ -165,6 +173,8 @@ class CorrelatorSupervisor:
         restart_delays: tuple[float, ...] = DEFAULT_RESTART_DELAYS,
         max_restarts: int = DEFAULT_MAX_RESTARTS,
         gap_exporter: GapExporter | None = None,
+        heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_misses: int = DEFAULT_HEARTBEAT_MISSES,
         clock: Callable[[], float] = time.monotonic,
         wall_clock_ns: Callable[[], int] = time.time_ns,
     ) -> None:
@@ -179,7 +189,10 @@ class CorrelatorSupervisor:
                 to any later restarts.
             max_restarts: Restarts allowed per run.
             gap_exporter: Receives gaps; they are only logged without one.
-            clock: Seconds, for restart delays.
+            heartbeat_interval: Seconds between heartbeat requests.
+            heartbeat_misses: Unanswered requests in a row after which the child
+                is killed.
+            clock: Seconds, for restart delays and heartbeats.
             wall_clock_ns: Nanoseconds since the epoch, for gaps.
         """
         self._command = command
@@ -190,6 +203,12 @@ class CorrelatorSupervisor:
         self._clock = clock
         self._wall_clock_ns = wall_clock_ns
         self._gap_exporter = gap_exporter
+        self._heartbeat_interval = heartbeat_interval
+        self._heartbeat_misses = heartbeat_misses
+        self._next_heartbeat: float | None = None
+        self._heartbeat_seq = 0
+        self._unanswered = 0
+        self.stuck_kills = 0
         self._gap_start: int | None = None
         """When the current gap started, while there is one."""
         self._last_heard_ns = 0
@@ -279,14 +298,35 @@ class CorrelatorSupervisor:
             self._on_timer()
 
     def _timeout(self) -> float | None:
-        if self._restart_at is None:
+        deadlines = [
+            d for d in (self._restart_at, self._next_heartbeat) if d is not None
+        ]
+        if not deadlines:
             return None
-        return max(0.0, self._restart_at - self._clock())
+        return max(0.0, min(deadlines) - self._clock())
 
     def _on_timer(self) -> None:
-        if self._restart_at is not None and self._clock() >= self._restart_at:
+        now = self._clock()
+        if self._restart_at is not None and now >= self._restart_at:
             self._restart_at = None
             self._restart()
+        child = self._child
+        if child is None or self._next_heartbeat is None or now < self._next_heartbeat:
+            return
+        if self._unanswered >= self._heartbeat_misses:
+            logger.warning(
+                f"The correlator (PID {child.process.pid}) didn't answer "
+                f"{self._unanswered} heartbeats. Killing it."
+            )
+            self.stuck_kills += 1
+            self._next_heartbeat = None
+            # Its stdout then ends, and it is restarted like a child that exited.
+            child.process.kill()
+            return
+        self._heartbeat_seq += 1
+        self._unanswered += 1
+        child.send(HeartbeatRequest(seq=self._heartbeat_seq))
+        self._next_heartbeat = now + self._heartbeat_interval
 
     def _track(self, message: ParentMessage) -> None:
         """Keep what a restarted child needs to know."""
@@ -362,6 +402,8 @@ class CorrelatorSupervisor:
         self._generation += 1
         self._last_heard_ns = self._wall_clock_ns()
         child = _Child(self._command, self._generation, self._inbox, self._env)
+        self._unanswered = 0
+        self._next_heartbeat = self._clock() + self._heartbeat_interval
         logger.info(f"Started the correlator (PID {child.process.pid}).")
         return child
 
@@ -372,12 +414,16 @@ class CorrelatorSupervisor:
                 if self._gap_start is not None:
                     self._close_gap()
                 self._ready.set()
+            case Heartbeat():
+                if message.seq == self._heartbeat_seq:
+                    self._unanswered = 0
             case Stats():
                 self.last_stats = message.counts
 
     def _child_exited(self, child: _Child) -> None:
         code = _wait(child.process, self._shutdown_timeout)
         self._child = None
+        self._next_heartbeat = None
         # Records the child read before it was last heard from may not have
         # been processed or exported, so the gap starts there.
         if self._gap_start is None:
