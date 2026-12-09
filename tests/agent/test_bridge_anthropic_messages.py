@@ -681,11 +681,20 @@ async def _bridged_wire_tools(
     return cast(list[dict[str, Any]], requests[0]["tools"])
 
 
+def _as_sent(schema: dict[str, Any]) -> dict[str, Any]:
+    """A client schema as Inspect sends it.
+
+    `ToolParams` defaults `additionalProperties` to false, as it does for every
+    tool, so a schema that leaves it out is sent with it set.
+    """
+    return {**schema, "additionalProperties": schema.get("additionalProperties", False)}
+
+
 async def test_bridge_sends_client_tool_input_schema_as_declared() -> None:
-    """A bridged client tool's schema reaches the Anthropic API unchanged."""
+    """A bridged client tool's schema reaches the Anthropic API with every keyword."""
     [tool] = await _bridged_wire_tools()
     assert tool["name"] == "fetch"
-    assert tool["input_schema"] == CLIENT_TOOL_SCHEMA
+    assert tool["input_schema"] == _as_sent(CLIENT_TOOL_SCHEMA)
 
 
 async def test_bridge_filter_parameter_edit_keeps_client_tool_input_schema() -> None:
@@ -716,7 +725,7 @@ async def test_bridge_filter_parameter_edit_keeps_client_tool_input_schema() -> 
     [tool] = await _bridged_wire_tools(filter=narrow_mode)
     expected = copy.deepcopy(CLIENT_TOOL_SCHEMA)
     expected["properties"]["mode"]["enum"] = ["fast"]
-    assert tool["input_schema"] == expected
+    assert tool["input_schema"] == _as_sent(expected)
 
 
 def test_tool_params_send_unmodelled_schema_keywords() -> None:
@@ -734,7 +743,7 @@ def test_tool_params_send_unmodelled_schema_keywords() -> None:
     assert bridged.options is None
     api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
     [param] = api.tool_params_for_tool_info(bridged, GenerateConfig())
-    assert cast(Any, param)["input_schema"] == CLIENT_TOOL_SCHEMA
+    assert cast(Any, param)["input_schema"] == _as_sent(CLIENT_TOOL_SCHEMA)
 
 
 def test_tool_params_send_client_null_const() -> None:
@@ -756,14 +765,11 @@ def test_tool_params_send_client_null_const() -> None:
     assert isinstance(bridged, ToolInfo)
     api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
     [param] = api.tool_params_for_tool_info(bridged, GenerateConfig())
-    assert cast(Any, param)["input_schema"] == schema
+    assert cast(Any, param)["input_schema"] == _as_sent(schema)
 
 
 def test_bridged_tool_sends_only_modelled_keywords_to_openai() -> None:
-    """A bridged Anthropic tool routed to OpenAI gets only modelled keywords.
-
-    The client left out `additionalProperties`, so OpenAI doesn't get it either.
-    """
+    """A bridged Anthropic tool routed to OpenAI gets only modelled keywords."""
     from inspect_ai.model._openai import openai_chat_tool_param
 
     [bridged] = tools_from_anthropic_tools(
@@ -782,7 +788,26 @@ def test_bridged_tool_sends_only_modelled_keywords_to_openai() -> None:
             "sources": {"type": "array", "items": {}},
             "mode": {"type": "string", "enum": ["fast", "slow"]},
         },
+        "additionalProperties": False,
     }
+
+
+def test_bridged_tool_round_trips_through_log_json() -> None:
+    """A bridged tool reads back from the log JSON with the same parameters.
+
+    Replay rebuilds tools from the log, so a field that serializes differently
+    from how it was set would make the replayed request differ from the live one.
+    """
+    [bridged] = tools_from_anthropic_tools(
+        [{"name": "fetch", "description": "d", "input_schema": CLIENT_TOOL_SCHEMA}],
+        None,
+        None,
+        None,
+        False,
+    )
+    assert isinstance(bridged, ToolInfo)
+    again = ToolInfo.model_validate_json(bridged.model_dump_json(exclude_none=True))
+    assert again.model_dump() == bridged.model_dump()
 
 
 def test_tool_params_for_pydantic_arg_tool_send_only_modelled_keywords() -> None:
