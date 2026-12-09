@@ -77,8 +77,9 @@ The aim is a small set of rules a consumer can rely on.
    it is entered (`limit_scope_marker()`, `entered_inside()`). Each
    `apply_limits()` scope, tool call, handoff and bridged host tool opens a
    marker that tasks started inside it inherit and nested scopes keep, so a
-   node entered in an inner scope is inside every enclosing scope, while a
-   sibling task's nodes are inside none of them.
+   node entered in an inner scope is inside every enclosing scope. Sibling
+   tasks keep their common enclosing scopes, but a node is outside any scope
+   opened only in another sibling.
 2. **Record, then check.** After a provider call, Inspect records the call
    into every token and cost node that meters it, and a generation's turn
    into every turn node, then runs one check. Before each provider dispatch
