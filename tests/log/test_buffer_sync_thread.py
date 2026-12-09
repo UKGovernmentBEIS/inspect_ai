@@ -135,7 +135,9 @@ def _wait_until(predicate: Callable[[], bool], message: str) -> None:
 def _blocking_sync(started: threading.Event, release: threading.Event) -> SyncFunction:
     def sync(db: SampleBufferDatabase, filestore: SampleBufferFilestore) -> None:
         started.set()
-        release.wait(timeout=5)
+        # every test sets release; the timeout only guards a hang. Keep it
+        # well past a full gc.collect(), which takes seconds on 3.14 in CI
+        release.wait(timeout=60)
 
     return sync
 

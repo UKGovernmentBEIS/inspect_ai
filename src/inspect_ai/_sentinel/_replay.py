@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from inspect_ai._util.content import Content
 from inspect_ai._util.json import json_equal, jsonable_python
 from inspect_ai.event._approval import ApprovalEvent
-from inspect_ai.event._compaction import CompactionEvent
+from inspect_ai.event._compaction import CompactionEvent, compaction_failed
 from inspect_ai.event._event import Event
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._pool import _build_msg_index, condense_model_event_inputs
@@ -980,6 +980,8 @@ class _Driver:
                         (index, event, owner.conversation if owner else own)
                     )
             elif isinstance(event, CompactionEvent):
+                if compaction_failed(event):
+                    continue
                 conversation = self._conversation(event)
                 self._at(index, 2, partial(self._count_compaction, conversation))
             elif isinstance(event, ToolEvent):

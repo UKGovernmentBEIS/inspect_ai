@@ -25,9 +25,12 @@ from inspect_ai.model._providers._claude import (
     Unset,
     claude_capabilities,
     default_max_tokens,
+    lacks_text_editor,
     named_claude_capabilities,
     parse_claude_model,
+    predates_prompt_cache,
     resolve_thinking,
+    takes_mid_conversation_system,
 )
 from inspect_ai.model._providers.anthropic import AnthropicAPI
 from inspect_ai.model._providers.bedrock import BedrockAPI
@@ -218,6 +221,143 @@ def test_claude_capabilities_fallbacks(name: str, fallbacks: bool) -> None:
 
 
 @pytest.mark.parametrize(
+    "name,web_search,code_execution,memory",
+    [
+        ("claude-3-haiku-20240307", False, False, False),
+        ("claude-3-5-haiku-20241022", False, False, False),
+        ("claude-3-7-sonnet-20250219", True, True, False),
+        ("claude-sonnet-4-20250514", True, True, True),
+        ("claude-haiku-4-5", True, True, True),
+        ("claude-opus-4-8", True, True, True),
+        ("claude-sonnet-5-5", True, True, True),
+        ("claude-saga-5", True, True, True),
+        # a hosting prefix, a label or no line names the same release
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", True, True, True),
+        ("anthropic.claude-sonnet-4-v1:0", True, True, True),
+        ("claude-3-7", True, True, False),
+        # a name that is no known release is offered web search only
+        ("claude-opus-6", True, False, False),
+        ("claude-metis", True, False, False),
+        ("gpt-4o", True, False, False),
+    ],
+)
+def test_server_tools(
+    name: str, web_search: bool, code_execution: bool, memory: bool
+) -> None:
+    caps = named_claude_capabilities(name)
+    assert (caps.web_search, caps.code_execution, caps.memory) == (
+        web_search,
+        code_execution,
+        memory,
+    )
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-opus-4-1", False),
+        ("claude-sonnet-4-5", False),
+        ("claude-haiku-4-5", False),
+        ("claude-sonnet-4-6", True),
+        ("claude-opus-4-8", True),
+        ("claude-sonnet-5-5", True),
+        ("claude-saga-5", True),
+        ("claude-opus-6", False),
+    ],
+)
+def test_memory_on_bedrock(name: str, expected: bool) -> None:
+    assert named_claude_capabilities(name).memory_on_bedrock is expected
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-opus-4-8", True),
+        ("claude-sonnet-5", True),
+        ("claude-opus-5", True),
+        ("claude-fable-5", True),
+        ("claude-mythos-5", True),
+        # Haiku 5.5 takes one, unlike the other 5.5 releases
+        ("claude-haiku-5-5", True),
+        ("claude-sonnet-5-5", False),
+        ("claude-opus-5-5", False),
+        ("claude-opus-5-6", False),
+        ("claude-fable-5-1", False),
+        ("claude-fable-5-2", False),
+        ("claude-mythos-5-1", False),
+        ("us.anthropic.claude-opus-5-5-20260922-v1:0", False),
+        # dotted and capitalized names are the same releases
+        ("claude-opus-5.5", False),
+        ("Claude-Sonnet-5-5", False),
+        # a Claude 5 line or a name this table doesn't list is assumed to take one
+        ("claude-saga-5", True),
+        ("claude-saga-5-3", True),
+        ("claude-metis", True),
+        ("claude-opus-6", True),
+        ("claude-mythos-preview", True),
+    ],
+)
+def test_forced_tool_choice(name: str, expected: bool) -> None:
+    assert named_claude_capabilities(name).forced_tool_choice is expected
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-3-sonnet-20240229", True),
+        ("anthropic.claude-3-sonnet-20240229-v1:0", True),
+        ("claude-2.1", True),
+        ("claude-instant-1.2", True),
+        ("claude-3-5-sonnet-20241022", False),
+        ("claude-3-7-sonnet-20250219", False),
+        ("claude-3-haiku-20240307", False),
+        ("claude-sonnet-4-5", False),
+        ("claude-opus-5", False),
+    ],
+)
+def test_predates_prompt_cache(name: str, expected: bool) -> None:
+    assert predates_prompt_cache(name) is expected
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-3-opus-20240229", True),
+        ("claude-3-opus@20240229", True),
+        ("claude-3-5-haiku-20241022", True),
+        # the check never matched a hosting prefix
+        ("us.anthropic.claude-3-opus-20240229-v1:0", False),
+        ("claude-3-haiku-20240307", False),
+        ("claude-3-5-sonnet-20241022", False),
+        ("claude-opus-4-8", False),
+    ],
+)
+def test_lacks_text_editor(name: str, expected: bool) -> None:
+    assert lacks_text_editor(name) is expected
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-opus-4-8", True),
+        ("claude-sonnet-5", True),
+        ("claude-metis", True),
+        ("gpt-5", True),
+        ("claude-opus-4-7", False),
+        ("claude-sonnet-4-5", False),
+        # Mythos Preview rejects it, under any name that says so
+        ("claude-mythos-preview", False),
+        ("anthropic.claude-mythos-preview", False),
+        ("mythos-preview", False),
+        ("claude-opus-4-8-pool-claude-mythos-preview", False),
+        ("claude-mythos-5", True),
+    ],
+)
+def test_takes_mid_conversation_system(name: str, expected: bool) -> None:
+    assert takes_mid_conversation_system(name) is expected
+
+
+@pytest.mark.parametrize(
     "name",
     [
         "claude-opus-6",
@@ -238,6 +378,7 @@ def test_unplaced_names_have_no_capabilities(name: str) -> None:
         ("claude-opus-4x", UNPLACED_CLAUDE_4),
         ("anthropic.claude-sonnet-4x-v1:0", UNPLACED_CLAUDE_4),
         ("claude-metis", UNRECOGNIZED_CLAUDE),
+        ("claude-mythos-preview", UNRECOGNIZED_CLAUDE),
         ("claude-2.1", NOT_CLAUDE),
         ("gpt-4o", NOT_CLAUDE),
         # a provider that does not rewrite the name first, as the LiteLLM proxy

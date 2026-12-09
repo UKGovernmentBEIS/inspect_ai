@@ -42,6 +42,7 @@ from inspect_ai.tool import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 
 from .._generate_config import GenerateConfig
+from ._claude import predates_prompt_cache, standard_claude_name
 from .openai_compatible import OpenAICompatibleAPI
 from .openai_responses import generate_responses
 from .util import sample_cache_affinity_key
@@ -487,15 +488,7 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         # None, True, and "auto" all enable.
         if config.cache_prompt is False:
             return False
-        # Mirror the legacy-Claude gate from the direct anthropic provider.
-        family = self.model_family().lower().removeprefix("anthropic/")
-        if (
-            "claude-3-sonnet" in family
-            or "claude-2" in family
-            or "claude-instant" in family
-        ):
-            return False
-        return True
+        return not predates_prompt_cache(standard_claude_name(self.model_family()))
 
     @override
     def auto_streamable(self, config: GenerateConfig) -> bool:

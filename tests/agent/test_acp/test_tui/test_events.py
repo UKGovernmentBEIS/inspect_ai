@@ -313,6 +313,19 @@ def test_consume_compaction_event_drops_source_body() -> None:
     assert chip.body_text is None
 
 
+def test_consume_compaction_event_flags_a_failed_compaction() -> None:
+    state = SessionState()
+    state.consume_compaction_event(
+        _compaction_payload(
+            tokens_after=None,
+            metadata={"strategy": "CompactionNative", "error": "provider failed"},
+        )
+    )
+    chip = state.items[0]
+    assert isinstance(chip, EventChip)
+    assert chip.header_summary == "compaction · summary (failed)"
+
+
 def test_consume_compaction_event_names_the_applied_strategy() -> None:
     """A delegating strategy's chip names the delegate, not the discriminator.
 

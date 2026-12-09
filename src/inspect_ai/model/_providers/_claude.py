@@ -273,11 +273,33 @@ class ClaudeCapabilities:
     context_1m: bool = False
     """Whether the model's context window is 1M tokens."""
 
+    web_search: bool = False
+    """Whether the model takes the web search and web fetch tools."""
+
     web_search_filtering: bool = False
     """Whether the model takes the web search and web fetch tools with dynamic filtering."""
 
+    code_execution: bool = False
+    """Whether the model takes the code execution tool."""
+
+    memory: bool = False
+    """Whether the model takes the memory tool."""
+
+    memory_on_bedrock: bool = False
+    """Whether Bedrock takes the memory tool for the model.
+
+    Verified live for Sonnet 4.6, Opus 4.6 to 4.8, Sonnet 5, Sonnet 5.5 and
+    Opus 5.5. AWS documents that Sonnet 4.5 and Opus 4.1 reject it.
+    """
+
     mid_conversation_system: bool = False
     """Whether the model takes a `system` message after the first turn."""
+
+    forced_tool_choice: bool = True
+    """Whether the model takes a `tool_choice` that requires a tool call.
+
+    The others return a 400 for `any` and for a named tool.
+    """
 
     unknown_release: bool = False
     """Whether the provider treats the model as a new release it knows nothing of.
@@ -314,9 +336,16 @@ _CLAUDE_3_7 = ClaudeCapabilities(
     computer=_COMPUTER_2025_01,
     interleaved_thinking=False,
     text_editor="text_editor_20250124",
+    web_search=True,
+    code_execution=True,
 )
 CLAUDE_4 = ClaudeCapabilities(
-    OptInThinking(), max_output_tokens=64_000, computer=_COMPUTER_2025_01
+    OptInThinking(),
+    max_output_tokens=64_000,
+    computer=_COMPUTER_2025_01,
+    web_search=True,
+    code_execution=True,
+    memory=True,
 )
 """Claude 4.0 to 4.5: thinking on request, with a token budget."""
 _OPUS_4 = replace(CLAUDE_4, max_output_tokens=32_000)
@@ -333,6 +362,7 @@ _CLAUDE_4_6 = replace(
     computer=_COMPUTER_2025_11,
     context_1m=True,
     web_search_filtering=True,
+    memory_on_bedrock=True,
 )
 # 4.7 removed `budget_tokens`, leaving adaptive thinking, and added the `xhigh` effort
 _CLAUDE_4_7 = replace(
@@ -378,8 +408,14 @@ _OPUS_5 = replace(
     computer=_TOOLSET_ACCEPTED,
 )
 # the 5.5 releases reject `computer_20251124` on the Claude API and Vertex,
-# and bind thinking blocks
-_OPUS_5_5 = replace(_CLAUDE_5, computer=_TOOLSET_ONLY, binding=ThinkingBinding())
+# and bind thinking blocks. Opus 5.5 and Sonnet 5.5 reject a forced tool
+# choice; Haiku 5.5 takes one.
+_OPUS_5_5 = replace(
+    _CLAUDE_5,
+    computer=_TOOLSET_ONLY,
+    binding=ThinkingBinding(),
+    forced_tool_choice=False,
+)
 # Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
 # thinking) as its lowest setting
 _SONNET_5_5 = replace(
@@ -389,13 +425,14 @@ _SONNET_5_5 = replace(
     computer=_TOOLSET_ONLY,
     # the one model Bedrock has been verified to offer the beta for
     binding=ThinkingBinding(on_bedrock=True),
+    forced_tool_choice=False,
 )
 _HAIKU_5_5 = replace(
     _OPUS_5, fallback=None, computer=_TOOLSET_ONLY, binding=ThinkingBinding()
 )
 # Fable 5.1 and Mythos 5.2 bind thinking blocks. Mythos 5.1 doesn't, and is
-# opted in with them.
-_FABLE_5_1 = replace(_CLAUDE_5, binding=ThinkingBinding())
+# opted in with them. From 5.1, both lines reject a forced tool choice.
+_FABLE_5_1 = replace(_CLAUDE_5, binding=ThinkingBinding(), forced_tool_choice=False)
 # Fable 5.2 rejects `computer_20251124` everywhere but Bedrock, so Foundry
 # offers it the toolset. Mythos 5.2 is documented alike but keeps the Mythos
 # 5.1 handling until that is verified live.
@@ -405,8 +442,9 @@ _FABLE_5_2 = replace(
 # Mythos and a Claude 5 line this table doesn't list get no fallback target
 _CLAUDE_5_NO_TARGET = replace(_CLAUDE_5, fallback=Fallback())
 _MYTHOS_5_1 = replace(_FABLE_5_1, fallback=Fallback())
-# a Claude 5 line this table doesn't list is assumed to bind thinking blocks
-_CLAUDE_5_UNLISTED = _MYTHOS_5_1
+# a Claude 5 line this table doesn't list is assumed to bind thinking blocks,
+# and to take a forced tool choice
+_CLAUDE_5_UNLISTED = replace(_MYTHOS_5_1, forced_tool_choice=True)
 
 UNPLACED_CLAUDE_4 = _CLAUDE_4_UNLISTED
 """What the native provider assumes of a Claude 4 name whose version it can't read.
@@ -422,6 +460,7 @@ UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     fallback=Fallback(),
     binding=ThinkingBinding(),
     context_1m=True,
+    web_search=True,
     web_search_filtering=True,
     mid_conversation_system=True,
     unknown_release=True,
@@ -432,7 +471,8 @@ It is no release's row. The model is assumed to think adaptively, as every
 release since 4.7 does, and to accept each option such a model can be sent:
 `disabled`, the top efforts, fallbacks and the computer toolset. A new model
 therefore works before this table lists it, and the API rejects what the
-model doesn't support. It is also assumed to bind thinking blocks.
+model doesn't support. It is also assumed to bind thinking blocks. Of the
+server tools it is offered web search, and not code execution or memory.
 """
 
 NOT_CLAUDE = replace(UNRECOGNIZED_CLAUDE, binding=None)
@@ -519,6 +559,45 @@ def named_claude_capabilities(name: str) -> ClaudeCapabilities:
     if _CLAUDE_4_NAME.search(name):
         return UNPLACED_CLAUDE_4
     return UNRECOGNIZED_CLAUDE if _CLAUDE_NAME.search(name) else NOT_CLAUDE
+
+
+# --- models the rows don't tell apart ---------------------------------------
+#
+# The Claude 3 rows have no line, and Claude 2, Claude Instant and Claude
+# Mythos Preview have no row. What is known of them by name is stated here.
+# Every service has retired the Claude 2 and 3 models. A retired model can
+# still be served, as Bedrock does under a private arrangement, so each rule
+# decides what it always has. Each function takes a name in the form
+# `standard_claude_name` gives.
+
+_PREDATES_PROMPT_CACHE = ("claude-3-sonnet", "claude-2", "claude-instant")
+_NO_TEXT_EDITOR = ("claude-3-5-haiku", "claude-3-opus")
+
+
+def predates_prompt_cache(name: str) -> bool:
+    """Whether `name` is a Claude model from before prompt caching."""
+    return any(model in name for model in _PREDATES_PROMPT_CACHE)
+
+
+def lacks_text_editor(name: str) -> bool:
+    """Whether `name` is a Claude 3 model with no native text editor tool.
+
+    Matches a name that starts with the model's id, so not a Bedrock id.
+    """
+    return name.startswith(_NO_TEXT_EDITOR)
+
+
+def takes_mid_conversation_system(name: str) -> bool:
+    """Whether the model takes a `system` message after the first turn.
+
+    Claude Mythos Preview returns a 400 for one ("role 'system' is not
+    supported on this model"). It has no version in its name, so it is read
+    as a name that is no known release, whose row says yes.
+    """
+    return (
+        "mythos-preview" not in name
+        and named_claude_capabilities(name).mid_conversation_system
+    )
 
 
 # --- what a request does ----------------------------------------------------

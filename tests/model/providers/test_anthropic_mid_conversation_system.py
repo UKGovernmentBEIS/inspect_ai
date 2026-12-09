@@ -406,6 +406,9 @@ def test_supports_mid_conv_off_for_bedrock_and_vertex_4_8() -> None:
     # every Claude 5 release takes them, Sonnet 5 included
     api = AnthropicAPI(model_name="claude-sonnet-5", api_key="test-key")
     assert api.supports_mid_conversation_system() is True
+    # Mythos Preview is no listed release, and returns a 400 for them
+    api = AnthropicAPI(model_name="claude-mythos-preview", api_key="test-key")
+    assert api.supports_mid_conversation_system() is False
 
 
 # ---------------------------------------------------------------------------
