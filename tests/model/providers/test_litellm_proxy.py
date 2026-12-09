@@ -4843,7 +4843,6 @@ def _helper_process(script: str, *args: str) -> subprocess.Popen[str]:
         [sys.executable, "-c", script, *args],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
         text=True,
         cwd=TESTS_DIR,
     )
@@ -4859,6 +4858,7 @@ def _owned(kind: list[str], label: str) -> list[str]:
 
 
 @skip_if_no_litellm_proxy_database
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
 @pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGKILL"])
 def test_killed_test_process_leaves_no_containers(
     signal_name: str, tmp_path: Path
@@ -4869,7 +4869,9 @@ def test_killed_test_process_leaves_no_containers(
     label = None
     try:
         assert select.select([owner.stdout], [], [], 120)[0], "no containers started"
-        label, reaper = owner.stdout.readline().split()
+        started = owner.stdout.readline().split()
+        assert started, "the helper exited before it started its containers"
+        label, reaper = started
         assert len(_owned(["ps", "-aq"], label)) == 2
         assert len(_owned(["network", "ls", "-q"], label)) == 1
         if sig == signal.SIGTERM:
@@ -4883,6 +4885,7 @@ def test_killed_test_process_leaves_no_containers(
             time.sleep(0.5)
     finally:
         owner.kill()
+        owner.wait()
         for kind, remove in (
             (["ps", "-aq"], ["rm", "-f", "-v"]),
             (["network", "ls", "-q"], ["network", "rm"]),
@@ -4903,17 +4906,26 @@ def test_reaper_ignores_sigterm_from_the_start() -> None:
         reaper.wait()
 
 
+def test_reaper_that_does_not_start_is_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "test_helpers.litellm_proxy.proxy._REAPER_SOURCE", "raise SystemExit(1)"
+    )
+    with pytest.raises(RuntimeError, match="reaper did not start"):
+        start_reaper(f"{OWNER_LABEL}=none")
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="the slot is a POSIX file lock")
 def test_machine_slot_admits_one_process_at_a_time(tmp_path: Path) -> None:
     waiter = None
     try:
         with machine_slot(tmp_path, 1):
             waiter = _helper_process(_SLOT_SCRIPT, str(tmp_path))
-            assert waiter.stdout is not None and waiter.stderr is not None
+            assert waiter.stdout is not None
             assert waiter.stdout.readline() == "asking\n"
-            assert select.select([waiter.stderr], [], [], 30)[0], "took a held slot"
-            assert "Waiting for a LiteLLM proxy test slot" in waiter.stderr.readline()
-            assert not select.select([waiter.stdout], [], [], 0)[0]
+            assert not select.select([waiter.stdout], [], [], 1)[0], "took a held slot"
+        assert select.select([waiter.stdout], [], [], 30)[0], "never got the freed slot"
         assert waiter.stdout.readline() == "held\n"
     finally:
         if waiter is not None:

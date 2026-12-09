@@ -19,9 +19,10 @@ a killed test run leaves none behind. A run whose reaper is killed with it
 (SIGKILL to every process) still leaves them.
 
 Each proxy holds about 1 GB, so `proxy_slots()` test processes run proxies at
-a time and the rest wait. A process holds the proxies of one test module's
-fixtures, 7 for the largest module, so about `7 * proxy_slots()` run at once
-across the test runs that share a temp directory.
+a time and the rest wait, without saying so. A process holds the proxies of
+one test module's fixtures, 7 for the largest module, so about
+`7 * proxy_slots()` run at once across one user's test runs that share a temp
+directory. Windows has no cap.
 """
 
 import functools
@@ -220,7 +221,8 @@ def start_reaper(label: str) -> subprocess.Popen[bytes]:
         start_new_session=True,
     )
     assert reaper.stdout is not None
-    reaper.stdout.readline()
+    if not reaper.stdout.readline():
+        raise RuntimeError("The LiteLLM proxy test reaper did not start.")
     return reaper
 
 
@@ -247,16 +249,21 @@ def proxy_slots() -> int:
 
 @contextmanager
 def machine_slot(directory: Path, slots: int) -> Iterator[None]:
-    """Hold one of `slots` lock files in `directory`, waiting until one is free.
+    """Hold one of the user's `slots` lock files in `directory`, waiting until one is free.
 
-    The lock is released if the process dies.
+    The lock is released if the process dies. Windows has no such lock, so
+    nothing is held there.
     """
+    if sys.platform == "win32":
+        yield
+        return
+
     import fcntl
 
-    waiting = False
     while True:
         for index in range(slots):
-            file = open(directory / f"inspect-litellm-proxy-test-{index}.lock", "w")
+            name = f"inspect-litellm-proxy-test-{os.getuid()}-{index}.lock"
+            file = open(directory / name, "w")
             try:
                 fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -267,14 +274,6 @@ def machine_slot(directory: Path, slots: int) -> Iterator[None]:
             finally:
                 file.close()
             return
-        if not waiting:
-            waiting = True
-            # past pytest's capture, so a waiting run does not look hung
-            print(
-                f"Waiting for a LiteLLM proxy test slot ({slots} in use).",
-                file=sys.__stderr__,
-                flush=True,
-            )
         time.sleep(0.5)
 
 
