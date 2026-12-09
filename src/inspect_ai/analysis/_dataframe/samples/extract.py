@@ -1,7 +1,7 @@
 from typing import Any, Callable, Mapping, cast
 
-import jsonpath_ng  # type: ignore
-from jsonpath_ng import (  # type: ignore
+import jsonpath_ng  # type: ignore[import-untyped]
+from jsonpath_ng import (  # type: ignore[import-untyped]
     Child,
     Descendants,
     Fields,
@@ -12,7 +12,7 @@ from jsonpath_ng import (  # type: ignore
     This,
     Where,
 )
-from jsonpath_ng.ext.filter import Filter  # type: ignore
+from jsonpath_ng.ext.filter import Filter  # type: ignore[import-untyped]
 
 from inspect_ai.log._log import EvalSample, EvalSampleSummary
 
@@ -98,16 +98,16 @@ def _descend_index(sch: Schema, index: int) -> list[Schema]:
 
 
 def _collect_descendants(states: list[Schema]) -> list[Schema]:
-    seen: set[int] = set()
+    seen: set[str] = set()
     queue = list(states)
     out: list[Schema] = []
     while queue:
         sch = queue.pop(0)
         for branch in _expand_union(sch):
-            branch_id = id(branch)
-            if branch_id in seen:
+            branch_key = repr(branch)
+            if branch_key in seen:
                 continue
-            seen.add(branch_id)
+            seen.add(branch_key)
             out.append(branch)
             queue.extend(_descend_wildcard(branch))
     return out

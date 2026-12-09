@@ -79,6 +79,8 @@ def test_sample_full_inferred_from_path() -> None:
     assert not SampleColumn("input_slice", path="$.input[0:1]")._full
     assert not SampleColumn("error", path="error")._full
     assert not SampleColumn("limit", path="limit")._full
+    assert not SampleColumn("meta_rec", path="metadata..foo")._full
+    assert not SampleColumn("meta_rec_root", path="$.metadata..foo")._full
 
 
 def test_sample_full_inferred_e2e(tmp_path: Path) -> None:
