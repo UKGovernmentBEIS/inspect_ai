@@ -403,7 +403,7 @@ async def score_async(
         if model is not None
         else get_model(
             model=log.eval.model,
-            config=log.plan.config.merge(log.eval.model_generate_config),
+            config=log.eval.model_generate_config.merge(log.plan.config),
             base_url=log.eval.model_base_url,
             **log.eval.model_args,
         )
