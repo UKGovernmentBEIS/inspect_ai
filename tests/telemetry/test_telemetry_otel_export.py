@@ -80,8 +80,12 @@ class Exported(NamedTuple):
         assert len(matches) == 1, [s.name for s in self.finished_spans()]
         return matches[0]
 
-    def records(self) -> list[ReadableLogRecord]:
-        return list(self.logs.get_finished_logs())
+    def records(self, *event_names: str) -> list[ReadableLogRecord]:
+        return [
+            r
+            for r in self.logs.get_finished_logs()
+            if not event_names or r.log_record.event_name in event_names
+        ]
 
 
 @pytest.fixture
@@ -213,6 +217,37 @@ def test_model_error_sets_status(exported: Exported) -> None:
     assert model.status.description == "overloaded"
 
 
+def test_start_records_come_before_spans_end(exported: Exported) -> None:
+    send(
+        exported,
+        begin("agent", None, "researcher", "agent", 1),
+        begin("tool", "agent", "lookup", "tool", 2),
+    )
+    assert exported.finished_spans() == []
+    sample, agent, tool = (r.log_record for r in exported.records())
+    assert sample.event_name == "inspect.sample.start"
+    assert sample.span_id == int(otel_sample_span_id(UUID), 16)
+    assert sample.timestamp == T0_NS
+    assert (sample.attributes or {})["inspect.sample.id"] == "france"
+    assert agent.event_name == "inspect.span.start"
+    assert agent.span_id == span_id("agent")
+    assert agent.timestamp == T0_NS + 10**9
+    assert dict(agent.attributes or {}) == {
+        "inspect.sample.uuid": UUID,
+        "inspect.eval.id": "eval-1",
+        "inspect.epoch": 1,
+        "inspect.agent.span_id": "agent",
+        "inspect.span.id": "agent",
+        "inspect.span.type": "agent",
+        "inspect.span.name": "researcher",
+        "gen_ai.operation.name": "invoke_agent",
+        "gen_ai.agent.name": "researcher",
+    }
+    assert tool.span_id == span_id("tool")
+    assert (tool.attributes or {})["gen_ai.tool.name"] == "lookup"
+    assert (tool.attributes or {})["inspect.span.parent_id"] == "agent"
+
+
 def test_sandbox_exec_is_an_event_on_its_span(exported: Exported) -> None:
     exec_event = SandboxEvent(
         action="exec",
@@ -266,7 +301,10 @@ def test_tool_and_score_log_records(exported: Exported) -> None:
         end("agent", 3),
         ScoreEvent(score=Score(value=1), scorer="includes", span_id="scorer"),
     )
-    tool, score = (r.log_record for r in exported.records())
+    tool, score = (
+        r.log_record
+        for r in exported.records("inspect.tool.call", "gen_ai.evaluation.result")
+    )
     assert tool.event_name == "inspect.tool.call"
     assert tool.timestamp == T0_NS + 2 * 10**9
     assert tool.span_id == span_id("agent")
@@ -337,6 +375,8 @@ def test_mapped_event_types_produce_output(exported: Exported) -> None:
     root = exported.span("inspect.sample")
     assert {e.name for e in root.events} == {"inspect.sample.limit", "exception"}
     assert {r.log_record.event_name for r in exported.records()} == {
+        "inspect.sample.start",
+        "inspect.span.start",
         "inspect.tool.call",
         "gen_ai.evaluation.result",
     }
@@ -364,7 +404,9 @@ def test_skipped_event_types_produce_nothing(exported: Exported) -> None:
     exported.exporter.sample_ended(UUID, None, T0_NS + 10**9)
     assert [s.name for s in exported.finished_spans()] == ["inspect.sample"]
     assert exported.span("inspect.sample").events == ()
-    assert exported.records() == []
+    assert [r.log_record.event_name for r in exported.records()] == [
+        "inspect.sample.start"
+    ]
 
 
 @pytest.mark.parametrize(

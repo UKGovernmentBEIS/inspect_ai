@@ -44,6 +44,8 @@ from ._mapping import (
     EVALUATION_EVENT,
     SAMPLE_LIMIT_EVENT,
     SAMPLE_SPAN_NAME,
+    SAMPLE_START_EVENT,
+    SPAN_START_EVENT,
     TOOL_CALL_EVENT,
     Attributes,
     SampleIds,
@@ -60,6 +62,7 @@ from ._mapping import (
     score_attributes,
     span_attributes,
     span_name,
+    span_start_attributes,
     tool_call_attributes,
 )
 
@@ -102,6 +105,8 @@ class _SampleTrace:
 
 class SampleTraceExporter:
     """Turns each sample run's Inspect events into an OTel trace.
+
+    A log record is also emitted when the sample run and each span start.
 
     Trace and span IDs are derived from Inspect IDs (`_ids`), so a span's
     parent link needs only the parent's Inspect span ID, and the `TRACEPARENT`
@@ -151,7 +156,9 @@ class SampleTraceExporter:
             attributes=sample_attributes(ids),
             start_ns=time_ns,
         )
-        self._samples[ids.sample_uuid] = _SampleTrace(ids, trace_id, root)
+        sample = _SampleTrace(ids, trace_id, root)
+        self._samples[ids.sample_uuid] = sample
+        self._log(sample, SAMPLE_START_EVENT, None, sample_attributes(ids), time_ns)
 
     def event(self, sample_uuid: str, event: Event) -> None:
         """Export one of a sample run's events.
@@ -294,6 +301,15 @@ class SampleTraceExporter:
             attributes=self._common(sample, event.id)
             | span_attributes(info, parent_agent),
             start_ns=_ns(event.timestamp),
+        )
+        # Spans are exported when they end, so consumers that follow a sample
+        # while it runs learn of a span from this record.
+        self._log(
+            sample,
+            SPAN_START_EVENT,
+            event.id,
+            span_start_attributes(info, parent_agent),
+            _ns(event.timestamp),
         )
 
     def _model(self, sample: _SampleTrace, event: ModelEvent) -> None:
