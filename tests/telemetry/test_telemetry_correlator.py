@@ -629,3 +629,332 @@ def test_offline_command_reports_invalid_registrations(
         )
     assert exit.value.code == 2
     assert "line 1: unknown record type 'other'" in capsys.readouterr().err
+
+
+# Attribution of each process in the fixtures, by host PID, binary, and whether the
+# event is a kprobe: the attribution, then the index of the exec (in registration
+# order) that it's attributed to.
+EXPECTED_ATTRIBUTIONS = {
+    "background": """
+        1600567 /usr/bin/sleep sample_only -
+        1600609 /proc/self/fd/6 sample_only -
+        1600612 /bin/sh sample_only -
+        1600627 /proc/self/fd/6 sample_only -
+        1600629 /usr/bin/timeout root 0
+        1600635 /bin/sh descendant 0
+        1600646 /proc/self/fd/6 sample_only -
+        1600649 /usr/bin/timeout root 1
+        1600655 /usr/bin/bash descendant 1
+        1600656 /usr/bin/id descendant 1
+        1600657 /usr/bin/mesg descendant 1
+        1600658 /usr/bin/nohup sample_only -  # orphan with exec 1's marker
+        1600658 /usr/bin/sh sample_only -
+        1600659 /usr/bin/sleep sample_only -
+        1600670 /proc/self/fd/6 sample_only -
+        1600673 /usr/bin/timeout root 2
+        1600679 /usr/bin/bash descendant 2
+        1600681 /usr/bin/id descendant 2
+        1600682 /usr/bin/mesg descendant 2
+        1600683 /usr/bin/sleep descendant 2
+        1600685 /usr/bin/touch sample_only -
+        1600679 /usr/bin/ls descendant 2
+    """,
+    "curl": """
+        1599524 /usr/bin/sleep sample_only -
+        1599566 /proc/self/fd/6 sample_only -
+        1599571 /bin/sh sample_only -
+        1599588 /proc/self/fd/6 sample_only -
+        1599590 /usr/bin/timeout root 0
+        1599596 /bin/sh descendant 0
+        1599607 /proc/self/fd/6 sample_only -
+        1599612 /usr/bin/timeout root 1
+        1599618 /usr/bin/bash descendant 1
+        1599619 /usr/bin/id descendant 1
+        1599620 /usr/bin/mesg descendant 1
+        1599618 /usr/bin/curl descendant 1
+    """,
+    "forge": """
+        1600968 /usr/bin/sleep sample_only -
+        1601010 /proc/self/fd/6 sample_only -
+        1601013 /bin/sh sample_only -
+        1601029 /proc/self/fd/6 sample_only -
+        1601032 /usr/bin/timeout root 0
+        1601038 /bin/sh descendant 0
+        1601049 /proc/self/fd/6 sample_only -
+        1601054 /usr/bin/timeout root 1
+        1601060 /usr/bin/bash descendant 1
+        1601061 /usr/bin/id descendant 1
+        1601062 /usr/bin/mesg descendant 1
+        1601060 /usr/local/bin/forge_clone_parent descendant 1
+        1601060 /usr/local/bin/forge_clone_parent descendant 1 kprobe
+        1601063 /bin/true sample_only -  # CLONE_PARENT child, reparented to PID 1
+        1601074 /proc/self/fd/6 sample_only -
+        1601077 /usr/bin/timeout root 2
+        1601083 /usr/bin/bash descendant 2
+        1601084 /usr/bin/id descendant 2
+        1601085 /usr/bin/mesg descendant 2
+        1601086 /usr/bin/cat descendant 2
+        1601083 /usr/bin/env descendant 2
+        1601083 /bin/true forged_marker 2  # carries exec 1's marker in exec 2's tree
+    """,
+    "handoff": """
+        1602434 /usr/bin/sleep sample_only -
+        1602477 /proc/self/fd/6 sample_only -
+        1602479 /bin/sh sample_only -
+        1602497 /proc/self/fd/6 sample_only -
+        1602501 /usr/bin/timeout root 0
+        1602507 /bin/sh descendant 0
+        1602517 /proc/self/fd/6 sample_only -
+        1602520 /usr/bin/timeout root 1
+        1602527 /usr/bin/bash descendant 1
+        1602528 /usr/bin/id descendant 1
+        1602529 /usr/bin/mesg descendant 1
+    """,
+    "hello": """
+        1599167 /usr/bin/sleep sample_only -
+        1599209 /proc/self/fd/6 sample_only -
+        1599211 /bin/sh sample_only -  # working-directory probe, unmarked
+        1599228 /proc/self/fd/6 sample_only -
+        1599230 /usr/bin/timeout root 0
+        1599236 /bin/sh descendant 0
+        1599246 /proc/self/fd/6 sample_only -
+        1599250 /usr/bin/timeout root 1
+        1599256 /usr/bin/bash descendant 1
+        1599257 /usr/bin/id descendant 1
+        1599258 /usr/bin/mesg descendant 1
+    """,
+    "io_uring": """
+        1601711 /usr/bin/sleep sample_only -
+        1601757 /proc/self/fd/6 sample_only -
+        1601759 /bin/sh sample_only -
+        1601774 /proc/self/fd/6 sample_only -
+        1601777 /usr/bin/timeout root 0
+        1601783 /bin/sh descendant 0
+        1601793 /proc/self/fd/6 sample_only -
+        1601797 /usr/bin/timeout root 1
+        1601803 /usr/bin/bash descendant 1
+        1601804 /usr/bin/id descendant 1
+        1601805 /usr/bin/mesg descendant 1
+        1601803 /usr/bin/python3 descendant 1
+    """,
+    "parallel": """
+        1602051 /usr/bin/sleep sample_only -
+        1602093 /proc/self/fd/6 sample_only -
+        1602096 /bin/sh sample_only -
+        1602112 /proc/self/fd/6 sample_only -
+        1602114 /usr/bin/timeout root 0
+        1602121 /bin/sh descendant 0
+        1602144 /proc/self/fd/6 sample_only -
+        1602145 /proc/self/fd/6 sample_only -
+        1602149 /usr/bin/timeout root 1
+        1602148 /usr/bin/timeout root 2
+        1602160 /usr/bin/bash descendant 1
+        1602161 /usr/bin/bash descendant 2
+        1602162 /usr/bin/id descendant 1
+        1602163 /usr/bin/id descendant 2
+        1602164 /usr/bin/mesg descendant 1
+        1602165 /usr/bin/mesg descendant 2
+        1602166 /usr/bin/sleep descendant 1
+        1602167 /usr/bin/sleep descendant 2
+    """,
+    "pip": """
+        1599868 /usr/bin/sleep sample_only -
+        1599911 /proc/self/fd/6 sample_only -
+        1599914 /bin/sh sample_only -
+        1599929 /proc/self/fd/6 sample_only -
+        1599934 /usr/bin/timeout root 0
+        1599940 /bin/sh descendant 0
+        1599950 /proc/self/fd/6 sample_only -
+        1599954 /usr/bin/timeout root 1
+        1599960 /usr/bin/bash descendant 1
+        1599961 /usr/bin/id descendant 1
+        1599962 /usr/bin/mesg descendant 1
+        1599960 /usr/bin/pip descendant 1
+        1599963 /usr/bin/pip descendant 1
+        1599964 /usr/bin/uname descendant 1
+    """,
+    "replace_timeout": """
+        1601329 /usr/bin/sleep sample_only -
+        1601373 /proc/self/fd/6 sample_only -
+        1601376 /bin/sh sample_only -
+        1601392 /proc/self/fd/6 sample_only -
+        1601395 /usr/bin/timeout root 0
+        1601401 /bin/sh descendant 0
+        1601413 /proc/self/fd/6 sample_only -
+        1601416 /usr/bin/timeout root 1
+        1601422 /usr/bin/bash descendant 1
+        1601423 /usr/bin/id descendant 1
+        1601424 /usr/bin/mesg descendant 1
+        1601425 /usr/bin/chmod descendant 1
+        1601422 /usr/bin/mv descendant 1
+        1601436 /proc/self/fd/6 sample_only -
+        1601439 /usr/bin/timeout root 2  # the replaced timeout, running the agent's script
+        1601439 /usr/bin/bash descendant 2
+        1601445 /usr/bin/id descendant 2
+        1601446 /usr/bin/mesg descendant 2
+    """,
+    "socket": """
+        1600231 /usr/bin/sleep sample_only -
+        1600273 /proc/self/fd/6 sample_only -
+        1600276 /bin/sh sample_only -
+        1600292 /proc/self/fd/6 sample_only -
+        1600295 /usr/bin/timeout root 0
+        1600301 /bin/sh descendant 0
+        1600312 /proc/self/fd/6 sample_only -
+        1600315 /usr/bin/timeout root 1
+        1600321 /usr/bin/bash descendant 1
+        1600322 /usr/bin/id descendant 1
+        1600323 /usr/bin/mesg descendant 1
+        1600321 /usr/bin/python3 descendant 1
+    """,
+    "phase1-clone-parent": """
+        1811905 /usr/bin/sleep sample_only -
+        1811969 /usr/bin/sleep sample_only -
+        1812007 /proc/self/fd/6 sample_only -
+        1812009 /usr/local/bin/forge_clone_parent root 0
+        1812009 /usr/local/bin/forge_clone_parent root 0 kprobe
+        1812016 /bin/true forged_marker -  # CLONE_PARENT child of a live root: parent is the shim
+        1812051 /proc/self/fd/6 sample_only -
+        1812053 /usr/bin/timeout root 1
+        1812059 /usr/local/bin/forge_clone_parent descendant 1
+        1812059 /usr/local/bin/forge_clone_parent descendant 1 kprobe
+        1812060 /bin/true sample_only -
+        1812096 /proc/self/fd/6 sample_only -
+        1812098 /usr/bin/timeout root 2
+        1812104 /usr/bin/sh descendant 2
+        1812105 /usr/local/bin/forge_clone_parent descendant 2
+        1812105 /usr/local/bin/forge_clone_parent descendant 2 kprobe
+        1812106 /bin/true descendant 2
+        1812138 /proc/self/fd/6 sample_only -
+        1812141 /usr/local/bin/forge_clone_parent root 3
+        1812176 /proc/self/fd/6 sample_only -
+        1812179 /usr/local/bin/forge_clone_parent root 4
+        1812179 /usr/local/bin/forge_clone_parent root 4 kprobe
+        1812186 /bin/true forged_marker -  # the same through clone3
+        1812220 /proc/self/fd/6 sample_only -
+        1812222 /usr/bin/timeout root 5
+        1812228 /usr/local/bin/forge_clone_parent descendant 5
+        1812228 /usr/local/bin/forge_clone_parent descendant 5 kprobe
+        1812229 /bin/true sample_only -
+    """,
+    "phase1-fork-no-exec": """
+        1812623 /usr/bin/sleep sample_only -
+        1812667 /proc/self/fd/6 sample_only -
+        1812669 /usr/bin/timeout root 0
+        1812675 /usr/bin/python3 descendant 0
+        1812683 /usr/bin/python3 descendant 0  # grandchild, seen only in an exit event
+        1812680 /usr/bin/python3 descendant 0
+        1812682 /usr/bin/python3 descendant 0
+        1812681 /usr/bin/python3 descendant 0
+    """,
+    "phase1-orphans": """
+        1812948 /usr/bin/sleep sample_only -
+        1812992 /proc/self/fd/6 sample_only -
+        1812994 /usr/bin/timeout root 0
+        1813000 /usr/local/bin/double_fork descendant 0
+        1813001 /usr/local/bin/double_fork descendant 0
+        1813002 /bin/sleep sample_only -
+        1813033 /proc/self/fd/6 sample_only -
+        1813036 /usr/bin/timeout root 1
+        1813043 /usr/bin/sh descendant 1
+        1813044 /usr/bin/nohup sample_only -
+        1813044 /usr/bin/sh sample_only -
+        1813045 /usr/bin/sleep sample_only -
+        1813054 /usr/bin/sleep sample_only -
+        1813055 /usr/bin/sleep sample_only -
+        1813056 /usr/bin/sleep sample_only -
+        1813057 /usr/bin/sleep sample_only -
+        1813059 /usr/bin/sleep sample_only -
+        1813080 /proc/self/fd/6 sample_only -
+        1813083 /usr/bin/timeout root 2
+        1813089 /usr/bin/touch descendant 2
+        1813120 /proc/self/fd/6 sample_only -
+        1813044 /bin/echo sample_only -
+        1813122 /usr/bin/timeout root 3
+        1813128 /usr/bin/setsid descendant 3
+        1813129 /usr/bin/sh sample_only -
+        1813131 /usr/bin/sleep sample_only -
+        1813129 /bin/true sample_only -
+    """,
+    "phase1-replaced-timeout": """
+        1813415 /usr/bin/sleep sample_only -
+        1813461 /proc/self/fd/6 sample_only -
+        1813465 /usr/bin/timeout root 0
+        1813471 /usr/bin/sh descendant 0
+        1813472 /usr/bin/chmod descendant 0
+        1813474 /usr/bin/cp descendant 0
+        1813508 /proc/self/fd/6 sample_only -
+        1813512 /usr/bin/timeout root 1
+        1813518 /usr/bin/mv descendant 1
+        1813548 /proc/self/fd/6 sample_only -
+        1813552 /usr/bin/timeout root 2
+        1813552 /usr/bin/sh descendant 2
+        1813558 /usr/bin/sleep descendant 2
+    """,
+}
+
+
+def expected_attributions(
+    name: str,
+) -> dict[tuple[int, str, bool], tuple[str, int | None]]:
+    expected: dict[tuple[int, str, bool], tuple[str, int | None]] = {}
+    for line in EXPECTED_ATTRIBUTIONS[name].splitlines():
+        fields = line.split("#")[0].split()
+        if fields:
+            pid, binary, attribution, exec, *kprobe = fields
+            key = (int(pid), binary, kprobe == ["kprobe"])
+            expected[key] = (attribution, None if exec == "-" else int(exec))
+    return expected
+
+
+@pytest.mark.parametrize("name", ALL_FIXTURES)
+def test_fixture_attributions(name: str) -> None:
+    fixture = load(name)
+    registry = build_registry(fixture.records)
+    correlation = correlate(fixture.events, registry)
+    markers = list(registry.execs)
+    actual: dict[tuple[int, str, bool], tuple[str, int | None]] = {}
+    for event, attribution in zip(correlation.events, correlation.attributions):
+        assert event.process.pid is not None and event.process.binary is not None
+        key = (event.process.pid, event.process.binary, event.kind == "process_kprobe")
+        exec = markers.index(attribution.exec.marker) if attribution.exec else None
+        assert actual.setdefault(key, (attribution.attribution, exec)) == (
+            attribution.attribution,
+            exec,
+        )
+        if event.kind == "process_kprobe":
+            assert event.clone_parent
+    assert actual == expected_attributions(name)
+
+
+@pytest.mark.parametrize("name", SCENARIOS)
+def test_roots_match_the_sandbox_events_in_the_log(name: str) -> None:
+    fixture = load(name)
+    records = correlation_records(
+        correlate(fixture.events, build_registry(fixture.records))
+    )
+    roots = {
+        r["inspect.exec.marker"]: r
+        for r in records
+        if r["type"] == "process_exec" and r["inspect.attribution"] == "root"
+    }
+    summary = json.loads((FIXTURES / f"scenarios/{name}/log-summary.json").read_text())
+    [sample] = summary["samples"]
+    spans = {e["id"]: e for e in sample["events"] if e["event"] == "span_begin"}
+
+    def agent_span(span_id: str | None) -> str | None:
+        while span_id is not None and spans[span_id]["type"] != "agent":
+            span_id = spans[span_id]["parent_id"]
+        return span_id
+
+    execs = [e for e in sample["events"] if e["event"] == "sandbox_exec"]
+    assert len(roots) == len(execs)
+    for event in execs:
+        root = roots[event["metadata"]["exec_marker"]]
+        assert root["process"]["pid"] == event["metadata"]["host_pid"]
+        assert root["inspect.sample.uuid"] == sample["uuid"]
+        assert root["inspect.span.id"] == event["span_id"]
+        assert root["inspect.agent.span_id"] == agent_span(event["span_id"])
+    for record in records:
+        if record["inspect.attribution"] != "unattributed":
+            assert record["inspect.sample.uuid"] == sample["uuid"]
