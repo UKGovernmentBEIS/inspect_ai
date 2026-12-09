@@ -14,13 +14,14 @@ no raw bytes for streamed responses. Send an `x-litellm-call-id` header with a
 request to find its records with `upstream_exchange()`.
 
 Containers and networks belong to the process that started them. A reaper
-process removes them when that process exits, however it exits, so a killed
-test run leaves none behind.
+process removes them when that process exits, including when it is killed, so
+a killed test run leaves none behind. A run whose reaper is killed with it
+(SIGKILL to every process) still leaves them.
 
-Each proxy holds about 1 GB, so `PROXY_SLOTS` test processes on the machine
-run proxies at a time and the rest wait. A process holds at most the proxies
-of one test module's fixtures (7 today), so at most `7 * PROXY_SLOTS` run at
-once, across every test run on the machine.
+Each proxy holds about 1 GB, so `proxy_slots()` test processes run proxies at
+a time and the rest wait. A process holds the proxies of one test module's
+fixtures, 7 for the largest module, so about `7 * proxy_slots()` run at once
+across the test runs that share a temp directory.
 """
 
 import functools
@@ -180,9 +181,9 @@ def skip_if_no_litellm_proxy_database(func: F) -> F:
 OWNER_LABEL = "inspect-litellm-proxy-test.owner"
 
 # Runs until its stdin closes, which is when the owner exits. It ignores
-# SIGTERM so that whatever terminates the owner does not stop it first. A
-# `docker run` the owner had in flight can finish after the owner is gone,
-# hence the second pass.
+# SIGTERM so that whatever terminates the owner does not stop it first, and
+# says so on stdout once it does. A `docker run` the owner had in flight can
+# finish after the owner is gone, hence the later passes.
 _REAPER_SOURCE = """\
 import signal
 import subprocess
@@ -190,9 +191,10 @@ import sys
 import time
 
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print(flush=True)
 sys.stdin.read()
 label = "label=" + sys.argv[1]
-for delay in (0, 5):
+for delay in (0, 5, 25):
     time.sleep(delay)
     for list_args, remove_args in (
         (["ps", "-aq"], ["rm", "-f", "-v"]),
@@ -208,27 +210,39 @@ for delay in (0, 5):
 _reapers: list[subprocess.Popen[bytes]] = []
 
 
+def start_reaper(label: str) -> subprocess.Popen[bytes]:
+    """Start a reaper for `label` and wait until it ignores SIGTERM."""
+    reaper = subprocess.Popen(
+        [sys.executable, "-c", _REAPER_SOURCE, label],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    assert reaper.stdout is not None
+    reaper.stdout.readline()
+    return reaper
+
+
 @functools.cache
 def owner_label() -> str:
     """Label for this process's containers and networks, which a reaper removes when the process exits."""
     label = f"{OWNER_LABEL}={uuid.uuid4().hex}"
     # held open so the reaper's stdin closes only when this process exits
-    _reapers.append(
-        subprocess.Popen(
-            [sys.executable, "-c", _REAPER_SOURCE, label],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    )
+    _reapers.append(start_reaper(label))
     return label
 
 
-PROXY_SLOTS = max(
-    1, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (15 * 2**30)
-)
-"""How many test processes on the machine may run proxies at once: one per 15 GiB of RAM."""
+@functools.cache
+def proxy_slots() -> int:
+    """How many test processes may run proxies at once: one per 15 GiB of the Docker host's memory."""
+    memory = subprocess.run(
+        ["docker", "info", "--format", "{{.MemTotal}}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return max(1, int(memory) // (15 * 2**30))
 
 
 @contextmanager
@@ -239,6 +253,7 @@ def machine_slot(directory: Path, slots: int) -> Iterator[None]:
     """
     import fcntl
 
+    waiting = False
     while True:
         for index in range(slots):
             file = open(directory / f"inspect-litellm-proxy-test-{index}.lock", "w")
@@ -252,6 +267,14 @@ def machine_slot(directory: Path, slots: int) -> Iterator[None]:
             finally:
                 file.close()
             return
+        if not waiting:
+            waiting = True
+            # past pytest's capture, so a waiting run does not look hung
+            print(
+                f"Waiting for a LiteLLM proxy test slot ({slots} in use).",
+                file=sys.__stderr__,
+                flush=True,
+            )
         time.sleep(0.5)
 
 
@@ -268,7 +291,9 @@ def _proxy_slot() -> Iterator[None]:
     """
     global _running_proxies
     if _running_proxies == 0:
-        _held_slot.enter_context(machine_slot(Path(tempfile.gettempdir()), PROXY_SLOTS))
+        _held_slot.enter_context(
+            machine_slot(Path(tempfile.gettempdir()), proxy_slots())
+        )
     _running_proxies += 1
     try:
         yield
@@ -329,7 +354,7 @@ def run_litellm_proxy(
                 base_url=f"{base_url}/v1", api_key=MASTER_KEY, capture_dir=capture_dir
             )
         finally:
-            subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+            subprocess.run(["docker", "rm", "-f", "-v", container], capture_output=True)
 
 
 class _Database(NamedTuple):
@@ -382,7 +407,7 @@ def _postgres(timeout: float = 60) -> Iterator[_Database]:
             network=name, url=f"postgresql://postgres:litellm@{name}:5432/litellm"
         )
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True)
         subprocess.run(["docker", "network", "rm", name], capture_output=True)
 
 

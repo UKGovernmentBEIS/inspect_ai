@@ -35,12 +35,14 @@ from test_helpers.litellm_proxy.errors import (
 )
 from test_helpers.litellm_proxy.proxy import (
     CALL_ID_HEADER,
+    OWNER_LABEL,
     LiteLLMProxy,
     isolate_model_info,
     machine_slot,
     run_litellm_proxy,
     skip_if_no_litellm_proxy,
     skip_if_no_litellm_proxy_database,
+    start_reaper,
     upstream_exchange,
 )
 from test_helpers.litellm_proxy.stubs import (
@@ -4811,7 +4813,6 @@ TESTS_DIR = Path(__file__).parents[2]
 # owner label and its reaper's pid, then waits to be killed.
 _OWNER_SCRIPT = """\
 import sys
-import time
 from pathlib import Path
 
 from test_helpers.litellm_proxy import proxy
@@ -4819,16 +4820,18 @@ from test_helpers.litellm_proxy import proxy
 with proxy._postgres() as database:
     proxy._start_proxy(Path(sys.argv[1]), None, (), database)
     print(proxy.owner_label(), proxy._reapers[0].pid, flush=True)
-    time.sleep(600)
+    sys.stdin.read()
 """
 
-# Prints a line once it holds the slot, then holds it until stdin closes.
+# Prints a line before it asks for the slot and one once it holds it, then
+# holds it until stdin closes.
 _SLOT_SCRIPT = """\
 import sys
 from pathlib import Path
 
 from test_helpers.litellm_proxy.proxy import machine_slot
 
+print("asking", flush=True)
 with machine_slot(Path(sys.argv[1]), 1):
     print("held", flush=True)
     sys.stdin.read()
@@ -4840,6 +4843,7 @@ def _helper_process(script: str, *args: str) -> subprocess.Popen[str]:
         [sys.executable, "-c", script, *args],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         cwd=TESTS_DIR,
     )
@@ -4855,14 +4859,17 @@ def _owned(kind: list[str], label: str) -> list[str]:
 
 
 @skip_if_no_litellm_proxy_database
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL])
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGKILL"])
 def test_killed_test_process_leaves_no_containers(
-    sig: signal.Signals, tmp_path: Path
+    signal_name: str, tmp_path: Path
 ) -> None:
+    sig = signal.Signals[signal_name]
     owner = _helper_process(_OWNER_SCRIPT, str(tmp_path))
     assert owner.stdout is not None
-    label, reaper = owner.stdout.readline().split()
+    label = None
     try:
+        assert select.select([owner.stdout], [], [], 120)[0], "no containers started"
+        label, reaper = owner.stdout.readline().split()
         assert len(_owned(["ps", "-aq"], label)) == 2
         assert len(_owned(["network", "ls", "-q"], label)) == 1
         if sig == signal.SIGTERM:
@@ -4880,21 +4887,35 @@ def test_killed_test_process_leaves_no_containers(
             (["ps", "-aq"], ["rm", "-f", "-v"]),
             (["network", "ls", "-q"], ["network", "rm"]),
         ):
-            if ids := _owned(kind, label):
+            if label and (ids := _owned(kind, label)):
                 subprocess.run(["docker", *remove, *ids], capture_output=True)
 
 
-def test_machine_slot_admits_one_process_at_a_time(tmp_path: Path) -> None:
-    with machine_slot(tmp_path, 1):
-        waiter = _helper_process(_SLOT_SCRIPT, str(tmp_path))
-        assert waiter.stdout is not None
-        try:
-            assert not select.select([waiter.stdout], [], [], 2)[0]
-        except BaseException:
-            waiter.kill()
-            raise
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
+def test_reaper_ignores_sigterm_from_the_start() -> None:
+    reaper = start_reaper(f"{OWNER_LABEL}=none")
     try:
+        reaper.send_signal(signal.SIGTERM)
+        with pytest.raises(subprocess.TimeoutExpired):
+            reaper.wait(1)
+    finally:
+        reaper.kill()
+        reaper.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the slot is a POSIX file lock")
+def test_machine_slot_admits_one_process_at_a_time(tmp_path: Path) -> None:
+    waiter = None
+    try:
+        with machine_slot(tmp_path, 1):
+            waiter = _helper_process(_SLOT_SCRIPT, str(tmp_path))
+            assert waiter.stdout is not None and waiter.stderr is not None
+            assert waiter.stdout.readline() == "asking\n"
+            assert select.select([waiter.stderr], [], [], 30)[0], "took a held slot"
+            assert "Waiting for a LiteLLM proxy test slot" in waiter.stderr.readline()
+            assert not select.select([waiter.stdout], [], [], 0)[0]
         assert waiter.stdout.readline() == "held\n"
     finally:
-        waiter.kill()
-        waiter.wait()
+        if waiter is not None:
+            waiter.kill()
+            waiter.wait()
