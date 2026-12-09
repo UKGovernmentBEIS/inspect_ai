@@ -20,8 +20,8 @@ provider's published examples where neither exists yet. Every
 gap, a tracked missing fixture or a recorded "does not apply", and the
 suite fails when a cell is none of these. So when a bug found for
 one provider is a new kind of case, its fix adds a scenario row, and every
-other adapter must then cover it, in each streaming mode both declare, or
-record why not.
+other adapter must then cover it, in each streaming mode the row lists and
+that adapter declares, or record why not.
 
 The suite lives in `tests/model/provider_suite/`; its README is the
 contributor guide (fixture format, capture, incident and refresh
