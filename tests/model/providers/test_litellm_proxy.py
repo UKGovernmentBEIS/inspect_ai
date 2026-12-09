@@ -201,9 +201,11 @@ def _proxy_model(proxy: LiteLLMProxy, **model_args: Any) -> Model:
 
 
 def test_litellm_proxy_test_images_are_pinned_by_digest() -> None:
-    # the live tests hand provider keys to the proxy container
+    # The live tests hand provider keys to the proxy container. A name with
+    # no registry host is a Docker Hub image, the only kind whose bumps
+    # Dependabot holds back for the cooldown.
     for image in PINNED_IMAGES.values():
-        assert re.fullmatch(r"\S+:\S+@sha256:[0-9a-f]{64}", image), image
+        assert re.fullmatch(r"[a-z0-9/_-]+:\S+@sha256:[0-9a-f]{64}", image), image
 
 
 @skip_if_no_openai_package
