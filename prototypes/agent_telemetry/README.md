@@ -549,9 +549,9 @@ They stay separate. The completed `ToolEvent` has the calling agent's span ID an
 | `tests/telemetry -k otel` | 47 | 0 | 2 (trio) | — |
 | The same, `--runtrio` | 2 | 0 | 47 | — |
 | `tests/hooks tests/telemetry`, `INSPECT_OTEL_ENABLED` unset | 310 | 0 | 117 | — |
-| The same at `faaee8da7` (before phase 5) | 263 | 0 | 115 | — |
+| The same at `6fe11b10e` (before phase 5) | 263 | 0 | 115 | — |
 | `--runslow -m slow tests/tools/test_sandbox_docker_and_local.py -n logical` | 348 | 4 | 370 | 6 |
-| The same at `faaee8da7` | 348 | 4 | 370 | 6 |
+| The same at `6fe11b10e` | 348 | 4 | 370 | 6 |
 
 - The 47 new tests and 2 trio variants are the only difference in the regression run. The 4 slow-test failures are the baseline's `test_exec_large_command` on the three CLI Docker configurations and local.
 - **Event coverage.** `test_every_event_type_is_mapped_or_skipped` compares `get_args(Event)` (27 types) with `_EVENT_HANDLING` in both directions. With the `InfoEvent` entry removed it fails with `assert ['InfoEvent'] == []`.
