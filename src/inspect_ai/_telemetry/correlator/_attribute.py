@@ -4,9 +4,9 @@ Section numbers refer to the agent telemetry research notes.
 """
 
 import re
-from typing import Iterable, Literal, NamedTuple
+from typing import Iterable, Literal, NamedTuple, Sequence
 
-from ._registry import ExecInfo, Registry
+from ._registry import ExecInfo, Registry, find_container
 from ._tetragon import Event, Process
 
 DEFAULT_CLOCK_TOLERANCE = 1_000_000_000
@@ -92,6 +92,136 @@ def accept_roots(
             if info.pid is not None:
                 by_pid.add(marker)
     return Roots(accepted, by_pid, missing)
+
+
+Attribution = Literal[
+    "root", "descendant", "sample_only", "forged_marker", "unattributed"
+]
+"""How an event's process is attributed:
+
+- `root`: the accepted root of a registered exec.
+- `descendant`: linked to a root through `parent_exec_id`.
+- `sample_only`: in a known container with no linked root, such as an orphan
+  reparented to the container's PID 1, an unmarked exec, or the container's init.
+  A marker it carries is only a hint.
+- `forged_marker`: carries a registered exec's marker without being its root or
+  a descendant of it. Either it's a descendant of another exec's root, or it looks
+  like a root (a parent outside the container, or another container) when that
+  exec's real root is known or has a known PID.
+- `unattributed`: not in a known container.
+"""
+
+
+class ProcessAttribution(NamedTuple):
+    attribution: Attribution
+    sample_uuid: str | None
+    exec: ExecInfo | None
+    """The exec whose root the process is, or descends from."""
+
+
+def attribute(
+    events: Sequence[Event], registry: Registry, roots: Roots
+) -> list[ProcessAttribution]:
+    """Attribute each event's process, by lineage from accepted roots (6.10).
+
+    Lineage follows `parent_exec_id`, never PIDs. The links come from all
+    processes in the events, including parents, ancestors and exit events of
+    processes that forked without `execve`, so a dropped event in the middle
+    of a chain doesn't break it.
+
+    Args:
+        events: Tetragon events.
+        registry: Registered execs and known containers.
+        roots: Roots accepted by `accept_roots()`.
+
+    Returns:
+        One attribution per event, in the same order.
+    """
+    root_markers = {e.process.exec_id: m for m, e in roots.accepted.items()}
+    parents: dict[str, str] = {}
+    for event in events:
+        for process in (event.process, event.parent, *event.ancestors):
+            if process is not None and process.parent_exec_id is not None:
+                parents.setdefault(process.exec_id, process.parent_exec_id)
+
+    def lineage_root(exec_id: str) -> str | None:
+        seen: set[str] = set()
+        current = parents.get(exec_id)
+        while current is not None and current not in seen:
+            marker = root_markers.get(current)
+            if marker is not None:
+                return marker
+            seen.add(current)
+            current = parents.get(current)
+        return None
+
+    def claims_root(event: Event, claimed: ExecInfo) -> bool:
+        # A real root can only be told apart when it was found or its PID is known.
+        if claimed.marker not in roots.accepted and claimed.pid is None:
+            return False
+        return parent_outside_container(event) or (
+            claimed.container_id is not None
+            and not in_container(event.process, claimed.container_id)
+        )
+
+    def classify(event: Event) -> ProcessAttribution:
+        process = event.process
+        claimed = registry.execs.get(process.marker) if process.marker else None
+        marker = root_markers.get(process.exec_id) or lineage_root(process.exec_id)
+        if marker is not None:
+            info = registry.execs[marker]
+            if process.exec_id in root_markers:
+                kind: Attribution = "root"
+            elif claimed is not None and claimed.marker != marker:
+                kind = "forged_marker"
+            else:
+                kind = "descendant"
+            return ProcessAttribution(kind, info.sample_uuid, info)
+        container = find_container(registry, process.container)
+        if container is None:
+            return ProcessAttribution("unattributed", None, None)
+        if claimed is not None and claims_root(event, claimed):
+            return ProcessAttribution("forged_marker", container.sample_uuid, None)
+        return ProcessAttribution("sample_only", container.sample_uuid, None)
+
+    # Classify each process once, from its exec event when there is one.
+    by_exec_id: dict[str, Event] = {}
+    for event in events:
+        known = by_exec_id.get(event.process.exec_id)
+        if known is None or (
+            known.kind != "process_exec" and event.kind == "process_exec"
+        ):
+            by_exec_id[event.process.exec_id] = event
+    attributions = {id: classify(event) for id, event in by_exec_id.items()}
+    return [attributions[event.process.exec_id] for event in events]
+
+
+class Correlation(NamedTuple):
+    events: list[Event]
+    attributions: list[ProcessAttribution]
+    """One per event."""
+    roots: Roots
+
+
+def correlate(
+    events: Sequence[Event],
+    registry: Registry,
+    *,
+    clock_offset: int = 0,
+    clock_tolerance: int = DEFAULT_CLOCK_TOLERANCE,
+) -> Correlation:
+    """Accept roots and attribute all events.
+
+    Args:
+        events: Tetragon events.
+        registry: Registered execs and known containers.
+        clock_offset: Nanoseconds to add to registration times to get Tetragon's clock.
+        clock_tolerance: Nanoseconds allowed around the registered window.
+    """
+    roots = accept_roots(
+        events, registry, clock_offset=clock_offset, clock_tolerance=clock_tolerance
+    )
+    return Correlation(list(events), attribute(events, registry, roots), roots)
 
 
 def parent_outside_container(event: Event) -> bool:

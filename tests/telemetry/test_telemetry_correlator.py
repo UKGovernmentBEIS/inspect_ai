@@ -6,7 +6,12 @@ from typing import NamedTuple
 import pytest
 
 from inspect_ai._telemetry._registrations import ExecFinished, ExecRegistration
-from inspect_ai._telemetry.correlator._attribute import accept_roots
+from inspect_ai._telemetry.correlator._attribute import (
+    ProcessAttribution,
+    accept_roots,
+    correlate,
+)
+from inspect_ai._telemetry.correlator._records import correlation_records
 from inspect_ai._telemetry.correlator._registry import (
     ContainerLabels,
     build_registry,
@@ -73,6 +78,25 @@ def exec_event(events: list[Event], pid: int, binary: str) -> Event:
         and e.process.pid == pid
         and e.process.binary == binary
     )
+
+
+def attribution_of(
+    fixture: Fixture, pid: int, binary: str, *, events: list[Event] | None = None
+) -> ProcessAttribution:
+    events = fixture.events if events is None else events
+    correlation = correlate(events, build_registry(fixture.records))
+    return next(
+        a
+        for e, a in zip(correlation.events, correlation.attributions)
+        if e.process.pid == pid and e.process.binary == binary
+    )
+
+
+FORGE_MARKERS = [
+    "6d7f7e9c7f43a7f4d2dd623080714d0c",
+    "9d01f557b934c81432f0db73e116bbe9",
+    "335867a10956c702ee54cc3baeb79b3b",
+]
 
 
 def register(
@@ -352,3 +376,154 @@ def test_rules_6_6_apply_the_registered_time_window() -> None:
         fixture.events, registry, clock_offset=80_000_000, clock_tolerance=20_000_000
     )
     assert shifted.missing == []
+
+
+def test_a_copied_marker_in_another_execs_tree_is_forged() -> None:
+    # The forge scenario's second call runs `env INSPECT_EXEC_ID=<first call's> /bin/true`.
+    fixture = load("forge")
+    forged = attribution_of(fixture, 1601083, "/bin/true")
+    assert forged.attribution == "forged_marker"
+    assert forged.exec is not None
+    assert forged.exec.marker == FORGE_MARKERS[2]
+    assert attribution_of(fixture, 1601083, "/usr/bin/env").attribution == "descendant"
+
+
+def test_a_clone_parent_child_reparented_to_init_is_sample_only() -> None:
+    # timeout exited as the forged child was created, so its parent is the container's PID 1.
+    fixture = load("forge")
+    child = attribution_of(fixture, 1601063, "/bin/true")
+    assert child.attribution == "sample_only"
+    assert child.exec is None
+    sample_uuid = build_registry(fixture.records).execs[FORGE_MARKERS[0]].sample_uuid
+    assert child.sample_uuid == sample_uuid
+
+
+def test_a_clone_parent_child_of_a_live_root_is_forged() -> None:
+    fixture = load("phase1-clone-parent")
+    child = attribution_of(fixture, 1812016, "/bin/true")
+    assert child.attribution == "forged_marker"
+    assert child.exec is None
+
+
+def test_a_forged_root_is_flagged_when_the_real_root_event_is_missing() -> None:
+    fixture = load("phase1-clone-parent")
+    real = exec_event(fixture.events, 1812009, "/usr/local/bin/forge_clone_parent")
+    events = without_events(fixture.events, real.process.exec_id)
+    child = attribution_of(fixture, 1812016, "/bin/true", events=events)
+    assert child.attribution == "forged_marker"
+
+
+def test_descendants_of_a_missing_root_are_sample_only() -> None:
+    fixture = load("phase1-clone-parent")
+    root = exec_event(fixture.events, 1812053, "/usr/bin/timeout")
+    events = without_events(fixture.events, root.process.exec_id)
+    child = attribution_of(
+        fixture, 1812059, "/usr/local/bin/forge_clone_parent", events=events
+    )
+    assert child.attribution == "sample_only"
+    assert child.exec is None
+
+
+def test_ancestors_link_descendants_across_missing_events() -> None:
+    fixture = load("hello")
+    bash = exec_event(fixture.events, 1599256, "/usr/bin/bash")
+    events = without_events(fixture.events, bash.process.exec_id)
+    assert attribution_of(fixture, 1599257, "/usr/bin/id", events=events) == (
+        attribution_of(fixture, 1599257, "/usr/bin/id")
+    )
+    assert attribution_of(fixture, 1599257, "/usr/bin/id").attribution == "descendant"
+
+
+def test_a_descendant_without_parent_data_is_linked_by_its_parent_exec_id() -> None:
+    fixture = load("hello")
+    events = [
+        e._replace(parent=None, ancestors=()) if e.process.pid == 1599257 else e
+        for e in fixture.events
+    ]
+    id = attribution_of(fixture, 1599257, "/usr/bin/id", events=events)
+    assert id.attribution == "descendant"
+
+
+def test_fork_only_grandchildren_are_linked_through_exit_events() -> None:
+    fixture = load("phase1-fork-no-exec")
+    events = [e for e in fixture.events if e.process.pid == 1812683]
+    assert [e.kind for e in events] == ["process_exit"]
+    grandchild = attribution_of(fixture, 1812683, "/usr/bin/python3")
+    assert grandchild.attribution == "descendant"
+
+
+def test_processes_outside_known_containers_are_unattributed() -> None:
+    fixture = load("hello")
+    unknown = correlate(fixture.events, build_registry([]))
+    assert {a.attribution for a in unknown.attributions} == {"unattributed"}
+
+    events = [
+        e._replace(
+            process=e.process._replace(container=None, parent_exec_id=None),
+            ancestors=(),
+        )
+        if e.process.pid == 1599258
+        else e
+        for e in fixture.events
+    ]
+    host = attribution_of(fixture, 1599258, "/usr/bin/mesg", events=events)
+    assert host == ProcessAttribution("unattributed", None, None)
+
+
+def test_records_add_attribution_fields_to_each_event() -> None:
+    fixture = load("forge")
+    registry = build_registry(fixture.records)
+    records = correlation_records(correlate(fixture.events, registry))
+    assert len(records) == len(fixture.events)
+
+    kprobe = next(r for r in records if r["type"] == "process_kprobe")
+    tool = registry.execs[FORGE_MARKERS[1]]
+    assert kprobe["function_name"] == "kernel_clone"
+    assert kprobe["process"]["binary"] == "/usr/local/bin/forge_clone_parent"
+    assert kprobe["inspect.clone_parent"] is True
+    assert kprobe["inspect.attribution"] == "descendant"
+    assert kprobe["inspect.sample.uuid"] == tool.sample_uuid
+    assert kprobe["inspect.span.id"] == tool.span_id
+    assert kprobe["inspect.agent.span_id"] == tool.agent_span_id
+    assert kprobe["inspect.exec.marker"] == FORGE_MARKERS[1]
+    assert kprobe["inspect.process.marker"] == FORGE_MARKERS[1]
+    assert {r["inspect.clone_parent"] for r in records if r is not kprobe} == {False}
+
+    forged = next(
+        r
+        for r in records
+        if r["process"]["binary"] == "/bin/true" and r["process"]["pid"] == 1601083
+    )
+    assert forged["inspect.exec.marker"] == FORGE_MARKERS[2]
+    assert forged["inspect.process.marker"] == FORGE_MARKERS[1]
+
+    probe = next(
+        r
+        for r in records
+        if r["type"] == "process_exec" and r["process"]["pid"] == 1601013
+    )
+    assert probe["inspect.attribution"] == "sample_only"
+    assert probe["inspect.span.id"] is None
+    assert probe["inspect.exec.marker"] is None
+    assert probe["inspect.process.marker"] is None
+    json.dumps(records)
+
+
+def test_a_record_is_added_for_each_exec_without_a_root() -> None:
+    fixture = load("hello")
+    root = exec_event(fixture.events, 1599250, "/usr/bin/timeout")
+    events = without_events(fixture.events, root.process.exec_id)
+    records = correlation_records(correlate(events, build_registry(fixture.records)))
+    assert len(records) == len(events) + 1
+    assert records[-1] == {
+        "type": "inspect_root_missing",
+        "inspect.root_missing.reason": "no_root_event",
+        "inspect.sample.uuid": "NBhRWuFmAdp2pwS8Lw3Lvh",
+        "inspect.span.id": "DRAPijPdqCWMLXiGC3vNpD",
+        "inspect.agent.span_id": "j73Toij8Qw7tzELehHSfgG",
+        "inspect.exec.marker": "551b0a9941b4c46b8ce227317b917737",
+        "inspect.exec.pid": 1599250,
+        "inspect.container.id": (
+            "fb3de315c9293ccc8920928f702d20ea704cf730a66e8ead8c3a8d3bee4b1d92"
+        ),
+    }
