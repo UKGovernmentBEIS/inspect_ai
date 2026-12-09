@@ -393,28 +393,19 @@ decisive leaf (`decisive_tool_exception()`) and classified with
   see Termination.)
 - **Limit.** A `LimitExceededError` that decides the outcome, bare or as a
   group's decisive leaf, is recorded as the mapped `limit` error and raised as
-  a `ToolError` with the same message (chained from the original). A group
-  holding several limits decides as one combined error of all of them, and
-  the message names its primary limit
-  ([limit-handling.md](limit-handling.md#combined-errors)). It does not
-  reach the service dispatcher's limit branch, which would end the sample, so
-  the agent's model reads it as a tool error. Ownership is decided as for a
-  native call ([limit-handling.md](limit-handling.md#ownership)): when every
-  limit in the error was entered inside the host tool call, is a message
-  limit or has no source, the call owns it and the agent continues, as
-  natively. Otherwise the scaffold gets the same reply, and every limit in
-  the error is added to the bridge's kept limits, which refuse every later
-  bridged generation and host-tool request and are raised, combined, by
-  `sandbox_agent_bridge()` once the agent has unwound, so they reach their
-  owner (an enclosing `run()`, or the sample)
-  ([limit-handling.md](limit-handling.md#the-sandbox-bridge)). A limit with a
+  a `ToolError` with the primary limit's message (chained from the original);
+  several limits in a group decide as one combined error. It does not reach
+  the service dispatcher's limit branch, which would end the sample, so the
+  agent's model reads it as a tool error. A limit the call does not own is
+  also kept by the bridge. Which limits a call owns, and what a kept limit
+  does until the agent unwinds, are in
+  [limit-handling.md](limit-handling.md#the-sandbox-bridge). A limit with a
   termination in its history propagates unchanged, as a termination (below)
   (decision: Ransom, with Charles, 2026-10-27).
 - **Kept limit.** Once the bridge has kept a limit, a request that passes the
-  server, tool, depth and grant checks (and consumes its grant) runs nothing,
-  not even input validation, approval or a monitor: it is recorded as
-  rejected with a `limit` error saying the tool was not run because the kept
-  limit was reached, and answered with that error as a `ToolError`.
+  server, tool, depth and grant checks (and consumes its grant) is recorded as
+  a rejected call with a `limit` error and answered with it as a `ToolError`;
+  nothing runs ([limit-handling.md](limit-handling.md#the-sandbox-bridge)).
 - **Termination.** The event and the propagation are decided separately.
   The event is classified by the decisive leaf alone, which looks at group
   leaves, not causes or context. A termination that is the exception itself or
@@ -649,8 +640,7 @@ proposal, and fixing the pairing would mean keeping evicted grants.
 - 2026-10-27: a limit raised in a host tool is a tool error, as natively; a
   termination in its history still ends the sample (decision: Ransom, with
   Charles, 2026-10-27). A limit the call does not own is also kept by the
-  bridge and reaches its owner when the agent unwinds, under the
-  limit-handling ownership rule ([limit-handling.md](limit-handling.md#ownership)).
+  bridge ([limit-handling.md](limit-handling.md#the-sandbox-bridge)).
 
 ## Alternatives considered
 
@@ -684,10 +674,9 @@ proposal, and fixing the pairing would mean keeping evicted grants.
 - **Agent-facing behaviour.** Compared with a bridge that did not record
   events: arguments over 100 levels deep are rejected with the native depth
   error, text results are truncated at the native limit, and a limit raised
-  in a host tool is answered as a tool error; one the call does not own is
-  kept and raised when the agent unwinds, and once a limit is kept, host-tool
-  requests are refused without running. Error text for other failures is
-  unchanged.
+  in a host tool is answered as a tool error (one the call does not own is
+  also kept by the bridge, and later host-tool requests are refused). Error
+  text for other failures is unchanged.
 - **API.** `register_tool_execution_grants()` takes a keyword `span_id` on the
   base `AgentBridge` hook, which `bridge_generate()` always passes, so an
   `AgentBridge` subclass overriding the hook must accept it.

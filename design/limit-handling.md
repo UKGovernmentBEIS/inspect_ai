@@ -106,10 +106,10 @@ The aim is a small set of rules a consumer can rely on.
    its owner stands. When an `apply_limits()` scope ends normally, it raises
    the token, cost and turn limits it entered that are exceeded; the sample
    does the same for its own limits once all its work has joined.
-8. **The bridge keeps every limit it reaches.** A sandbox bridge keeps the
-   set of limits its requests and host tools reached, refuses every later
-   request at entry with their combined error, and raises it when the agent
-   has unwound.
+8. **The bridge keeps the limits it does not own.** A sandbox bridge keeps
+   every limit its generation requests reach, and the limits of a host-tool
+   error the call does not own; it refuses every later request at entry with
+   their combined error, and raises it when the agent has unwound.
 9. **A cost limit refuses an unpriced model.** While a cost limit with a
    budget is active and cost is not suspended, a call to a model with no
    cost data of its own is refused before dispatch.
@@ -189,9 +189,10 @@ calls `check_limits()` once. Every model call goes through it:
 - **A sentinel sidecar's recovery of a billed refusal** records and checks
   only when the sidecar supplies billed usage, and records no turn.
 
-The pre-dispatch check (`_check_limits_before_dispatch()`) runs
-`check_limits(raise_for_equal=True)` on every generate and compaction
-attempt, after the cache lookup, so a request that waited for a connection
+The pre-dispatch check (`_check_limits_before_dispatch()`) runs the same
+check with a limit at exactly its budget counted as reached, so equality
+refuses dispatch. It runs on every generate and compaction attempt, after
+the cache lookup, so a request that waited for a connection
 slot, the pause gate or a retry while another call reached a limit is
 refused with every limit reached at that moment. The sandbox bridge runs it
 at the start of every request as its admission check.
@@ -360,8 +361,7 @@ block (`limit.usage` against `limit.limit`) or uses `apply_limits()`.
 
 **A resume for scoring** restores a spent budget on purpose and runs no
 agent work, so the runner skips the sample's exit check on that attempt
-(`ResumeCheckpoint.attempt == "resume_for_scoring"`), and the
-`apply_limits()` scope around the agent checks only its own limits.
+(`_task_run_sample_attempt()`), and the `apply_limits()` scope around the agent checks only its own limits.
 Pre-dispatch checks still apply: a call made under a spent restored root is
 refused.
 
@@ -373,8 +373,7 @@ Tests: `tests/util/test_limit.py`, `tests/test_eval.py`,
 
 The bridge's request handling is `_forward_provider_errors()` in
 [`agent/_bridge/sandbox/service.py`](../src/inspect_ai/agent/_bridge/sandbox/service.py),
-its kept limits are `SandboxAgentBridge.keep_limits()` and
-`generation_limit` in
+its kept limits are `SandboxAgentBridge.keep_limits()` in
 [`agent/_bridge/sandbox/types.py`](../src/inspect_ai/agent/_bridge/sandbox/types.py),
 and the raise at unwind is `_error_after_unwind()` in
 [`agent/_bridge/sandbox/bridge.py`](../src/inspect_ai/agent/_bridge/sandbox/bridge.py).
@@ -391,13 +390,15 @@ and the raise at unwind is `_error_after_unwind()` in
   (a group of only limits and refusals led by a refusal still fails with
   the refusal), other errors in the group are logged, and the scaffold gets
   the combined kept error's reply.
-- **The kept limits.** The bridge keeps every limit its generations and
-  host tools reached, once per limit node, and never replaces or drops one;
-  `generation_limit` holds their combined error.
-- **Host-tool requests** are refused once a limit is kept: the request runs
-  no tool, input validation, viewer, approval or monitor, and is answered
-  with a `limit` tool error saying the tool was not run. It is recorded like
-  any other rejected call ([bridge-host-tool-events.md](bridge-host-tool-events.md#errors-limits-and-cancellation)).
+- **The kept limits.** The bridge keeps every limit its generation requests
+  reach. From a host tool it keeps only the limits of an error the call does
+  not own ("Ownership"): an owned error stays a tool error and later
+  requests go on. Kept errors accumulate, once per limit node; none is
+  replaced or dropped.
+- **Host-tool requests** are refused once a limit is kept: nothing the call
+  would run (the tool, its input validation, any model call of its own)
+  runs, and the scaffold gets a `limit` tool error
+  ([bridge-host-tool-events.md](bridge-host-tool-events.md#errors-limits-and-cancellation)).
 - **At unwind.** `sandbox_agent_bridge()` raises the kept limits only once
   the agent has unwound or returned. Limit errors the agent unwound with
   are added to them, so a kept owned cost limit and an escaping sample
@@ -453,9 +454,8 @@ cost data, not the serving models a provider reports (decision: Ransom,
 2026-11-17). A router such as `openrouter/auto`, an Azure deployment name, a
 Bedrock routing or inference-profile name, a Fireworks router or a LiteLLM
 alias with no called-model price is refused under a cost limit until it has
-a price: `set_model_cost()` or `--model-cost-config` for a name in the model
-database, or `set_model_info(name, ModelInfo(cost=...))` for one that is
-not. Its calls are still priced from their serving models where those have
+a price of its own ([Model Cost](../docs/setting-limits.qmd#model-cost)). Its
+calls are still priced from their serving models where those have
 cost data, with the router's own price as the fallback
 (`model_usage_cost()`). A priced model whose provider reports an unpriced
 serving model is priced at the called model's rates with a warning.
@@ -494,50 +494,27 @@ Tests: `tests/util/test_limit_cost.py`, `tests/model/test_model_info.py`,
 
 ### Checkpoints
 
-A checkpoint stores the sample roots' token usage, cost and turns with the
-elapsed and working time (`dump_sample_runtime()` in
-[`util/_checkpoint/sample_runtime.py`](../src/inspect_ai/util/_checkpoint/sample_runtime.py)).
-Only the roots are stored; scoped limits (`run()`, a swarm's nodes) are
-entered fresh by the resumed agents. `restore_sample_runtime()` assigns the
-stored values to the roots and refills the sample's model and role usage;
-it is idempotent.
+A checkpoint stores only the sample roots' token usage, cost and turns, with
+the elapsed and working time (`dump_sample_runtime()` in
+[`util/_checkpoint/sample_runtime.py`](../src/inspect_ai/util/_checkpoint/sample_runtime.py));
+scoped limits (`run()`, a swarm's nodes) are entered fresh by the resumed
+agents. `restore_sample_runtime()` assigns the stored values to the roots
+rather than adding them (decision: Ransom, 2026-11-18). Work the attempt
+charged before the restore (start hooks, solvers before the agent) is
+overwritten, so a limit it reached and swallowed can be reopened: a resume
+can spend about one extra budget at worst, per entry of the checkpointer.
 
-A normal resume (`check=True`) then checks token, cost, turn, working and
-time in that order, the one exception to combined checking: the first kind
-that fails raises alone and gets the only `SampleLimitEvent`. A resume for
-scoring (`check=False`) restores reported usage and checks nothing.
-
-**A resume over a spent budget is scored on its restored state.** When a
-normal resume finds a budget already exceeded, the restore arms nothing:
-the working limit is not charged the earlier attempts' working time and the
-time limit's deadline is not moved back, so the restored usage cannot
-cancel the sample before the agent restores its state (the resumed
-attempt's own elapsed and working time still count). The checkpointer
-(`__aenter__()` in
-[`util/_checkpoint/checkpointer_impl.py`](../src/inspect_ai/util/_checkpoint/checkpointer_impl.py))
-holds the error and hands the agent `attempt == "resume_for_scoring"`, so
-the agent restores its tracked messages and output and returns; `on_resume`
-is called with that attempt, and the resume `InfoEvent` follows the limit's
-`SampleLimitEvent`. The limit is raised when the agent leaves
-`checkpointer()` and reaches its owner as any limit error does: a sample
-limit ends the attempt, and a nested working limit is caught by its own
-scope. An exception already propagating out of the agent's block wins and
-the held limit is dropped. The runner's attempt is still a `"resume"`, so
-its exit check runs. A spent time or working budget is reported as a
-`LimitExceededError`, not by cancellation.
-
-A token, cost or turn limit restored at exactly its budget refuses the next
-call; a time limit restored at exactly its budget is spent (`>=`, as a
-deadline fires). The message limit is not checked at restore: a restored
-conversation longer than it raises when the agent assigns it to its state.
-
-The restore assigns rather than adds (decision: Ransom, 2026-11-18). Work
-the attempt charged before the restore (start hooks, solvers before the
-agent) is overwritten, so a limit that work reached and swallowed can be
-reopened: a resume can spend about one extra budget at worst, per entry of
-the checkpointer. A caller that retried a failed entry before the entered
-checkpointer is cached would restore again; none does, and spend is bounded
-by the caller's retries.
+A normal resume over a spent budget lets the agent restore its tracked
+state, then raises a `LimitExceededError` to the limit's owner as any limit
+error does (the checkpointer, in
+[`util/_checkpoint/checkpointer_impl.py`](../src/inspect_ai/util/_checkpoint/checkpointer_impl.py)).
+A spent time or working budget is reported this way too, not by
+cancellation. The restore checks token, cost, turn, working and time in that
+order, and the first kind that fails raises alone: the one exception to
+combined checking. A restored token, cost or turn limit at exactly its
+budget refuses the next call. The message limit is not checked at restore;
+a restored conversation longer than it raises when the agent assigns it to
+its state. A resume for scoring restores reported usage and checks nothing.
 
 Tests: `tests/checkpoint/test_sample_runtime.py`.
 
@@ -611,9 +588,9 @@ inspect_swarm does for each member.
    suspended and an active cost node has a budget, no model without cost
    data of its own is dispatched.
 
-A runtime that subclasses the private node classes must accept
-`raise_for_equal` in its `_check_self()` overrides, which take part in the
-combined check, and must decide ownership over every member of `limits`,
+A runtime that subclasses the private node classes must keep its
+`_check_self()` overrides' signature in step with the base class's, since the
+combined and pre-dispatch checks call them, and must decide ownership over every member of `limits`,
 not by `source` alone, which names only the primary limit.
 
 The sample's time limit (a cancel scope) and working limit (a sample-wide
@@ -658,17 +635,17 @@ later calls under it:
   limit can still dispatch.
 - **An owner that does not end normally**: an exceeded limit swallowed
   before a later non-limit failure, termination or cancellation. So is a
-  limit a checkpoint restore found spent when the agent, `on_resume` or any
-  later step of entering the checkpointer raises; its `SampleLimitEvent`
-  stays in the transcript.
+  limit a checkpoint restore found spent when another error leaves the
+  agent's checkpointer first; its `SampleLimitEvent` stays in the
+  transcript.
 
 A limit error that does reach its owner can leave out another limit reached
 at the same time, because the error that arrives stands: a sibling's
 in-flight call pushing another limit over during cleanup while the first
 limit unwinds; `as_solver()`'s copy of the agent's messages, after the
 agent's own limits have exited, raising the sample message limit with the
-agent's token error as its context; and a held restore limit displaced by an
-error (decision: Ransom, 2026-11-16).
+agent's token error as its context; and a spent restored limit displaced by
+another error (decision: Ransom, 2026-11-16).
 
 ### Premises
 
@@ -788,8 +765,10 @@ error (decision: Ransom, 2026-11-16).
   and depend only on which scopes host code entered. A CLI that floods
   requests after a limit gets the kept error's reply with no model call or
   tool run. The kept set holds one entry per limit node (sourceless errors
-  by identity), and only work admitted before the first kept limit can add
-  to it.
+  by identity). Work admitted before the first kept limit can add to it, and
+  so can a later request's admission check when a limit is newly reached
+  there (a lowered budget); that request still dispatches no model call or
+  host tool.
 - **Error text** forwarded to the CLI is the limit error's
   `provider_error_payload` (type, value and limit), for a combined error its
   primary fields.
