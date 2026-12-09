@@ -5021,6 +5021,7 @@ def _owned(kind: list[str], label: str) -> list[str]:
 
 @pytest.fixture
 def held_proxy_slot() -> Iterator[None]:
+    """This process's machine slot, for a proxy that a helper process starts."""
     with proxy_slot():
         yield
 
@@ -5033,7 +5034,6 @@ def test_killed_test_process_leaves_no_containers(
 ) -> None:
     sig = signal.Signals[signal_name]
     label = None
-    # the helper's proxy runs under this process's slot
     with _helper_process(_OWNER_SCRIPT, str(tmp_path)) as owner:
         assert owner.stdout is not None
         try:
