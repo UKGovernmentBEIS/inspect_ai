@@ -63,10 +63,20 @@ class Ready(BaseModel):
 
 
 class Heartbeat(BaseModel):
-    """Answers the `HeartbeatRequest` with the same `seq`."""
+    """Answers the `HeartbeatRequest` with the same `seq`, with the worker's progress.
+
+    It is sent by the child's stdin reader as soon as the request is read, so
+    it doesn't wait behind queued events.
+    """
 
     type: Literal["heartbeat"] = "heartbeat"
     seq: int
+    processed: int = 0
+    """Items the worker has taken off the queue and handled: events and messages."""
+    last_event_ns: int | None = None
+    """Tetragon's timestamp of the latest event the worker has processed."""
+    queue_depth: int = 0
+    """Items waiting for the worker."""
 
 
 class Stats(BaseModel):

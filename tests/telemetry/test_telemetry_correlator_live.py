@@ -504,10 +504,80 @@ def test_the_child_loop_correlates_answers_heartbeats_and_shuts_down() -> None:
     assert result == [0]
     messages = [decode_child_message(line) for line in stdout.getvalue().splitlines()]
     assert messages[0] == Ready()
-    assert Heartbeat(seq=7) in messages
+    (heartbeat,) = [m for m in messages if isinstance(m, Heartbeat)]
+    assert heartbeat.seq == 7
+    assert heartbeat.processed > 0 and heartbeat.last_event_ns is not None
     final = messages[-1]
     assert isinstance(final, Stats)
     assert final.counts["records_root"] == 4
+
+
+class BlockingCorrelator(LiveCorrelator):
+    """Blocks on the second event until released."""
+
+    def __init__(self) -> None:
+        super().__init__(ListSink())
+        self.release = threading.Event()
+
+    def event(self, event: Event) -> None:
+        if self.counts["events"] == 1:
+            self.release.wait(timeout=30)
+        super().event(event)
+
+
+def test_heartbeats_are_answered_while_the_worker_is_blocked() -> None:
+    fixture = FIXTURES / "scenarios/hello"
+    source = [
+        sys.executable,
+        "-c",
+        "import sys; sys.stdout.write(open(sys.argv[1]).read()); "
+        "sys.stdout.flush(); sys.stdin.read()",
+        str(fixture / "tetragon.jsonl"),
+    ]
+    read_fd, write_fd = os.pipe()
+    stdin, to_child = os.fdopen(read_fd, "r"), os.fdopen(write_fd, "w")
+    stdout = io.StringIO()
+    correlator = BlockingCorrelator()
+    result: list[int] = []
+    thread = threading.Thread(
+        target=lambda: result.append(
+            run_child(
+                source,
+                correlator._sink,
+                stdin=stdin,
+                stdout=stdout,
+                tick_interval=0.05,
+                correlator=correlator,
+            )
+        )
+    )
+    thread.start()
+
+    def heartbeats() -> list[Heartbeat]:
+        messages = [
+            decode_child_message(line) for line in stdout.getvalue().splitlines()
+        ]
+        return [m for m in messages if isinstance(m, Heartbeat)]
+
+    try:
+        wait_for(lambda: correlator.counts["events"] == 1)
+        to_child.write(encode(HeartbeatRequest(seq=1)))
+        to_child.flush()
+        wait_for(lambda: len(heartbeats()) == 1)
+        to_child.write(encode(HeartbeatRequest(seq=2)))
+        to_child.flush()
+        wait_for(lambda: len(heartbeats()) == 2)
+        first, second = heartbeats()
+        assert first.processed == second.processed == 1
+        assert second.queue_depth > 0
+        correlator.release.set()
+        to_child.write(encode(Shutdown()))
+        to_child.flush()
+        thread.join(timeout=10)
+    finally:
+        correlator.release.set()
+        to_child.close()
+    assert result == [0]
 
 
 def test_the_child_exits_with_1_when_the_event_stream_ends() -> None:

@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -247,7 +248,16 @@ for line in sys.stdin:
     message = json.loads(line)
     note(event="message", message=message)
     if message["type"] == "heartbeat_request" and mode != "silent":
-        send({"type": "heartbeat", "seq": message["seq"]})
+        seq = message["seq"]
+        if mode == "busy":
+            # Processing, with a backlog that keeps growing.
+            progress = {"processed": seq * 10, "queue_depth": seq * 100}
+        elif mode == "stuck_worker":
+            progress = {"processed": 5, "queue_depth": 10}
+        else:
+            # The worker is a second behind the stream.
+            progress = {"processed": seq, "last_event_ns": time.time_ns() - 10**9}
+        send({"type": "heartbeat", "seq": seq, **progress})
     elif message["type"] == "register" and mode == "crash_on_register":
         note(event="exit")
         sys.exit(5)
@@ -517,6 +527,40 @@ def test_exited_children_leave_no_threads_or_pipes(tmp_path: Path) -> None:
         assert open_fds() == fds + 3
     wait_for(lambda: child_threads() == set())
     assert open_fds() == fds
+
+
+def test_a_busy_child_with_a_growing_queue_is_kept(tmp_path: Path) -> None:
+    with stub(tmp_path, ["busy"], stall_timeout=0.3) as s:
+        wait_for(lambda: s.supervisor.queue_depth >= 1000)
+    assert s.supervisor.stuck_kills == 0
+    assert s.supervisor.restarts == 0
+
+
+def test_a_stuck_worker_with_a_responsive_reader_is_killed(tmp_path: Path) -> None:
+    with stub(tmp_path, ["stuck_worker", "ok"], stall_timeout=0.3) as s:
+        s.supervisor.send(SampleStarted(sample_uuid="s1"))
+        wait_for(lambda: s.supervisor.stuck_kills == 1 and len(s.gaps.gaps) == 1)
+        killed = s.runs()[0]
+        answered = [n for n in killed if n["event"] == "message"]
+        # Its reader answered every request, so it wasn't killed for missed heartbeats.
+        assert len(answered) >= 4
+        time.sleep(0.6)
+        assert s.supervisor.stuck_kills == 1
+    assert s.supervisor.restarts == 1
+
+
+def test_the_gap_starts_at_the_last_event_the_child_processed(tmp_path: Path) -> None:
+    with stub(tmp_path, ["ok", "ok"]) as s:
+        sample_start = time.time_ns()
+        s.supervisor.send(SampleStarted(sample_uuid="s1"))
+        time.sleep(1.5)
+        pid = s.supervisor.child_pid
+        assert pid is not None
+        killed = time.time_ns()
+        os.kill(pid, signal.SIGKILL)
+        wait_for(lambda: len(s.gaps.gaps) == 1)
+    (gap,) = s.gaps.gaps
+    assert sample_start < gap.start_ns < killed - 0.8e9
 
 
 def test_a_partial_line_from_a_child_is_discarded(tmp_path: Path) -> None:

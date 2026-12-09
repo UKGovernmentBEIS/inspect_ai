@@ -1,8 +1,8 @@
 """The live correlator's process: reads Inspect's messages and Tetragon's events.
 
-Two reader threads put lines on one queue, and the main thread does all the
-work, so a heartbeat is answered only when the main thread has caught up with
-the lines queued before it.
+Two reader threads put events and messages on one queue, and the main thread
+(the worker) does all the attribution and export. The stdin reader answers
+heartbeats at once, with the worker's progress.
 """
 
 import json
@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from logging import getLogger
-from typing import IO, Any, Literal, Sequence
+from typing import IO, Any, Callable, Literal, NamedTuple, Sequence
 
 from pydantic import BaseModel
 
@@ -27,6 +27,7 @@ from ._protocol import (
     ContainerKnown,
     Heartbeat,
     HeartbeatRequest,
+    ParentMessage,
     Ready,
     SampleEnded,
     SampleStarted,
@@ -103,7 +104,41 @@ class MultiSink:
             sink.flush()
 
 
-_Line = tuple[Literal["event", "message", "source_end", "stdin_end"], str]
+class _Item(NamedTuple):
+    """An item for the worker, from a reader thread."""
+
+    kind: Literal["event", "message", "invalid", "source_end", "stdin_end"]
+    line: str = ""
+    message: ParentMessage | None = None
+
+
+class _Progress:
+    """The worker's progress, written only by the worker and read by the stdin reader.
+
+    Each field is replaced by a single assignment, which is atomic under the
+    GIL, so the reader needs no lock. It may see the two fields from slightly
+    different moments, which a heartbeat tolerates.
+    """
+
+    def __init__(self) -> None:
+        self.processed = 0
+        """Items handled: events, messages and invalid lines."""
+        self.last_event_ns: int | None = None
+        """Tetragon's timestamp of the latest event handled."""
+
+
+class _Output:
+    """Writes messages to Inspect from the worker and from the stdin reader."""
+
+    def __init__(self, stdout: IO[str]) -> None:
+        self._stdout = stdout
+        # Two threads write; the lock keeps their lines whole.
+        self._lock = threading.Lock()
+
+    def send(self, message: BaseModel) -> None:
+        with self._lock:
+            self._stdout.write(encode(message))
+            self._stdout.flush()
 
 
 def run_child(
@@ -119,6 +154,12 @@ def run_child(
 ) -> int:
     """Correlate until Inspect sends `shutdown` or closes stdin.
 
+    The calling thread is the worker: it takes events and messages off a queue
+    and does all the attribution and export. Reader threads fill the queue;
+    the stdin reader answers heartbeats itself, with the worker's progress, so
+    a busy worker isn't mistaken for a stuck one. `shutdown` is queued, so the
+    worker handles everything read before it.
+
     Args:
         source_command: Command that writes Tetragon's events as JSON lines.
         sink: Receives the correlator's output.
@@ -133,8 +174,9 @@ def run_child(
         0 after a shutdown, 1 if Tetragon's event stream ended.
     """
     correlator = correlator or LiveCorrelator(sink)
-    # Carries lines from the reader threads to this thread, which owns all state.
-    lines: queue.Queue[_Line] = queue.Queue()
+    items: queue.Queue[_Item] = queue.Queue()
+    progress = _Progress()
+    output = _Output(stdout)
     # The source's stdin stays open while this process runs; see `events_command()`.
     source = subprocess.Popen(
         source_command,
@@ -144,8 +186,10 @@ def run_child(
         bufsize=1,
     )
     assert source.stdout is not None
-    _start_reader(source.stdout, "event", "source_end", lines)
-    _start_reader(stdin, "message", "stdin_end", lines)
+    _start_thread(_read_source, "correlator-event-reader", source.stdout, items)
+    _start_thread(
+        _read_stdin, "correlator-message-reader", stdin, items, progress, output
+    )
     logger.info(f"Reading Tetragon events with: {' '.join(source_command)}")
     # Ready once the stream delivers its first event, or after a wait, since
     # Tetragon may have nothing to report.
@@ -157,44 +201,60 @@ def run_child(
     try:
         while True:
             try:
-                kind, line = lines.get(timeout=tick_interval)
+                item: _Item | None = items.get(timeout=tick_interval)
             except queue.Empty:
-                kind, line = None, ""
+                item = None
             if ready_at is not None and (
-                kind == "event" or time.monotonic() >= ready_at
+                (item is not None and item.kind == "event")
+                or time.monotonic() >= ready_at
             ):
-                _send(stdout, Ready())
+                output.send(Ready())
                 ready_at = None
-            if kind == "event":
-                parsed = parse_events([line])
-                for event in parsed.events:
-                    correlator.event(event)
-                correlator.counts.update(
-                    {f"skipped {k}": n for k, n in parsed.skipped.items()}
-                )
-            elif kind == "message":
-                if not _handle(correlator, line, stdout):
+            if item is not None:
+                if item.kind == "event":
+                    parsed = parse_events([item.line])
+                    for event in parsed.events:
+                        correlator.event(event)
+                        if event.time is not None and (
+                            progress.last_event_ns is None
+                            or event.time > progress.last_event_ns
+                        ):
+                            progress.last_event_ns = event.time
+                    correlator.counts.update(
+                        {f"skipped {k}": n for k, n in parsed.skipped.items()}
+                    )
+                elif item.kind == "message":
+                    assert item.message is not None
+                    if not _handle(correlator, item.message):
+                        break
+                elif item.kind == "invalid":
+                    logger.warning(f"Invalid message from Inspect: {item.line[:200]!r}")
+                    correlator.counts["invalid_messages"] += 1
+                elif item.kind == "stdin_end":
                     break
-            elif kind == "stdin_end":
-                break
-            elif kind == "source_end":
-                logger.error(
-                    f"Tetragon's event stream ended (exit code {source.poll()})."
-                )
-                exit_code = 1
-                break
+                elif item.kind == "source_end":
+                    logger.error(
+                        f"Tetragon's event stream ended (exit code {source.poll()})."
+                    )
+                    exit_code = 1
+                    break
+                progress.processed += 1
             now = time.monotonic()
             if now >= next_tick:
                 correlator.tick()
                 next_tick = now + tick_interval
             if now >= next_stats:
-                counts = dict(correlator.counts, held_events=correlator.held_events)
-                _send(stdout, Stats(counts=counts))
+                counts = dict(
+                    correlator.counts,
+                    held_events=correlator.held_events,
+                    queue_depth=items.qsize(),
+                )
+                output.send(Stats(counts=counts))
                 next_stats = now + stats_interval
     finally:
         correlator.close()
         _stop_source(source)
-    _send(stdout, Stats(counts=dict(correlator.counts)))
+    output.send(Stats(counts=dict(correlator.counts)))
     return exit_code
 
 
@@ -216,14 +276,8 @@ def _stop_source(source: "subprocess.Popen[str]") -> None:
         source.wait()
 
 
-def _handle(correlator: LiveCorrelator, line: str, stdout: IO[str]) -> bool:
+def _handle(correlator: LiveCorrelator, message: ParentMessage) -> bool:
     """Apply one message from Inspect. Returns `False` for `shutdown`."""
-    try:
-        message = decode_parent_message(line)
-    except ValueError as ex:
-        logger.warning(str(ex))
-        correlator.counts["invalid_messages"] += 1
-        return True
     match message:
         case ExecRegistration():
             correlator.register(message)
@@ -237,27 +291,42 @@ def _handle(correlator: LiveCorrelator, line: str, stdout: IO[str]) -> bool:
             correlator.sample_started(message.sample_uuid)
         case SampleEnded():
             correlator.sample_ended(message.sample_uuid)
-        case HeartbeatRequest():
-            _send(stdout, Heartbeat(seq=message.seq))
         case Shutdown():
             return False
     return True
 
 
-def _start_reader(
+def _read_source(stream: IO[str], items: "queue.Queue[_Item]") -> None:
+    for line in stream:
+        items.put(_Item("event", line))
+    items.put(_Item("source_end"))
+
+
+def _read_stdin(
     stream: IO[str],
-    kind: Literal["event", "message"],
-    end: Literal["source_end", "stdin_end"],
-    lines: "queue.Queue[_Line]",
+    items: "queue.Queue[_Item]",
+    progress: _Progress,
+    output: _Output,
 ) -> None:
-    def read() -> None:
-        for line in stream:
-            lines.put((kind, line))
-        lines.put((end, ""))
+    for line in stream:
+        try:
+            message = decode_parent_message(line)
+        except ValueError:
+            items.put(_Item("invalid", line))
+            continue
+        if isinstance(message, HeartbeatRequest):
+            output.send(
+                Heartbeat(
+                    seq=message.seq,
+                    processed=progress.processed,
+                    last_event_ns=progress.last_event_ns,
+                    queue_depth=items.qsize(),
+                )
+            )
+        else:
+            items.put(_Item("message", message=message))
+    items.put(_Item("stdin_end"))
 
-    threading.Thread(target=read, name=f"correlator-{kind}-reader", daemon=True).start()
 
-
-def _send(stdout: IO[str], message: BaseModel) -> None:
-    stdout.write(encode(message))
-    stdout.flush()
+def _start_thread(target: Callable[..., None], name: str, *args: Any) -> None:
+    threading.Thread(target=target, args=args, name=name, daemon=True).start()
