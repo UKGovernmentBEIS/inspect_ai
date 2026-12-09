@@ -15,6 +15,10 @@ _registry_hooks_loaded: bool = False
 
 
 def init_hooks() -> None:
+    from inspect_ai._telemetry.otel._hooks import register_otel_hooks
+
+    register_otel_hooks()
+
     # messages we'll print for hooks if we have them
     messages = init_legacy_hooks()
 

@@ -42,6 +42,15 @@ def otel_span_id(sample_uuid: str, span_id: str) -> str:
     return _derive("span", [sample_uuid, span_id], 8)
 
 
+def otel_sample_span_id(sample_uuid: str) -> str:
+    """Return the OTel span ID (16 hex digits) for a sample run's root span.
+
+    Args:
+        sample_uuid: The sample run's UUID.
+    """
+    return _derive("sample", [sample_uuid], 8)
+
+
 def traceparent(sample_uuid: str, span_id: str) -> str:
     """Return a W3C `traceparent` value with an Inspect span as the parent.
 
