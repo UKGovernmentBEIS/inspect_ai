@@ -40,6 +40,7 @@ DEFAULT_RESTART_DELAYS = (1.0, 2.0, 4.0, 8.0)
 DEFAULT_MAX_RESTARTS = 5
 DEFAULT_HEARTBEAT_INTERVAL = 5.0
 DEFAULT_HEARTBEAT_MISSES = 3
+_WRITER_JOIN_TIMEOUT = 2.0
 
 
 GapReason = Literal["correlator_exited", "correlator_restart_limit"]
@@ -106,9 +107,10 @@ class _Child:
             self.process.stdout,
             self.process.stderr,
         )
-        threading.Thread(
+        self._writer = threading.Thread(
             target=self._write, args=(stdin,), name=name, daemon=True
-        ).start()
+        )
+        self._writer.start()
         threading.Thread(
             target=self._read_stdout, args=(stdout, inbox), name=name, daemon=True
         ).start()
@@ -122,29 +124,45 @@ class _Child:
     def close_stdin(self) -> None:
         self._outbox.put(None)
 
+    def close(self) -> None:
+        """Close the child's stdin and end its writer thread. Call once it has exited.
+
+        The reader threads end, and close their streams, at end of file.
+        """
+        self.close_stdin()
+        self._writer.join(timeout=_WRITER_JOIN_TIMEOUT)
+
     def _write(self, stdin: IO[str]) -> None:
         try:
             while (line := self._outbox.get()) is not None:
                 stdin.write(line)
                 stdin.flush()
-            stdin.close()
         except (OSError, ValueError):
             # The child exited or its stdin was closed; its exit is handled
             # through stdout.
             pass
+        finally:
+            try:
+                stdin.close()
+            except OSError:
+                pass
 
     def _read_stdout(self, stdout: IO[str], inbox: "queue.Queue[_Item]") -> None:
-        for line in stdout:
-            inbox.put(_ChildLine(self.generation, line))
+        with stdout:
+            for line in stdout:
+                inbox.put(_ChildLine(self.generation, line))
         inbox.put(_ChildExited(self.generation))
 
     def _read_stderr(self, stderr: IO[str]) -> None:
-        for line in stderr:
-            level_name, _, message = line.rstrip("\n").partition(" ")
-            level = logging.getLevelName(level_name)
-            if not isinstance(level, int):
-                level, message = logging.INFO, line.rstrip("\n")
-            logger.log(level, f"Correlator: {message}")
+        # Ends when the child and any processes that inherited its stderr,
+        # such as the `docker exec` client, have exited.
+        with stderr:
+            for line in stderr:
+                level_name, _, message = line.rstrip("\n").partition(" ")
+                level = logging.getLevelName(level_name)
+                if not isinstance(level, int):
+                    level, message = logging.INFO, line.rstrip("\n")
+                logger.log(level, f"Correlator: {message}")
 
 
 class CorrelatorSupervisor:
@@ -425,6 +443,7 @@ class CorrelatorSupervisor:
 
     def _child_exited(self, child: _Child) -> None:
         code = _wait(child.process, self._shutdown_timeout)
+        child.close()
         self._child = None
         self._next_heartbeat = None
         # Records the child read before it was last heard from may not have
@@ -467,6 +486,7 @@ class CorrelatorSupervisor:
                 message = decode_child_message(item.line)
                 if message is not None:
                     self._child_message(message)
+        child.close()
         logger.info(f"The correlator stopped with code {code}: {self.last_stats}")
 
 

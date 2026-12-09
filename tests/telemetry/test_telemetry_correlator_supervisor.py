@@ -496,6 +496,29 @@ def test_a_stuck_child_is_killed_after_missed_heartbeats_and_restarted(
     assert gap.end_ns - gap.start_ns >= 0.3e9
 
 
+def child_threads() -> set[str]:
+    return {
+        t.name
+        for t in threading.enumerate()
+        if t.name.startswith("correlator-") and t.name != "correlator-supervisor"
+    }
+
+
+def open_fds() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def test_exited_children_leave_no_threads_or_pipes(tmp_path: Path) -> None:
+    fds = open_fds()
+    with stub(tmp_path, ["crash", "crash", "crash", "ok"]) as s:
+        wait_for(lambda: s.supervisor.restarts == 3 and s.supervisor.readies == 4)
+        wait_for(lambda: child_threads() == {"correlator-4"})
+        # The running child's stdin, stdout and stderr.
+        assert open_fds() == fds + 3
+    wait_for(lambda: child_threads() == set())
+    assert open_fds() == fds
+
+
 def test_a_partial_line_from_a_child_is_discarded(tmp_path: Path) -> None:
     with stub(tmp_path, ["partial", "ok"]) as s:
         assert s.supervisor.wait_ready(10)
