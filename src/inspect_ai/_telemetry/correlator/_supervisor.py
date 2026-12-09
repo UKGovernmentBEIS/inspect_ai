@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 from logging import getLogger
-from typing import IO, Callable, NamedTuple
+from typing import IO, Callable, Literal, NamedTuple, Protocol
 
 from pydantic import BaseModel
 
@@ -36,6 +36,17 @@ DEFAULT_SHUTDOWN_TIMEOUT = 10.0
 DEFAULT_RESTART_DELAYS = (1.0, 2.0, 4.0, 8.0)
 """Seconds before each restart; the last applies to any later ones."""
 DEFAULT_MAX_RESTARTS = 5
+
+
+GapReason = Literal["correlator_exited", "correlator_restart_limit"]
+
+
+class GapExporter(Protocol):
+    """Records a period in which no correlator read Tetragon's events."""
+
+    def gap(
+        self, sample_uuid: str, start_ns: int, end_ns: int, reason: GapReason
+    ) -> None: ...
 
 
 class _ChildLine(NamedTuple):
@@ -139,7 +150,10 @@ class CorrelatorSupervisor:
     up to `max_restarts` times per run. A new child gets the running samples,
     their known containers, and the registrations of execs that haven't
     finished, since it starts with no state. Tetragon's stream doesn't replay,
-    so events from while no child was reading are missed.
+    so events from while no child was reading are missed. That period is a
+    gap: for each sample running during it, the gap exporter gets its start
+    (when the old child was last heard from) and end (when the new child is
+    reading, or the sample ended), and the sample's telemetry is incomplete.
     """
 
     def __init__(
@@ -150,7 +164,9 @@ class CorrelatorSupervisor:
         shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
         restart_delays: tuple[float, ...] = DEFAULT_RESTART_DELAYS,
         max_restarts: int = DEFAULT_MAX_RESTARTS,
+        gap_exporter: GapExporter | None = None,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock_ns: Callable[[], int] = time.time_ns,
     ) -> None:
         """Create a supervisor. Nothing starts until `start()`.
 
@@ -162,7 +178,9 @@ class CorrelatorSupervisor:
             restart_delays: Seconds before each restart; the last value applies
                 to any later restarts.
             max_restarts: Restarts allowed per run.
+            gap_exporter: Receives gaps; they are only logged without one.
             clock: Seconds, for restart delays.
+            wall_clock_ns: Nanoseconds since the epoch, for gaps.
         """
         self._command = command
         self._env = env
@@ -170,6 +188,13 @@ class CorrelatorSupervisor:
         self._restart_delays = restart_delays
         self._max_restarts = max_restarts
         self._clock = clock
+        self._wall_clock_ns = wall_clock_ns
+        self._gap_exporter = gap_exporter
+        self._gap_start: int | None = None
+        """When the current gap started, while there is one."""
+        self._last_heard_ns = 0
+        self._incomplete: set[str] = set()
+        """Samples that were running during a gap."""
         self.restarts = 0
         self.failed = False
         """Whether the restart limit was reached."""
@@ -206,6 +231,18 @@ class CorrelatorSupervisor:
         if self._thread.is_alive():
             self._inbox.put(_Stop())
             self._thread.join()
+
+    def sample_complete(self, sample_uuid: str) -> bool:
+        """Whether no gap has affected the sample's process telemetry so far.
+
+        Called from the eval's thread. Each read is of one attribute or one set
+        membership, which is atomic under the GIL, so no lock is needed.
+        """
+        return not (
+            self.failed
+            or self._gap_start is not None
+            or sample_uuid in self._incomplete
+        )
 
     @property
     def child_pid(self) -> int | None:
@@ -271,6 +308,8 @@ class CorrelatorSupervisor:
                 self._samples.setdefault(message.sample_uuid, time.time_ns())
             case SampleEnded():
                 uuid = message.sample_uuid
+                if self._gap_start is not None and uuid in self._samples:
+                    self._record_gap(uuid, self._wall_clock_ns())
                 self._samples.pop(uuid, None)
                 self._containers = {
                     c: s for c, s in self._containers.items() if s != uuid
@@ -296,15 +335,42 @@ class CorrelatorSupervisor:
             for start in inflight.starts:
                 child.send(start)
 
+    def _record_gap(self, sample_uuid: str, end_ns: int) -> None:
+        assert self._gap_start is not None
+        start_ns = max(self._gap_start, self._samples[sample_uuid])
+        self._incomplete.add(sample_uuid)
+        reason: GapReason = (
+            "correlator_restart_limit" if self.failed else "correlator_exited"
+        )
+        logger.warning(
+            f"Process telemetry for sample {sample_uuid} has a gap of "
+            f"{(end_ns - start_ns) / 1e9:.1f} s ({reason})."
+        )
+        if self._gap_exporter is not None:
+            try:
+                self._gap_exporter.gap(sample_uuid, start_ns, end_ns, reason)
+            except Exception as ex:
+                logger.warning(f"Exporting a correlator gap failed: {ex!r}")
+
+    def _close_gap(self) -> None:
+        end_ns = self._wall_clock_ns()
+        for sample_uuid in self._samples:
+            self._record_gap(sample_uuid, end_ns)
+        self._gap_start = None
+
     def _spawn(self) -> _Child:
         self._generation += 1
+        self._last_heard_ns = self._wall_clock_ns()
         child = _Child(self._command, self._generation, self._inbox, self._env)
         logger.info(f"Started the correlator (PID {child.process.pid}).")
         return child
 
     def _child_message(self, message: ChildMessage) -> None:
+        self._last_heard_ns = self._wall_clock_ns()
         match message:
             case Ready():
+                if self._gap_start is not None:
+                    self._close_gap()
                 self._ready.set()
             case Stats():
                 self.last_stats = message.counts
@@ -312,6 +378,10 @@ class CorrelatorSupervisor:
     def _child_exited(self, child: _Child) -> None:
         code = _wait(child.process, self._shutdown_timeout)
         self._child = None
+        # Records the child read before it was last heard from may not have
+        # been processed or exported, so the gap starts there.
+        if self._gap_start is None:
+            self._gap_start = self._last_heard_ns
         if self.restarts >= self._max_restarts:
             self.failed = True
             logger.warning(
@@ -329,6 +399,8 @@ class CorrelatorSupervisor:
 
     def _shut_down(self) -> None:
         child, self._child = self._child, None
+        if self._gap_start is not None:
+            self._close_gap()
         if child is None:
             return
         child.send(Shutdown())

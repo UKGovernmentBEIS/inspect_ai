@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 
+from inspect_ai._telemetry._settings import correlator_enabled
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.hooks._hooks import (
     Hooks,
@@ -117,7 +118,10 @@ class OTelHooks(Hooks):
     async def on_sample_end(self, data: SampleEnd) -> None:
         error = data.sample.error
         self._get_exporter().sample_ended(
-            data.sample_id, error.message if error is not None else None, time.time_ns()
+            data.sample_id,
+            error.message if error is not None else None,
+            time.time_ns(),
+            telemetry_complete=_correlator_telemetry_complete(data.sample_id),
         )
 
     async def on_task_end(self, data: TaskEnd) -> None:
@@ -154,6 +158,14 @@ class OTelHooks(Hooks):
 
             self._exporter = otlp_exporter()
         return self._exporter
+
+
+def _correlator_telemetry_complete(sample_uuid: str) -> bool | None:
+    if not correlator_enabled():
+        return None
+    from inspect_ai._telemetry.correlator._hooks import telemetry_complete
+
+    return telemetry_complete(sample_uuid)
 
 
 @functools.cache

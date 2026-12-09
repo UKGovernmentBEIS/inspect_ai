@@ -196,3 +196,52 @@ def _process_attributes(
         "container.id": process.container,
     }
     return {k: v for k, v in values.items() if v is not None}
+
+
+GAP_SPAN = "telemetry_gap"
+
+
+class OTelGapExporter:
+    """Exports correlator gaps as `telemetry_gap` spans under samples' root spans.
+
+    Runs in the Inspect process, from the supervisor's thread.
+    """
+
+    def __init__(self, providers: Providers | None = None) -> None:
+        """Create an exporter.
+
+        Args:
+            providers: Where to send spans and log records. By default, OTLP/HTTP
+                with the correlator's service name.
+        """
+        self._providers = providers or Providers(
+            otlp_processors(SCHEDULE_DELAY_MILLIS), service_name(SERVICE_SUFFIX)
+        )
+
+    def gap(self, sample_uuid: str, start_ns: int, end_ns: int, reason: str) -> None:
+        attributes: dict[str, AttributeValue] = {
+            "inspect.sample.uuid": sample_uuid,
+            "inspect.telemetry_gap.reason": reason,
+            "inspect.telemetry_gap.seconds": (end_ns - start_ns) / 1e9,
+        }
+        parent = span_context(
+            _trace_id(sample_uuid), int(otel_sample_span_id(sample_uuid), 16)
+        )
+        span = self._providers.start_span(
+            GAP_SPAN,
+            trace_id=_trace_id(sample_uuid),
+            span_id=None,
+            parent=parent,
+            attributes=attributes,
+            start_ns=start_ns,
+        )
+        span.end(end_ns)
+        self._providers.logger.emit(
+            timestamp=start_ns,
+            context=parent,
+            severity_number=SeverityNumber.WARN,
+            event_name=GAP_SPAN,
+            body=f"No live process telemetry for {(end_ns - start_ns) / 1e9:.1f} s ({reason}).",
+            attributes=attributes,
+        )
+        self._providers.force_flush()

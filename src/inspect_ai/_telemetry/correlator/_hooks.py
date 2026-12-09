@@ -139,7 +139,9 @@ async def start_correlator() -> None:
         "--source",
         source,
     ]
-    supervisor = CorrelatorSupervisor(command)
+    from ._export import OTelGapExporter
+
+    supervisor = CorrelatorSupervisor(command, gap_exporter=OTelGapExporter())
     supervisor.start()
     if not await anyio.to_thread.run_sync(supervisor.wait_ready, READY_TIMEOUT):
         await anyio.to_thread.run_sync(supervisor.stop)
@@ -159,6 +161,12 @@ async def stop_correlator() -> None:
     if supervisor is not None:
         remove_registration_listener(supervisor.send)
         await anyio.to_thread.run_sync(supervisor.stop)
+
+
+def telemetry_complete(sample_uuid: str) -> bool | None:
+    """Whether no correlator gap affected the sample, or `None` without a correlator."""
+    supervisor = _supervisor
+    return supervisor.sample_complete(sample_uuid) if supervisor is not None else None
 
 
 def current_supervisor() -> CorrelatorSupervisor | None:

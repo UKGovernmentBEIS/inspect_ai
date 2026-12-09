@@ -62,6 +62,9 @@ from ._setup import Processors, Providers, otlp_processors, service_name, span_c
 logger = getLogger(__name__)
 
 
+TELEMETRY_COMPLETE_ATTRIBUTE = "inspect.telemetry.complete"
+
+
 def otlp_exporter() -> "SampleTraceExporter":
     """Return an exporter that sends batches over OTLP/HTTP.
 
@@ -224,18 +227,30 @@ class SampleTraceExporter:
         if sample is not None:
             self._end_open_spans(sample, time_ns)
 
-    def sample_ended(self, sample_uuid: str, error: str | None, time_ns: int) -> None:
+    def sample_ended(
+        self,
+        sample_uuid: str,
+        error: str | None,
+        time_ns: int,
+        *,
+        telemetry_complete: bool | None = None,
+    ) -> None:
         """End the sample run's trace.
 
         Args:
             sample_uuid: UUID of the sample run.
             error: The sample's error message, if it failed.
             time_ns: End time, in nanoseconds since the epoch.
+            telemetry_complete: With a live correlator, whether its process
+                telemetry for the sample has no gaps; set on the root span as
+                `inspect.telemetry.complete`.
         """
         sample = self._samples.pop(sample_uuid, None)
         if sample is None:
             return
         self._end_open_spans(sample, time_ns)
+        if telemetry_complete is not None:
+            sample.root.set_attribute(TELEMETRY_COMPLETE_ATTRIBUTE, telemetry_complete)
         if error is not None:
             sample.root.set_status(Status(StatusCode.ERROR, error))
         sample.root.end(time_ns)
