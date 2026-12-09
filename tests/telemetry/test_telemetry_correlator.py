@@ -6,6 +6,7 @@ from typing import NamedTuple
 import pytest
 
 from inspect_ai._telemetry._registrations import ExecFinished, ExecRegistration
+from inspect_ai._telemetry.correlator.__main__ import main
 from inspect_ai._telemetry.correlator._attribute import (
     ProcessAttribution,
     accept_roots,
@@ -527,3 +528,104 @@ def test_a_record_is_added_for_each_exec_without_a_root() -> None:
             "fb3de315c9293ccc8920928f702d20ea704cf730a66e8ead8c3a8d3bee4b1d92"
         ),
     }
+
+
+def test_offline_command_writes_records_and_a_summary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "enriched.jsonl"
+    scenario = FIXTURES / "scenarios/forge"
+    main(
+        [
+            "offline",
+            "--tetragon",
+            str(scenario / "tetragon.jsonl"),
+            "--registrations",
+            str(scenario / "registrations.jsonl"),
+            "--output",
+            str(output),
+        ]
+    )
+    records = [json.loads(line) for line in output.read_text().splitlines()]
+    assert len(records) == 40
+    assert sum(r["inspect.attribution"] == "forged_marker" for r in records) == 2
+
+    summary = capsys.readouterr().err.splitlines()
+    assert summary[0].split() == ["attribution", "exec", "exit", "kprobe", "total"]
+    assert summary[4].split() == ["forged_marker", "1", "1", "0", "2"]
+    assert summary[6].split() == ["total", "21", "18", "1", "40"]
+    assert (
+        "Execs: 3 registered, 3 roots accepted (3 by PID, 0 by rules 6.6), 0"
+        in (summary[8])
+    )
+    assert "CLONE_PARENT attempts: 1" in summary
+    assert "Clock offset, Tetragon minus registrations: 6.7 to 25.1 ms" in summary
+
+
+def test_offline_command_reads_labels_for_cli_registrations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fixture = load("hello")
+    registrations = tmp_path / "registrations.jsonl"
+    registrations.write_text(
+        "".join(
+            r.model_dump_json() + "\n"
+            for r in without_pids(fixture.records, containers=True)
+        )
+    )
+    labels = tmp_path / "labels.json"
+    labels.write_text(
+        json.dumps(
+            [
+                {
+                    "Id": "fb3de315c9293ccc8920928f702d20ea704cf730a66e8ead8c3a8d3bee4b1d92",
+                    "Config": {
+                        "Labels": {
+                            "com.docker.compose.project": "inspect-hello-ivf9qkes56ht6kg5n",
+                            "com.docker.compose.service": "default",
+                            "inspect.sample_uuid": "NBhRWuFmAdp2pwS8Lw3Lvh",
+                        }
+                    },
+                }
+            ]
+        )
+    )
+    main(
+        [
+            "offline",
+            "--tetragon",
+            str(FIXTURES / "scenarios/hello/tetragon.jsonl"),
+            "--registrations",
+            str(registrations),
+            "--labels",
+            str(labels),
+            "--clock-offset",
+            "0.08",
+            "--clock-tolerance",
+            "0.02",
+        ]
+    )
+    captured = capsys.readouterr()
+    records = [json.loads(line) for line in captured.out.splitlines()]
+    assert sum(r["inspect.attribution"] == "root" for r in records) == 4
+    assert "(0 by PID, 2 by rules 6.6), 0 without a root" in captured.err
+    assert "Clock offset" not in captured.err
+
+
+def test_offline_command_reports_invalid_registrations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    registrations = tmp_path / "registrations.jsonl"
+    registrations.write_text('{"type": "other"}\n')
+    with pytest.raises(SystemExit) as exit:
+        main(
+            [
+                "offline",
+                "--tetragon",
+                str(FIXTURES / "scenarios/hello/tetragon.jsonl"),
+                "--registrations",
+                str(registrations),
+            ]
+        )
+    assert exit.value.code == 2
+    assert "line 1: unknown record type 'other'" in capsys.readouterr().err
