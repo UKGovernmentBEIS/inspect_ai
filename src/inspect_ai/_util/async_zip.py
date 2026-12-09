@@ -15,7 +15,11 @@ from typing_extensions import Self
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 
-from .compression import DecompressedSizeError, decompress_bytes
+from .compression import (
+    BoundedDecompressor,
+    DecompressedSizeError,
+    decompress_bytes,
+)
 from .compression_transcoding import CompressedToUncompressedStream
 from .zip_common import ZipCompressionMethod, ZipEntry
 
@@ -528,8 +532,13 @@ class AsyncZipReader:
             if isinstance(member, ZipEntry)
             else await self.get_member_entry(member)
         )
-        if max_size is not None and entry.uncompressed_size > max_size:
-            raise DecompressedSizeError(max_size)
+        if max_size is not None:
+            if entry.uncompressed_size > max_size:
+                raise DecompressedSizeError(max_size)
+            data = await self._read_member_bounded(entry, max_size)
+            if self._verify_crc:
+                _check_crc(self._filename, entry, zlib.crc32(data))
+            return data
 
         # Estimate variable header size from central directory filename
         # plus generous padding for the extra field
@@ -560,10 +569,55 @@ class AsyncZipReader:
                 abs_data_start + entry.compressed_size,
             )
 
-        data = decompress_bytes(compressed_data, entry.compression_method, max_size)
+        data = decompress_bytes(compressed_data, entry.compression_method)
         if self._verify_crc:
             _check_crc(self._filename, entry, zlib.crc32(data))
         return data
+
+    async def _read_member_bounded(self, entry: ZipEntry, max_size: int) -> bytes:
+        """Read a member, holding no more than a chunk of its compressed data.
+
+        The compressed size comes from the archive, so the data is read in
+        requests of at most `chunk_size` bytes and decompressed as it arrives.
+        Reading stops once the output passes `max_size`. A member that fits in
+        one chunk (as headers do) is still read in a single request.
+        """
+        decompressor = BoundedDecompressor(entry.compression_method, max_size)
+
+        # local header, with padding for its file name and extra field, and
+        # the first chunk of data
+        padding = len(entry.filename.encode("utf-8")) + 256
+        remaining = entry.compressed_size
+        read_start = entry.local_header_offset
+        buf = await self._filesystem.read_file_bytes_fully(
+            self._filename,
+            read_start,
+            read_start + 30 + padding + min(remaining, self._chunk_size),
+        )
+        _, _, _, _, _, _, _, _, _, name_len, extra_len = struct.unpack_from(
+            "<4sHHHHHIIIHH", buf
+        )
+        data_start = 30 + name_len + extra_len
+        position = read_start + data_start
+        # (an extra field longer than the padding leaves no data in `buf`)
+        chunk = buf[data_start : data_start + remaining]
+        del buf
+
+        while True:
+            decompressor.write(chunk)
+            position += len(chunk)
+            remaining -= len(chunk)
+            if remaining <= 0:
+                break
+            chunk = await self._filesystem.read_file_bytes_fully(
+                self._filename,
+                position,
+                position + min(remaining, self._chunk_size),
+            )
+            if not chunk:
+                # the file ends before the member does
+                break
+        return decompressor.finish()
 
     async def _get_member_range_and_method(
         self, member: str | ZipEntry

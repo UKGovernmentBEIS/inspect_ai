@@ -11,11 +11,13 @@ import zlib
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 import pytest
 import zstandard
 
+from inspect_ai._util.async_zip import AsyncZipReader
+from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.compression import DecompressedSizeError, decompress_bytes
 from inspect_ai._util.zip_common import ZipCompressionMethod
 from inspect_ai._util.zipfile import read_zip_member_bounded, zipfile_compress_kwargs
@@ -315,3 +317,120 @@ def test_multi_frame_zstd_is_read_whole_within_the_limit() -> None:
     assert data == b"A" * MIB + b"B" * MIB
     with pytest.raises(DecompressedSizeError):
         decompress_bytes(frames, ZipCompressionMethod.ZSTD, max_size=2 * MIB - 1)
+
+
+class _RecordingFilesystem(AsyncFilesystem):
+    """Records the size of each byte range read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.read_sizes: list[int] = []
+
+    async def read_file_bytes_fully(
+        self,
+        filename: str,
+        start: int,
+        end: int | None,
+        *,
+        if_match: str | None = None,
+    ) -> bytes:
+        assert end is not None
+        self.read_sizes.append(end - start)
+        return await super().read_file_bytes_fully(
+            filename, start, end, if_match=if_match
+        )
+
+
+def _zip_kwargs(compression: Any) -> dict[str, Any]:
+    return _ZSTD_MEMBER if compression == "zstd" else {"compress_type": compression}
+
+
+@pytest.mark.parametrize("compression", [ZIP_STORED, ZIP_DEFLATED, "zstd"])
+@pytest.mark.parametrize("long_extra_field", [False, True])
+async def test_async_bounded_read_takes_the_compressed_data_in_chunks(
+    tmp_path: Path, compression: Any, long_extra_field: bool
+) -> None:
+    # a 16 MiB member that barely compresses, so its compressed data is large
+    data = b'{"padding":"' + os.urandom(8 * MIB).hex().encode() + b'"}'
+    path = tmp_path / "members.zip"
+    with ZipFile(path, "w") as zip:
+        info = ZipInfo("header.json")
+        info.compress_type = _zip_kwargs(compression)["compress_type"]
+        if long_extra_field:
+            # longer than the padding the first read allows for a local header
+            info.extra = struct.pack("<HH", 0xCAFE, 1000) + b"\0" * 1000
+        zip.writestr(info, data)
+
+    fs = _RecordingFilesystem()
+    async with fs:
+        reader = AsyncZipReader(fs, str(path), verify_crc=True)
+        entry = await reader.get_member_entry("header.json")
+        assert entry.compressed_size > 4 * MIB
+
+        fs.read_sizes.clear()
+        assert await reader.read_member_fully(entry, 32 * MIB) == data
+        assert max(fs.read_sizes) < 2 * MIB
+
+        # a declared size over the limit is refused without reading the member
+        fs.read_sizes.clear()
+        with pytest.raises(DecompressedSizeError):
+            await reader.read_member_fully(entry, len(data) - 1)
+        assert fs.read_sizes == []
+
+    # when the archive understates the size, reading stops once the output
+    # passes the limit
+    with ZipFile(path) as zip:
+        compress_size = zip.getinfo("header.json").compress_size
+    _declare(path, "header.json", zlib.crc32(b"{}"), compress_size, 2)
+    fs = _RecordingFilesystem()
+    async with fs:
+        reader = AsyncZipReader(fs, str(path))
+        entry = await reader.get_member_entry("header.json")
+        assert entry.uncompressed_size == 2
+        fs.read_sizes.clear()
+        with pytest.raises(DecompressedSizeError):
+            await reader.read_member_fully(entry, 2 * MIB)
+        assert max(fs.read_sizes) < 2 * MIB
+        assert sum(fs.read_sizes) < 6 * MIB
+
+
+async def test_async_bounded_read_of_a_small_member_is_one_request(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "members.zip"
+    with ZipFile(path, "w", **zipfile_compress_kwargs) as zip:
+        zip.writestr("header.json", b'{"a": 1}')
+
+    fs = _RecordingFilesystem()
+    async with fs:
+        reader = AsyncZipReader(fs, str(path))
+        entry = await reader.get_member_entry("header.json")
+        fs.read_sizes.clear()
+        assert await reader.read_member_fully(entry, MIB) == b'{"a": 1}'
+        assert len(fs.read_sizes) == 1
+
+
+@pytest.mark.parametrize("member", _HEADER_MEMBERS)
+def test_path_read_of_a_header_declaring_huge_compressed_data_reads_in_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: str
+) -> None:
+    # the header's declared compressed data runs over 24 MiB of other members
+    monkeypatch.setenv(MAX_HEADER_SIZE_ENV, str(MIB))
+    log_file = tmp_path / "overstated.eval"
+    data = b"{}"
+    with ZipFile(log_file, "w", compression=ZIP_STORED) as zip:
+        if member.startswith("_journal/config_updates"):
+            zip.writestr("_journal/start.json", _START_JSON)
+        zip.writestr(member, data, **_ZSTD_MEMBER)
+        zip.writestr("samples/big.json", os.urandom(24 * MIB))
+    _declare(log_file, member, zlib.crc32(data), 20 * MIB, len(data))
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(Exception):
+            read_eval_log(str(log_file), header_only=True)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 8 * MIB

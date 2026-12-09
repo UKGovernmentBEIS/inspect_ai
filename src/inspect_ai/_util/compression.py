@@ -341,41 +341,61 @@ def decompress_stream(
 
     Raises:
         DecompressedSizeError: The decompressed data is larger than `max_size`.
+        zlib.error: A deflate stream is incomplete, or bytes follow its end.
+        zstandard.ZstdError: A zstd frame is incomplete.
     """
-    chunks: list[bytes] = []
-    remaining = max_size + 1
+    decompressor = BoundedDecompressor(method, max_size)
+    while chunk := source.read(_STREAM_READ_SIZE):
+        decompressor.write(chunk)
+    return decompressor.finish()
 
-    def add(chunk: bytes) -> None:
-        nonlocal remaining
-        chunks.append(chunk)
-        remaining -= len(chunk)
-        if remaining <= 0:
-            raise DecompressedSizeError(max_size)
 
-    if method == ZipCompressionMethod.STORED:
-        while chunk := source.read(_STREAM_READ_SIZE):
-            add(chunk)
-    elif method == ZipCompressionMethod.DEFLATE:
-        inflater = zlib.decompressobj(-15)
-        while not inflater.eof and (pending := source.read(_STREAM_READ_SIZE)):
-            while pending and not inflater.eof:
-                add(inflater.decompress(pending, remaining))
-                pending = inflater.unconsumed_tail
-        if not inflater.eof:
-            # as zlib.decompress() raises for a stream with no final block
-            raise zlib.error("Error -5 while decompressing data: incomplete stream")
-    elif method == ZipCompressionMethod.ZSTD:
-        # across frames: members over 200 MiB are written as several frames
-        reader = zstandard.ZstdDecompressor().stream_reader(
-            cast(IO[bytes], source),
-            read_size=_STREAM_READ_SIZE,
-            read_across_frames=True,
-        )
-        while chunk := reader.read(min(remaining, _STREAM_READ_SIZE)):
-            add(chunk)
-    else:
-        raise NotImplementedError(f"Unsupported compression method: {method}")
-    return b"".join(chunks)
+class _BoundedOutput:
+    """Collects decompressed pieces, refusing more than `max_size` bytes."""
+
+    def __init__(self, max_size: int) -> None:
+        self.pieces: list[bytes] = []
+        self._max_size = max_size
+        self._size = 0
+
+    def add(self, piece: bytes) -> None:
+        self._size += len(piece)
+        if self._size > self._max_size:
+            raise DecompressedSizeError(self._max_size)
+        self.pieces.append(piece)
+
+
+class BoundedDecompressor:
+    """Decompress a ZIP member's data, pushed in chunks, to a limited size.
+
+    The output is produced in pieces of at most 1 MiB and decompression stops
+    as soon as it passes `max_size`, so a caller that pushes the compressed
+    data in chunks holds neither it nor an oversized result whole.
+    """
+
+    def __init__(self, method: ZipCompressionMethod, max_size: int) -> None:
+        # the output is a separate object, as a sink must not refer back to
+        # its PieceDecompressor
+        self._output = _BoundedOutput(max_size)
+        self._decompressor = PieceDecompressor(method, self._output.add)
+
+    def write(self, data: bytes) -> None:
+        """Decompress the next chunk of the member's data.
+
+        Raises:
+            DecompressedSizeError: The output is larger than the limit.
+        """
+        self._decompressor.write(data)
+
+    def finish(self) -> bytes:
+        """The decompressed data, once all of the member's data is written.
+
+        Raises:
+            zlib.error: A deflate stream ended before its final block.
+            zstandard.ZstdError: A zstd frame ended before its last block.
+        """
+        self._decompressor.finish()
+        return b"".join(self._output.pieces)
 
 
 class Compressor(Protocol):
