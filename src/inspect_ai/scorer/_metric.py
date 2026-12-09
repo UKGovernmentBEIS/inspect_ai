@@ -460,19 +460,31 @@ def value_to_float(
         elif isinstance(value, int | float | bool):
             return float(value)
         elif isinstance(value, str):
-            value = value.lower()
-            if value in ["yes", "true"]:
-                return 1.0
-            elif value in ["no", "false"]:
-                return 0.0
-            elif is_finite_number(value):
-                return float(value)
+            string_value = string_to_float(value)
+            if string_value is not None:
+                return string_value
 
         # couldn't extract a value
         logger.warning(f"Unable to convert value to float: {value}")
         return 0.0
 
     return to_float
+
+
+def string_to_float(value: str) -> float | None:
+    """Convert "yes"/"no"/"true"/"false" (any case) or a numeric string.
+
+    The string conversions of `value_to_float()`, apart from its correct,
+    incorrect, partial and noanswer values. Returns `None` for any other string.
+    """
+    value = value.lower()
+    if value in ["yes", "true"]:
+        return 1.0
+    elif value in ["no", "false"]:
+        return 0.0
+    elif is_finite_number(value):
+        return float(value)
+    return None
 
 
 @runtime_checkable

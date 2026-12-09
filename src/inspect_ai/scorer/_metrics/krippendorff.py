@@ -3,8 +3,6 @@ from collections.abc import Callable
 from logging import getLogger
 from typing import Literal
 
-from inspect_ai._util.text import is_finite_number
-
 from .._metric import (
     CORRECT,
     INCORRECT,
@@ -14,6 +12,7 @@ from .._metric import (
     SampleScore,
     ValueToFloat,
     metric,
+    string_to_float,
     value_to_float,
 )
 
@@ -55,6 +54,10 @@ def krippendorff_alpha(
           `"nominal"` (default) treats ratings as unordered categories
           (any difference is a full disagreement). Use for
           correct/incorrect labels and unordered category IDs.
+          Labels are compared exactly as the judges return them, so
+          `"Yes"` and `"yes"`, or `1` and `"1"`, are different
+          categories (numbers and booleans that compare equal, such as
+          `1`, `1.0` and `True`, are the same category).
           `"ordinal"` treats ratings as ordered categories whose gaps
           are not assumed equal; δ² is weighted by the marginal
           frequency of intermediate ranks (Krippendorff 2007). Use for
@@ -68,8 +71,9 @@ def krippendorff_alpha(
           to 1/0/0.5/0). Numeric ratings need no coercion. Without
           `to_float`, numeric strings and the strings `value_to_float()`
           recognizes ("C", "I", "P", "N", "yes", "no", "true", "false")
-          are coerced with `value_to_float()`, and any other non-numeric
-          rating raises. Ignored for `"nominal"`.
+          are coerced with `value_to_float()`, so "N" (no answer) is 0
+          like "I", and any other non-numeric rating (including
+          lowercase "c" or "i") raises. Ignored for `"nominal"`.
 
     Returns:
        Krippendorff's α as a float, or `nan` when there are no usable
@@ -87,6 +91,7 @@ def krippendorff_alpha(
         if not units:
             return float("nan")
         _maybe_warn_nominal_on_numeric(level, units)
+        _maybe_warn_nominal_on_mixed_types(level, units)
         prepared, disagreement = _prepare(level, units)
         return _alpha(prepared, disagreement)
 
@@ -137,8 +142,10 @@ def _coerce_numeric(
         return float(value)
     if to_float is not None:
         return to_float(value)  # type: ignore[arg-type]
-    if isinstance(value, str) and _is_known_label(value):
-        return _default_to_float(value)
+    if isinstance(value, str):
+        known = _known_label_to_float(value)
+        if known is not None:
+            return known
     raise ValueError(
         f"krippendorff_alpha(level={level!r}): non-numeric rating {value!r} "
         "requires a `to_float` mapping to establish ordering. Pre-encode your "
@@ -149,17 +156,15 @@ def _coerce_numeric(
 _default_to_float = value_to_float()
 
 
-def _is_known_label(value: str) -> bool:
-    """Whether `value_to_float()` maps the string without falling back to 0.
+def _known_label_to_float(value: str) -> float | None:
+    """`value_to_float()` of the string, or `None` where it would fall back to 0.
 
     Before the metric read unreduced scores, epoch reduction applied
     `value_to_float()` to every rating, so these strings already had an order.
     """
-    return (
-        value in (CORRECT, INCORRECT, PARTIAL, NOANSWER)
-        or value.lower() in ("yes", "no", "true", "false")
-        or is_finite_number(value)
-    )
+    if value in (CORRECT, INCORRECT, PARTIAL, NOANSWER):
+        return _default_to_float(value)
+    return string_to_float(value)
 
 
 def _prepare(
@@ -240,4 +245,24 @@ def _maybe_warn_nominal_on_numeric(
             "distinct values; consider level='ordinal' (for ranked categories) "
             "or level='interval' (for true numeric distances).",
             len(distinct),
+        )
+
+
+def _maybe_warn_nominal_on_mixed_types(
+    level: KrippendorffLevel, units: list[list[object]]
+) -> None:
+    """Warn when a unit mixes string and non-string labels, e.g. `1` and `"1"`."""
+    if level != "nominal":
+        return
+    mixed = sum(
+        1
+        for u in units
+        if any(isinstance(v, str) for v in u) and not all(isinstance(v, str) for v in u)
+    )
+    if mixed:
+        logger.warning(
+            "krippendorff_alpha: %d sample(s) mix string and non-string ratings; "
+            "nominal compares labels exactly, so e.g. 1 and '1' are different "
+            "categories.",
+            mixed,
         )
