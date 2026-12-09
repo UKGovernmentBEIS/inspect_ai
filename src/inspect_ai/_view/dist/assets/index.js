@@ -86005,12 +86005,15 @@ function eventToNode(event) {
 		root: wrapUtilityRequestsIn(timeline.root)
 	};
 }
-var utilityRequestWrappers = /* @__PURE__ */ new WeakSet();
 /**
 * The call a wrapUtilityRequests wrapper holds, so a timeline rebuilt from
-* shown content (spliceToTimeline) sees the events the builder saw.
+* shown content (spliceToTimeline) sees the events the builder saw. The
+* wrapper is known by its shape, which copies of the span keep: its id is
+* made from its one call, which was recorded in another span.
 */ function unwrapUtilityRequest(item) {
-	return item.type === "span" && utilityRequestWrappers.has(item) ? item.content : [item];
+	if (item.type !== "span" || !item.utility || item.content.length !== 1) return [item];
+	const [wrapped] = item.content;
+	return wrapped?.type === "event" && wrapped.event.event === "model" && wrapped.event.origin === "utility" && wrapped.event.uuid != null && wrapped.event.span_id !== item.id && item.id === `utility-origin-${wrapped.event.uuid}` ? [wrapped] : [item];
 }
 function wrapUtilityRequestsIn(span) {
 	if (span.utility) return span;
@@ -86023,9 +86026,7 @@ function wrapUtilityRequestsIn(span) {
 	const content = span.content.map((item, index) => {
 		if (item.type === "span") return wrapUtilityRequestsIn(item);
 		if (!hides(item) || index === kept) return item;
-		const wrapper = createTimelineSpan(`utility-origin-${item.event.uuid ?? `${span.id}-${index}`}`, "utility", "agent", [item], true);
-		utilityRequestWrappers.add(wrapper);
-		return wrapper;
+		return createTimelineSpan(`utility-origin-${item.event.uuid ?? `${span.id}-${index}`}`, "utility", "agent", [item], true);
 	});
 	return new TimelineSpan({
 		id: span.id,
