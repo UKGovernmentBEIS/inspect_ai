@@ -2097,24 +2097,29 @@ async def test_grpc_player_refuses_a_grpc_without_its_call_task(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A gRPC release that renames the call task fails the player, not a later test."""
-    monkeypatch.setattr(grpc_player_module, "_RPC_COROUTINE", "renamed")
-    async with GrpcPlayer(WIRES["xai-grpc"], [Delivery(GROK_OK)]) as player:
-        await _grpc_call(player.base_url, "/xai_api.Chat/GetCompletionChunk", True)
+    async with GrpcPlayer(WIRES["xai-grpc"], []) as player:
+        # only the call sees the rename: exit still waits for the call task
+        with monkeypatch.context() as renamed:
+            renamed.setattr(grpc_player_module, "_RPC_COROUTINE", "renamed")
+            await _grpc_call(player.base_url, "/xai_api.Chat/GetCompletion", False)
     with pytest.raises(PlayerError, match="cannot wait for the call"):
         player.check()
 
 
 @skip_if_trio
+@pytest.mark.parametrize("outcome", ["cancelled-fails", "cancelled-sent", "fails"])
 async def test_grpc_player_handler_cancelled_mid_send_waits_for_the_send(
-    monkeypatch: pytest.MonkeyPatch,
+    outcome: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A handler that gRPC cancels while it sends ends only after the send.
 
     gRPC cancels the handler when the client goes away. A send the handler
     stops waiting for still completes later, in the event loop it was started
-    in, which may have closed by then. The send then fails on the gone call,
-    and the handler raises the cancellation, not that failure.
+    in, which may have closed by then. Once cancelled, the handler raises the
+    cancellation whatever the send's outcome; a send that fails without a
+    cancel is the player's own failure.
     """
+    cancel = outcome != "fails"
     sending = asyncio.Event()
     release = asyncio.Event()
 
@@ -2122,7 +2127,8 @@ async def test_grpc_player_handler_cancelled_mid_send_waits_for_the_send(
         async def write(self, message: bytes) -> None:
             sending.set()
             await release.wait()
-            raise EXECUTE_BATCH_ERROR("Failed send_message")
+            if outcome != "cancelled-sent":
+                raise EXECUTE_BATCH_ERROR("Failed send_message")
 
     async def serve(
         player: GrpcPlayer, method: str, context: Any, write: Any
@@ -2131,9 +2137,45 @@ async def test_grpc_player_handler_cancelled_mid_send_waits_for_the_send(
         return None
 
     monkeypatch.setattr(GrpcPlayer, "serve", serve)
+    player = GrpcPlayer(WIRES["xai-grpc"], [])
     details: Any = SimpleNamespace(method="/xai_api.Chat/GetCompletionChunk")
-    handler: Any = _Handler(GrpcPlayer(WIRES["xai-grpc"], [])).service(details)
+    handler: Any = _Handler(player).service(details)
     task = asyncio.create_task(handler.unary_stream(b"", _Context()))
+    await sending.wait()
+    if cancel:
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=0.5)
+        assert not done
+    release.set()
+    with pytest.raises(asyncio.CancelledError if cancel else EXECUTE_BATCH_ERROR):
+        await task
+    failed = [error for error in player.errors if "the player failed" in error]
+    assert len(failed) == (0 if cancel else 1)
+
+
+@skip_if_trio
+@pytest.mark.parametrize("delivery", ["ok", "empty"])
+async def test_grpc_player_handler_cancelled_mid_metadata_waits_for_the_send(
+    delivery: str,
+) -> None:
+    """The player's own metadata send also ends before a cancelled handler does."""
+    sending = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Context:
+        async def send_initial_metadata(self, metadata: Any) -> None:
+            sending.set()
+            await release.wait()
+
+    if delivery == "ok":
+        served, method = Delivery(GROK_OK), "/xai_api.Chat/GetCompletion"
+    else:
+        served = Delivery(GROK_STREAM, fault="empty")
+        method = "/xai_api.Chat/GetCompletionChunk"
+    details: Any = SimpleNamespace(method=method)
+    handler: Any = _Handler(GrpcPlayer(WIRES["xai-grpc"], [served])).service(details)
+    call = handler.unary_unary if delivery == "ok" else handler.unary_stream
+    task = asyncio.create_task(call(b"", _Context()))
     await sending.wait()
     task.cancel()
     done, _ = await asyncio.wait({task}, timeout=0.5)
