@@ -1,0 +1,21 @@
+{
+  "wire": "bedrock-converse",
+  "case": "bad_request",
+  "mode": "both",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-04",
+    "url": "https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html#API_runtime_Converse_Errors",
+    "evidence": "Converse and ConverseStream 'Errors': ValidationException, HTTP status 400; the message is the documented description. The error type is in the x-amzn-errortype header and the body is a JSON object with its message, as the restJson1 protocol serializes an error (https://smithy.io/2.0/aws/protocols/aws-restjson1-protocol.html#operation-error-serialization). A status error is sent before any response body, in either mode."
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "x-amzn-errortype": "ValidationException"
+    },
+    "body": {
+      "message": "The input fails to satisfy the constraints specified by Amazon Bedrock."
+    }
+  }
+}

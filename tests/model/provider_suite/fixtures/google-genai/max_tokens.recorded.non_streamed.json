@@ -1,0 +1,48 @@
+{
+  "wire": "google-genai",
+  "case": "max_tokens",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-04",
+    "model": "gemini-3.8-flash",
+    "sdk_version": "google-genai 3.6.1"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json; charset=UTF-8"
+    },
+    "body": {
+      "candidates": [
+        {
+          "content": {
+            "parts": [
+              {
+                "text": "1 2 3 ",
+                "thoughtSignature": "Eq0BCqoBAVjVB3vBR/cOoDcBau3mRalAc83xel5U/mSBwEogZ0d06ceRRHI/3+pXDvsZa8PFO2zTbdDBHZB1XE2oqAra2b/4QCaETcdjToW3I1f5dGw+3XAJutQzI6jwRiHjC2chhDdCZzMPAMDSN3WYbvbY9hOTRC5FsFUiraWLQKdqZt0uJsPPLmtA1StX1VB/u0BCiD2xueJvq5frvOeAb+jZNSdcPo7fF1B259o="
+              }
+            ],
+            "role": "model"
+          },
+          "finishReason": "MAX_TOKENS",
+          "index": 0
+        }
+      ],
+      "usageMetadata": {
+        "promptTokenCount": 14,
+        "candidatesTokenCount": 6,
+        "totalTokenCount": 20,
+        "promptTokensDetails": [
+          {
+            "modality": "TEXT",
+            "tokenCount": 14
+          }
+        ],
+        "serviceTier": "standard"
+      },
+      "modelVersion": "gemini-3.8-flash",
+      "responseId": "gyYTa6ymO6qHiLMP4OLl8A4"
+    }
+  }
+}

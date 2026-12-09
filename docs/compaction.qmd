@@ -103,6 +103,8 @@ react(
 
 Note that `CompactionNative` will raise `NotImplementedError` if the model provider doesn't support native compaction. Use `CompactionAuto` for automatic fallback to summary-based compaction.
 
+Each native compaction request is logged as a `ModelEvent` with `origin="compaction"`, as the summary request of summary compaction is (inside a scorer, approver or other region whose origin is fixed, the event keeps that region's origin). The event records the request's token usage, so the sample's model events account for all of its model usage, and its `call` holds the raw request and the provider's response or error. The event's output has usage but no message, since what the provider returns is not an assistant turn. A response that compacted nothing, such as an Anthropic compaction that did not trigger or an OpenAI response without a compaction item, is logged as a failed attempt and its usage still counts. See [Compaction Events](#compaction-events) for finding a compaction's model events.
+
 Here are all options available for `CompactionNative`:
 
 | Parameter | Default | Description |
@@ -155,6 +157,8 @@ You can provide custom `instructions` or even completely override the `prompt` t
 ## Edit Compaction
 
 Edit compaction reduces context size by removing content from the message history while preserving the overall structure. It works in phases: first clearing extended thinking blocks from older turns, then removing tool call results (and optionally the tool calls themselves) from older interactions. When compaction triggers multiple times, it continues clearing older content on each cycle.
+
+Edit compaction changes earlier messages in place. Some models bind replayed reasoning to the conversation that came before it: OpenAI GPT-6.2 and later, and on the Anthropic API, Claude Fable 5.1 and later and Claude Opus, Sonnet, and Haiku 5.5 and later. For these models the provider drops reasoning that follows edited content, including the recent reasoning that `keep_thinking_turns` keeps, so the model may have to redo it. Inspect logs a warning when this happens. Summary compaction doesn't have this problem, because it replaces older reasoning along with the messages it summarizes. Neither does OpenAI's native compaction: OpenAI keeps the reasoning that follows it.
 
 For example, here we add edit compaction to a `react()` agent (all parameters to `CompactionEdit` reflect the built-in defaults):
 
@@ -218,6 +222,23 @@ Here are all options available for `CompactionTrim`:
 
 : {tbl-colwidths=\[15,12,73\]}
 
+
+## Compaction Events
+
+Each compaction is logged as a `CompactionEvent` with the token counts before and after it. When the compaction made model calls, `metadata["model_events"]` lists the `uuid` of each call's `ModelEvent`: every native compaction attempt, including failed ones, and the summary generation (for example, both when `CompactionAuto` falls back to summary). Edit and trim compaction make no model calls, so their events have no `model_events`. This finds the request, response and usage of each call, for example to see why native compaction failed:
+
+``` python
+from inspect_ai.event import CompactionEvent, ModelEvent
+
+model_events = {e.uuid: e for e in sample.events if isinstance(e, ModelEvent)}
+for event in sample.events:
+    if isinstance(event, CompactionEvent) and event.metadata:
+        for uuid in event.metadata.get("model_events", []):
+            model_event = model_events[uuid]
+            print(model_event.error, model_event.call)
+```
+
+A compaction that fails, with no fallback that succeeds, is also logged as a `CompactionEvent`. Its `metadata["error"]` holds the error message and it has no `tokens_after`. The conversation is left as it was and the error propagates as before. Code that treats each `CompactionEvent` as a boundary in the conversation should skip events whose metadata has an `error`. A compaction that is cancelled (for example, when the sample is cancelled or reaches a time limit) logs no `CompactionEvent`; the cancelled request's `ModelEvent` records the cancellation.
 
 ## Memory Tool {#memory-tool}
 

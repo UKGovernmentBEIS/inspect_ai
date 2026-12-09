@@ -7,13 +7,17 @@ Docker container to verify the full host-to-container path.
 
 import asyncio
 import contextlib
+import itertools
 import json
+import logging
+import time
 import warnings
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, Literal
 from unittest.mock import AsyncMock, patch
 
 import anyio
+import anyio.lowlevel
 import pytest
 import tenacity
 from tenacity.wait import wait_none
@@ -24,18 +28,20 @@ from inspect_ai.tool._sandbox_tools_utils.sandbox import (
     SandboxInjectionError,
     _inject_container_tools_code,
 )
+from inspect_ai.util._sandbox._framework_operation import framework_sandbox_operation
 from inspect_ai.util._sandbox.context import (
     sandbox_default_context_var,
     sandbox_environments_context_var,
 )
 from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
-from inspect_ai.util._sandbox.environment import SandboxDefaultUser
-from inspect_ai.util._sandbox.events import (
-    SandboxEnvironmentProxy,
+from inspect_ai.util._sandbox.environment import (
+    SandboxDefaultUser,
     SandboxTimeoutError,
 )
+from inspect_ai.util._sandbox.events import SandboxEnvironmentProxy
 from inspect_ai.util._sandbox.exec_remote import (
     ExecCompleted,
+    ExecOutput,
     ExecRemoteAwaitableOptions,
     ExecRemoteCommonOptions,
     ExecRemoteProcess,
@@ -63,38 +69,45 @@ def _start_response(pid: int = 42) -> str:
     return _rpc({"pid": pid})
 
 
+_chunk_seqs = itertools.count(1)
+
+
+def _chunks(stdout: str, stderr: str, seq: int | None) -> list[dict[str, Any]]:
+    """One output chunk, or none when there is no output.
+
+    Without an explicit `seq`, the chunk takes the next number of a counter
+    shared by every response, so responses built in reply order carry
+    increasing seqs.
+    """
+    if not (stdout or stderr):
+        return []
+    seq = next(_chunk_seqs) + 1000 if seq is None else seq
+    return [{"seq": seq, "stdout": stdout, "stderr": stderr}]
+
+
 def _poll_response(
     state: str = "completed",
     exit_code: int | None = 0,
     stdout: str = "",
     stderr: str = "",
-    seq: int = 0,
+    seq: int | None = None,
 ) -> str:
     """Create a JSON-RPC poll response."""
     return _rpc(
         {
             "state": state,
             "exit_code": exit_code,
-            "seq": seq,
-            "stdout": stdout,
-            "stderr": stderr,
+            "chunks": _chunks(stdout, stderr, seq),
         }
     )
 
 
-def _kill_response(stdout: str = "", stderr: str = "", seq: int = 0) -> str:
-    """Create a JSON-RPC kill response."""
-    return _rpc({"seq": seq, "stdout": stdout, "stderr": stderr})
+def _output_response(stdout: str = "", stderr: str = "", seq: int | None = None) -> str:
+    """Create a JSON-RPC kill, write_stdin or close_stdin response."""
+    return _rpc({"chunks": _chunks(stdout, stderr, seq)})
 
 
-def _write_stdin_response(stdout: str = "", stderr: str = "", seq: int = 0) -> str:
-    """Create a JSON-RPC write_stdin response."""
-    return _rpc({"seq": seq, "stdout": stdout, "stderr": stderr})
-
-
-def _close_stdin_response(stdout: str = "", stderr: str = "", seq: int = 0) -> str:
-    """Create a JSON-RPC close_stdin response."""
-    return _rpc({"seq": seq, "stdout": stdout, "stderr": stderr})
+_kill_response = _write_stdin_response = _close_stdin_response = _output_response
 
 
 @contextlib.contextmanager
@@ -352,6 +365,31 @@ class TestPollTimeoutRecovery:
         assert isinstance(raised.value, SandboxTimeoutError)
         assert 2 <= len(_polls(sandbox)) <= 10
 
+    @pytest.mark.parametrize(
+        "recovery", [None, 0.1], ids=["recovery_unset", "recovery_exhausted"]
+    )
+    async def test_awaitable_kills_the_process_when_a_poll_timeout_escapes(
+        self, recovery: float | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            exec_remote_module, "POLL_TIMEOUT_RECOVERY_WAIT_SECONDS", 0.05
+        )
+        sandbox = _make_scripted_sandbox(
+            [_start_response(42), SandboxTimeoutError("the pod is not answering.")]
+        )
+
+        with pytest.raises(SandboxTimeoutError, match="the pod is not answering"):
+            await exec_remote_awaitable(
+                sandbox,
+                ["cmd"],
+                5,
+                ExecRemoteAwaitableOptions(poll_timeout_recovery=recovery),
+            )
+
+        methods = [method for method, _ in sandbox.requests]
+        assert methods[-1] == "exec_remote_kill"
+        assert methods.count("exec_remote_kill") == 1
+
     async def test_cancellation_during_recovery_ends_it_and_kills_the_process(
         self,
     ) -> None:
@@ -435,48 +473,24 @@ class TestPollTimeoutRecovery:
             with pytest.raises(RuntimeError, match=r"^No job found with pid 42$"):
                 await proc._poll()
 
-    @pytest.mark.parametrize(
-        ("kill_during", "kill_reaches_sandbox", "raised", "match"),
-        [
-            ("pause", True, SandboxTimeoutError, "not answering"),
-            ("pause", False, SandboxTimeoutError, "not answering"),
-            # the server's own error: the caller killed the process
-            ("repoll", True, RuntimeError, r"^No job found with pid 42$"),
-            ("repoll", False, SandboxTimeoutError, "not answering"),
-            # the re-poll's own error, not the answer to a poll sent after the kill
-            ("backoff", True, RuntimeError, "exit code 137"),
-            ("backoff", False, RuntimeError, "exit code 137"),
-        ],
-        ids=[
-            "pause-kill_answered",
-            "pause-kill_timed_out",
-            "repoll-kill_answered",
-            "repoll-kill_timed_out",
-            "backoff-kill_answered",
-            "backoff-kill_timed_out",
-        ],
-    )
+    @pytest.mark.parametrize("kill_during", ["pause", "repoll", "backoff"])
     async def test_no_poll_is_issued_after_kill(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        kill_during: str,
-        kill_reaches_sandbox: bool,
-        raised: type[Exception],
-        match: str,
+        self, monkeypatch: pytest.MonkeyPatch, kill_during: str
     ) -> None:
-        """kill() during recovery stops it, even when the kill request itself timed out.
+        """kill() during recovery stops it.
 
         The kill comes during the pause before a re-poll, while a re-poll is in
-        flight, or during the backoff after a re-poll failed with a `RuntimeError`.
-        An in-flight re-poll then gets the server's `No job found` (the kill reached
-        the sandbox) or times out (it did not), and is not retried.
+        flight, or during the backoff after the first poll got an RPC error. A
+        poll after the kill (an in-flight re-poll, or the retry the backoff had
+        already scheduled) gets the server's `No job found` and is not retried.
+        Iteration yields the kill's output and ends.
         """
         monkeypatch.setattr(
             exec_remote_module, "POLL_TIMEOUT_RECOVERY_WAIT_SECONDS", 0.2
         )
-        first_poll_timed_out = anyio.Event()
+        first_poll_failed = anyio.Event()
         repoll_started = anyio.Event()
-        repoll_failed = anyio.Event()
+        backing_off = anyio.Event()
         kill_requested = anyio.Event()
         kill_returned = anyio.Event()
         polls = 0
@@ -493,20 +507,17 @@ class TestPollTimeoutRecovery:
                 return answer(_start_response(42))
             if method == "exec_remote_kill":
                 kill_requested.set()
-                if not kill_reaches_sandbox:
-                    raise SandboxTimeoutError("the pod is not answering.")
-                return answer(_kill_response())
+                return answer(_kill_response(stdout="bye"))
             polls += 1
             if polls == 1:
-                first_poll_timed_out.set()
+                first_poll_failed.set()
+                if kill_during == "backoff":
+                    return answer(_rpc_error("server busy"))
                 raise SandboxTimeoutError("the pod is not answering.")
             if polls == 2 and kill_during == "repoll":
                 repoll_started.set()
                 await kill_requested.wait()
-            if polls == 2 and kill_during == "backoff":
-                repoll_failed.set()
-                raise RuntimeError("command terminated with exit code 137")
-            if kill_requested.is_set() and kill_reaches_sandbox:
+            if kill_requested.is_set():
                 return answer(_rpc_error("No job found with pid 42"))
             raise SandboxTimeoutError("the pod is not answering.")
 
@@ -519,9 +530,9 @@ class TestPollTimeoutRecovery:
         )
 
         kill_after = {
-            "pause": first_poll_timed_out,
+            "pause": first_poll_failed,
             "repoll": repoll_started,
-            "backoff": repoll_failed,
+            "backoff": backing_off,
         }[kill_during]
 
         async def kill_at_the_chosen_moment() -> None:
@@ -530,13 +541,12 @@ class TestPollTimeoutRecovery:
             kill_returned.set()
 
         async def backoff_until_killed(seconds: float) -> None:
+            backing_off.set()
             await kill_returned.wait()
 
         def retry_backing_off_until_killed(**kwargs: Any) -> Any:
             return tenacity.retry(sleep=backoff_until_killed, **kwargs)
 
-        # The backoff between RuntimeError retries of a poll lasts until kill() has
-        # returned, so a kill always lands inside it and no retry waits ~30s.
         with patch(
             "inspect_ai.util._sandbox.exec_remote.retry",
             new=retry_backing_off_until_killed,
@@ -544,10 +554,19 @@ class TestPollTimeoutRecovery:
             with anyio.fail_after(10):
                 async with anyio.create_task_group() as tg:
                     tg.start_soon(kill_at_the_chosen_moment)
-                    with pytest.raises(raised, match=match):
-                        _ = [event async for event in proc]
+                    events = [event async for event in proc]
 
-        assert requests[-1] == "exec_remote_kill"
+        assert events == [ExecStdout(data="bye")]
+        if kill_during == "backoff":
+            # the retry was scheduled before the kill, so it is still sent
+            assert requests == [
+                "exec_remote_start",
+                "exec_remote_poll",
+                "exec_remote_kill",
+                "exec_remote_poll",
+            ]
+        else:
+            assert requests[-1] == "exec_remote_kill"
 
 
 class TestKill:
@@ -585,6 +604,23 @@ class TestKill:
 
         await proc.kill()
         assert sandbox.exec.call_count == call_count_before
+
+    async def test_kill_after_a_poll_reported_killed_is_noop(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A poll reports the job killed with no local kill(): kill() sends nothing."""
+        caplog.set_level(logging.WARNING, logger=exec_remote_module.__name__)
+        sandbox = _make_sandbox_mock(
+            [_start_response(), _poll_response(state="killed", exit_code=None)]
+        )
+
+        proc = await exec_remote_streaming(sandbox, ["cmd"], 5)
+        _ = [event async for event in proc]
+        call_count_before = sandbox.exec.call_count
+
+        await proc.kill()
+        assert sandbox.exec.call_count == call_count_before
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     async def test_kill_enqueues_remaining_output(self) -> None:
         sandbox = _make_sandbox_mock(
@@ -642,8 +678,106 @@ class TestKill:
         # Should not raise
         await proc.kill()
 
-        # Should still be marked as killed
-        assert proc._killed is True
+        # The stop finished, so the process no longer accepts stdin or polls
+        assert proc._stop is not None and proc._stop.is_set()
+        assert proc._terminated
+
+    async def test_kill_request_is_bounded(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A kill request that gets no reply is given up after `KILL_TIMEOUT`.
+
+        It is sent outside sandbox concurrency limits and without transport
+        retries, and the timeout is logged like a failed kill.
+        """
+        monkeypatch.setattr(exec_remote_module, "KILL_TIMEOUT", 0.2)
+        caplog.set_level(logging.DEBUG, logger=exec_remote_module.__name__)
+
+        async def kill_hangs(params: dict[str, Any]) -> str:
+            await anyio.sleep_forever()
+            raise AssertionError("unreachable")
+
+        guest = _RaceGuest({"exec_remote_kill": kill_hangs})
+        proc = await exec_remote_streaming(guest.sandbox, ["cmd"], 5)
+
+        with anyio.fail_after(5):
+            await proc.kill()
+
+        assert proc._stop is not None and proc._stop.is_set()
+        kill_kwargs = guest.sandbox.exec.call_args_list[-1].kwargs
+        assert kill_kwargs["timeout"] == 0.2
+        assert kill_kwargs["timeout_retry"] is False
+        assert kill_kwargs["concurrency"] is False
+        assert "timed out after 0.2s" in caplog.text
+
+    @pytest.mark.parametrize(
+        "poll_error",
+        [
+            SandboxTimeoutError("the pod is not answering."),
+            RuntimeError("command terminated with exit code 137"),
+        ],
+        ids=["timeout", "runtime_error"],
+    )
+    async def test_failed_kill_with_a_failing_poll_in_flight_ends_iteration(
+        self, poll_error: Exception, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A failed kill and a failing in-flight poll end iteration without raising.
+
+        The failed kill is logged as a warning.
+        """
+        caplog.set_level(logging.WARNING, logger=exec_remote_module.__name__)
+        poll_started = anyio.Event()
+        kill_requested = anyio.Event()
+
+        async def poll(params: dict[str, Any]) -> str:
+            poll_started.set()
+            await kill_requested.wait()
+            raise poll_error
+
+        async def kill(params: dict[str, Any]) -> str:
+            kill_requested.set()
+            raise ConnectionError("sandbox connection lost")
+
+        guest = _RaceGuest({"exec_remote_poll": poll, "exec_remote_kill": kill})
+        proc = await exec_remote_streaming(guest.sandbox, ["cmd"], 5)
+
+        async def kill_during_poll() -> None:
+            await poll_started.wait()
+            await proc.kill()
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(kill_during_poll)
+                events = [event async for event in proc]
+
+        assert events == []
+        assert guest.methods == [
+            "exec_remote_start",
+            "exec_remote_poll",
+            "exec_remote_kill",
+        ]
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "could not kill pid 42" in warnings[0].getMessage()
+        assert "sandbox connection lost" in warnings[0].getMessage()
+
+    async def test_failed_kill_with_no_poll_in_flight_ends_iteration_quietly(
+        self,
+    ) -> None:
+        """With no poll in flight, a failed kill ends iteration without raising."""
+
+        async def kill(params: dict[str, Any]) -> str:
+            raise ConnectionError("sandbox connection lost")
+
+        guest = _RaceGuest({"exec_remote_kill": kill})
+        proc = await exec_remote_streaming(guest.sandbox, ["cmd"], 5)
+
+        await proc.kill()
+        with anyio.fail_after(5):
+            events = [event async for event in proc]
+
+        assert events == []
+        assert guest.methods == ["exec_remote_start", "exec_remote_kill"]
 
 
 # ============================================================================
@@ -677,6 +811,368 @@ class TestCancellation:
                 tg.cancel_scope.cancel()
 
         assert kill_called
+
+
+# ============================================================================
+# Concurrent kill, poll and stdin (the races are numbered in
+# src/inspect_sandbox_tools/design/exec_remote/README.md)
+# ============================================================================
+
+
+class _RaceGuest:
+    """A fake tool server that answers each method with a test-supplied coroutine.
+
+    A handler receives the request params and returns the JSON-RPC response.
+    After a kill has been answered, a poll gets the server's `No job found`.
+    Every request's method and params are recorded in `requests`.
+    """
+
+    def __init__(
+        self,
+        handlers: dict[str, Any],
+        start: str = _start_response(42),
+    ) -> None:
+        self.handlers = {"exec_remote_start": self._answer(start), **handlers}
+        self.requests: list[tuple[str, dict[str, Any]]] = []
+        self.killed = False
+        self.sandbox = _mock_sandbox()
+        self.sandbox.no_events = _no_events_context
+        self.sandbox.exec = AsyncMock(side_effect=self._exec)
+
+    @staticmethod
+    def _answer(response: str) -> Any:
+        async def answer(params: dict[str, Any]) -> str:
+            return response
+
+        return answer
+
+    @property
+    def methods(self) -> list[str]:
+        return [method for method, _ in self.requests]
+
+    async def _exec(self, *args: Any, **kwargs: Any) -> ExecResult[str]:
+        # yield, so a client that polls in a loop can still be cancelled
+        await anyio.lowlevel.checkpoint()
+        request = json.loads(kwargs["input"])
+        method, params = request["method"], request.get("params", {})
+        self.requests.append((method, params))
+        if method == "exec_remote_poll" and self.killed:
+            response = _rpc_error("No job found with pid 42")
+        else:
+            response = await self.handlers[method](params)
+        if method == "exec_remote_kill":
+            self.killed = True
+        return ExecResult(success=True, returncode=0, stdout=response, stderr="")
+
+
+def _chunks_response(*chunks: tuple[int, str], **result: Any) -> str:
+    """A response carrying `(seq, stdout)` chunks."""
+    return _rpc(
+        {
+            **result,
+            "chunks": [
+                {"seq": seq, "stdout": stdout, "stderr": ""} for seq, stdout in chunks
+            ],
+        }
+    )
+
+
+_RUNNING_CHUNKS = {"state": "running", "exit_code": None}
+
+
+class TestStopRaces:
+    @pytest.mark.parametrize("kill_fails", [False, True], ids=["answered", "failed"])
+    async def test_kill_during_idle_sleep_sends_no_poll_and_yields_its_output(
+        self, monkeypatch: pytest.MonkeyPatch, kill_fails: bool
+    ) -> None:
+        """Race 1: a kill while the iterator sleeps between polls.
+
+        The iterator neither polls again, even when the kill request failed,
+        nor drops the kill's output.
+        """
+        sleeping = anyio.Event()
+        kill_returned = anyio.Event()
+
+        async def sleep_until_killed(delay: float) -> None:
+            sleeping.set()
+            await kill_returned.wait()
+
+        async def kill(params: dict[str, Any]) -> str:
+            if kill_fails:
+                raise SandboxTimeoutError("the pod is not answering.")
+            return _chunks_response((1, "bye"))
+
+        monkeypatch.setattr(anyio, "sleep", sleep_until_killed)
+        guest = _RaceGuest(
+            {"exec_remote_poll": _RaceGuest._answer(_RUNNING), "exec_remote_kill": kill}
+        )
+        proc = await exec_remote_streaming(guest.sandbox, ["cmd"], 5)
+
+        async def kill_while_sleeping() -> None:
+            await sleeping.wait()
+            await proc.kill()
+            kill_returned.set()
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(kill_while_sleeping)
+                events = [event async for event in proc]
+
+        assert events == ([] if kill_fails else [ExecStdout(data="bye")])
+        assert guest.methods == [
+            "exec_remote_start",
+            "exec_remote_poll",
+            "exec_remote_kill",
+        ]
+
+    async def test_kills_share_one_request_that_cancelling_a_caller_keeps(
+        self,
+    ) -> None:
+        """Race 2: concurrent kills, and cancelling the first, during its request.
+
+        Later kills and the iterator wait for the one kill request, which the
+        first caller's cancellation does not abandon. The iterator then yields
+        the kill's output.
+        """
+        kill_received = anyio.Event()
+        kill_answer = anyio.Event()
+        kill_cancelled = False
+
+        async def held_kill(params: dict[str, Any]) -> str:
+            nonlocal kill_cancelled
+            kill_received.set()
+            try:
+                await kill_answer.wait()
+            except anyio.get_cancelled_exc_class():
+                kill_cancelled = True
+                raise
+            return _chunks_response((1, "bye"))
+
+        guest = _RaceGuest({"exec_remote_kill": held_kill})
+        proc = await exec_remote_streaming(guest.sandbox, ["cmd"], 5)
+        first_scope = anyio.CancelScope()
+        joined_scope = anyio.CancelScope()
+        second_returned = anyio.Event()
+        events: list[ExecOutput] = []
+        iteration_ended = anyio.Event()
+
+        async def first_kill() -> None:
+            with first_scope:
+                await proc.kill()
+
+        async def joined_kill() -> None:
+            with joined_scope:
+                await proc.kill()
+
+        async def second_kill() -> None:
+            await proc.kill()
+            second_returned.set()
+
+        async def iterate() -> None:
+            events.extend([event async for event in proc])
+            iteration_ended.set()
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(first_kill)
+                await kill_received.wait()
+                tg.start_soon(second_kill)
+                tg.start_soon(joined_kill)
+                tg.start_soon(iterate)
+                # the kill request runs to completion, so answer it even when
+                # an assertion fails
+                try:
+                    await anyio.wait_all_tasks_blocked()
+                    assert not second_returned.is_set()
+                    assert not iteration_ended.is_set()
+
+                    first_scope.cancel()
+                    joined_scope.cancel()
+                    await anyio.wait_all_tasks_blocked()
+                    assert not kill_cancelled
+                    assert not second_returned.is_set()
+                    assert not iteration_ended.is_set()
+                finally:
+                    kill_answer.set()
+
+        assert first_scope.cancelled_caught
+        assert joined_scope.cancelled_caught
+        assert second_returned.is_set()
+        assert events == [ExecStdout(data="bye")]
+        assert guest.methods == ["exec_remote_start", "exec_remote_kill"]
+
+    async def test_poll_in_flight_at_kill_can_still_yield_completed(self) -> None:
+        """A poll in flight at the kill reports the exit; iteration yields it."""
+        poll_started = anyio.Event()
+        kill_requested = anyio.Event()
+
+        async def poll(params: dict[str, Any]) -> str:
+            poll_started.set()
+            await kill_requested.wait()
+            return _chunks_response((1, "done"), state="completed", exit_code=3)
+
+        async def kill(params: dict[str, Any]) -> str:
+            kill_requested.set()
+            return _chunks_response(**_RUNNING_CHUNKS)
+
+        guest = _RaceGuest({"exec_remote_poll": poll, "exec_remote_kill": kill})
+        proc = await exec_remote_streaming(guest.sandbox, ["cmd"], 5)
+
+        async def kill_during_poll() -> None:
+            await poll_started.wait()
+            await proc.kill()
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(kill_during_poll)
+                events = [event async for event in proc]
+
+        assert events == [ExecStdout(data="done"), ExecCompleted(exit_code=3)]
+        assert guest.methods == [
+            "exec_remote_start",
+            "exec_remote_poll",
+            "exec_remote_kill",
+        ]
+
+    async def test_anyio_timeout_on_kill_raises_after_the_kill_request(
+        self,
+    ) -> None:
+        async def kill(proc: ExecRemoteProcess) -> None:
+            with anyio.fail_after(0.01):
+                await proc.kill()
+
+        await self._assert_timed_out_kill_raises_after_the_kill_request(kill)
+
+    @skip_if_trio
+    async def test_asyncio_timeout_on_kill_raises_after_the_kill_request(
+        self,
+    ) -> None:
+        async def kill(proc: ExecRemoteProcess) -> None:
+            async with asyncio.timeout(0.01):
+                await proc.kill()
+
+        await self._assert_timed_out_kill_raises_after_the_kill_request(kill)
+
+    async def _assert_timed_out_kill_raises_after_the_kill_request(
+        self, kill: Callable[[ExecRemoteProcess], Awaitable[None]]
+    ) -> None:
+        """The kill request outlives the timeout; the timeout then raises."""
+        kill_answered = anyio.Event()
+
+        async def slow_kill(params: dict[str, Any]) -> str:
+            await anyio.sleep(0.1)
+            kill_answered.set()
+            return _chunks_response((1, "bye"))
+
+        guest = _RaceGuest({"exec_remote_kill": slow_kill})
+        proc = await exec_remote_streaming(guest.sandbox, ["cmd"], 5)
+
+        with pytest.raises(TimeoutError):
+            await kill(proc)
+
+        assert kill_answered.is_set()
+        assert guest.methods == ["exec_remote_start", "exec_remote_kill"]
+        assert [event async for event in proc] == [ExecStdout(data="bye")]
+
+
+class TestOutputRaces:
+    async def test_overlapping_replies_deliver_each_chunk_once_in_order(self) -> None:
+        """Race 4: a poll and a stdin write with the same ack_seq.
+
+        The poll's reply (chunks 1 and 2) arrives before the stdin reply
+        (chunk 1). Chunk 1 is delivered once and `_last_seq` stays at 2.
+        """
+        stdin_received = anyio.Event()
+        stdin_answer = anyio.Event()
+
+        async def held_stdin(params: dict[str, Any]) -> str:
+            stdin_received.set()
+            await stdin_answer.wait()
+            return _chunks_response((1, "A"))
+
+        polls = iter(
+            [
+                _chunks_response((1, "A"), (2, "B"), **_RUNNING_CHUNKS),
+                _chunks_response(state="completed", exit_code=0),
+            ]
+        )
+
+        async def poll(params: dict[str, Any]) -> str:
+            return next(polls)
+
+        guest = _RaceGuest(
+            {"exec_remote_write_stdin": held_stdin, "exec_remote_poll": poll}
+        )
+        proc = await exec_remote_streaming(
+            guest.sandbox, ["cat"], 5, ExecRemoteStreamingOptions(stdin_open=True)
+        )
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(proc.write_stdin, "x")
+                await stdin_received.wait()
+                iterator = proc.__aiter__()
+                first = await iterator.__anext__()
+                stdin_answer.set()
+            second = await iterator.__anext__()
+            with pytest.raises(StopAsyncIteration):
+                await iterator.__anext__()
+
+        assert [first, second] == [ExecStdout(data="AB"), ExecCompleted(exit_code=0)]
+        assert [p["ack_seq"] for m, p in guest.requests if m == "exec_remote_poll"] == [
+            0,
+            2,
+        ]
+
+    async def test_poll_reply_keeps_output_queued_while_it_was_in_flight(
+        self,
+    ) -> None:
+        """Race 5: a stdin reply queues output while a poll is in flight.
+
+        The poll's reply (chunk 1) arrives after the stdin reply (chunks 1 and
+        2). The queued output is kept, not replaced by the poll's.
+        """
+        poll_received = anyio.Event()
+        poll_answer = anyio.Event()
+        polls = 0
+
+        async def poll(params: dict[str, Any]) -> str:
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                poll_received.set()
+                await poll_answer.wait()
+                return _chunks_response((1, "A"), **_RUNNING_CHUNKS)
+            return _chunks_response(state="completed", exit_code=0)
+
+        guest = _RaceGuest(
+            {
+                "exec_remote_poll": poll,
+                "exec_remote_write_stdin": _RaceGuest._answer(
+                    _chunks_response((1, "A"), (2, "B"))
+                ),
+            }
+        )
+        proc = await exec_remote_streaming(
+            guest.sandbox, ["cat"], 5, ExecRemoteStreamingOptions(stdin_open=True)
+        )
+        events: list[ExecOutput] = []
+
+        async def iterate() -> None:
+            events.extend([event async for event in proc])
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(iterate)
+                await poll_received.wait()
+                await proc.write_stdin("x")
+                poll_answer.set()
+
+        assert events == [ExecStdout(data="AB"), ExecCompleted(exit_code=0)]
+        assert [p["ack_seq"] for m, p in guest.requests if m == "exec_remote_poll"] == [
+            0,
+            2,
+        ]
 
 
 # ============================================================================
@@ -778,6 +1274,49 @@ class TestTimeout:
             )
 
         assert "exec_remote_kill" in methods_called
+
+    async def test_timeout_between_iterations_kills_in_the_iterator(self) -> None:
+        """A deadline that passes while an event is handled is raised by the iterator.
+
+        The first poll blocks past the deadline without a checkpoint and returns
+        output, so the deadline passes while exec_remote_awaitable handles that
+        output. The timeout arrives at the next checkpoint, inside `__anext__`,
+        whose cancellation handler sends the only kill.
+        """
+        sandbox = _mock_sandbox()
+        sandbox.default_polling_interval.return_value = 5
+        sandbox.no_events = _no_events_context
+        methods: list[str] = []
+
+        async def fake_exec(*args: Any, **kwargs: Any) -> ExecResult[str]:
+            method = json.loads(kwargs["input"])["method"]
+            methods.append(method)
+            if method == "exec_remote_start":
+                stdout = _start_response()
+            elif method == "exec_remote_kill":
+                stdout = _kill_response()
+            elif methods.count("exec_remote_poll") == 1:
+                time.sleep(0.3)
+                stdout = _poll_response(state="running", exit_code=None, stdout="A")
+            else:
+                await anyio.sleep_forever()
+                raise AssertionError("unreachable")
+            return ExecResult(success=True, returncode=0, stdout=stdout, stderr="")
+
+        sandbox.exec = AsyncMock(side_effect=fake_exec)
+
+        with pytest.raises(TimeoutError):
+            await exec_remote_awaitable(
+                sandbox,
+                ["cmd"],
+                5,
+                ExecRemoteAwaitableOptions(timeout=0.1, poll_interval=0.01),
+            )
+
+        # output from the first poll, then the iterator's kill and nothing after
+        assert methods[:2] == ["exec_remote_start", "exec_remote_poll"]
+        assert methods[-1] == "exec_remote_kill"
+        assert methods.count("exec_remote_kill") == 1
 
 
 # ============================================================================
@@ -1006,6 +1545,7 @@ class TestUserParam:
         options: ExecRemoteStreamingOptions,
         identity: tuple[str, str | None] | None = None,
         identity_sandbox: str = "default",
+        framework_operation: bool = False,
     ) -> dict[str, Any]:
         sandbox = _make_sandbox_mock([_start_response()])
         sandbox._tools_default_user = self._DEFAULT_USER
@@ -1019,7 +1559,12 @@ class TestUserParam:
                 if identity is not None
                 else contextlib.nullcontext()
             ):
-                await exec_remote_streaming(sandbox, ["cmd"], 5, options)
+                with (
+                    framework_sandbox_operation()
+                    if framework_operation
+                    else contextlib.nullcontext()
+                ):
+                    await exec_remote_streaming(sandbox, ["cmd"], 5, options)
         finally:
             sandbox_default_context_var.reset(default_token)
             sandbox_environments_context_var.reset(envs_token)
@@ -1050,6 +1595,37 @@ class TestUserParam:
         )
         assert params["user"] == "root"
         assert params["cwd"] == "/srv"
+
+    @pytest.mark.parametrize(
+        "framework_operation, cwd", [(False, "/home/w-1/sub"), (True, "sub")]
+    )
+    async def test_identity_scope_resolves_a_relative_cwd(
+        self, framework_operation: bool, cwd: str
+    ) -> None:
+        params = await self._start_params(
+            ExecRemoteStreamingOptions(user="root", cwd="sub"),
+            identity=("w-1", "/home/w-1"),
+            framework_operation=framework_operation,
+        )
+        assert params["cwd"] == cwd
+
+    async def test_framework_operation_keeps_the_default_user_in_a_scope(
+        self,
+    ) -> None:
+        params = await self._start_params(
+            ExecRemoteStreamingOptions(cwd="/srv"),
+            identity=("w-1", "/home/w-1"),
+            framework_operation=True,
+        )
+        assert params["user"] == self._DEFAULT_USER._asdict()
+
+    async def test_framework_operation_leaves_an_omitted_cwd_omitted(self) -> None:
+        params = await self._start_params(
+            ExecRemoteStreamingOptions(user="root"),
+            identity=("w-1", "/home/w-1"),
+            framework_operation=True,
+        )
+        assert "cwd" not in params
 
     async def test_identity_scope_for_another_sandbox_is_ignored(self) -> None:
         params = await self._start_params(
@@ -1702,13 +2278,15 @@ async def test_streaming_multiline(docker_sandbox) -> None:
 
 @skip_if_no_docker
 @pytest.mark.slow
-async def test_streaming_kill(docker_sandbox) -> None:
+async def test_streaming_kill(docker_sandbox, caplog: pytest.LogCaptureFixture) -> None:
     """Kill terminates a long-running process."""
+    caplog.set_level(logging.WARNING, logger=exec_remote_module.__name__)
     proc = await exec_remote_streaming(
         docker_sandbox, ["sleep", "300"], docker_sandbox.default_polling_interval()
     )
     await proc.kill()
-    assert proc._killed
+    assert proc._stop is not None and proc._stop.is_set()
+    assert "could not kill" not in caplog.text
 
 
 @skip_if_no_docker
@@ -1812,22 +2390,24 @@ async def test_ack_seq_retransmit(docker_sandbox) -> None:
         docker_sandbox, ["cat"], docker_sandbox.default_polling_interval(), opts
     )
 
+    async def stdout_until(text: str) -> str:
+        """Poll until the queued stdout holds `text`; return and clear it."""
+        stdout = ""
+        for _ in range(20):
+            stdout += "".join(
+                e.data for e in proc._pending_events if isinstance(e, ExecStdout)
+            )
+            proc._pending_events.clear()
+            if text in stdout:
+                break
+            proc._merge_output((await proc._poll()).chunks)
+            await anyio.sleep(0.1)
+        return stdout
+
     # Write and poll until cat echoes back, so the server has output to track
     await proc.write_stdin("hello\n")
-    collected: list[ExecStdout | ExecStderr | ExecCompleted] = list(
-        proc._pending_events
-    )
-    proc._pending_events.clear()
-    for _ in range(20):
-        result = await proc._poll()
-        if result.stdout:
-            collected.append(ExecStdout(data=result.stdout))
-            break
-        await anyio.sleep(0.1)
-
-    assert any(isinstance(e, ExecStdout) and "hello" in e.data for e in collected), (
-        f"Expected 'hello' in output, got {collected}"
-    )
+    first_stdout = await stdout_until("hello")
+    assert "hello" in first_stdout, f"Expected 'hello' in output, got {first_stdout!r}"
     seq_after_first = proc._last_seq
     assert seq_after_first > 0
 
@@ -1836,18 +2416,7 @@ async def test_ack_seq_retransmit(docker_sandbox) -> None:
 
     # Next write — server retransmits "hello" (unacked) plus new "world"
     await proc.write_stdin("world\n")
-    retransmit_events = list(proc._pending_events)
-    proc._pending_events.clear()
-    for _ in range(20):
-        result = await proc._poll()
-        if result.stdout:
-            retransmit_events.append(ExecStdout(data=result.stdout))
-            break
-        await anyio.sleep(0.1)
-
-    retransmit_stdout = "".join(
-        e.data for e in retransmit_events if isinstance(e, ExecStdout)
-    )
+    retransmit_stdout = await stdout_until("world")
     assert "hello" in retransmit_stdout, (
         f"Expected retransmit of unacked 'hello', got: {retransmit_stdout!r}"
     )
@@ -2012,14 +2581,21 @@ async def test_timed_out_start_waits_for_a_job_the_server_is_killing(
 @skip_if_no_docker
 @pytest.mark.slow
 async def test_start_whose_command_closes_stdin_kills_the_job(docker_sandbox) -> None:
-    with pytest.raises(RuntimeError, match="Connection lost"):
-        await exec_remote_streaming(
+    try:
+        proc = await exec_remote_streaming(
             docker_sandbox,
             # exec so that no outer shell keeps stdin open
             ["exec", "sh", "-c", f"exec 0<&-; exec sleep {_ORPHAN_SLEEP}"],
             5,
             ExecRemoteStreamingOptions(input=_BACKPRESSURED_INPUT),
         )
+    except RuntimeError as ex:
+        assert "Connection lost" in str(ex)
+    else:
+        # flaky_retry reruns this test in the same container, where a job left
+        # running would fail every later attempt
+        await proc.kill()
+        pytest.fail("the start succeeded with its input dropped")
 
     assert not await _orphan_running(docker_sandbox)
 

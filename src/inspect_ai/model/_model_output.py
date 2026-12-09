@@ -2,7 +2,7 @@ import uuid
 from logging import Logger
 from typing import Any, Callable, Literal, NamedTuple, Type, TypeVar
 
-from pydantic import BaseModel, Field, JsonValue, model_validator
+from pydantic import BaseModel, Field, JsonValue, PrivateAttr, model_validator
 
 from inspect_ai._util.content import Content
 from inspect_ai._util.logger import warn_once
@@ -310,6 +310,14 @@ class ModelOutput(BaseModel):
     response_id: str | None = Field(default=None)
     """Provider id for the response (e.g. `resp_...`, `chatcmpl-...`, `msg_...`)."""
 
+    _rejection: bool = PrivateAttr(default=False)
+    """Whether a provider converted this output from an error it received before any output or usage of the call.
+
+    A cost limit does not require usage of a rejection. Set only by Inspect's
+    own providers; held in memory only (not serialized, so not logged or
+    cached).
+    """
+
     @property
     def empty(self) -> bool:
         return len(self.choices) == 0
@@ -337,6 +345,15 @@ class ModelOutput(BaseModel):
         # pickles from before input_context_tokens existed (model cache
         # entries) restore without the attribute, which would raise on access
         self.__dict__.setdefault("input_context_tokens", None)
+        # pickles from before the rejection label existed have no private state
+        if self.__pydantic_private__ is None:
+            self.__pydantic_private__ = {"_rejection": False}
+        elif "_rejection" not in self.__pydantic_private__:
+            # a subclass with private state of its own, pickled before the label
+            raise ValueError(
+                f"Cannot unpickle {type(self).__name__}: it was pickled by a "
+                "version of Inspect whose ModelOutput had no rejection label."
+            )
 
     @staticmethod
     def from_message(

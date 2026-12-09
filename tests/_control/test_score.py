@@ -63,6 +63,10 @@ from inspect_ai.scorer import Score, Target, accuracy, scorer
 from inspect_ai.solver import TaskState
 from inspect_ai.util._checkpoint.checkpointer_factory import create_checkpointer
 
+# Eval hooks see these on model calls, so they point back to this file
+EVAL_ID = "inspect_ai.tests._control.test_score"
+OTHER_EVAL_ID = "inspect_ai.tests._control.test_score.other"
+
 
 @pytest.fixture(autouse=True)
 def _clear_states():
@@ -120,7 +124,7 @@ def _summary(
 
 
 def _active_sample(
-    sample_id: str = "s1", *, eval_id: str = "e1", completion: str = "42"
+    sample_id: str = "s1", *, eval_id: str = EVAL_ID, completion: str = "42"
 ) -> ActiveSample:
     active = ActiveSample(
         task="my_task",
@@ -199,7 +203,7 @@ async def _run_pass(
 class _FakeGateSample:
     """The slice of ``ActiveSample`` the generate gate reads via ``sample_active``."""
 
-    eval_id = "e1"
+    eval_id = EVAL_ID
     id = "as1"
     interrupt_action: Any = None
 
@@ -219,7 +223,7 @@ def _bind_sample(sample: Any) -> None:
 
 async def test_sample_hold_parks_generate(monkeypatch: pytest.MonkeyPatch) -> None:
     """A scoring hold parks the held sample's generate attempts until release."""
-    register_eval("e1", 5, task_id="t1")
+    register_eval(EVAL_ID, 5, task_id="t1")
     sample = _FakeGateSample()
     monkeypatch.setattr("inspect_ai._control.pause._HELD_CREDIT_INTERVAL", 0.02)
 
@@ -248,7 +252,7 @@ async def test_sample_hold_parks_generate(monkeypatch: pytest.MonkeyPatch) -> No
 
 async def test_sample_hold_ignores_other_samples_and_pass_context() -> None:
     """A hold keys on one ActiveSample id; other samples and the pass pass."""
-    register_eval("e1", 5, task_id="t1")
+    register_eval(EVAL_ID, 5, task_id="t1")
     hold_sample_for_scoring("other-sample")
     model = get_model("mockllm/model", memoize=False)
 
@@ -268,7 +272,7 @@ async def test_sample_hold_ignores_other_samples_and_pass_context() -> None:
 
 async def test_sample_hold_escapes_on_interrupt() -> None:
     """A stamped sample interrupt passes the scoring hold (cancel escalates)."""
-    register_eval("e1", 5, task_id="t1")
+    register_eval(EVAL_ID, 5, task_id="t1")
     sample = _FakeGateSample()
     sample.interrupt_action = "score"
     hold_sample_for_scoring("as1")
@@ -285,7 +289,7 @@ async def test_sample_hold_escapes_on_interrupt() -> None:
 
 async def test_task_resume_does_not_release_scoring_hold() -> None:
     """The scoring holds are independent of the operator latches."""
-    register_eval("e1", 5, task_id="t1")
+    register_eval(EVAL_ID, 5, task_id="t1")
     hold_sample_for_scoring("as1")
     await pause_task("t1")
     from inspect_ai._control.pause import resume_task
@@ -312,7 +316,7 @@ async def test_parked_generate_releases_connection_slot(
     # onto a semaphore an earlier test created with a different limit
     init_concurrency()
     monkeypatch.setattr("inspect_ai._control.pause._HELD_CREDIT_INTERVAL", 0.02)
-    register_eval("e1", 1, task_id="t1")
+    register_eval(EVAL_ID, 1, task_id="t1")
     active = _active_sample("s1")
     model = get_model(
         "mockllm/model", memoize=False, config=GenerateConfig(max_connections=1)
@@ -390,14 +394,14 @@ async def test_start_score_pass_unknown_task_is_none() -> None:
 
 
 async def test_start_score_pass_without_scorers_is_rejected() -> None:
-    register_eval("e1", 1, task_id="t1")
+    register_eval(EVAL_ID, 1, task_id="t1")
     result = await start_score_pass("t1")
     assert result is not None and result["ok"] is False
     assert "no scorers" in result["error"]
 
 
 async def test_get_score_pass_before_any_pass() -> None:
-    register_eval("e1", 1, task_id="t1")
+    register_eval(EVAL_ID, 1, task_id="t1")
     result = await get_score_pass("t1")
     assert result is not None and result["ok"] is False
     assert "no scoring pass" in result["error"]
@@ -415,12 +419,12 @@ async def test_start_score_pass_dry_run_reports_dispositions(
         ]
 
     register_eval(
-        "e1",
+        EVAL_ID,
         8,
         task_id="t1",
         live=FakeLiveEvalData(summaries=summaries),
     )
-    set_task_scoring("e1", _scoring_handle())
+    set_task_scoring(EVAL_ID, _scoring_handle())
     _patch_active_samples(monkeypatch, [_active_sample("running")])
 
     result = await start_score_pass("t1", dry_run=True)
@@ -440,14 +444,14 @@ async def test_start_score_pass_dry_run_reports_dispositions(
 
 
 async def test_start_score_pass_idempotent_while_running() -> None:
-    register_eval("e1", 1, task_id="t1")
-    set_task_scoring("e1", _scoring_handle())
+    register_eval(EVAL_ID, 1, task_id="t1")
+    set_task_scoring(EVAL_ID, _scoring_handle())
     state = latest_eval_for_task("t1")
     assert state is not None
     _score_passes["t1"] = ScorePass(
         pass_id="running-pass",
         task_id="t1",
-        eval_id="e1",
+        eval_id=EVAL_ID,
         task="",
         as_of=1.0,
         completed_only=False,
@@ -491,7 +495,7 @@ async def test_score_pass_never_scores_completed_samples(
         ]
 
     register_eval(
-        "e1",
+        EVAL_ID,
         2,
         task_id="t1",
         live=FakeLiveEvalData(summaries=summaries),
@@ -554,7 +558,7 @@ async def test_score_pass_interim_metrics_preserve_scorer_for_dict_scorers(
             )
         ]
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     _patch_active_samples(monkeypatch, [])
 
     handle = TaskScoring(
@@ -593,7 +597,7 @@ async def test_score_pass_dispositions(monkeypatch: pytest.MonkeyPatch) -> None:
         ]
 
     register_eval(
-        "e1",
+        EVAL_ID,
         3,
         task_id="t1",
         live=FakeLiveEvalData(summaries=summaries),
@@ -627,7 +631,7 @@ async def test_score_pass_errored_with_score_on_error_is_unscored_completed(
         return [_summary("errored", error="boom")]
 
     register_eval(
-        "e1",
+        EVAL_ID,
         1,
         task_id="t1",
         live=FakeLiveEvalData(summaries=summaries),
@@ -664,7 +668,7 @@ async def test_score_pass_held_in_flight_sample(
         return []
 
     register_eval(
-        "e1",
+        EVAL_ID,
         1,
         task_id="t1",
         live=FakeLiveEvalData(summaries=summaries),
@@ -722,6 +726,128 @@ async def test_score_pass_held_in_flight_sample(
     assert score_pass.metrics[0]["metrics"]["accuracy"] == 1.0
 
 
+class _CopyingSidecars:
+    """Stands in for a task's sentinel sidecars, whose monitor state a pass copies before scoring."""
+
+    def __init__(self) -> None:
+        self.copied: list[tuple[str, int]] = []
+
+    async def copy_monitor_state(
+        self, sample_uuid: str, attempt_number: int, store: Any
+    ) -> None:
+        self.copied.append((sample_uuid, attempt_number))
+        store.set("Watch:count", 3)
+
+
+async def test_score_pass_copies_sidecar_monitor_state_before_scoring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pass scores outside the sample, so it copies the monitor state of the eval's sidecars by the eval's id."""
+    from inspect_ai._sentinel._sidecar import _task as sidecar_task
+
+    _speed_up(monkeypatch)
+    monkeypatch.setattr("inspect_ai._control.pause._HELD_CREDIT_INTERVAL", 0.02)
+
+    async def summaries() -> list[EvalSampleSummary]:
+        return []
+
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    active = _active_sample("s1")
+    _patch_active_samples(monkeypatch, [active])
+    sidecars = _CopyingSidecars()
+    monkeypatch.setitem(sidecar_task._eval_sidecars, EVAL_ID, sidecars)
+
+    seen: dict[str, Any] = {}
+
+    @scorer(metrics=[accuracy()])
+    def reads_monitor_state():
+        async def score(state: TaskState, target: Target) -> Score:
+            seen["count"] = state.store.get("Watch:count")
+            return Score(value=1.0)
+
+        return score
+
+    handle = _scoring_handle(scorer_obj=reads_monitor_state())
+    model = get_model("mockllm/model", memoize=False)
+    stop = anyio.Event()
+
+    score_pass: ScorePass | None = None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_park_solver_loop, active, model, stop)
+        with anyio.fail_after(10):
+            score_pass = await _run_pass("t1", handle)
+        stop.set()
+
+    assert score_pass is not None
+    (row,) = score_pass.rows
+    assert row["outcome"] == "scored"
+    assert active.live_state is not None
+    assert sidecars.copied == [(active.live_state.uuid, 1)]
+    assert seen["count"] == 3
+
+
+class _ConflictingSidecars(_CopyingSidecars):
+    """Sidecars whose copy fails because a sentinel inside Inspect keeps the same key."""
+
+    async def copy_monitor_state(
+        self, sample_uuid: str, attempt_number: int, store: Any
+    ) -> None:
+        from inspect_ai._sentinel._sidecar._endpoint import SentinelProxyError
+
+        self.copied.append((sample_uuid, attempt_number))
+        raise SentinelProxyError(
+            "The sentinel inside Inspect and the one in the sidecar at http://proxy.test both keep 'Watch:count' for the sample."
+        )
+
+
+async def test_score_pass_conflicting_sidecar_copy_fails_only_that_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy that fails because two sentinels keep one key is the sample's own failure, reported on its row, and the pass goes on."""
+    from inspect_ai._sentinel._sidecar import _task as sidecar_task
+
+    _speed_up(monkeypatch)
+    monkeypatch.setattr("inspect_ai._control.pause._HELD_CREDIT_INTERVAL", 0.02)
+
+    async def summaries() -> list[EvalSampleSummary]:
+        return []
+
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    active = _active_sample("s1")
+    _patch_active_samples(monkeypatch, [active])
+    sidecars = _ConflictingSidecars()
+    monkeypatch.setitem(sidecar_task._eval_sidecars, EVAL_ID, sidecars)
+    ran: list[str] = []
+
+    @scorer(metrics=[accuracy()])
+    def reads_monitor_state():
+        async def score(state: TaskState, target: Target) -> Score:
+            ran.append("scored")
+            return Score(value=1.0)
+
+        return score
+
+    handle = _scoring_handle(scorer_obj=reads_monitor_state())
+    model = get_model("mockllm/model", memoize=False)
+    stop = anyio.Event()
+
+    score_pass: ScorePass | None = None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_park_solver_loop, active, model, stop)
+        with anyio.fail_after(10):
+            score_pass = await _run_pass("t1", handle)
+        stop.set()
+
+    assert score_pass is not None
+    (row,) = score_pass.rows
+    assert row["outcome"] == "failed"
+    assert row["reason"] is not None and "both keep 'Watch:count'" in row["reason"]
+    assert not row.get("scorer_errors")
+    assert ran == []
+    assert score_pass.failed == 1
+    assert score_pass.error is None  # one sample's failure doesn't fail the pass
+
+
 async def test_score_pass_binds_sandbox_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -737,7 +863,7 @@ async def test_score_pass_binds_sandbox_context(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     active = _active_sample("s1")
     fake_env: Any = object()
     active.sandbox_environments = {"main": fake_env}
@@ -787,7 +913,7 @@ async def test_score_pass_binds_eval_generate_config(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     active = _active_sample("s1")
     _patch_active_samples(monkeypatch, [active])
 
@@ -826,7 +952,7 @@ async def test_score_pass_hold_timeout_reports_did_not_park(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     active = _active_sample("s1")
     _patch_active_samples(monkeypatch, [active])
 
@@ -860,7 +986,7 @@ async def test_score_pass_pending_activity_blocks_quiescence(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     active = _active_sample("s1")
     # a sibling branch's in-flight tool call: pending on the shared
     # transcript, adding no further events while it executes
@@ -894,7 +1020,7 @@ async def test_score_pass_completed_only_skips_in_flight(
     async def summaries() -> list[EvalSampleSummary]:
         return [_summary("scored", scores={"match_target": Score(value=1.0)})]
 
-    register_eval("e1", 2, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 2, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     _patch_active_samples(monkeypatch, [_active_sample("running")])
 
     with anyio.fail_after(10):
@@ -918,7 +1044,7 @@ async def test_score_pass_superseded_sample_yields(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     active = _active_sample("s1")
     _patch_active_samples(monkeypatch, [active])
 
@@ -958,10 +1084,10 @@ def test_pass_superseded_by_cancel_stamp(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    handle = TaskCancel(can_retry=False, cancel_task=lambda _t: None)
-    handle.cancel_type = cancel_type
+    handle = TaskCancel(can_retry=False, apply=lambda _t: None)
+    handle.request(cancel_type)
     register_eval(
-        "e1",
+        EVAL_ID,
         1,
         task_id="t1",
         live=FakeLiveEvalData(summaries=summaries),
@@ -988,7 +1114,7 @@ async def test_score_pass_completion_between_scorer_and_recording(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     active = _active_sample("s1")
     _patch_active_samples(monkeypatch, [active])
 
@@ -1039,7 +1165,7 @@ async def test_score_pass_scorer_failure_lands_on_row(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     active = _active_sample("s1")
     _patch_active_samples(monkeypatch, [active])
 
@@ -1095,7 +1221,7 @@ async def test_score_pass_all_scorers_declining_is_unscored(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     active = _active_sample("s1")
     _patch_active_samples(monkeypatch, [active])
 
@@ -1136,7 +1262,7 @@ async def test_score_pass_scoring_deadline_keeps_finished_scorers(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     active = _active_sample("s1")
     _patch_active_samples(monkeypatch, [active])
 
@@ -1200,12 +1326,12 @@ async def test_start_score_pass_spawns_and_polls(
         return [_summary("done", scores={"match_target": Score(value=1.0)})]
 
     register_eval(
-        "e1",
+        EVAL_ID,
         1,
         task_id="t1",
         live=FakeLiveEvalData(summaries=summaries),
     )
-    set_task_scoring("e1", _scoring_handle())
+    set_task_scoring(EVAL_ID, _scoring_handle())
     _patch_active_samples(monkeypatch, [])
 
     result = await start_score_pass("t1")
@@ -1250,12 +1376,12 @@ async def test_start_score_pass_concurrent_starts_spawn_one_pass(
         return [_summary("done", scores={"match_target": Score(value=1.0)})]
 
     register_eval(
-        "e1",
+        EVAL_ID,
         1,
         task_id="t1",
         live=FakeLiveEvalData(summaries=summaries),
     )
-    set_task_scoring("e1", _scoring_handle())
+    set_task_scoring(EVAL_ID, _scoring_handle())
     _patch_active_samples(monkeypatch, [])
 
     from inspect_ai._util._async import tg_collect
@@ -1301,8 +1427,8 @@ async def test_task_retry_cancels_running_pass(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
-    set_task_scoring("e1", _scoring_handle())
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    set_task_scoring(EVAL_ID, _scoring_handle())
     # an in-flight sample that never parks: the pass sits in its park wait —
     # a stand-in for any long-running pass
     active = _active_sample("s1")
@@ -1312,7 +1438,7 @@ async def test_task_retry_cancels_running_pass(
     assert result is not None and result["changed"] is True
 
     # supersede the attempt, as TaskLogger.reinit does on retry
-    detach_eval_live("e1")
+    detach_eval_live(EVAL_ID)
 
     with anyio.fail_after(10):
         while True:
@@ -1326,8 +1452,10 @@ async def test_task_retry_cancels_running_pass(
     assert not sample_scoring_held(active.id)
 
     # the retry attempt can start a fresh pass immediately
-    register_eval("e2", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
-    set_task_scoring("e2", _scoring_handle())
+    register_eval(
+        OTHER_EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries)
+    )
+    set_task_scoring(OTHER_EVAL_ID, _scoring_handle())
     _patch_active_samples(monkeypatch, [])
     result2 = await start_score_pass("t1")
     assert result2 is not None and result2["changed"] is True
@@ -1385,14 +1513,14 @@ async def test_start_sample_score_unknown_sample_is_none(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 2, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
-    set_task_scoring("e1", _scoring_handle())
+    register_eval(EVAL_ID, 2, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    set_task_scoring(EVAL_ID, _scoring_handle())
     _patch_active_samples(monkeypatch, [])
 
-    assert await start_sample_score_pass("e1", "queued", 1) is None
+    assert await start_sample_score_pass(EVAL_ID, "queued", 1) is None
     # a wrong epoch of a known sample doesn't match either
     _patch_active_samples(monkeypatch, [_active_sample("s1")])
-    assert await start_sample_score_pass("e1", "s1", 2) is None
+    assert await start_sample_score_pass(EVAL_ID, "s1", 2) is None
 
 
 async def test_enumerate_targets_only_keeps_unaccounted_zero(
@@ -1408,8 +1536,8 @@ async def test_enumerate_targets_only_keeps_unaccounted_zero(
     async def summaries() -> list[EvalSampleSummary]:
         return [_summary("done", scores={"match_target": Score(value=1.0)})]
 
-    register_eval("e1", 8, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
-    set_task_scoring("e1", _scoring_handle())
+    register_eval(EVAL_ID, 8, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    set_task_scoring(EVAL_ID, _scoring_handle())
     _patch_active_samples(monkeypatch, [])
     state = latest_eval_for_task("t1")
     assert state is not None
@@ -1426,8 +1554,8 @@ async def test_enumerate_targets_only_keeps_unaccounted_zero(
 
 
 async def test_start_sample_score_without_scorers_is_rejected() -> None:
-    register_eval("e1", 1, task_id="t1")
-    result = await start_sample_score_pass("e1", "s1", 1)
+    register_eval(EVAL_ID, 1, task_id="t1")
+    result = await start_sample_score_pass(EVAL_ID, "s1", 1)
     assert result is not None and result["ok"] is False
     assert "no scorers" in result["error"]
 
@@ -1445,19 +1573,21 @@ async def test_start_sample_score_superseded_attempt_is_rejected(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
-    register_eval("e2", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
-    set_task_scoring("e1", _scoring_handle())
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(
+        OTHER_EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries)
+    )
+    set_task_scoring(EVAL_ID, _scoring_handle())
     _patch_active_samples(monkeypatch, [])
 
     # the marker is what lets the routes map this rejection to a 409
     # (message surfaced) rather than the generic 404
-    result = await start_sample_score_pass("e1", "s1", 1)
+    result = await start_sample_score_pass(EVAL_ID, "s1", 1)
     assert result is not None and result["ok"] is False
     assert result.get("superseded") is True
     assert "superseded" in result["error"]
 
-    status = await get_sample_score_pass("e1", "s1", 1)
+    status = await get_sample_score_pass(EVAL_ID, "s1", 1)
     assert status is not None and status["ok"] is False
     assert status.get("superseded") is True
     assert "superseded" in status["error"]
@@ -1469,11 +1599,11 @@ async def test_start_sample_score_dry_run_reports_disposition(
     async def summaries() -> list[EvalSampleSummary]:
         return [_summary("done", scores={"match_target": Score(value=1.0)})]
 
-    register_eval("e1", 2, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
-    set_task_scoring("e1", _scoring_handle())
+    register_eval(EVAL_ID, 2, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    set_task_scoring(EVAL_ID, _scoring_handle())
     _patch_active_samples(monkeypatch, [_active_sample("running")])
 
-    result = await start_sample_score_pass("e1", "running", 1, dry_run=True)
+    result = await start_sample_score_pass(EVAL_ID, "running", 1, dry_run=True)
     assert result is not None and result["ok"] is True
     assert result["changed"] is True and result["dry_run"] is True
     assert result["scope"] == "sample"
@@ -1486,7 +1616,7 @@ async def test_start_sample_score_dry_run_reports_disposition(
     }
     # a dry run registers nothing
     assert "pass_id" not in result
-    assert (await get_sample_score_pass("e1", "running", 1) or {})["ok"] is False
+    assert (await get_sample_score_pass(EVAL_ID, "running", 1) or {})["ok"] is False
 
 
 async def test_start_sample_score_blocked_by_running_task_pass(
@@ -1497,27 +1627,27 @@ async def test_start_sample_score_blocked_by_running_task_pass(
     async def summaries() -> list[EvalSampleSummary]:
         return []
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
-    set_task_scoring("e1", _scoring_handle())
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    set_task_scoring(EVAL_ID, _scoring_handle())
     _patch_active_samples(monkeypatch, [_active_sample("s1")])
     _score_passes["t1"] = ScorePass(
         pass_id="task-pass",
         task_id="t1",
-        eval_id="e1",
+        eval_id=EVAL_ID,
         task="",
         as_of=1.0,
         completed_only=False,
         total=3,
     )
-    result = await start_sample_score_pass("e1", "s1", 1)
+    result = await start_sample_score_pass(EVAL_ID, "s1", 1)
     assert result is not None and result["ok"] is True
     assert result["changed"] is False
     assert result["pass_id"] == "task-pass"
     assert result["scope"] == "task"
     # ...but an unknown sample is a deterministic 404 even while a pass runs
-    assert await start_sample_score_pass("e1", "nope", 1) is None
+    assert await start_sample_score_pass(EVAL_ID, "nope", 1) is None
     # the sample GET refuses to report a pass with a different scope
-    status = await get_sample_score_pass("e1", "s1", 1)
+    status = await get_sample_score_pass(EVAL_ID, "s1", 1)
     assert status is not None and status["ok"] is False
     assert "no scoring pass" in status["error"]
 
@@ -1529,12 +1659,12 @@ async def test_start_score_pass_blocked_by_sample_pass_names_it() -> None:
     sample and it computes no interim metrics); the reason must make the
     conflict legible rather than reading as "the task pass is running".
     """
-    register_eval("e1", 1, task_id="t1")
-    set_task_scoring("e1", _scoring_handle())
+    register_eval(EVAL_ID, 1, task_id="t1")
+    set_task_scoring(EVAL_ID, _scoring_handle())
     _score_passes["t1"] = ScorePass(
         pass_id="sample-pass",
         task_id="t1",
-        eval_id="e1",
+        eval_id=EVAL_ID,
         task="",
         as_of=1.0,
         completed_only=False,
@@ -1563,11 +1693,11 @@ async def test_start_sample_score_in_flight_skips_summaries_read(
     async def summaries() -> list[EvalSampleSummary]:
         raise AssertionError("summaries must not be read for an in-flight match")
 
-    register_eval("e1", 2, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
-    set_task_scoring("e1", _scoring_handle())
+    register_eval(EVAL_ID, 2, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    set_task_scoring(EVAL_ID, _scoring_handle())
     _patch_active_samples(monkeypatch, [_active_sample("s1")])
 
-    result = await start_sample_score_pass("e1", "s1", 1, dry_run=True)
+    result = await start_sample_score_pass(EVAL_ID, "s1", 1, dry_run=True)
     assert result is not None and result["ok"] is True
     assert result["targeted"]["in_flight"] == 1
 
@@ -1583,7 +1713,7 @@ async def test_sample_score_pass_scores_held_sample(
         # a sibling completed sample the scoped pass must NOT touch or fold
         return [_summary("done", scores={"match_target": Score(value=0.0)})]
 
-    register_eval("e1", 2, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 2, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     active = _active_sample("s1")
     _patch_active_samples(monkeypatch, [active])
 
@@ -1614,7 +1744,7 @@ async def test_sample_score_pass_scores_held_sample(
     assert len(events) == 1 and events[0].intermediate is True
     assert not sample_scoring_held(active.id)
     # the sample GET reports the finished pass with its scope
-    status = await get_sample_score_pass("e1", "s1", 1)
+    status = await get_sample_score_pass(EVAL_ID, "s1", 1)
     assert status is not None and status["ok"] is True
     assert status["scope"] == "sample"
     assert status["sample_id"] == "s1" and status["epoch"] == 1
@@ -1622,8 +1752,8 @@ async def test_sample_score_pass_scores_held_sample(
     assert status["result"]["samples"] == [row]
     assert status["result"]["metrics"] is None
     # a different (sample_id, epoch) can't read this pass
-    assert (await get_sample_score_pass("e1", "s1", 2) or {})["ok"] is False
-    assert (await get_sample_score_pass("e1", "other", 1) or {})["ok"] is False
+    assert (await get_sample_score_pass(EVAL_ID, "s1", 2) or {})["ok"] is False
+    assert (await get_sample_score_pass(EVAL_ID, "other", 1) or {})["ok"] is False
 
 
 async def test_sample_score_pass_completed_scored_reports_existing(
@@ -1643,7 +1773,7 @@ async def test_sample_score_pass_completed_scored_reports_existing(
     async def summaries() -> list[EvalSampleSummary]:
         return [_summary("done", scores={"match_target": Score(value=1.0)})]
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     _patch_active_samples(monkeypatch, [])
 
     score_pass = await _run_sample_pass(
@@ -1663,7 +1793,7 @@ async def test_sample_score_pass_completed_unscored_points_at_inspect_score(
     async def summaries() -> list[EvalSampleSummary]:
         return [_summary("unscored")]
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
     _patch_active_samples(monkeypatch, [])
 
     score_pass = await _run_sample_pass("t1", _scoring_handle(), "unscored")
@@ -1680,11 +1810,11 @@ async def test_start_sample_score_spawns_and_polls(
     async def summaries() -> list[EvalSampleSummary]:
         return [_summary("done", scores={"match_target": Score(value=1.0)})]
 
-    register_eval("e1", 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
-    set_task_scoring("e1", _scoring_handle())
+    register_eval(EVAL_ID, 1, task_id="t1", live=FakeLiveEvalData(summaries=summaries))
+    set_task_scoring(EVAL_ID, _scoring_handle())
     _patch_active_samples(monkeypatch, [])
 
-    result = await start_sample_score_pass("e1", "done", 1)
+    result = await start_sample_score_pass(EVAL_ID, "done", 1)
     assert result is not None and result["ok"] is True and result["changed"] is True
     assert result["scope"] == "sample"
     assert result["sample_id"] == "done" and result["epoch"] == 1
@@ -1693,7 +1823,7 @@ async def test_start_sample_score_spawns_and_polls(
 
     with anyio.fail_after(10):
         while True:
-            status = await get_sample_score_pass("e1", "done", 1)
+            status = await get_sample_score_pass(EVAL_ID, "done", 1)
             assert status is not None and status["ok"] is True
             assert status["pass_id"] == pass_id
             if not status["running"]:

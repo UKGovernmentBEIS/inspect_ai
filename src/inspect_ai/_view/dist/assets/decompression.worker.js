@@ -1,5 +1,5 @@
 (function() {
-	//#region ../../node_modules/.pnpm/fzstd@0.1.1/node_modules/fzstd/esm/index.mjs
+	// ../../node_modules/.pnpm/fzstd@0.1.1/node_modules/fzstd/esm/index.mjs
 	var ab = ArrayBuffer;
 	var u8$1 = Uint8Array;
 	var u16$1 = Uint16Array;
@@ -66,7 +66,7 @@
 				var wb = 1 << 10 + (dat[5] >> 3);
 				ws = wb + (wb >> 3) * (dat[5] & 7);
 			}
-			if (ws > 2145386496) err$1(1);
+			if (ws > 0x7fe00000) err$1(1);
 			var buf = new u8$1((w == 1 ? fss || ws : w ? 0 : ws) + 12);
 			buf[0] = 1, buf[4] = 4, buf[8] = 8;
 			return {
@@ -313,8 +313,8 @@
 		0,
 		16843009,
 		50528770,
-		134678020,
-		202050057,
+		0x8070604,
+		0xc0b0a09,
 		269422093
 	])).buffer, 0, 36);
 	var llbl = /*#__PURE__ */ b2bl(llb, 0);
@@ -329,9 +329,9 @@
 		0,
 		16843009,
 		50528770,
-		117769220,
-		185207048,
-		252579084,
+		0x7050404,
+		0xb0a0908,
+		0xf0e0d0c,
 		16
 	])).buffer, 0, 53);
 	var mlbl = /*#__PURE__ */ b2bl(mlb, 3);
@@ -606,8 +606,7 @@
 		};
 		return Decompress;
 	}();
-	//#endregion
-	//#region ../../node_modules/.pnpm/fflate@0.8.3/node_modules/fflate/esm/browser.js
+	// ../../node_modules/.pnpm/fflate@0.8.3/node_modules/fflate/esm/browser.js
 	var u8 = Uint8Array;
 	var u16 = Uint16Array;
 	var i32 = Int32Array;
@@ -964,8 +963,7 @@
 	try {
 		td.decode(et, { stream: true });
 	} catch (e) {}
-	//#endregion
-	//#region src/client/remote/inflate.ts
+	// src/client/remote/inflate.ts
 	const kChunkSize = 8192;
 	/**
 	* Inflates a DEFLATE ZIP entry, enforcing its directory size as output
@@ -998,14 +996,13 @@
 		}
 		return output;
 	}
-	//#endregion
-	//#region src/client/remote/zstd-decoder.ts
+	// src/client/remote/zstd-decoder.ts
 	function createZstdDecoder(Decompress) {
 		/**
 		* Maximum history allocation allowed by the viewer (2^25 = 32 MiB).
 		*/
 		const MAX_WINDOW_LOG = 25;
-		const MAX_HISTORY_WORK = 34359738368;
+		const MAX_HISTORY_WORK = 0x800000000;
 		const MAX_FRAME_BLOCK_COUNT = 1e6;
 		/**
 		* Error thrown when zstd data uses a window size too large for fzstd.
@@ -1042,7 +1039,7 @@
 				requireBytes(4);
 				const magic = view.getUint32(offset, true);
 				offset += 4;
-				if ((magic & 4294967280) === 407710288) {
+				if ((magic & 0xfffffff0) === 407710288) {
 					requireBytes(4);
 					const size = view.getUint32(offset, true);
 					offset += 4;
@@ -1050,7 +1047,7 @@
 					offset += size;
 					continue;
 				}
-				if (magic !== 4247762216) throw new Error("Invalid zstd frame");
+				if (magic !== 0xfd2fb528) throw new Error("Invalid zstd frame");
 				requireBytes(1);
 				const descriptor = view.getUint8(offset++);
 				const singleSegment = (descriptor & 32) !== 0;
@@ -1138,8 +1135,7 @@
 			ZstdWindowSizeError
 		};
 	}
-	//#endregion
-	//#region src/client/remote/decompression.worker.ts
+	// src/client/remote/decompression.worker.ts
 	const zstd = createZstdDecoder(Decompress);
 	self.addEventListener("message", (event) => {
 		const message = event.data;
@@ -1169,7 +1165,6 @@
 			});
 		}
 	});
-	//#endregion
 })();
 
 //# sourceMappingURL=decompression.worker.js.map

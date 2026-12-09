@@ -8,6 +8,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
+import zipfile
 from pathlib import Path
 from random import random
 from types import FrameType
@@ -74,7 +76,11 @@ def _rearm_pytest_timeout() -> None:
         pass
 
 
-def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[F], F]:
+def flaky_retry(
+    max_retries: int,
+    item: pytest.Item | None = None,
+    deadline: float = 800,
+) -> Callable[[F], F]:
     """
     Decorator to retry flaky tests up to max_retries times.
 
@@ -98,6 +104,18 @@ def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[
             one added during fixture setup -- fails without retrying: the
             failure is expected, and a flaky pass on a retry would surface as
             a hard ``XPASS(strict)`` failure.
+        deadline: Seconds allowed for all attempts together. No retry starts
+            once it is spent, and the last error is raised. An async attempt
+            still running at the deadline is cancelled, and fails with
+            ``TimeoutError`` even if it absorbs the cancellation and returns.
+            The default sets an 800 s budget for cooperative async test
+            bodies, under the scheduled live-test run's 900 s
+            pytest-timeout, which otherwise kills the xdist worker.
+            Cancellation takes effect at checkpoints; blocking code and
+            shielded cleanup can exceed this budget. Fixture setup and
+            teardown are outside it. A sync attempt cannot be cancelled and
+            runs to completion, so sync retries can still outlast the
+            worker timeout.
 
     Returns:
         Decorated test function that retries on failure
@@ -111,19 +129,43 @@ def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[
 
             @functools.wraps(func)
             async def async_wrapper(*args, **kwargs):
+                end = anyio.current_time() + deadline
                 last_exception = None
                 for attempt in range(max_retries + 1):
+                    deadline_scope = anyio.CancelScope(deadline=end)
+                    # kept as the deadline error's cause, so its traceback
+                    # shows where the attempt was blocked
+                    cancelled: BaseException | None = None
                     try:
-                        return await func(*args, **kwargs)
+                        with deadline_scope:
+                            try:
+                                result = await func(*args, **kwargs)
+                            except anyio.get_cancelled_exc_class() as ex:
+                                cancelled = ex
+                                raise
+                        # an attempt can absorb the cancellation (or shield
+                        # it) and still return; past the deadline it fails
+                        if deadline_scope.cancel_called or anyio.current_time() >= end:
+                            raise TimeoutError(
+                                f"flaky_retry deadline of {deadline}s spent "
+                                f"during attempt {attempt + 1}"
+                            ) from cancelled
+                        return result
                     except (Skipped, XFailed):
                         # pytest.skip()/xfail() are deliberate outcomes, not
                         # flakiness -- honor them without retrying
                         raise
                     except (Exception, OutcomeException) as e:
                         last_exception = e
-                        if attempt < max_retries and not expected_to_fail():
+                        if (
+                            attempt < max_retries
+                            and not expected_to_fail()
+                            and not deadline_scope.cancel_called
+                        ):
                             _rearm_pytest_timeout()
-                            continue
+                            # checked last, so no attempt starts past the deadline
+                            if anyio.current_time() < end:
+                                continue
                         raise last_exception
 
             async_wrapper._flaky_retry = True  # type: ignore[attr-defined]
@@ -131,6 +173,7 @@ def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[
 
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
+            end = time.monotonic() + deadline
             last_exception = None
             for attempt in range(max_retries + 1):
                 try:
@@ -143,7 +186,9 @@ def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[
                     last_exception = e
                     if attempt < max_retries and not expected_to_fail():
                         _rearm_pytest_timeout()
-                        continue
+                        # checked last, so no attempt starts past the deadline
+                        if time.monotonic() < end:
+                            continue
                     raise last_exception
 
         wrapper._flaky_retry = True  # type: ignore[attr-defined]
@@ -227,12 +272,26 @@ def skip_if_no_accelerate(func):
     return skip_if_no_package("accelerate")(func)
 
 
+def skip_if_no_torch(func):
+    return skip_if_no_package("torch")(func)
+
+
 def skip_if_no_transformer_lens(func):
     return skip_if_no_package("transformer_lens")(func)
 
 
 def skip_if_no_nnterp(func):
     return skip_if_no_package("nnterp")(func)
+
+
+def no_flaky_retry(func: F) -> F:
+    """Run a provider test once, without the flaky retry its skip decorator adds.
+
+    For paid live tests whose attempts are costly. Apply it above the
+    provider's `skip_if_no_*` decorator, which opts the test in.
+    """
+    func.__dict__["_needs_flaky_retry"] = False
+    return func
 
 
 def skip_if_no_openai(func):
@@ -402,11 +461,6 @@ def skip_if_no_openrouter(func):
     return pytest.mark.api(skip_if_env_var("OPENROUTER_API_KEY", exists=False)(func))
 
 
-def skip_if_no_together_base_url(func):
-    func._needs_flaky_retry = True
-    return pytest.mark.api(skip_if_env_var("TOGETHER_BASE_URL", exists=False)(func))
-
-
 def skip_if_no_fireworks(func):
     func._needs_flaky_retry = True
     return pytest.mark.api(skip_if_env_var("FIREWORKS_API_KEY", exists=False)(func))
@@ -535,6 +589,16 @@ def skip_if_async_backend(backend):
         return wrapper
 
     return decorator
+
+
+def collide_murmur3(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every Murmur3 hash the same, so an identity resting on one collides."""
+    import mmh3
+
+    monkeypatch.setattr(mmh3, "hash_bytes", lambda *args, **kwargs: bytes(16))
+    monkeypatch.setattr(mmh3, "hash64", lambda *args, **kwargs: (0, 0))
+    monkeypatch.setattr(mmh3, "hash128", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(mmh3, "hash", lambda *args, **kwargs: 0)
 
 
 def skip_if_trio(func):
@@ -751,3 +815,36 @@ async def fail_in_a_group_with_handled_context(outer_cause: bool) -> None:
         outer.__cause__ = ValueError("outer cause")
         with unwrap_exception_group():
             raise outer
+
+
+@contextlib.contextmanager
+def preserve_process_display_type() -> Generator[None, None, None]:
+    """Restore the process display type that an in-process CLI run sets.
+
+    The CLI records its --display (``--json`` forces "none") as the default
+    for later eval calls in the process, so a CLI run in one test would
+    otherwise decide the display of a bare eval in a later one.
+    """
+    from inspect_ai.util import _display
+
+    saved = _display._process_display_type
+    try:
+        yield
+    finally:
+        _display._process_display_type = saved
+
+
+def written_text(directory: Path) -> str:
+    """Everything written beneath `directory` (zip members included)."""
+    text: list[str] = []
+    for path in directory.rglob("*"):
+        if not path.is_file():
+            continue
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as zip:
+                text.extend(
+                    zip.read(name).decode(errors="replace") for name in zip.namelist()
+                )
+        else:
+            text.append(path.read_bytes().decode(errors="replace"))
+    return "\n".join(text)

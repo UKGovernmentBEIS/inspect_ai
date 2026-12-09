@@ -9,9 +9,12 @@ from inspect_ai._util.file import exists, filesystem
 from inspect_ai.log import resolve_sample_attachments
 from inspect_ai.log._condense import condense_sample
 from inspect_ai.log._file import (
+    contained_log_destination,
     log_files_from_ls,
     read_eval_log,
     read_eval_log_async,
+    resolve_local_path,
+    without_excluded_dirs,
     write_eval_log,
 )
 from inspect_ai.log._recorders import create_recorder_for_location
@@ -34,8 +37,11 @@ def convert_eval_logs(
     Args:
         path (str): Path to source log file(s). Should be either a single
             log file or a directory containing log files.
-        to (Literal["eval", "json"]): Format to convert to. If a file is
-            already in the target format it will just be copied to the output dir.
+        to (Literal["eval", "json"]): Format to convert to. Every log is read
+            and rewritten in this format (including a log already in it), which
+            updates logs from older Inspect versions to the current format
+            (e.g. normalizing deprecated constructs and, for `.eval` output,
+            adding sample summaries) rather than copying them byte-for-byte.
         output_dir (str): Output directory to write converted log file(s) to.
         overwrite (bool): Overwrite existing log files (defaults to `False`,
             raising an error if the output file path already exists).
@@ -52,13 +58,14 @@ def convert_eval_logs(
         raise PrerequisiteError(f"Error: path '{path}' does not exist.")
 
     # normalise output dir and ensure it exists
+    output_dir = resolve_local_path(output_dir)
     output_fs = filesystem(output_dir)
     if output_dir.endswith(fs.sep):
         output_dir = output_dir[:-1]
     output_fs.mkdir(output_dir, exist_ok=True)
 
     # convert a single file (input file is relative to the 'path')
-    def convert_file(input_file: str) -> None:
+    def convert_file(input_file: str, output_file: str | None = None) -> None:
         # compute input and ensure output dir exists
         input_name, _ = os.path.splitext(input_file)
         input_dir = os.path.dirname(input_name.replace("\\", "/"))
@@ -77,7 +84,8 @@ def convert_eval_logs(
         output_fs.mkdir(target_dir, exist_ok=True)
 
         # compute full output file and enforce overwrite
-        output_file = f"{output_dir}{output_fs.sep}{output_file_basename}.{to}"
+        if output_file is None:
+            output_file = f"{output_dir}{output_fs.sep}{output_file_basename}.{to}"
         if exists(output_file) and not overwrite:
             raise FileExistsError(
                 f"Output file {output_file} already exists (use --overwrite to overwrite existing files)"
@@ -102,14 +110,16 @@ def convert_eval_logs(
         convert_file(path)
     else:
         root_dir = fs.info(path).name
-        eval_logs = log_files_from_ls(fs.ls(path, recursive=True), None, True)
-        input_files = [
-            eval_log.name.replace(f"{root_dir}/", "", 1) for eval_log in eval_logs
+        files = without_excluded_dirs(fs.ls(path, recursive=True), path, fs)
+        eval_logs = log_files_from_ls(files, None, True)
+        destinations = [
+            contained_log_destination(eval_log.name, root_dir, output_dir, extension=to)
+            for eval_log in eval_logs
         ]
         display().print("Converting log files...")
-        with display().progress(total=len(input_files)) as p:
-            for input_file in input_files:
-                convert_file(input_file)
+        with display().progress(total=len(destinations)) as p:
+            for destination in destinations:
+                convert_file(destination.relative, destination.destination)
                 p.update()
 
 
@@ -172,4 +182,5 @@ async def _stream_convert_file(
         invalidated=log_header.invalidated,
         log_updates=log_header.log_updates,
         config_updates=log_header.config_updates,
+        total_samples=log_header.total_samples,
     )

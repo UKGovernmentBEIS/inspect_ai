@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from contextvars import Token, copy_context
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal, Sequence, cast
+from typing import Any, Literal, Mapping, Sequence, cast
 
 import anyio
 import anyio.lowlevel
@@ -31,7 +31,10 @@ from inspect_ai._eval.handoff import (
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
 from inspect_ai.agent._agent import Agent, is_agent
 from inspect_ai.agent._as_solver import as_solver
-from inspect_ai.model._model_config import model_roles_config_to_model_roles
+from inspect_ai.model._model_config import (
+    ModelConfig,
+    model_roles_config_to_model_roles,
+)
 from inspect_ai.model._model_data.model_data import ModelCost
 from inspect_ai.model._model_info import set_model_cost
 from inspect_ai.model._util import resolve_model_costs, resolve_model_roles
@@ -46,6 +49,7 @@ from inspect_ai._display.core.active import active_display as active_task_displa
 from inspect_ai._display.core.active import display as task_display
 from inspect_ai._eval.task.scan import Scanners, scan_context
 from inspect_ai._sentinel._config import (
+    SentinelProxy,
     SentinelSpec,
     resolve_sentinel_spec,
     sentinel_config,
@@ -68,6 +72,7 @@ from inspect_ai._util.file import absolute_file_path, filesystem
 from inspect_ai._util.log_context import set_run_shape
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.platform import platform_init
+from inspect_ai._util.redact import fill_redacted, redacted_names
 from inspect_ai._util.registry import registry_lookup, registry_package_name
 from inspect_ai.approval._apply import init_tool_approval
 from inspect_ai.approval._policy import (
@@ -80,6 +85,7 @@ from inspect_ai.log import EvalConfig, EvalLog, EvalLogInfo, IncompleteAction
 from inspect_ai.log._file import read_eval_log_async
 from inspect_ai.log._recorders import create_recorder_for_format
 from inspect_ai.log._recorders.buffer import cleanup_sample_buffers
+from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model import (
     GenerateConfig,
     GenerateConfigArgs,
@@ -109,23 +115,28 @@ from inspect_ai.util._display import (
     DisplayType,
     display_type,
     display_type_initialized,
+    init_call_display_type,
     init_display_type,
 )
 from inspect_ai.util._limit import TokenLimit, token_limit_fields
 from inspect_ai.util._notify import build_apprise, init_apprise
 
 from .context import init_eval_context
+from .eval_set_pruning import is_placeholder
 from .loader import resolve_task_file_sandbox, resolve_task_source, resolve_tasks
-from .run import TaskInjection, eval_run
+from .run import eval_run
 from .task import Epochs, PreviousTask, Task, TaskSource
 from .task.enqueue import (
-    TaskEnqueuer,
-    clear_task_enqueuer,
-    create_task_enqueuer,
-    register_task_enqueuer,
+    RunQueue,
+    attempt_scope,
+    bind_run_queue,
+    creator_model,
+    is_fed,
+    unbind_run_queue,
 )
 from .task.images import InputMediaPolicy
-from .task.resolved import ResolvedTask, resolved_model_names, resolved_task_names
+from .task.resolved import ResolvedTask, resolved_model_names
+from .task.sample_source import HANDLE_DATASET_NAME
 from .task.tasks import Tasks
 
 log = logging.getLogger(__name__)
@@ -194,6 +205,8 @@ def eval(
     scan_id: str | None = None,
     task_retry_attempts: int | None = None,
     sentinel: SentinelSpec | None = None,
+    sentinel_proxy: SentinelProxy | None = None,
+    tamper_evident_store: str | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model.
@@ -302,20 +315,27 @@ def eval(
         model_cost_config: YAML or JSON file with model prices for cost tracking
             or dict of model -> `ModelCost`
         max_samples: Maximum number of samples to run in parallel within each task
-            (default is max_connections)
+            (overrides a task's own `max_samples`; default is max_connections)
         max_dataset_memory: Maximum MB of dataset sample data to hold in
             memory per task. When exceeded, samples are paged to a temporary
             file on disk (defaults to None, which keeps all samples in memory).
         max_tasks: Maximum number of tasks to run in parallel
-            (defaults to number of models being evaluated)
+            (defaults to number of models being evaluated). A task cancelled
+            before it starts (`inspect ctl task cancel` or `drain`) is started
+            outside this limit and ends at once with an error log reporting
+            the cancellation, so it never takes a slot.
         max_subprocesses: Maximum number of subprocesses to
             run in parallel (default is the number of processors available to the eval)
         max_sandboxes: Maximum number of sandboxes (per-provider)
             to run in parallel.
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-            even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+            (retained unless `False`; when `False`, inline bytes are replaced with
+            a placeholder). Controls retention only, not media fetching: media
+            referenced by path or URL in fixed task input is materialized for
+            the model (and logged as bytes unless `False`), while unresolved
+            references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -337,6 +357,8 @@ def eval(
         sentinel: Monitors and protocols that watch the agent's steps (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
             A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting.
             Overrides the task's sentinel. Defaults to no sentinel.
+        sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
         **kwargs: Model generation options.
 
     Returns:
@@ -371,6 +393,8 @@ def eval(
                 approval=approval,
                 review=review,
                 sentinel=sentinel,
+                sentinel_proxy=sentinel_proxy,
+                tamper_evident_store=tamper_evident_store,
                 notification=notification,
                 log_level=log_level,
                 log_level_transcript=log_level_transcript,
@@ -498,6 +522,8 @@ async def eval_async(
     scan_id: str | None = None,
     task_retry_attempts: int | None = None,
     sentinel: SentinelSpec | None = None,
+    sentinel_proxy: SentinelProxy | None = None,
+    tamper_evident_store: str | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model (async).
@@ -583,17 +609,21 @@ async def eval_async(
             Requires model cost data via set_model_cost() or --model-cost-config.
         model_cost_config: YAML or JSON file with model prices for cost tracking
             or dict of model -> `ModelCost`
-        max_samples: Maximum number of samples to run in parallel within each task (default is max_connections)
+        max_samples: Maximum number of samples to run in parallel within each task
+            (overrides a task's own `max_samples`; default is max_connections)
         max_dataset_memory: Maximum MB of dataset sample data to hold in
             memory per task. When exceeded, samples are paged to a temporary
             file on disk (defaults to None, which keeps all samples in memory).
         max_tasks: Maximum number of tasks to run in parallel
-            (defaults to number of models being evaluated)
+            (defaults to number of models being evaluated). A task cancelled
+            before it starts (`inspect ctl task cancel` or `drain`) is started
+            outside this limit and ends at once with an error log reporting
+            the cancellation, so it never takes a slot.
         max_subprocesses: Maximum number of subprocesses to run in parallel (default is the number of processors available to the eval)
         max_sandboxes: Maximum number of sandboxes (per-provider) to run in parallel.
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images, even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file (retained unless `False`; when `False`, inline bytes are replaced with a placeholder). Controls retention only, not media fetching: media referenced by path or URL in fixed task input is materialized for the model (and logged as bytes unless `False`), while unresolved references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -611,6 +641,8 @@ async def eval_async(
         sentinel: Monitors and protocols that watch the agent's steps (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
             A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting.
             Overrides the task's sentinel. Defaults to no sentinel.
+        sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
         **kwargs: Model generation options.
 
     Returns:
@@ -658,6 +690,8 @@ async def eval_async(
                 approval=approval,
                 review=review,
                 sentinel=sentinel,
+                sentinel_proxy=sentinel_proxy,
+                tamper_evident_store=tamper_evident_store,
                 notification=notification,
                 log_level=log_level,
                 log_level_transcript=log_level_transcript,
@@ -742,6 +776,8 @@ async def _eval_async_inner(
     approval: str | list[ApprovalPolicy] | ApprovalPolicyConfig | None = None,
     review: str | list[ReviewPolicy] | ReviewPolicyConfig | None = None,
     sentinel: SentinelSpec | None = None,
+    sentinel_proxy: SentinelProxy | None = None,
+    tamper_evident_store: str | None = None,
     notification: bool | str | None = None,
     log_level: str | None = None,
     log_level_transcript: str | None = None,
@@ -796,28 +832,37 @@ async def _eval_async_inner(
     if _eval_async_running:
         raise RuntimeError("Multiple concurrent calls to eval_async are not allowed.")
 
+    # before the running flag, which keeps the display type from changing
+    _init_full_display_without_task_app()
+
     _eval_async_running = True
 
-    # if we are called outside of eval() then set display type to "plain"
-    if not display_type_initialized():
-        init_display_type("plain")
+    # the main try/finally below clears the flag; clear it here if startup
+    # fails before reaching it
+    try:
+        # if we are called outside of eval() then set display type to "plain"
+        if not display_type_initialized():
+            init_display_type("plain")
 
-    # resolve model and task args
-    model_args = resolve_args(model_args)
-    task_args = resolve_args(task_args)
+        # resolve model and task args
+        model_args = resolve_args(model_args)
+        task_args = resolve_args(task_args)
 
-    # apply model cost config
-    if isinstance(model_cost_config, str):
-        cost_data = resolve_args(model_cost_config)
-        for cost_model_name, cost in cost_data.items():
-            set_model_cost(cost_model_name, ModelCost(**cost))
-    elif isinstance(model_cost_config, dict):
-        for k, v in model_cost_config.items():
-            set_model_cost(k, v)
+        # apply model cost config
+        if isinstance(model_cost_config, str):
+            cost_data = resolve_args(model_cost_config)
+            for cost_model_name, cost in cost_data.items():
+                set_model_cost(cost_model_name, ModelCost(**cost))
+        elif isinstance(model_cost_config, dict):
+            for k, v in model_cost_config.items():
+                set_model_cost(k, v)
+    except BaseException:
+        _eval_async_running = False
+        raise
 
     run_id = uuid()
 
-    enqueuer_token: Token[TaskEnqueuer | None] | None = None
+    queue_token: Token[RunQueue | None] | None = None
     trio_cancelled = False
     try:
         # intialise eval
@@ -870,6 +915,26 @@ async def _eval_async_inner(
 
         resolve_model_costs(resolved_tasks, cost_limit)
 
+        # a model created from a log (eval-retry) can have redacted credentials:
+        # refuse them here rather than in every sample. A model passed as a
+        # task or solver argument is not checked: it refuses at its first
+        # request, which can be after the solver has run. A check here would
+        # also refuse a model the run never calls.
+        for resolved_task in resolved_tasks:
+            resolved_task.model._refuse_redacted_credentials(
+                resolved_task.model.config.merge(
+                    resolved_task.task.config.merge(GenerateConfig(**kwargs))
+                ),
+                hint=_RETRY_CREDENTIALS_HINT,
+            )
+            for role_models in (resolved_task.model_roles or {}).values():
+                for role_model in (
+                    role_models if isinstance(role_models, list) else [role_models]
+                ):
+                    role_model._refuse_redacted_credentials(
+                        role_model.config, hint=_RETRY_CREDENTIALS_HINT
+                    )
+
         # make every resolved task's model addressable by the model pause
         # directives up-front, ahead of the dispatcher's own registration
         # (which happens as each batch is prepared, so it lags for tasks fed
@@ -920,6 +985,15 @@ async def _eval_async_inner(
                 "ERROR: --log-shared is not compatible with the json log format."
             )
 
+        if tamper_evident_store is not None:
+            check_supported(
+                log_format=log_format or DEFAULT_LOG_FORMAT,
+                log_samples=log_samples,
+                log_realtime=log_realtime,
+                sentinel=eval_sentinel,
+                sentinel_proxy=sentinel_proxy,
+            )
+
         # resolve solver
         if is_agent(solver):
             solver = as_solver(solver)
@@ -959,9 +1033,10 @@ async def _eval_async_inner(
             else None,
             approval=config_from_approval_policies(approval) if approval else None,
             review=config_from_review_policies(review) if review else None,
-            sentinel=sentinel_config(eval_sentinel)
+            sentinel=sentinel_config(eval_sentinel, relative_to=os.getcwd())
             if eval_sentinel is not None
             else None,
+            sentinel_proxy=sentinel_proxy,
             notification=notification,
             fail_on_error=fail_on_error,
             continue_on_fail=continue_on_fail,
@@ -1011,6 +1086,35 @@ async def _eval_async_inner(
             (t.task.name for t in resolved_tasks),
             run_max_epochs,
         )
+
+        # Bind the run's task queue so additional tasks can be added to this
+        # run while it's in progress — imperatively via `enqueue_task`, or
+        # declaratively via a `TaskSource`. Both resolve against the run's
+        # models / config, and eval_run's dispatcher starts them under this
+        # run_id as soon as a slot is free. Bound before the run-start hooks so
+        # they see the run as in progress (eval_set_pruning.prune_task_call);
+        # tasks they add are held and start after the seed tasks.
+        resolve_added_tasks = functools.partial(
+            _resolve_enqueued_tasks,
+            models=model,
+            model_roles=model_roles,
+            config=GenerateConfig(**kwargs),
+            sandbox=sandbox,
+            sample_shuffle=sample_shuffle,
+            checkpoint=checkpoint,
+            cost_limit=cost_limit,
+        )
+        # every task name the run has seen, so `task:id` sample selectors
+        # resolve against it: the enclosing eval set's tasks (a retry runs a
+        # subset), then each task as it is added
+        queue = RunQueue(
+            run_id,
+            resolve_added_tasks,
+            list(eval_set_tasks or []),
+            results_by_sequence=parallel == 1,
+        )
+        queue_token = bind_run_queue(queue)
+
         await emit_run_start(eval_set_id, run_id, resolved_tasks)
 
         # scan_id is whichever the caller passed explicitly (e.g. eval_retry
@@ -1053,24 +1157,6 @@ async def _eval_async_inner(
         if ctl.keep_alive:
             request_keep_alive()
 
-        # Register a task enqueuer so additional tasks can be added to this run
-        # while it's in progress — imperatively via `enqueue_task`, or
-        # declaratively via a `TaskSource`'s `next_tasks()`. Both resolve against
-        # the run's models / config; the eval loop below runs them under this
-        # run_id after each batch.
-        resolve_added_tasks = functools.partial(
-            _resolve_enqueued_tasks,
-            models=model,
-            model_roles=model_roles,
-            config=GenerateConfig(**kwargs),
-            sandbox=sandbox,
-            sample_shuffle=sample_shuffle,
-            checkpoint=checkpoint,
-            cost_limit=cost_limit,
-        )
-        enqueuer: TaskEnqueuer = create_task_enqueuer(run_id, resolve_added_tasks)
-        enqueuer_token = register_task_enqueuer(enqueuer)
-
         # Imported here rather than at module level: the ACP server pulls in
         # `acp.schema`, whose pydantic models are the single largest cost of
         # `import inspect_ai` / `inspect` CLI startup.
@@ -1099,33 +1185,15 @@ async def _eval_async_inner(
             )
             print_ctl_pointer(control_socket)
             with scan_cm:
-                # The one place eval_run is invoked for a batch of tasks. The
-                # initial tasks run as the first loop iteration below; tasks
+                # The one place eval_run is invoked: the seed and every task
                 # added during the run (via `enqueue_task` or a `TaskSource`)
-                # feed later iterations, all under this run_id. `debug_errors`
-                # is passed only on the parallel==1 path (the multi-task path
-                # never set it — preserved asymmetry).
-                # every task name the run has seen, so `task:id` sample
-                # selectors resolve the same way in every batch: the enclosing
-                # eval set's tasks (a retry runs a subset), then each batch as
-                # it is prepared (an enqueued task sees the ones before it)
-                task_names = list(eval_set_tasks or [])
-
-                async def run_batch(
-                    tasks: list[ResolvedTask],
-                    debug: bool,
-                    inject: TaskInjection | None = None,
-                ) -> list[EvalLog]:
-                    task_names.extend(
-                        name
-                        for name in resolved_task_names(tasks)
-                        if name not in task_names
-                    )
-                    return await eval_run(
+                # run under this run_id, through one dispatcher.
+                logs = EvalLogs(
+                    await eval_run(
                         eval_set_id=eval_set_id,
-                        eval_set_tasks=task_names,
                         run_id=run_id,
-                        tasks=tasks,
+                        queue=queue,
+                        tasks=resolved_tasks,
                         parallel=parallel,
                         eval_config=eval_config,
                         eval_checkpoint=checkpoint,
@@ -1135,6 +1203,8 @@ async def _eval_async_inner(
                         approval=approval,
                         review=review,
                         sentinel=eval_sentinel,
+                        sentinel_proxy=sentinel_proxy,
+                        tamper_evident_store=tamper_evident_store,
                         solver=solver,
                         scanner=scanner,
                         scan_id=scan_id,
@@ -1142,91 +1212,12 @@ async def _eval_async_inner(
                         metadata=metadata,
                         run_samples=run_samples,
                         score=score,
-                        debug_errors=debug,
+                        debug_errors=debug_errors is True,
                         task_retry_attempts=task_retry_attempts,
                         task_source=task_source,
-                        inject=inject,
                         **kwargs,
                     )
-
-                # Run successive batches under this run_id until the run is
-                # exhausted: the seed first, then tasks added imperatively
-                # (enqueue_task) or declaratively (a TaskSource's next_tasks())
-                # feed later iterations, repeating until none remain. A
-                # cancelled batch ends the run. Returns the combined logs.
-                async def run_batches(initial: list[ResolvedTask]) -> EvalLogs:
-                    results: list[EvalLog] = []
-                    pending: list[ResolvedTask] | None = initial
-                    while pending is not None:
-                        batch_logs: list[EvalLog] = []
-                        if parallel == 1:
-                            # one batch in sequence-major order: the dispatcher
-                            # dispatches in queue order (preserving sequence
-                            # grouping at a limit of 1) and, unlike per-group
-                            # sub-batches, sees the whole queue — so a live
-                            # `ctl config --max-tasks` raise starts queued
-                            # tasks immediately
-                            ordered = [
-                                t
-                                for sequence in sorted({t.sequence for t in pending})
-                                for t in pending
-                                if t.sequence == sequence
-                            ]
-                            batch_logs.extend(
-                                await run_batch(ordered, debug_errors is True)
-                            )
-                        else:
-                            # multiple task definitions, run together
-                            batch_logs.extend(await run_batch(pending, False))
-                        results.extend(batch_logs)
-
-                        # a cancelled batch ends the run
-                        if any(r.status == "cancelled" for r in batch_logs):
-                            break
-
-                        # (a TaskSource observes results via sample_complete /
-                        # task_complete, fired as each sample/task finishes —
-                        # so its next_tasks() decision can use them)
-
-                        # next batch under this run_id: imperative additions
-                        # (enqueue_task) first, else the TaskSource's next_tasks()
-                        # (which may block, and ends the run by returning None).
-                        pending = enqueuer.drain() or None
-                        if pending is None and task_source is not None:
-                            next_tasks = await task_source.next_tasks()
-                            pending = (
-                                resolve_added_tasks(next_tasks) if next_tasks else None
-                            )
-                    return EvalLogs(results)
-
-                if task_source is not None and parallel > 1:
-                    # live (TaskSource-driven) run: one eval_run fed additional
-                    # tasks while in progress. Injected tasks — from the source's
-                    # next_tasks(), its sample/task_complete return values, or
-                    # enqueue_task — start on free capacity rather than waiting
-                    # for a batch boundary. This only helps when there is spare
-                    # capacity to fill (parallel > 1); with parallel == 1 we fall
-                    # through to run_batches, whose sequence-major batch order
-                    # preserves sequence grouping at the launch limit (injection
-                    # feeds tasks in resolved, model-major order, which would
-                    # interleave task fan-outs) — and still drives the source
-                    # via enqueuer.drain() / next_tasks().
-                    async def inject_next() -> list[ResolvedTask] | None:
-                        more = await task_source.next_tasks()
-                        return resolve_added_tasks(more) if more else None
-
-                    injection = TaskInjection(
-                        drain=enqueuer.drain,
-                        next=inject_next,
-                        set_wake=lambda fn: setattr(enqueuer, "on_enqueue", fn),
-                    )
-                    logs = EvalLogs(
-                        await run_batch(
-                            resolved_tasks, debug_errors is True, inject=injection
-                        )
-                    )
-                else:
-                    logs = await run_batches(resolved_tasks)
+                )
 
             # keep-alive: after the body, park while the control / ACP
             # servers are still up so `inspect ctl` can read state and
@@ -1274,8 +1265,8 @@ async def _eval_async_inner(
     finally:
         _eval_async_running = False
         # Stop accepting task additions for this run.
-        if enqueuer_token is not None:
-            clear_task_enqueuer(enqueuer_token)
+        if queue_token is not None:
+            unbind_run_queue(queue_token)
         # Clear the process-level EvalState registry and the retry-loop
         # config overrides at the run boundary (after any keep-alive park) —
         # but only for a standalone eval. When nested in an eval-set
@@ -1302,10 +1293,18 @@ def _resolve_enqueued_tasks(
     """Resolve tasks added to a running eval (via ``enqueue_task``).
 
     Bound (via ``functools.partial``) to the run's models / config / roles /
-    sandbox, then handed to the :class:`TaskEnqueuer` so additions resolve
-    consistently with the run. Raises ``ValueError`` if the tasks can't be
-    resolved.
+    sandbox, then handed to the run's :class:`RunQueue` so additions resolve
+    consistently with the run. Tasks added inside a running task attempt
+    resolve once, under that attempt's model (:func:`creator_model`), in place
+    of the run's models; elsewhere they resolve once per run model. Raises
+    ``ValueError`` if the tasks can't be resolved or a task fed through its
+    handle is passed as a ``ResolvedTask`` or ``PreviousTask``, and
+    ``RuntimeError`` for a placeholder left by eval-set selection pruning
+    (``is_placeholder``).
     """
+    attempt_model = creator_model()
+    if attempt_model is not None:
+        models = [attempt_model]
 
     def resolve() -> list[ResolvedTask]:
         resolved_roles = resolve_model_roles(model_roles)
@@ -1340,6 +1339,23 @@ def _resolve_enqueued_tasks(
     ]
     if not resolved:
         raise ValueError("No tasks to enqueue (resolution produced none).")
+    first = tasks[0] if isinstance(tasks, list) and tasks else tasks
+    if isinstance(first, (ResolvedTask, PreviousTask)) and any(
+        is_fed(resolved_task.task) for resolved_task in resolved
+    ):
+        raise ValueError(
+            "Tasks fed through a handle (samples_from_handle()) must start "
+            "fresh; pass the Task."
+        )
+    for resolved_task in resolved:
+        if is_placeholder(resolved_task.task):
+            raise RuntimeError(
+                f"Task '{resolved_task.task.name}' was skipped by eval-set "
+                "selection pruning, so it has no dataset, solver or scorer. "
+                "Build tasks to add inside the running task (for example, "
+                "call enqueue_task(child()) in a solver), or set "
+                "INSPECT_EVAL_SET_NO_PRUNE=1."
+            )
     resolve_model_costs(resolved, cost_limit)
     return resolved
 
@@ -1384,6 +1400,12 @@ def eval_retry(
     checkpoint: CheckpointConfig | bool | None = None,
     incomplete_action: IncompleteAction = "retry",
     incomplete_max: int | float | None = None,
+    model_cost_config: str | dict[str, ModelCost] | None = None,
+    sentinel_proxy: SentinelProxy | None = None,
+    extra_headers: dict[str, str] | None = None,
+    model_args: dict[str, Any] | str = dict(),
+    model_roles: ModelRoles | None = None,
+    tamper_evident_store: str | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1395,11 +1417,16 @@ def eval_retry(
         log_dir: Output path for logging results
             (defaults to file log in ./logs directory).
         log_format: Format for writing log files (defaults
-            to "eval", the native high-performance format).
+            to the format of the log being retried, inferred from its `.eval`/`.json`
+            extension -- or the first such log when retrying multiple logs --
+            otherwise "eval", the native high-performance format).
         max_samples: Maximum number of samples to run in parallel within each task
             (default is max_connections)
         max_tasks: Maximum number of tasks to run in parallel
-            (defaults to number of models being evaluated)
+            (defaults to number of models being evaluated). A task cancelled
+            before it starts (`inspect ctl task cancel` or `drain`) is started
+            outside this limit and ends at once with an error log reporting
+            the cancellation, so it never takes a slot.
         max_subprocesses: Maximum number of subprocesses to
             run in parallel (default is the number of processors available to the eval)
         max_sandboxes: Maximum number of sandboxes (per-provider)
@@ -1426,8 +1453,13 @@ def eval_retry(
             so they can be debugged (defaults to False).
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-            even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+            (defaults to the setting of the log being retried, or retained
+            unless `False`; when `False`, inline bytes are replaced with a
+            placeholder). Controls retention only, not media fetching: media
+            referenced by path or URL in fixed task input is materialized for
+            the model (and logged as bytes unless `False`), while unresolved
+            references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -1483,15 +1515,28 @@ def eval_retry(
             `"retry"` (default) re-runs them; `"error"` resolves them as
             operator terminations — if that leaves every expected sample
             final, the recovered log finalizes as `status="success"` and is
-            returned without retrying. A finalized log lives at
+            returned without retrying (unless it has invalidated samples, which
+            re-run). A finalized log lives at
             `<name>-recovered.eval` alongside the crashed log rather than in
             `log_dir`, so read its location from `EvalLog.location`.
+        sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, as `eval()` takes it. Defaults to what the log records. Experimental: not yet a stable API; may change without notice.
         incomplete_max: Safety threshold for `incomplete_action="error"`
             (count if >= 1, or proportion of expected samples if strictly
             less than 1, so `1.0` means one sample, not 100%): when more
             than this many samples are in progress, fall back to the default
             recover-and-retry behavior. Has no effect (a warning is logged)
             with `incomplete_action="retry"`.
+        model_cost_config: YAML or JSON file with model prices for cost tracking
+            (or dictionary of model names to ModelCost instances).
+        extra_headers: Values for request headers the log has redacted (logs
+            don't record credentials). Other headers are not added or changed.
+        model_args: Values for model args the log has redacted (a dictionary,
+            or a path to a JSON or YAML config file). Other args are not
+            added or changed.
+        model_roles: Models whose headers and args give the values the log has
+            redacted in the role of the same name. Nothing else about a role
+            is changed. Not supported for a role with more than one model.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
 
     Returns:
         List of EvalLog (one for each task)
@@ -1541,6 +1586,12 @@ def eval_retry(
             checkpoint=checkpoint,
             incomplete_action=incomplete_action,
             incomplete_max=incomplete_max,
+            model_cost_config=model_cost_config,
+            sentinel_proxy=sentinel_proxy,
+            tamper_evident_store=tamper_evident_store,
+            extra_headers=extra_headers,
+            model_args=model_args,
+            model_roles=model_roles,
         )
 
     result = task_display().run_task_app(with_async_fs(run_task_app))
@@ -1575,6 +1626,58 @@ def _requalify_sample_ids(
         return f"{task}:{sample_id}"
     else:
         return sample_id
+
+
+_RETRY_CREDENTIALS_HINT = (
+    " A retry can take headers and model args again, in `extra_headers`, "
+    "`model_args` or `model_roles` (`--extra-headers`, `-M`, `--model-role`)."
+)
+
+
+def _fill_headers(
+    config: GenerateConfig, extra_headers: Mapping[str, str] | None
+) -> GenerateConfig:
+    """Copy of a config from a log, with redacted headers taken from `extra_headers`."""
+    headers = config.extra_headers
+    return config.model_copy(
+        update={"extra_headers": fill_redacted(headers, extra_headers)}
+        if headers
+        else None
+    )
+
+
+def _fill_model_roles(
+    logged: dict[str, ModelConfig | list[ModelConfig]] | None,
+    supplied: ModelRoles | None,
+) -> dict[str, ModelConfig | list[ModelConfig]] | None:
+    """Model roles from a log, with redacted credentials taken from `supplied`.
+
+    A role with nothing redacted is left as it is: what is supplied for it is
+    not used, so several models are not an error.
+    """
+    if not logged or not supplied:
+        return logged
+    filled = dict(logged)
+    for role, config in logged.items():
+        configs = config if isinstance(config, list) else [config]
+        if role not in supplied or not any(
+            redacted_names(c.config.extra_headers) or redacted_names(c.args)
+            for c in configs
+        ):
+            continue
+        model = (resolve_model_roles({role: supplied[role]}) or {})[role]
+        if isinstance(config, list) or isinstance(model, list):
+            raise PrerequisiteError(
+                f"Credentials can't be supplied for model role '{role}': a role "
+                "with more than one model is not supported."
+            )
+        filled[role] = config.model_copy(
+            update={
+                "config": _fill_headers(config.config, model.config.extra_headers),
+                "args": fill_redacted(config.args, model.model_args),
+            }
+        )
+    return filled
 
 
 def _check_merged_log_retry(eval_log: EvalLog) -> None:
@@ -1632,6 +1735,12 @@ async def eval_retry_async(
     checkpoint: CheckpointConfig | bool | None = None,
     incomplete_action: IncompleteAction = "retry",
     incomplete_max: int | float | None = None,
+    model_cost_config: str | dict[str, ModelCost] | None = None,
+    sentinel_proxy: SentinelProxy | None = None,
+    extra_headers: dict[str, str] | None = None,
+    model_args: dict[str, Any] | str = dict(),
+    model_roles: ModelRoles | None = None,
+    tamper_evident_store: str | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1641,10 +1750,13 @@ async def eval_retry_async(
           "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         log_level_transcript: Level for logging to the log file (defaults to "info")
         log_dir: Output path for logging results (defaults to file log in ./logs directory).
-        log_format: Format for writing log files (defaults to "eval", the native high-performance format).
+        log_format: Format for writing log files (defaults to the format of the log being retried, inferred from its `.eval`/`.json` extension -- or the first such log when retrying multiple logs -- otherwise "eval", the native high-performance format).
         max_samples: Maximum number of samples to run in parallel within each task
            (default is max_connections)
-        max_tasks: Maximum number of tasks to run in parallel (default is 1)
+        max_tasks: Maximum number of tasks to run in parallel (default is 1).
+            A task cancelled before it starts (`inspect ctl task cancel` or
+            `drain`) is started outside this limit and ends at once with an
+            error log reporting the cancellation, so it never takes a slot.
         max_subprocesses: Maximum number of subprocesses to run in parallel (default is the number of processors available to the eval)
         max_sandboxes: Maximum number of sandboxes (per-provider) to run in parallel.
         sandbox_cleanup: Cleanup sandbox environments after task completes
@@ -1667,8 +1779,13 @@ async def eval_retry_async(
            so they can be debugged (defaults to False).
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-           even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+           (defaults to the setting of the log being retried, or retained
+           unless `False`; when `False`, inline bytes are replaced with a
+           placeholder). Controls retention only, not media fetching: media
+           referenced by path or URL in fixed task input is materialized for
+           the model (and logged as bytes unless `False`), while unresolved
+           references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -1706,15 +1823,28 @@ async def eval_retry_async(
             `"retry"` (default) re-runs them; `"error"` resolves them as
             operator terminations — if that leaves every expected sample
             final, the recovered log finalizes as `status="success"` and is
-            returned without retrying. A finalized log lives at
+            returned without retrying (unless it has invalidated samples, which
+            re-run). A finalized log lives at
             `<name>-recovered.eval` alongside the crashed log rather than in
             `log_dir`, so read its location from `EvalLog.location`.
+        sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, as `eval()` takes it. Defaults to what the log records. Experimental: not yet a stable API; may change without notice.
         incomplete_max: Safety threshold for `incomplete_action="error"`
             (count if >= 1, or proportion of expected samples if strictly
             less than 1, so `1.0` means one sample, not 100%): when more
             than this many samples are in progress, fall back to the default
             recover-and-retry behavior. Has no effect (a warning is logged)
             with `incomplete_action="retry"`.
+        model_cost_config: YAML or JSON file with model prices for cost tracking
+            (or dictionary of model names to ModelCost instances).
+        extra_headers: Values for request headers the log has redacted (logs
+            don't record credentials). Other headers are not added or changed.
+        model_args: Values for model args the log has redacted (a dictionary,
+            or a path to a JSON or YAML config file). Other args are not
+            added or changed.
+        model_roles: Models whose headers and args give the values the log has
+            redacted in the role of the same name. Nothing else about a role
+            is changed. Not supported for a role with more than one model.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
 
     Returns:
         List of EvalLog (one for each task)
@@ -1774,10 +1904,11 @@ async def eval_retry_async(
                         eval_log.location, cleanup=False, trust_log=True
                     )
                 retry_eval_logs[i] = recovered
-                if recovered.status == "success":
+                if recovered.status == "success" and not recovered.invalidated:
                     # recovery resolved every in-progress sample and finalized
                     # the log — there is nothing left to retry (and the
-                    # recovered file is the final log, so don't clean it up)
+                    # recovered file is the final log, so don't clean it up).
+                    # An invalidated sample still has to re-run.
                     finalized_indexes.add(i)
                 elif recovered.location:
                     recovered_files[i] = recovered.location
@@ -1786,7 +1917,17 @@ async def eval_retry_async(
             except Exception as ex:
                 log.warning(f"Recovery failed for {eval_log.location}: {ex}")
 
+    # a task fed through its handle ran only the samples its creator sent
+    for eval_log in retry_eval_logs:
+        if eval_log.eval.dataset.name == HANDLE_DATASET_NAME:
+            raise PrerequisiteError(
+                f"Task '{eval_log.eval.task}' took its samples through its "
+                "handle (samples_from_handle()), so it cannot be retried on "
+                "its own; retry the task that added it."
+            )
+
     # eval them in turn
+    supplied_model_args = resolve_args(model_args)
     eval_logs: list[EvalLog] = []
     for i, eval_log in enumerate(retry_eval_logs):
         # don't start another retry once the caller is cancelled (under trio
@@ -1832,16 +1973,22 @@ async def eval_retry_async(
             else None
         )
 
-        # resolve the model
+        # resolve the model. Redacted credentials come only from the caller:
+        # one the reloaded task sets itself (a header in its config, a role
+        # model) is not used, because the log does not record whether a value
+        # came from the task or from the caller of the eval, and the task's
+        # could be sent in place of one the caller chose.
         model = get_model(
             model=eval_log.eval.model,
-            config=eval_log.eval.model_generate_config,
+            config=_fill_headers(eval_log.eval.model_generate_config, extra_headers),
             base_url=eval_log.eval.model_base_url,
-            **eval_log.eval.model_args,
+            **fill_redacted(eval_log.eval.model_args, supplied_model_args),
         )
 
         # resolve model roles
-        model_roles = model_roles_config_to_model_roles(eval_log.eval.model_roles)
+        retry_model_roles = model_roles_config_to_model_roles(
+            _fill_model_roles(eval_log.eval.model_roles, model_roles)
+        )
 
         # collect the rest of the params we need for the eval
         task_args = eval_log.eval.task_args_passed
@@ -1868,6 +2015,11 @@ async def eval_retry_async(
         approval = eval_log.eval.config.approval
         review = eval_log.eval.config.review
         sentinel = eval_log.eval.config.sentinel
+        retry_sentinel_proxy = (
+            sentinel_proxy
+            if sentinel_proxy is not None
+            else eval_log.eval.config.sentinel_proxy
+        )
         notification: bool | str | None = eval_log.eval.config.notification
         message_limit = eval_log.eval.config.message_limit
         config_token_limit = eval_log.eval.config.token_limit
@@ -1882,7 +2034,10 @@ async def eval_retry_async(
         turn_limit = eval_log.eval.config.turn_limit
         time_limit = eval_log.eval.config.time_limit
         working_limit = eval_log.eval.config.working_limit
-        max_samples = max_samples or eval_log.eval.config.max_samples
+        cost_limit = eval_log.eval.config.cost_limit
+        max_dataset_memory = eval_log.eval.config.max_dataset_memory
+        # per log: one run's tasks can record different values
+        retry_max_samples = max_samples or eval_log.eval.config.max_samples
         max_tasks = max_tasks or eval_log.eval.config.max_tasks
         max_subprocesses = max_subprocesses or eval_log.eval.config.max_subprocesses
         max_sandboxes = max_sandboxes or eval_log.eval.config.max_sandboxes
@@ -1959,7 +2114,7 @@ async def eval_retry_async(
             acp_server if acp_server is not None else eval_log.eval.config.acp_server
         )
 
-        config = eval_log.plan.config
+        config = _fill_headers(eval_log.plan.config, extra_headers)
         config.max_retries = (
             max_retries if max_retries is not None else config.max_retries
         )
@@ -2002,7 +2157,7 @@ async def eval_retry_async(
                     log_info=None,
                 ),
                 model=model,
-                model_roles=model_roles,
+                model_roles=retry_model_roles,
                 task_args=task_args,
                 sandbox=eval_log.eval.sandbox,
                 sandbox_cleanup=sandbox_cleanup,
@@ -2015,6 +2170,8 @@ async def eval_retry_async(
                 approval=approval,
                 review=review,
                 sentinel=sentinel,
+                sentinel_proxy=retry_sentinel_proxy,
+                tamper_evident_store=tamper_evident_store,
                 notification=notification,
                 log_level=log_level,
                 log_level_transcript=log_level_transcript,
@@ -2034,7 +2191,10 @@ async def eval_retry_async(
                 turn_limit=turn_limit,
                 time_limit=time_limit,
                 working_limit=working_limit,
-                max_samples=max_samples,
+                cost_limit=cost_limit,
+                model_cost_config=model_cost_config,
+                max_samples=retry_max_samples,
+                max_dataset_memory=max_dataset_memory,
                 max_tasks=max_tasks,
                 max_subprocesses=max_subprocesses,
                 max_sandboxes=max_sandboxes,
@@ -2138,7 +2298,8 @@ def eval_resolve_tasks(
             init_active_model(m, config)
             if task_source is not None:
                 if seed is None:
-                    seed = task_source.initial_tasks()
+                    with attempt_scope(None):
+                        seed = task_source.initial_tasks()
                 batch: Tasks = seed
             else:
                 batch = tasks
@@ -2159,6 +2320,14 @@ def eval_resolve_tasks(
                 )
             )
 
+    for resolved_task in resolved_tasks:
+        if is_fed(resolved_task.task):
+            raise PrerequisiteError(
+                f"Task '{resolved_task.task.name}' takes its samples through its "
+                "handle (samples_from_handle()), so it cannot be run or retried "
+                "on its own; run or retry the task that adds it."
+            )
+
     if isinstance(approval, str | ApprovalPolicyConfig):
         approval = approval_policies_from_config(approval)
     init_tool_approval(approval)
@@ -2171,6 +2340,40 @@ def eval_resolve_tasks(
 
     # return tasks, approval, and review
     return resolved_tasks, approval, review
+
+
+def _init_full_display_without_task_app() -> None:
+    """Use "rich" in place of "full" when no textual task app is running.
+
+    The full (textual) display needs the task app that eval() runs. An
+    eval_async() or eval_retry_async() called outside eval() has none, so it
+    uses "rich". If that change is refused because other Rich output uses a
+    textual display, raises PrerequisiteError rather than run without the app.
+    """
+    from inspect_ai._display.core.active import active_display, display
+    from inspect_ai._display.textual.display import TextualDisplay
+
+    if not display_type_initialized() or display_type() != "full":
+        return
+
+    # "full" uses the textual display only on a terminal; its app stays on
+    # the display after eval() returns, so check that it is running
+    active = display()
+    if not isinstance(active, TextualDisplay):
+        return
+    app = getattr(active, "app", None)
+    if app is not None and app.is_running:
+        return
+
+    if init_display_type("rich") == "full" and isinstance(
+        active_display(), TextualDisplay
+    ):
+        raise PrerequisiteError(
+            "eval_async() can't use the 'full' display outside eval(), and "
+            "can't change to the 'rich' display while other Rich output is "
+            "open. Set INSPECT_DISPLAY to 'rich' or 'plain', or call "
+            "eval_async() after that output closes."
+        )
 
 
 def init_eval_display(
@@ -2192,9 +2395,12 @@ def init_eval_display(
     # apply default and init
     if not run_samples:
         display = "none"
-    else:
-        display = display or display_type()
-    init_display_type(display)
+    if display is None:
+        # the project .env can set INSPECT_DISPLAY
+        from inspect_ai._util.dotenv import init_dotenv
+
+        init_dotenv()
+    init_call_display_type(display)
 
     # adapt task/samples as required if we are in conversation mode
     if display_type() == "conversation":

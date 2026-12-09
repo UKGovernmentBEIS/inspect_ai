@@ -419,7 +419,7 @@ async def _continue_interrupted_history(model: str) -> None:
 
 @skip_if_no_google
 async def test_repaired_history_continues_on_google() -> None:
-    await _continue_interrupted_history("google/gemini-2.5-flash")
+    await _continue_interrupted_history("google/gemini-3.5-flash-lite")
 
 
 @skip_if_no_bedrock
@@ -510,6 +510,17 @@ async def test_subscribe_turn_state_fires_cancelled_on_interrupt() -> None:
 
     assert raised
     assert states == ["started", "cancelled"]
+
+
+async def test_subscribe_turn_state_fires_ended_when_turn_raises() -> None:
+    """A turn left by an exception (e.g. a sample limit) still reports "ended"."""
+    ch = AgentChannel()
+    states: list[str] = []
+    ch.subscribe_turn_state(lambda s: states.append(s))
+    with pytest.raises(ValueError):
+        with ch.turn_scope():
+            raise ValueError("limit")
+    assert states == ["started", "ended"]
 
 
 def test_subscribe_turn_state_unsubscribe_is_idempotent() -> None:

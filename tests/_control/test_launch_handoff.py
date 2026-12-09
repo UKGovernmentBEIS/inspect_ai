@@ -268,6 +268,40 @@ def test_eval_json_null_control_when_server_disabled(
     assert records[-1]["event"] == "done"
 
 
+def test_eval_json_display_does_not_decide_a_later_bare_eval(
+    short_data_dir: Path, monkeypatch: pytest.MonkeyPatch, fresh_display: None
+) -> None:
+    from test_helpers.utils import preserve_process_display_type
+
+    from inspect_ai import Task, eval
+    from inspect_ai.dataset import Sample
+    from inspect_ai.solver import Generate, Solver, TaskState, solver
+    from inspect_ai.util._display import display_type
+
+    # a test's boundary, as the autouse fixture applies it: --json makes
+    # "none" the process display type
+    with preserve_process_display_type():
+        _run_eval_json(short_data_dir, monkeypatch, ["--ctl-server=false"])
+
+    types: list[str] = []
+
+    @solver
+    def record() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            types.append(display_type())
+            return state
+
+        return solve
+
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    eval(
+        Task(dataset=[Sample(input="hi")], solver=record()),
+        model="mockllm/model",
+        log_dir=str(short_data_dir / "bare"),
+    )
+    assert types == ["rich"]
+
+
 def test_eval_json_overrides_trace(
     short_data_dir: Path, monkeypatch: pytest.MonkeyPatch, fresh_display: None
 ) -> None:
