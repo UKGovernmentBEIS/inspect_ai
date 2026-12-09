@@ -1,6 +1,7 @@
 """Telemetry on Docker execs, with the CLI and the Engine API client replaced."""
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -11,7 +12,8 @@ from test_helpers.sandbox import CannedSandbox
 from inspect_ai._telemetry import _registrations
 from inspect_ai._telemetry._context import ExecContext
 from inspect_ai._telemetry._ids import traceparent
-from inspect_ai._telemetry._settings import EXEC_REGISTRATIONS_ENV
+from inspect_ai._telemetry._settings import AGENT_TELEMETRY_ENV, EXEC_REGISTRATIONS_ENV
+from inspect_ai._util import logger as logger_module
 from inspect_ai.event._sandbox import SandboxEvent
 from inspect_ai.log._transcript import Transcript, init_transcript
 from inspect_ai.util import ExecResult, SandboxTimeoutError
@@ -60,7 +62,7 @@ class FakeDocker:
     ) -> EngineExecResult:
         if self.error is not None:
             raise self.error
-        self.envs.append(dict(kwargs["env"]))
+        self.envs.append(dict(kwargs["env"] or {}))
         return EngineExecResult(
             returncode=self.returncode,
             stdout=b"",
@@ -68,6 +70,11 @@ class FakeDocker:
             pid=4242,
             exec_id="exec-1",
         )
+
+
+@pytest.fixture(autouse=True)
+def telemetry_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(AGENT_TELEMETRY_ENV, "1")
 
 
 @pytest.fixture(params=["cli", "api"])
@@ -250,5 +257,65 @@ async def test_other_providers_add_no_metadata() -> None:
     init_transcript(transcript)
     result = ExecResult(success=True, returncode=0, stdout="", stderr="")
     await SandboxEnvironmentProxy(CannedSandbox.returning(result)).exec(["true"])
+    (event,) = sandbox_events(transcript)
+    assert event.metadata is None
+
+
+def telemetry_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(AGENT_TELEMETRY_ENV)
+
+
+@pytest.mark.parametrize("value", ["true", "YES"])
+async def test_the_switch_accepts_true_and_yes(
+    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv(AGENT_TELEMETRY_ENV, value)
+    await sandbox().exec(["true"])
+    assert "INSPECT_EXEC_ID" in docker.envs[0]
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "false"])
+async def test_switch_off_leaves_the_exec_environment_unchanged(
+    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    in_sample(monkeypatch, "tool-span")
+    if value is None:
+        telemetry_off(monkeypatch)
+    else:
+        monkeypatch.setenv(AGENT_TELEMETRY_ENV, value)
+    await sandbox().exec(["true"])
+    await sandbox().exec(["true"], env={"A": "1"})
+    assert docker.envs == [{}, {"A": "1"}]
+
+
+async def test_switch_off_writes_no_registrations(
+    docker: FakeDocker,
+    registrations: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    telemetry_off(monkeypatch)
+    monkeypatch.setattr(logger_module, "_warned", [])
+    with caplog.at_level(logging.WARNING):
+        await sandbox().exec(["true"])
+        await sandbox().exec(["true"])
+    assert not registrations.exists()
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if EXEC_REGISTRATIONS_ENV in r.getMessage()
+    ]
+    assert warnings == [
+        f"{EXEC_REGISTRATIONS_ENV} is ignored unless {AGENT_TELEMETRY_ENV} is set."
+    ]
+
+
+async def test_switch_off_adds_no_event_metadata(
+    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    telemetry_off(monkeypatch)
+    transcript = Transcript()
+    init_transcript(transcript)
+    await SandboxEnvironmentProxy(sandbox()).exec(["true"])
     (event,) = sandbox_events(transcript)
     assert event.metadata is None

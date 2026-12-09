@@ -16,7 +16,7 @@ import anyio
 from anyio.abc import ByteReceiveStream
 from typing_extensions import override
 
-from inspect_ai._telemetry._context import current_exec_context
+from inspect_ai._telemetry._context import ExecContext, current_exec_context
 from inspect_ai._telemetry._event_metadata import report_exec_telemetry
 from inspect_ai._telemetry._ids import (
     EXEC_MARKER_ENV,
@@ -26,6 +26,7 @@ from inspect_ai._telemetry._ids import (
 )
 from inspect_ai._telemetry._labels import sample_container_labels
 from inspect_ai._telemetry._registrations import exec_finished, register_exec
+from inspect_ai._telemetry._settings import agent_telemetry_enabled
 from inspect_ai._util.cpu import effective_cpu_count
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.trace import trace_action
@@ -231,13 +232,18 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         from inspect_ai.log._samples import sample_active
 
         sample = sample_active()
+        labels = (
+            sample_container_labels(current_exec_context())
+            if agent_telemetry_enabled()
+            else {}
+        )
         project = await ComposeProject.create(
             name=task_project_name(task_name, compose_project_prefix(config)),
             config=config,
             sample_id=sample.sample.id if sample is not None else None,
             epoch=sample.epoch if sample is not None else None,
             env=env,
-            labels=sample_container_labels(current_exec_context()) or None,
+            labels=labels or None,
         )
 
         # note that the project is running
@@ -363,23 +369,28 @@ class DockerSandboxEnvironment(SandboxEnvironment):
             args.append("--user")
             args.append(user)
 
-        # The marker replaces a caller's value, since it identifies this exec
-        # to telemetry.
-        marker = new_exec_marker()
-        exec_env = {**(env or {}), EXEC_MARKER_ENV: marker}
-        context = current_exec_context()
-        if context.sample_uuid is not None and context.span_id is not None:
-            # A caller's TRACEPARENT is kept, since it may belong to an agent's
-            # own trace.
-            exec_env.setdefault(
-                TRACEPARENT_ENV, traceparent(context.sample_uuid, context.span_id)
-            )
+        marker: str | None = None
+        context: ExecContext | None = None
+        exec_env = env
+        if agent_telemetry_enabled():
+            # The marker replaces a caller's value, since it identifies this
+            # exec to telemetry.
+            marker = new_exec_marker()
+            exec_env = {**(env or {}), EXEC_MARKER_ENV: marker}
+            context = current_exec_context()
+            if context.sample_uuid is not None and context.span_id is not None:
+                # A caller's TRACEPARENT is kept, since it may belong to an
+                # agent's own trace.
+                exec_env.setdefault(
+                    TRACEPARENT_ENV, traceparent(context.sample_uuid, context.span_id)
+                )
 
         # Forward environment commands to docker compose exec so they
         # will be available to the bash command
-        for key, value in exec_env.items():
-            args.append("--env")
-            args.append(f"{key}={value}")
+        if exec_env:
+            for key, value in exec_env.items():
+                args.append("--env")
+                args.append(f"{key}={value}")
 
         # wrap with in-container `timeout` so the actual process tree
         # is killed when the timeout fires (docker exec detaches on
@@ -404,14 +415,15 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         host_timeout = timeout + 10 if timeout is not None else None
 
         socket_path = await _engine_api_socket()
-        register_exec(
-            marker,
-            context,
-            sandbox="docker",
-            project=self._project.name,
-            service=self._service,
-            exec_path="cli" if socket_path is None else "api",
-        )
+        if marker is not None and context is not None:
+            register_exec(
+                marker,
+                context,
+                sandbox="docker",
+                project=self._project.name,
+                service=self._service,
+                exec_path="cli" if socket_path is None else "api",
+            )
         start_time = time.monotonic()
         try:
             if socket_path is None:
@@ -438,24 +450,27 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                     timeout_retry=timeout_retry,
                 )
         except TimeoutError as ex:
-            exec_finished(marker, error=type(ex).__name__)
+            if marker is not None:
+                exec_finished(marker, error=type(ex).__name__)
             # the host-side timeout expired: the in-container timeout had its
             # chance to end the command and return cleanly, and did not, so
             # the daemon or the container stopped answering. whether the
             # command is still running is unknown.
             raise SandboxTimeoutError(str(ex), reason="no_response") from ex
         except BaseException as ex:
-            exec_finished(marker, error=type(ex).__name__)
+            if marker is not None:
+                exec_finished(marker, error=type(ex).__name__)
             raise
         exec_result = outcome.result
-        exec_finished(
-            marker,
-            exit_code=exec_result.returncode,
-            pid=outcome.pid,
-            exec_id=outcome.exec_id,
-            container_id=outcome.container_id,
-        )
-        report_exec_telemetry(marker, outcome.pid)
+        if marker is not None:
+            exec_finished(
+                marker,
+                exit_code=exec_result.returncode,
+                pid=outcome.pid,
+                exec_id=outcome.exec_id,
+                container_id=outcome.container_id,
+            )
+            report_exec_telemetry(marker, outcome.pid)
 
         # In-container timeouts return exit codes without triggering host retries.
         # Timeout exit codes vary by implementation:

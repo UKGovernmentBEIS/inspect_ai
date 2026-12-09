@@ -1,9 +1,9 @@
 """Exec registration records, which a correlator joins with kernel events.
 
-A sandbox provider calls `register_exec()` before it runs a command and
-`exec_finished()` after. Both do nothing unless `INSPECT_EXEC_REGISTRATIONS`
-is set, and neither raises: a failed write is logged once per path and the
-exec goes on.
+With `INSPECT_AGENT_TELEMETRY` set, a sandbox provider calls `register_exec()`
+before it runs a command and `exec_finished()` after. Both do nothing unless
+`INSPECT_EXEC_REGISTRATIONS` is set, and neither raises: a failed write is
+logged once per path and the exec goes on.
 """
 
 from datetime import datetime, timezone

@@ -9,7 +9,7 @@ from test_helpers.utils import skip_if_no_docker
 
 from inspect_ai import Task, eval
 from inspect_ai._telemetry._ids import traceparent
-from inspect_ai._telemetry._settings import EXEC_REGISTRATIONS_ENV
+from inspect_ai._telemetry._settings import AGENT_TELEMETRY_ENV, EXEC_REGISTRATIONS_ENV
 from inspect_ai.dataset import Sample
 from inspect_ai.event import SandboxEvent, SpanBeginEvent, ToolEvent
 from inspect_ai.log import EvalSample
@@ -44,6 +44,7 @@ def run_scenario(
 ) -> tuple[EvalSample, list[dict[str, Any]]]:
     registrations = tmp_path / "registrations.jsonl"
     monkeypatch.setenv("INSPECT_DOCKER_EXEC", path)
+    monkeypatch.setenv(AGENT_TELEMETRY_ENV, "1")
     monkeypatch.setenv(EXEC_REGISTRATIONS_ENV, str(registrations))
     (log,) = eval(f"{SCENARIOS}@{name}", log_dir=str(tmp_path / "logs"))
     assert log.status == "success", log.error
@@ -154,7 +155,10 @@ def container_labels() -> Solver:
 
 @skip_if_no_docker
 @pytest.mark.slow
-def test_sample_containers_have_inspect_labels(tmp_path: Path) -> None:
+def test_sample_containers_have_inspect_labels(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(AGENT_TELEMETRY_ENV, "1")
     task = Task(
         dataset=[Sample(input="x")], solver=container_labels(), sandbox="docker"
     )

@@ -7,6 +7,7 @@ set -euo pipefail
 
 export DOCKER_CONTEXT="${DOCKER_CONTEXT:-lima-telemetry}"
 export INSPECT_DOCKER_EXEC=api
+export INSPECT_AGENT_TELEMETRY=1
 CAPTURE="$PWD/prototypes/agent_telemetry/vm/capture_scenario.sh"
 FIXTURES="tests/telemetry/fixtures/scenarios"
 WORK="$(mktemp -d)"

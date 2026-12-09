@@ -3,7 +3,8 @@
 `ExecResult` has no fields for it, and adding them would change a public type
 and the log schema. Instead the event-recording proxy puts an empty
 `ExecTelemetry` in a context variable before it calls the provider's `exec`,
-and the provider fills it in. Values go in the event's `metadata`.
+and the provider fills it in. Values go in the event's `metadata`. Nothing is
+captured unless `INSPECT_AGENT_TELEMETRY` is set.
 """
 
 import contextlib
@@ -11,6 +12,8 @@ from contextvars import ContextVar
 from typing import Iterator
 
 from pydantic import JsonValue
+
+from ._settings import agent_telemetry_enabled
 
 EXEC_MARKER_KEY = "exec_marker"
 HOST_PID_KEY = "host_pid"
@@ -34,8 +37,14 @@ class ExecTelemetry:
 
 
 @contextlib.contextmanager
-def capture_exec_telemetry() -> Iterator[ExecTelemetry]:
-    """Collect what a provider reports with `report_exec_telemetry()` in the block."""
+def capture_exec_telemetry() -> Iterator[ExecTelemetry | None]:
+    """Collect what a provider reports with `report_exec_telemetry()` in the block.
+
+    Yields `None` when agent telemetry is off.
+    """
+    if not agent_telemetry_enabled():
+        yield None
+        return
     captured = ExecTelemetry()
     token = _current.set(captured)
     try:

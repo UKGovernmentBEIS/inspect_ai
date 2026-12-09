@@ -106,7 +106,9 @@ class SandboxEnvironmentProxy(SandboxEnvironment):
                         else result.stdout
                     ),
                     completed=datetime.now(timezone.utc),
-                    metadata=telemetry.event_metadata(),
+                    metadata=(
+                        telemetry.event_metadata() if telemetry is not None else None
+                    ),
                 )
             )
 

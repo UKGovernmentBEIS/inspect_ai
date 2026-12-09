@@ -5,9 +5,12 @@ import yaml
 
 from inspect_ai._telemetry._context import ExecContext
 from inspect_ai._telemetry._labels import sample_container_labels
+from inspect_ai._telemetry._settings import AGENT_TELEMETRY_ENV
 from inspect_ai.util import ExecResult
 from inspect_ai.util._sandbox.docker import compose as compose_module
+from inspect_ai.util._sandbox.docker import docker as docker_module
 from inspect_ai.util._sandbox.docker.compose import compose_up
+from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
 from inspect_ai.util._sandbox.docker.util import ComposeProject
 
 
@@ -81,4 +84,52 @@ async def test_up_without_labels_is_unchanged(calls: Calls) -> None:
     await compose_up(project(None), {"default": {}})
     ((command, kwargs),) = calls.calls
     assert command[0] == "up"
+    assert kwargs["input"] is None
+
+
+class _ProjectCreated(Exception):
+    pass
+
+
+async def sample_init_labels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, str] | None:
+    """Labels `sample_init` gives the project, stopping before anything starts."""
+    created: dict[str, Any] = {}
+
+    async def create(**kwargs: Any) -> ComposeProject:
+        created.update(kwargs)
+        raise _ProjectCreated()
+
+    monkeypatch.setattr(ComposeProject, "create", create)
+    monkeypatch.setattr(
+        docker_module, "current_exec_context", lambda: context("sample-uuid")
+    )
+    with pytest.raises(_ProjectCreated):
+        await DockerSandboxEnvironment.sample_init("task", None, {})
+    labels: dict[str, str] | None = created["labels"]
+    return labels
+
+
+async def test_switch_on_sample_init_labels_the_containers(
+    calls: Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(AGENT_TELEMETRY_ENV, "1")
+    labels = await sample_init_labels(monkeypatch)
+    assert labels == sample_container_labels(context("sample-uuid"))
+    await compose_up(project(labels), {"default": {}})
+    ((command, _),) = calls.calls
+    assert command[:3] == ["-f", "-", "up"]
+
+
+async def test_switch_off_compose_up_is_unchanged(
+    calls: Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(AGENT_TELEMETRY_ENV, raising=False)
+    labels = await sample_init_labels(monkeypatch)
+    assert labels is None
+    await compose_up(project(labels), {"default": {}})
+    ((command, kwargs),) = calls.calls
+    assert command[0] == "up"
+    assert "-" not in command
     assert kwargs["input"] is None
