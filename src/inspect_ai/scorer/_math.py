@@ -319,36 +319,6 @@ def _strip_delimiters(text: str) -> str:
 
 # A run of emphasis marks at the start of an answer-marker suffix.
 _LEADING_EMPHASIS = re.compile(r"\A[*_]+")
-# A number followed only by words, such as "18 eggs", "12 dollars" or
-# "42 (approx)".
-_NUMBER_THEN_WORDS = re.compile(
-    r"\s*([-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+))"
-    r"(\s+\(?[A-Za-z]+(?:\s+[A-Za-z]+)*\)?)\s*\.?\s*"
-)
-# A word, as opposed to a run of variable names such as "xy" or "abc".
-_UNIT_WORD = re.compile(r"[A-Za-z]*[aeiouAEIOU][A-Za-z]*")
-
-
-def _stated_number_before_words(text: str, answer_source: str) -> str | None:
-    r"""The number in an answer-marker answer such as "18 eggs", else None.
-
-    Only an answer taken from the answer marker qualifies, with no boxed
-    answer in the completion, and only if a word after the number has four
-    or more letters and a vowel. A product of variables ("2 xy", "2 x y",
-    "\boxed{2 xy}") keeps its symbolic value.
-    """
-    stated = _NUMBER_THEN_WORDS.fullmatch(answer_source)
-    if stated is None or _boxed_candidates(text):
-        return None
-    if not any(
-        len(word) >= 4 and _UNIT_WORD.fullmatch(word)
-        for word in re.findall(r"[A-Za-z]+", stated.group(2))
-    ):
-        return None
-    marker = _marker_candidate(text)
-    if marker is None or answer_source != _strip_delimiters(marker):
-        return None
-    return stated.group(1)
 
 
 def _strip_marker_emphasis(text: str) -> str:
@@ -386,19 +356,6 @@ def _append_candidate(candidates: list[str], candidate: str | None) -> None:
         candidates.append(candidate)
 
 
-def _marker_candidate(text: str) -> str | None:
-    """The first line after the last answer marker, without edge emphasis."""
-    last_marker: re.Match[str] | None = None
-    for match in _ANSWER_MARKER.finditer(text):
-        last_marker = match
-    if last_marker is None:
-        return None
-    suffix = text[last_marker.end() :]
-    if not suffix:
-        return None
-    return _strip_marker_emphasis(suffix.splitlines()[0])
-
-
 def _answer_candidates(text: str) -> list[str]:
     text = _replace_unicode(text)
     if len(text) > _MAX_COMPLETION_CHARS:
@@ -409,7 +366,15 @@ def _answer_candidates(text: str) -> list[str]:
     if boxes:
         _append_candidate(candidates, boxes[-1])
 
-    _append_candidate(candidates, _marker_candidate(text))
+    last_marker: re.Match[str] | None = None
+    for match in _ANSWER_MARKER.finditer(text):
+        last_marker = match
+    if last_marker is not None:
+        suffix = text[last_marker.end() :]
+        _append_candidate(
+            candidates,
+            _strip_marker_emphasis(suffix.splitlines()[0]) if suffix else None,
+        )
 
     if _is_short_composite_answer(text):
         _append_candidate(candidates, text)
@@ -1306,23 +1271,6 @@ def _score_answer_worker(
                 if fallback is not None:
                     correct = True
                     answer = fallback
-            # A number followed by words ("18 eggs") parses as a product with
-            # free symbols; compare the stated number instead.
-            if (
-                not correct
-                and answer.expression is not None
-                and answer.expression.free_symbols
-            ):
-                stated = _stated_number_before_words(
-                    _replace_unicode(completion), answer.source
-                )
-                if stated is not None:
-                    fallback = _matching_expression_candidate(
-                        [stated], parsed_targets, sympy
-                    )
-                    if fallback is not None:
-                        correct = True
-                        answer = fallback
         except _MathLimitError as ex:
             return _WorkerScore("answer_limit", None, str(ex))
         except _MathParseError as ex:

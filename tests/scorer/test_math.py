@@ -839,15 +839,27 @@ def test_emphasized_note_after_wrong_answer_is_incorrect() -> None:
 @pytest.mark.parametrize(
     "answer,target",
     [
-        ("**Answer:** 18 eggs", "18"),
-        ("**Answer: 12 dollars**", "12"),
-        ("The answer is: 42 people.", "42"),
-        ("Answer: 18 eggs", "18"),
-        (_MARKER_WORK + "**Answer:** 1,000 red balloons", "1000"),
+        ("**Answer:** 5 apples", "5"),
+        ("**Answer:** 7 cm", "7"),
+        ("**Answer:** 42 students", "42"),
+        ("**Answer:** 3 hours", "3"),
     ],
 )
-def test_number_followed_by_words_scores_the_number(answer: str, target: str) -> None:
+def test_bold_answer_with_known_unit_scores_the_number(
+    answer: str, target: str
+) -> None:
     assert _score_answer(answer, (target,)).status == "correct"
+
+
+@pytest.mark.parametrize("answer", ["Answer: 18 eggs", "Answer: 12 dollars"])
+def test_bold_answer_with_other_words_scores_like_the_plain_answer(answer: str) -> None:
+    # "18 eggs" parses as a product of symbols, like "2 abcd", so the bold form
+    # now scores the same as the plain one instead of reaching the last number.
+    target = answer.split()[1]
+    bold = answer.replace("Answer:", "**Answer:**")
+    assert (
+        _score_answer(bold, (target,)).status == _score_answer(answer, (target,)).status
+    )
 
 
 @pytest.mark.parametrize(
@@ -861,15 +873,14 @@ def test_number_followed_by_words_scores_the_number(answer: str, target: str) ->
         ("Answer: 2 x y", "2"),
         ("Answer: 2 xyz", "2"),
         ("Answer: 2 abc", "2"),
+        ("Answer: 2 abcd", "2"),
         ("**Answer:** 2 xy", "2"),
         ("\\boxed{2 xy}", "2"),
         ("The area is $\\boxed{2 xy}$.", "2"),
         ("Answer: \\boxed{18 eggs}", "18"),
     ],
 )
-def test_number_followed_by_words_is_not_a_loose_match(
-    answer: str, target: str
-) -> None:
+def test_symbolic_product_answer_is_not_a_loose_match(answer: str, target: str) -> None:
     assert _score_answer(answer, (target,)).status == "incorrect"
 
 
