@@ -357,7 +357,7 @@ UNEXPLAINED_500 = (
         }
     },
 )
-"""LiteLLM's /key/info answer (1.110 and later) for any failure, including the master key on a proxy without a database."""
+"""LiteLLM's /key/info answer (1.109 and later) for a failure it doesn't explain, including the master key on a proxy without a database."""
 
 
 @dataclass
@@ -372,8 +372,8 @@ class ModelInfoStub:
     """Status and body for /key/info."""
     team_info: tuple[int, Any] = KEY_NOT_FOUND
     """Status and body for /team/info."""
-    readiness: tuple[int, Any] = (200, {"status": "healthy", "db": "connected"})
-    """Status and body for /health/readiness (bytes are sent as they are)."""
+    readiness: tuple[int, Any] | None = (200, {"status": "healthy", "db": "connected"})
+    """Status and body for /health/readiness (bytes are sent as they are; `None` closes the connection)."""
 
     def model_info_requests(self) -> list[dict[str, str]]:
         return [r for r in self.requests if r["path"].endswith("/model/info")]
@@ -398,6 +398,8 @@ def model_info_stub(clear_model_info_cache: None) -> Iterator[ModelInfoStub]:
             }
             for path, reply in replies.items():
                 if path in self.path:
+                    if reply is None:
+                        return
                     status, body = reply
                     if not isinstance(body, bytes):
                         body = json.dumps(body).encode()
@@ -682,10 +684,12 @@ def test_unexplained_key_info_500_without_a_database_is_no_aliases(
         (404, {"detail": "Not Found"}),
         (200, b"<html></html>"),
         (200, ["ok"]),
+        # no answer
+        None,
     ],
 )
 def test_unexplained_key_info_500_is_reported_when_readiness_says_nothing(
-    model_info_stub: ModelInfoStub, readiness: tuple[int, Any]
+    model_info_stub: ModelInfoStub, readiness: tuple[int, Any] | None
 ) -> None:
     model_info_stub.key_info = UNEXPLAINED_500
     model_info_stub.readiness = readiness
@@ -713,6 +717,7 @@ def test_unexplained_key_info_500_is_reported_when_readiness_says_nothing(
         (UNEXPLAINED_500, KEY_NOT_FOUND, "HTTP 500: Internal server error"),
         # a 500 that isn't LiteLLM's (e.g. from a gateway)
         ((500, {"detail": "Bad Gateway"}), KEY_NOT_FOUND, "HTTP 500"),
+        ((403, UNEXPLAINED_500[1]), KEY_NOT_FOUND, "HTTP 403"),
     ],
 )
 def test_alias_read_failure_reported(
