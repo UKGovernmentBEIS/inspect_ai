@@ -247,6 +247,8 @@ dev = [
   "mypy>=2.3.0",  # older mypy emits a `misc` error at a site where the ignore was removed as unused
   "nbformat",
   "openai>=3.4.0",
+  "opentelemetry-exporter-otlp-proto-http>=1.45.2",
+  "opentelemetry-sdk>=1.45.2",
   "pandas>=2.0.0",
   "pandas-stubs",
   "panflute",
@@ -309,6 +311,10 @@ dist = [
 math = [
   "antlr4-python3-runtime>=4.9.3,<=4.13.2,!=4.10.*,!=4.12.*,!=4.13.0,!=4.13.1",
   "latex2sympy2-extended==1.11.0",
+]
+telemetry = [
+  "opentelemetry-exporter-otlp-proto-http>=1.45.2",
+  "opentelemetry-sdk>=1.45.2",
 ]
 
 [project.urls]
