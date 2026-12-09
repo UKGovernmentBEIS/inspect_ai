@@ -46,7 +46,8 @@ Goals:
 
 - A public `agent_bridge_session()` that sets up the bridge's host side
   without starting a transport, configured with every
-  `sandbox_agent_bridge()` parameter that is not about the proxy.
+  `sandbox_agent_bridge()` parameter that is not about the proxy or about
+  bridged host tools.
 - One handler per model API the proxy serves today, taking a parsed body
   and returning the response (status and JSON body) to relay, errors
   included.
@@ -340,17 +341,17 @@ service task holds the context taken when the bridge was entered.
 
 Sandbox commands run inside the block are not known work, as for the
 sandbox bridge: the session yields inside `untracked_sandbox_execs()`. The
-generations and host tool calls the handlers make are known work, as today.
+generations the handlers make are known work, as today.
 
 ### Cancellation
 
 Cancelling a handler (a transport's own timeout, a client that went away)
-cancels its generation or tool call as cancelling any sample subtask
-does, the same path an in-process `agent_bridge()` takes when the
-scaffold's own task is cancelled. What the bridge recorded before the
-cancellation stays: a grant minted for a response the transport never
-delivered persists until consumed or evicted, as it does today for a
-response lost before it reached the scaffold. A transport that wants
+cancels its generation as cancelling any sample subtask does, the same
+path an in-process `agent_bridge()` takes when the scaffold's own task is
+cancelled. What the bridge recorded before the cancellation stays, as it
+does today for a response lost before it reached the scaffold. (Execution
+grants for bridged host tools belong to the sandbox transport's private
+path, which does not cancel its handlers this way.) A transport that wants
 today's sandbox behaviour, where the proxy giving up does not stop the
 host's work, does not cancel the handler.
 
@@ -388,8 +389,8 @@ it as for a native agent. This is `_error_after_unwind`'s rule today, moved
 into the session.
 
 That rule only reaches owners whose scopes are still open when the block
-exits, so a handler runs only under the limits the session was entered
-under. At entry the session records the innermost active limit of each
+exits, so a handler runs only under the limit owners the session was
+entered under. At entry the session records the innermost active limit of each
 kind (token, cost, message, turn, time, working), none included; a handler
 call whose innermost active limit of any kind is not the recorded one
 raises `RuntimeError` before doing any work, saying that limits for a
@@ -403,7 +404,10 @@ session and closed before the call is not detected, and needs not be: it
 was never active around the call, so nothing can keep it. Mechanism: each
 limit kind's tree already holds its innermost node in the context
 (`_Tree.get()` in `ai/util/_limit.py`); the check compares those six nodes
-by identity.
+by identity. The entry check validates limit-node ownership only.
+Suspension (`suspend_limits()` and the per-kind suspensions) follows the
+awaiting task's ordinary Inspect context and is not compared with the
+entry state, as for any other code that task runs.
 
 ### Ownership
 
@@ -442,7 +446,10 @@ attributes and the proxy's wire format stay.
 - Misuse checks: compare `sample_active()` and the innermost limit of
   each kind with those recorded at entry, and a closed flag, all from
   existing state.
-- Tamper-evident store: one `check_supported` call at session entry.
+- Tamper-evident store: one `check_supported` call at session entry, with
+  a requirement of its own that names `agent_bridge_session()` in the
+  refusal, as the existing ones name `agent_bridge()` and
+  `sandbox_agent_bridge()`.
 
 ## Alternatives considered
 
@@ -514,8 +521,10 @@ No migration required.
   checkpoint keys (`bridge_messages`, `bridge_output`,
   `bridge_message_ids`). No viewer type changes.
 - Tamper-evident stores: `agent_bridge_session()` refuses to start while
-  the store is active, with the store's `PrerequisiteError`, as
-  `agent_bridge()` is refused (decision: Ransom, 2026-12-09). A session can
+  the store is active, with the store's `PrerequisiteError` naming
+  `agent_bridge_session()`, as `agent_bridge()` is refused (decision:
+  Ransom, 2026-12-09). The store's Supported Setups documentation lists it
+  with the other refused bridge setups. A session can
   serve an agent that runs its own tools in-process, outside the records
   the store relies on, and nothing in the session can tell where its
   transport's agent runs; supporting the store would need a transport
@@ -607,8 +616,9 @@ same Docker coverage. No new job or secret.
    `inspect_ai/agent/__init__.py`.
 3. **Docs.** A "Custom transports" section in `docs/agent-bridge.qmd`
    (handler contract, what the transport owns, task ownership, the limit
-   rule, the example), the reference
-   pages, and the session/transport split in
+   rule, the example), the reference pages, the refused
+   `agent_bridge_session()` in the Supported Setups table and prose of
+   `docs/tamper-evident-logs.qmd`, and the session/transport split in
    `design/agent-bridge-trust-model.md`.
 
 ## Open questions
