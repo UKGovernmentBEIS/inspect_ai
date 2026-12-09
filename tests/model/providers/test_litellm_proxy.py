@@ -2837,18 +2837,18 @@ SUMMARIZED = {"type": "adaptive", "display": "summarized"}
 
 
 def _xai_effort_rejection(body: dict[str, Any]) -> Reply | None:
-    """XAI's rejection of an effort grok-4.7 doesn't take (verified live)."""
+    """XAI's rejection of `none`, which grok-4.7 doesn't take (verified live).
+
+    It accepts `max`, which its documentation does not list.
+    """
     effort = (
         body.get("reasoning_effort")
         if "messages" in body
         else (body.get("reasoning") or {}).get("effort")
     )
-    if effort == "none":
-        error = "This model does not support `reasoning_effort` value `none`."
-    elif effort == "max":
-        error = "Invalid reasoning effort."
-    else:
+    if effort != "none":
         return None
+    error = "This model does not support `reasoning_effort` value `none`."
     return Reply(400, {"code": "invalid-argument", "error": error})
 
 
@@ -2874,7 +2874,7 @@ def _meta_effort_rejection(body: dict[str, Any]) -> Reply | None:
 def _strict_openai_route(request: StubRequest) -> dict[str, Any] | SSE | Reply | None:
     """The fake upstreams, plus an OpenAI model that rejects other efforts.
 
-    Also grok-4.7, which rejects `none` and `max` as xAI does, and
+    Also grok-4.7, which rejects `none` as xAI does, and
     muse-wonder-1.0, which rejects `none` as Meta does.
     """
     body = request.body or {}

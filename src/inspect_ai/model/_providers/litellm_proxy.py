@@ -1113,9 +1113,15 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     ) -> str | None:
         """The effort to ask for, before any rejections.
 
-        `requested`, except for Google models (see `_gemini_effort`).
+        `requested`, except for Google models (see `_gemini_effort`) and for
+        `max` on Grok, which becomes `xhigh` as in the native provider: xAI
+        accepts `max` but documents no level above `xhigh`.
         """
-        if requested is None or self._vendor != "google":
+        if requested is None:
+            return None
+        if self._vendor == "grok":
+            return "xhigh" if requested == "max" else requested
+        if self._vendor != "google":
             return requested
         return self._gemini_effort(requested, config)
 
