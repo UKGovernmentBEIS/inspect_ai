@@ -87,8 +87,7 @@ def match_str(
     if ignore_case:
         v = v.casefold()
         t = t.casefold()
-    if numeric:
-        numeric_target = strip_numeric_punctuation(t)
+    numeric_target = strip_numeric_punctuation(t) if numeric else t
     if numeric and _is_number(numeric_target):
         # the target is a number: extract the relevant number(s) from the
         # value, normalize both, and compare for numeric equality. we do
