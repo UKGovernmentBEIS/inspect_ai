@@ -900,14 +900,21 @@ The messages name what was rejected:
 - the parameter: `<provider> does not support parameters:
   ['reasoning_effort']` (chat), `<model> doesn't support \`reasoning.effort\``
   (Responses);
-- a value: `reasoning_effort=xhigh is not supported` (OpenAI, Azure),
+- a value: `reasoning_effort=xhigh is not supported` (OpenAI, Azure; from
+  1.110 `reasoning.effort=none is not supported` on Responses),
   ``Invalid `reasoning_effort`: 'max'`` (Gemini), `effort='xhigh' is not
-  supported` (Anthropic), and from OpenAI `Unsupported value:
-  'reasoning_effort' does not support 'max'` (chat) or `Unsupported value:
-  'max' is not supported with the 'gpt-5' model` with `param:
-  reasoning.effort` (Responses).
+  supported` (Anthropic), `does not support reasoning_effort=none`
+  (Anthropic and Bedrock; from 1.114 for a Claude model that always thinks),
+  and from OpenAI
+  `Unsupported value: 'reasoning_effort' does not support 'max'` (chat) or
+  `Unsupported value: 'max' is not supported with the 'gpt-5' model` with
+  `param: reasoning.effort` (Responses).
 
-A value rejection counts only when it names the value sent.
+A value rejection counts only when it names the value sent. OpenAI's
+Responses message does not name the parameter. LiteLLM up to 1.110 passes
+OpenAI's error JSON through in the message, and from 1.112 it sends the
+message alone and puts the parameter in the proxy error's own `param`. The
+provider reads both.
 
 **Handling** (`LiteLLMProxyAPI.generate`). On a rejection the provider records
 it for the model (per provider instance), picks the next value, and retries:
@@ -1113,7 +1120,15 @@ verbatim, because the Responses code otherwise requires `store=True` for any
   listed model routes to the alias target, a team alias wins over a key alias
   of the same name, and aliases chain.
 - The master key has no key record (404); a proxy without a database answers
-  500 "Database not connected" (master key) or 400 `no_db_connection`.
+  500 "Database not connected" (master key) or 400 `no_db_connection`. From
+  1.109 the master key's 500 gives no cause (type `internal_error`), and a
+  proxy whose database stops answering gives the same 500.
+  `/health/readiness` tells them apart: it reports `db: "Not connected"`
+  only when the proxy has no database client (probed 2026-12-08 on 1.106,
+  1.110, 1.113 and `main-latest`; the 1.109 boundary is read from the
+  released wheels). A proxy that started without reaching its configured
+  database (`allow_requests_on_db_unavailable`) has no client either, and on
+  `main-latest` no endpoint tells it from a proxy without a database.
 
 So the provider fetches the aliases whenever it fetches `/model/info`
 (cached per base URL and key), merges `{**key, **team}`, follows chains with
