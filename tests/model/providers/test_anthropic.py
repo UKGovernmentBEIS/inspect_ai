@@ -272,6 +272,7 @@ async def test_anthropic_bedrock_count_tokens_uses_local_estimate(
     )
     monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
     monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
 
     model = get_model(
         "anthropic/bedrock/us.anthropic.claude-sonnet-4-6",
