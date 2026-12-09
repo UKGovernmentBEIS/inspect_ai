@@ -339,6 +339,16 @@ default-groups = ["dev"]
 required-version = ">=0.13.4"
 # Only resolve releases at least 7 days old (see CONTRIBUTING.md).
 exclude-newer = "7 days"
+# The dev lock covers Python 3.11.5+ only: patched soupsieve needs 3.11.5, and a
+# <3.11.5 fork would keep a vulnerable soupsieve. requires-python stays >=3.11.
+environments = ["python_full_version >= '3.11.5'"]
+# Lift blanket major-version caps that block security fixes:
+# - together caps filelock<4; it only uses `FileLock(path)` and
+#   `FileLock(path, timeout=...)` as context managers, unchanged in 4.x. Remove
+#   the filelock entry when together lifts filelock<4.
+# - xai-sdk caps packaging<26; it only uses `version.parse(...).major`, unchanged
+#   in 26.x. Remove the packaging entry when xai-sdk lifts packaging<26.
+override-dependencies = ["filelock>=4.3.0", "packaging>=26.3"]
 
 # Direct dependencies only: 6 hours for model provider SDKs, no cooldown (false)
 # for Inspect packages; see CONTRIBUTING.md.

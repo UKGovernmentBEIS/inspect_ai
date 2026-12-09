@@ -1073,11 +1073,15 @@ def chat_message_assistant_from_openai(
         if reasoning is None:
             reasoning = content_reasoning_from_openai_reasoning(reasoning_content)
 
+        # an empty remainder means the reply was only a <think> block: keep
+        # it empty unless there is a refusal string to show instead
+        if remaining_content is None or (not remaining_content and refusal):
+            text = msg_content
+        else:
+            text = remaining_content
         content: str | list[Content] = [
             reasoning,
-            ContentText(
-                text=remaining_content or msg_content, refusal=True if refusal else None
-            ),
+            ContentText(text=text, refusal=True if refusal else None),
         ]
 
     elif refusal is not None:

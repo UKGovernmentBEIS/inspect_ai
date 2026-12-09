@@ -38,6 +38,7 @@ from inspect_ai._util.trace import trace_action
 from inspect_ai.tool._tool import Tool, ToolError, ToolParsingError, ToolResult
 from inspect_ai.tool._tool_def import ToolDef
 from inspect_ai.tool._tool_params import ToolParams
+from inspect_ai.util._json import resolve_schema_references
 
 from ._compat import (
     MCP_READ_TIMEOUT_CODES,
@@ -353,7 +354,9 @@ class MCPServerLocalSession(MCPServer):
                 raise
 
         # get parameters (fill in missing ones)
-        parameters = ToolParams.model_validate(tool_input_schema(mcp_tool))
+        parameters = ToolParams.model_validate(
+            resolve_schema_references(tool_input_schema(mcp_tool))
+        )
         for name, param in parameters.properties.items():
             param.description = param.description or name
 
