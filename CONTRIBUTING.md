@@ -22,6 +22,12 @@ There are two paths:
   additions to the extensions listing are always welcome directly. The gate checks a PR again whenever it is pushed to or
   edited.
 
+On the issue-first path, please don't open a pull request, draft or
+otherwise, until its issue is `accepted`. A draft isn't checked by the gate, but it still appears in
+everyone's queue, and work on an issue we go on to defer is wasted effort
+for you. If you want to show a failing test or a reproduction, put it in the
+issue.
+
 Whatever your path, a non-draft PR inactive for 60 days is closed with an
 invitation to reopen. And whatever your path, check for an existing open PR
 addressing the same problem before opening yours: duplicates are closed in
@@ -42,13 +48,61 @@ can't merge.
 
 1. **Search existing issues and open PRs** to avoid duplicates.
 2. **Open an issue** describing the problem, the motivation, and (optionally)
-   whether you'd like to implement it. Concrete evidence — a reproduction, a
-   failing test — makes acceptance much more likely.
+   whether you'd like to implement it. Concrete evidence — a reproduction or
+   failing test that ordinary use reaches — makes acceptance much more
+   likely.
 3. **Maintainers triage frequently** and aim to decide within 7 days: the issue
-   is labeled `accepted`, closed as "not planned", or redirected to the
-   extension ecosystem (see below).
+   is labeled `accepted`, labeled `deferred`, closed as "not planned", or
+   redirected to the extension ecosystem (see below). See
+   [What we accept](#what-we-accept) for how we decide.
 4. Once your issue is `accepted`, comment to claim it, then open a PR that
    references it (`Fixes #NNN`).
+
+## What we accept
+
+Accepting an issue commits maintainer time to reviewing a fix, so `accepted`
+is a decision that the work is worth doing now, not a confirmation that the
+report is correct. We accept issues that meet at least one of these:
+
+- **Someone hit it.** You, or a user you are reporting for, ran into the
+  problem while using Inspect for real work, and it had a consequence: a
+  failed run, a wrong result, lost time.
+- **It affects typical usage.** The behavior is reached through documented,
+  ordinary use of Inspect, not only through an unusual construction.
+- **It is a regression.** It worked in an earlier release and no longer does.
+  Tell us the last version that worked.
+- **It silently gives a wrong score.** A built-in scorer, metric or reducer,
+  used as documented, produces a wrong value without an error, on input that
+  a real dataset or model could plausibly produce. We take these even when
+  nobody has reported hitting one, because a silently wrong score is the
+  failure nobody can report. Crashes, hangs, usage accounting, custom
+  scorers and crafted inputs are judged by the other criteria.
+
+Reports that are technically correct but meet none of these are usually
+labeled `deferred`. That covers most findings from reading or scanning the
+code: edge cases that need a mock model or a hand-built input to trigger,
+inconsistencies with no visible effect, and small gaps between the docs and
+the code. Deferred is not rejected. If you later hit the problem in real use,
+comment with what happened and we will look again.
+
+Some changes make things worse even when they are correct. Tutorials and
+onboarding pages are simplified on purpose, and an extra option or warning
+has a cost to every user who never needed it. We weigh that before accepting
+a change to anything user-facing.
+
+### Writing a report we can act on
+
+- **Lead with what you saw.** Put the command you ran, what happened and what
+  you expected first. Root-cause analysis and a proposed fix are welcome, but
+  after that.
+- **Say how you found it.** Tell us whether you hit this while using Inspect
+  or found it by reading or scanning the code, and with which tool. The two
+  are weighed differently, and saying so up front saves us asking.
+- **Show a realistic trigger.** A reproduction using `mockllm` is fine for
+  demonstrating a bug, but tell us how ordinary use of Inspect reaches the
+  same path. If you can't, expect a deferral.
+- **One issue per problem.** Separate reports for separate bugs; don't
+  bundle several findings into one issue.
 
 ## Consider an extension first
 
@@ -77,13 +131,15 @@ ourselves. The requirements:
   and maintainers weight a disclosed review by the model used and the number
   of passes.
 
-If you are a coding agent, read [`AGENTS.md`](AGENTS.md) before opening a PR.
+If you are a coding agent, read [`AGENTS.md`](AGENTS.md) before opening a PR
+or filing an issue.
 
 ## Reporting Bugs
-Found a bug to report? Please [open an issue](https://github.com/UKGovernmentBEIS/inspect_ai/issues/new) with:
-- A clear description of the problem
+Found a bug to report? Please read [What we accept](#what-we-accept), then [open an issue](https://github.com/UKGovernmentBEIS/inspect_ai/issues/new/choose) using the bug report form. It asks for:
+- What happened and what you expected
 - Steps to reproduce
-- Expected vs actual behavior
+- How you found the problem, and what it cost you
+- Whether it is a regression, and the last version that worked
 - Your environment (OS, Python version, Inspect version)
 
 Before opening a new issue, please search [existing issues](https://github.com/UKGovernmentBEIS/inspect_ai/issues) to avoid duplicates.

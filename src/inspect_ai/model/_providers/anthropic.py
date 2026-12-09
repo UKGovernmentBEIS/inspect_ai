@@ -244,10 +244,13 @@ from ._claude import (
     accepted_effort,
     default_max_tokens,
     is_thinking,
+    lacks_text_editor,
     named_claude_capabilities,
     parse_claude_model,
+    predates_prompt_cache,
     resolve_thinking,
     standard_claude_name,
+    takes_mid_conversation_system,
 )
 from ._first_party import FRONTIER_MODELS
 from .util import (
@@ -257,7 +260,6 @@ from .util import (
     is_forced_tool_choice,
     model_base_url,
     normalize_stream_arg,
-    rejects_forced_tool_choice,
     require_azure_base_url,
     resolve_api_key,
 )
@@ -1819,8 +1821,9 @@ class AnthropicAPI(ModelAPI):
         remains the schema-enforcement path on Fable/Mythos 5.1, Opus 5.5, and
         Sonnet 5.5.
         """
-        if is_forced_tool_choice(tool_choice) and rejects_forced_tool_choice(
-            self.model_family()
+        if (
+            is_forced_tool_choice(tool_choice)
+            and not self.claude_capabilities().forced_tool_choice
         ):
             warn_once(
                 logger,
@@ -1885,13 +1888,7 @@ class AnthropicAPI(ModelAPI):
     def supports_mid_conversation_system(self) -> bool:
         if self.is_bedrock() or self.is_vertex():
             return False
-        # claude-mythos-preview is no listed release, so its row says yes, but
-        # the endpoint rejects role:"system" in messages with
-        # "role 'system' is not supported on this model" (verified 2026-06-10
-        # vs. claude-opus-4-8 which accepts it). Route via <system-reminder>.
-        if "mythos-preview" in self.model_family():
-            return False
-        return self.claude_capabilities().mid_conversation_system
+        return takes_mid_conversation_system(self.model_family())
 
     # https://platform.claude.com/docs/en/build-with-claude/cache-diagnostics
     # Claude API only; not Bedrock or Vertex. Enabled when the caller opts
@@ -2126,14 +2123,8 @@ class AnthropicAPI(ModelAPI):
             cache_prompt = (
                 config.cache_prompt if isinstance(config.cache_prompt, bool) else True
             )
-            if cache_prompt:
-                model_name = self.model_family()
-                if (
-                    "claude-3-sonnet" in model_name
-                    or "claude-2" in model_name
-                    or "claude-instant" in model_name
-                ):
-                    cache_prompt = False
+            if cache_prompt and predates_prompt_cache(self.model_family()):
+                cache_prompt = False
             if cache_prompt:
                 marked = _count_cache_breakpoints(input)
                 if marked > MAX_CACHE_BREAKPOINTS:
@@ -2225,16 +2216,8 @@ class AnthropicAPI(ModelAPI):
         cache_prompt = (
             config.cache_prompt if isinstance(config.cache_prompt, bool) else True
         )
-
-        # only certain claude models qualify
-        if cache_prompt:
-            model_name = self.model_family()
-            if (
-                "claude-3-sonnet" in model_name
-                or "claude-2" in model_name
-                or "claude-instant" in model_name
-            ):
-                cache_prompt = False
+        if cache_prompt and predates_prompt_cache(self.model_family()):
+            cache_prompt = False
 
         if cache_prompt:
             # system
@@ -2546,8 +2529,7 @@ class AnthropicAPI(ModelAPI):
         | BetaToolTextEditor20250728Param
         | None
     ):
-        # See: https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/text-editor-tool#before-using-the-text-editor-tool
-        if self.model_family().startswith(("claude-3-5-haiku", "claude-3-opus")):
+        if lacks_text_editor(self.model_family()):
             return None
 
         # check for compatible 'text editor' tool
@@ -3814,11 +3796,11 @@ async def assistant_message_block_params(
 
     # move the first instance of thinking to the front (we only need to do this
     # for claude 3 models as we enable interleaved thinking for claude 4)
-    if message.model and message.model.startswith("claude-3"):
+    model = parse_claude_model(message.model) if message.model else None
+    if model is not None and model.major == 3:
         for i, c in enumerate(block_params):
-            if c["type"] in ["thinking", "redacted_thinking"] and i > 0:
-                block_params.pop(i)
-                block_params.insert(0, c)
+            if c["type"] in ["thinking", "redacted_thinking"]:
+                block_params.insert(0, block_params.pop(i))
                 break
 
     # filter out empty text content (sometimes claude passes empty text

@@ -53,6 +53,7 @@ from inspect_ai.log._log import (
     EvalSampleReductions,
     EvalSampleSummary,
     EvalScorer,
+    dataset_location_for_log,
     eval_config_defaults,
 )
 from inspect_ai.log._recorders import Recorder
@@ -202,6 +203,11 @@ def _seeded_key(id: str | int, epoch: int) -> SampleRecordKey:
     return SampleRecordKey(str(id), epoch)
 
 
+def is_reusable_sample(sample: EvalSample) -> bool:
+    """Whether a retry reuses this logged sample rather than re-running it."""
+    return sample.error is None and sample.invalidation is None
+
+
 class TaskLogger:
     def __init__(
         self,
@@ -322,7 +328,7 @@ class TaskLogger:
             model_roles=model_roles_to_model_roles_config(model_roles),
             dataset=EvalDataset(
                 name=dataset.name,
-                location=cwd_relative_path(dataset.location),
+                location=dataset_location_for_log(cwd_relative_path(dataset.location)),
                 samples=len(dataset),
                 sample_ids=sample_ids,
                 shuffled=dataset.shuffled,
@@ -352,8 +358,9 @@ class TaskLogger:
         )
         self.header_only = header_only
 
-        # number of samples logged without error / distinct samples logged
-        # (cancellation-resolved ones tracked separately — see samples_logged)
+        # number of samples logged that a retry reuses / distinct samples
+        # logged (cancellation-resolved ones tracked separately — see
+        # samples_logged)
         self._samples_completed = 0
         self._logged_sample_keys: set[tuple[str | int, int]] = set()
         self._cancelled_sample_keys: set[tuple[str | int, int]] = set()
@@ -545,6 +552,7 @@ class TaskLogger:
 
     @property
     def samples_completed(self) -> int:
+        """Number of samples logged that pass :func:`is_reusable_sample`."""
         return self._samples_completed
 
     @property
@@ -943,7 +951,7 @@ class TaskLogger:
             self._cancelled_sample_keys.add(key)
         else:
             self._cancelled_sample_keys.discard(key)
-        if sample.error is None:
+        if is_reusable_sample(sample):
             self._samples_completed += 1
 
     async def _flush_pending_samples(

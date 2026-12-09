@@ -16,7 +16,7 @@ from typing import Literal, Sequence
 from pydantic import BaseModel, ValidationError
 
 from inspect_ai.event import Event, InfoEvent
-from inspect_ai.log._log import EvalLog, EvalResults, EvalStats, EvalStatus
+from inspect_ai.log._log import EvalResults, EvalStats, EvalStatus
 from inspect_ai.log._recorders.buffer.types import BufferRows
 from inspect_ai.scorer._metric import SampleScore
 
@@ -137,11 +137,6 @@ def latest_marker(events: Sequence[Event]) -> RescoreMarker | None:
         key=lambda m: m.chain_length,
         default=None,
     )
-
-
-def has_rescore_marker(log: EvalLog) -> bool:
-    """Whether a sample of the log has the marker of a rescore with the store."""
-    return any(latest_marker(sample.events) for sample in log.samples or [])
 
 
 class RescoreStartRecord(_StoreRecord):

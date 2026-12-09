@@ -20,6 +20,7 @@ from openai import NotFoundError
 from openai.types.completion_choice import CompletionChoice
 from typing_extensions import override
 
+from inspect_ai._util.redact import redact_url
 from inspect_ai.log._samples import set_active_model_event_call
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageAssistant
 from inspect_ai.model._generate_config import GenerateConfig
@@ -156,7 +157,8 @@ async def generate_raw_completions(
                 api._http_hooks.end_request(request_id),
             )
             raise RuntimeError(
-                f"Server at {api.base_url} does not support /v1/completions. "
+                f"Server at {redact_url(str(api.base_url))} does not support "
+                f"/v1/completions. "
                 f"Ensure the server exposes the legacy completions endpoint."
             ) from None
 
