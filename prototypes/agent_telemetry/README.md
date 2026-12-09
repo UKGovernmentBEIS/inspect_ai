@@ -21,15 +21,15 @@ These settings serve the prototype's experiments. A real deployment would change
 |---|---|
 | `vm/telemetry.yaml` | Lima instance: Ubuntu 24.04 (kernel 6.8), rootful Docker, 4 CPUs, 8 GiB, `kernel.io_uring_disabled=2` |
 | `vm/check_vm.sh` | Checks the kernel, BTF, cgroup version, Docker version and that io_uring is blocked in containers |
-| `vm/start_tetragon.sh` | Starts (or replaces) the `tetragon` container with the flags the prototype needs |
+| `vm/start_tetragon.sh` | Starts the stack's `tetragon` service, replacing a standalone `tetragon` container from before phase 6a |
 | `vm/check_marker_pid.sh` | Runs one exec through the Engine API and compares its `Pid` and marker with Tetragon's events |
 | `vm/spikes/` | Phase 1 scripts, one per case, and `lib.sh` with the functions they share |
 | `vm/capture_scenario.sh` | Phase 3: writes the Tetragon events for one scenario run's markers and containers to a file |
 | `sandbox/agent.Dockerfile` | Debian bookworm-slim sandbox image with the helpers below, Python with pip, and curl |
 | `sandbox/helpers/` | `forge_clone_parent.c` (`CLONE_PARENT` through `clone` or `clone3`) and `double_fork.c` |
 | `stack/tetragon/policies/clone-parent.yaml` | TracingPolicy that records `CLONE_PARENT` from inside a container's PID namespace |
-| `stack/compose.yaml` | Phase 5: OTel Collector and Jaeger, with ports published on the Docker host's loopback |
-| `stack/collector.yaml` | Collector pipelines: OTLP in; traces to Jaeger; traces and log records to the debug log and `/data/otel.jsonl` |
+| `stack/compose.yaml` | Tetragon (phase 6a), the OTel Collector and Jaeger, with ports published on the Docker host's loopback |
+| `stack/collector.yaml` | Collector pipelines: OTLP in; traces to Jaeger; traces and log records to the debug log and `/data/otel.jsonl`; Tetragon's JSON export, read by a filelog receiver, to `/data/tetragon.jsonl` |
 | `bench/exec_time.py` | Phase 2 benchmark: per-exec time of the Docker provider's CLI and Engine API exec paths |
 | `tasks/scenarios.py` | Phase 3: mockllm scenario tasks with scripted `bash` calls |
 | `tasks/compose.yaml` | The scenarios' sandbox: the agent image, built on the Docker host, on a normal network |
@@ -122,7 +122,7 @@ INSPECT_AGENT_TELEMETRY=1 INSPECT_DOCKER_EXEC=api INSPECT_EXEC_REGISTRATIONS=/tm
 bash prototypes/agent_telemetry/tasks/capture_fixtures.sh [SCENARIO...]   # Tetragon running
 ```
 
-- Exec telemetry is off unless `INSPECT_AGENT_TELEMETRY` is `1`, `true` or `yes`: without it, execs get no marker or `TRACEPARENT`, `compose up` gets no labels override, sandbox events get no metadata, and `INSPECT_EXEC_REGISTRATIONS` is ignored with a warning. The scenario tests and `capture_fixtures.sh` turn it on.
+- Exec telemetry is off unless `INSPECT_AGENT_TELEMETRY` is `1`, `true` or `yes`: without it, execs get no marker or `TRACEPARENT`, `compose up` gets no labels override, sandbox events get no metadata, and `INSPECT_EXEC_REGISTRATIONS` set without it stops the run at startup (phase 6a; it was a one-time warning). The scenario tests and `capture_fixtures.sh` turn it on.
 - The scenarios' compose file builds `agent-telemetry/agent:dev` from `sandbox/` on the Docker host when the task starts, so the image doesn't have to be built beforehand.
 - `capture_fixtures.sh` writes to `tests/telemetry/fixtures/scenarios/<name>/`. It records the Tetragon log position in the VM before each run, then collects the events with the run's markers or in its containers once no new ones arrive for 3 seconds.
 
@@ -159,7 +159,7 @@ INSPECT_AGENT_TELEMETRY=1 INSPECT_DOCKER_EXEC=api INSPECT_OTEL_ENABLED=1 OTEL_EX
 open http://localhost:16686
 ```
 
-- `INSPECT_OTEL_ENABLED` (`1`, `true` or `yes`) turns the exporter on. It needs the `telemetry` extra (`opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http`); without it, the setting gives a one-time warning and Inspect runs as before. The standard `OTEL_EXPORTER_OTLP_*` variables configure the endpoint (default `http://localhost:4318`), `OTEL_SERVICE_NAME` the service (default `inspect_ai`), and `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=true` adds messages, tool arguments and results, commands and score explanations.
+- `INSPECT_OTEL_ENABLED` (`1`, `true` or `yes`) turns the exporter on. It needs the `telemetry` extra (`opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http`); without it, the setting stops the run at startup with `PrerequisiteError` (phase 6a; it was a one-time warning). The standard `OTEL_EXPORTER_OTLP_*` variables configure the endpoint (default `http://localhost:4318`), `OTEL_SERVICE_NAME` the service (default `inspect_ai`), and `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=true` adds messages, tool arguments and results, commands and score explanations.
 - Without `INSPECT_AGENT_TELEMETRY`, traces have the model, agent and tool spans but sandbox span events have no `inspect.exec.marker` or `inspect.exec.host_pid`.
 - Lima forwards ports that containers publish on the VM's loopback to `127.0.0.1` on macOS, as for Tetragon's 2112; no `portForwards` entry is needed.
 - Jaeger 2.23 serves only its v3 API. Search by sample UUID with `query.attributes` as a JSON object:
@@ -172,6 +172,27 @@ curl -sG localhost:16686/api/v3/traces --data-urlencode query.service_name=inspe
 
 - Log records don't go to Jaeger, which stores only traces. Read them from the collector with `docker compose -f prototypes/agent_telemetry/stack/compose.yaml logs collector` or `... cp collector:/data/otel.jsonl -` (a tar stream).
 - To stop the stack: `docker compose -f prototypes/agent_telemetry/stack/compose.yaml down`. Add `-v` to delete the collector's file.
+
+## Phase 6a
+
+Phase 6a runs the correlator as a supervised child process of Inspect and sends attributed processes to the trace while the eval runs. Run from the repository root on macOS:
+
+```
+uv run pytest tests/telemetry -k "correlator_live or supervisor"            # unit tests, no Docker needed
+uv run pytest tests/telemetry -k "correlator_live or supervisor" --runtrio
+export DOCKER_CONTEXT=lima-telemetry
+limactl shell telemetry bash "$PWD/prototypes/agent_telemetry/vm/start_tetragon.sh"   # or the whole stack:
+docker compose -f prototypes/agent_telemetry/stack/compose.yaml up -d --wait
+INSPECT_AGENT_TELEMETRY=1 INSPECT_DOCKER_EXEC=api INSPECT_OTEL_ENABLED=1 INSPECT_CORRELATOR=1 \
+  OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+  uv run inspect eval prototypes/agent_telemetry/tasks/scenarios.py@pip
+uv run pytest --runslow -m slow tests/telemetry -n 6                         # scenarios, live pipeline, kill test
+```
+
+- `INSPECT_CORRELATOR` (`1`, `true` or `yes`) starts `python -m inspect_ai._telemetry.correlator live --otlp` for each eval run, before the run's samples start, and stops it at run end. `INSPECT_TETRAGON_SOURCE` is `docker-exec:<container>` (default `docker-exec:tetragon`) or `grpc:<host>:<port>` (a local `tetra` binary is then needed; not tested).
+- Settings that are set but can't take effect stop the run with `PrerequisiteError` before any sample starts. See "Startup checks" below.
+- Process spans have the service name `inspect_ai.correlator` (`OTEL_SERVICE_NAME` plus `.correlator`). Search for a sample's trace as in phase 5; the process spans are in the same trace.
+- Tetragon is now a service of the stack (`container_name: tetragon`). It loads the policies in `stack/tetragon/policies/` at each start, so `clone-parent` survives restarts, and `start_tetragon.sh` starts that service. The collector reads the JSON export with its filelog receiver and writes it to `/data/tetragon.jsonl`, one OTLP log batch per line, with each export line as a record's `body.stringValue`.
 
 ## Results
 
@@ -567,3 +588,81 @@ They stay separate. The completed `ToolEvent` has the calling agent's span ID an
 - Sample retries (`retry_on_error`) and cancelled samples with a live collector; the exporter's handling of them is unit tested only.
 - Content capture against the collector (unit tested only), and batch export under load.
 - A slow test of the `TRACEPARENT` match; it was checked by hand with `hello` above.
+
+### Phase 6a
+
+Run 2026-12-09 from macOS against the VM's daemon (Docker 29.10.1) through `DOCKER_CONTEXT=lima-telemetry`, with Tetragon v1.8.0 now in the stack, the collector (contrib 0.166.0) and Jaeger 2.23.0.
+
+#### How the live pipeline works
+
+- **PID at exec start (decision 1).** With agent telemetry on, the Engine API client polls `ExecInspect` every 5 ms after starting an exec until `Pid` is set, and the Docker provider writes an `exec_started` record (marker, PID, exec ID, container ID). An exec that ends before its PID is seen gets the record from the final inspect, just before `exec_finished`. In a `background` run, the 6-second exec's `exec_started` came 36 ms after its registration. `exec_finished` keeps all its fields, including the PID, so the files are a superset of phase 3's. The offline registry takes the PID and container from `exec_started` when there is one, and still reads the phase 1 and 3 fixtures. A retried exec can start twice under one marker; the last start wins. With telemetry off, no inspect request is made.
+- **Protocol.** JSON lines. Inspect sends `register`, `exec_started`, `exec_finished`, `sample_start`, `sample_end`, `container`, `heartbeat_request` and `shutdown`; the child sends `ready`, `heartbeat` and `stats`. Partial or invalid lines from the child are discarded. The child's stderr goes to Inspect's logger.
+- **Live attribution (decision 2).** `LiveCorrelator` keeps each sample's events and registrations and reruns the offline `correlate()` over them when something changes, so the rules are the phase 4 code. Events linked to an exec (`root`, `descendant`, `forged_marker`) are emitted at once. Others wait up to 5 s for a link, then are emitted as `sample_only`, or dropped if their container is still unknown. If a later link changes an emitted attribution, a correction record follows (`inspect.correction`, `inspect.previous_attribution`). Events outside containers are dropped at once. Replaying the 10 scenario fixtures in three orders (registrations first, events first, events reversed) gives the offline attributions for every event.
+- **Discarding state (decision 3).** A sample's state is kept until 10 s after Inspect reports its end, or 24 hours after it was first seen.
+- **Missing roots (decision 4).** A root is declared missing 3 s after its exec finished with a known PID and no root event. The `inspect_root_missing` record is also an ERROR span over the exec's registered window, under its tool span. An exec whose process never started (no PID) isn't reported.
+- **No rebuilding (decision 5).** Dropped roots aren't rebuilt.
+- **Output.** Each attributed process is a span (`process <binary name>`) from its start until its exit, or until `execve` replaced it in the same PID; processes still running when the sample's state is discarded end then. A process linked to an exec is a child of the exec's span (the tool span for `bash`); other processes in the container are children of the root span. Process spans are flat under the tool span rather than nested by parent process, since a parent that only forked has no span of its own. Span IDs come from the sample UUID and Tetragon's `exec_id`. `forged_marker` spans have ERROR status; a `CLONE_PARENT` attempt sets `inspect.clone_parent` on the caller's span. Every event record, correction and missing root is also a log record in its span's context, with the enriched record as a JSON body. The correlator's batch processors send every 500 ms.
+- **Supervisor.** It runs in a thread with `subprocess.Popen`, with reader and writer threads per child, so a child that stops reading blocks only its writer. Registrations reach it through a listener in `_registrations.py` that puts them on its `queue.Queue`.
+  - A child that exits is restarted after 1, 2, 4, then 8 s, up to 5 restarts per run. The new child gets the running samples, their containers and the registrations of unfinished execs.
+  - A heartbeat is requested every 5 s and answered by the child's main thread after the lines queued before it; after 3 unanswered requests the child is killed and restarted.
+  - A gap runs from when the old child was last heard from until the new child is reading, or the sample ends. Each running sample gets a `telemetry_gap` span under its root span and a log record, exported by the supervisor, so they appear even when no child is left.
+  - With a correlator, the root span has `inspect.telemetry.complete`: `false` for a sample that was running during a gap or after the restart limit, `true` otherwise.
+- **Readiness.** The child sends `ready` on its first event from Tetragon, or after 1 s without one. Inspect waits up to 30 s for it before the run's samples start.
+
+#### Startup checks
+
+Telemetry that is turned on but can't take effect now stops the run with `PrerequisiteError` before any sample starts, as `INSPECT_REQUIRED_HOOKS` does. Each message gives the variable, what's missing and how to fix it. These replace the phase 3 and 5 one-time warnings.
+
+| Setting | Stops the run when | Checked in |
+|---|---|---|
+| `INSPECT_EXEC_REGISTRATIONS` | `INSPECT_AGENT_TELEMETRY` is off | `init_hooks()` |
+| `INSPECT_OTEL_ENABLED` | the `telemetry` extra isn't installed | `init_hooks()` |
+| `INSPECT_CORRELATOR` | `INSPECT_AGENT_TELEMETRY` is off | `init_hooks()` and run start |
+| `INSPECT_CORRELATOR` | the `telemetry` extra isn't installed | run start |
+| `INSPECT_CORRELATOR` | `INSPECT_DOCKER_EXEC` isn't `api`, or `docker context inspect` doesn't give a Unix socket, so exec would fall back to the CLI | run start |
+| `INSPECT_CORRELATOR` | `INSPECT_TETRAGON_SOURCE` is invalid, or `tetra status` through it fails, times out (15 s) or doesn't say `running`; the message has the command | run start |
+| `INSPECT_CORRELATOR` | the child doesn't report `ready` within 30 s | run start |
+
+"Run start" is in `eval_async`, before the run-start hooks. Failures during a run (restarts, gaps, the restart limit) don't stop it.
+
+#### Tests
+
+| Run | Passed | Failed | Skipped | xfailed |
+|---|---|---|---|---|
+| `tests/hooks tests/telemetry`, switches unset | 390 | 0 | 130 | — |
+| The same, `--runtrio` | 109 | 0 | 411 | — |
+| Phase 5's run of the same (before this phase) | 310 | 0 | 117 | — |
+| Slow suite, `-m slow tests/util/sandbox`, conformance, `-n logical`, switches unset | 442 | 7 | 429 | 6 |
+| Phase 3's run of the same | 442 | 7 | 429 | 6 |
+| `--runslow -m slow tests/telemetry -n 6` (VM, stack running) | 19 | 0 | 0 | — |
+
+- The 7 failures are the phase 0 baseline (3 host bind-mount tests, `test_exec_large_command` on the three CLI Docker configurations and local).
+- **Unit tests** (no Docker): `test_telemetry_correlator_live.py` (53: the protocol, `LiveCorrelator` with a fake clock, the fixture replays, the child loop with a script for `tetra getevents`, and the OTel sink with in-memory exporters) and `test_telemetry_correlator_supervisor.py` (23, and 4 under trio). The startup checks are tested through `eval()` with a solver that records whether it ran, and each stops the run before it does. A subprocess test checks that an eval with all switches unset imports no correlator module and starts no correlator thread.
+- **Supervisor tests** use a stub child whose behavior per run comes from a plan file. Verified: forwarding and a clean shutdown with final stats; restarts after 0.05, 0.1, 0.2, 0.4 and 0.4 s (the test's delays) and then no more, with the run going on; a new child gets the running samples, both containers and only the unfinished exec's `register` and `exec_started`; one gap per restart, with the start no later than the crash and the end no earlier than the restart, and the open gap recorded at stop after the limit; a child that answers no heartbeats, or reads nothing, is killed after 3 and restarted, and the replacement isn't; a partial line is discarded; a child that ignores `shutdown` is killed; a start that is cancelled or times out stops the child and its thread (asyncio and trio).
+- **Slow tests (VM).** `hello`, `pip`, `background` and `forge` with all switches: each bash call's `process timeout` span is under its tool span with the sandbox event's marker and host PID, with `process bash` beside it; no root is missing; `inspect.telemetry.complete` is `true`; `pip` has at least 4 process spans under its tool span (7 in the run below); `background`'s orphaned `touch` is `sample_only` under the root span; `forge`'s `env INSPECT_EXEC_ID=… /bin/true` is a `forged_marker` span with ERROR status under the second call, and the `CLONE_PARENT` caller is flagged under the first. The kill test SIGKILLs the child between bash calls: the two later calls are attributed, a `telemetry_gap` span covers the kill (under 20 s), the root span has `inspect.telemetry.complete=false`, and correlating the collector's raw export with the registrations file offline finds a root for every exec with a PID, so the backfill fills the gap.
+- **`TRACEPARENT`.** A slow test runs `hello` with agent telemetry, the API path and the OTel exporter, and checks that the `TRACEPARENT` printed inside the exec is `00-<trace>-<span>-01` of the `execute_tool bash` span read back from Jaeger. It passes.
+- `make check`: ruff and the suppressions gate pass; mypy reports only the 3 known errors in `tests/checkpoint/test_restore_repo.py`.
+
+#### Jaeger
+
+Sample `CvfMKvXpvRr6mRPAw2JrPZ` (`pip`, all switches) is left in Jaeger. Its trace has `inspect.sample` (with `inspect.telemetry.complete=true`) → … → `execute_tool bash` → `process timeout` (root), then `bash`, `id`, `mesg`, `pip` (bash replaced by `pip` in the same PID), a second `pip` and `uname` (descendants). The container's `sleep infinity`, runc's `/proc/self/fd/6` copies and the working-directory probe's `sh` are `sample_only` under the root span.
+
+Latency, from the process's exit to its span being returned by Jaeger's API (polled every 0.2 s, and including the 7–200 ms clock offset between the VM and macOS): 0.4–1.1 s for the processes under the tool span, and up to 4.5 s for `sample_only` processes, which wait in the 5 s holding area. Inspect's own spans appeared 0.5–2.2 s after they ended.
+
+#### Differences from the plan
+
+- **The correlator needs the telemetry extra and the API path, and stops the run without them** (Bill's change to decision 6, and to the phase 3 and 5 warnings). It doesn't need `INSPECT_OTEL_ENABLED`, but without it the process spans have no Inspect spans to join.
+- **No container labels from the Docker API.** Containers become known from the first `exec_started` in them. Events from before that (container start, the working-directory probe) wait 5 s and are kept only if an exec registers the container in that time, which Inspect's identity probe does.
+- **Execs in the `init` span** (the identity probe) get process spans whose parent, the unexported `init` span, isn't in the trace, so Jaeger shows them as orphans (two in each trace).
+- **Gaps also mark a sample incomplete,** not only the restart limit.
+- **The gap starts when the old child was last heard from** (its last heartbeat or stats), since records it had read may not have been exported.
+- **The live correlator reruns attribution over a sample's whole event list on each change.** That's simple and shares the offline code, but costs time proportional to the sample's events; 6b's workloads will show whether that matters.
+- **Heartbeats queue behind events,** so a child that lags more than about 15 s under a flood is killed as stuck. 6b's flood tests should show whether that needs changing.
+- **The supervisor waits for `ready` at run start,** so the first execs aren't missed while the child starts and imports Inspect.
+
+#### Not tested
+
+- The `grpc:` Tetragon source, and the CLI fallback for non-socket endpoints with a real remote daemon (unit tests only).
+- The restart limit, heartbeats and partial lines with the real child; they're tested with the stub.
+- The 24-hour backstop beyond a fake clock, and samples retried with `retry_on_error`.
+- Load: event rates, floods, and the cost of rerunning attribution (phase 6b).
