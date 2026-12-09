@@ -576,7 +576,7 @@ def myagent(budget: float = 2.00) -> Agent:
 
 Cost limits work similarly to token limits, with stacking and tracking of costs used while the context manager is open.
 
-To run model calls whose cost should not count against any active cost limit, use `suspend_cost_limit()`. These calls are neither charged nor checked by cost limits, and their models need no cost data. Their cost is still reported in model and role usage:
+To run model calls whose cost should not count against any active cost limit, use `suspend_cost_limit()`. These calls are neither charged nor checked by cost limits, and their models need no cost data. Their usage is still reported in model and role usage:
 
 ``` python
 with cost_limit(2.00):
