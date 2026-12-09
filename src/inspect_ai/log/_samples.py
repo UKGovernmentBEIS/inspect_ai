@@ -860,6 +860,12 @@ def set_active_model_event_call(
     return model_call
 
 
+def active_model_event_call() -> "ModelCall | None":
+    """The call most recently registered with the active model event, if any."""
+    calls = _active_model_event_calls.get()
+    return calls[-1] if calls else None
+
+
 def report_active_sample_retry() -> None:
     model_event = _active_model_event.get()
     if model_event is not None:

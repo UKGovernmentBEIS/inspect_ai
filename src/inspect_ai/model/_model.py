@@ -2837,7 +2837,7 @@ class Model:
         Callable[[ModelOutput | Exception, ModelCall | None], None],
         BaseModel,
     ]:
-        from inspect_ai._sentinel._scope import current_origin
+        from inspect_ai._sentinel._scope import classified_utility, current_origin
         from inspect_ai.event._model import ModelEvent
         from inspect_ai.log._transcript import transcript
 
@@ -2851,6 +2851,7 @@ class Model:
             role=self.role,
             requested_model=_requested_model.get(),
             origin=current_origin(),
+            utility=classified_utility() or None,
             input=snapshot,
             tools=tools,
             tool_choice=tool_choice,

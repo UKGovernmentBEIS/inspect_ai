@@ -295,7 +295,10 @@ completions worked.
 **LiteLLM bugs (reported upstream; not worked around):**
 6. **Streaming Responses with Anthropic doubles the thinking text**
    ([#43010](https://github.com/BerriAI/litellm/issues/43010)) in
-   `encrypted_content`. Anthropic accepts the doubled text; with Claude 4+ the
+   `encrypted_content`. LiteLLM closed it on 2026-10-03 and 1.106 has the
+   fix; the Responses path still does not stream to Anthropic by default
+   (see §9).
+   Anthropic accepts the doubled text; with Claude 4+ the
    reasoning state travels in the signature, so the impact is likely small.
    The same join runs over every block of a message, so interleaved thinking
    may merge text between blocks (not verified).
@@ -359,6 +362,16 @@ finish reason to `stop` and never reads `finishMessage` (the attempted call).
 | Candidate with thought parts, not streamed | `stop`, `reasoning_content`, `thought_signatures`, no text, no tool calls | same, plus `choices[0].provider_specific_fields.native_finish_reason` |
 | Candidate without content, not streamed | **no choices** | `stop` with `native_finish_reason` |
 | Streamed, either way | `stop`, reasoning deltas, nothing else | same (chunks carry no `native_finish_reason`) |
+
+From 1.112 a non-streamed `MALFORMED_FUNCTION_CALL` candidate with no text and
+no tool call is an error instead: LiteLLM resends the request up to its
+`num_retries` (3 upstream requests by default) and then answers 500 "Gemini
+finished with MALFORMED_FUNCTION_CALL and returned no output", with no usage.
+The provider treats that 500 as the malformed turn and records it as the model
+call's error. The OpenAI client resends a 500 twice before the provider sees
+it, so with default settings a turn that exhausts the provider's 3 attempts is
+27 upstream requests. Streams are unchanged (probed 2026-12-08 on 1.110,
+1.112, 1.113 and `main-latest`; 1.110 still returns the turn).
 
 Usage shows what happened: `completion_tokens == reasoning_tokens`,
 `text_tokens: 0`. The provider therefore recognizes the turn by its shape
@@ -699,8 +712,9 @@ deployments.
   `model_info=False`. A failure at construction stops an eval at startup
   rather than partway through a run. LiteLLM's `{"error": {"message"}}` text
   is shown when present. A proxy without a database cannot check virtual
-  keys and answers any key but the master key with `400 No connected db.`;
-  one with a database returns 401, which the error reports as a rejected key.
+  keys and answers any key but the master key with `400 No connected db.`
+  (LiteLLM up to 1.110) or 401 (from 1.112); one with a database returns
+  401. The error reports a 401 as a rejected key.
 - The `get_model_info()` dummy-key path already catches exceptions and returns
   None, so it is unaffected.
 - The fetch blocks the event loop once per (base URL, key) per process when

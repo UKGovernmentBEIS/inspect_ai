@@ -8,12 +8,20 @@ Reasoning round trips through a proxy are in `test_litellm_proxy_reasoning.py`.
 """
 
 import json
+import os
+import re
+import select
+import signal
 import socket
+import subprocess
+import sys
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, NamedTuple
 
@@ -28,11 +36,17 @@ from test_helpers.litellm_proxy.errors import (
 )
 from test_helpers.litellm_proxy.proxy import (
     CALL_ID_HEADER,
+    OWNER_LABEL,
+    PINNED_IMAGES,
     LiteLLMProxy,
     isolate_model_info,
+    machine_slot,
+    proxy_slot,
     run_litellm_proxy,
     skip_if_no_litellm_proxy,
     skip_if_no_litellm_proxy_database,
+    start_reaper,
+    take_slot,
     upstream_exchange,
 )
 from test_helpers.litellm_proxy.stubs import (
@@ -186,6 +200,14 @@ def _proxy_model(proxy: LiteLLMProxy, **model_args: Any) -> Model:
     )
 
 
+def test_litellm_proxy_test_images_are_pinned_by_digest() -> None:
+    # The live tests hand provider keys to the proxy container. A name with
+    # no registry host is a Docker Hub image, the only kind whose bumps
+    # Dependabot holds back for the cooldown.
+    for image in PINNED_IMAGES.values():
+        assert re.fullmatch(r"[a-z0-9/_-]+:\S+@sha256:[0-9a-f]{64}", image), image
+
+
 @skip_if_no_openai_package
 @skip_if_no_litellm_proxy
 async def test_litellm_proxy_generate(litellm_proxy: LiteLLMProxy) -> None:
@@ -302,9 +324,13 @@ def test_litellm_proxy_model_info_unknown_key(
             base_url=litellm_proxy.base_url,
             api_key="sk-wrong-key",
         )
-    # the test proxy has no database, so it cannot check keys other than the
-    # master key (a proxy with one returns 401)
-    assert "HTTP 400: No connected db." in str(ex.value.message)
+    # the test proxy has no database to check keys other than the master key:
+    # LiteLLM answers 401 from 1.112, and 400 up to 1.110
+    message = str(ex.value.message)
+    assert (
+        "HTTP 401; the proxy rejected the API key" in message
+        or "HTTP 400: No connected db." in message
+    )
 
 
 @skip_if_no_openai_package
@@ -1245,6 +1271,24 @@ def test_model_info_fetch_connection_refused(clear_model_info_cache: None) -> No
         ),
         "ConnectError",
     )
+
+
+@skip_if_no_openai_package
+def test_model_info_fetch_error_redacts_url_credentials(
+    clear_model_info_cache: None,
+) -> None:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with pytest.raises(PrerequisiteError) as ex:
+        get_model(
+            "litellm-proxy/claude",
+            base_url=f"http://user:URLSECRET@127.0.0.1:{port}/v1",
+            api_key="sk-stub",
+        )
+    message = str(ex.value.message)
+    assert f"http://<redacted>@127.0.0.1:{port}/v1/model/info" in message
+    assert "URLSECRET" not in message
 
 
 def _assert_fetch_error(construct: Any, cause: str) -> None:
@@ -4923,3 +4967,129 @@ def test_fallback_pool_priced_as_alias_is_when_called(
     called = _served_cost(pool_stub, pool, pool)
     assert called is not None
     assert _served_cost(pool_stub, "primary", pool) == pytest.approx(called)
+
+
+# --- the test helper's own containers ----------------------------------------
+
+TESTS_DIR = Path(__file__).parents[2]
+
+# Starts a database and a proxy without waiting for a machine slot, prints its
+# owner label and its reaper's pid, then waits to be killed.
+_OWNER_SCRIPT = """\
+import sys
+from pathlib import Path
+
+from test_helpers.litellm_proxy import proxy
+
+with proxy._postgres() as database:
+    proxy._start_proxy(Path(sys.argv[1]), None, (), database)
+    print(proxy.owner_label(), proxy._reapers[0].pid, flush=True)
+    sys.stdin.read()
+"""
+
+# Says when it holds the slot, then holds it until stdin closes.
+_SLOT_SCRIPT = """\
+import sys
+from pathlib import Path
+
+from test_helpers.litellm_proxy.proxy import machine_slot
+
+with machine_slot(Path(sys.argv[1]), 1):
+    print("held", flush=True)
+    sys.stdin.read()
+"""
+
+
+def _helper_process(script: str, *args: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, "-c", script, *args],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        cwd=TESTS_DIR,
+    )
+
+
+def _owned(kind: list[str], label: str) -> list[str]:
+    return subprocess.run(
+        ["docker", *kind, "--filter", f"label={label}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+
+
+@skip_if_no_litellm_proxy_database
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGKILL"])
+def test_killed_test_process_leaves_no_containers(
+    signal_name: str, tmp_path: Path
+) -> None:
+    sig = signal.Signals[signal_name]
+    label = None
+    # the helper's proxy runs under this process's slot
+    with proxy_slot(), _helper_process(_OWNER_SCRIPT, str(tmp_path)) as owner:
+        assert owner.stdout is not None
+        try:
+            assert select.select([owner.stdout], [], [], 120)[0], "nothing started"
+            started = owner.stdout.readline().split()
+            assert started, "the helper exited before it started its containers"
+            label, reaper = started
+            assert len(_owned(["ps", "-aq"], label)) == 2
+            assert len(_owned(["network", "ls", "-q"], label)) == 1
+            if sig == signal.SIGTERM:
+                # what terminates a test run reaches every process of the user
+                os.kill(int(reaper), sig)
+            owner.send_signal(sig)
+            owner.wait()
+            deadline = time.monotonic() + 30
+            while _owned(["ps", "-aq"], label) or _owned(
+                ["network", "ls", "-q"], label
+            ):
+                assert time.monotonic() < deadline, "the containers stayed"
+                time.sleep(0.5)
+        finally:
+            owner.kill()
+            for kind, remove in (
+                (["ps", "-aq"], ["rm", "-f", "-v"]),
+                (["network", "ls", "-q"], ["network", "rm"]),
+            ):
+                if label and (ids := _owned(kind, label)):
+                    subprocess.run(["docker", *remove, *ids], capture_output=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
+def test_reaper_ignores_sigterm_from_the_start() -> None:
+    with start_reaper(f"{OWNER_LABEL}=none") as reaper:
+        try:
+            reaper.send_signal(signal.SIGTERM)
+            with pytest.raises(subprocess.TimeoutExpired):
+                reaper.wait(1)
+        finally:
+            reaper.kill()
+
+
+def test_reaper_that_does_not_start_is_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "test_helpers.litellm_proxy.proxy._REAPER_SOURCE", "raise SystemExit(1)"
+    )
+    with pytest.raises(RuntimeError, match="reaper did not start"):
+        start_reaper(f"{OWNER_LABEL}=none")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the slot is a POSIX file lock")
+def test_machine_slot_is_held_by_one_process_until_it_dies(tmp_path: Path) -> None:
+    with _helper_process(_SLOT_SCRIPT, str(tmp_path)) as holder:
+        try:
+            assert holder.stdout is not None
+            assert select.select([holder.stdout], [], [], 30)[0], "no slot when free"
+            assert holder.stdout.readline() == "held\n"
+            assert take_slot(tmp_path, 1) is None
+            holder.kill()
+            holder.wait()
+            with machine_slot(tmp_path, 1):
+                pass
+        finally:
+            holder.kill()
