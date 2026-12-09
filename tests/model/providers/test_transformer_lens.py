@@ -1,13 +1,20 @@
+import asyncio
 import sys
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, nullcontext
 from importlib.metadata import version
-from types import ModuleType
+from importlib.util import find_spec
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import anyio
 import pytest
-from test_helpers.utils import skip_if_no_transformer_lens
+from test_helpers.utils import (
+    skip_if_no_torch,
+    skip_if_no_transformer_lens,
+    skip_if_trio,
+)
 
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import (
@@ -30,6 +37,32 @@ class FakeTransformerLens4(ModuleType):
         if name == "HookedTransformer":
             raise ImportError("'HookedTransformer' was removed in TransformerLens 4.0.")
         raise AttributeError(name)
+
+
+class FakeTorch(ModuleType):
+    """Stands in for torch when it is not installed, reporting PyTorch's default modes."""
+
+    amp = SimpleNamespace(is_autocast_available=lambda device_type: False)
+
+    @staticmethod
+    def is_inference_mode_enabled() -> bool:
+        return False
+
+    @staticmethod
+    def is_grad_enabled() -> bool:
+        return True
+
+    @staticmethod
+    def is_autocast_cache_enabled() -> bool:
+        return True
+
+    @staticmethod
+    def inference_mode(mode: bool) -> AbstractContextManager[None]:
+        return nullcontext()
+
+    @staticmethod
+    def set_grad_enabled(mode: bool) -> AbstractContextManager[None]:
+        return nullcontext()
 
 
 PROVIDER_MODULE = "inspect_ai.model._providers.transformer_lens"
@@ -56,6 +89,9 @@ def fake_transformer_lens(
         if include_bridge:
             setattr(fake, "TransformerBridge", FakeTransformerBridge)
         monkeypatch.setitem(sys.modules, "transformer_lens", fake)
+        # real transformer_lens depends on torch, which the provider imports
+        if find_spec("torch") is None:
+            monkeypatch.setitem(sys.modules, "torch", FakeTorch("torch"))
 
         # the version check reads package metadata, not sys.modules
         def fake_version(package: str) -> str:
@@ -112,10 +148,12 @@ class LoopProbeTransformerBridge(FakeTransformerBridge):
         self.release = threading.Event()
         self.active = 0
         self.max_active = 0
+        self.inputs: list[str] = []
         self._count_lock = threading.Lock()
 
     def generate(self, input: str, **kwargs: object) -> str:
         with self._count_lock:
+            self.inputs.append(input)
             self.active += 1
             self.max_active = max(self.max_active, self.active)
         try:
@@ -193,26 +231,293 @@ async def test_transformer_lens_generate_calls_do_not_overlap(
 
 
 @pytest.mark.anyio
+async def test_transformer_lens_generate_calls_on_shared_bridge_do_not_overlap(
+    fake_transformer_lens: Callable[..., None],
+) -> None:
+    fake_transformer_lens("4.0.0")
+    tl_model = LoopProbeTransformerBridge()
+    # e.g. the evaluated model and a grader built on the same bridge
+    models = [probe_model(tl_model), probe_model(tl_model)]
+
+    async def release_after_siblings_dispatched() -> None:
+        await wait_started(tl_model)
+        await anyio.sleep(0.1)
+        tl_model.release.set()
+
+    completions: list[str] = []
+
+    async def run_generate(model: Model) -> None:
+        output = await model.generate(input=[ChatMessageUser(content="Hello")])
+        completions.append(output.completion)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(release_after_siblings_dispatched)
+        for model in models:
+            tg.start_soon(run_generate, model)
+
+    assert completions == ["world"] * 2
+    assert tl_model.max_active == 1
+
+
+@pytest.mark.anyio
 async def test_transformer_lens_generate_cancelled_mid_generation(
     fake_transformer_lens: Callable[..., None],
 ) -> None:
     fake_transformer_lens("4.0.0")
     tl_model = LoopProbeTransformerBridge()
     model = probe_model(tl_model)
+    first_scope = anyio.CancelScope()
 
-    async def run_generate() -> None:
+    async def run_first() -> None:
+        with first_scope:
+            await model.generate(input=[ChatMessageUser(content="first")])
+
+    completions: list[str] = []
+
+    async def run_second() -> None:
+        output = await model.generate(input=[ChatMessageUser(content="second")])
+        completions.append(output.completion)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_first)
+            await wait_started(tl_model)
+            first_scope.cancel()
+            tg.start_soon(run_second)
+            # give the second call time to reach the bridge if it were free
+            await anyio.sleep(0.1)
+            tl_model.release.set()
+
+    assert completions == ["world"]
+    assert tl_model.max_active == 1
+
+
+@skip_if_trio
+@pytest.mark.anyio
+async def test_transformer_lens_generate_task_cancelled_mid_generation(
+    fake_transformer_lens: Callable[..., None],
+) -> None:
+    """Task.cancel() returns before the worker thread finishes; the bridge must stay locked."""
+    fake_transformer_lens("4.0.0")
+    tl_model = LoopProbeTransformerBridge()
+    model = probe_model(tl_model)
+
+    with anyio.fail_after(10):
+        first = asyncio.create_task(
+            model.generate(input=[ChatMessageUser(content="first")])
+        )
+        await wait_started(tl_model)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        # the first call's worker thread is still inside generate()
+        assert tl_model.active == 1
+
+        second = asyncio.create_task(
+            model.generate(input=[ChatMessageUser(content="second")])
+        )
+        # give the second call time to reach the bridge if it were free
+        await anyio.sleep(0.1)
+        tl_model.release.set()
+        response = await second
+
+    assert response.completion == "world"
+    assert tl_model.max_active == 1
+
+
+@pytest.mark.anyio
+async def test_transformer_lens_generate_queued_call_times_out_without_generating(
+    fake_transformer_lens: Callable[..., None],
+) -> None:
+    """A call waiting for the bridge stops at its deadline and never runs generate()."""
+    fake_transformer_lens("4.0.0")
+    tl_model = LoopProbeTransformerBridge()
+    model = probe_model(tl_model)
+
+    async def run_first() -> None:
+        await model.generate(input=[ChatMessageUser(content="first")])
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_first)
+            await wait_started(tl_model)
+
+            with anyio.move_on_after(0.2) as scope:
+                await model.generate(input=[ChatMessageUser(content="second")])
+            # the first generation is still holding the bridge
+            assert scope.cancelled_caught
+            assert tl_model.active == 1
+
+            tl_model.release.set()
+
+    assert tl_model.inputs == ["user: first\n"]
+
+
+@skip_if_trio
+@pytest.mark.anyio
+async def test_transformer_lens_generate_queued_call_task_cancelled_without_generating(
+    fake_transformer_lens: Callable[..., None],
+) -> None:
+    """Task.cancel() on a call waiting for the bridge stops it before generate()."""
+    fake_transformer_lens("4.0.0")
+    tl_model = LoopProbeTransformerBridge()
+    model = probe_model(tl_model)
+
+    with anyio.fail_after(10):
+        first = asyncio.create_task(
+            model.generate(input=[ChatMessageUser(content="first")])
+        )
+        await wait_started(tl_model)
+
+        queued = asyncio.create_task(
+            model.generate(input=[ChatMessageUser(content="queued")])
+        )
+        await anyio.sleep(0.1)
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+
+        tl_model.release.set()
+        await first
+        # the bridge lock was not leaked by the cancelled call
+        response = await model.generate(input=[ChatMessageUser(content="third")])
+
+    assert response.completion == "world"
+    assert tl_model.inputs == ["user: first\n", "user: third\n"]
+
+
+@pytest.mark.anyio
+async def test_transformer_lens_generate_queued_calls_hold_no_worker_threads(
+    fake_transformer_lens: Callable[..., None],
+) -> None:
+    """Calls waiting for the bridge do not take threads from the shared pool."""
+    fake_transformer_lens("4.0.0")
+    tl_model = LoopProbeTransformerBridge()
+    model = get_model(
+        "transformer_lens/test-model",
+        memoize=False,
+        config=GenerateConfig(max_connections=8),
+        tl_model=tl_model,
+        tl_generate_args={},
+    )
+    limiter = anyio.to_thread.current_default_thread_limiter()
+
+    async def run_generate(content: str) -> None:
+        await model.generate(input=[ChatMessageUser(content=content)])
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            for i in range(5):
+                tg.start_soon(run_generate, f"Hello {i}")
+            await wait_started(tl_model)
+            await anyio.sleep(0.1)
+            borrowed = limiter.borrowed_tokens
+            tl_model.release.set()
+
+    # only the running generation holds a worker thread
+    assert borrowed == 1
+    assert len(tl_model.inputs) == 5
+
+
+@pytest.mark.anyio
+async def test_transformer_lens_generate_cancelled_before_thread_starts(
+    fake_transformer_lens: Callable[..., None],
+) -> None:
+    """A call cancelled while waiting for a worker thread releases the bridge."""
+    fake_transformer_lens("4.0.0")
+    tl_model = LoopProbeTransformerBridge()
+    model = probe_model(tl_model)
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    total_tokens = limiter.total_tokens
+    occupant_release = threading.Event()
+
+    async def occupy_thread_pool() -> None:
+        await anyio.to_thread.run_sync(occupant_release.wait)
+
+    try:
+        limiter.total_tokens = 1
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(occupy_thread_pool)
+                while limiter.borrowed_tokens < 1:
+                    await anyio.sleep(0.01)
+
+                # the call takes the bridge, then waits for a free thread
+                with anyio.move_on_after(0.2) as scope:
+                    await model.generate(input=[ChatMessageUser(content="cancelled")])
+                assert scope.cancelled_caught
+
+                occupant_release.set()
+
+            limiter.total_tokens = total_tokens
+            tl_model.release.set()
+            response = await model.generate(input=[ChatMessageUser(content="next")])
+    finally:
+        occupant_release.set()
+        limiter.total_tokens = total_tokens
+
+    assert response.completion == "world"
+    assert tl_model.inputs == ["user: next\n"]
+
+
+class TorchStateTransformerBridge(FakeTransformerBridge):
+    """Records the PyTorch modes in effect inside generate()."""
+
+    def __init__(self) -> None:
+        self.state: dict[str, object] | None = None
+
+    def generate(self, input: str, **kwargs: object) -> str:
+        self.state = torch_state()
+        return f"{input}world"
+
+
+def torch_state() -> dict[str, object]:
+    import torch
+
+    return {
+        "grad_enabled": torch.is_grad_enabled(),
+        "inference_mode": torch.is_inference_mode_enabled(),
+        "autocast_cpu": torch.is_autocast_enabled("cpu"),
+        "autocast_cpu_dtype": torch.get_autocast_dtype("cpu"),
+    }
+
+
+def torch_mode(name: str) -> AbstractContextManager[Any]:
+    import torch
+
+    match name:
+        case "defaults":
+            return nullcontext()
+        case "no_grad":
+            return torch.no_grad()
+        case "inference_mode":
+            return torch.inference_mode()
+        case "autocast":
+            return torch.autocast("cpu", dtype=torch.bfloat16)
+        case _:
+            raise ValueError(name)
+
+
+@skip_if_no_torch
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["defaults", "no_grad", "inference_mode", "autocast"])
+async def test_transformer_lens_generate_keeps_caller_torch_modes(
+    fake_transformer_lens: Callable[..., None], mode: str
+) -> None:
+    fake_transformer_lens("4.0.0")
+    tl_model = TorchStateTransformerBridge()
+    model = get_model(
+        "transformer_lens/test-model",
+        memoize=False,
+        tl_model=tl_model,
+        tl_generate_args={},
+    )
+
+    with torch_mode(mode):
+        expected = torch_state()
         await model.generate(input=[ChatMessageUser(content="Hello")])
 
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(run_generate)
-        await wait_started(tl_model)
-        tg.cancel_scope.cancel()
-        tl_model.release.set()
-
-    # the cancelled call waited for its worker thread and released the lock
-    assert tl_model.active == 0
-    response = await model.generate(input=[ChatMessageUser(content="Hello")])
-    assert response.completion == "world"
+    assert tl_model.state == expected
 
 
 def test_transformer_lens_requires_version_4(
@@ -242,6 +547,43 @@ def test_fake_transformer_lens_does_not_leak() -> None:
         providers_pkg.__dict__.get("transformer_lens"),
     ):
         assert getattr(module, "TransformerBridge", None) is not FakeTransformerBridge
+
+
+@pytest.mark.anyio
+@skip_if_no_transformer_lens
+async def test_transformer_lens_generate_keeps_caller_torch_modes_real_model() -> None:
+    import torch
+    from transformer_lens import TransformerBridge
+
+    tl_model = TransformerBridge.boot_transformers("gpt2", device="cpu")
+    tl_generate_args = {"max_new_tokens": 5, "do_sample": False, "verbose": False}
+    model = get_model(
+        "transformer_lens/test-model",
+        memoize=False,
+        tl_model=tl_model,
+        tl_generate_args=tl_generate_args,
+    )
+
+    # record the modes each forward pass of the model runs under
+    states: list[dict[str, object]] = []
+    embedding = next(
+        module
+        for module in tl_model.modules()
+        if isinstance(module, torch.nn.Embedding)
+    )
+    embedding.register_forward_pre_hook(
+        lambda module, args: states.append(torch_state())
+    )
+
+    with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):
+        expected_state = torch_state()
+        output = await model.generate(input=[ChatMessageUser(content="Hello")])
+        input_str = "user: Hello\n"
+        expected = tl_model.generate(input=input_str, **tl_generate_args)
+
+    assert states
+    assert all(state == expected_state for state in states)
+    assert output.completion == expected[len(input_str) :]
 
 
 @pytest.mark.anyio

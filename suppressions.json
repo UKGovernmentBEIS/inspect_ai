@@ -795,7 +795,7 @@
   },
   "src/inspect_ai/model/_providers/transformer_lens.py": {
     "type: ignore": {
-      "count": 1,
+      "count": 2,
       "undescribed": 1
     }
   },
