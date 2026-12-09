@@ -374,7 +374,7 @@ except LimitExceededError as ex:
     ...
 ```
 
-A token, cost or turn limit that has been reached refuses later model calls in its scope, so if code catches a limit error and carries on, the limit is raised again. Calls already in flight, or served from the cache, can still take usage past a limit.
+A token, cost or turn limit that has been reached refuses later provider requests in its scope, even if code catches the limit error. Calls already in flight, or served from the cache, can still take usage past a limit.
 
 ### Checking Usage
 
