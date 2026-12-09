@@ -23,7 +23,9 @@ deterministic gate enforces the checks below.
 2. **Deferred check.** Is the issue you are addressing labeled `deferred`?
    The project has decided not to prioritize it. Do not open a PR against it
    (it will be closed automatically). If you have new evidence or demand,
-   comment on the issue and stop.
+   comment on the issue and stop. The same applies to an issue labeled
+   `maintainer-only`: the project wants the work but a maintainer will do it,
+   so do not open a PR against it.
 3. **Duplicate check.** Search open PRs (and the linked issue's existing
    PRs) for work addressing the same problem. If a PR already exists, do not
    open a competing one — review it or comment there instead. If you believe
@@ -132,7 +134,9 @@ still do.
    contributors, who may open PRs directly (check 1 of the PR policy above).
 
 A `deferred` label is a maintainer decision. Comment on a deferred issue only
-with new evidence of real impact or demand.
+with new evidence of real impact or demand. A `needs-info` label means a
+maintainer has asked the reporter for something specific: if it is your
+issue, answer the question that was asked; otherwise leave it alone.
 
 ## Build/Lint/Test Commands
 - Set up the environment: `uv sync --locked` (installs exactly `uv.lock`; don't `pip install` the project). After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`. Don't override the 7-day dependency cooldown. Every other dependency procedure is in [DEPENDENCIES.md](https://github.com/meridianlabs-ai/actions/blob/main/DEPENDENCIES.md) in meridianlabs-ai/actions
