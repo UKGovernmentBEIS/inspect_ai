@@ -394,6 +394,7 @@ jobs:
       tools_changed: ${{ steps.tools.outputs.tools }}
       injectable_src_changed: ${{ steps.injectable.outputs.injectable_src }}
       areas: ${{ steps.areas.outputs.changes }}
+      litellm_proxy_changed: ${{ steps.litellm_proxy.outputs.litellm_proxy }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # The injectable step below diffs against the base ref, so it needs the
@@ -470,6 +471,18 @@ jobs:
               - "src/inspect_ai/log/_tamper_evident/**"
               - "src/inspect_ai/agent/_bridge/sandbox/**"
               - "tests/log/test_tamper_evident_store.py"
+      # Its own filter and job because the tests are files in a shared
+      # directory and need their images pulled. The provider builds on the
+      # other providers and the shared conversion code, so any model change
+      # runs them.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: litellm_proxy
+        with:
+          filters: |
+            litellm_proxy:
+              - "src/inspect_ai/model/**"
+              - "tests/model/providers/test_litellm_proxy*"
+              - "tests/test_helpers/litellm_proxy/**"
 
   # Fast gate: confirm sandbox_tools_version.txt is bumped above N (normally
   # N+1) when the injectable source changed. Blocks downstream slow jobs on
@@ -816,6 +829,41 @@ jobs:
           # Shared image IDs under Compose 2.38; see "Run slow tool tests".
           COMPOSE_BAKE: "false"
         run: uv run --locked pytest --runslow -m slow tests/${{ matrix.area }}/ -n logical --durations=0
+
+      - name: Minimize uv cache
+        if: ${{ !cancelled() }}
+        run: uv cache prune --ci
+
+  # The litellm-proxy provider's tests that run a LiteLLM proxy in Docker
+  # against a fake upstream. No secrets, so the live tests self-skip. The
+  # tests skip when the images are absent, so the pull step is what makes
+  # them run. One process: the runner's memory allows one process to run
+  # proxies at a time, so xdist workers would only wait for each other.
+  litellm-proxy-tests:
+    needs: detect-slow
+    if: needs.detect-slow.outputs.litellm_proxy_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          filter: "blob:none"
+          submodules: true
+
+      - name: Install Python dependencies
+        uses: meridianlabs-ai/actions/install-python-dependencies@ecd0304614b6f53087c247973a9f76422163b78c # main, 2026-11-02
+        with:
+          versions: locked
+          python-version: "3.11"
+
+      - name: Pull the pinned proxy images
+        run: docker compose -f tests/test_helpers/litellm_proxy/compose.yaml pull
+
+      - name: Run litellm-proxy tests
+        run: uv run --locked pytest --runslow -m slow tests/model/providers/test_litellm_proxy*.py --durations=20
 
       - name: Minimize uv cache
         if: ${{ !cancelled() }}

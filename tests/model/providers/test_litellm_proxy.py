@@ -9,6 +9,7 @@ Reasoning round trips through a proxy are in `test_litellm_proxy_reasoning.py`.
 
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -36,6 +37,7 @@ from test_helpers.litellm_proxy.errors import (
 from test_helpers.litellm_proxy.proxy import (
     CALL_ID_HEADER,
     OWNER_LABEL,
+    PINNED_IMAGES,
     LiteLLMProxy,
     isolate_model_info,
     machine_slot,
@@ -196,6 +198,14 @@ def _proxy_model(proxy: LiteLLMProxy, **model_args: Any) -> Model:
         config=GenerateConfig(max_retries=0),
         **model_args,
     )
+
+
+def test_litellm_proxy_test_images_are_pinned_by_digest() -> None:
+    # The live tests hand provider keys to the proxy container. A name with
+    # no registry host is a Docker Hub image, the only kind whose bumps
+    # Dependabot holds back for the cooldown.
+    for image in PINNED_IMAGES.values():
+        assert re.fullmatch(r"[a-z0-9/_-]+:\S+@sha256:[0-9a-f]{64}", image), image
 
 
 @skip_if_no_openai_package

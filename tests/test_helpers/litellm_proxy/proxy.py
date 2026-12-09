@@ -1,9 +1,10 @@
 """Run a LiteLLM proxy in Docker for tests, optionally capturing upstream traffic.
 
 The proxy runs from a locally available image (it is never pulled), so tests
-work offline once the image is present:
+work offline once the image is present. `compose.yaml` in this directory pins
+the images:
 
-    docker pull ghcr.io/berriai/litellm:main-latest
+    docker compose -f tests/test_helpers/litellm_proxy/compose.yaml pull
 
 Set `LITELLM_PROXY_IMAGE` to use a different image or tag.
 
@@ -45,9 +46,14 @@ import yaml
 
 F = TypeVar("F", bound=Callable[..., Any])
 
-LITELLM_PROXY_IMAGE = os.environ.get(
-    "LITELLM_PROXY_IMAGE", "ghcr.io/berriai/litellm:main-latest"
-)
+PINNED_IMAGES: dict[str, str] = {
+    name: service["image"]
+    for name, service in yaml.safe_load(
+        (Path(__file__).parent / "compose.yaml").read_text()
+    )["services"].items()
+}
+
+LITELLM_PROXY_IMAGE = os.environ.get("LITELLM_PROXY_IMAGE", PINNED_IMAGES["litellm"])
 
 # The proxy refuses to start with a weak master key.
 MASTER_KEY = "sk-inspect-litellm-test-6f3a9c2e8b1d4705a"
@@ -150,7 +156,9 @@ def skip_if_no_litellm_proxy(func: F) -> F:
     )
 
 
-POSTGRES_IMAGE = os.environ.get("LITELLM_PROXY_POSTGRES_IMAGE", "postgres:16")
+POSTGRES_IMAGE = os.environ.get(
+    "LITELLM_PROXY_POSTGRES_IMAGE", PINNED_IMAGES["postgres"]
+)
 """Database image for `run_litellm_proxy(database=True)` (virtual keys)."""
 
 
