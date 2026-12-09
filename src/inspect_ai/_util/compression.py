@@ -351,18 +351,21 @@ def decompress_stream(
 
 
 class _BoundedOutput:
-    """Collects decompressed pieces, refusing more than `max_size` bytes."""
+    """Collects decompressed pieces, refusing more than `max_size` bytes.
+
+    The pieces go into one buffer: kept as separate objects, many very short
+    pieces (as many short zstd frames produce) would take far more memory than
+    the bytes they hold.
+    """
 
     def __init__(self, max_size: int) -> None:
-        self.pieces: list[bytes] = []
+        self.data = bytearray()
         self._max_size = max_size
-        self._size = 0
 
     def add(self, piece: bytes) -> None:
-        self._size += len(piece)
-        if self._size > self._max_size:
+        if len(self.data) + len(piece) > self._max_size:
             raise DecompressedSizeError(self._max_size)
-        self.pieces.append(piece)
+        self.data += piece
 
 
 class BoundedDecompressor:
@@ -395,7 +398,7 @@ class BoundedDecompressor:
             zstandard.ZstdError: A zstd frame ended before its last block.
         """
         self._decompressor.finish()
-        return b"".join(self._output.pieces)
+        return bytes(self._output.data)
 
 
 class Compressor(Protocol):

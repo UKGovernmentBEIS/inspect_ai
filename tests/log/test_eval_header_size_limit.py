@@ -434,3 +434,22 @@ def test_path_read_of_a_header_declaring_huge_compressed_data_reads_in_chunks(
         tracemalloc.stop()
 
     assert peak < 8 * MIB
+
+
+def test_many_short_zstd_frames_take_no_more_memory_than_their_output() -> None:
+    # 200,000 frames of one byte each: within the limit as decompressed bytes
+    count = 200_000
+    frames = zstandard.ZstdCompressor().compress(b"A") * count
+
+    tracemalloc.start()
+    try:
+        data = decompress_bytes(frames, ZipCompressionMethod.ZSTD, max_size=count)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert data == b"A" * count
+    # kept as one object per frame, the output took over 16 MiB
+    assert peak < 4 * MIB
+    with pytest.raises(DecompressedSizeError):
+        decompress_bytes(frames, ZipCompressionMethod.ZSTD, max_size=count - 1)
