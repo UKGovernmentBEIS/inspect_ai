@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -24,6 +25,7 @@ from test_helpers.utils import skip_if_trio
 from inspect_ai.model import ModelOutput, StreamEvent, StreamHandler, StreamTextEvent
 
 from . import capture as capture_module
+from . import grpc_player as grpc_player_module
 from . import player as player_module
 from . import runner as runner_module
 from .adapters import ADAPTERS
@@ -37,7 +39,7 @@ from .fixtures import (
     load_fixture,
     load_fixtures,
 )
-from .grpc_player import EXECUTE_BATCH_ERROR, GrpcPlayer, _Relay
+from .grpc_player import EXECUTE_BATCH_ERROR, GrpcPlayer, _Handler, _Relay
 from .matrix import MISSING
 from .player import Delivery, Fault, Player, PlayerError, bypass_proxies
 from .runner import (
@@ -2043,6 +2045,102 @@ async def test_grpc_player_expects_a_failed_status_send_only_after_a_drop(
     else:
         with pytest.raises(PlayerError, match="ExecuteBatchError"):
             player.check()
+
+
+@skip_if_trio
+async def test_grpc_player_exit_waits_for_the_calls_it_served(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exit returns only once gRPC has finished each call the server took.
+
+    The server's stop can return while a call whose connection has closed is
+    still finishing. gRPC completes that call's operations later, in an event
+    loop the test has closed, and the next test that uses gRPC fails with
+    "Event loop is closed".
+    """
+    server_class: Any = importlib.import_module("grpc.aio._server").Server
+    server_stop = server_class.stop
+    stopped = asyncio.Event()
+    started = asyncio.Event()
+    finished: list[str] = []
+
+    async def stop(server: Any, grace: float | None) -> None:
+        await server_stop(server, grace)
+        stopped.set()
+
+    async def held(
+        player: GrpcPlayer, method: str, context: Any, write: Any
+    ) -> bytes | None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            # the call is still finishing after the server's stop returns
+            await stopped.wait()
+            await asyncio.sleep(0.1)
+            finished.append(method)
+        return None
+
+    monkeypatch.setattr(server_class, "stop", stop)
+    monkeypatch.setattr(GrpcPlayer, "serve", held)
+    method = "/xai_api.Chat/GetCompletion"
+    async with GrpcPlayer(WIRES["xai-grpc"], [Delivery(GROK_OK)]) as player:
+        call = asyncio.create_task(_grpc_call(player.base_url, method, False))
+        await started.wait()
+    assert finished == [method]
+    assert (await call).code() == grpc.StatusCode.UNAVAILABLE
+    player.check()
+
+
+@skip_if_trio
+async def test_grpc_player_refuses_a_grpc_without_its_call_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A gRPC release that renames the call task fails the player, not a later test."""
+    monkeypatch.setattr(grpc_player_module, "_RPC_COROUTINE", "renamed")
+    async with GrpcPlayer(WIRES["xai-grpc"], [Delivery(GROK_OK)]) as player:
+        await _grpc_call(player.base_url, "/xai_api.Chat/GetCompletionChunk", True)
+    with pytest.raises(PlayerError, match="cannot wait for the call"):
+        player.check()
+
+
+@skip_if_trio
+async def test_grpc_player_handler_cancelled_mid_send_waits_for_the_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A handler that gRPC cancels while it sends ends only after the send.
+
+    gRPC cancels the handler when the client goes away. A send the handler
+    stops waiting for still completes later, in the event loop it was started
+    in, which may have closed by then. The send then fails on the gone call,
+    and the handler raises the cancellation, not that failure.
+    """
+    sending = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Context:
+        async def write(self, message: bytes) -> None:
+            sending.set()
+            await release.wait()
+            raise EXECUTE_BATCH_ERROR("Failed send_message")
+
+    async def serve(
+        player: GrpcPlayer, method: str, context: Any, write: Any
+    ) -> bytes | None:
+        await write(b"message")
+        return None
+
+    monkeypatch.setattr(GrpcPlayer, "serve", serve)
+    details: Any = SimpleNamespace(method="/xai_api.Chat/GetCompletionChunk")
+    handler: Any = _Handler(GrpcPlayer(WIRES["xai-grpc"], [])).service(details)
+    task = asyncio.create_task(handler.unary_stream(b"", _Context()))
+    await sending.wait()
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=0.5)
+    assert not done
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 class _Written:
