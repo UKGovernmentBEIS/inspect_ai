@@ -124,6 +124,22 @@ bash prototypes/agent_telemetry/tasks/capture_fixtures.sh [SCENARIO...]   # Tetr
 - The scenarios' compose file builds `agent-telemetry/agent:dev` from `sandbox/` on the Docker host when the task starts, so the image doesn't have to be built beforehand.
 - `capture_fixtures.sh` writes to `tests/telemetry/fixtures/scenarios/<name>/`. It records the Tetragon log position in the VM before each run, then collects the events with the run's markers or in its containers once no new ones arrive for 3 seconds.
 
+## Phase 4
+
+Phase 4 adds the correlator in `src/inspect_ai/_telemetry/correlator/` and runs it offline over the fixtures. Run from the repository root on macOS:
+
+```
+uv run pytest tests/telemetry -k correlat
+uv run python -m inspect_ai._telemetry.correlator offline \
+    --tetragon tests/telemetry/fixtures/scenarios/forge/tetragon.jsonl \
+    --registrations tests/telemetry/fixtures/scenarios/forge/registrations.jsonl \
+  | jq -c '{bin: .process.binary, a: .["inspect.attribution"]}'
+```
+
+- The command writes one JSON record per Tetragon event to stdout (or `--output`), then one `inspect_root_missing` record per registered exec without a root, and a summary table to stderr.
+- `--labels` takes `docker inspect` output for the sample containers. CLI-path registrations need it, since they have no container ID.
+- `--clock-offset` and `--clock-tolerance` (seconds) set the time window of rules 6.6, which apply only to execs without a PID.
+
 ## Results
 
 ### Phase 0
@@ -369,3 +385,54 @@ During the `background` capture, Tetragon rotated away the log file the run star
 - Fixtures on the CLI path (the scenario tests run it without Tetragon).
 - `-f -` with Compose versions before 5.1.2, and Docker Desktop and OrbStack.
 - The cost of registration writes under heavy concurrent exec load (they are synchronous appends on the event loop).
+
+### Phase 4
+
+Run 2026-12-09 on macOS, offline over the fixtures. The phase 1 fixtures were captured again with registrations (`phase1-<case>-registrations.jsonl`), because the scenarios lack two cases: a `CLONE_PARENT` child of a live root, whose parent is runc or the shim, and a grandchild of a process that forked without `execve`. The new `clone-parent` capture also has the policy's kprobe events.
+
+#### How attribution works
+
+- **Inputs.** Tetragon's `process_exec`, `process_exit` and `process_kprobe` events; `register` and `exec_finished` records, joined by marker, since the PID and container ID are only in `exec_finished`; optionally `docker inspect` labels. Unknown event types, invalid JSON and malformed events are counted and reported.
+- **Root, with a PID (6.7).** The earliest exec event with the registered PID and the exec's marker, in its container, whose parent is outside the container. The parent check excludes later execs in the same PID. If there is no such event, nothing is accepted, and an `inspect_root_missing` record with reason `no_root_event` is written.
+- **Root, without a PID (6.6 rules 1–5).** The earliest exec event, by `start_time`, with the marker, in the exec's container (prefix match), with a parent that has no container and is runc, a containerd shim or `/proc/self/fd/<n>`, and a start within the registered window ±1 s. The reasons for no root are `container_unknown` and `no_candidate`.
+- **Descendants.** Linked through `parent_exec_id`, using the links in all processes in the events (parents, ancestors and exit events), so a fork-only grandchild or a dropped event in the middle of a chain doesn't break the link.
+- **`forged_marker`.** A descendant of one exec that carries another exec's marker; it keeps its own root's span. Or a process with no linked root that looks like a root for a marker (parent outside the container, or another container) when that exec's root was accepted or its PID is known.
+- **`sample_only`.** Other processes in a known container: orphans reparented to the container's PID 1, unmarked execs (the working-directory probe, runc's `/proc/self/fd/6`, the container's init). A marker they carry is kept as `inspect.process.marker`, a hint only.
+- **`CLONE_PARENT`.** A `kernel_clone` kprobe with flag `0x8000` sets `inspect.clone_parent` on its record, which is attributed like the calling process.
+- **Unknown values are `null`.** `inspect.exec.marker` and the span IDs are set only for `root`, `descendant` and a `forged_marker` descendant.
+
+#### Results
+
+Event counts per fixture from the offline command. No event was `unattributed`, and every registered exec had a root accepted by PID. Without the PIDs, rules 6.6 accepted the same roots in all 14 fixtures.
+
+| Fixture | root | descendant | sample_only | forged_marker | `CLONE_PARENT` | Clock offset (ms) |
+|---|---|---|---|---|---|---|
+| `background` | 6 | 17 | 19 | 0 | 0 | 22 to 40 |
+| `curl` | 4 | 9 | 10 | 0 | 0 | 89 to 119 |
+| `forge` | 6 | 18 | 14 | 2 | 1 | 7 to 25 |
+| `handoff` | 4 | 8 | 10 | 0 | 0 | 62 to 84 |
+| `hello` | 4 | 8 | 10 | 0 | 0 | 67 to 99 |
+| `io_uring` | 4 | 9 | 10 | 0 | 0 | 149 to 177 |
+| `parallel` | 6 | 18 | 12 | 0 | 0 | 170 to 199 |
+| `pip` | 4 | 12 | 10 | 0 | 0 | 126 to 153 |
+| `replace_timeout` | 5 | 17 | 12 | 0 | 0 | 105 to 139 |
+| `socket` | 4 | 9 | 10 | 0 | 0 | 166 to 190 |
+| `phase1-clone-parent` | 14 | 13 | 18 | 4 | 5 | −14 to 54 |
+| `phase1-fork-no-exec` | 2 | 6 | 3 | 0 | 0 | −668 to 71 |
+| `phase1-orphans` | 8 | 9 | 32 | 0 | 0 | −13 to 104 |
+| `phase1-replaced-timeout` | 5 | 12 | 7 | 0 | 0 | −12 to 34 |
+
+- **Clock offset.** Bounds on Tetragon's clock minus the registrations', from roots accepted by PID. In the scenarios the VM's clock was 7–199 ms ahead of macOS's and changed between runs a minute apart, in both directions. The phase 1 registrations use the VM's clock, so their bounds include 0.
+- **Spot checks.** For each scenario, a test checks each root against the sandbox events in `log-summary.json`: host PID, sample UUID, tool span, and the nearest agent span (the researcher's in `handoff`).
+- **Tests.** 80 tests in `tests/telemetry/test_telemetry_correlator.py`, none async. They include tables of the expected attribution of every process in the 14 fixtures, and cases built by removing events: a missing root event with and without a PID, a root without parent data, and a dropped intermediate event.
+
+#### Differences from the research notes and the plan
+
+- **The `forge` scenario's `CLONE_PARENT` child is `sample_only`, not `forged_marker`.** `timeout` exited as the child was created, so its parent is the container's PID 1, the same as a `nohup` orphan. Only the kprobe record, attributed to the caller's tool call, shows the attempt. A child of a live root (phase 1) has runc or the shim as its parent and is `forged_marker`. Linking the kprobe to the child would need the child's PID, which the policy no longer records; real use should block the call with `Sigkill`.
+- **The plan's rule** ("a used marker that is neither the root nor a descendant") would flag `nohup` and `setsid` orphans. They are `sample_only` instead, and a marker is treated as forged only where a real root can be told apart from it.
+- **The forged `env INSPECT_EXEC_ID=… /bin/true`** in `forge` is a descendant of the second call's root, so the plan's rule would call it `descendant`. It is `forged_marker`, attributed to the second call.
+- **A `CLONE_PARENT` child whose parent is still running in the exec's tree** (phase 1 `sh-grandchild-clone`) stays a `descendant` with its own exec's marker. Only the kprobe record shows it.
+- **Roots replaced by `execve` have no exit event of their own.** The exit belongs to the last exec in that PID: `bash` after the replaced `timeout`, `forge_clone_parent` after `bash`.
+- **`/proc/self/fd/6` was never a root's parent;** roots' parents were runc or the shim. runc's `/proc/self/fd/6` processes appear as unmarked processes in the container.
+- **Kprobe events have no `ancestors`,** and about 40% of `parent` entries include the parent's marker. A dropped root could be reconstructed from its children's `parent`, but the correlator doesn't do that.
+- **No fixture has a dropped root event;** those cases are tested by removing events.
