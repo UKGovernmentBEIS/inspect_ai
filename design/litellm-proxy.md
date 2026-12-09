@@ -1114,10 +1114,14 @@ verbatim, because the Responses code otherwise requires `store=True` for any
   of the same name, and aliases chain.
 - The master key has no key record (404); a proxy without a database answers
   500 "Database not connected" (master key) or 400 `no_db_connection`. From
-  1.110 the master key's 500 gives no cause, and a proxy whose database
-  fails answers the same 500. `/health/readiness` tells them apart: it
-  reports `db: "Not connected"` only for a proxy configured without a
-  database (probed 2026-12-08 on 1.106, 1.110, 1.113 and `main-latest`).
+  1.110 the master key's 500 gives no cause (type `internal_error`), and a
+  proxy whose database stops answering gives the same 500.
+  `/health/readiness` tells them apart: it reports `db: "Not connected"`
+  when the proxy has no database client and `db: "connected"` when it has
+  one (probed 2026-12-08 on 1.106, 1.110, 1.113 and `main-latest`). A proxy
+  that started without reaching its configured database
+  (`allow_requests_on_db_unavailable`) has no client either, and on
+  `main-latest` no endpoint tells it from a proxy without a database.
 
 So the provider fetches the aliases whenever it fetches `/model/info`
 (cached per base URL and key), merges `{**key, **team}`, follows chains with

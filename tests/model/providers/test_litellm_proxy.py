@@ -711,6 +711,8 @@ def test_unexplained_key_info_500_is_reported_when_readiness_says_nothing(
         ((404, {"detail": "Not Found"}), KEY_NOT_FOUND, "HTTP 404"),
         # a proxy that has a database and fails
         (UNEXPLAINED_500, KEY_NOT_FOUND, "HTTP 500: Internal server error"),
+        # a 500 that isn't LiteLLM's (e.g. from a gateway)
+        ((500, {"detail": "Bad Gateway"}), KEY_NOT_FOUND, "HTTP 500"),
     ],
 )
 def test_alias_read_failure_reported(
@@ -735,9 +737,9 @@ def test_alias_read_failure_reported(
     [warning] = warnings
     assert "Could not read the key and team model aliases" in warning
     assert cause in warning
-    # only a 500 leaves the cause open
+    # only LiteLLM's unexplained 500 leaves the cause open
     asked = any("/health/readiness" in r["path"] for r in model_info_stub.requests)
-    assert asked == (key_info[0] == 500)
+    assert asked == (key_info == UNEXPLAINED_500)
 
 
 @skip_if_no_openai_package

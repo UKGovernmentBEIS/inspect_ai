@@ -188,12 +188,13 @@ def _get_json(
         # the master key has no key record; a proxy without a database has no
         # virtual keys (500 for the master key, 400 for others). Matched on
         # LiteLLM's error, so that e.g. a gateway's 404 is reported. LiteLLM
-        # 1.110 and later give no cause in the 500.
+        # 1.110 and later give no cause in the 500 (`internal_error`).
+        error_type = _error_type(response)
         if (
             (response.status_code == 404 and "Key not found" in message)
             or "Database not connected" in message
-            or _error_type(response) == "no_db_connection"
-            or (response.status_code == 500 and _no_database(root, headers))
+            or error_type == "no_db_connection"
+            or (error_type == "internal_error" and _no_database(root, headers))
         ):
             return _NoAliases()
         return f"{url}: HTTP {response.status_code}: {message:.300}"
