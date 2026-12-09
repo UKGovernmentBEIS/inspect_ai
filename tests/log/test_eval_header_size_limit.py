@@ -4,9 +4,11 @@ Headers are read whole into memory, so without a limit a small crafted
 `.eval` file could exhaust memory when it is opened or listed.
 """
 
+import os
 import struct
 import tracemalloc
 import zlib
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
@@ -160,25 +162,84 @@ _START_JSON = LogStart(
 ).model_dump_json(exclude_none=True)
 
 
-def _understate_size(path: Path, member: str, prefix: bytes) -> None:
-    """Rewrite `member`'s declared size and CRC to those of a prefix of it."""
+def _declare(
+    path: Path, member: str, crc: int, compress_size: int, file_size: int
+) -> None:
+    """Rewrite the CRC and sizes the archive declares for `member`."""
     raw = bytearray(path.read_bytes())
     with ZipFile(path) as zip:
         info = zip.getinfo(member)
-    name = member.encode()
-    declared = struct.pack("<LLL", zlib.crc32(prefix), info.compress_size, len(prefix))
+    declared = struct.pack("<LLL", crc, compress_size, file_size)
     # local file header: crc, compressed size, size are at offset 14
     raw[info.header_offset + 14 : info.header_offset + 26] = declared
     # central directory header: the same three fields are at offset 16
-    central = raw.rindex(b"PK\x01\x02", 0, raw.rindex(name))
+    central = raw.rindex(b"PK\x01\x02", 0, raw.rindex(member.encode()))
     raw[central + 16 : central + 28] = declared
     path.write_bytes(bytes(raw))
 
 
-@pytest.mark.parametrize(
-    "member",
-    ["header.json", "_journal/start.json", "_journal/config_updates/1.json"],
-)
+def _understate_size(path: Path, member: str, prefix: bytes) -> None:
+    """Rewrite `member`'s declared size and CRC to those of a prefix of it."""
+    with ZipFile(path) as zip:
+        compress_size = zip.getinfo(member).compress_size
+    _declare(path, member, zlib.crc32(prefix), compress_size, len(prefix))
+
+
+class _SmallReadsOnly(BytesIO):
+    """A stream that refuses a request to read more than 2 MiB at once."""
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        if size is not None and size > 2 * MIB:
+            raise AssertionError(f"read of {size:,} bytes requested")
+        return super().read(size)
+
+
+_HEADER_MEMBERS = [
+    "header.json",
+    "_journal/start.json",
+    "_journal/config_updates/1.json",
+]
+
+
+@pytest.mark.parametrize("member", _HEADER_MEMBERS)
+@pytest.mark.parametrize("compression", [ZIP_STORED, ZIP_DEFLATED, "zstd"])
+@pytest.mark.parametrize("header_only", [True, False])
+def test_header_that_overstates_its_compressed_size_is_refused_before_it_is_read(
+    tmp_path: Path, member: str, compression: Any, header_only: bool
+) -> None:
+    # the archive declares 1 GiB of compressed data for a member of a few bytes
+    log_file = tmp_path / "overstated.eval"
+    data = b"{}"
+    kwargs = _ZSTD_MEMBER if compression == "zstd" else {"compress_type": compression}
+    with ZipFile(log_file, "w") as zip:
+        if member.startswith("_journal/config_updates"):
+            zip.writestr("_journal/start.json", _START_JSON)
+        zip.writestr(member, data, **kwargs)
+    _declare(log_file, member, zlib.crc32(data), 1024 * MIB, len(data))
+
+    with pytest.raises(BadZipFile):
+        read_eval_log(_SmallReadsOnly(log_file.read_bytes()), header_only=header_only)
+
+
+@pytest.mark.parametrize("compression", [ZIP_STORED, ZIP_DEFLATED, "zstd"])
+def test_header_is_read_from_a_stream_in_small_reads(
+    tmp_path: Path, compression: Any
+) -> None:
+    # a 16 MiB header that barely compresses is read without one large read
+    kwargs = _ZSTD_MEMBER if compression == "zstd" else {"compress_type": compression}
+    data = b'{"padding":"' + os.urandom(8 * MIB).hex().encode() + b'"}'
+    path = tmp_path / "members.zip"
+    with ZipFile(path, "w") as zip:
+        zip.writestr("header.json", data, **kwargs)
+
+    with ZipFile(_SmallReadsOnly(path.read_bytes())) as zip:
+        assert zip.getinfo("header.json").compress_size > 4 * MIB
+        assert read_zip_member_bounded(zip, "header.json", 32 * MIB) == data
+        with pytest.raises(DecompressedSizeError):
+            read_zip_member_bounded(zip, "header.json", len(data) - 1)
+
+
+@pytest.mark.parametrize("member", _HEADER_MEMBERS)
 @pytest.mark.parametrize("source", ["path", "stream"])
 def test_zstd_header_that_understates_its_size_is_not_expanded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: str, source: str

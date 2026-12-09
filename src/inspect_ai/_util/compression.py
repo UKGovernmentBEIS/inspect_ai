@@ -1,5 +1,6 @@
 import zlib
 from collections.abc import AsyncIterator, Callable, Generator
+from io import BytesIO
 from typing import IO, Protocol, cast
 
 import zstandard
@@ -319,33 +320,62 @@ def decompress_bytes(
         if len(data) > max_size:
             raise DecompressedSizeError(max_size)
         return data
+    return decompress_stream(BytesIO(data), method, max_size)
+
+
+class _Readable(Protocol):
+    def read(self, size: int, /) -> bytes: ...
+
+
+_STREAM_READ_SIZE = 1024 * 1024
+
+
+def decompress_stream(
+    source: _Readable, method: ZipCompressionMethod, max_size: int
+) -> bytes:
+    """Decompress a stream to its end, to no more than `max_size` bytes.
+
+    The source is read in chunks of at most 1 MiB, and both reading and
+    decompression stop as soon as the output passes `max_size`, so neither the
+    compressed nor the decompressed data is held whole when it is too large.
+
+    Raises:
+        DecompressedSizeError: The decompressed data is larger than `max_size`.
+    """
+    chunks: list[bytes] = []
+    remaining = max_size + 1
+
+    def add(chunk: bytes) -> None:
+        nonlocal remaining
+        chunks.append(chunk)
+        remaining -= len(chunk)
+        if remaining <= 0:
+            raise DecompressedSizeError(max_size)
+
+    if method == ZipCompressionMethod.STORED:
+        while chunk := source.read(_STREAM_READ_SIZE):
+            add(chunk)
     elif method == ZipCompressionMethod.DEFLATE:
         inflater = zlib.decompressobj(-15)
-        output = inflater.decompress(data, max_size + 1)
-        if len(output) > max_size:
-            raise DecompressedSizeError(max_size)
+        while not inflater.eof and (pending := source.read(_STREAM_READ_SIZE)):
+            while pending and not inflater.eof:
+                add(inflater.decompress(pending, remaining))
+                pending = inflater.unconsumed_tail
         if not inflater.eof:
             # as zlib.decompress() raises for a stream with no final block
             raise zlib.error("Error -5 while decompressing data: incomplete stream")
-        return output
     elif method == ZipCompressionMethod.ZSTD:
         # across frames: members over 200 MiB are written as several frames
         reader = zstandard.ZstdDecompressor().stream_reader(
-            data, read_across_frames=True
+            cast(IO[bytes], source),
+            read_size=_STREAM_READ_SIZE,
+            read_across_frames=True,
         )
-        chunks: list[bytes] = []
-        remaining = max_size + 1
-        while remaining > 0:
-            chunk = reader.read(min(remaining, 1024 * 1024))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        if remaining <= 0:
-            raise DecompressedSizeError(max_size)
-        return b"".join(chunks)
+        while chunk := reader.read(min(remaining, _STREAM_READ_SIZE)):
+            add(chunk)
     else:
         raise NotImplementedError(f"Unsupported compression method: {method}")
+    return b"".join(chunks)
 
 
 class Compressor(Protocol):

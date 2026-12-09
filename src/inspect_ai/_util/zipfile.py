@@ -21,12 +21,12 @@ import time
 import zipfile
 import zlib
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import IO, TYPE_CHECKING, Any, BinaryIO
 
 import anyio
 import anyio.from_thread
 
-from .compression import DecompressedSizeError, decompress_bytes
+from .compression import DecompressedSizeError, decompress_stream
 from .zip_common import ZipCompressionMethod
 
 if TYPE_CHECKING:
@@ -227,6 +227,19 @@ _install_multiframe_patches()
 __all__ = ["zipfile_compress_kwargs"]
 
 
+class _LimitedReader:
+    """Reads no more than `size` bytes in total from a file."""
+
+    def __init__(self, fp: IO[bytes], size: int) -> None:
+        self._fp = fp
+        self._left = size
+
+    def read(self, size: int, /) -> bytes:
+        data = self._fp.read(min(size, self._left)) if self._left > 0 else b""
+        self._left -= len(data)
+        return data
+
+
 # size of a ZIP local file header, before its file name and extra field
 _LOCAL_HEADER_SIZE = 30
 
@@ -237,7 +250,8 @@ def read_zip_member_bounded(zip: zipfile.ZipFile, member: str, max_size: int) ->
     `ZipFile.open(member).read(n)` does not bound decompression: the zstd
     decompressor (`_MultiFrameZstdDecompressObj`) expands all the input it is
     given, and the result is then cut to the size the archive declares. So this
-    reads the member's compressed bytes and decompresses them with a limit.
+    reads the member's compressed bytes in chunks and decompresses them with a
+    limit, after checking that the member lies within the archive.
 
     Raises:
         DecompressedSizeError: The member is larger than `max_size`, whatever
@@ -265,10 +279,15 @@ def read_zip_member_bounded(zip: zipfile.ZipFile, member: str, max_size: int) ->
     if len(local_header) != _LOCAL_HEADER_SIZE or local_header[:4] != b"PK\x03\x04":
         raise zipfile.BadZipFile(f"Bad local file header for '{member}'")
     name_length, extra_length = struct.unpack("<2H", local_header[26:30])
-    fp.seek(name_length + extra_length, 1)
-    compressed = fp.read(info.compress_size)
+    data_offset = info.header_offset + _LOCAL_HEADER_SIZE + name_length + extra_length
+    # the member's data must end before the central directory. The sizes come
+    # from the archive, so without this a declared compressed size could be
+    # far larger than the archive itself.
+    if data_offset + info.compress_size > zip.start_dir:
+        raise zipfile.BadZipFile(f"Overlapped entries: '{member}'")
+    fp.seek(data_offset)
 
-    data = decompress_bytes(compressed, method, max_size)
+    data = decompress_stream(_LimitedReader(fp, info.compress_size), method, max_size)
     if len(data) != info.file_size or zlib.crc32(data) != info.CRC:
         raise zipfile.BadZipFile(f"Bad size or CRC-32 for '{member}'")
     return data
