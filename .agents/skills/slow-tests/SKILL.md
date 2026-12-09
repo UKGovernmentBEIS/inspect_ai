@@ -67,9 +67,8 @@ is present locally, and the key and team alias tests also need
 
 Each proxy holds about 1 GB, so a test process waits for one of a few slots
 before it starts its proxies (one slot per 15 GiB of Docker memory, 7
-proxies at most per slot). A wait of 10 minutes fails the module's tests with
-"No LiteLLM proxy test slot came free". A reaper process removes the
-containers of a test run that is killed.
+proxies at most per slot). The wait counts toward a test's `--timeout`. A
+reaper process removes the containers of a test run that is killed.
 
 ## Docker
 

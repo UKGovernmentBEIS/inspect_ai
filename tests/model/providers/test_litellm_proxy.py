@@ -39,10 +39,12 @@ from test_helpers.litellm_proxy.proxy import (
     LiteLLMProxy,
     isolate_model_info,
     machine_slot,
+    proxy_slot,
     run_litellm_proxy,
     skip_if_no_litellm_proxy,
     skip_if_no_litellm_proxy_database,
     start_reaper,
+    take_slot,
     upstream_exchange,
 )
 from test_helpers.litellm_proxy.stubs import (
@@ -4863,7 +4865,8 @@ def test_killed_test_process_leaves_no_containers(
 ) -> None:
     sig = signal.Signals[signal_name]
     label = None
-    with _helper_process(_OWNER_SCRIPT, str(tmp_path)) as owner:
+    # the helper's proxy runs under this process's slot
+    with proxy_slot(), _helper_process(_OWNER_SCRIPT, str(tmp_path)) as owner:
         assert owner.stdout is not None
         try:
             assert select.select([owner.stdout], [], [], 120)[0], "nothing started"
@@ -4921,12 +4924,10 @@ def test_machine_slot_is_held_by_one_process_until_it_dies(tmp_path: Path) -> No
             assert holder.stdout is not None
             assert select.select([holder.stdout], [], [], 30)[0], "no slot when free"
             assert holder.stdout.readline() == "held\n"
-            with pytest.raises(RuntimeError, match="No LiteLLM proxy test slot"):
-                with machine_slot(tmp_path, 1, timeout=1):
-                    pass
+            assert take_slot(tmp_path, 1) is None
             holder.kill()
             holder.wait()
-            with machine_slot(tmp_path, 1, timeout=1):
+            with machine_slot(tmp_path, 1):
                 pass
         finally:
             holder.kill()

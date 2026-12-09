@@ -20,10 +20,9 @@ reaper is killed with it (SIGKILL to every process), and a `docker run` that
 finishes more than 30 seconds after its process died.
 
 Each proxy holds about 1 GB, so `proxy_slots()` test processes run proxies at
-a time and the rest wait, for up to 10 minutes. A process holds the proxies of
-one test module's fixtures, 7 for the largest module, so about
-`7 * proxy_slots()` run at once across one user's test runs that share a temp
-directory. Windows has no cap.
+a time and the rest wait. A process holds the proxies of one test module's
+fixtures, 7 for the largest module, so about `7 * proxy_slots()` run at once
+across one user's test runs that share a temp directory. Windows has no cap.
 """
 
 import functools
@@ -38,7 +37,7 @@ import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, TypeVar
+from typing import IO, Any, Callable, NamedTuple, TypeVar
 
 import httpx
 import pytest
@@ -182,10 +181,11 @@ def skip_if_no_litellm_proxy_database(func: F) -> F:
 
 OWNER_LABEL = "inspect-litellm-proxy-test.owner"
 
-# Runs until its stdin closes, which is when the owner exits. It ignores
-# SIGTERM so that whatever terminates the owner does not stop it first, and
-# says so on stdout once it does. A `docker run` the owner had in flight can
-# finish after the owner is gone, hence the later passes.
+# Waits until its stdin closes, which is when the owner exits, then removes the
+# owner's containers and networks. It ignores SIGTERM so that whatever
+# terminates the owner does not stop it first, and says so on stdout once it
+# does. A `docker run` the owner had in flight can finish after the owner is
+# gone, hence the later passes.
 _REAPER_SOURCE = """\
 import signal
 import subprocess
@@ -249,40 +249,38 @@ def proxy_slots() -> int:
     return max(1, int(memory) // (15 * 2**30))
 
 
-@contextmanager
-def machine_slot(directory: Path, slots: int, timeout: float = 600) -> Iterator[None]:
-    """Hold one of the user's `slots` lock files in `directory`.
+def take_slot(directory: Path, slots: int) -> IO[str] | None:
+    """Lock one of the user's `slots` lock files in `directory`, if one is free.
 
-    Waits up to `timeout` seconds for one to be free. The lock is released if
-    the process dies. Windows has no such lock, so nothing is held there.
+    The lock lasts until the file is closed or the process dies.
+    """
+    import fcntl
+
+    for index in range(slots):
+        name = f"inspect-litellm-proxy-test-{os.getuid()}-{index}.lock"
+        file = open(directory / name, "a")
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            file.close()
+            continue
+        return file
+    return None
+
+
+@contextmanager
+def machine_slot(directory: Path, slots: int) -> Iterator[None]:
+    """Hold one of the user's `slots` in `directory`, waiting until one is free.
+
+    Windows has no such lock, so nothing is held there.
     """
     if sys.platform == "win32":
         yield
         return
-
-    import fcntl
-
-    deadline = time.monotonic() + timeout
-    while True:
-        for index in range(slots):
-            name = f"inspect-litellm-proxy-test-{os.getuid()}-{index}.lock"
-            file = open(directory / name, "a")
-            try:
-                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                file.close()
-                continue
-            try:
-                yield
-            finally:
-                file.close()
-            return
-        if time.monotonic() > deadline:
-            raise RuntimeError(
-                f"No LiteLLM proxy test slot came free in {timeout:.0f} seconds. "
-                f"Other test runs hold all {slots}."
-            )
+    while (file := take_slot(directory, slots)) is None:
         time.sleep(0.5)
+    with file:
+        yield
 
 
 _running_proxies = 0
@@ -290,7 +288,7 @@ _held_slot = ExitStack()
 
 
 @contextmanager
-def _proxy_slot() -> Iterator[None]:
+def proxy_slot() -> Iterator[None]:
     """Hold a machine slot while this process has a proxy running.
 
     The slot is taken with the first proxy and released with the last, so a
@@ -353,7 +351,7 @@ def run_litellm_proxy(
         (config_dir / "custom_callbacks.py").write_text(CAPTURE_CALLBACK_SOURCE)
     (config_dir / "config.yaml").write_text(yaml.safe_dump(config))
 
-    with _proxy_slot(), _postgres() if database else nullcontext(None) as db:
+    with proxy_slot(), _postgres() if database else nullcontext(None) as db:
         container = _start_proxy(config_dir, capture_dir, env_vars, db)
         try:
             base_url = _wait_for_proxy(container)
