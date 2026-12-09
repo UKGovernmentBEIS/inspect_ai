@@ -36,6 +36,8 @@ EMITTER_ATTRIBUTE = "inspect.emitter"
 HARNESS_EMITTER = "harness"
 CORRELATOR_EMITTER = "correlator"
 
+TELEMETRY_COMPLETE_ATTRIBUTE = "inspect.telemetry.complete"
+
 
 def service_name() -> str:
     """Return `OTEL_SERVICE_NAME` or `inspect_ai`."""

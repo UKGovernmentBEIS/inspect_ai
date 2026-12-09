@@ -27,6 +27,7 @@ from ..otel._mapping import capture_content
 from ..otel._setup import (
     CORRELATOR_EMITTER,
     HARNESS_EMITTER,
+    TELEMETRY_COMPLETE_ATTRIBUTE,
     Providers,
     otlp_processors,
     span_context,
@@ -251,6 +252,8 @@ class OTelGapExporter:
             "inspect.sample.uuid": sample_uuid,
             "inspect.telemetry_gap.reason": reason,
             "inspect.telemetry_gap.seconds": (end_ns - start_ns) / 1e9,
+            # The root span may have been exported with `true` before the gap.
+            TELEMETRY_COMPLETE_ATTRIBUTE: False,
         }
         parent = span_context(
             _trace_id(sample_uuid), int(otel_sample_span_id(sample_uuid), 16)

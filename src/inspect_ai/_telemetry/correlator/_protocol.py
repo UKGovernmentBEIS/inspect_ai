@@ -79,6 +79,13 @@ class Heartbeat(BaseModel):
     """Items waiting for the worker."""
 
 
+class SampleFinalized(BaseModel):
+    """The child has emitted all it will for the sample, and discarded its state."""
+
+    type: Literal["sample_finalized"] = "sample_finalized"
+    sample_uuid: str
+
+
 class Stats(BaseModel):
     """Counters since the child started."""
 
@@ -86,7 +93,9 @@ class Stats(BaseModel):
     counts: dict[str, int]
 
 
-ChildMessage = Annotated[Ready | Heartbeat | Stats, Field(discriminator="type")]
+ChildMessage = Annotated[
+    Ready | Heartbeat | SampleFinalized | Stats, Field(discriminator="type")
+]
 """A message from the child to Inspect."""
 
 _parent_messages: TypeAdapter[ParentMessage] = TypeAdapter(ParentMessage)

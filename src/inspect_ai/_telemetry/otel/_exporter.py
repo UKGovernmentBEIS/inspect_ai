@@ -59,6 +59,7 @@ from ._mapping import (
 )
 from ._setup import (
     HARNESS_EMITTER,
+    TELEMETRY_COMPLETE_ATTRIBUTE,
     Processors,
     Providers,
     otlp_processors,
@@ -66,9 +67,6 @@ from ._setup import (
 )
 
 logger = getLogger(__name__)
-
-
-TELEMETRY_COMPLETE_ATTRIBUTE = "inspect.telemetry.complete"
 
 
 def otlp_exporter() -> "SampleTraceExporter":

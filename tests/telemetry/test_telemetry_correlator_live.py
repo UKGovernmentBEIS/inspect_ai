@@ -53,6 +53,7 @@ from inspect_ai._telemetry.correlator._protocol import (
     HeartbeatRequest,
     Ready,
     SampleEnded,
+    SampleFinalized,
     SampleStarted,
     Shutdown,
     Stats,
@@ -119,7 +120,12 @@ def test_invalid_parent_messages_raise() -> None:
 
 
 def test_child_messages_round_trip_and_partial_lines_are_discarded() -> None:
-    for message in [Ready(), Heartbeat(seq=2), Stats(counts={"events": 4})]:
+    for message in [
+        Ready(),
+        Heartbeat(seq=2, processed=3, last_event_ns=4, queue_depth=5),
+        SampleFinalized(sample_uuid="s1"),
+        Stats(counts={"events": 4}),
+    ]:
         assert decode_child_message(encode(message)) == message
     line = encode(Stats(counts={"events": 4}))
     assert decode_child_message(line[: len(line) // 2]) is None
@@ -661,6 +667,10 @@ def test_the_child_loop_correlates_answers_heartbeats_and_shuts_down() -> None:
     (heartbeat,) = [m for m in messages if isinstance(m, Heartbeat)]
     assert heartbeat.seq == 7
     assert heartbeat.processed > 0 and heartbeat.last_event_ns is not None
+    # The fixture's sample, finalized at shutdown before the final stats.
+    finalized = [m for m in messages if isinstance(m, SampleFinalized)]
+    assert len(finalized) == 1
+    assert messages.index(finalized[0]) == len(messages) - 2
     final = messages[-1]
     assert isinstance(final, Stats)
     assert final.counts["records_root"] == 4

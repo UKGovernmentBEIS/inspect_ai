@@ -25,6 +25,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 
 from inspect_ai import Task, eval
 from inspect_ai._telemetry._context import ExecContext
+from inspect_ai._telemetry._ids import otel_sample_span_id
 from inspect_ai._telemetry._registrations import (
     ExecFinished,
     ExecRegistration,
@@ -44,6 +45,7 @@ from inspect_ai._telemetry.correlator._source import TETRAGON_SOURCE_ENV
 from inspect_ai._telemetry.correlator._supervisor import CorrelatorSupervisor
 from inspect_ai._telemetry.otel._exporter import SampleTraceExporter
 from inspect_ai._telemetry.otel._mapping import SampleIds
+from inspect_ai._telemetry.otel._setup import HARNESS_EMITTER, Processors, Providers
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset import Sample
 from inspect_ai.solver import Generate, Solver, TaskState, solver
@@ -245,6 +247,7 @@ if mode == "crash":
     sys.exit(3)
 if mode == "hang":
     time.sleep(3600)
+samples = set()
 for line in sys.stdin:
     message = json.loads(line)
     note(event="message", message=message)
@@ -262,10 +265,20 @@ for line in sys.stdin:
     elif message["type"] == "register" and mode == "crash_on_register":
         note(event="exit")
         sys.exit(5)
+    elif message["type"] == "sample_start":
+        samples.add(message["sample_uuid"])
+    elif message["type"] == "sample_end":
+        if mode == "crash_on_sample_end":
+            note(event="exit")
+            sys.exit(6)
+        samples.discard(message["sample_uuid"])
+        send({"type": "sample_finalized", "sample_uuid": message["sample_uuid"]})
     elif message["type"] == "shutdown":
         if mode == "ignore_shutdown":
             time.sleep(3600)
         break
+for uuid in sorted(samples):
+    send({"type": "sample_finalized", "sample_uuid": uuid})
 send({"type": "stats", "counts": {"run": run}})
 """
 
@@ -331,7 +344,8 @@ def stub(tmp_path: Path, plan: list[str], **kwargs: Any) -> Iterator[Stub]:
     gaps = GapRecorder()
     options: dict[str, Any] = dict(
         restart_delays=DELAYS,
-        heartbeat_interval=0.1,
+        # Long enough that a loaded test machine doesn't miss 3 in a row.
+        heartbeat_interval=0.5,
         shutdown_timeout=1.0,
         gap_exporter=gaps,
     )
@@ -430,7 +444,7 @@ def test_a_restarted_child_gets_running_samples_containers_and_inflight_execs(
         supervisor.send(finished("done"))
         supervisor.send(registration("m"))
         supervisor.send(started("m"))
-        wait_for(lambda: len(s.messages(1)) >= 4)
+        wait_for(lambda: len(s.messages(1)) >= 4 and supervisor.readies == 2)
         assert not supervisor.sample_complete("s1")
         supervisor.send(SampleStarted(sample_uuid="s3"))
         wait_for(lambda: len(s.messages(1)) >= 5)
@@ -451,6 +465,7 @@ def test_a_restarted_child_gets_running_samples_containers_and_inflight_execs(
     }
     assert resent[3]["marker"] == resent[4]["marker"] == "m"
     assert supervisor.restarts == 1
+    assert supervisor.stuck_kills == 0
     (gap,) = s.gaps.gaps
     assert gap.sample_uuid == "s1" and gap.reason == "correlator_exited"
     runs = s.runs()
@@ -491,7 +506,7 @@ def test_restarts_back_off_and_stop_at_the_limit(tmp_path: Path) -> None:
 def test_a_stuck_child_is_killed_after_missed_heartbeats_and_restarted(
     tmp_path: Path, mode: str
 ) -> None:
-    with stub(tmp_path, [mode, "ok"]) as s:
+    with stub(tmp_path, [mode, "ok"], heartbeat_interval=0.1) as s:
         s.supervisor.send(SampleStarted(sample_uuid="s1"))
         wait_for(
             lambda: len(s.runs()) == 2 and s.supervisor.sample_complete("s1") is False
@@ -536,14 +551,16 @@ def test_exited_children_leave_no_threads_or_pipes(tmp_path: Path) -> None:
 
 
 def test_a_busy_child_with_a_growing_queue_is_kept(tmp_path: Path) -> None:
-    with stub(tmp_path, ["busy"], stall_timeout=0.3) as s:
+    with stub(tmp_path, ["busy"], heartbeat_interval=0.1, stall_timeout=0.3) as s:
         wait_for(lambda: s.supervisor.queue_depth >= 1000)
     assert s.supervisor.stuck_kills == 0
     assert s.supervisor.restarts == 0
 
 
 def test_a_stuck_worker_with_a_responsive_reader_is_killed(tmp_path: Path) -> None:
-    with stub(tmp_path, ["stuck_worker", "ok"], stall_timeout=0.3) as s:
+    with stub(
+        tmp_path, ["stuck_worker", "ok"], heartbeat_interval=0.1, stall_timeout=0.3
+    ) as s:
         s.supervisor.send(SampleStarted(sample_uuid="s1"))
         wait_for(lambda: s.supervisor.stuck_kills == 1 and len(s.gaps.gaps) == 1)
         killed = s.runs()[0]
@@ -589,6 +606,53 @@ def test_an_unreachable_collector_doesnt_hold_up_restarts_or_stop(
         assert time.monotonic() - crashed < 2
         stopping = time.monotonic()
     assert time.monotonic() - stopping < CLOSE_TIMEOUT + 2
+
+
+def test_a_child_that_exits_before_finalizing_an_ended_sample_leaves_a_gap(
+    tmp_path: Path,
+) -> None:
+    with stub(tmp_path, ["crash_on_sample_end", "ok"]) as s:
+        supervisor = s.supervisor
+        assert supervisor.wait_ready(10)
+        supervisor.send(SampleStarted(sample_uuid="s1"))
+        wait_for(lambda: len(s.messages(0)) == 1)
+        assert supervisor.sample_complete("s1")
+        ending = time.time_ns()
+        supervisor.send(SampleEnded(sample_uuid="s1"))
+        wait_for(lambda: len(s.gaps.gaps) == 1)
+        assert not supervisor.sample_complete("s1")
+    (gap,) = s.gaps.gaps
+    assert gap.sample_uuid == "s1" and gap.reason == "correlator_exited"
+    assert gap.start_ns <= ending <= gap.end_ns
+
+
+def test_a_finalized_sample_has_no_gap_when_the_child_exits_later(
+    tmp_path: Path,
+) -> None:
+    with stub(tmp_path, ["crash_on_register", "ok"]) as s:
+        supervisor = s.supervisor
+        assert supervisor.wait_ready(10)
+        supervisor.send(SampleStarted(sample_uuid="s1"))
+        supervisor.send(SampleEnded(sample_uuid="s1"))
+        wait_for(lambda: len(s.messages(0)) == 2)
+        supervisor.send(registration("m", sample_uuid="s2"))
+        wait_for(lambda: supervisor.readies == 2)
+    assert s.gaps.gaps == []
+    assert supervisor.sample_complete("s1")
+
+
+def test_samples_are_finalized_at_shutdown_or_get_a_gap(tmp_path: Path) -> None:
+    with stub(tmp_path, ["ok"]) as s:
+        s.supervisor.send(SampleStarted(sample_uuid="s1"))
+        wait_for(lambda: len(s.messages(0)) == 1)
+    assert s.gaps.gaps == []
+    (tmp_path / "ignores").mkdir()
+    with stub(tmp_path / "ignores", ["ignore_shutdown"], shutdown_timeout=0.5) as s:
+        s.supervisor.send(SampleStarted(sample_uuid="s1"))
+        s.supervisor.send(SampleEnded(sample_uuid="s1"))
+        s.supervisor.send(SampleStarted(sample_uuid="s2"))
+        wait_for(lambda: len(s.messages(0)) == 3)
+    assert sorted(g.sample_uuid for g in s.gaps.gaps) == ["s2"]
 
 
 def test_a_partial_line_from_a_child_is_discarded(tmp_path: Path) -> None:
@@ -689,6 +753,28 @@ def test_telemetry_completeness_is_set_on_the_root_span() -> None:
         if s.attributes is not None
     }
     assert values == {"a": True, "b": False, "c": None}
+
+
+def test_a_gap_span_marks_the_sample_incomplete() -> None:
+    spans, logs = InMemorySpanExporter(), InMemoryLogRecordExporter()
+    exporter = OTelGapExporter(
+        Providers(
+            Processors(SimpleSpanProcessor(spans), SimpleLogRecordProcessor(logs)),
+            HARNESS_EMITTER,
+        )
+    )
+    exporter.gap("s1", 1_000, 3_000, "correlator_exited")
+    exporter.close()
+    (span,) = spans.get_finished_spans()
+    assert span.name == "telemetry_gap"
+    assert span.parent is not None
+    assert span.parent.span_id == int(otel_sample_span_id("s1"), 16)
+    assert (span.start_time, span.end_time) == (1_000, 3_000)
+    assert span.attributes is not None
+    assert span.attributes["inspect.telemetry.complete"] is False
+    (record,) = logs.get_finished_logs()
+    assert record.log_record.attributes is not None
+    assert record.log_record.attributes["inspect.telemetry.complete"] is False
 
 
 SWITCHES = [

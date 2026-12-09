@@ -193,6 +193,7 @@ class LiveCorrelator:
         self._pending: list[tuple[float, Event]] = []
         """Events in containers not yet known, with their arrival times."""
         self.counts: Counter[str] = Counter()
+        self._finalized: list[str] = []
 
     # Input from Inspect.
 
@@ -296,6 +297,14 @@ class LiveCorrelator:
         self.counts["unknown_container_events"] += len(self._pending)
         self._pending = []
         self._sink.close()
+
+    def take_finalized(self) -> list[str]:
+        """Samples whose state was discarded since the last call.
+
+        All their records have been passed to the sink by then.
+        """
+        finalized, self._finalized = self._finalized, []
+        return finalized
 
     @property
     def held_events(self) -> int:
@@ -546,6 +555,7 @@ class LiveCorrelator:
         for container_id in sample.containers:
             self._containers.pop(container_id, None)
         self._prefixes.clear()
+        self._finalized.append(sample.uuid)
         self.counts["samples_discarded"] += 1
 
 

@@ -30,6 +30,7 @@ from ._protocol import (
     ParentMessage,
     Ready,
     SampleEnded,
+    SampleFinalized,
     SampleStarted,
     Shutdown,
     Stats,
@@ -242,6 +243,7 @@ def run_child(
             now = time.monotonic()
             if now >= next_tick:
                 correlator.tick(caught_up=items.empty())
+                _send_finalized(correlator, output)
                 next_tick = now + tick_interval
             if now >= next_stats:
                 counts = dict(
@@ -254,8 +256,14 @@ def run_child(
     finally:
         correlator.close()
         _stop_source(source)
+    _send_finalized(correlator, output)
     output.send(Stats(counts=dict(correlator.counts)))
     return exit_code
+
+
+def _send_finalized(correlator: LiveCorrelator, output: "_Output") -> None:
+    for sample_uuid in correlator.take_finalized():
+        output.send(SampleFinalized(sample_uuid=sample_uuid))
 
 
 def _stop_source(source: "subprocess.Popen[str]") -> None:

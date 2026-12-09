@@ -549,6 +549,7 @@ def test_killing_the_correlator_leaves_a_gap_and_later_execs_attributed(
     (gap,) = [s for s in spans if s.name == "telemetry_gap"]
     assert gap.parent_id == otel_sample_span_id(sample.uuid)
     assert gap.attributes["inspect.telemetry_gap.reason"] == "correlator_exited"
+    assert gap.attributes["inspect.telemetry.complete"] is False
     killed_at = kill.timestamp.timestamp() * 1e9
     assert gap.start <= killed_at <= gap.end
     assert gap.end - gap.start < 20e9

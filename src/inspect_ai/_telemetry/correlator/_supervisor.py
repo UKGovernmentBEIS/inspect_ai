@@ -17,6 +17,7 @@ from typing import IO, Callable, Literal, NamedTuple, Protocol
 from pydantic import BaseModel
 
 from .._registrations import ExecFinished, ExecRegistration, ExecStarted
+from ._live import DEFAULT_HOLD
 from ._protocol import (
     ChildMessage,
     ContainerKnown,
@@ -25,6 +26,7 @@ from ._protocol import (
     ParentMessage,
     Ready,
     SampleEnded,
+    SampleFinalized,
     SampleStarted,
     Shutdown,
     Stats,
@@ -86,6 +88,13 @@ class _Stop(NamedTuple):
 class _InFlight(NamedTuple):
     registration: ExecRegistration
     starts: list[ExecStarted]
+
+
+class _Ended(NamedTuple):
+    """A sample that has ended, whose state the child hasn't finalized yet."""
+
+    start_ns: int
+    end_ns: int
 
 
 _Item = ParentMessage | _ChildLine | _ChildExited | _Stop
@@ -271,6 +280,8 @@ class CorrelatorSupervisor:
         self._restart_at: float | None = None
         self._samples: dict[str, int] = {}
         """Running samples, with their start times in nanoseconds since the epoch."""
+        self._ended: dict[str, _Ended] = {}
+        """Ended samples whose state the child still has."""
         self._containers: dict[str, str] = {}
         """Sample UUID by container ID, for running samples."""
         self._inflight: dict[str, _InFlight] = {}
@@ -304,6 +315,11 @@ class CorrelatorSupervisor:
 
     def sample_complete(self, sample_uuid: str) -> bool:
         """Whether no gap has affected the sample's process telemetry so far.
+
+        At the sample's end this is provisional: the child keeps the sample's
+        state for a grace period, and if it exits before finalizing the
+        sample, a gap is recorded then, with `inspect.telemetry.complete`
+        set to `false` on the `telemetry_gap` span.
 
         Called from the eval's thread. Each read is of one attribute or one set
         membership, which is atomic under the GIL, so no lock is needed.
@@ -392,9 +408,15 @@ class CorrelatorSupervisor:
                 self._samples.setdefault(message.sample_uuid, self._wall_clock_ns())
             case SampleEnded():
                 uuid = message.sample_uuid
-                if self._gap_start is not None and uuid in self._samples:
-                    self._record_gap(uuid, self._wall_clock_ns())
-                self._samples.pop(uuid, None)
+                start_ns = self._samples.pop(uuid, None)
+                if start_ns is not None:
+                    end_ns = self._wall_clock_ns()
+                    if self._gap_start is not None:
+                        self._record_gap(uuid, max(self._gap_start, start_ns), end_ns)
+                    else:
+                        # The child holds events and process spans until it
+                        # finalizes the sample, after a grace period.
+                        self._ended[uuid] = _Ended(start_ns, end_ns)
                 self._containers = {
                     c: s for c, s in self._containers.items() if s != uuid
                 }
@@ -419,9 +441,7 @@ class CorrelatorSupervisor:
             for start in inflight.starts:
                 child.send(start)
 
-    def _record_gap(self, sample_uuid: str, end_ns: int) -> None:
-        assert self._gap_start is not None
-        start_ns = max(self._gap_start, self._samples[sample_uuid])
+    def _record_gap(self, sample_uuid: str, start_ns: int, end_ns: int) -> None:
         self._incomplete.add(sample_uuid)
         reason: GapReason = (
             "correlator_restart_limit" if self.failed else "correlator_exited"
@@ -437,10 +457,30 @@ class CorrelatorSupervisor:
                 logger.warning(f"Exporting a correlator gap failed: {ex!r}")
 
     def _close_gap(self) -> None:
+        assert self._gap_start is not None
         end_ns = self._wall_clock_ns()
-        for sample_uuid in self._samples:
-            self._record_gap(sample_uuid, end_ns)
+        for sample_uuid, start_ns in self._samples.items():
+            self._record_gap(sample_uuid, max(self._gap_start, start_ns), end_ns)
         self._gap_start = None
+
+    def _lose_ended(self) -> None:
+        """Record gaps for ended samples whose state was lost with the child.
+
+        What the child hadn't emitted is lost: events in the holding area, which
+        are at most `DEFAULT_HOLD` seconds older than the last event it reported
+        processing, and spans of processes still running at the sample's end.
+        """
+        lost_from = self._last_processed_ns() - round(DEFAULT_HOLD * 1e9)
+        for sample_uuid, ended in self._ended.items():
+            start_ns = max(ended.start_ns, min(lost_from, ended.end_ns))
+            self._record_gap(sample_uuid, start_ns, ended.end_ns)
+        self._ended.clear()
+
+    def _last_processed_ns(self) -> int:
+        """When the current child's records may stop being complete."""
+        return (
+            self._last_event_ns if self._last_event_ns is not None else self._spawned_ns
+        )
 
     def _kill_stuck(self, child: _Child, reason: str) -> None:
         logger.warning(
@@ -473,6 +513,8 @@ class CorrelatorSupervisor:
                 self._ready.set()
             case Heartbeat():
                 self._heartbeat(message)
+            case SampleFinalized():
+                self._ended.pop(message.sample_uuid, None)
             case Stats():
                 self.last_stats = message.counts
 
@@ -504,11 +546,8 @@ class CorrelatorSupervisor:
         # Events after the last one the child reported processing may not have
         # been processed or exported, so the gap starts there.
         if self._gap_start is None:
-            self._gap_start = (
-                self._last_event_ns
-                if self._last_event_ns is not None
-                else self._spawned_ns
-            )
+            self._gap_start = self._last_processed_ns()
+        self._lose_ended()
         if self.restarts >= self._max_restarts:
             self.failed = True
             logger.warning(
@@ -540,7 +579,14 @@ class CorrelatorSupervisor:
         child, self._child = self._child, None
         if self._gap_start is not None:
             self._close_gap()
+        else:
+            # The child finalizes running samples too when it shuts down.
+            end_ns = self._wall_clock_ns()
+            for sample_uuid, start_ns in self._samples.items():
+                self._ended[sample_uuid] = _Ended(start_ns, end_ns)
+        self._samples.clear()
         if child is None:
+            self._lose_ended()
             return
         child.send(Shutdown())
         child.close_stdin()
@@ -558,6 +604,7 @@ class CorrelatorSupervisor:
                 if message is not None:
                     self._child_message(message)
         child.close()
+        self._lose_ended()
         logger.info(f"The correlator stopped with code {code}: {self.last_stats}")
 
 
