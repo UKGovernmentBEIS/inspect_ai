@@ -16,6 +16,7 @@ from tenacity import (
 
 from inspect_ai._util.httpx import (
     httpx_classify_retry,
+    httpx_raise_for_status,
     httpx_should_retry,
     log_httpx_retry_attempt,
 )
@@ -179,7 +180,7 @@ async def chat_api_request(
     )
     async def call_api() -> Any:
         response = await client.post(url=url, headers=headers, json=json)
-        response.raise_for_status()
+        httpx_raise_for_status(response)
         return response.json()
 
     # make the call

@@ -155,6 +155,7 @@ from inspect_ai.log._samples import (
     active_sample,
 )
 from inspect_ai.log._sentinel_stats import SentinelStats, eval_sentinel_stats
+from inspect_ai.log._tamper_evident import init_sample_record_writer
 from inspect_ai.log._transcript import (
     DEFAULT_RESIDENT_TAIL,
     Transcript,
@@ -193,6 +194,7 @@ from inspect_ai.solver._solver import Solver
 from inspect_ai.solver._task_state import sample_state, set_sample_state, state_jsonable
 from inspect_ai.util._anyio import inner_exception
 from inspect_ai.util._checkpoint._layout import (
+    delete_eval_checkpoints_dir,
     delete_sample_checkpoints_dir,
     eval_checkpoints_dir_from_config,
     sample_checkpoints_dir,
@@ -251,7 +253,12 @@ from .images import (
     sample_without_base64_content,
     state_without_base64_content,
 )
-from .log import TaskLogger, collect_eval_data, plan_to_eval_plan
+from .log import (
+    TaskLogger,
+    collect_eval_data,
+    is_reusable_sample,
+    plan_to_eval_plan,
+)
 from .results import eval_results
 from .sample_source import (
     EnqueuedSample,
@@ -368,6 +375,8 @@ class EvalSampleSource(NamedTuple):
     `branch` makes the run a branch of the prior eval rather than an attempt
     of it: the startup copy replicates only the branched sample's dir, up to
     the branch checkpoint, and that sample resumes from it.
+    `prior_eval_id` is the prior log's eval id: the eval a reused sample
+    comes from (the tamper-evident store's start record holds it).
     """
 
     lookup: SampleLookup
@@ -375,6 +384,7 @@ class EvalSampleSource(NamedTuple):
     prior_checkpoints_dir: str | None = None
     prior_created: str | None = None
     branch: EvalBranch | None = None
+    prior_eval_id: str | None = None
 
 
 # Bound on concurrent checkpoint-dir probes/deletes in `run_sample` (a retry
@@ -1199,6 +1209,13 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     # (sample id, epoch) -> fanout index for samples added with an explicit epoch
     epoch_sample_indexes: dict[SampleKey, int] = {}
 
+    # this attempt's own eval checkpoints dir (None when checkpointing is
+    # off or vetoed): the startup copy's destination, and where a retried
+    # or requeued sample's checkpoint (if any) is later looked for
+    eval_checkpoints_dir = eval_checkpoints_dir_from_config(
+        location, checkpoint, eval_checkpoint
+    )
+
     async def finish_task_log(
         status: EvalStatus,
         stats: EvalStats,
@@ -1262,7 +1279,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             and not task_retry_abandoned(logger.eval.task_id)
         ):
             mark_eval_retry_pending(logger.eval.eval_id)
-        return await _finish_task_log(
+        eval_log = await _finish_task_log(
             logger=logger,
             status=status,
             stats=stats,
@@ -1280,6 +1297,20 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             prune_unplanned=status == "success" and not record_logged_samples,
             total_samples=total_samples,
         )
+        # with retention="delete", an attempt deletes its own eval
+        # checkpoints dir after a success in which every planned sample is
+        # logged without error (is_reusable_sample). Every other outcome
+        # keeps the dir. A deleted dir never fails a retry: a sample that
+        # the retry runs again starts from the beginning.
+        if (
+            status == "success"
+            and eval_checkpoints_dir is not None
+            and logger.samples_completed >= total_samples
+        ):
+            await _apply_checkpoint_retention(
+                eval_checkpoints_dir, checkpoint, eval_checkpoint
+            )
+        return eval_log
 
     # hooks whose on_task_start was entered and that are still owed their
     # on_task_end (see emit_task_start / emit_task_end)
@@ -1331,13 +1362,6 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             raise TaskRetryAbandonedError()
 
     dynamic_token = dynamic_id_token(logger.eval.created)
-
-    # this attempt's own eval checkpoints dir (None when checkpointing is
-    # off or vetoed): the startup copy's destination, and where a retried
-    # or requeued sample's checkpoint (if any) is later looked for
-    eval_checkpoints_dir = eval_checkpoints_dir_from_config(
-        location, checkpoint, eval_checkpoint
-    )
 
     # before `log_start` (see `_resume_copy`), and before the dataset is
     # paged to disk so a failed copy has no temp file to leak
@@ -1505,7 +1529,9 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
         # that the log is initialized)
         eval_plan = plan_to_eval_plan(plan, generate_config)
         try:
-            await logger.log_start(eval_plan)
+            await logger.log_start(
+                eval_plan, sample_source.prior_eval_id if sample_source else None
+            )
         except BaseException as ex:
             # the dispatcher reports the task's own abort/retry here as an
             # errored attempt and moves on, so show the task as finished
@@ -3072,6 +3098,14 @@ async def _task_run_sample_attempt(
         if sample_id is None:
             raise ValueError("sample must have id to run")
 
+        sample_record_writer = (
+            logger.tamper_evident.sample_writer(
+                logger.buffer_db, sample_id, state.epoch, attempt.number
+            )
+            if logger and logger.tamper_evident and logger.buffer_db
+            else None
+        )
+
         def on_sample_event_buffered(
             event: Event, call_attachments: Mapping[str, str]
         ) -> None:
@@ -3103,6 +3137,7 @@ async def _task_run_sample_attempt(
         init_subtask_store(state.store)
         sample_transcript._subscribe_store(on_sample_event_buffered)
         sample_transcript._subscribe(on_sample_event)
+        init_sample_record_writer(sample_record_writer)
         if scorers:
             init_scoring_context(scorers, Target(sample.target))
         init_sample_assistant_internal()
@@ -3153,6 +3188,12 @@ async def _task_run_sample_attempt(
             inner = inner_exception(ex) if isinstance(ex, Exception) else ex
             if isinstance(inner, SentinelFailure):
                 ex = decisive_sentinel_exception(inner.error)
+
+            # a failed tamper-evident store write stops the eval: no retry, no
+            # score (also when the solver raised a different error in its place)
+            if sample_record_writer is not None and sample_record_writer.failed:
+                attempt = replace(attempt, retry_limit=len(attempt.errors))
+                score_on_error = False
 
             # a refused sample would be refused again, and never ran
             if isinstance(inner, SampleRefusedError):
@@ -3930,6 +3971,10 @@ async def _task_run_sample_attempt(
                         await save_sidecar_monitor_state(
                             state, cancelled=isinstance(outcome, _AttemptCancelled)
                         )
+
+                    if sample_record_writer is not None:
+                        await sample_record_writer.close(results)
+
                     sidecar_stats = sidecar_sample_stats(
                         state.uuid, cancelled=isinstance(outcome, _AttemptCancelled)
                     )
@@ -4016,6 +4061,9 @@ async def _task_run_sample_attempt(
                                 eval_sample.epoch,
                                 eval_sample.sentinel_stats,
                             )
+                        # a boundary in a scanner or hook below would add a
+                        # record after the closing record
+                        init_sample_record_writer(None)
                         await scan_eval_sample(
                             eval_sample,
                             scanner,
@@ -4475,7 +4523,7 @@ def eval_log_sample_source(
         id: int | str, epoch: int, sample: EvalSample | None
     ) -> PriorResolution:
         """Resolve a prior record: clean → reuse it, otherwise seed the re-run."""
-        if sample is not None and sample.error is None and sample.invalidation is None:
+        if sample is not None and is_reusable_sample(sample):
             return sample
         return _seed_retry(sample)
 
@@ -4563,6 +4611,7 @@ def eval_log_sample_source(
             ),
             prior_checkpoints_dir=eval_checkpoints_dir,
             prior_created=eval_log.eval.created,
+            prior_eval_id=eval_log.eval.eval_id,
         )
     else:
 
@@ -4586,6 +4635,7 @@ def eval_log_sample_source(
             ),
             prior_checkpoints_dir=eval_checkpoints_dir,
             prior_created=eval_log.eval.created,
+            prior_eval_id=eval_log.eval.eval_id,
         )
 
 
@@ -4828,6 +4878,27 @@ def unwritten_task_log(logger: TaskLogger, ex: BaseException) -> EvalLog:
         error=eval_error(inner, type(inner), inner, inner.__traceback__),
         location=logger.location or "",
     )
+
+
+async def _apply_checkpoint_retention(
+    eval_checkpoints_dir: str,
+    task_checkpoint: CheckpointConfig | None,
+    eval_checkpoint: CheckpointConfig | None,
+) -> None:
+    """Delete the eval checkpoints dir when the resolved ``retention`` is ``"delete"``.
+
+    Called once the eval's success log is written. A failure only logs a
+    warning: the eval has succeeded and its log is final.
+    """
+    try:
+        resolved = merge_checkpoint_configs(task_checkpoint, eval_=eval_checkpoint)
+        if resolved is not None and resolved.retention == "delete":
+            await delete_eval_checkpoints_dir(eval_checkpoints_dir)
+    except Exception as ex:
+        py_logger.warning(
+            f"Unable to delete checkpoints dir {eval_checkpoints_dir} after the "
+            f"eval succeeded: {exception_message(ex)}"
+        )
 
 
 async def _finish_task_log(

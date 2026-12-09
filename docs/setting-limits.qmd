@@ -106,7 +106,7 @@ def intercode_ctf():
     )
 ```
 
-This sets a limit of 30 total messages in a conversation before the model is forced to give up. At that point, whatever `output` happens to be in the `TaskState` will be scored (presumably leading to a score of incorrect).
+This sets a limit of 30 total messages in a conversation before the model is forced to give up. At that point, the `output` in the `TaskState` is scored. If appending tool results exceeds the message limit after `react()` or `basic_agent()` has received a submission, the submitted answer is used for scoring and the sample still records the message limit.
 
 ### Token Limit
 
@@ -161,7 +161,7 @@ Task(..., token_limit=TokenLimit(tokens=1024*500, type="(input * 0.1) + output")
 Task(..., token_limit="(input*0.1)+output:500k")
 ```
 
-Formulas support `+`, `-`, `*`, `/`, parentheses, and unary minus. In a formula `input` is the true prompt size (including cached tokens) and `output` includes reasoning tokens; the computed value is floored to an integer.
+Formulas support `+`, `-`, `*`, `/`, parentheses, and unary minus. In a formula `input` is the true prompt size (including cached tokens) and `output` includes reasoning tokens; the computed value is floored to an integer. Use a formula whose value does not fall as tokens are used, such as a sum of `input` and `output` with non-negative weights. With a formula such as `input - output`, a limit that has been reached can fall back under its budget and stop refusing calls.
 
 ::: callout-important
 It's important to note that the `token_limit` is for all tokens used within the execution of a sample. If you want to limit the number of tokens that can be yielded from a single call to the model you should use the `max_tokens` generation option.
@@ -214,7 +214,7 @@ def intercode_ctf():
 ```
 
 ::: callout-important
-The `cost_limit` requires model cost data to be configured via `set_model_cost()` or `--model-cost-config`. An error will be raised if a cost limit is set without cost data for all models used in the evaluation.
+The `cost_limit` requires model cost data to be configured via `set_model_cost()` or `--model-cost-config`. A cost limit requires cost data for each model a request is sent to. An eval whose task model has none fails before any sample runs; for any other model (e.g. a subagent's model or a model role), sending a request without cost data fails the sample. Calls made while cost is suspended (e.g. by tool approvers, tool result reviewers and in-process sentinels) are not metered.
 :::
 
 #### Model Cost {#model-cost}
@@ -266,6 +266,8 @@ set_model_info("privateorg/routed-model", ModelInfo(cost=ModelCost(
 )))
 ```
 
+Under a cost limit, sending a request to a router or deployment name (e.g. `openrouter/auto` or an Azure deployment) requires cost data for that name, even though its requests are priced at the rates of the models that served them. Use `set_model_info()` as above for a name not in the model database.
+
 Additionally, configuring model cost data allows setting sample cost limits:
 
 ``` bash
@@ -288,6 +290,8 @@ A stream that ends without usage is the most common cause. Turn streaming off fo
 inspect eval ctf.py --model azureai/<model> \
   -M streaming=true -M stream_options='{"include_usage": true}'
 ```
+
+A cost limit is not a hard cap, so spend can exceed it: calls already in flight when the limit is reached can add to the spend. A cost limit counts only the usage Inspect records, so a call that records none (e.g. a failed attempt or a cancelled call) is not counted, although the provider may bill it.
 
 
 ### Custom Limit
@@ -340,7 +344,7 @@ except LimitExceededError:
     ...
 ```
 
-The `apply_limits()` function accepts a list of `Limit` instances. If any of the limits passed in are exceeded, the `limit_error` property on the `LimitScope` yielded when opening the context manager will be set to the exception. By default, all `LimitExceededError` exceptions are propagated. However, if `catch_errors` is true, errors which are as a direct result of exceeding one of the limits passed to it will be caught. It will always allow `LimitExceededError` exceptions triggered by other limits (e.g. Sample scoped limits) to propagate up the call stack.
+The `apply_limits()` function accepts a list of `Limit` instances. If any of the limits passed in are exceeded, the `limit_error` property on the `LimitScope` yielded when opening the context manager will be set to the exception. By default, all `LimitExceededError` exceptions are propagated. However, if `catch_errors` is true, a limit error is caught when every limit in it was passed to `apply_limits()` or entered inside the block. An error that holds any other limit (e.g. a sample limit, or a limit entered by another task running alongside the block) propagates up the call stack. When the block ends normally, the token, cost and turn limits passed to `apply_limits()` are checked, and any that are exceeded raise as if raised in the block.
 
 ``` python
 with apply_limits(
@@ -351,6 +355,26 @@ if limit_scope.limit_error:
     print(f"One of our limits was hit: {limit_scope.limit_error}")
 
 ```
+
+### Limit Errors {#limit-errors}
+
+When several limits raise together, Inspect raises one `LimitExceededError` for all of them. The error's `limits` attribute lists every limit it stands for (`LimitExceededError.limits` gives their order). The error's other fields (`type`, `value`, `limit`, `message` and `source`) are those of the first limit in `limits`, and so is the limit recorded for the sample in the log.
+
+Since `source` names only the first limit, code that decides whether a limit error belongs to it must check every member of `limits`:
+
+``` python
+my_limit = token_limit(10_000)
+try:
+    with my_limit:
+        ...
+except LimitExceededError as ex:
+    if any(error.source is not my_limit for error in ex.limits):
+        # the error also holds another limit (e.g. a sample limit)
+        raise
+    ...
+```
+
+A token, cost or turn limit that has been reached refuses later provider requests in its scope, even if code catches the limit error. Calls already in flight, or served from the cache, can still take usage past a limit.
 
 ### Checking Usage
 
@@ -485,6 +509,8 @@ with token_limit(1024*500, type="(input * 0.1) + output"):
 
 In a formula, `input` is the true prompt size (including cached tokens) and `output` includes reasoning tokens; the computed value is floored to an integer. Limits of different types can be stacked—each limit meters its own basis.
 
+Use a formula whose value does not fall as tokens are used, such as a sum of `input` and `output` with non-negative weights. With a formula such as `input - output`, a limit that has been reached can fall back under its budget and stop refusing calls.
+
 ::: callout-important
 It's important to note that `token_limit()` is for all tokens used *while the context manager is open*. If you want to limit the number of tokens that can be yielded from a single call to the model you should use the `max_tokens` generation option.
 :::
@@ -550,7 +576,7 @@ def myagent(budget: float = 2.00) -> Agent:
 
 Cost limits work similarly to token limits, with stacking and tracking of costs used while the context manager is open.
 
-To run model calls whose cost should not count against any active cost limit, use `suspend_cost_limit()`. Their cost is still reported in model and role usage:
+To run model calls whose cost should not count against any active cost limit, use `suspend_cost_limit()`. These calls are neither charged nor checked by cost limits, and their models need no cost data. Their usage is still reported in model and role usage:
 
 ``` python
 with cost_limit(2.00):
@@ -570,7 +596,7 @@ with suspend_limits():
     await run_monitor()
 ```
 
-Inspect suspends these limits while an in-process sentinel, a tool approver or a tool result reviewer runs. Their model calls are reported in model and role usage but don't count towards cost, token, turn or working limits, so a sample's reported cost can exceed its `cost_limit`. Time and message limits still apply (e.g. a slow model approver still uses up the sample's time limit).
+Inspect suspends these limits while an in-process sentinel, a tool approver or a tool result reviewer runs. Their model calls are reported in model and role usage but don't count towards cost, token, turn or working limits, so a sample's reported cost can exceed its `cost_limit`. Their models need no cost data under a cost limit. Time and message limits still apply (e.g. a slow model approver still uses up the sample's time limit).
 
 ::: callout-important
 Using `cost_limit()` requires model cost data to be configured via `set_model_cost()` or `--model-cost-config`. See [Model Cost](#model-cost) for details.

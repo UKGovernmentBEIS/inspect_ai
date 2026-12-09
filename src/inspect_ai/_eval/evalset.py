@@ -404,6 +404,7 @@ def eval_set(
     embed_viewer: bool = False,
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    tamper_evident_store: str | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> tuple[bool, list[EvalLog]]:
     r"""Evaluate a set of tasks.
@@ -555,8 +556,12 @@ def eval_set(
             to run in parallel.
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-            even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+            (retained unless `False`; when `False`, inline bytes are replaced with
+            a placeholder). Controls retention only, not media fetching: media
+            referenced by path or URL in fixed task input is materialized for
+            the model (and logged as bytes unless `False`), while unresolved
+            references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. Note that error requests/responses are always logged.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -578,6 +583,7 @@ def eval_set(
             A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting.
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
         **kwargs: Model generation options.
 
     Returns:
@@ -675,6 +681,7 @@ def eval_set(
             review=review,
             sentinel=sentinel,
             sentinel_proxy=sentinel_proxy,
+            tamper_evident_store=tamper_evident_store,
             notification=notification,
             log_level=log_level,
             log_level_transcript=log_level_transcript,
@@ -2428,7 +2435,7 @@ def resolve_solver(
 # set) does not warrant a bump — prove it by exercising the new field in
 # tests/test_task_identifier_version.py against the current version's pinned
 # hash.
-TASK_IDENTIFIER_VERSION = 4
+TASK_IDENTIFIER_VERSION = 5
 
 
 def task_identifier(

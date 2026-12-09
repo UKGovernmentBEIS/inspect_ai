@@ -54,6 +54,7 @@ from inspect_ai.log._log import (
     EvalSampleReductions,
     EvalSampleSummary,
     EvalScorer,
+    dataset_location_for_log,
     eval_config_defaults,
 )
 from inspect_ai.log._recorders import Recorder
@@ -62,6 +63,11 @@ from inspect_ai.log._recorders.recorder import SampleRecordKey
 from inspect_ai.log._recorders.types import SampleEvent
 from inspect_ai.log._recover._api import sample_record_time
 from inspect_ai.log._sentinel_stats import eval_sentinel_stats
+from inspect_ai.log._tamper_evident import (
+    EvalRecordWriter,
+    TamperEvidentStoreError,
+    store_from_url,
+)
 from inspect_ai.model import (
     GenerateConfig,
     Model,
@@ -198,6 +204,11 @@ def _seeded_key(id: str | int, epoch: int) -> SampleRecordKey:
     return SampleRecordKey(str(id), epoch)
 
 
+def is_reusable_sample(sample: EvalSample) -> bool:
+    """Whether a retry reuses this logged sample rather than re-running it."""
+    return sample.error is None and sample.invalidation is None
+
+
 class TaskLogger:
     def __init__(
         self,
@@ -233,6 +244,7 @@ class TaskLogger:
         dynamic_dataset: bool = False,
         prior_created: str | None = None,
         branch: EvalBranch | None = None,
+        tamper_evident_store: str | None = None,
     ) -> None:
         packages = {
             PKG_NAME: importlib_metadata.version(PKG_NAME),
@@ -318,7 +330,7 @@ class TaskLogger:
             model_roles=model_roles_to_model_roles_config(model_roles),
             dataset=EvalDataset(
                 name=dataset.name,
-                location=cwd_relative_path(dataset.location),
+                location=dataset_location_for_log(cwd_relative_path(dataset.location)),
                 samples=len(dataset),
                 sample_ids=sample_ids,
                 shuffled=dataset.shuffled,
@@ -342,10 +354,16 @@ class TaskLogger:
         self._location: str | None = None
         # the prior log's `eval.created`, which this attempt's must follow
         self._prior_created = prior_created
+        self._tamper_evident_store = (
+            store_from_url(tamper_evident_store)
+            if tamper_evident_store is not None
+            else None
+        )
         self.header_only = header_only
 
-        # number of samples logged without error / distinct samples logged
-        # (cancellation-resolved ones tracked separately — see samples_logged)
+        # number of samples logged that a retry reuses / distinct samples
+        # logged (cancellation-resolved ones tracked separately — see
+        # samples_logged)
         self._samples_completed = 0
         self._logged_sample_keys: set[tuple[str | int, int]] = set()
         self._cancelled_sample_keys: set[tuple[str | int, int]] = set()
@@ -384,6 +402,9 @@ class TaskLogger:
 
         # sample buffer db
         self._buffer_db: SampleBufferDatabase | None = None
+
+        # tamper-evident store writer (tamper-evident logs)
+        self.tamper_evident: EvalRecordWriter | None = None
 
         # how many of the run's process-scoped ctl config updates this log
         # has recorded (see record_inherited_config_updates)
@@ -460,6 +481,7 @@ class TaskLogger:
         self._prior_created = self.eval.created
         self.eval = self.eval.model_copy(update=dict(eval_id=uuid(), created=iso_now()))
         self._samples_completed = 0
+        self.tamper_evident = None
         self._logged_sample_keys = set()
         self._cancelled_sample_keys = set()
         self.flush_pending = []
@@ -533,6 +555,7 @@ class TaskLogger:
 
     @property
     def samples_completed(self) -> int:
+        """Number of samples logged that pass :func:`is_reusable_sample`."""
         return self._samples_completed
 
     @property
@@ -730,7 +753,14 @@ class TaskLogger:
         """
         self._record_sample_outcome(sample)
 
-    async def log_start(self, plan: EvalPlan) -> None:
+    async def log_start(self, plan: EvalPlan, prior_eval_id: str | None = None) -> None:
+        """Start the log.
+
+        Args:
+           plan: The eval plan.
+           prior_eval_id: The eval a retry reuses samples from.
+        """
+        await self._start_tamper_evident(prior_eval_id)
         await self.recorder.log_start(self.eval, plan)
         # the first destination write: for a seeded retry attempt it already
         # carries the complete prior sample set
@@ -745,6 +775,17 @@ class TaskLogger:
                 return False
             db.log_written()
         return True
+
+    async def _start_tamper_evident(self, prior_eval_id: str | None) -> None:
+        """Start the eval's tamper-evident store records, when a store is configured."""
+        store = self._tamper_evident_store
+        if store is None:
+            return
+        # a store of its own for each eval (a task retry reuses this logger),
+        # so each eval's client resolves credentials afresh
+        self.tamper_evident = await EvalRecordWriter.start(
+            store_from_url(store.url), self.eval.eval_id, prior_eval_id
+        )
 
     async def start_sample(self, sample: EvalSampleSummary) -> None:
         if self._buffer_db is not None:
@@ -913,7 +954,7 @@ class TaskLogger:
             self._cancelled_sample_keys.add(key)
         else:
             self._cancelled_sample_keys.discard(key)
-        if sample.error is None:
+        if is_reusable_sample(sample):
             self._samples_completed += 1
 
     async def _flush_pending_samples(
@@ -1314,11 +1355,20 @@ class TaskLogger:
         # once the recorder has written the log, the rest of the teardown runs
         # shielded: a cancellation (e.g. the task's abort) then lands only
         # before the write or after the teardown, never leaving the buffer db
-        # open or samples pending beside a finished log
+        # open, samples pending or the eval closing record unwritten beside a
+        # finished log
         with anyio.CancelScope() as teardown_scope:
             async with self._flush_lock:
                 if prune_unplanned and status == "success" and self._seeded_pending:
                     await self.recorder.log_prune(self.eval, set(self._seeded_pending))
+                logged = (
+                    [
+                        (s.id, s.epoch)
+                        for s in await self.recorder.sample_summaries(self.eval) or []
+                    ]
+                    if self.tamper_evident is not None
+                    else []
+                )
 
                 # add up the samples' sentinel stats, over the samples the log
                 # holds; a log that holds none has them added up by the run
@@ -1362,6 +1412,22 @@ class TaskLogger:
             # not while holding _flush_lock, since the stop awaits any in-flight
             # timer flush, which takes that lock.
             await self._stop_stale_flush_timer()
+
+            # after the .eval copy is finished, so a store outage still leaves it.
+            # A failure here leaves the finished log as is (`inspect log tamper-check` lists
+            # the eval as inconclusive if the record is absent); raising would
+            # re-finish a torn-down recorder.
+            if self.tamper_evident is not None:
+                try:
+                    await self.tamper_evident.close(status, stats, results, logged)
+                except TamperEvidentStoreError as ex:
+                    logger.warning(
+                        "The write of the eval closing record of eval "
+                        f"{self.tamper_evident.eval_id} to the tamper-evident store "
+                        f"could not be confirmed ({ex}). The log is finished. If the "
+                        "record is absent, `inspect log tamper-check` lists the eval as "
+                        "inconclusive."
+                    )
 
         # return log
         return log

@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from contextvars import Token, copy_context
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal, Sequence, cast
+from typing import Any, Literal, Mapping, Sequence, cast
 
 import anyio
 import anyio.lowlevel
@@ -31,7 +31,10 @@ from inspect_ai._eval.handoff import (
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
 from inspect_ai.agent._agent import Agent, is_agent
 from inspect_ai.agent._as_solver import as_solver
-from inspect_ai.model._model_config import model_roles_config_to_model_roles
+from inspect_ai.model._model_config import (
+    ModelConfig,
+    model_roles_config_to_model_roles,
+)
 from inspect_ai.model._model_data.model_data import ModelCost
 from inspect_ai.model._model_info import set_model_cost
 from inspect_ai.model._util import resolve_model_costs, resolve_model_roles
@@ -69,6 +72,7 @@ from inspect_ai._util.file import absolute_file_path, filesystem
 from inspect_ai._util.log_context import set_run_shape
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.platform import platform_init
+from inspect_ai._util.redact import fill_redacted, redacted_names
 from inspect_ai._util.registry import registry_lookup, registry_package_name
 from inspect_ai.approval._apply import init_tool_approval
 from inspect_ai.approval._policy import (
@@ -87,6 +91,7 @@ from inspect_ai.log import (
 from inspect_ai.log._file import read_eval_log_async
 from inspect_ai.log._recorders import create_recorder_for_format
 from inspect_ai.log._recorders.buffer import cleanup_sample_buffers
+from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model import (
     GenerateConfig,
     GenerateConfigArgs,
@@ -211,6 +216,7 @@ def eval(
     task_retry_attempts: int | None = None,
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    tamper_evident_store: str | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model.
@@ -334,8 +340,12 @@ def eval(
             to run in parallel.
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-            even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+            (retained unless `False`; when `False`, inline bytes are replaced with
+            a placeholder). Controls retention only, not media fetching: media
+            referenced by path or URL in fixed task input is materialized for
+            the model (and logged as bytes unless `False`), while unresolved
+            references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -358,6 +368,7 @@ def eval(
             A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting.
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
         **kwargs: Model generation options.
 
     Returns:
@@ -393,6 +404,7 @@ def eval(
                 review=review,
                 sentinel=sentinel,
                 sentinel_proxy=sentinel_proxy,
+                tamper_evident_store=tamper_evident_store,
                 notification=notification,
                 log_level=log_level,
                 log_level_transcript=log_level_transcript,
@@ -521,6 +533,7 @@ async def eval_async(
     task_retry_attempts: int | None = None,
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    tamper_evident_store: str | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model (async).
@@ -620,7 +633,7 @@ async def eval_async(
         max_sandboxes: Maximum number of sandboxes (per-provider) to run in parallel.
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images, even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file (retained unless `False`; when `False`, inline bytes are replaced with a placeholder). Controls retention only, not media fetching: media referenced by path or URL in fixed task input is materialized for the model (and logged as bytes unless `False`), while unresolved references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -639,6 +652,7 @@ async def eval_async(
             A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting.
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
         **kwargs: Model generation options.
 
     Returns:
@@ -687,6 +701,7 @@ async def eval_async(
                 review=review,
                 sentinel=sentinel,
                 sentinel_proxy=sentinel_proxy,
+                tamper_evident_store=tamper_evident_store,
                 notification=notification,
                 log_level=log_level,
                 log_level_transcript=log_level_transcript,
@@ -772,6 +787,7 @@ async def _eval_async_inner(
     review: str | list[ReviewPolicy] | ReviewPolicyConfig | None = None,
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    tamper_evident_store: str | None = None,
     notification: bool | str | None = None,
     log_level: str | None = None,
     log_level_transcript: str | None = None,
@@ -918,13 +934,16 @@ async def _eval_async_inner(
             resolved_task.model._refuse_redacted_credentials(
                 resolved_task.model.config.merge(
                     resolved_task.task.config.merge(GenerateConfig(**kwargs))
-                )
+                ),
+                hint=_retry_hint(resolved_task.model),
             )
             for role_models in (resolved_task.model_roles or {}).values():
                 for role_model in (
                     role_models if isinstance(role_models, list) else [role_models]
                 ):
-                    role_model._refuse_redacted_credentials(role_model.config)
+                    role_model._refuse_redacted_credentials(
+                        role_model.config, hint=_retry_hint(role_model)
+                    )
 
         # make every resolved task's model addressable by the model pause
         # directives up-front, ahead of the dispatcher's own registration
@@ -974,6 +993,15 @@ async def _eval_async_inner(
         if log_shared and log_format == JSON_LOG_FORMAT:
             raise PrerequisiteError(
                 "ERROR: --log-shared is not compatible with the json log format."
+            )
+
+        if tamper_evident_store is not None:
+            check_supported(
+                log_format=log_format or DEFAULT_LOG_FORMAT,
+                log_samples=log_samples,
+                log_realtime=log_realtime,
+                sentinel=eval_sentinel,
+                sentinel_proxy=sentinel_proxy,
             )
 
         # resolve solver
@@ -1186,6 +1214,7 @@ async def _eval_async_inner(
                         review=review,
                         sentinel=eval_sentinel,
                         sentinel_proxy=sentinel_proxy,
+                        tamper_evident_store=tamper_evident_store,
                         solver=solver,
                         scanner=scanner,
                         scan_id=scan_id,
@@ -1383,6 +1412,10 @@ def eval_retry(
     incomplete_max: int | float | None = None,
     model_cost_config: str | dict[str, ModelCost] | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    extra_headers: dict[str, str] | None = None,
+    model_args: dict[str, Any] | str = dict(),
+    model_roles: ModelRoles | None = None,
+    tamper_evident_store: str | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1394,7 +1427,9 @@ def eval_retry(
         log_dir: Output path for logging results
             (defaults to file log in ./logs directory).
         log_format: Format for writing log files (defaults
-            to "eval", the native high-performance format).
+            to the format of the log being retried, inferred from its `.eval`/`.json`
+            extension -- or the first such log when retrying multiple logs --
+            otherwise "eval", the native high-performance format).
         max_samples: Maximum number of samples to run in parallel within each task
             (default is max_connections)
         max_tasks: Maximum number of tasks to run in parallel
@@ -1428,8 +1463,13 @@ def eval_retry(
             so they can be debugged (defaults to False).
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-            even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+            (defaults to the setting of the log being retried, or retained
+            unless `False`; when `False`, inline bytes are replaced with a
+            placeholder). Controls retention only, not media fetching: media
+            referenced by path or URL in fixed task input is materialized for
+            the model (and logged as bytes unless `False`), while unresolved
+            references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -1498,6 +1538,15 @@ def eval_retry(
             with `incomplete_action="retry"`.
         model_cost_config: YAML or JSON file with model prices for cost tracking
             (or dictionary of model names to ModelCost instances).
+        extra_headers: Values for request headers the log has redacted (logs
+            don't record credentials). Other headers are not added or changed.
+        model_args: Values for model args the log has redacted (a dictionary,
+            or a path to a JSON or YAML config file). Other args are not
+            added or changed.
+        model_roles: Models whose headers and args give the values the log has
+            redacted in the role of the same name. Nothing else about a role
+            is changed. Not supported for a role with more than one model.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
 
     Returns:
         List of EvalLog (one for each task)
@@ -1549,6 +1598,10 @@ def eval_retry(
             incomplete_max=incomplete_max,
             model_cost_config=model_cost_config,
             sentinel_proxy=sentinel_proxy,
+            tamper_evident_store=tamper_evident_store,
+            extra_headers=extra_headers,
+            model_args=model_args,
+            model_roles=model_roles,
         )
 
     result = task_display().run_task_app(with_async_fs(run_task_app))
@@ -1583,6 +1636,69 @@ def _requalify_sample_ids(
         return f"{task}:{sample_id}"
     else:
         return sample_id
+
+
+_RETRY_CREDENTIALS_HINT = (
+    " A retry can take headers and model args again, in `extra_headers`, "
+    "`model_args` or `model_roles` (`--extra-headers`, `-M`, `--model-role`)."
+)
+_RETRY_BASE_URL_HINT = (
+    " A retry cannot take a base URL again: run the eval again, or use an eval "
+    "set, which takes its models from the call."
+)
+
+
+def _retry_hint(model: Model) -> str:
+    """How to give a model its redacted credentials again, for its refusal."""
+    if "base_url" in model._redacted:
+        return _RETRY_BASE_URL_HINT
+    return _RETRY_CREDENTIALS_HINT
+
+
+def _fill_headers(
+    config: GenerateConfig, extra_headers: Mapping[str, str] | None
+) -> GenerateConfig:
+    """Copy of a config from a log, with redacted headers taken from `extra_headers`."""
+    headers = config.extra_headers
+    return config.model_copy(
+        update={"extra_headers": fill_redacted(headers, extra_headers)}
+        if headers
+        else None
+    )
+
+
+def _fill_model_roles(
+    logged: dict[str, ModelConfig | list[ModelConfig]] | None,
+    supplied: ModelRoles | None,
+) -> dict[str, ModelConfig | list[ModelConfig]] | None:
+    """Model roles from a log, with redacted credentials taken from `supplied`.
+
+    A role with nothing redacted is left as it is: what is supplied for it is
+    not used, so several models are not an error.
+    """
+    if not logged or not supplied:
+        return logged
+    filled = dict(logged)
+    for role, config in logged.items():
+        configs = config if isinstance(config, list) else [config]
+        if role not in supplied or not any(
+            redacted_names(c.config.extra_headers) or redacted_names(c.args)
+            for c in configs
+        ):
+            continue
+        model = (resolve_model_roles({role: supplied[role]}) or {})[role]
+        if isinstance(config, list) or isinstance(model, list):
+            raise PrerequisiteError(
+                f"Credentials can't be supplied for model role '{role}': a role "
+                "with more than one model is not supported."
+            )
+        filled[role] = config.model_copy(
+            update={
+                "config": _fill_headers(config.config, model.config.extra_headers),
+                "args": fill_redacted(config.args, model.model_args),
+            }
+        )
+    return filled
 
 
 def _check_merged_log_retry(eval_log: EvalLog) -> None:
@@ -1642,6 +1758,10 @@ async def eval_retry_async(
     incomplete_max: int | float | None = None,
     model_cost_config: str | dict[str, ModelCost] | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    extra_headers: dict[str, str] | None = None,
+    model_args: dict[str, Any] | str = dict(),
+    model_roles: ModelRoles | None = None,
+    tamper_evident_store: str | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1651,7 +1771,7 @@ async def eval_retry_async(
           "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         log_level_transcript: Level for logging to the log file (defaults to "info")
         log_dir: Output path for logging results (defaults to file log in ./logs directory).
-        log_format: Format for writing log files (defaults to "eval", the native high-performance format).
+        log_format: Format for writing log files (defaults to the format of the log being retried, inferred from its `.eval`/`.json` extension -- or the first such log when retrying multiple logs -- otherwise "eval", the native high-performance format).
         max_samples: Maximum number of samples to run in parallel within each task
            (default is max_connections)
         max_tasks: Maximum number of tasks to run in parallel (default is 1).
@@ -1680,8 +1800,13 @@ async def eval_retry_async(
            so they can be debugged (defaults to False).
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-           even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+           (defaults to the setting of the log being retried, or retained
+           unless `False`; when `False`, inline bytes are replaced with a
+           placeholder). Controls retention only, not media fetching: media
+           referenced by path or URL in fixed task input is materialized for
+           the model (and logged as bytes unless `False`), while unresolved
+           references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -1732,6 +1857,15 @@ async def eval_retry_async(
             with `incomplete_action="retry"`.
         model_cost_config: YAML or JSON file with model prices for cost tracking
             (or dictionary of model names to ModelCost instances).
+        extra_headers: Values for request headers the log has redacted (logs
+            don't record credentials). Other headers are not added or changed.
+        model_args: Values for model args the log has redacted (a dictionary,
+            or a path to a JSON or YAML config file). Other args are not
+            added or changed.
+        model_roles: Models whose headers and args give the values the log has
+            redacted in the role of the same name. Nothing else about a role
+            is changed. Not supported for a role with more than one model.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
 
     Returns:
         List of EvalLog (one for each task)
@@ -1814,6 +1948,7 @@ async def eval_retry_async(
             )
 
     # eval them in turn
+    supplied_model_args = resolve_args(model_args)
     eval_logs: list[EvalLog] = []
     for i, eval_log in enumerate(retry_eval_logs):
         # don't start another retry once the caller is cancelled (under trio
@@ -1861,6 +1996,10 @@ async def eval_retry_async(
                 checkpoint=checkpoint,
                 model_cost_config=model_cost_config,
                 sentinel_proxy=sentinel_proxy,
+                extra_headers=extra_headers,
+                model_args=supplied_model_args,
+                model_roles=model_roles,
+                tamper_evident_store=tamper_evident_store,
             )
         )
 
@@ -1943,6 +2082,10 @@ async def _eval_previous_async(
     checkpoint: CheckpointConfig | bool | None = None,
     model_cost_config: str | dict[str, ModelCost] | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    extra_headers: dict[str, str] | None = None,
+    model_args: dict[str, Any] | None = None,
+    model_roles: ModelRoles | None = None,
+    tamper_evident_store: str | None = None,
 ) -> EvalLog:
     """Run the task recorded in an eval log again.
 
@@ -1974,20 +2117,27 @@ async def _eval_previous_async(
     )
 
     # resolve the model: the logged instance, unless the caller names another
-    # (which the logged instance's config, base url and args do not describe)
+    # (which the logged instance's config, base url and args do not describe).
+    # Redacted credentials come only from the caller: one the reloaded task
+    # sets itself (a header in its config, a role model) is not used, because
+    # the log does not record whether a value came from the task or from the
+    # caller of the eval, and the task's could be sent in place of one the
+    # caller chose.
     task_model = (
         get_model(model)
         if model is not None
         else get_model(
             model=eval_log.eval.model,
-            config=eval_log.eval.model_generate_config,
+            config=_fill_headers(eval_log.eval.model_generate_config, extra_headers),
             base_url=eval_log.eval.model_base_url,
-            **eval_log.eval.model_args,
+            **fill_redacted(eval_log.eval.model_args, model_args),
         )
     )
 
     # resolve model roles
-    model_roles = model_roles_config_to_model_roles(eval_log.eval.model_roles)
+    retry_model_roles = model_roles_config_to_model_roles(
+        _fill_model_roles(eval_log.eval.model_roles, model_roles)
+    )
 
     # collect the rest of the params we need for the eval
     task_args = eval_log.eval.task_args_passed
@@ -2119,7 +2269,7 @@ async def _eval_previous_async(
         acp_server if acp_server is not None else eval_log.eval.config.acp_server
     )
 
-    config = eval_log.plan.config
+    config = _fill_headers(eval_log.plan.config, extra_headers)
     config.max_retries = max_retries if max_retries is not None else config.max_retries
     config.timeout = timeout or config.timeout
     config.attempt_timeout = attempt_timeout or config.attempt_timeout
@@ -2162,7 +2312,7 @@ async def _eval_previous_async(
                 branch=branch,
             ),
             model=task_model,
-            model_roles=model_roles,
+            model_roles=retry_model_roles,
             task_args=task_args,
             sandbox=eval_log.eval.sandbox,
             sandbox_cleanup=sandbox_cleanup,
@@ -2176,6 +2326,7 @@ async def _eval_previous_async(
             review=review,
             sentinel=sentinel,
             sentinel_proxy=retry_sentinel_proxy,
+            tamper_evident_store=tamper_evident_store,
             notification=notification,
             log_level=log_level,
             log_level_transcript=log_level_transcript,

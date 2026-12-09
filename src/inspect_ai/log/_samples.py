@@ -800,13 +800,30 @@ _active_model_event: ContextVar[ModelEvent | None] = ContextVar(
     "_active_model_event", default=None
 )
 
+# the calls registered with the active model event, in order
+_active_model_event_calls: ContextVar[list["ModelCall"] | None] = ContextVar(
+    "_active_model_event_calls", default=None
+)
+
 
 @contextlib.contextmanager
-def track_active_model_event(event: ModelEvent) -> Iterator[None]:
+def track_active_model_event(event: ModelEvent) -> Iterator[list["ModelCall"]]:
+    """Make `event` the active model event for the duration of the block.
+
+    Yields the `ModelCall`s that providers register with the event
+    (`set_active_model_event_call()`), for a caller whose provider method does
+    not return its call (`ModelAPI.compact()`). The transcript replaces the
+    event's call with a condensed copy, so a response the provider sets on its
+    call afterwards reaches the event only when the caller completes the event
+    with the call itself.
+    """
+    calls: list["ModelCall"] = []
     token = _active_model_event.set(event)
+    calls_token = _active_model_event_calls.set(calls)
     try:
-        yield
+        yield calls
     finally:
+        _active_model_event_calls.reset(calls_token)
         _active_model_event.reset(token)
 
 
@@ -835,9 +852,18 @@ def set_active_model_event_call(
     model_call = ModelCall.create(request, None, filter)
     event = _active_model_event.get()
     if event is not None:
+        calls = _active_model_event_calls.get()
+        if calls is not None:
+            calls.append(model_call)
         event.call = model_call
         transcript()._event_updated(event)
     return model_call
+
+
+def active_model_event_call() -> "ModelCall | None":
+    """The call most recently registered with the active model event, if any."""
+    calls = _active_model_event_calls.get()
+    return calls[-1] if calls else None
 
 
 def report_active_sample_retry() -> None:

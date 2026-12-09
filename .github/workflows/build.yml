@@ -98,7 +98,7 @@ jobs:
       # mypy runs.
       - name: Install Python dependencies
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
-        uses: meridianlabs-ai/actions/install-python-dependencies@54daa6f9f06da8dbc33d2b2b0efe70014a79c369 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
@@ -124,7 +124,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Python dependencies
-        uses: meridianlabs-ai/actions/install-python-dependencies@54daa6f9f06da8dbc33d2b2b0efe70014a79c369 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"
@@ -218,7 +218,7 @@ jobs:
       # restores the Actions cache but makes no Action save.
       - name: Install Python dependencies
         if: steps.render-cache.outputs.cache-hit != 'true'
-        uses: meridianlabs-ai/actions/install-python-dependencies@54daa6f9f06da8dbc33d2b2b0efe70014a79c369 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"
@@ -304,7 +304,7 @@ jobs:
       # paid by whichever test calls it first).
       - name: Install Python dependencies
         if: env.RUN_TESTS == 'true'
-        uses: meridianlabs-ai/actions/install-python-dependencies@54daa6f9f06da8dbc33d2b2b0efe70014a79c369 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
@@ -359,7 +359,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
           python-version: "3.11"
@@ -394,6 +394,7 @@ jobs:
       tools_changed: ${{ steps.tools.outputs.tools }}
       injectable_src_changed: ${{ steps.injectable.outputs.injectable_src }}
       areas: ${{ steps.areas.outputs.changes }}
+      litellm_proxy_changed: ${{ steps.litellm_proxy.outputs.litellm_proxy }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # The injectable step below diffs against the base ref, so it needs the
@@ -463,6 +464,25 @@ jobs:
             util/sandbox:
               - "src/inspect_ai/util/_sandbox/**"
               - "tests/util/sandbox/**"
+            # The tamper-evident store's bridge rows run a
+            # sandbox_agent_bridge() in Docker. The area also runs the other
+            # slow tests in tests/log/.
+            log:
+              - "src/inspect_ai/log/_tamper_evident/**"
+              - "src/inspect_ai/agent/_bridge/sandbox/**"
+              - "tests/log/test_tamper_evident_store.py"
+      # Its own filter and job because the tests are files in a shared
+      # directory and need their images pulled. The provider builds on the
+      # other providers and the shared conversion code, so any model change
+      # runs them.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: litellm_proxy
+        with:
+          filters: |
+            litellm_proxy:
+              - "src/inspect_ai/model/**"
+              - "tests/model/providers/test_litellm_proxy*"
+              - "tests/test_helpers/litellm_proxy/**"
 
   # Fast gate: confirm sandbox_tools_version.txt is bumped above N (normally
   # N+1) when the injectable source changed. Blocks downstream slow jobs on
@@ -568,7 +588,7 @@ jobs:
         run: git branch main origin/main
 
       - name: Install Python dependencies
-        uses: meridianlabs-ai/actions/install-python-dependencies@54daa6f9f06da8dbc33d2b2b0efe70014a79c369 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"
@@ -628,7 +648,7 @@ jobs:
       # The project installs editable, so `_binaries_dir()` resolves to the
       # source tree the published binaries are downloaded into below.
       - name: Install Python dependencies
-        uses: meridianlabs-ai/actions/install-python-dependencies@54daa6f9f06da8dbc33d2b2b0efe70014a79c369 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"
@@ -799,7 +819,7 @@ jobs:
           submodules: true
 
       - name: Install Python dependencies
-        uses: meridianlabs-ai/actions/install-python-dependencies@54daa6f9f06da8dbc33d2b2b0efe70014a79c369 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"
@@ -809,6 +829,41 @@ jobs:
           # Shared image IDs under Compose 2.38; see "Run slow tool tests".
           COMPOSE_BAKE: "false"
         run: uv run --locked pytest --runslow -m slow tests/${{ matrix.area }}/ -n logical --durations=0
+
+      - name: Minimize uv cache
+        if: ${{ !cancelled() }}
+        run: uv cache prune --ci
+
+  # The litellm-proxy provider's tests that run a LiteLLM proxy in Docker
+  # against a fake upstream. No secrets, so the live tests self-skip. The
+  # tests skip when the images are absent, so the pull step is what makes
+  # them run. One process: the runner's memory allows one process to run
+  # proxies at a time, so xdist workers would only wait for each other.
+  litellm-proxy-tests:
+    needs: detect-slow
+    if: needs.detect-slow.outputs.litellm_proxy_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          filter: "blob:none"
+          submodules: true
+
+      - name: Install Python dependencies
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        with:
+          versions: locked
+          python-version: "3.11"
+
+      - name: Pull the pinned proxy images
+        run: docker compose -f tests/test_helpers/litellm_proxy/compose.yaml pull
+
+      - name: Run litellm-proxy tests
+        run: uv run --locked pytest --runslow -m slow tests/model/providers/test_litellm_proxy*.py --durations=20
 
       - name: Minimize uv cache
         if: ${{ !cancelled() }}
@@ -850,7 +905,7 @@ jobs:
       # does not apply.
       - name: Install the build toolchain
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.filter.outputs.package_readme == 'true'
-        uses: meridianlabs-ai/actions/install-python-dependencies@54daa6f9f06da8dbc33d2b2b0efe70014a79c369 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
         with:
           versions: hashed-requirements
           python-version: "3.11"
@@ -886,7 +941,7 @@ jobs:
       # twine and check-wheel-contents come from uv.lock (the dist extra).
       - name: Install check tools
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.filter.outputs.package_readme == 'true'
-        uses: meridianlabs-ai/actions/install-python-dependencies@54daa6f9f06da8dbc33d2b2b0efe70014a79c369 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"

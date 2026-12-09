@@ -295,7 +295,10 @@ completions worked.
 **LiteLLM bugs (reported upstream; not worked around):**
 6. **Streaming Responses with Anthropic doubles the thinking text**
    ([#43010](https://github.com/BerriAI/litellm/issues/43010)) in
-   `encrypted_content`. Anthropic accepts the doubled text; with Claude 4+ the
+   `encrypted_content`. LiteLLM closed it on 2026-10-03 and 1.106 has the
+   fix; the Responses path still does not stream to Anthropic by default
+   (see §9).
+   Anthropic accepts the doubled text; with Claude 4+ the
    reasoning state travels in the signature, so the impact is likely small.
    The same join runs over every block of a message, so interleaved thinking
    may merge text between blocks (not verified).
@@ -359,6 +362,16 @@ finish reason to `stop` and never reads `finishMessage` (the attempted call).
 | Candidate with thought parts, not streamed | `stop`, `reasoning_content`, `thought_signatures`, no text, no tool calls | same, plus `choices[0].provider_specific_fields.native_finish_reason` |
 | Candidate without content, not streamed | **no choices** | `stop` with `native_finish_reason` |
 | Streamed, either way | `stop`, reasoning deltas, nothing else | same (chunks carry no `native_finish_reason`) |
+
+From 1.112 a non-streamed `MALFORMED_FUNCTION_CALL` candidate with no text and
+no tool call is an error instead: LiteLLM resends the request up to its
+`num_retries` (3 upstream requests by default) and then answers 500 "Gemini
+finished with MALFORMED_FUNCTION_CALL and returned no output", with no usage.
+The provider treats that 500 as the malformed turn and records it as the model
+call's error. The OpenAI client resends a 500 twice before the provider sees
+it, so with default settings a turn that exhausts the provider's 3 attempts is
+27 upstream requests. Streams are unchanged (probed 2026-12-08 on 1.110,
+1.112, 1.113 and `main-latest`; 1.110 still returns the turn).
 
 Usage shows what happened: `completion_tokens == reasoning_tokens`,
 `text_tokens: 0`. The provider therefore recognizes the turn by its shape
@@ -699,8 +712,9 @@ deployments.
   `model_info=False`. A failure at construction stops an eval at startup
   rather than partway through a run. LiteLLM's `{"error": {"message"}}` text
   is shown when present. A proxy without a database cannot check virtual
-  keys and answers any key but the master key with `400 No connected db.`;
-  one with a database returns 401, which the error reports as a rejected key.
+  keys and answers any key but the master key with `400 No connected db.`
+  (LiteLLM up to 1.110) or 401 (from 1.112); one with a database returns
+  401. The error reports a 401 as a rejected key.
 - The `get_model_info()` dummy-key path already catches exceptions and returns
   None, so it is unaffected.
 - The fetch blocks the event loop once per (base URL, key) per process when
@@ -900,14 +914,21 @@ The messages name what was rejected:
 - the parameter: `<provider> does not support parameters:
   ['reasoning_effort']` (chat), `<model> doesn't support \`reasoning.effort\``
   (Responses);
-- a value: `reasoning_effort=xhigh is not supported` (OpenAI, Azure),
+- a value: `reasoning_effort=xhigh is not supported` (OpenAI, Azure; from
+  1.110 `reasoning.effort=none is not supported` on Responses),
   ``Invalid `reasoning_effort`: 'max'`` (Gemini), `effort='xhigh' is not
-  supported` (Anthropic), and from OpenAI `Unsupported value:
-  'reasoning_effort' does not support 'max'` (chat) or `Unsupported value:
-  'max' is not supported with the 'gpt-5' model` with `param:
-  reasoning.effort` (Responses).
+  supported` (Anthropic), `does not support reasoning_effort=none`
+  (Anthropic and Bedrock; from 1.114 for a Claude model that always thinks),
+  and from OpenAI
+  `Unsupported value: 'reasoning_effort' does not support 'max'` (chat) or
+  `Unsupported value: 'max' is not supported with the 'gpt-5' model` with
+  `param: reasoning.effort` (Responses).
 
-A value rejection counts only when it names the value sent.
+A value rejection counts only when it names the value sent. OpenAI's
+Responses message does not name the parameter. LiteLLM up to 1.110 passes
+OpenAI's error JSON through in the message, and from 1.112 it sends the
+message alone and puts the parameter in the proxy error's own `param`. The
+provider reads both.
 
 **Handling** (`LiteLLMProxyAPI.generate`). On a rejection the provider records
 it for the model (per provider instance), picks the next value, and retries:
@@ -970,10 +991,10 @@ the alias (`_litellm_proxy_vendor.py`: an `anthropic`/`xai` provider segment,
 or `claude`, `gemini`, `grok`, or an OpenAI model name), and for Claude:
 
 - **max_tokens.** Without one, LiteLLM sends 4096, even with `base_model`
-  set. The provider sends the native Anthropic default (32000, plus the
-  reasoning effort's increment, at least 64000 for `xhigh`/`max`), capped by
-  the registered output limit. The constants live in
-  `_anthropic_max_tokens.py`, shared with the native provider.
+  set. The provider sends the native Anthropic default for the model and
+  `reasoning_effort` (`default_max_tokens` in `_claude.py`, which reads the
+  release's row), capped by the registered output limit and by the limit
+  the proxy reports, and at 64000 for a name that is no known release.
 - **Prompt caching.** LiteLLM adds breakpoints only for models its map marks
   `supports_prompt_caching`, but forwards the client's `cache_control` for any
   model (as `cachePoint` for Bedrock, including tool results). Unless
@@ -1001,7 +1022,10 @@ or `claude`, `gemini`, `grok`, or an OpenAI model name), and for Claude:
   (not `none`), the provider sends `thinking: {type: adaptive, display:
   summarized}` (`-M thinking_display=omitted`), which LiteLLM forwards as is
   for adaptive models, so it has no effect on 1.104. It is sent only for
-  Claude 4.6+ by family (`claude_thinks_adaptively`; codenames count):
+  Claude 4.6+ by family (`claude_thinks_adaptively`, which reads the Claude
+  table in `_claude.py`; names it lists no release for, such as codenames,
+  count, and so do Sonnet and Opus 4 `-latest` aliases, which it reads as
+  the newest 4.x; Haiku 4 `-latest` is Haiku 4.5 and does not):
   for a model LiteLLM does not treat as adaptive, 1.104 replaces the
   effort's thinking budget with a fixed 2048. It is still sent for a codename
   whose `base_model` is Claude 4.6+, since effort alone already gets the
@@ -1110,7 +1134,15 @@ verbatim, because the Responses code otherwise requires `store=True` for any
   listed model routes to the alias target, a team alias wins over a key alias
   of the same name, and aliases chain.
 - The master key has no key record (404); a proxy without a database answers
-  500 "Database not connected" (master key) or 400 `no_db_connection`.
+  500 "Database not connected" (master key) or 400 `no_db_connection`. From
+  1.109 the master key's 500 gives no cause (type `internal_error`), and a
+  proxy whose database stops answering gives the same 500.
+  `/health/readiness` tells them apart: it reports `db: "Not connected"`
+  only when the proxy has no database client (probed 2026-12-08 on 1.106,
+  1.110, 1.113 and `main-latest`; the 1.109 boundary is read from the
+  released wheels). A proxy that started without reaching its configured
+  database (`allow_requests_on_db_unavailable`) has no client either, and on
+  `main-latest` no endpoint tells it from a proxy without a database.
 
 So the provider fetches the aliases whenever it fetches `/model/info`
 (cached per base URL and key), merges `{**key, **team}`, follows chains with

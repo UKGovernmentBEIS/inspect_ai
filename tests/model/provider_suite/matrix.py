@@ -20,19 +20,16 @@ def _missing(adapter: str, scenario: str, *modes: Mode) -> list[Missing]:
 
 
 GAPS: list[Gap] = [
-    # google-genai retries a failed connection once, after a wait, without
-    # reporting the retry
+    # gRPC retries UNAVAILABLE natively in the xAI SDK, without reporting the
+    # retry: a served UNAVAILABLE status, and a connection dropped before the
+    # response, which the client sees as UNAVAILABLE
     *[
-        Gap(
-            "google",
-            "connection_dropped",
-            mode,
-            f"ok.recorded.{mode}",
-            "sdk",
-            TRACKING,
-            check="retry_reported",
-        )
+        Gap("grok", scenario, mode, fixture, "sdk", TRACKING, check="retry_reported")
         for mode in ("streamed", "non_streamed")
+        for scenario, fixture in [
+            ("transient", "transient.unavailable.both"),
+            ("connection_dropped", f"ok.recorded.{mode}"),
+        ]
     ],
 ]
 
@@ -65,6 +62,9 @@ MISSING: list[Missing] = [
     *_missing("bedrock", "model_length", "non_streamed"),
     *_missing("bedrock", "max_tokens", "non_streamed"),
     *_missing("bedrock", "concurrent", "streamed", "non_streamed"),
+    # xai-grpc: a mid-stream error and a streamed safety block
+    *_missing("grok", "mid_stream_error", "streamed"),
+    *_missing("grok", "content_filter", "streamed"),
 ]
 
 DOES_NOT_APPLY: list[DoesNotApply] = []

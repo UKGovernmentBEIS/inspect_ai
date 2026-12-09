@@ -3,13 +3,16 @@ import hashlib
 import io
 import json
 import math
+import operator
 import os
+import pickle
 import re
 import tempfile
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Literal, cast
+from typing import Any, BinaryIO, Literal, NamedTuple, cast
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -20,8 +23,8 @@ from pydantic_core import PydanticSerializationError
 from test_helpers.utils import skip_if_trio
 from typing_extensions import override
 
-from inspect_ai import Task, eval
-from inspect_ai._util._async import current_async_backend
+from inspect_ai import Task, eval, eval_async
+from inspect_ai._util._async import current_async_backend, tg_collect
 from inspect_ai._util.asyncfiles import (
     S3_COMPOSE_MIN_PREFIX,
     AsyncFilesystem,
@@ -1240,6 +1243,280 @@ async def test_zip_log_streaming_normalizes_unserializable_store() -> None:
 # =============================================================================
 
 
+def _run_lazy_list_eval(tmp_path: Path, log_format: Literal["eval", "json"]) -> EvalLog:
+    task = Task(
+        dataset=[Sample(id=i, input=f"input {i}") for i in (1, 2, 3)],
+        solver=[],
+    )
+    (log,) = eval(
+        task, model="mockllm/model", log_dir=str(tmp_path), log_format=log_format
+    )
+    assert log.status == "success", log.error
+    return log
+
+
+@pytest.fixture
+def lazy_list_log(tmp_path: Path) -> EvalLog:
+    return _run_lazy_list_eval(tmp_path, "eval")
+
+
+class _SampleLists(NamedTuple):
+    lazy: list[EvalSample]
+    plain: list[EvalSample]
+
+
+@pytest.fixture
+def sample_lists(lazy_list_log: EvalLog) -> _SampleLists:
+    from inspect_ai.log._recorders.eval import LazyList
+
+    lazy = lazy_list_log.samples
+    assert isinstance(lazy, LazyList)
+    assert lazy._lazy_data is not None and not lazy._lazy_data.loaded
+    plain = read_eval_log(lazy_list_log.location).samples
+    assert type(plain) is list
+    return _SampleLists(lazy, plain)
+
+
+def test_eval_returns_unloaded_samples(lazy_list_log: EvalLog) -> None:
+    from inspect_ai.log._recorders.eval import LazyList
+
+    samples = lazy_list_log.samples
+    assert isinstance(samples, LazyList)
+    lazy_data = samples._lazy_data
+    assert lazy_data is not None and not lazy_data.loaded
+
+    log_header = read_eval_log(lazy_list_log.location, header_only=True)
+    log_header.samples = samples
+    assert not lazy_data.loaded
+    assert len(log_header.samples) == 3
+    assert lazy_data.loaded
+
+
+def test_pickle_eval_log_with_lazy_samples(lazy_list_log: EvalLog) -> None:
+    restored = pickle.loads(pickle.dumps(lazy_list_log))
+
+    assert isinstance(restored, EvalLog)
+    assert restored.samples is not None
+    assert [sample.id for sample in restored.samples] == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    "validate", [False, True], ids=["constructor", "model_validate"]
+)
+def test_create_eval_log_with_lazy_samples(
+    lazy_list_log: EvalLog, tmp_path: Path, validate: bool
+) -> None:
+    log = lazy_list_log
+    if validate:
+        new_log = EvalLog.model_validate(
+            {
+                "eval": log.eval,
+                "plan": log.plan,
+                "status": log.status,
+                "samples": log.samples,
+            }
+        )
+    else:
+        new_log = EvalLog(
+            eval=log.eval, plan=log.plan, status=log.status, samples=log.samples
+        )
+
+    path = tmp_path / "copied.eval"
+    write_eval_log(new_log, path)
+    samples = read_eval_log(path).samples
+    assert samples is not None
+    assert [sample.id for sample in samples] == [1, 2, 3]
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_copy_edit_write_eval_samples(
+    tmp_path: Path, log_format: Literal["eval", "json"]
+) -> None:
+    log = _run_lazy_list_eval(tmp_path, log_format)
+    original = log.samples
+    assert original is not None
+    edited = original.copy()
+    for sample in edited:
+        sample.metadata["edited"] = True
+    log.samples = edited
+    write_eval_log(log)
+
+    saved = read_eval_log(log.location).samples
+    assert saved is not None
+    assert [sample.id for sample in saved] == [1, 2, 3]
+    assert all(sample.metadata.get("edited") is True for sample in saved)
+    assert type(edited) is list and edited is not original
+    assert edited[0] is original[0]
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param(lambda samples, value: samples.index(value, 1, -1), id="index"),
+        pytest.param(lambda samples, value: samples.count(value), id="count"),
+    ],
+)
+def test_lazy_list_search(
+    sample_lists: _SampleLists,
+    operation: Callable[[list[EvalSample], EvalSample], int],
+) -> None:
+    lazy, plain = sample_lists
+    value = plain[1]
+    assert operation(lazy, value) == operation(plain, value)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param(
+            lambda samples, _: samples.sort(key=lambda s: str(s.id), reverse=True),
+            id="sort",
+        ),
+        pytest.param(lambda samples, _: samples.reverse(), id="reverse"),
+        pytest.param(lambda samples, _: samples.clear(), id="clear"),
+        pytest.param(lambda samples, _: samples.pop(), id="pop"),
+        pytest.param(lambda samples, value: samples.remove(value), id="remove"),
+        pytest.param(lambda samples, value: samples.append(value), id="append"),
+        pytest.param(lambda samples, value: samples.extend(iter([value])), id="extend"),
+        pytest.param(lambda samples, value: samples.insert(1, value), id="insert"),
+        pytest.param(
+            lambda samples, value: operator.setitem(samples, 0, value), id="setitem"
+        ),
+        pytest.param(
+            lambda samples, value: operator.setitem(samples, slice(0, 1), [value]),
+            id="setitem_slice",
+        ),
+        pytest.param(lambda samples, _: operator.delitem(samples, 1), id="delitem"),
+        pytest.param(
+            lambda samples, _: operator.delitem(samples, slice(0, 2)),
+            id="delitem_slice",
+        ),
+        pytest.param(
+            lambda samples, value: operator.iadd(samples, iter([value])), id="iadd"
+        ),
+        pytest.param(lambda samples, _: operator.imul(samples, 2), id="imul"),
+    ],
+)
+def test_lazy_list_mutation(
+    sample_lists: _SampleLists,
+    operation: Callable[[list[EvalSample], EvalSample], object],
+) -> None:
+    lazy, plain = sample_lists
+    value = plain[1]
+    actual = operation(lazy, value)
+    expected = operation(plain, value)
+    assert actual == expected
+    assert (actual is lazy) == (expected is plain)
+    assert list(lazy) == plain
+
+
+@pytest.mark.parametrize(
+    "operation", [operator.mul, lambda samples, n: n * samples], ids=["mul", "rmul"]
+)
+def test_lazy_list_repeat(
+    sample_lists: _SampleLists,
+    operation: Callable[[list[EvalSample], int], list[EvalSample]],
+) -> None:
+    lazy, plain = sample_lists
+    repeated = operation(lazy, 2)
+    assert type(repeated) is list
+    assert repeated == operation(plain, 2)
+    assert list(lazy) == plain
+
+
+@pytest.mark.parametrize(
+    ("operation", "prefix_length"),
+    [
+        pytest.param(operator.lt, 2, id="lt"),
+        pytest.param(operator.le, 2, id="le"),
+        pytest.param(operator.gt, 2, id="gt"),
+        pytest.param(operator.ge, 2, id="ge"),
+        pytest.param(operator.ne, 3, id="ne"),
+    ],
+)
+def test_lazy_list_comparison(
+    sample_lists: _SampleLists,
+    operation: Callable[[list[EvalSample], list[EvalSample]], bool],
+    prefix_length: int,
+) -> None:
+    lazy, plain = sample_lists
+    other = plain[:prefix_length]
+
+    assert operation(lazy, other) == operation(plain, other)
+
+
+def test_lazy_list_comparison_loads_both_operands(
+    lazy_list_log: EvalLog, sample_lists: _SampleLists
+) -> None:
+    from inspect_ai.log._recorders.eval import LazyList, _LazyLogData
+
+    lazy, plain = sample_lists
+    assert isinstance(lazy, LazyList)
+    lazy_data = lazy._lazy_data
+    other_data = _LazyLogData(lazy_list_log.location)
+    other: LazyList[EvalSample] = LazyList(other_data)
+    other_data.samples_list = other
+
+    assert (lazy >= other) == (plain >= plain.copy())
+    assert lazy_data is not None and lazy_data.loaded
+    assert other_data.loaded
+
+
+@skip_if_trio
+async def test_concurrent_lazy_list_first_reads(tmp_path: Path) -> None:
+    from inspect_ai.log._recorders.eval import LazyList
+
+    task = Task(
+        dataset=[Sample(id=i, input=f"input {i}") for i in (1, 2, 3)],
+        solver=[],
+    )
+    (log,) = await eval_async(
+        task, model="mockllm/model", log_dir=str(tmp_path), log_format="eval"
+    )
+    samples = log.samples
+    assert isinstance(samples, LazyList)
+    assert samples._lazy_data is not None and not samples._lazy_data.loaded
+
+    async def count_samples() -> int:
+        return len(samples)
+
+    assert await tg_collect([count_samples, count_samples]) == [3, 3]
+    assert [sample.id for sample in samples] == [1, 2, 3]
+
+
+@skip_if_trio
+async def test_lazy_list_mutation_during_first_read(
+    sample_lists: _SampleLists,
+) -> None:
+    lazy, plain = sample_lists
+    extra = plain[0].model_copy(update={"id": 4})
+    read_started = anyio.Event()
+    append_finished = anyio.Event()
+
+    async def read_with_overlapping_append(*args: Any, **kwargs: Any) -> EvalLog:
+        if not read_started.is_set():
+            read_started.set()
+            await append_finished.wait()
+        return await read_eval_log_async(*args, **kwargs)
+
+    async def read_length() -> None:
+        len(lazy)
+
+    async def append_sample() -> None:
+        await read_started.wait()
+        try:
+            lazy.append(extra)
+        finally:
+            append_finished.set()
+
+    with patch(
+        "inspect_ai.log._file.read_eval_log_async", read_with_overlapping_append
+    ):
+        await tg_collect([read_length, append_sample])
+
+    assert [sample.id for sample in lazy] == [1, 2, 3, 4]
+
+
 @skip_if_trio
 async def test_lazy_list_defers_loading() -> None:
     """Test that close(header_only=False) returns LazyList and defers loading."""
@@ -1357,7 +1634,8 @@ async def test_lazy_list_defers_loading() -> None:
 
 
 @skip_if_trio
-async def test_lazy_list_with_reductions() -> None:
+@pytest.mark.parametrize("validate", [False, True], ids=["copy", "model_validate"])
+async def test_lazy_list_with_reductions(validate: bool) -> None:
     """Test that reductions are also lazily loaded."""
     from inspect_ai.log._log import (
         EvalConfig,
@@ -1418,10 +1696,14 @@ async def test_lazy_list_with_reductions() -> None:
         assert isinstance(log.samples, LazyList)
         assert isinstance(log.reductions, LazyList)
 
-        # Access samples to trigger load
+        if validate:
+            new_log = EvalLog.model_validate(
+                {"eval": log.eval, "plan": log.plan, "reductions": log.reductions}
+            )
+            assert new_log.reductions == reductions
+        else:
+            assert log.reductions.copy() == reductions
         assert len(log.samples) == 2
-        # Reductions should also be loaded now (shared loader)
-        assert len(log.reductions) == 1
 
 
 @skip_if_trio

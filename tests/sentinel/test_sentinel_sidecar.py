@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from math import inf, nan
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 import anyio
@@ -20,6 +20,7 @@ from test_helpers.service_dispatch import (
     serve_beside_failure_monitor,
 )
 from test_helpers.stand_in_sidecar import WINDOW, StandInSidecar, Turn
+from test_helpers.utils import recorded_kind
 
 from inspect_ai import Task, eval_async
 from inspect_ai import eval as inspect_eval
@@ -3463,6 +3464,64 @@ def test_only_the_agents_calls_name_their_sample() -> None:
 
 
 @solver
+def _bridged_request(kind: str) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        from inspect_ai.agent import AgentState
+        from inspect_ai.agent._bridge.context import (
+            AgentBridgeContext,
+            set_agent_bridge_context,
+        )
+        from inspect_ai.agent._bridge.types import AgentBridge
+        from inspect_ai.agent._bridge.util import bridge_generate
+        from inspect_ai.model import GenerateConfig, model_origin
+
+        async def classifying(*args: Any) -> None:
+            if kind != "helper":
+                set_agent_bridge_context(AgentBridgeContext(cast(Any, kind)))
+            return None
+
+        bridge = AgentBridge(AgentState(messages=state.messages), filter=classifying)
+        request = bridge_generate(
+            bridge,
+            get_model(),
+            state.messages,
+            [],
+            None,
+            GenerateConfig(),
+            requested_model=None,
+        )
+        if kind == "helper":
+            with model_origin("helper"):
+                await request
+        else:
+            await request
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("mode", ["auto", "required"])
+@pytest.mark.parametrize(
+    ("kind", "judged"), [("root", True), ("utility", True), ("helper", False)]
+)
+def test_a_bridged_call_classified_as_utility_is_judged(
+    kind: str, judged: bool, mode: Any
+) -> None:
+    # a required sidecar must also have decided each call it judged
+    stand_in = StandInSidecar(
+        methods={
+            "request_result": _answers(_decided({"outcome": "proceed", "steps": []}))
+        }
+    )
+    task = Task(dataset=[Sample(input="Hi.")], solver=_bridged_request(kind))
+
+    [log] = eval(task, model=_model(stand_in), sentinel_proxy=mode, display="none")
+
+    assert log.status == "success", log.error
+    assert [_context(r) is not None for r in stand_in.model_calls] == [judged]
+
+
+@solver
 def _asks_twice() -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         model = get_model()
@@ -4550,6 +4609,87 @@ def test_a_refusal_the_sidecar_couldnt_judge_fails_the_sample_with_why() -> None
     assert error is not None
     assert "SidecarNotJudgedError" in error.message
     assert "(time_limit)" in error.message
+
+
+@pytest.mark.parametrize(
+    ("sentinel_proxy", "reason", "stands"),
+    [
+        ("auto", "busy", True),
+        ("required", "busy", True),
+        # the mode makes no difference to a call the sidecar couldn't judge
+        ("required", "error", False),
+    ],
+    ids=[
+        "refused as busy, auto",
+        "refused as busy, required",
+        "not judged for an error",
+    ],
+)
+def test_a_busy_sidecars_429_stands_once_inspect_stops_retrying(
+    monkeypatch: pytest.MonkeyPatch,
+    sentinel_proxy: Literal["auto", "required"],
+    reason: str,
+    stands: bool,
+) -> None:
+    # A sidecar that is judging as many calls as it allows refuses the next
+    # with a 429, unjudged, as a provider does at its rate limit. Inspect
+    # retries it as it retries any 429, and once the retries are spent the 429
+    # is the call's error. A 429 the sidecar didn't judge for another reason
+    # still fails the sample as a call the sidecar couldn't judge.
+    stand_in = StandInSidecar(
+        turns=[Turn(status=429)] * 2,
+        methods={
+            "request_result": _answers(
+                *[{"records": "held", "state": "not_judged", "reason": reason}] * 2
+            ),
+            "sample_result": _kept({"Tally:lookups": 3}),
+        },
+    )
+    model = get_model(
+        _MODELS["anthropic"],
+        base_url="http://proxy.test",
+        api_key="test-key",
+        memoize=False,
+        http_client=stand_in.http_client(),
+        # the SDK's own retries wait, so each of Inspect's attempts is one try
+        max_retries=0,
+    )
+    monkeypatch.setattr(model.api, "retry_wait", lambda: wait_none())
+    task = Task(
+        dataset=[Sample(input="Hi.")], solver=generate(), scorer=_reads_monitor_state()
+    )
+
+    [log] = eval(
+        task,
+        model=model,
+        sentinel_proxy=sentinel_proxy,
+        max_retries=1,
+        score_on_error=True,
+        display="none",
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "RateLimitError" in sample.error.traceback
+    assert ("SidecarNotJudgedError" in sample.error.traceback) is not stands
+    if stands:
+        # the error Inspect records for a 429 it stopped retrying, and no other
+        # raised in its place
+        assert sample.error.message.startswith("RetryError")
+    else:
+        assert f"({reason})" in sample.error.message
+    # one retry, as the eval's `max_retries` allows, and none of the sidecar
+    # client's own
+    _, last = [call.headers["x-irid"] for call in stand_in.model_calls]
+    # only the attempt Inspect stopped at is looked up for its judgment, which
+    # waits; the attempt it retried is asked about for its usage alone
+    asked = _registered(stand_in, "request_result")
+    assert [params["id"] for params in asked if "wait" in params] == [last]
+    # scored on the monitor state the sidecar keeps, which wasn't taken for lost
+    assert sample.scores is not None
+    [score] = sample.scores.values()
+    assert score.value == 3
 
 
 def test_an_error_inspect_retries_is_not_looked_up() -> None:
@@ -8542,6 +8682,42 @@ def _sandbox_bridged_turn(
         return state
 
     return solve
+
+
+@pytest.mark.parametrize("kind,origin", [("utility", "utility"), ("root", "agent")])
+def test_a_sandbox_bridged_call_classified_as_utility_is_judged(
+    monkeypatch: pytest.MonkeyPatch, kind: str, origin: str
+) -> None:
+    from inspect_ai.agent._bridge.context import (
+        AgentBridgeContext,
+        set_agent_bridge_context,
+    )
+
+    async def classifying(*args: Any) -> None:
+        set_agent_bridge_context(AgentBridgeContext(cast(Any, kind)))
+        return None
+
+    stand_in = StandInSidecar(
+        methods={
+            "request_result": _answers(_decided({"outcome": "proceed", "steps": []}))
+        }
+    )
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=_sandbox_bridged_turn(monkeypatch, filter=classifying),
+    )
+
+    [log] = eval(
+        task, model=_model(stand_in), sentinel_proxy="required", display="none"
+    )
+
+    assert log.status == "success", log.error
+    assert log.samples is not None
+    [sample] = log.samples
+    assert [recorded_kind(e) for e in sample.events if isinstance(e, ModelEvent)] == [
+        origin
+    ]
+    assert [_context(r) is not None for r in stand_in.model_calls] == [True]
 
 
 def test_a_sandbox_bridged_sample_the_sidecar_never_accepted_is_never_retried_or_scored(
