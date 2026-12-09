@@ -888,9 +888,10 @@ def cost_limit(limit: float | None) -> _CostLimit:
     can take spend past the limit.
 
     A cost limit requires cost data for each model a request is sent to (see
-    `set_model_cost()` and `set_model_info()`), and reported usage in the
-    provider's response. A request without either fails the sample. Calls made
-    while cost is suspended (see `suspend_cost_limit()`) are not metered.
+    `set_model_cost()` and `set_model_info()`), and reported usage in each
+    successful provider response. Missing required cost data or usage fails
+    the sample. Calls made while cost is suspended (see `suspend_cost_limit()`)
+    are not metered.
 
     Args:
       limit: The maximum cost (in dollars) that can be used while the context manager is
