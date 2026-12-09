@@ -472,7 +472,7 @@ class TorchStateTransformerBridge(FakeTransformerBridge):
 
 
 def torch_state() -> dict[str, object]:
-    import torch
+    torch = pytest.importorskip("torch")
 
     return {
         "grad_enabled": torch.is_grad_enabled(),
@@ -483,7 +483,7 @@ def torch_state() -> dict[str, object]:
 
 
 def torch_mode(name: str) -> AbstractContextManager[Any]:
-    import torch
+    torch = pytest.importorskip("torch")
 
     match name:
         case "defaults":
@@ -552,8 +552,8 @@ def test_fake_transformer_lens_does_not_leak() -> None:
 @pytest.mark.anyio
 @skip_if_no_transformer_lens
 async def test_transformer_lens_generate_keeps_caller_torch_modes_real_model() -> None:
-    import torch
-    from transformer_lens import TransformerBridge
+    torch = pytest.importorskip("torch")
+    TransformerBridge = pytest.importorskip("transformer_lens").TransformerBridge
 
     tl_model = TransformerBridge.boot_transformers("gpt2", device="cpu")
     tl_generate_args = {"max_new_tokens": 5, "do_sample": False, "verbose": False}
