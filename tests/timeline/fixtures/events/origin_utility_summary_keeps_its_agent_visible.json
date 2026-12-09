@@ -1,5 +1,5 @@
 {
-  "description": "A child agent span under a different system prompt from its tool-calling parent: a completed tool iteration (two calls with a tool event between them), then a summary recording origin \"utility\". The summary is wrapped as utility, but it was made in the child, so the child still has three model calls and is not classified as a single-turn utility agent: its ordinary calls stay visible.",
+  "description": "A child agent span under a different system prompt from its tool-calling parent: a completed tool iteration (two calls with a tool event between them), then a summary recording origin \"utility\". The child is classified as it would be with the summary recorded as \"agent\": three model calls, so not a single-turn utility agent, and its ordinary calls stay visible. The summary is the child's last model call, which scanners read the child's conversation from, so it is not wrapped.",
   "events": [
     {
       "event": "span_begin",
@@ -306,18 +306,10 @@
           "event_uuids": [
             "c1",
             "tc",
-            "c2"
+            "c2",
+            "c3"
           ],
-          "children": [
-            {
-              "id": "utility-c3",
-              "name": "utility",
-              "utility": true,
-              "event_uuids": [
-                "c3"
-              ]
-            }
-          ]
+          "children": []
         }
       ]
     },

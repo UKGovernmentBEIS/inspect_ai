@@ -593,11 +593,14 @@ def _classify_spans(
     """Run all span classification passes on a root span.
 
     Agent results are extracted first, while every model call is still in its span's content: a result can reach only a call that is then wrapped as utility, such as a summary call just after the sub-agent finished.
+
+    Calls recorded as `"utility"` are wrapped last (`_wrap_origin_utility_events`). Every pass before it gives such a call the rules of one recorded as `"agent"`, so recording that origin changes nothing in the tree but the wrapper around the call.
     """
     _extract_agent_results(root, inputs)
     turns = _continuity(root, inputs) if continuity else None
     _wrap_utility_events(root, inputs, turns)
     _classify_utility_agents(root, inputs)
+    _wrap_origin_utility_events(root)
 
 
 def _unwrap_solver_span(span: EventTreeSpan) -> EventTreeSpan:
@@ -1993,8 +1996,8 @@ def _wrap_utility_events(
     ``inputs.outside``, is utility and never sets the primary prompt. A call
     recorded as ``"agent"`` goes through the rules above, as a call with no
     ``origin`` does, since a bridged agent's warm-ups and helper calls are
-    recorded as ``"agent"``. So does a ``"utility"`` call that uses a
-    tool (``_may_be_turn``).
+    recorded as ``"agent"``. So does a call recorded as ``"utility"``
+    (``_may_be_turn``), which ``_wrap_origin_utility_events`` wraps later.
 
     With `turns` (replay's log driver only: `_continuity`), where calls
     record no ``origin`` and one of a conversation's calls continues another,
@@ -2090,11 +2093,12 @@ def _wrap_utility_events(
 
 
 _UTILITY_WRAPPER_PREFIX = "utility-"
+_ORIGIN_UTILITY_WRAPPER_PREFIX = "utility-origin-"
 _UTILITY_WRAPPER_NAME = "utility"
 
 
 def is_utility_wrapper(span: TimelineSpan) -> bool:
-    """Whether `span` is the span `_wrap_utility_events` made to hold one utility call of the agent span it sits in, rather than an agent span of the log.
+    """Whether `span` is a span the timeline made to hold one utility call of the agent span it sits in, rather than an agent span of the log.
 
     The wrapper's id is made from its call's uuid, and its call was recorded in the agent's span, not in one with the wrapper's id. An agent span of the log that has the wrapper's name and id prefix meets neither.
     """
@@ -2109,19 +2113,92 @@ def is_utility_wrapper(span: TimelineSpan) -> bool:
     event = span.content[0].event
     if event.span_id == span.id:
         return False
-    return event.uuid is None or span.id == f"{_UTILITY_WRAPPER_PREFIX}{event.uuid}"
+    return event.uuid is None or span.id in (
+        f"{_UTILITY_WRAPPER_PREFIX}{event.uuid}",
+        f"{_ORIGIN_UTILITY_WRAPPER_PREFIX}{event.uuid}",
+    )
+
+
+def is_origin_utility_wrapper(span: TimelineSpan) -> bool:
+    """Whether `span` is the wrapper `_wrap_origin_utility_events` made for a call recorded as `"utility"`.
+
+    Without it the call is a direct event of the span holding the wrapper, as it was before bridged requests recorded that origin.
+    """
+    return is_utility_wrapper(span) and span.id.startswith(
+        _ORIGIN_UTILITY_WRAPPER_PREFIX
+    )
 
 
 def _may_be_turn(event: ModelEvent, inputs: _Inputs) -> bool:
     """An agent turn by its recorded origin, or a call that records none and is not in `inputs.outside`.
 
-    A `"utility"` call that uses a tool (`_acts`) may be a turn too: its classification comes from the bridged request, which the sandbox can shape, so it judges such a call as it would an `"agent"` one rather than hiding a call that acts.
+    A call recorded as `"utility"` is judged as one recorded as `"agent"`: before bridged requests recorded that origin it was `"agent"`, and `_wrap_origin_utility_events` wraps it afterwards.
     """
     if event.origin is None:
         return id(event) not in inputs.outside
-    if event.origin == "utility":
-        return _acts(event)
-    return is_agent_turn(event.origin)
+    return event.origin == "utility" or is_agent_turn(event.origin)
+
+
+def _wrap_origin_utility_events(span: TimelineSpan) -> None:
+    """Wrap each call recorded as `"utility"` that used no tool as a synthetic utility span.
+
+    A bridged agent classifies a request as utility (a summary, a title). The classification comes from the request, which the sandbox can shape, so a call that acts (`_acts`) is not hidden by it. Runs after every other pass (`_classify_spans`), on the calls still in their span's content: one that `_wrap_utility_events` wrapped keeps that wrapper.
+
+    A call is not wrapped where it is the last model call here of the span it was recorded in, or the last before a compaction or the end of this span's content (`_last_calls`). Scanners read a span through those calls: depth-limited scans count the spans that hold model calls (Inspect Scout's `llm_scanner(depth=)`, Inspect Sentinel's `as_scanner(depth=)`), and Scout's `llm_scanner` reads a span's conversation from the last call of each compaction region. So they count the same levels and read the same calls as with those calls recorded as `"agent"`.
+
+    Operates recursively on the entire span tree.
+    """
+    original_spans = [
+        item
+        for item in span.content
+        if isinstance(item, TimelineSpan) and not is_utility_wrapper(item)
+    ]
+
+    def wraps(event: Event) -> bool:
+        return (
+            isinstance(event, ModelEvent)
+            and event.origin == "utility"
+            and not _acts(event)
+        )
+
+    last = _last_calls(span)
+    new_content: list[TimelineEvent | TimelineSpan] = []
+    for index, item in enumerate(span.content):
+        if isinstance(item, TimelineEvent) and wraps(item.event) and index not in last:
+            wrapper = TimelineSpan(
+                id=f"{_ORIGIN_UTILITY_WRAPPER_PREFIX}{item.event.uuid or f'{span.id}-{index}'}",
+                name=_UTILITY_WRAPPER_NAME,
+                span_type="agent",
+                content=[item],
+            )
+            wrapper.utility = True
+            new_content.append(wrapper)
+        else:
+            new_content.append(item)
+    span.content = new_content
+    for item in original_spans:
+        _wrap_origin_utility_events(item)
+    for branch in span.branches:
+        _wrap_origin_utility_events(branch)
+
+
+def _last_calls(span: TimelineSpan) -> set[int]:
+    """Indexes in a span's content of its last model calls: of each recorded span, and before each compaction and the end."""
+    of_recorded: dict[str | None, int] = {}
+    last: set[int] = set()
+    open_call: int | None = None
+    for index, item in enumerate(span.content):
+        if not isinstance(item, TimelineEvent):
+            continue
+        if isinstance(item.event, ModelEvent):
+            of_recorded[item.event.span_id] = index
+            open_call = index
+        elif isinstance(item.event, CompactionEvent) and open_call is not None:
+            last.add(open_call)
+            open_call = None
+    if open_call is not None:
+        last.add(open_call)
+    return last | set(of_recorded.values())
 
 
 def _is_warmup_call(event: ModelEvent, inputs: _Inputs) -> bool:
@@ -2142,26 +2219,8 @@ def _is_warmup_call(event: ModelEvent, inputs: _Inputs) -> bool:
 # =============================================================================
 
 
-def _wrapped_utility_call(item: TimelineContentItem) -> ModelEvent | None:
-    """The call recorded as `"utility"` that `_wrap_utility_events` wrapped in `item`, else None.
-
-    Such a call was made in the agent holding the wrapper. The agent's classification counts it as one of the agent's own model calls, so wrapping it changes neither whether the agent is a single turn nor whether it is a pure grouping span.
-    """
-    if isinstance(item, TimelineSpan) and is_utility_wrapper(item):
-        wrapped = item.content[0]
-        if (
-            isinstance(wrapped, TimelineEvent)
-            and isinstance(wrapped.event, ModelEvent)
-            and wrapped.event.origin == "utility"
-        ):
-            return wrapped.event
-    return None
-
-
 def _get_system_prompt(agent: TimelineSpan, inputs: _Inputs) -> str | None:
     """Extract the system prompt from the first ModelEvent in agent's direct content.
-
-    An agent whose only model calls are wrapped `"utility"` calls (`_wrapped_utility_call`) takes the prompt of the first of them.
 
     Args:
         agent: The span node to extract the system prompt from.
@@ -2174,10 +2233,6 @@ def _get_system_prompt(agent: TimelineSpan, inputs: _Inputs) -> str | None:
     for item in agent.content:
         if isinstance(item, TimelineEvent) and isinstance(item.event, ModelEvent):
             return _get_system_prompt_for_event(item.event, inputs)
-    for item in agent.content:
-        wrapped = _wrapped_utility_call(item)
-        if wrapped is not None:
-            return _get_system_prompt_for_event(wrapped, inputs)
     return None  # No ModelEvent found
 
 
@@ -2186,8 +2241,6 @@ def _is_single_turn(agent: TimelineSpan) -> bool:
 
     A single turn is 1 ModelEvent with no ToolEvents.
     A single tool-calling turn is 2 ModelEvents with a ToolEvent between them.
-
-    A call recorded as `"utility"` that `_wrap_utility_events` wrapped counts as a ModelEvent of the agent: it was made there, and wrapping it must not turn the agent's other calls into a single turn.
 
     Args:
         agent: The span node to check.
@@ -2203,8 +2256,6 @@ def _is_single_turn(agent: TimelineSpan) -> bool:
                 direct_events.append("model")
             elif isinstance(item.event, ToolEvent):
                 direct_events.append("tool")
-        elif _wrapped_utility_call(item) is not None:
-            direct_events.append("model")
 
     model_count = direct_events.count("model")
     tool_count = direct_events.count("tool")
@@ -2274,8 +2325,7 @@ def _classify_utility_agents(
     # inherit from the parent, mirroring the prompt inheritance.
     effective_prompt = agent_system_prompt or parent_system_prompt
     has_model_events = any(
-        (isinstance(item, TimelineEvent) and isinstance(item.event, ModelEvent))
-        or _wrapped_utility_call(item) is not None
+        isinstance(item, TimelineEvent) and isinstance(item.event, ModelEvent)
         for item in node.content
     )
     effective_has_loop = (

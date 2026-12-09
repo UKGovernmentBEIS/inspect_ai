@@ -1,5 +1,5 @@
 {
-  "description": "Three levels of agent spans. The outer agent runs a tool-calling loop under prompt P. The middle agent's only model call is a summary under P recording origin \"utility\", which is wrapped as utility. The inner agent makes one call under prompt Q. The middle agent still made a model call, so it is not a pure grouping span: it does not pass the outer agent's tool-calling loop down, and the inner agent is not classified as a utility agent.",
+  "description": "Three levels of agent spans. The outer agent runs a tool-calling loop under prompt P. The middle agent's only model call is a summary under P recording origin \"utility\". The inner agent makes one call under prompt Q. A span whose only model calls are utility requests keeps them, so the middle agent holds its call as it would recorded as \"agent\": it is not a pure grouping span, does not pass the outer agent's tool-calling loop down, and the inner agent is not classified as a utility agent.",
   "events": [
     {
       "event": "span_begin",
@@ -256,16 +256,10 @@
           "id": "middle",
           "name": "middle",
           "utility": false,
-          "event_uuids": [],
+          "event_uuids": [
+            "s1"
+          ],
           "children": [
-            {
-              "id": "utility-s1",
-              "name": "utility",
-              "utility": true,
-              "event_uuids": [
-                "s1"
-              ]
-            },
             {
               "id": "inner",
               "name": "inner",

@@ -10270,7 +10270,9 @@ def test_a_utility_call_recorded_outside_the_agent_stays_with_its_stored_timelin
     # two solver calls recorded outside the agent the timeline makes its
     # root, one recording origin "utility": the timeline wraps that one, and
     # with the stored timeline it stays in the root's conversation with the
-    # solver's ordinary call, where it was before it recorded that origin
+    # solver's ordinary call, where it was before it recorded that origin.
+    # Another solver's only call records "utility": it is the last call of
+    # its span, so it is not wrapped
     import json
 
     from pydantic import TypeAdapter
@@ -10286,6 +10288,22 @@ def test_a_utility_call_recorded_outside_the_agent_stays_with_its_stored_timelin
     raw[begin:begin] = [
         {
             "event": "span_begin",
+            "id": "check",
+            "name": "check",
+            "type": "solver",
+            "parent_id": "solvers",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "uuid": "sb-check",
+        },
+        {**answer, "uuid": "y1", "span_id": "check", "origin": "utility"},
+        {
+            "event": "span_end",
+            "id": "check",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "uuid": "se-check",
+        },
+        {
+            "event": "span_begin",
             "id": "prepare",
             "name": "prepare",
             "type": "solver",
@@ -10293,8 +10311,8 @@ def test_a_utility_call_recorded_outside_the_agent_stays_with_its_stored_timelin
             "timestamp": "2026-01-01T00:00:01Z",
             "uuid": "sb-prepare",
         },
-        {**answer, "uuid": "o1", "span_id": "prepare"},
         {**answer, "uuid": "x1", "span_id": "prepare", "origin": "utility"},
+        {**answer, "uuid": "o1", "span_id": "prepare"},
         {
             "event": "span_end",
             "id": "prepare",
@@ -10305,9 +10323,12 @@ def test_a_utility_call_recorded_outside_the_agent_stays_with_its_stored_timelin
     events = TypeAdapter(list[Event]).validate_python(raw)
     stored = timeline_build(events)
     assert stored.root.id == "bridge"
-    assert {w.id for w in r7_utility_wrappers(stored)} == {"utility-x1", "utility-u2"}
+    assert {w.id for w in r7_utility_wrappers(stored)} == {
+        "utility-origin-x1",
+        "utility-origin-u2",
+    }
     conversations = _timeline_conversations(stored, events)
-    assert {conversations[uuid] for uuid in ("o1", "x1", "m1", "u2", "m3")} == {
+    assert {conversations[uuid] for uuid in ("y1", "o1", "x1", "m1", "u2", "m3")} == {
         "bridge"
     }
 

@@ -16,7 +16,7 @@ the driver's tree as "expected_continuity".
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 from pydantic import TypeAdapter
@@ -325,6 +325,228 @@ def test_an_agent_span_named_like_a_utility_wrapper_is_not_one() -> None:
         return children + [s for child in children for s in spans(child)]
 
     utility = {span.id: span for span in spans(root) if span.utility}
-    assert sorted(utility) == ["utility-helper", "utility-u2"]
-    assert is_utility_wrapper(utility["utility-u2"])
+    assert sorted(utility) == ["utility-helper", "utility-origin-u2"]
+    assert is_utility_wrapper(utility["utility-origin-u2"])
     assert not is_utility_wrapper(utility["utility-helper"])
+
+
+# =============================================================================
+# Recording a call as "utility" changes nothing but the wrapper around it
+# =============================================================================
+
+
+def _model_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    for event in events:
+        if event["event"] == "model":
+            found.append(event)
+        found.extend(_model_events(event.get("events") or []))
+    return found
+
+
+class _Variant(NamedTuple):
+    """The same events with some model calls recorded as "agent" and as "utility"."""
+
+    name: str
+    as_agent: list[dict[str, Any]]
+    as_utility: list[dict[str, Any]]
+
+
+def _origin_variants(fixture_name: str, unrecorded: bool = False) -> list[_Variant]:
+    """A fixture's events with some of its agent calls recorded as "utility", beside the same events with those calls recorded as "agent".
+
+    The variants take every agent call, every agent call that makes no tool call, and each agent call alone. A fixture that records no origin is read with every call recorded as "agent", which `timeline_build` treats alike; with `unrecorded`, only the calls a variant takes record one, as in a log whose other calls predate `origin`.
+    """
+    import copy
+
+    raw: list[dict[str, Any]] = _load_fixture(fixture_name)["events"]
+    without_origin = _without_origin(raw)
+    base = copy.deepcopy(
+        _recorded_as_agent(raw) if without_origin and not unrecorded else raw
+    )
+    for event in _model_events(base):
+        if event.get("origin") == "utility":
+            event["origin"] = "agent"
+    calls = _model_events(base)
+    agent = [
+        index
+        for index, event in enumerate(calls)
+        if event.get("origin", "agent" if without_origin else None) == "agent"
+    ]
+
+    def recorded(indexes: list[int], origin: str) -> list[dict[str, Any]]:
+        events = copy.deepcopy(base)
+        taken = _model_events(events)
+        for index in indexes:
+            taken[index]["origin"] = origin
+        return events
+
+    def variant(name: str, indexes: list[int]) -> _Variant:
+        return _Variant(name, recorded(indexes, "agent"), recorded(indexes, "utility"))
+
+    def calls_tools(event: dict[str, Any]) -> bool:
+        return any(
+            choice["message"].get("tool_calls")
+            for choice in (event.get("output") or {}).get("choices") or []
+        )
+
+    return [
+        variant("every call", agent),
+        variant(
+            "every call without tool calls",
+            [i for i in agent if not calls_tools(calls[i])],
+        ),
+        *(variant(f"call {calls[i].get('uuid', i)}", [i]) for i in agent),
+    ]
+
+
+def _span_facts(span: TimelineSpan) -> dict[str, Any]:
+    return span.model_dump(exclude={"content", "branches"})
+
+
+def _tree(span: TimelineSpan, unwrap: bool) -> Any:
+    """A span's tree, events by uuid; with `unwrap`, each call a wrapper for its "utility" origin holds is in the wrapper's place."""
+    from inspect_ai.event._timeline import is_origin_utility_wrapper
+
+    content: list[Any] = []
+    for item in span.content:
+        if isinstance(item, TimelineEvent):
+            content.append(item.event.uuid)
+        elif unwrap and is_origin_utility_wrapper(item):
+            content.extend(_direct_event_uuids(item))
+        else:
+            content.append(_tree(item, unwrap))
+    return (
+        _span_facts(span),
+        content,
+        [_tree(branch, unwrap) for branch in span.branches],
+    )
+
+
+def _scan_levels(span: TimelineSpan, level: int = 0) -> dict[str, int]:
+    """Each scannable span's level, as Inspect Scout's `llm_scanner(depth=)` and Inspect Sentinel's `as_scanner(depth=)` count them: a span that is not utility and holds a model event of its own counts a level."""
+    from inspect_ai.event import ModelEvent
+
+    levels: dict[str, int] = {}
+    if not span.utility and any(
+        isinstance(item, TimelineEvent) and isinstance(item.event, ModelEvent)
+        for item in span.content
+    ):
+        level += 1
+        levels[span.id] = level
+    for item in span.content:
+        if isinstance(item, TimelineSpan):
+            levels.update(_scan_levels(item, level))
+    for branch in span.branches:
+        levels.update(_scan_levels(branch, 0))
+    return levels
+
+
+def _recorded_spans_holding_calls(span: TimelineSpan) -> dict[str, set[str | None]]:
+    """For each span of the tree, the recorded spans whose model calls it holds as its own events."""
+    from inspect_ai.event import ModelEvent
+
+    held: dict[str, set[str | None]] = {
+        span.id: {
+            item.event.span_id
+            for item in span.content
+            if isinstance(item, TimelineEvent) and isinstance(item.event, ModelEvent)
+        }
+    }
+    for item in span.content:
+        if isinstance(item, TimelineSpan):
+            held.update(_recorded_spans_holding_calls(item))
+    for branch in span.branches:
+        held.update(_recorded_spans_holding_calls(branch))
+    return held
+
+
+def _calls_read(span: TimelineSpan) -> dict[str, list[str | None]]:
+    """For each span of the tree a scan reads, the model calls Inspect Scout takes its conversation from."""
+    messages = pytest.importorskip("inspect_scout._transcript.messages")
+    read: dict[str, list[str | None]] = {}
+    for found in _all_spans(span).values():
+        if not found.utility:
+            conversation = messages.span_conversation(found)
+            read[found.id] = [event.uuid for event in conversation.model_events]
+    return read
+
+
+@pytest.mark.parametrize(
+    "build", ["public", "continuity", "continuity, other calls unrecorded"]
+)
+@pytest.mark.parametrize("fixture_name", _fixture_names())
+def test_recording_calls_as_utility_changes_only_their_wrappers(
+    fixture_name: str, build: str
+) -> None:
+    # a bridged agent classifies its own requests, so the classification must
+    # not reach past the call it is on: every other span and event of the
+    # tree, the levels depth-limited scans count, the calls a scan reads each
+    # span's conversation from, and each call's replay conversation with the
+    # timeline stored are those of the same events recorded as "agent"
+    from inspect_ai._sentinel._replay import _timeline_conversations
+    from inspect_ai.event._timeline import _timeline_build, is_origin_utility_wrapper
+
+    continuity = build != "public"
+    for name, agent, utility in _origin_variants(
+        fixture_name, unrecorded=build.endswith("unrecorded")
+    ):
+        base_events = _events_adapter.validate_python(agent)
+        as_agent = _timeline_build(base_events, continuity=continuity)
+        events = _events_adapter.validate_python(utility)
+        timeline = _timeline_build(events, continuity=continuity)
+        assert _tree(timeline.root, unwrap=True) == _tree(
+            as_agent.root, unwrap=False
+        ), name
+        wrappers = {
+            span_id
+            for span_id, facts in _all_spans(timeline.root).items()
+            if is_origin_utility_wrapper(facts)
+        }
+        levels = _scan_levels(timeline.root)
+        assert levels == _scan_levels(as_agent.root), name
+        held = _recorded_spans_holding_calls(timeline.root)
+        assert {
+            span_id: spans for span_id, spans in held.items() if span_id not in wrappers
+        } == _recorded_spans_holding_calls(as_agent.root), name
+        assert _calls_read(timeline.root) == _calls_read(as_agent.root), name
+        assert _timeline_conversations(timeline, events) == _timeline_conversations(
+            as_agent, base_events
+        ), name
+
+
+def _all_spans(span: TimelineSpan) -> dict[str, TimelineSpan]:
+    spans = {span.id: span}
+    for item in span.content:
+        if isinstance(item, TimelineSpan):
+            spans.update(_all_spans(item))
+    for branch in span.branches:
+        spans.update(_all_spans(branch))
+    return spans
+
+
+def test_recording_calls_as_utility_wraps_them_in_the_fixtures() -> None:
+    # the invariant above is not met by wrapping nothing: across the fixtures,
+    # calls recorded as "utility" are wrapped, and ones that act are not
+    from inspect_ai.event import ModelEvent
+    from inspect_ai.event._timeline import _acts, is_origin_utility_wrapper
+
+    wrapped = unwrapped_acting = 0
+    for fixture_name in _fixture_names():
+        for variant in _origin_variants(fixture_name):
+            events = _events_adapter.validate_python(variant.as_utility)
+            spans = _all_spans(timeline_build(events).root).values()
+            for span in spans:
+                if is_origin_utility_wrapper(span):
+                    wrapped += 1
+                    continue
+                for item in span.content:
+                    if (
+                        isinstance(item, TimelineEvent)
+                        and isinstance(item.event, ModelEvent)
+                        and item.event.origin == "utility"
+                        and _acts(item.event)
+                    ):
+                        unwrapped_acting += 1
+    assert wrapped > 100
+    assert unwrapped_acting > 100
