@@ -130,6 +130,14 @@ async def test_letter_last_occurrence_wins():
         "ANSWER: A/B\nBoth seem plausible.",
         "**ANSWER: A/B**",
         "**ANSWER: A or B**.",
+        "ANSWER: A, B",
+        "ANSWER: A,B",
+        "ANSWER: A and B",
+        "ANSWER: A, or B",
+        "ANSWER: A, B and C",
+        "ANSWER: A/B,",
+        "ANSWER: A / B)",
+        "ANSWER: A/B`",
     ],
 )
 @pytest.mark.anyio
@@ -155,6 +163,12 @@ async def test_letter_hedged_answer_is_not_first_letter(model_output: str):
         "ANSWER: B; A is a distractor",
         "ANSWER: B & a few others",
         "**ANSWER: B / Paris**",
+        "ANSWER: B, because it fits",
+        "ANSWER: B, the capital",
+        "ANSWER: B, I think",
+        "ANSWER: B and that is final",
+        "ANSWER: B,",
+        "ANSWER: B/b",
     ],
 )
 @pytest.mark.anyio

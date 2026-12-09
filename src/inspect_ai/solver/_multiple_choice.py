@@ -148,7 +148,9 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
 
     allowed_options = set(answer_character(i) for i in range(len(state.choices)))
 
-    separated = _separated_choice_labels(lenient_tail)
+    separated = _separated_choice_labels(lenient_tail, matched, allowed_options)
+    if separated is None:
+        return set()
     if separated:
         if not multiple_correct:
             return set()
@@ -186,28 +188,43 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
 
 # Possessive `[ \t]*+` so a long run of spaces is scanned once.
 _SEPARATED_LABEL = re.compile(
-    r"[ \t]*+[/&;+|][ \t]*+([A-Za-z]|\d+)"
-    r"(?=[ \t]*+(?:[/&;+|]|[.!?]?[*_]*[.!?]?[ \t]*(?:\r?\n|$)))"
+    r"[ \t]*+([/&;+|])[ \t]*+([A-Za-z]|\d+)"
+    r"(?=[ \t]*+(?:[/&;+|]|[.!?,)`]?[*_]*[.!?,)`]?[ \t]*(?:\r?\n|$)))"
 )
 
 
-def _separated_choice_labels(tail: str) -> list[str]:
+def _separated_choice_labels(
+    tail: str, matched: str, allowed_options: set[str]
+) -> list[str] | None:
     """Choice labels that follow an extracted answer after `/`, `&`, `;`, `+` or `|`.
 
     The lenient `ANSWER:` regex stops at the first non-word character, so for
     `ANSWER: A/B` it extracts only `A`. Returning the remaining labels lets the
     caller treat the answer as naming several choices instead of only the first.
+
     A label counts only when the answer ends after it (another separator, or
-    optional `.!?` and closing `**` or `__`, then end of line), so explanations
-    such as `B; a reasonable guess` or `B; A is a distractor` are not read as
-    labels.
+    optional `.!?,)` or a backtick and closing `**` or `__`, then end of line),
+    so explanations such as `B; a reasonable guess` or `B; A is a distractor`
+    are not read as labels. Every token must also be one of the allowed
+    choices: in `B / 42` or `C / x` (with four choices) the tail is an
+    explanation and the first letter stands. Repeats of the extracted answer
+    (`B/b`) are dropped.
+
+    Returns `None` for `N/A`, which is not an answer, and an empty list when
+    no other label follows.
     """
     labels: list[str] = []
+    separators: list[str] = []
     pos = 0
     while match := _SEPARATED_LABEL.match(tail, pos):
-        labels.append(match.group(1).upper())
+        separators.append(match.group(1))
+        labels.append(match.group(2).upper())
         pos = match.end()
-    return labels
+    if not labels or not set(labels).issubset(allowed_options):
+        return []
+    if matched == "N" and labels == ["A"] and separators == ["/"]:
+        return None
+    return list(dict.fromkeys(label for label in labels if label != matched))
 
 
 def set_choices_based_on_generated_response(

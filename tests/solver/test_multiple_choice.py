@@ -6,6 +6,7 @@ import pytest
 from test_helpers.utils import simple_task_state
 
 from inspect_ai import Task, eval
+from inspect_ai._util.answer import answer_character
 from inspect_ai.dataset._dataset import MemoryDataset, Sample
 from inspect_ai.model import ChatMessageAssistant, ChatMessageUser, ModelOutput
 from inspect_ai.model._model import get_model
@@ -679,8 +680,9 @@ async def test_answer_with_trailing_text(
         "ANSWER: A/B\r\n",
         "**ANSWER: A/B**",
         "**ANSWER: A & B**.",
-        # D is not a choice here, but the model still named two answers
-        "ANSWER: A & D",
+        "ANSWER: A/B,",
+        "ANSWER: A / B)",
+        "ANSWER: A/B`",
     ],
 )
 @pytest.mark.anyio
@@ -734,6 +736,17 @@ async def test_multiple_correct_reads_every_separated_choice(
         "ANSWER: B; A is a distractor",
         "ANSWER: B / A and C are wrong",
         "**ANSWER: B / Paris**",
+        # a token that is not one of the choices is text, not a second answer
+        "ANSWER: B / 42",
+        "ANSWER: B | 42",
+        "ANSWER: B; 3",
+        "ANSWER: B / x",
+        "ANSWER: B / z.",
+        "ANSWER: B | T",
+        "ANSWER: B; I",
+        "ANSWER: B & D",
+        # the same choice twice is one answer
+        "ANSWER: B/b",
     ],
 )
 @pytest.mark.parametrize("multiple_correct", [False, True])
@@ -749,6 +762,39 @@ async def test_separator_followed_by_explanation_keeps_answer(
     )
     new_state = await solver(state=state, generate=generate)
     assert choices_marked_correct(new_state.choices) == {"choice 2"}
+
+
+@pytest.mark.parametrize(
+    ("answer", "multiple_correct", "expected"),
+    [
+        # numeric labels start at the 27th choice; 42 and 10 are not choices
+        ("ANSWER: B / 42", False, {"B"}),
+        ("ANSWER: B / 42", True, {"B"}),
+        ("ANSWER: A / 10", False, {"A"}),
+        ("ANSWER: A / 10", True, {"A"}),
+        # 1 is the 27th choice
+        ("ANSWER: B / 1", False, set()),
+        ("ANSWER: B / 1", True, {"B", "1"}),
+        # N/A is not an answer, not N and A
+        ("ANSWER: N/A", False, set()),
+        ("ANSWER: N/A", True, set()),
+        ("ANSWER: n / a", True, set()),
+    ],
+)
+@pytest.mark.anyio
+async def test_separated_labels_with_many_choices(
+    answer: str, multiple_correct: bool, expected: set[str]
+):
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice(multiple_correct=multiple_correct)
+    choices = [f"choice {i}" for i in range(30)]
+    state = simple_task_state(
+        choices=choices,
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    marked = {answer_character(i) for i, c in enumerate(new_state.choices) if c.correct}
+    assert marked == expected
 
 
 def choices_marked_correct(choices: Choices) -> set[str]:
