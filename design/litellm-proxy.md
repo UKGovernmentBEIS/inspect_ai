@@ -360,6 +360,16 @@ finish reason to `stop` and never reads `finishMessage` (the attempted call).
 | Candidate without content, not streamed | **no choices** | `stop` with `native_finish_reason` |
 | Streamed, either way | `stop`, reasoning deltas, nothing else | same (chunks carry no `native_finish_reason`) |
 
+From 1.112 a non-streamed `MALFORMED_FUNCTION_CALL` candidate with no text and
+no tool call is an error instead: LiteLLM resends the request up to its
+`num_retries` (3 upstream requests by default) and then answers 500 "Gemini
+finished with MALFORMED_FUNCTION_CALL and returned no output", with no usage.
+The provider treats that 500 as the malformed turn and records it as the model
+call's error. The OpenAI client resends a 500 twice before the provider sees
+it, so with default settings a turn that exhausts the provider's 3 attempts is
+27 upstream requests. Streams are unchanged (probed 2026-12-08 on 1.110,
+1.112, 1.113 and `main-latest`; 1.110 still returns the turn).
+
 Usage shows what happened: `completion_tokens == reasoning_tokens`,
 `text_tokens: 0`. The provider therefore recognizes the turn by its shape
 (and by `native_finish_reason` when present) and runs the native provider's
@@ -900,14 +910,21 @@ The messages name what was rejected:
 - the parameter: `<provider> does not support parameters:
   ['reasoning_effort']` (chat), `<model> doesn't support \`reasoning.effort\``
   (Responses);
-- a value: `reasoning_effort=xhigh is not supported` (OpenAI, Azure),
+- a value: `reasoning_effort=xhigh is not supported` (OpenAI, Azure; from
+  1.110 `reasoning.effort=none is not supported` on Responses),
   ``Invalid `reasoning_effort`: 'max'`` (Gemini), `effort='xhigh' is not
-  supported` (Anthropic), and from OpenAI `Unsupported value:
-  'reasoning_effort' does not support 'max'` (chat) or `Unsupported value:
-  'max' is not supported with the 'gpt-5' model` with `param:
-  reasoning.effort` (Responses).
+  supported` (Anthropic), `does not support reasoning_effort=none`
+  (Anthropic and Bedrock; from 1.114 for a Claude model that always thinks),
+  and from OpenAI
+  `Unsupported value: 'reasoning_effort' does not support 'max'` (chat) or
+  `Unsupported value: 'max' is not supported with the 'gpt-5' model` with
+  `param: reasoning.effort` (Responses).
 
-A value rejection counts only when it names the value sent.
+A value rejection counts only when it names the value sent. OpenAI's
+Responses message does not name the parameter. LiteLLM up to 1.110 passes
+OpenAI's error JSON through in the message, and from 1.112 it sends the
+message alone and puts the parameter in the proxy error's own `param`. The
+provider reads both.
 
 **Handling** (`LiteLLMProxyAPI.generate`). On a rejection the provider records
 it for the model (per provider instance), picks the next value, and retries:

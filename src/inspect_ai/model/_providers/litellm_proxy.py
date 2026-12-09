@@ -11,6 +11,7 @@ from openai import (
     APIResponseValidationError,
     APIStatusError,
     BadRequestError,
+    InternalServerError,
     PermissionDeniedError,
 )
 from openai.types.chat import (
@@ -24,7 +25,7 @@ from typing_extensions import override
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.redact import is_redacted_url, redact_url, redacted_names
-from inspect_ai.log._samples import sample_active
+from inspect_ai.log._samples import active_model_event_call, sample_active
 from inspect_ai.tool import ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.tool._tool_info import INTERNAL_TOOL_TYPE
 from inspect_ai.tool._tools._computer._computer import is_computer_tool_info
@@ -33,7 +34,7 @@ from inspect_ai.util._limit import usage_reported
 from .._chat_message import ChatMessage
 from .._generate_config import GenerateConfig
 from .._model import same_model
-from .._model_call import ModelCall
+from .._model_call import ModelCall, as_error_response
 from .._model_data.model_data import ModelInfo
 from .._model_info import (
     MODEL_INFO_LOOKUP_API_KEY,
@@ -92,6 +93,7 @@ from ._litellm_proxy_errors import (
 )
 from ._litellm_proxy_gemini import (
     malformed_function_call,
+    malformed_function_call_reported,
     malformed_function_retry,
     with_json_tool_results_wrapped,
     with_malformed_function_apology,
@@ -926,7 +928,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         tool_calling_attempts = 0
         discarded_usage: ModelUsage | None = None
         discarded_output = False
-        # the first attempt is the request built from the input
+        # the prompt of the first attempt that reports usage
         input_context_tokens: int | None = None
         # ends: each rejection is recorded, so the next attempt sends a value
         # not yet rejected, no effort, or no thinking; malformed function
@@ -940,15 +942,31 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                 update["extra_body"] = (config.extra_body or {}) | {
                     "thinking": thinking
                 }
-            result = await super().generate(
-                input, tools, tool_choice, config.model_copy(update=update)
-            )
+            try:
+                result = await super().generate(
+                    input, tools, tool_choice, config.model_copy(update=update)
+                )
+            except InternalServerError as ex:
+                if not gemini_tools or not malformed_function_call_reported(
+                    _error_message(ex)
+                ):
+                    raise
+                # an output with no choice is a malformed function call; the
+                # model generated this one, so the call is not a rejection
+                result = ModelOutput(model=self.service_model_name())
+                discarded_output = True
+                failed_call = active_model_event_call()
+                if failed_call is not None:
+                    failed_call.set_error(as_error_response(ex.body))
+                    result = (result, failed_call)
             output = result[0] if isinstance(result, tuple) else result
-            message = (
-                _error_message(output) if isinstance(output, BadRequestError) else None
+            message, param = (
+                (_error_message(output), output.param)
+                if isinstance(output, BadRequestError)
+                else (None, None)
             )
             rejection = (
-                rejected_effort(message, effort)
+                rejected_effort(message, effort, param)
                 if effort is not None and message is not None
                 else None
             )
@@ -991,7 +1009,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                     )
                     if malformed is not None:
                         tool_calling_attempts += 1
-                        if tool_calling_attempts == 1:
+                        if input_context_tokens is None:
                             input_context_tokens = usage_input_tokens(output.usage)
                         if tool_calling_attempts < MAX_TOOL_CALLING_ATTEMPTS:
                             # the retry regenerates the turn, so streamed output
