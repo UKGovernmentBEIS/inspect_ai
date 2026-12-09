@@ -347,6 +347,18 @@ KEY_NOT_FOUND = (
 )
 """LiteLLM's /key/info answer for the master key (no key record)."""
 
+UNEXPLAINED_500 = (
+    500,
+    {
+        "error": {
+            "message": "Internal server error from /key/info. Details are in "
+            "the proxy server logs.",
+            "type": "internal_error",
+        }
+    },
+)
+"""LiteLLM's /key/info answer (1.109 and later) for a failure it doesn't explain, including the master key on a proxy without a database."""
+
 
 @dataclass
 class ModelInfoStub:
@@ -360,6 +372,8 @@ class ModelInfoStub:
     """Status and body for /key/info."""
     team_info: tuple[int, Any] = KEY_NOT_FOUND
     """Status and body for /team/info."""
+    readiness: tuple[int, Any] | None = (200, {"status": "healthy", "db": "connected"})
+    """Status and body for /health/readiness (bytes are sent as they are; `None` closes the connection)."""
 
     def model_info_requests(self) -> list[dict[str, str]]:
         return [r for r in self.requests if r["path"].endswith("/model/info")]
@@ -377,9 +391,18 @@ def model_info_stub(clear_model_info_cache: None) -> Iterator[ModelInfoStub]:
                 stub.release.wait()
                 return
             status, body = stub.status, stub.body
-            if "/key/info" in self.path or "/team/info" in self.path:
-                reply = stub.key_info if "/key/info" in self.path else stub.team_info
-                status, body = reply[0], json.dumps(reply[1]).encode()
+            replies = {
+                "/key/info": stub.key_info,
+                "/team/info": stub.team_info,
+                "/health/readiness": stub.readiness,
+            }
+            for path, reply in replies.items():
+                if path in self.path:
+                    if reply is None:
+                        return
+                    status, body = reply
+                    if not isinstance(body, bytes):
+                        body = json.dumps(body).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -640,6 +663,43 @@ def test_no_aliases_is_not_an_error(
 
 
 @skip_if_no_openai_package
+def test_unexplained_key_info_500_without_a_database_is_no_aliases(
+    model_info_stub: ModelInfoStub,
+) -> None:
+    model_info_stub.key_info = UNEXPLAINED_500
+    model_info_stub.readiness = (200, {"status": "healthy", "db": "Not connected"})
+    with pytest.raises(PrerequisiteError) as ex:
+        _key_alias_provider(model_info_stub, "unlisted")
+    assert "not an alias of the API key or its team" in str(ex.value)
+    assert "could not be read" not in str(ex.value)
+    paths = [r["path"] for r in model_info_stub.requests]
+    assert paths == ["/v1/model/info", "/key/info", "/health/readiness"]
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "readiness",
+    [
+        # a gateway that doesn't serve it
+        (404, {"detail": "Not Found"}),
+        (200, b"<html></html>"),
+        (200, ["ok"]),
+        # no answer
+        None,
+    ],
+)
+def test_unexplained_key_info_500_is_reported_when_readiness_says_nothing(
+    model_info_stub: ModelInfoStub, readiness: tuple[int, Any] | None
+) -> None:
+    model_info_stub.key_info = UNEXPLAINED_500
+    model_info_stub.readiness = readiness
+    with pytest.raises(PrerequisiteError) as ex:
+        _key_alias_provider(model_info_stub, "unlisted")
+    assert "could not be read" in str(ex.value)
+    assert "HTTP 500: Internal server error" in str(ex.value)
+
+
+@skip_if_no_openai_package
 @pytest.mark.parametrize(
     "key_info,team_info,cause",
     [
@@ -653,6 +713,11 @@ def test_no_aliases_is_not_an_error(
         ),
         # a 404 that isn't LiteLLM's "no key record" (e.g. from a gateway)
         ((404, {"detail": "Not Found"}), KEY_NOT_FOUND, "HTTP 404"),
+        # a proxy that has a database and fails
+        (UNEXPLAINED_500, KEY_NOT_FOUND, "HTTP 500: Internal server error"),
+        # a 500 that isn't LiteLLM's (e.g. from a gateway)
+        ((500, {"detail": "Bad Gateway"}), KEY_NOT_FOUND, "HTTP 500"),
+        ((403, UNEXPLAINED_500[1]), KEY_NOT_FOUND, "HTTP 403"),
     ],
 )
 def test_alias_read_failure_reported(
@@ -677,6 +742,9 @@ def test_alias_read_failure_reported(
     [warning] = warnings
     assert "Could not read the key and team model aliases" in warning
     assert cause in warning
+    # only LiteLLM's unexplained 500 leaves the cause open
+    asked = any("/health/readiness" in r["path"] for r in model_info_stub.requests)
+    assert asked == (key_info == UNEXPLAINED_500)
 
 
 @skip_if_no_openai_package
@@ -3538,6 +3606,7 @@ def _alias_provider(alias: str, **model_args: Any) -> LiteLLMProxyAPI:
         (GenerateConfig(reasoning_effort="minimal"), 36096),
         (GenerateConfig(reasoning_effort="low"), 36096),
         (GenerateConfig(reasoning_effort="high"), 48000),
+        # a name that is no known release stops at 64k
         (GenerateConfig(reasoning_effort="xhigh"), 64000),
         (GenerateConfig(reasoning_effort="max"), 64000),
         # not sent through the proxy, so no room is made for it
@@ -3546,6 +3615,37 @@ def _alias_provider(alias: str, **model_args: Any) -> LiteLLMProxyAPI:
 )
 def test_claude_max_tokens(config: GenerateConfig, max_tokens: int) -> None:
     assert _alias_provider("claude-metis").max_tokens_for_config(config) == max_tokens
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "alias,effort,max_tokens",
+    [
+        # never above the release's output limit
+        ("claude-opus-4-1", "low", 32000),
+        ("claude-opus-4-1", "max", 32000),
+        ("claude-haiku-4-5", "max", 64000),
+        # Claude 3 and 3.5 default to 4,096, as on the native provider
+        ("claude-3-5-sonnet-20241022", None, 4096),
+        ("claude-3-5-sonnet-20241022", "high", 4096),
+        # the output limit when the request runs at xhigh or max
+        ("claude-opus-4-8", "max", 128000),
+        ("claude-sonnet-5", "xhigh", 128000),
+        ("claude-opus-4-8", "high", 48000),
+        # Sonnet 4.6 runs xhigh as high
+        ("claude-sonnet-4-6", "xhigh", 48000),
+        ("claude-sonnet-4-6", "max", 128000),
+        # an unlisted Claude 5 line is still Claude 5
+        ("claude-saga-5", "max", 128000),
+        # names that say nothing of the release, or an unlisted 4.x
+        ("claude-prod", "max", 64000),
+        ("claude-opus-4-latest", "max", 64000),
+        ("claude-prod", "high", 48000),
+    ],
+)
+def test_claude_max_tokens_by_release(alias: str, effort: Any, max_tokens: int) -> None:
+    config = GenerateConfig(reasoning_effort=effort)
+    assert _alias_provider(alias).max_tokens_for_config(config) == max_tokens
 
 
 @skip_if_no_openai_package
@@ -3629,6 +3729,52 @@ def test_claude_max_tokens_capped_by_output_limit() -> None:
 
 
 @skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "rows,max_tokens",
+    [
+        # the proxy's limit for the deployment, though the release allows more
+        ([("anthropic/claude-opus-4-8", 64000)], 64000),
+        ([("bedrock/converse/us.anthropic.claude-sonnet-4-6", 64000)], 64000),
+        # the lowest, since the router can send a request to any deployment
+        (
+            [
+                ("anthropic/claude-opus-4-8", 128000),
+                ("anthropic/claude-opus-4-8", 64000),
+            ],
+            64000,
+        ),
+        ([("anthropic/claude-opus-4-8", 128000)], 128000),
+        ([("anthropic/claude-opus-4-8", None)], 128000),
+    ],
+)
+def test_claude_max_tokens_capped_by_proxy_output_limit(
+    model_info_stub: ModelInfoStub, rows: list[tuple[str, int | None]], max_tokens: int
+) -> None:
+    model_info_stub.body = json.dumps(
+        {
+            "data": [
+                _row("claude", model, max_input_tokens=200000)
+                | (
+                    {
+                        "model_info": {
+                            "max_input_tokens": 200000,
+                            "max_output_tokens": limit,
+                        }
+                    }
+                    if limit
+                    else {}
+                )
+                for model, limit in rows
+            ]
+        }
+    ).encode()
+    api = _stub_provider(model_info_stub, memoize=False)
+    assert (
+        api.max_tokens_for_config(GenerateConfig(reasoning_effort="max")) == max_tokens
+    )
+
+
+@skip_if_no_openai_package
 def test_max_tokens_default_only_for_claude() -> None:
     assert _alias_provider("gpt-5").max_tokens_for_config(GenerateConfig()) is None
 
@@ -3654,8 +3800,6 @@ def test_max_tokens_default_only_for_claude() -> None:
         ("claude-3-7-sonnet-20250219", False),
         ("claude-3-5-haiku-20241022", False),
         ("claude-3-opus-20240229", False),
-        ("claude-2.1", False),
-        ("claude-instant-1.2", False),
         # dotted versions (e.g. OpenRouter) and version-first names
         ("claude-3.5-sonnet", False),
         ("claude-3.7-sonnet", False),
@@ -3664,8 +3808,19 @@ def test_max_tokens_default_only_for_claude() -> None:
         ("claude-4-sonnet", False),
         ("claude-4-opus", False),
         ("claude-4.5-sonnet", False),
-        ("claude-v2", False),
-        ("claude-sonnet-4-latest", False),
+        ("claude-sonnet-4:beta", False),
+        # a deployment label after the version, and a Claude 3 alias with no line
+        ("claude-sonnet-4-prod", False),
+        ("claude-opus-4-thinking", False),
+        ("claude-3-7", False),
+        # `latest` on a Claude 4 name is the newest 4.x of that line
+        ("claude-sonnet-4-latest", True),
+        ("claude-sonnet-4@latest", True),
+        ("claude-haiku-4-latest", False),
+        # retired models, read as unknown releases like any other unlisted name
+        ("claude-2.1", True),
+        ("claude-instant-1.2", True),
+        ("claude-v2", True),
         ("claude-sonnet-4.6", True),
         ("claude-opus-4.7", True),
         ("claude-opus-5.5", True),

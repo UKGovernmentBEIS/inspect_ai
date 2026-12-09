@@ -85,6 +85,7 @@ from inspect_ai.log import EvalConfig, EvalLog, EvalLogInfo, IncompleteAction
 from inspect_ai.log._file import read_eval_log_async
 from inspect_ai.log._recorders import create_recorder_for_format
 from inspect_ai.log._recorders.buffer import cleanup_sample_buffers
+from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model import (
     GenerateConfig,
     GenerateConfigArgs,
@@ -205,6 +206,7 @@ def eval(
     task_retry_attempts: int | None = None,
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    tamper_evident_store: str | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model.
@@ -328,8 +330,12 @@ def eval(
             to run in parallel.
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-            even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+            (retained unless `False`; when `False`, inline bytes are replaced with
+            a placeholder). Controls retention only, not media fetching: media
+            referenced by path or URL in fixed task input is materialized for
+            the model (and logged as bytes unless `False`), while unresolved
+            references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -352,6 +358,7 @@ def eval(
             A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting.
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
         **kwargs: Model generation options.
 
     Returns:
@@ -387,6 +394,7 @@ def eval(
                 review=review,
                 sentinel=sentinel,
                 sentinel_proxy=sentinel_proxy,
+                tamper_evident_store=tamper_evident_store,
                 notification=notification,
                 log_level=log_level,
                 log_level_transcript=log_level_transcript,
@@ -515,6 +523,7 @@ async def eval_async(
     task_retry_attempts: int | None = None,
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    tamper_evident_store: str | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model (async).
@@ -614,7 +623,7 @@ async def eval_async(
         max_sandboxes: Maximum number of sandboxes (per-provider) to run in parallel.
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images, even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file (retained unless `False`; when `False`, inline bytes are replaced with a placeholder). Controls retention only, not media fetching: media referenced by path or URL in fixed task input is materialized for the model (and logged as bytes unless `False`), while unresolved references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -633,6 +642,7 @@ async def eval_async(
             A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting.
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
         **kwargs: Model generation options.
 
     Returns:
@@ -681,6 +691,7 @@ async def eval_async(
                 review=review,
                 sentinel=sentinel,
                 sentinel_proxy=sentinel_proxy,
+                tamper_evident_store=tamper_evident_store,
                 notification=notification,
                 log_level=log_level,
                 log_level_transcript=log_level_transcript,
@@ -766,6 +777,7 @@ async def _eval_async_inner(
     review: str | list[ReviewPolicy] | ReviewPolicyConfig | None = None,
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    tamper_evident_store: str | None = None,
     notification: bool | str | None = None,
     log_level: str | None = None,
     log_level_transcript: str | None = None,
@@ -971,6 +983,15 @@ async def _eval_async_inner(
         if log_shared and log_format == JSON_LOG_FORMAT:
             raise PrerequisiteError(
                 "ERROR: --log-shared is not compatible with the json log format."
+            )
+
+        if tamper_evident_store is not None:
+            check_supported(
+                log_format=log_format or DEFAULT_LOG_FORMAT,
+                log_samples=log_samples,
+                log_realtime=log_realtime,
+                sentinel=eval_sentinel,
+                sentinel_proxy=sentinel_proxy,
             )
 
         # resolve solver
@@ -1183,6 +1204,7 @@ async def _eval_async_inner(
                         review=review,
                         sentinel=eval_sentinel,
                         sentinel_proxy=sentinel_proxy,
+                        tamper_evident_store=tamper_evident_store,
                         solver=solver,
                         scanner=scanner,
                         scan_id=scan_id,
@@ -1383,6 +1405,7 @@ def eval_retry(
     extra_headers: dict[str, str] | None = None,
     model_args: dict[str, Any] | str = dict(),
     model_roles: ModelRoles | None = None,
+    tamper_evident_store: str | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1394,7 +1417,9 @@ def eval_retry(
         log_dir: Output path for logging results
             (defaults to file log in ./logs directory).
         log_format: Format for writing log files (defaults
-            to "eval", the native high-performance format).
+            to the format of the log being retried, inferred from its `.eval`/`.json`
+            extension -- or the first such log when retrying multiple logs --
+            otherwise "eval", the native high-performance format).
         max_samples: Maximum number of samples to run in parallel within each task
             (default is max_connections)
         max_tasks: Maximum number of tasks to run in parallel
@@ -1428,8 +1453,13 @@ def eval_retry(
             so they can be debugged (defaults to False).
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-            even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+            (defaults to the setting of the log being retried, or retained
+            unless `False`; when `False`, inline bytes are replaced with a
+            placeholder). Controls retention only, not media fetching: media
+            referenced by path or URL in fixed task input is materialized for
+            the model (and logged as bytes unless `False`), while unresolved
+            references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -1506,6 +1536,7 @@ def eval_retry(
         model_roles: Models whose headers and args give the values the log has
             redacted in the role of the same name. Nothing else about a role
             is changed. Not supported for a role with more than one model.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
 
     Returns:
         List of EvalLog (one for each task)
@@ -1557,6 +1588,7 @@ def eval_retry(
             incomplete_max=incomplete_max,
             model_cost_config=model_cost_config,
             sentinel_proxy=sentinel_proxy,
+            tamper_evident_store=tamper_evident_store,
             extra_headers=extra_headers,
             model_args=model_args,
             model_roles=model_roles,
@@ -1719,6 +1751,7 @@ async def eval_retry_async(
     extra_headers: dict[str, str] | None = None,
     model_args: dict[str, Any] | str = dict(),
     model_roles: ModelRoles | None = None,
+    tamper_evident_store: str | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1728,7 +1761,7 @@ async def eval_retry_async(
           "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         log_level_transcript: Level for logging to the log file (defaults to "info")
         log_dir: Output path for logging results (defaults to file log in ./logs directory).
-        log_format: Format for writing log files (defaults to "eval", the native high-performance format).
+        log_format: Format for writing log files (defaults to the format of the log being retried, inferred from its `.eval`/`.json` extension -- or the first such log when retrying multiple logs -- otherwise "eval", the native high-performance format).
         max_samples: Maximum number of samples to run in parallel within each task
            (default is max_connections)
         max_tasks: Maximum number of tasks to run in parallel (default is 1).
@@ -1757,8 +1790,13 @@ async def eval_retry_async(
            so they can be debugged (defaults to False).
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-           even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+           (defaults to the setting of the log being retried, or retained
+           unless `False`; when `False`, inline bytes are replaced with a
+           placeholder). Controls retention only, not media fetching: media
+           referenced by path or URL in fixed task input is materialized for
+           the model (and logged as bytes unless `False`), while unresolved
+           references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -1817,6 +1855,7 @@ async def eval_retry_async(
         model_roles: Models whose headers and args give the values the log has
             redacted in the role of the same name. Nothing else about a role
             is changed. Not supported for a role with more than one model.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
 
     Returns:
         List of EvalLog (one for each task)
@@ -2143,6 +2182,7 @@ async def eval_retry_async(
                 review=review,
                 sentinel=sentinel,
                 sentinel_proxy=retry_sentinel_proxy,
+                tamper_evident_store=tamper_evident_store,
                 notification=notification,
                 log_level=log_level,
                 log_level_transcript=log_level_transcript,

@@ -84,8 +84,12 @@ class BedrockFamily:
     cache_tools: bool = False
     """Whether a `cachePoint` can follow the tool definitions."""
 
-    reasoning_as_text: bool = False
-    """Whether earlier reasoning is sent back as `<think>` text."""
+    unsigned_reasoning_as_text: bool = False
+    """Whether the family signs its reasoning and rejects a block it did not sign.
+
+    Earlier reasoning with no signature of the family's goes back as `<think>`
+    text.
+    """
 
     response_schema: Literal["output_config", "text_format"] | None = None
     """Where a response schema goes.
@@ -117,8 +121,9 @@ UNRECOGNIZED = BedrockFamily(_NO_EFFORT_SETTING)
 """A family the provider knows nothing about: every setting at its default."""
 
 # GPT-OSS reasons, and Bedrock's own default of 4,096 tokens stops it before
-# it answers. Both models accept 128,000.
-GPT_OSS = BedrockFamily(EffortField(), max_tokens=64_000)
+# it answers. The models accept 128,000 or more. Converse rejects
+# `stopSequences` for all of them, the safeguard models included.
+GPT_OSS = BedrockFamily(EffortField(), max_tokens=64_000, stop_seqs=False)
 # GPT reasons by default. With no limit sent, as on the `openai` provider,
 # Bedrock lets it run to its maximum. A 30,000-token response took about 220s
 # in testing, so the 128,000-token maximum would take about 940s.
@@ -139,7 +144,7 @@ CLAUDE = BedrockFamily(
     long_read_timeout=3600,
     prompt_cache=True,
     cache_tools=True,
-    reasoning_as_text=True,
+    unsigned_reasoning_as_text=True,
     response_schema="output_config",
 )
 CLAUDE_WITHOUT_PROMPT_CACHE = replace(CLAUDE, prompt_cache=False)

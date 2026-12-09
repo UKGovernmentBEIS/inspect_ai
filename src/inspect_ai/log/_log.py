@@ -10,6 +10,7 @@ from pydantic import (
     PrivateAttr,
     ValidationInfo,
     field_serializer,
+    field_validator,
     model_validator,
 )
 from shortuuid import uuid
@@ -234,7 +235,7 @@ class EvalConfig(BaseModel):
     """Log events in realtime (enables live viewing of samples in inspect view)."""
 
     log_images: bool | None = Field(default=None)
-    """Log base64 encoded versions of images."""
+    """Retain inline image and other media bytes in the log file."""
 
     log_model_api: bool | None = Field(default=None)
     """Log raw model api requests and responses.
@@ -1486,6 +1487,18 @@ class EvalLog(BaseModel):
                     del sample.scores[SCORER_PLACEHOLDER]
 
         return self
+
+    @field_validator("samples", "reductions", mode="before")
+    @classmethod
+    def _validate_lazy_list(cls, value: object) -> object:
+        """Materialize lazy lists before Pydantic reads their list storage."""
+        if value is None:
+            return value
+        from ._recorders.eval import LazyList
+
+        if isinstance(value, LazyList):
+            value._ensure_loaded()
+        return value
 
     @field_serializer("samples")
     @classmethod

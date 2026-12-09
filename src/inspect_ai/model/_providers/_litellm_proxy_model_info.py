@@ -12,8 +12,8 @@ The fetch is synchronous because provider construction is. Models are
 usually constructed before an eval starts; constructing the first one for a
 proxy during an eval (e.g. a grader created in a scorer) blocks the event
 loop until the proxy answers, once per (base URL, API key). That is up to
-three requests (`/model/info`, `/key/info`, `/team/info`), each of which can
-take up to `MODEL_INFO_TIMEOUT`.
+four requests (`/model/info`, `/key/info`, `/team/info` and
+`/health/readiness`), each of which can take up to `MODEL_INFO_TIMEOUT`.
 
 Key and team aliases (`proxy_aliases()`) are not in the listing. They are
 read from `/key/info` and `/team/info`, fetched and cached the same way.
@@ -124,7 +124,9 @@ def proxy_aliases(
     at the proxy root (`/key/info`, not `/v1/key/info`).
 
     A proxy without a database has no virtual keys, and the master key has no
-    key record, so both have no aliases. Other failures don't raise (the
+    key record, so both have no aliases. A proxy that started without
+    reaching its configured database answers like one without a database, so
+    it is read as having no aliases too. Other failures don't raise (the
     `/model/info` fetch is the one that fails construction); they are
     reported in `error`.
     """
@@ -138,7 +140,7 @@ def proxy_aliases(
 
 def _fetch_aliases(root: str, api_key: str, headers: dict[str, str]) -> ProxyAliases:
     request_headers = {"Authorization": f"Bearer {api_key}"} | headers
-    key_info = _get_json(f"{root}/key/info", request_headers)
+    key_info = _get_json(root, "/key/info", request_headers)
     if isinstance(key_info, _NoAliases):
         return ProxyAliases({}, {}, None)
     if isinstance(key_info, str):
@@ -150,7 +152,7 @@ def _fetch_aliases(root: str, api_key: str, headers: dict[str, str]) -> ProxyAli
     if not isinstance(team_id, str) or not team_id:
         return ProxyAliases(aliases, {}, None)
     team_info = _get_json(
-        f"{root}/team/info", request_headers, params={"team_id": team_id}
+        root, "/team/info", request_headers, params={"team_id": team_id}
     )
     if isinstance(team_info, _NoAliases):
         return ProxyAliases(aliases, {}, None)
@@ -169,9 +171,13 @@ class _NoAliases(NamedTuple):
 
 
 def _get_json(
-    url: str, headers: dict[str, str], params: dict[str, str] | None = None
+    root: str,
+    path: str,
+    headers: dict[str, str],
+    params: dict[str, str] | None = None,
 ) -> dict[str, Any] | _NoAliases | str:
     """The response body, `_NoAliases`, or a description of the failure."""
+    url = f"{root}{path}"
     shown = redact_url(url)
     try:
         response = httpx.get(
@@ -185,11 +191,18 @@ def _get_json(
         message = _error_message(response)
         # the master key has no key record; a proxy without a database has no
         # virtual keys (500 for the master key, 400 for others). Matched on
-        # LiteLLM's error, so that e.g. a gateway's 404 is reported.
+        # LiteLLM's error, so that e.g. a gateway's 404 is reported. LiteLLM
+        # 1.109 and later give no cause in the 500 (`internal_error`).
+        error_type = _error_type(response)
         if (
             (response.status_code == 404 and "Key not found" in message)
             or "Database not connected" in message
-            or _error_type(response) == "no_db_connection"
+            or error_type == "no_db_connection"
+            or (
+                response.status_code == 500
+                and error_type == "internal_error"
+                and _no_database(root, headers)
+            )
         ):
             return _NoAliases()
         return f"{shown}: HTTP {response.status_code}: {message:.300}"
@@ -200,6 +213,17 @@ def _get_json(
     if not isinstance(body, dict):
         return f"{shown}: unexpected response: {body!r:.300}"
     return body
+
+
+def _no_database(root: str, headers: dict[str, str]) -> bool:
+    """Whether the proxy's `/health/readiness` reports that it has no database."""
+    try:
+        body = httpx.get(
+            f"{root}/health/readiness", headers=headers, timeout=MODEL_INFO_TIMEOUT
+        ).json()
+    except (httpx.HTTPError, ValueError):
+        return False
+    return isinstance(body, dict) and body.get("db") == "Not connected"
 
 
 def _alias_map(value: Any) -> dict[str, str]:
