@@ -1472,13 +1472,15 @@ def test_seeded_bootstrap_ignores_global_rng_state() -> None:
         np.random.seed(1)
         first = metric_fn(scores)
         np.random.seed(2)
-        state_before = np.random.get_state()
+        state_before = np.random.get_state(legacy=False)
         second = metric_fn(scores)
-        state_after = np.random.get_state()
+        state_after = np.random.get_state(legacy=False)
         assert first == second, name
         # a seeded metric must not consume the global state either
-        assert np.array_equal(state_before[1], state_after[1]), name
-        assert state_before[2:] == state_after[2:], name
+        key_before = state_before["state"].pop("key")
+        key_after = state_after["state"].pop("key")
+        assert np.array_equal(key_before, key_after), name
+        assert state_before == state_after, name
 
 
 def test_seeded_bootstrap_ignores_score_order() -> None:
