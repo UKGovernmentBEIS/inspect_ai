@@ -10,15 +10,20 @@ import logging
 import queue
 import subprocess
 import threading
+import time
 from logging import getLogger
-from typing import IO, NamedTuple
+from typing import IO, Callable, NamedTuple
 
 from pydantic import BaseModel
 
+from .._registrations import ExecFinished, ExecRegistration, ExecStarted
 from ._protocol import (
     ChildMessage,
+    ContainerKnown,
     ParentMessage,
     Ready,
+    SampleEnded,
+    SampleStarted,
     Shutdown,
     Stats,
     decode_child_message,
@@ -28,6 +33,9 @@ from ._protocol import (
 logger = getLogger(__name__)
 
 DEFAULT_SHUTDOWN_TIMEOUT = 10.0
+DEFAULT_RESTART_DELAYS = (1.0, 2.0, 4.0, 8.0)
+"""Seconds before each restart; the last applies to any later ones."""
+DEFAULT_MAX_RESTARTS = 5
 
 
 class _ChildLine(NamedTuple):
@@ -43,6 +51,11 @@ class _ChildExited(NamedTuple):
 
 class _Stop(NamedTuple):
     pass
+
+
+class _InFlight(NamedTuple):
+    registration: ExecRegistration
+    starts: list[ExecStarted]
 
 
 _Item = ParentMessage | _ChildLine | _ChildExited | _Stop
@@ -120,7 +133,14 @@ class _Child:
 
 
 class CorrelatorSupervisor:
-    """Starts the correlator child, passes it Inspect's messages, and stops it."""
+    """Runs the correlator child, passes it Inspect's messages, and restarts it.
+
+    When the child exits, it is restarted after a delay that doubles each time,
+    up to `max_restarts` times per run. A new child gets the running samples,
+    their known containers, and the registrations of execs that haven't
+    finished, since it starts with no state. Tetragon's stream doesn't replay,
+    so events from while no child was reading are missed.
+    """
 
     def __init__(
         self,
@@ -128,6 +148,9 @@ class CorrelatorSupervisor:
         *,
         env: dict[str, str] | None = None,
         shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
+        restart_delays: tuple[float, ...] = DEFAULT_RESTART_DELAYS,
+        max_restarts: int = DEFAULT_MAX_RESTARTS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Create a supervisor. Nothing starts until `start()`.
 
@@ -136,10 +159,27 @@ class CorrelatorSupervisor:
             env: The child's environment; Inspect's by default.
             shutdown_timeout: Seconds the child has to exit after `shutdown`
                 before it is killed.
+            restart_delays: Seconds before each restart; the last value applies
+                to any later restarts.
+            max_restarts: Restarts allowed per run.
+            clock: Seconds, for restart delays.
         """
         self._command = command
         self._env = env
         self._shutdown_timeout = shutdown_timeout
+        self._restart_delays = restart_delays
+        self._max_restarts = max_restarts
+        self._clock = clock
+        self.restarts = 0
+        self.failed = False
+        """Whether the restart limit was reached."""
+        self._restart_at: float | None = None
+        self._samples: dict[str, int] = {}
+        """Running samples, with their start times in nanoseconds since the epoch."""
+        self._containers: dict[str, str] = {}
+        """Sample UUID by container ID, for running samples."""
+        self._inflight: dict[str, _InFlight] = {}
+        """Records of execs that haven't finished, by marker."""
         self._inbox: queue.Queue[_Item] = queue.Queue()
         self._thread = threading.Thread(
             target=self._run, name="correlator-supervisor", daemon=True
@@ -176,7 +216,11 @@ class CorrelatorSupervisor:
     def _run(self) -> None:
         self._child = self._spawn()
         while True:
-            item = self._inbox.get()
+            try:
+                item = self._inbox.get(timeout=self._timeout())
+            except queue.Empty:
+                self._on_timer()
+                continue
             match item:
                 case _Stop():
                     self._shut_down()
@@ -192,8 +236,65 @@ class CorrelatorSupervisor:
                     if self._child is not None and generation == self._child.generation:
                         self._child_exited(self._child)
                 case _:
+                    self._track(item)
                     if self._child is not None:
                         self._child.send(item)
+            self._on_timer()
+
+    def _timeout(self) -> float | None:
+        if self._restart_at is None:
+            return None
+        return max(0.0, self._restart_at - self._clock())
+
+    def _on_timer(self) -> None:
+        if self._restart_at is not None and self._clock() >= self._restart_at:
+            self._restart_at = None
+            self._restart()
+
+    def _track(self, message: ParentMessage) -> None:
+        """Keep what a restarted child needs to know."""
+        match message:
+            case ExecRegistration(sample_uuid=sample_uuid) if sample_uuid is not None:
+                self._inflight[message.marker] = _InFlight(message, [])
+            case ExecStarted():
+                inflight = self._inflight.get(message.marker)
+                if inflight is not None:
+                    inflight.starts.append(message)
+                    sample_uuid = inflight.registration.sample_uuid
+                    if sample_uuid is not None:
+                        self._containers[message.container_id] = sample_uuid
+            case ExecFinished():
+                self._inflight.pop(message.marker, None)
+            case ContainerKnown():
+                self._containers[message.container_id] = message.sample_uuid
+            case SampleStarted():
+                self._samples.setdefault(message.sample_uuid, time.time_ns())
+            case SampleEnded():
+                uuid = message.sample_uuid
+                self._samples.pop(uuid, None)
+                self._containers = {
+                    c: s for c, s in self._containers.items() if s != uuid
+                }
+                self._inflight = {
+                    m: i
+                    for m, i in self._inflight.items()
+                    if i.registration.sample_uuid != uuid
+                }
+
+    def _restart(self) -> None:
+        self.restarts += 1
+        child = self._spawn()
+        self._child = child
+        for sample_uuid in self._samples:
+            child.send(SampleStarted(sample_uuid=sample_uuid))
+        for container_id, sample_uuid in self._containers.items():
+            child.send(
+                ContainerKnown(container_id=container_id, sample_uuid=sample_uuid)
+            )
+        for inflight in self._inflight.values():
+            child.send(inflight.registration)
+            for start in inflight.starts:
+                child.send(start)
 
     def _spawn(self) -> _Child:
         self._generation += 1
@@ -211,7 +312,20 @@ class CorrelatorSupervisor:
     def _child_exited(self, child: _Child) -> None:
         code = _wait(child.process, self._shutdown_timeout)
         self._child = None
-        logger.warning(f"The correlator exited with code {code}.")
+        if self.restarts >= self._max_restarts:
+            self.failed = True
+            logger.warning(
+                f"The correlator exited with code {code} and has been restarted "
+                f"{self.restarts} times, the limit. It won't be restarted, and "
+                "process telemetry for the rest of the run is incomplete."
+            )
+            return
+        delay = self._restart_delays[min(self.restarts, len(self._restart_delays) - 1)]
+        self._restart_at = self._clock() + delay
+        logger.warning(
+            f"The correlator exited with code {code}. Restarting it in {delay:g} s "
+            f"(restart {self.restarts + 1} of {self._max_restarts})."
+        )
 
     def _shut_down(self) -> None:
         child, self._child = self._child, None
