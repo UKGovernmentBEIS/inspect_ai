@@ -1,11 +1,31 @@
 """The live correlator: its protocol with Inspect and its incremental attribution."""
 
+import io
+import json
+import os
+import sys
+import threading
+import time
 from datetime import datetime, timezone
+from typing import Callable, NamedTuple
 
 import pytest
 from pydantic import BaseModel
+from test_telemetry_correlator import FIXTURES, SCENARIOS, load
 
-from inspect_ai._telemetry._registrations import ExecRegistration, ExecStarted
+from inspect_ai._telemetry._registrations import (
+    ExecFinished,
+    ExecRegistration,
+    ExecStarted,
+)
+from inspect_ai._telemetry.correlator._attribute import correlate
+from inspect_ai._telemetry.correlator._child import run_child
+from inspect_ai._telemetry.correlator._live import (
+    EventOutput,
+    LiveCorrelator,
+    ProcessSpan,
+    RootMissingOutput,
+)
 from inspect_ai._telemetry.correlator._protocol import (
     ContainerKnown,
     Heartbeat,
@@ -19,6 +39,8 @@ from inspect_ai._telemetry.correlator._protocol import (
     decode_parent_message,
     encode,
 )
+from inspect_ai._telemetry.correlator._registry import build_registry
+from inspect_ai._telemetry.correlator._tetragon import Event, parse_events, parse_time
 
 TIME = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -72,3 +94,407 @@ def test_child_messages_round_trip_and_partial_lines_are_discarded() -> None:
     assert decode_child_message(line[: len(line) // 2]) is None
     assert decode_child_message("not json") is None
     assert decode_child_message('{"type": "register"}') is None
+
+
+# The live correlator, with a fake clock.
+
+CONTAINER = "c" * 64
+SAMPLE = "s1"
+WALL_NS = 1_800_000_000_000_000_000
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class ListSink:
+    def __init__(self) -> None:
+        self.events: list[EventOutput] = []
+        self.spans: list[ProcessSpan] = []
+        self.missing: list[RootMissingOutput] = []
+
+    def event(self, output: EventOutput) -> None:
+        self.events.append(output)
+
+    def process_span(self, span: ProcessSpan) -> None:
+        self.spans.append(span)
+
+    def root_missing(self, output: RootMissingOutput) -> None:
+        self.missing.append(output)
+
+    def flush(self) -> None:
+        pass
+
+    def attributions(self) -> list[tuple[int | None, str]]:
+        return [(o.event.process.pid, o.attribution.attribution) for o in self.events]
+
+
+class Live(NamedTuple):
+    correlator: LiveCorrelator
+    sink: ListSink
+    clock: FakeClock
+
+
+@pytest.fixture
+def live() -> Live:
+    sink, clock = ListSink(), FakeClock()
+    return Live(
+        LiveCorrelator(sink, clock=clock, wall_clock_ns=lambda: WALL_NS), sink, clock
+    )
+
+
+def started(marker: str, pid: int) -> ExecStarted:
+    return ExecStarted(
+        marker=marker, time=TIME, pid=pid, exec_id="x", container_id=CONTAINER
+    )
+
+
+def finished(marker: str, pid: int | None) -> ExecFinished:
+    return ExecFinished(
+        marker=marker,
+        time=TIME,
+        exit_code=0,
+        pid=pid,
+        exec_id=None,
+        container_id=None,
+        error=None,
+    )
+
+
+def tetragon(
+    kind: str,
+    pid: int,
+    *,
+    parent: int,
+    marker: str | None = None,
+    binary: str = "/bin/sh",
+    parent_binary: str = "/bin/sh",
+    parent_outside: bool = False,
+    start: int = 1,
+    time: int = 1,
+) -> Event:
+    """A Tetragon event; a process's exec ID is `e<pid>`."""
+
+    def timestamp(second: int) -> str:
+        return f"2026-12-09T12:00:{second:02d}Z"
+
+    process: dict[str, object] = {
+        "exec_id": f"e{pid}",
+        "parent_exec_id": f"e{parent}",
+        "pid": pid,
+        "binary": binary,
+        "docker": CONTAINER[:31],
+        "start_time": timestamp(start),
+    }
+    if marker is not None:
+        process["environment_variables"] = [{"Key": "INSPECT_EXEC_ID", "Value": marker}]
+    parent_process: dict[str, object] = {
+        "exec_id": f"e{parent}",
+        "pid": parent,
+        "binary": "/usr/bin/runc" if parent_outside else parent_binary,
+    }
+    if not parent_outside:
+        parent_process["docker"] = CONTAINER[:31]
+    (event,) = parse_events(
+        [
+            json.dumps(
+                {
+                    kind: {"process": process, "parent": parent_process},
+                    "time": timestamp(time),
+                }
+            )
+        ]
+    ).events
+    return event
+
+
+def root(pid: int = 100, marker: str = "m") -> Event:
+    return tetragon(
+        "process_exec",
+        pid,
+        parent=50,
+        marker=marker,
+        binary="/usr/bin/timeout",
+        parent_outside=True,
+    )
+
+
+def child(pid: int = 101, parent: int = 100, marker: str | None = "m") -> Event:
+    return tetragon(
+        "process_exec", pid, parent=parent, marker=marker, binary="/bin/bash"
+    )
+
+
+def registered(live: Live, marker: str = "m", pid: int = 100) -> None:
+    live.correlator.register(registration(marker))
+    live.correlator.exec_started(started(marker, pid))
+
+
+def test_a_root_and_its_child_are_emitted_without_waiting(live: Live) -> None:
+    registered(live)
+    live.correlator.event(root())
+    live.correlator.event(child())
+    live.correlator.tick()
+    assert live.sink.attributions() == [(100, "root"), (101, "descendant")]
+    record = live.sink.events[1].record
+    assert record["inspect.sample.uuid"] == SAMPLE
+    assert record["inspect.span.id"] == "tool"
+    assert record["inspect.exec.marker"] == "m"
+    assert "inspect.correction" not in record
+
+
+def test_a_child_that_arrives_before_its_root_waits_for_it(live: Live) -> None:
+    registered(live)
+    live.correlator.event(child())
+    live.correlator.tick()
+    assert live.sink.events == []
+    assert live.correlator.held_events == 1
+    live.correlator.event(root())
+    live.correlator.tick()
+    assert live.sink.attributions() == [(101, "descendant"), (100, "root")]
+    assert all(o.corrects is None for o in live.sink.events)
+
+
+def test_events_before_the_exec_starts_wait_for_its_container(live: Live) -> None:
+    live.correlator.register(registration("m"))
+    live.correlator.event(root())
+    live.correlator.tick()
+    assert live.sink.events == [] and live.correlator.held_events == 1
+    live.correlator.exec_started(started("m", 100))
+    live.correlator.tick()
+    assert live.sink.attributions() == [(100, "root")]
+
+
+def test_unlinked_events_are_emitted_after_the_hold(live: Live) -> None:
+    registered(live)
+    orphan = tetragon("process_exec", 120, parent=1, marker="m", binary="/bin/touch")
+    live.correlator.event(orphan)
+    live.clock.now += 4.9
+    live.correlator.tick()
+    assert live.sink.events == []
+    live.clock.now += 0.2
+    live.correlator.tick()
+    assert live.sink.attributions() == [(120, "sample_only")]
+    assert live.sink.events[0].record["inspect.process.marker"] == "m"
+
+
+def test_a_late_link_corrects_an_emitted_record(live: Live) -> None:
+    registered(live)
+    live.correlator.event(child())
+    live.clock.now += 5
+    live.correlator.tick()
+    assert live.sink.attributions() == [(101, "sample_only")]
+    live.correlator.event(root())
+    live.correlator.tick()
+    assert live.sink.attributions() == [
+        (101, "sample_only"),
+        (101, "descendant"),
+        (100, "root"),
+    ]
+    correction = live.sink.events[1]
+    assert correction.corrects is not None
+    assert correction.corrects.attribution == "sample_only"
+    assert correction.record["inspect.correction"] is True
+    assert correction.record["inspect.previous_attribution"] == "sample_only"
+    assert live.correlator.counts["corrections"] == 1
+
+
+def test_a_root_is_missing_once_its_exec_has_finished_and_the_grace_has_passed(
+    live: Live,
+) -> None:
+    registered(live)
+    live.clock.now += 60
+    live.correlator.tick()
+    assert live.sink.missing == []
+    live.correlator.exec_finished(finished("m", 100))
+    live.clock.now += 2.9
+    live.correlator.tick()
+    assert live.sink.missing == []
+    live.clock.now += 0.2
+    live.correlator.tick()
+    (missing,) = live.sink.missing
+    assert missing.record["type"] == "inspect_root_missing"
+    assert missing.record["inspect.root_missing.reason"] == "no_root_event"
+    assert missing.record["inspect.span.id"] == "tool"
+    assert missing.record["inspect.exec.pid"] == 100
+    live.correlator.close()
+    assert len(live.sink.missing) == 1
+
+
+def test_an_exec_whose_process_never_started_is_not_missing_a_root(live: Live) -> None:
+    live.correlator.register(registration("m"))
+    live.correlator.exec_finished(finished("m", None))
+    live.clock.now += 10
+    live.correlator.tick()
+    live.correlator.close()
+    assert live.sink.missing == []
+
+
+def test_process_spans_end_at_exit_execve_or_the_end_of_the_sample(
+    live: Live,
+) -> None:
+    registered(live)
+    live.correlator.event(root())
+    bash = tetragon(
+        "process_exec", 101, parent=100, marker="m", binary="/bin/bash", start=2
+    )
+    curl = tetragon(
+        "process_exec", 101, parent=101, marker="m", binary="/usr/bin/curl", start=3
+    )
+    # `curl` replaced `bash` in the same PID, so it links to bash's exec ID.
+    curl = curl._replace(process=curl.process._replace(exec_id="e101-curl"))
+    live.correlator.event(bash)
+    live.correlator.event(curl)
+    exit_event = tetragon(
+        "process_exit", 100, parent=50, marker="m", parent_outside=True, time=9
+    )
+    live.correlator.event(exit_event)
+    live.correlator.tick()
+    spans = {s.process.binary: s for s in live.sink.spans}
+    assert spans["/usr/bin/timeout"].ended_by == "exit"
+    assert spans["/usr/bin/timeout"].end == parse_time("2026-12-09T12:00:09Z")
+    assert spans["/bin/bash"].ended_by == "execve"
+    assert spans["/bin/bash"].end == parse_time("2026-12-09T12:00:03Z")
+    assert "/usr/bin/curl" not in spans
+    live.correlator.close()
+    curl_span = next(s for s in live.sink.spans if s.process.binary == "/usr/bin/curl")
+    assert (curl_span.ended_by, curl_span.end) == ("sample_end", WALL_NS)
+    assert curl_span.attribution.attribution == "descendant"
+
+
+def test_sample_state_is_discarded_after_the_sample_ends(live: Live) -> None:
+    registered(live)
+    live.correlator.event(root())
+    live.correlator.sample_ended(SAMPLE)
+    live.clock.now += 9.9
+    live.correlator.tick()
+    assert live.correlator.counts["samples_discarded"] == 0
+    live.clock.now += 0.2
+    live.correlator.tick()
+    assert live.correlator.counts["samples_discarded"] == 1
+    # The container is forgotten with its sample.
+    live.correlator.event(child(pid=102))
+    live.clock.now += 5
+    live.correlator.tick()
+    assert live.sink.attributions() == [(100, "root")]
+    assert live.correlator.counts["unknown_container_events"] == 1
+
+
+def test_samples_that_never_end_are_discarded_after_the_time_limit() -> None:
+    sink, clock = ListSink(), FakeClock()
+    correlator = LiveCorrelator(sink, clock=clock, max_sample_age=60)
+    correlator.register(registration("m"))
+    clock.now += 61
+    correlator.tick()
+    assert correlator.counts["samples_expired"] == 1
+    assert correlator.counts["samples_discarded"] == 1
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+@pytest.mark.parametrize("order", ["registrations_first", "events_first", "reversed"])
+def test_live_attribution_of_fixtures_matches_offline(
+    scenario: str, order: str
+) -> None:
+    fixture = load(scenario)
+    sink, clock = ListSink(), FakeClock()
+    correlator = LiveCorrelator(sink, clock=clock)
+    events = list(reversed(fixture.events)) if order == "reversed" else fixture.events
+
+    def send_records() -> None:
+        for record in fixture.records:
+            if isinstance(record, ExecRegistration):
+                correlator.register(record)
+            elif isinstance(record, ExecStarted):
+                correlator.exec_started(record)
+            else:
+                correlator.exec_finished(record)
+            correlator.tick()
+
+    if order != "events_first":
+        send_records()
+    for event in events:
+        correlator.event(event)
+        correlator.tick()
+    if order == "events_first":
+        send_records()
+    clock.now += 1
+    correlator.close()
+
+    final = {id(o.event): o.attribution for o in sink.events}
+    offline = correlate(fixture.events, build_registry(fixture.records))
+    for event, expected in zip(offline.events, offline.attributions, strict=True):
+        if id(event) in final:
+            assert final[id(event)] == expected, event.process.binary
+        else:
+            # Host processes, and events in unknown containers, are dropped.
+            assert expected.attribution == "unattributed"
+    expected_missing = [m.exec.marker for m in offline.roots.missing]
+    assert [m.missing.exec.marker for m in sink.missing] == expected_missing
+
+
+# The child process's loop, with a script standing in for `tetra getevents`.
+
+
+def wait_for(condition: Callable[[], bool], timeout: float = 10) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def test_the_child_loop_correlates_answers_heartbeats_and_shuts_down() -> None:
+    fixture = FIXTURES / "scenarios/hello"
+    source = [
+        sys.executable,
+        "-c",
+        "import sys, time; sys.stdout.write(open(sys.argv[1]).read()); "
+        "sys.stdout.flush(); time.sleep(60)",
+        str(fixture / "tetragon.jsonl"),
+    ]
+    read_fd, write_fd = os.pipe()
+    stdin, to_child = os.fdopen(read_fd, "r"), os.fdopen(write_fd, "w")
+    stdout = io.StringIO()
+    sink = ListSink()
+    result: list[int] = []
+    thread = threading.Thread(
+        target=lambda: result.append(
+            run_child(source, sink, stdin=stdin, stdout=stdout, tick_interval=0.05)
+        )
+    )
+    thread.start()
+    try:
+        to_child.write((fixture / "registrations.jsonl").read_text())
+        to_child.flush()
+        wait_for(lambda: [a for _, a in sink.attributions()].count("root") == 4)
+        to_child.write(encode(HeartbeatRequest(seq=7)))
+        to_child.flush()
+        wait_for(lambda: '"seq":7' in stdout.getvalue())
+        to_child.write(encode(Shutdown()))
+        to_child.flush()
+        thread.join(timeout=10)
+    finally:
+        to_child.close()
+    assert result == [0]
+    messages = [decode_child_message(line) for line in stdout.getvalue().splitlines()]
+    assert messages[0] == Ready()
+    assert Heartbeat(seq=7) in messages
+    final = messages[-1]
+    assert isinstance(final, Stats)
+    assert final.counts["records_root"] == 4
+
+
+def test_the_child_exits_with_1_when_the_event_stream_ends() -> None:
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "r") as stdin, os.fdopen(write_fd, "w"):
+        code = run_child(
+            [sys.executable, "-c", "pass"],
+            ListSink(),
+            stdin=stdin,
+            stdout=io.StringIO(),
+            tick_interval=0.05,
+        )
+    assert code == 1
