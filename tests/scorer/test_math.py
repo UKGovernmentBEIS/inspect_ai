@@ -857,6 +857,14 @@ def test_number_followed_by_words_scores_the_number(answer: str, target: str) ->
         ("Answer: 2x", "2"),
         ("Answer: 2 x", "2"),
         ("Answer: 2 x + 3", "2"),
+        ("Answer: 2 xy", "2"),
+        ("Answer: 2 x y", "2"),
+        ("Answer: 2 xyz", "2"),
+        ("Answer: 2 abc", "2"),
+        ("**Answer:** 2 xy", "2"),
+        ("\\boxed{2 xy}", "2"),
+        ("The area is $\\boxed{2 xy}$.", "2"),
+        ("Answer: \\boxed{18 eggs}", "18"),
     ],
 )
 def test_number_followed_by_words_is_not_a_loose_match(
