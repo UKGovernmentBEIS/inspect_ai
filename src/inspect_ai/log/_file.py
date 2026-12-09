@@ -568,16 +568,21 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
     """Write a file that Inspect keeps at a fixed name in a log directory.
 
     A local file is written beside `path` and renamed over it, so a symbolic
-    link at `path` is replaced by the file, readable by its owner only, and
-    never written through. Other filesystems, and `fs_options` that compress
-    the file, write as `file()` does.
+    link at `path` is replaced by the file and never written through. The
+    data is not read from `path`, so the file that replaces a link gets the
+    mode of any new file. Other filesystems, and `fs_options` that compress
+    the file or expand its name, write as `file()` does.
 
     Windows refuses the rename while another handle has the file open (a
     viewer reading it), which a write in place did not, so the write is
     tried again for a short time there.
     """
     fs = filesystem(path, fs_options)
-    if not fs.is_local() or fs_options.get("compression") is not None:
+    if (
+        not fs.is_local()
+        or fs_options.get("compression") is not None
+        or fs_options.get("expand")
+    ):
         with file(path, "wb", fs_options=fs_options) as f:
             f.write(data)
         return
@@ -589,6 +594,7 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
                 data,
                 fsync=False,
                 make_parents=fs_options.get("auto_mkdir", True),
+                data_from_target=False,
             )
             return
         except PermissionError:

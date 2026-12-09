@@ -107,7 +107,7 @@ class _Replaced(NamedTuple):
     """The entry, when it is the current user's file alone."""
 
 
-def _replaced(target: str) -> _Replaced:
+def _replaced(target: str, data_from_target: bool) -> _Replaced:
     """Permissions the entry at ``target`` passes on to the file replacing it.
 
     The temp file is created no wider than the new file may be, so the data
@@ -118,11 +118,11 @@ def _replaced(target: str) -> _Replaced:
       user's alone (their file, with no other hard link) its whole mode and
       its group are then restored (:func:`_keep_own_permissions`); the temp
       file is for its owner only until then, as its group may be another one.
-    - A symbolic link gives a file for its owner only. The data may have
-      been read through the link, from a file that its directory keeps
-      private whatever its mode. The link is looked for by name when the
-      write starts, so one removed or replaced after the data was read is
-      not detected.
+    - A symbolic link gives a file for its owner only when the data may have
+      been read through it (``data_from_target``), since the linked file can
+      be private by its directory whatever its mode. Otherwise it passes
+      nothing on. The link is looked for by name when the write starts, so
+      one removed or replaced after the data was read is not detected.
     - Any other entry, and none, passes nothing on.
 
     Windows has no file owner to compare and only a read-only bit, so nothing
@@ -136,7 +136,7 @@ def _replaced(target: str) -> _Replaced:
     except FileNotFoundError:
         return nothing
     if stat.S_ISLNK(entry.st_mode):
-        return _Replaced(create_mode=0o600, own=None)
+        return _Replaced(create_mode=0o600, own=None) if data_from_target else nothing
     if not stat.S_ISREG(entry.st_mode):
         return nothing
     if entry.st_uid == os.geteuid() and entry.st_nlink == 1:
@@ -172,6 +172,7 @@ def atomic_write(
     *,
     mode: int | None = None,
     make_parents: bool = True,
+    data_from_target: bool = True,
 ) -> Iterator[BinaryIO]:
     """Context manager for atomic local-file writes with durability guarantees.
 
@@ -192,6 +193,10 @@ def atomic_write(
             target would pass on.
         make_parents: Whether to create missing parent directories. When
             ``False``, a missing parent raises ``FileNotFoundError``.
+        data_from_target: Whether the data may have been read from
+            ``target_path``, as when a log is read and written back. Pass
+            ``False`` for content made without reading it; a symbolic link
+            at ``target_path`` then passes nothing on to the new file.
 
     Yields:
         A binary file handle (opened ``"wb"``). Writes go to the temporary
@@ -221,7 +226,8 @@ def atomic_write(
           itself is crash-durable.
         - A symbolic link at ``target_path`` is replaced by the file and
           never written through, so the write stays in the directory
-          ``target_path`` names. That file is for its owner only
+          ``target_path`` names. That file is for its owner only unless
+          ``mode`` is given or ``data_from_target`` is ``False``
           (:func:`_replaced`). A link at a parent directory is followed.
         - On any exception (including ``KeyboardInterrupt``), the temp file
           is unlinked and the exception re-raised; the target is untouched.
@@ -256,7 +262,7 @@ def atomic_write(
     # what `open(..., "wb")` would have produced via the previous fsspec
     # local path.
     replaced = (
-        _replaced(target_path)
+        _replaced(target_path, data_from_target)
         if mode is None
         else _Replaced(create_mode=mode, own=None)
     )
@@ -307,6 +313,7 @@ def atomic_write_bytes(
     *,
     mode: int | None = None,
     make_parents: bool = True,
+    data_from_target: bool = True,
 ) -> None:
     """Atomically write bytes to a local file.
 
@@ -320,6 +327,7 @@ def atomic_write_bytes(
         fsync: Whether to ``fsync()`` before renaming.
         mode: As for :func:`atomic_write`.
         make_parents: As for :func:`atomic_write`.
+        data_from_target: As for :func:`atomic_write`.
 
     Raises:
         ValueError: If ``target_path`` does not resolve to a local
@@ -331,6 +339,10 @@ def atomic_write_bytes(
         ```
     """
     with atomic_write(
-        target_path, fsync=fsync, mode=mode, make_parents=make_parents
+        target_path,
+        fsync=fsync,
+        mode=mode,
+        make_parents=make_parents,
+        data_from_target=data_from_target,
     ) as f:
         f.write(data)

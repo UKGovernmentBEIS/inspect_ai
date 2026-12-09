@@ -723,8 +723,14 @@ def test_metadata_write_replaces_a_link(
 ) -> None:
     log_dir = tmp_path / "logs"
     referent = _link_metadata_file(log_dir, name, referent_exists)
+    plain = tmp_path / "plain"
 
-    _write_metadata_file(str(log_dir), name)
+    umask = os.umask(0o022)
+    try:
+        _write_metadata_file(str(log_dir), name)
+        plain.write_bytes(b"")
+    finally:
+        os.umask(umask)
 
     _assert_link_not_followed(referent, referent_exists)
     if name == ".eval-set-id" and referent_exists:
@@ -732,6 +738,9 @@ def test_metadata_write_replaces_a_link(
         assert (log_dir / name).is_symlink()
     else:
         assert not (log_dir / name).is_symlink() and (log_dir / name).is_file()
+        # the content is not read through the link, so the file is as
+        # readable as any new file
+        assert (log_dir / name).stat().st_mode == plain.stat().st_mode
     assert [path.name for path in log_dir.iterdir()] == [name]
 
 
@@ -852,6 +861,10 @@ def test_log_dir_file_write_honours_fs_options_that_change_the_open(
 ) -> None:
     write_log_dir_file(str(tmp_path / "packed"), b"{}", {"compression": "gzip"})
     assert gzip.decompress((tmp_path / "packed").read_bytes()) == b"{}"
+
+    write_log_dir_file(str(tmp_path / "part-*.json"), b"{}", {"expand": True})
+    assert (tmp_path / "part-0.json").read_bytes() == b"{}"
+    assert not (tmp_path / "part-*.json").exists()
 
     path = str(tmp_path / "name")
     options = {"protocol": "memory"}

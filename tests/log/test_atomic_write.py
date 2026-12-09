@@ -524,6 +524,25 @@ class TestAtomicWriteSymlinks:
         _assert_replaced_not_followed(link, referent, referent_exists)
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    @pytest.mark.parametrize("referent_exists", [True, False])
+    def test_file_not_read_from_the_target_gets_the_default_mode_at_a_link(
+        self, tmp_path: Path, referent_exists: bool
+    ) -> None:
+        link, referent = _link_outside(tmp_path, "link.json", referent_exists)
+        plain = tmp_path / "plain"
+        umask = os.umask(0o022)
+        try:
+            if referent_exists:
+                os.chmod(referent, 0o600)
+            atomic_write_bytes(str(link), b"new", data_from_target=False)
+            plain.write_bytes(b"new")
+        finally:
+            os.umask(umask)
+
+        assert stat.S_IMODE(link.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
+        _assert_replaced_not_followed(link, referent, referent_exists)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
     def test_mode_is_not_inherited_from_another_users_file(
         self, tmp_path: Path
     ) -> None:
