@@ -3,7 +3,6 @@
 Requires the `telemetry` extra.
 """
 
-import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
@@ -11,20 +10,13 @@ from logging import getLogger
 from opentelemetry import trace as trace_api
 from opentelemetry._logs import SeverityNumber
 from opentelemetry.context import Context
-from opentelemetry.sdk._logs import LoggerProvider, LogRecordProcessor
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
-from opentelemetry.sdk.resources import SERVICE_NAME, Resource
-from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
-from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
+from opentelemetry.sdk._logs import LogRecordProcessor
+from opentelemetry.sdk.trace import SpanProcessor
 from opentelemetry.trace import (
-    NonRecordingSpan,
     Span,
-    SpanContext,
     SpanKind,
     Status,
     StatusCode,
-    TraceFlags,
 )
 
 from inspect_ai._telemetry._ids import otel_sample_span_id, otel_span_id, otel_trace_id
@@ -65,12 +57,9 @@ from ._mapping import (
     span_start_attributes,
     tool_call_attributes,
 )
+from ._setup import Processors, Providers, otlp_processors, service_name, span_context
 
 logger = getLogger(__name__)
-
-SERVICE_NAME_ENV = "OTEL_SERVICE_NAME"
-DEFAULT_SERVICE_NAME = "inspect_ai"
-INSTRUMENTATION_NAME = "inspect_ai"
 
 
 def otlp_exporter() -> "SampleTraceExporter":
@@ -79,15 +68,8 @@ def otlp_exporter() -> "SampleTraceExporter":
     The standard `OTEL_EXPORTER_OTLP_*` variables configure the endpoint
     (default `http://localhost:4318`), headers and timeouts.
     """
-    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
-        OTLPSpanExporter,
-    )
-
-    return SampleTraceExporter(
-        BatchSpanProcessor(OTLPSpanExporter()),
-        BatchLogRecordProcessor(OTLPLogExporter()),
-    )
+    spans, logs = otlp_processors()
+    return SampleTraceExporter(spans, logs)
 
 
 @dataclass
@@ -124,18 +106,10 @@ class SampleTraceExporter:
             span_processor: Receives the spans.
             log_processor: Receives the log records.
         """
-        resource = Resource.create(
-            {SERVICE_NAME: os.environ.get(SERVICE_NAME_ENV) or DEFAULT_SERVICE_NAME}
+        self._providers = Providers(
+            Processors(span_processor, log_processor), service_name()
         )
-        self._ids = _PresetIds()
-        self._tracer_provider = TracerProvider(
-            resource=resource, id_generator=self._ids
-        )
-        self._tracer_provider.add_span_processor(span_processor)
-        self._tracer = self._tracer_provider.get_tracer(INSTRUMENTATION_NAME)
-        self._logger_provider = LoggerProvider(resource=resource)
-        self._logger_provider.add_log_record_processor(log_processor)
-        self._logger = self._logger_provider.get_logger(INSTRUMENTATION_NAME)
+        self._logger = self._providers.logger
         self._samples: dict[str, _SampleTrace] = {}
 
     def sample_started(self, ids: SampleIds, time_ns: int) -> None:
@@ -282,8 +256,7 @@ class SampleTraceExporter:
 
     def force_flush(self) -> None:
         """Export all finished spans and log records now. Blocks until done."""
-        self._tracer_provider.force_flush()
-        self._logger_provider.force_flush()
+        self._providers.force_flush()
 
     def _span_begin(self, sample: _SampleTrace, event: SpanBeginEvent) -> None:
         info = SpanInfo(event.id, event.parent_id, event.name, event.type)
@@ -355,10 +328,14 @@ class SampleTraceExporter:
         start_ns: int,
         kind: SpanKind = SpanKind.INTERNAL,
     ) -> Span:
-        self._ids.trace_id = trace_id
-        self._ids.span_id = span_id
-        return self._tracer.start_span(
-            name, context=parent, kind=kind, attributes=attributes, start_time=start_ns
+        return self._providers.start_span(
+            name,
+            trace_id=trace_id,
+            span_id=span_id,
+            parent=parent,
+            attributes=attributes,
+            start_ns=start_ns,
+            kind=kind,
         )
 
     def _common(self, sample: _SampleTrace, span_id: str | None) -> Attributes:
@@ -374,38 +351,12 @@ class SampleTraceExporter:
         # their children and events go under the sample's span instead.
         if span_id is None or span_id not in sample.spans:
             return trace_api.set_span_in_context(sample.root, Context())
-        parent = SpanContext(
-            trace_id=sample.trace_id,
-            span_id=self._span_id(sample, span_id),
-            is_remote=False,
-            trace_flags=TraceFlags(TraceFlags.SAMPLED),
-        )
-        return trace_api.set_span_in_context(NonRecordingSpan(parent), Context())
+        return span_context(sample.trace_id, self._span_id(sample, span_id))
 
     def _end_open_spans(self, sample: _SampleTrace, time_ns: int) -> None:
         for span in sample.open.values():
             span.end(time_ns)
         sample.open.clear()
-
-
-class _PresetIds(IdGenerator):
-    """Gives the next span the IDs set just before it starts.
-
-    A span without a preset span ID gets a random one. The trace ID is used
-    only for root spans; other spans take their parent's.
-    """
-
-    def __init__(self) -> None:
-        self.trace_id = trace_api.INVALID_TRACE_ID
-        self.span_id: int | None = None
-        self._random = RandomIdGenerator()
-
-    def generate_trace_id(self) -> int:
-        return self.trace_id
-
-    def generate_span_id(self) -> int:
-        span_id, self.span_id = self.span_id, None
-        return span_id if span_id is not None else self._random.generate_span_id()
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)

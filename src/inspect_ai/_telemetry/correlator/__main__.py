@@ -70,6 +70,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "(default: INSPECT_TETRAGON_SOURCE or docker-exec:tetragon)",
     )
     live.add_argument("--records", help="Also write the records to this JSONL file")
+    live.add_argument(
+        "--otlp",
+        action="store_true",
+        help="Send process spans and records over OTLP/HTTP (needs the telemetry extra)",
+    )
     live.add_argument("--hold", type=float, default=DEFAULT_HOLD)
     live.add_argument("--root-grace", type=float, default=DEFAULT_ROOT_GRACE)
     live.add_argument("--sample-grace", type=float, default=DEFAULT_SAMPLE_GRACE)
@@ -106,6 +111,10 @@ def _live(args: argparse.Namespace) -> int:
         sinks: list[RecordSink] = []
         if args.records:
             sinks.append(JsonlSink(stack.enter_context(open(args.records, "a"))))
+        if args.otlp:
+            from ._export import OTelSink
+
+            sinks.append(OTelSink())
         sink = MultiSink(sinks)
         correlator = LiveCorrelator(
             sink,

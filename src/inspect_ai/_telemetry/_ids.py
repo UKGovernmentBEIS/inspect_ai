@@ -51,6 +51,16 @@ def otel_sample_span_id(sample_uuid: str) -> str:
     return _derive("sample", [sample_uuid], 8)
 
 
+def otel_process_span_id(sample_uuid: str, exec_id: str) -> str:
+    """Return the OTel span ID (16 hex digits) for a process in a sample's sandbox.
+
+    Args:
+        sample_uuid: UUID of the sample run the process is attributed to.
+        exec_id: Tetragon's `exec_id` for the process.
+    """
+    return _derive("process", [sample_uuid, exec_id], 8)
+
+
 def traceparent(sample_uuid: str, span_id: str) -> str:
     """Return a W3C `traceparent` value with an Inspect span as the parent.
 

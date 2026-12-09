@@ -10,9 +10,26 @@ from datetime import datetime, timezone
 from typing import Callable, NamedTuple
 
 import pytest
+from opentelemetry.sdk._logs import ReadableLogRecord
+from opentelemetry.sdk._logs.export import (
+    InMemoryLogRecordExporter,
+    SimpleLogRecordProcessor,
+)
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
+from opentelemetry.trace import StatusCode
 from pydantic import BaseModel
 from test_telemetry_correlator import FIXTURES, SCENARIOS, load
 
+from inspect_ai._telemetry._ids import (
+    otel_process_span_id,
+    otel_sample_span_id,
+    otel_span_id,
+    otel_trace_id,
+)
 from inspect_ai._telemetry._registrations import (
     ExecFinished,
     ExecRegistration,
@@ -20,6 +37,7 @@ from inspect_ai._telemetry._registrations import (
 )
 from inspect_ai._telemetry.correlator._attribute import correlate
 from inspect_ai._telemetry.correlator._child import run_child
+from inspect_ai._telemetry.correlator._export import OTelSink
 from inspect_ai._telemetry.correlator._live import (
     EventOutput,
     LiveCorrelator,
@@ -41,6 +59,7 @@ from inspect_ai._telemetry.correlator._protocol import (
 )
 from inspect_ai._telemetry.correlator._registry import build_registry
 from inspect_ai._telemetry.correlator._tetragon import Event, parse_events, parse_time
+from inspect_ai._telemetry.otel._setup import Processors, Providers
 
 TIME = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -498,3 +517,128 @@ def test_the_child_exits_with_1_when_the_event_stream_ends() -> None:
             tick_interval=0.05,
         )
     assert code == 1
+
+
+# OTel export of the live correlator's output.
+
+
+class Exported(NamedTuple):
+    correlator: LiveCorrelator
+    clock: FakeClock
+    spans: InMemorySpanExporter
+    logs: InMemoryLogRecordExporter
+
+    def span(self, name: str) -> ReadableSpan:
+        (span,) = [s for s in self.spans.get_finished_spans() if s.name == name]
+        return span
+
+    def records(self, event_name: str) -> list[ReadableLogRecord]:
+        return [
+            r
+            for r in self.logs.get_finished_logs()
+            if r.log_record.event_name == event_name
+        ]
+
+
+@pytest.fixture
+def exported() -> Exported:
+    spans, logs = InMemorySpanExporter(), InMemoryLogRecordExporter()
+    providers = Providers(
+        Processors(SimpleSpanProcessor(spans), SimpleLogRecordProcessor(logs)),
+        "test",
+    )
+    clock = FakeClock()
+    correlator = LiveCorrelator(OTelSink(providers), clock=clock)
+    return Exported(correlator, clock, spans, logs)
+
+
+def ids(span_id: str) -> int:
+    return int(span_id, 16)
+
+
+def test_processes_are_spans_under_their_tool_span_or_the_sample(
+    exported: Exported,
+) -> None:
+    correlator = exported.correlator
+    correlator.register(registration("m"))
+    correlator.exec_started(started("m", 100))
+    correlator.event(root())
+    correlator.event(child())
+    orphan = tetragon("process_exec", 120, parent=1, binary="/bin/touch")
+    correlator.event(orphan)
+    for pid, parent in [(101, 100), (100, 50), (120, 1)]:
+        correlator.event(tetragon("process_exit", pid, parent=parent, time=5))
+    exported.clock.now += 5
+    correlator.tick()
+
+    timeout = exported.span("process timeout")
+    assert timeout.context is not None and timeout.parent is not None
+    assert timeout.context.trace_id == ids(otel_trace_id(SAMPLE))
+    assert timeout.context.span_id == ids(otel_process_span_id(SAMPLE, "e100"))
+    assert timeout.parent.span_id == ids(otel_span_id(SAMPLE, "tool"))
+    assert timeout.attributes is not None
+    assert timeout.attributes["inspect.attribution"] == "root"
+    assert timeout.attributes["inspect.exec.marker"] == "m"
+    assert timeout.attributes["inspect.agent.span_id"] == "agent"
+    assert timeout.attributes["process.pid"] == 100
+    assert timeout.attributes["inspect.process.ended_by"] == "exit"
+    assert timeout.end_time == parse_time("2026-12-09T12:00:05Z")
+    bash = exported.span("process bash")
+    assert bash.parent is not None and bash.parent.span_id == timeout.parent.span_id
+    touch = exported.span("process touch")
+    assert touch.parent is not None
+    assert touch.parent.span_id == ids(otel_sample_span_id(SAMPLE))
+
+    (record,) = [
+        r
+        for r in exported.records("inspect.process_exec")
+        if r.log_record.attributes is not None
+        and r.log_record.attributes["process.pid"] == 100
+    ]
+    assert record.log_record.span_id == timeout.context.span_id
+    assert record.log_record.trace_id == timeout.context.trace_id
+    assert record.log_record.attributes is not None
+    assert record.log_record.attributes["process.parent_pid"] == 50
+    assert isinstance(record.log_record.body, str)
+    assert json.loads(record.log_record.body)["inspect.attribution"] == "root"
+
+
+def test_forged_markers_corrections_and_missing_roots_are_exported(
+    exported: Exported,
+) -> None:
+    correlator = exported.correlator
+    correlator.register(registration("m"))
+    correlator.exec_started(started("m", 100))
+    correlator.register(registration("n", span_id="tool-n"))
+    correlator.exec_started(started("n", 200))
+    correlator.exec_finished(finished("n", 200))
+    correlator.event(child())
+    exported.clock.now += 5
+    correlator.tick()
+    correlator.event(root())
+    # A second process with marker m that looks like a root.
+    forged = root(pid=130)
+    correlator.event(forged)
+    correlator.event(tetragon("process_exit", 130, parent=50, time=3))
+    correlator.tick()
+
+    forged_span = exported.span("process timeout")
+    assert forged_span.attributes is not None
+    assert forged_span.attributes["inspect.attribution"] == "forged_marker"
+    assert forged_span.status.status_code == StatusCode.ERROR
+    (correction,) = exported.records("inspect.process.correction")
+    assert correction.log_record.attributes is not None
+    assert (
+        correction.log_record.attributes["inspect.previous_attribution"]
+        == "sample_only"
+    )
+    assert correction.log_record.attributes["inspect.attribution"] == "descendant"
+
+    missing = exported.span("inspect_root_missing")
+    assert missing.parent is not None
+    assert missing.parent.span_id == ids(otel_span_id(SAMPLE, "tool-n"))
+    assert missing.status.status_code == StatusCode.ERROR
+    assert missing.attributes is not None
+    assert missing.attributes["inspect.exec.marker"] == "n"
+    assert missing.attributes["inspect.exec.pid"] == 200
+    assert len(exported.records("inspect_root_missing")) == 1
