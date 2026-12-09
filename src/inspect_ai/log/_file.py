@@ -568,9 +568,9 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
     """Write a file that Inspect keeps at a fixed name in a log directory.
 
     A local file is written beside `path` and renamed over it, so a symbolic
-    link at `path` is replaced by the file and never written through. Other
-    filesystems, and `fs_options` that compress the file, write as `file()`
-    does.
+    link at `path` is replaced by the file, readable by its owner only, and
+    never written through. Other filesystems, and `fs_options` that compress
+    the file, write as `file()` does.
 
     Windows refuses the rename while another handle has the file open (a
     viewer reading it), which a write in place did not, so the write is

@@ -1,11 +1,10 @@
 """Tests for atomic write utilities."""
 
-import errno
 import os
 import stat
 import sys
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 from unittest import mock
 
 import pytest
@@ -222,15 +221,22 @@ class TestAtomicWriteInvalidInputs:
 
 
 def _another_group(directory: Path) -> int:
-    """A group of this user that a new file in `directory` does not get."""
+    """A group this user can give a file, other than a new file's in `directory`."""
     probe = directory / "probe"
     probe.write_bytes(b"")
-    default = probe.stat().st_gid
-    probe.unlink()
-    groups = [group for group in os.getgroups() if group != default]
-    if not groups:
-        pytest.skip("this user is in one group only")
-    return groups[0]
+    try:
+        default = probe.stat().st_gid
+        for group in os.getgroups():
+            if group == default:
+                continue
+            try:
+                os.chown(probe, -1, group)
+            except OSError:
+                continue  # a group not mapped into a user namespace, for one
+            return group
+    finally:
+        probe.unlink()
+    pytest.skip("this user can give a file to one group only")
 
 
 @pytest.mark.skipif(
@@ -277,12 +283,15 @@ class TestAtomicWriteFileMode:
         fchmod.assert_not_called()
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
-    def test_group_of_our_own_file_is_kept(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(("mode", "umask"), [(0o640, 0o077), (0o604, 0o022)])
+    def test_group_of_our_own_file_is_kept(
+        self, tmp_path: Path, mode: int, umask: int
+    ) -> None:
         target = tmp_path / "shared.dat"
         target.write_bytes(b"old")
         group = _another_group(tmp_path)
         os.chown(target, -1, group)
-        os.chmod(target, 0o640)
+        os.chmod(target, mode)
         created: list[os.stat_result] = []
 
         def create(target_dir: str, mode: int = 0o666) -> tuple[int, str]:
@@ -291,31 +300,42 @@ class TestAtomicWriteFileMode:
             return fd, path
 
         create_local_tempfile = atomic_write_module._create_local_tempfile
-        umask = os.umask(0o077)
+        previous = os.umask(umask)
         try:
             with mock.patch.object(
                 atomic_write_module, "_create_local_tempfile", create
             ):
                 atomic_write_bytes(str(target), b"new")
         finally:
-            os.umask(umask)
+            os.umask(previous)
 
-        # no group bits while the temp file has another group
+        # for its owner only while the temp file has another group: the group
+        # bits would apply to that group, the other bits to the file's own
         assert created[0].st_gid != group
         assert stat.S_IMODE(created[0].st_mode) == 0o600
         assert target.read_bytes() == b"new"
         assert target.stat().st_gid == group
-        assert stat.S_IMODE(target.stat().st_mode) == 0o640
+        assert stat.S_IMODE(target.stat().st_mode) == mode
 
     @pytest.mark.parametrize("umask", [0o077, 0o002])
+    @pytest.mark.parametrize(
+        ("mode", "expected"),
+        [
+            (0o660, 0o600),
+            (0o644, 0o604),
+            # the old group had less than others, and is now among them
+            (0o604, 0o600),
+            (0o646, 0o604),
+        ],
+    )
     def test_no_group_bits_when_the_group_cannot_be_kept(
-        self, tmp_path: Path, umask: int
+        self, tmp_path: Path, umask: int, mode: int, expected: int
     ) -> None:
         target = tmp_path / "shared.dat"
         target.write_bytes(b"old")
         group = _another_group(tmp_path)
         os.chown(target, -1, group)
-        os.chmod(target, 0o660)
+        os.chmod(target, mode)
         previous = os.umask(umask)
         try:
             with mock.patch("os.fchown", side_effect=PermissionError("not a member")):
@@ -325,7 +345,7 @@ class TestAtomicWriteFileMode:
 
         # the bits would apply to another group
         assert target.stat().st_gid != group
-        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+        assert stat.S_IMODE(target.stat().st_mode) == expected
 
     def test_error_reading_the_existing_mode_is_raised(self, tmp_path: Path) -> None:
         target = tmp_path / "existing.dat"
@@ -483,71 +503,25 @@ class TestAtomicWriteSymlinks:
         assert list(directory.iterdir()) == []
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
-    @pytest.mark.parametrize(
-        ("referent_mode", "umask", "expected"),
-        [
-            # wider than the default for a new file: not passed on
-            (0o666, 0o077, 0o600),
-            (0o755, 0o022, 0o644),
-            # narrower: the data may have been read through the link
-            (0o600, 0o022, 0o600),
-            (0o640, 0o002, 0o640),
-            # the owner bits are the writer's, whatever the linked file's are
-            (0o044, 0o022, 0o644),
-            (0o000, 0o022, 0o600),
-        ],
-    )
-    def test_mode_through_a_link_narrows_only(
-        self, tmp_path: Path, referent_mode: int, umask: int, expected: int
+    @pytest.mark.parametrize("referent_mode", [0o666, 0o644, 0o600, None])
+    def test_file_that_replaces_a_link_is_for_its_owner_only(
+        self, tmp_path: Path, referent_mode: int | None
     ) -> None:
-        link, referent = _link_outside(tmp_path, "link.log", referent_exists=True)
-        previous = os.umask(umask)
+        referent_exists = referent_mode is not None
+        link, referent = _link_outside(tmp_path, "link.log", referent_exists)
+        umask = os.umask(0o002)
         try:
-            os.chmod(referent, referent_mode)
+            if referent_mode is not None:
+                os.chmod(referent, referent_mode)
             atomic_write_bytes(str(link), b"new")
-        finally:
-            os.umask(previous)
-
-        assert stat.S_IMODE(link.stat().st_mode) == expected
-        assert stat.S_IMODE(referent.stat().st_mode) == referent_mode
-        os.chmod(referent, 0o600)
-        _assert_replaced_not_followed(link, referent, referent_exists=True)
-
-    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
-    def test_link_that_leads_to_no_file_passes_no_mode_on(self, tmp_path: Path) -> None:
-        link, referent = _link_outside(tmp_path, "link.log", referent_exists=False)
-        plain = tmp_path / "plain"
-        umask = os.umask(0o022)
-        try:
-            atomic_write_bytes(str(link), b"new")
-            plain.write_bytes(b"new")
         finally:
             os.umask(umask)
 
-        assert stat.S_IMODE(link.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
-        _assert_replaced_not_followed(link, referent, referent_exists=False)
-
-    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
-    def test_link_that_cannot_be_inspected_gives_a_private_file(
-        self, tmp_path: Path
-    ) -> None:
-        link, referent = _link_outside(tmp_path, "link.log", referent_exists=True)
-        stat_file = os.stat
-
-        def failing_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
-            if path == str(link):
-                raise OSError(errno.EIO, "Input/output error")
-            return stat_file(path, *args, **kwargs)
-
-        umask = os.umask(0o022)
-        try:
-            with mock.patch("os.stat", failing_stat):
-                atomic_write_bytes(str(link), b"new")
-        finally:
-            os.umask(umask)
-
+        # whatever the linked file's mode: its directory may keep it private
         assert stat.S_IMODE(link.stat().st_mode) == 0o600
-        _assert_replaced_not_followed(link, referent, referent_exists=True)
+        if referent_mode is not None:
+            assert stat.S_IMODE(referent.stat().st_mode) == referent_mode
+        _assert_replaced_not_followed(link, referent, referent_exists)
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
     def test_mode_is_not_inherited_from_another_users_file(
@@ -706,9 +680,11 @@ class TestRecorderIntegration:
     def test_header_only_json_write_through_a_link_keeps_the_samples_private(
         self, sample_log: EvalLog, tmp_path: Path
     ) -> None:
+        # the linked log is readable by mode and kept private by its directory
         link, referent = _link_outside(tmp_path, "log.json", referent_exists=True)
         write_eval_log(sample_log, str(referent), format="json")
-        os.chmod(referent, 0o600)
+        os.chmod(referent, 0o644)
+        os.chmod(referent.parent, 0o700)
         private = referent.read_bytes()
         umask = os.umask(0o022)
         try:

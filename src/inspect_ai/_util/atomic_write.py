@@ -50,7 +50,6 @@ deliberately; they could be unified later if the extra features are wanted
 on the text path too.
 """
 
-import errno
 import os
 import secrets
 import stat
@@ -118,13 +117,12 @@ def _replaced(target: str) -> _Replaced:
     - A regular file limits the mode to its own. When it is the current
       user's alone (their file, with no other hard link) its whole mode and
       its group are then restored (:func:`_keep_own_permissions`); the temp
-      file has no group bits until then, as its group may be another one.
-    - A symbolic link to a regular file limits the group and other bits to
-      that file's, since the data may have been read through the link. The
-      link is resolved by name here, so one re-pointed after the data was
-      read is not detected. A link that leads to no file passes nothing on;
-      one that cannot be resolved for another reason gives a file for its
-      owner only.
+      file is for its owner only until then, as its group may be another one.
+    - A symbolic link gives a file for its owner only. The data may have
+      been read through the link, from a file that its directory keeps
+      private whatever its mode. The link is looked for by name when the
+      write starts, so one removed or replaced after the data was read is
+      not detected.
     - Any other entry, and none, passes nothing on.
 
     Windows has no file owner to compare and only a read-only bit, so nothing
@@ -138,33 +136,23 @@ def _replaced(target: str) -> _Replaced:
     except FileNotFoundError:
         return nothing
     if stat.S_ISLNK(entry.st_mode):
-        try:
-            referent = os.stat(target)
-        except (FileNotFoundError, NotADirectoryError):
-            return nothing
-        except OSError as ex:
-            if ex.errno == errno.ELOOP:
-                return nothing
-            return _Replaced(create_mode=0o600, own=None)
-        if not stat.S_ISREG(referent.st_mode):
-            return nothing
-        # the owner is now the writer, so only the bits for others are limited
-        return _Replaced(create_mode=0o600 | (referent.st_mode & 0o066), own=None)
+        return _Replaced(create_mode=0o600, own=None)
     if not stat.S_ISREG(entry.st_mode):
         return nothing
     if entry.st_uid == os.geteuid() and entry.st_nlink == 1:
-        return _Replaced(create_mode=entry.st_mode & 0o606, own=entry)
+        return _Replaced(create_mode=entry.st_mode & 0o600, own=entry)
     return _Replaced(create_mode=entry.st_mode & 0o666, own=None)
 
 
 def _keep_own_permissions(fd: int, own: os.stat_result) -> None:
     """Give the open temp file the whole mode, and the group, of ``own``.
 
-    The temp file was created with the owner and other bits of that mode,
-    limited by the umask, and no group bits. The permissions are set on the
-    open file, not by name: the name could by now be a link. When this user
-    may not give the file the group of ``own``, it gets no group bits, since
-    they would apply to another group.
+    The temp file was created with the owner bits of that mode, limited by
+    the umask, and no others. The permissions are set on the open file, not
+    by name: the name could by now be a link. When this user may not give
+    the file the group of ``own``, it gets no group bits, since they would
+    apply to another group, and for others only the bits that group had,
+    since its members are now among them.
     """
     created = os.fstat(fd)
     keep = own.st_mode & 0o777
@@ -172,7 +160,7 @@ def _keep_own_permissions(fd: int, own: os.stat_result) -> None:
         try:
             os.fchown(fd, -1, own.st_gid)
         except OSError:
-            keep &= ~0o070
+            keep &= ~0o077 | ((keep >> 3) & 0o007)
     if keep != created.st_mode & 0o777:
         os.fchmod(fd, keep)
 
@@ -200,7 +188,8 @@ def atomic_write(
             remote writes.
         fsync: Whether to ``fsync()`` the temp file before renaming.
         mode: Permission bits to create the file with (capped by the umask),
-            in place of the umask default or an existing target's mode.
+            in place of the umask default and of anything the entry at the
+            target would pass on.
         make_parents: Whether to create missing parent directories. When
             ``False``, a missing parent raises ``FileNotFoundError``.
 
@@ -232,7 +221,8 @@ def atomic_write(
           itself is crash-durable.
         - A symbolic link at ``target_path`` is replaced by the file and
           never written through, so the write stays in the directory
-          ``target_path`` names. A link at a parent directory is followed.
+          ``target_path`` names. That file is for its owner only
+          (:func:`_replaced`). A link at a parent directory is followed.
         - On any exception (including ``KeyboardInterrupt``), the temp file
           is unlinked and the exception re-raised; the target is untouched.
           (CPython delivers ``KeyboardInterrupt`` to the main thread only,
