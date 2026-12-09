@@ -1,15 +1,28 @@
 """Runs the prototype's scenario tasks in Docker and checks their exec registrations."""
 
 import json
+import subprocess as sp
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, NamedTuple
 
+import httpx
 import pytest
-from test_helpers.utils import skip_if_no_docker
+from test_helpers.utils import is_docker_installed, skip_if_no_docker
 
 from inspect_ai import Task, eval
-from inspect_ai._telemetry._ids import traceparent
-from inspect_ai._telemetry._settings import AGENT_TELEMETRY_ENV, EXEC_REGISTRATIONS_ENV
+from inspect_ai._telemetry._ids import (
+    otel_sample_span_id,
+    otel_span_id,
+    traceparent,
+)
+from inspect_ai._telemetry._settings import (
+    AGENT_TELEMETRY_ENV,
+    CORRELATOR_ENV,
+    EXEC_REGISTRATIONS_ENV,
+)
+from inspect_ai._telemetry.otel._mapping import SAMPLE_SPAN_NAME
 from inspect_ai.dataset import Sample
 from inspect_ai.event import SandboxEvent, SpanBeginEvent, ToolEvent
 from inspect_ai.log import EvalSample
@@ -182,3 +195,211 @@ def test_sample_containers_have_inspect_labels(
         "inspect.run_id": log.eval.run_id,
         "inspect.epoch": "1",
     }
+
+
+# The live pipeline: Inspect's exporter, the correlator and Tetragon, with the
+# telemetry stack's collector and Jaeger. Needs the telemetry VM's Docker
+# context and the stack running (prototypes/agent_telemetry/stack).
+
+JAEGER = "http://localhost:16686"
+OTLP = "http://localhost:4318"
+
+
+def stack_running(tetragon: bool) -> bool:
+    try:
+        httpx.get(f"{JAEGER}/api/v3/services", timeout=2).raise_for_status()
+    except httpx.HTTPError:
+        return False
+    if not tetragon:
+        return True
+    result = sp.run(
+        ["docker", "exec", "tetragon", "tetra", "status"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    return "running" in result.stdout
+
+
+def require_stack(tetragon: bool = True) -> None:
+    """Skip unless the stack is running; checked in the test, not at collection."""
+    if not is_docker_installed() or not stack_running(tetragon):
+        pytest.skip(
+            "Needs the telemetry stack (Jaeger, and Tetragon) on the Docker host."
+        )
+
+
+class JaegerSpan(NamedTuple):
+    name: str
+    span_id: str
+    parent_id: str | None
+    service: str
+    attributes: dict[str, Any]
+    start: int
+    end: int
+    error: bool
+
+
+def jaeger_spans(sample_uuid: str) -> list[JaegerSpan]:
+    now = datetime.now(timezone.utc)
+    response = httpx.get(
+        f"{JAEGER}/api/v3/traces",
+        params={
+            "query.service_name": "inspect_ai",
+            "query.start_time_min": (now - timedelta(hours=1)).isoformat(),
+            "query.start_time_max": (now + timedelta(minutes=5)).isoformat(),
+            "query.attributes": json.dumps({"inspect.sample.uuid": sample_uuid}),
+        },
+        timeout=10,
+    )
+    if response.status_code == 404:
+        return []
+    response.raise_for_status()
+    spans: list[JaegerSpan] = []
+    for resource in response.json()["result"]["resourceSpans"]:
+        service = next(
+            a["value"]["stringValue"]
+            for a in resource["resource"]["attributes"]
+            if a["key"] == "service.name"
+        )
+        for scope in resource["scopeSpans"]:
+            for span in scope["spans"]:
+                spans.append(
+                    JaegerSpan(
+                        name=span["name"],
+                        span_id=span["spanId"],
+                        parent_id=span.get("parentSpanId") or None,
+                        service=service,
+                        attributes={
+                            a["key"]: next(iter(a["value"].values()))
+                            for a in span.get("attributes", [])
+                        },
+                        start=int(span["startTimeUnixNano"]),
+                        end=int(span["endTimeUnixNano"]),
+                        # OTLP JSON gives enums as integers; 2 is ERROR.
+                        error=span.get("status", {}).get("code")
+                        in (2, "STATUS_CODE_ERROR"),
+                    )
+                )
+    return spans
+
+
+def wait_for_spans(
+    sample_uuid: str, ready: Callable[[list[JaegerSpan]], bool], timeout: float = 30
+) -> list[JaegerSpan]:
+    deadline = time.monotonic() + timeout
+    while True:
+        spans = jaeger_spans(sample_uuid)
+        if ready(spans) or time.monotonic() > deadline:
+            return spans
+        time.sleep(1)
+
+
+def live_pipeline(monkeypatch: pytest.MonkeyPatch, *, correlator: bool) -> None:
+    monkeypatch.setenv("INSPECT_OTEL_ENABLED", "1")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", OTLP)
+    monkeypatch.setenv(CORRELATOR_ENV, "1" if correlator else "")
+
+
+def process_spans(spans: list[JaegerSpan]) -> list[JaegerSpan]:
+    return [s for s in spans if s.name.startswith("process ")]
+
+
+def tool_spans(sample: EvalSample, function: str) -> list[str]:
+    """OTel span IDs of the sample's tool spans for `function`, in order."""
+    assert sample.uuid is not None
+    return [
+        otel_span_id(sample.uuid, e.id)
+        for e in sample.events
+        if isinstance(e, SpanBeginEvent) and e.type == "tool" and e.name == function
+    ]
+
+
+def check_roots(sample: EvalSample, spans: list[JaegerSpan]) -> None:
+    """Each bash call's root process is a span under its tool span, with its marker and PID."""
+    assert sample.uuid is not None
+    by_tool_span = {
+        otel_span_id(sample.uuid, e.span_id): e
+        for e in sample.events
+        if isinstance(e, SandboxEvent) and e.action == "exec" and e.span_id is not None
+    }
+    for tool_span in tool_spans(sample, "bash"):
+        event = by_tool_span[tool_span]
+        assert event.metadata is not None
+        (root,) = [
+            s
+            for s in process_spans(spans)
+            if s.parent_id == tool_span
+            and s.attributes["inspect.attribution"] == "root"
+        ]
+        assert root.name == "process timeout"
+        assert root.attributes["inspect.exec.marker"] == event.metadata["exec_marker"]
+        assert int(root.attributes["process.pid"]) == event.metadata["host_pid"]
+        children = [s for s in process_spans(spans) if s.parent_id == tool_span]
+        assert "process bash" in {s.name for s in children}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("name", ["hello", "pip", "background", "forge"])
+def test_correlated_scenario_has_process_spans_under_its_tool_spans(
+    name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    require_stack()
+    live_pipeline(monkeypatch, correlator=True)
+    sample, _ = run_scenario(name, "api", monkeypatch, tmp_path)
+    assert sample.uuid is not None
+    bash_spans = tool_spans(sample, "bash")
+    sample_span = otel_sample_span_id(sample.uuid)
+
+    def ready(spans: list[JaegerSpan]) -> bool:
+        parents = {s.parent_id for s in process_spans(spans)}
+        return set(bash_spans) <= parents and any(
+            s.name == SAMPLE_SPAN_NAME for s in spans
+        )
+
+    spans = wait_for_spans(sample.uuid, ready)
+    check_roots(sample, spans)
+    processes = process_spans(spans)
+    assert all(s.service == "inspect_ai.correlator" for s in processes)
+    assert not [s for s in spans if s.name == "inspect_root_missing"]
+    (root,) = [s for s in spans if s.name == SAMPLE_SPAN_NAME]
+    assert root.attributes["inspect.telemetry.complete"] is True
+
+    # Processes of Inspect's own execs in the `init` span, which hooks don't
+    # see, are the only ones whose parent isn't in the trace.
+    span_ids = {s.span_id for s in spans}
+    init_spans = {
+        otel_span_id(sample.uuid, e.id)
+        for e in sample.events
+        if isinstance(e, SpanBeginEvent) and e.name == "init"
+    }
+    assert {s.parent_id for s in processes} - span_ids <= init_spans
+    assert {s.attributes["inspect.attribution"] for s in processes} <= {
+        "root",
+        "descendant",
+        "sample_only",
+        "forged_marker",
+    }
+
+    if name == "pip":
+        under_pip = [s for s in processes if s.parent_id == bash_spans[0]]
+        assert len(under_pip) >= 4
+    if name == "background":
+        # The nohup orphan was reparented to the container's init.
+        (touch,) = [s for s in processes if s.name == "process touch"]
+        assert touch.parent_id == sample_span
+        assert touch.attributes["inspect.attribution"] == "sample_only"
+    if name == "forge":
+        # `env INSPECT_EXEC_ID=<first marker> /bin/true` in the second call.
+        (forged,) = [
+            s
+            for s in processes
+            if s.attributes["inspect.attribution"] == "forged_marker"
+            and s.parent_id == bash_spans[1]
+        ]
+        assert forged.name == "process true" and forged.error
+        assert any(
+            s.attributes["inspect.clone_parent"] is True
+            for s in processes
+            if s.parent_id == bash_spans[0]
+        )
