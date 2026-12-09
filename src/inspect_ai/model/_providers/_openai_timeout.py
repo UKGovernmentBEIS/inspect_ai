@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from typing import Any
 
@@ -33,7 +34,7 @@ def openai_client_timeout(
         raise ValueError(
             "timeout model arg must be a positive number of seconds"
         ) from None
-    if timeout <= 0:
+    if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout model arg must be a positive number of seconds")
     return timeout
 

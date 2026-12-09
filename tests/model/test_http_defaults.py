@@ -1052,7 +1052,9 @@ async def test_timeout_model_arg_wins(api_factory: Any) -> None:
     assert seen["connect"] == DEFAULT_CONNECT_TIMEOUT
 
 
-@pytest.mark.parametrize("value", [0, -1, True, "not-a-number"])
+@pytest.mark.parametrize(
+    "value", [0, -1, True, "not-a-number", float("nan"), float("inf")]
+)
 def test_invalid_timeout_model_arg_is_rejected(value: Any) -> None:
     with pytest.raises(ValueError, match="positive number"):
         openai_api(timeout=value)
