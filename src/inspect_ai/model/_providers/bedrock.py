@@ -690,7 +690,9 @@ class BedrockAPI(ModelAPI):
                 and tokens >= config.max_tokens
             ):
                 # Converse rejects a budget that is not below `max_tokens`
-                # unless the request has the interleaved thinking beta
+                # unless the request has the interleaved thinking beta. Not
+                # every model takes the beta, so a budget from
+                # `reasoning_effort` is left out for all of them alike.
                 warn_once(
                     logger,
                     f"bedrock model '{self.model_name}': reasoning_effort="
