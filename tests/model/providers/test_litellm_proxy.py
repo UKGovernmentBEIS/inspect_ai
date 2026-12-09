@@ -8,12 +8,19 @@ Reasoning round trips through a proxy are in `test_litellm_proxy_reasoning.py`.
 """
 
 import json
+import os
+import select
+import signal
 import socket
+import subprocess
+import sys
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, NamedTuple
 
@@ -30,6 +37,7 @@ from test_helpers.litellm_proxy.proxy import (
     CALL_ID_HEADER,
     LiteLLMProxy,
     isolate_model_info,
+    machine_slot,
     run_litellm_proxy,
     skip_if_no_litellm_proxy,
     skip_if_no_litellm_proxy_database,
@@ -4793,3 +4801,100 @@ def test_fallback_pool_priced_as_alias_is_when_called(
     called = _served_cost(pool_stub, pool, pool)
     assert called is not None
     assert _served_cost(pool_stub, "primary", pool) == pytest.approx(called)
+
+
+# --- the test helper's own containers ----------------------------------------
+
+TESTS_DIR = Path(__file__).parents[2]
+
+# Starts a database and a proxy without waiting for a machine slot, prints its
+# owner label and its reaper's pid, then waits to be killed.
+_OWNER_SCRIPT = """\
+import sys
+import time
+from pathlib import Path
+
+from test_helpers.litellm_proxy import proxy
+
+with proxy._postgres() as database:
+    proxy._start_proxy(Path(sys.argv[1]), None, (), database)
+    print(proxy.owner_label(), proxy._reapers[0].pid, flush=True)
+    time.sleep(600)
+"""
+
+# Prints a line once it holds the slot, then holds it until stdin closes.
+_SLOT_SCRIPT = """\
+import sys
+from pathlib import Path
+
+from test_helpers.litellm_proxy.proxy import machine_slot
+
+with machine_slot(Path(sys.argv[1]), 1):
+    print("held", flush=True)
+    sys.stdin.read()
+"""
+
+
+def _helper_process(script: str, *args: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, "-c", script, *args],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        cwd=TESTS_DIR,
+    )
+
+
+def _owned(kind: list[str], label: str) -> list[str]:
+    return subprocess.run(
+        ["docker", *kind, "--filter", f"label={label}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+
+
+@skip_if_no_litellm_proxy_database
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL])
+def test_killed_test_process_leaves_no_containers(
+    sig: signal.Signals, tmp_path: Path
+) -> None:
+    owner = _helper_process(_OWNER_SCRIPT, str(tmp_path))
+    assert owner.stdout is not None
+    label, reaper = owner.stdout.readline().split()
+    try:
+        assert len(_owned(["ps", "-aq"], label)) == 2
+        assert len(_owned(["network", "ls", "-q"], label)) == 1
+        if sig == signal.SIGTERM:
+            # what terminates a test run reaches every process of the user
+            os.kill(int(reaper), sig)
+        owner.send_signal(sig)
+        owner.wait()
+        deadline = time.monotonic() + 30
+        while _owned(["ps", "-aq"], label) or _owned(["network", "ls", "-q"], label):
+            assert time.monotonic() < deadline, "the killed process's containers stayed"
+            time.sleep(0.5)
+    finally:
+        owner.kill()
+        for kind, remove in (
+            (["ps", "-aq"], ["rm", "-f", "-v"]),
+            (["network", "ls", "-q"], ["network", "rm"]),
+        ):
+            if ids := _owned(kind, label):
+                subprocess.run(["docker", *remove, *ids], capture_output=True)
+
+
+def test_machine_slot_admits_one_process_at_a_time(tmp_path: Path) -> None:
+    with machine_slot(tmp_path, 1):
+        waiter = _helper_process(_SLOT_SCRIPT, str(tmp_path))
+        assert waiter.stdout is not None
+        try:
+            assert not select.select([waiter.stdout], [], [], 2)[0]
+        except BaseException:
+            waiter.kill()
+            raise
+    try:
+        assert waiter.stdout.readline() == "held\n"
+    finally:
+        waiter.kill()
+        waiter.wait()
