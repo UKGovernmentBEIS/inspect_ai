@@ -104,13 +104,14 @@ def adds_no_turn(event: "ModelEvent") -> bool:
 
     Native compaction's events have no message and a non-agent origin, which
     is `"compaction"` or, inside a final scope such as a scorer's, that
-    scope's origin. An agent turn with no message (e.g. a sentinel's refusal)
-    and logs that predate `origin` are kept.
+    scope's origin. An agent turn with no message (e.g. a sentinel's refusal),
+    a bridged agent's `"utility"` request with none (a sidecar ending it) and
+    logs that predate `origin` are kept.
     """
     return (
         event.output.empty
         and event.origin is not None
-        and not is_agent_turn(event.origin)
+        and not is_checked_turn(event.origin)
     )
 
 

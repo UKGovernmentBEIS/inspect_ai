@@ -665,13 +665,13 @@ def test_message_accumulator_skips_native_compaction_request(origin: str) -> Non
     assert output.completion == "Hi there!"
 
 
-@pytest.mark.parametrize("origin", ["agent", None])
+@pytest.mark.parametrize("origin", ["agent", "utility", None])
 def test_message_accumulator_keeps_an_agent_turn_without_a_message(
     origin: str | None,
 ) -> None:
     """An agent turn with no message (e.g. a sentinel's refusal) is still the latest turn.
 
-    So is an event from a log written before `origin` was recorded.
+    So is a bridged agent's utility request, and an event from a log written before `origin` was recorded.
     """
     user1 = ChatMessageUser(content="Hello")
     event1 = _make_model_event([user1], "Hi there!")
