@@ -1,13 +1,47 @@
-# Telemetry stack: an OTel Collector that receives Inspect's traces and log records over OTLP, and
-# Jaeger v2 for viewing traces. Tetragon is added in phase 6.
+# Telemetry stack: Tetragon, an OTel Collector that receives Inspect's traces and log records
+# over OTLP and Tetragon's raw JSON export through its filelog receiver, and Jaeger v2 for
+# viewing traces. Runs in the telemetry VM:
 #
 #   docker compose -f prototypes/agent_telemetry/stack/compose.yaml up -d
 #
 # Ports are published on the Docker host's loopback interface. Lima forwards them to localhost
-# on macOS: OTLP gRPC 4317, OTLP/HTTP 4318, Jaeger UI and API 16686.
+# on macOS: OTLP gRPC 4317, OTLP/HTTP 4318, Jaeger UI and API 16686, Tetragon metrics 2112.
 name: agent-telemetry
 
 services:
+  tetragon:
+    # v1.8.0 manifest list (amd64 and arm64), released 2026-10-30.
+    image: quay.io/cilium/tetragon:v1.8.0@sha256:5ed9088a1582131d71b06c98e0d549a37a71ae63ab13aabefc7a47553c822a9d
+    # The correlator reads events with `docker exec tetragon ...` (INSPECT_TETRAGON_SOURCE).
+    container_name: tetragon
+    pid: host
+    cgroup: host
+    privileged: true
+    command:
+      - --export-filename=/var/log/tetragon/tetragon.log
+      # The default is 600; 644 lets the VM user and the collector read the export.
+      - --export-file-perm=644
+      # Only INSPECT_EXEC_ID is exported from process environments.
+      - --enable-process-environment-variables
+      - --filter-environment-variables=INSPECT_EXEC_ID
+      - --enable-ancestors=base
+      - --enable-process-ns
+      - --metrics-server=:2112
+      # Policies in this directory are loaded at each start.
+      - --tracing-policy-dir=/etc/tetragon/tetragon.tp.d
+    volumes:
+      - /sys/kernel/btf/vmlinux:/var/lib/tetragon/btf:ro
+      - /var/log/tetragon:/var/log/tetragon
+      - ./tetragon/policies:/etc/tetragon/tetragon.tp.d:ro
+    ports:
+      - "127.0.0.1:2112:2112"
+    healthcheck:
+      test: ["CMD-SHELL", "tetra status | grep -q 'Health Status: running'"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    restart: unless-stopped
+
   collector:
     image: otel/opentelemetry-collector-contrib:0.166.0
     command: ["--config=/etc/otelcol/collector.yaml"]
@@ -16,11 +50,13 @@ services:
     volumes:
       - ./collector.yaml:/etc/otelcol/collector.yaml:ro
       - collector-data:/data
+      - /var/log/tetragon:/var/log/tetragon:ro
     ports:
       - "127.0.0.1:4317:4317"
       - "127.0.0.1:4318:4318"
     depends_on:
       - jaeger
+      - tetragon
     restart: unless-stopped
 
   jaeger:
