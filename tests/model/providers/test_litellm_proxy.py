@@ -2734,6 +2734,7 @@ PARAMETER_REJECTED = (
             "none",
             "value",
         ),
+        # xAI's wording for a value it does not know, as `max` once was
         (
             'litellm.BadRequestError: XaiException - {"code":"invalid-argument",'
             '"error":"Invalid reasoning effort."}',
@@ -3188,6 +3189,15 @@ def test_litellm_proxy_gemini_effort(
     alias: str, effort: Effort, sent: str | None, thinking: dict[str, Any] | None
 ) -> None:
     assert _gemini_request(alias, effort) == (sent, thinking)
+
+
+@pytest.mark.parametrize(
+    "effort,sent", [("max", "xhigh"), ("xhigh", "xhigh"), ("none", "none")]
+)
+def test_litellm_proxy_grok_effort(effort: Effort, sent: str) -> None:
+    # xAI accepts `max` but documents no level above `xhigh`; `none` is
+    # dropped only once xAI rejects it
+    assert _gemini_request("xai/grok-4.7", effort) == (sent, None)
 
 
 def test_litellm_proxy_gemini_budget_yields_to_extra_body() -> None:

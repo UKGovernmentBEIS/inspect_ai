@@ -944,7 +944,8 @@ model's default. One warning names the requested and the sent value. Later
 requests use the recorded result without a failed attempt. Rejections are
 fast 400s (LiteLLM's before any upstream call). `supports_max_reasoning_effort()`
 is true, so `max` is sent rather than lowered by the family check (which only
-recognizes OpenAI models, and would lower Claude's `max`).
+recognizes OpenAI models, and would lower Claude's `max`). Grok is the
+exception: its `max` is sent as `xhigh` (see Grok above).
 
 **Limitation.** LiteLLM refuses effort entirely for models its map does not
 mark as reasoning models (e.g. grok-3-mini, and any unknown model on the
