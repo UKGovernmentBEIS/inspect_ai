@@ -209,10 +209,9 @@ def _get_json(
 def _no_database(root: str, headers: dict[str, str]) -> bool:
     """Whether the proxy's `/health/readiness` reports that it has no database."""
     try:
-        response = httpx.get(
+        body = httpx.get(
             f"{root}/health/readiness", headers=headers, timeout=MODEL_INFO_TIMEOUT
-        )
-        body = response.json() if response.is_success else None
+        ).json()
     except (httpx.HTTPError, ValueError):
         return False
     return isinstance(body, dict) and body.get("db") == "Not connected"

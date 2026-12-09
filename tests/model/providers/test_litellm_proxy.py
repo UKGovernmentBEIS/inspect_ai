@@ -373,7 +373,7 @@ class ModelInfoStub:
     team_info: tuple[int, Any] = KEY_NOT_FOUND
     """Status and body for /team/info."""
     readiness: tuple[int, Any] = (200, {"status": "healthy", "db": "connected"})
-    """Status and body for /health/readiness."""
+    """Status and body for /health/readiness (bytes are sent as they are)."""
 
     def model_info_requests(self) -> list[dict[str, str]]:
         return [r for r in self.requests if r["path"].endswith("/model/info")]
@@ -398,7 +398,9 @@ def model_info_stub(clear_model_info_cache: None) -> Iterator[ModelInfoStub]:
             }
             for path, reply in replies.items():
                 if path in self.path:
-                    status, body = reply[0], json.dumps(reply[1]).encode()
+                    status, body = reply
+                    if not isinstance(body, bytes):
+                        body = json.dumps(body).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -674,6 +676,27 @@ def test_unexplained_key_info_500_without_a_database_is_no_aliases(
 
 @skip_if_no_openai_package
 @pytest.mark.parametrize(
+    "readiness",
+    [
+        # a gateway that doesn't serve it
+        (404, {"detail": "Not Found"}),
+        (200, b"<html></html>"),
+        (200, ["ok"]),
+    ],
+)
+def test_unexplained_key_info_500_is_reported_when_readiness_says_nothing(
+    model_info_stub: ModelInfoStub, readiness: tuple[int, Any]
+) -> None:
+    model_info_stub.key_info = UNEXPLAINED_500
+    model_info_stub.readiness = readiness
+    with pytest.raises(PrerequisiteError) as ex:
+        _key_alias_provider(model_info_stub, "unlisted")
+    assert "could not be read" in str(ex.value)
+    assert "HTTP 500: Internal server error" in str(ex.value)
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
     "key_info,team_info,cause",
     [
         (
@@ -712,6 +735,9 @@ def test_alias_read_failure_reported(
     [warning] = warnings
     assert "Could not read the key and team model aliases" in warning
     assert cause in warning
+    # only a 500 leaves the cause open
+    asked = any("/health/readiness" in r["path"] for r in model_info_stub.requests)
+    assert asked == (key_info[0] == 500)
 
 
 @skip_if_no_openai_package
