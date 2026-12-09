@@ -264,4 +264,4 @@ def test_exported_limit_range_round_trips_through_yaml(tmp_path: Path) -> None:
     assert exported["eval_config"]["limit"] == [1, 3]
 
     params = RunConfigInput.model_validate(exported).to_params()
-    assert tuple(params["limit"]) == (1, 3)
+    assert params["limit"] == (1, 3)
