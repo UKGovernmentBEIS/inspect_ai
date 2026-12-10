@@ -356,7 +356,10 @@ class _ZipMemberChunks(AsyncGenerator[bytes, None]):
         # when a stranded read is closed, GeneratorExit lands at an await
         # above, and a close awaited there raises "coroutine ignored
         # GeneratorExit", leaking the stream. __aexit__ owns every other exit.
-        await self._stream.aclose()
+        # Shielded: a decompressing stream's close cannot be retried, so
+        # __aexit__ could not finish one that a cancelled scope abandoned.
+        with anyio.CancelScope(shield=True):
+            await self._stream.aclose()
         member._active_streams.discard(self._stream)
         # reached only when the stream was consumed to its end: a stream
         # closed early is never treated as verified

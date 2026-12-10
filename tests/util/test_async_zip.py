@@ -17,7 +17,7 @@ from test_helpers.utils import skip_if_trio
 
 from inspect_ai._util.async_bytes_reader import adapt_to_reader
 from inspect_ai._util.async_zip import AsyncZipReader, CentralDirectory, ZipCrcError
-from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.asyncfiles import AsyncFilesystem, _BytesByteReceiveStream
 from inspect_ai._util.compression_transcoding import _DeflateCompressStream
 from inspect_ai._util.zip_common import ZipCompressionMethod, ZipEntry
 
@@ -942,3 +942,36 @@ async def test_member_iteration_refuses_a_concurrent_read(
                     with anyio.fail_after(5):
                         await anext(chunks)
                 tg.cancel_scope.cancel()
+
+
+async def test_scope_cancelled_at_the_last_read_still_closes_the_member(
+    test_zip_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The close at exhaustion must not be abandoned by a cancelled scope.
+
+    A scope cancelled during a member's last read is delivered at the next
+    checkpoint, which is in the close that follows. A decompressing stream
+    cannot be closed a second time, so `__aexit__` could not make up for it.
+    """
+
+    class Source(_BytesByteReceiveStream):
+        closed = False
+
+        async def aclose(self) -> None:
+            await anyio.lowlevel.checkpoint()  # a local file's close yields
+            self.closed = True
+
+    async with AsyncFilesystem() as fs:
+        reader = AsyncZipReader(fs, str(test_zip_file))
+        async with await reader.open_member_raw("test.json") as raw:
+            source = Source(b"".join([chunk async for chunk in raw]))
+
+        async def open_source(*args: object) -> Source:
+            return source
+
+        with anyio.CancelScope() as scope:
+            async with await reader.open_member("test.json") as member:
+                monkeypatch.setattr(fs, "read_file_bytes", open_source)
+                async for _ in member:
+                    scope.cancel()
+        assert source.closed
