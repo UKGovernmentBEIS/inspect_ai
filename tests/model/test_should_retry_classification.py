@@ -944,7 +944,9 @@ def test_bedrock_client_payload_non_encoding_cause_does_not_retry() -> None:
     assert decision.retry is False
 
 
-def test_bedrock_stream_without_stop_reason_classifies_as_transient() -> None:
+@pytest.mark.parametrize("missing", ["a stop reason", "usage"])
+def test_bedrock_stream_ended_early_classifies_as_transient(missing: str) -> None:
+    """A stream that ends before its stop reason or its usage is retried."""
     from inspect_ai.model._providers.bedrock import (
         BedrockAPI,
         BedrockStreamEndedError,
@@ -952,7 +954,7 @@ def test_bedrock_stream_without_stop_reason_classifies_as_transient() -> None:
 
     api = BedrockAPI.__new__(BedrockAPI)
     ex = BedrockStreamEndedError(
-        "Streaming response ended without delivering a stop reason."
+        f"Streaming response ended without delivering {missing}."
     )
     decision = api.should_retry(ex)
     assert isinstance(decision, RetryDecision)
