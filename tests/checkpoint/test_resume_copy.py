@@ -305,6 +305,23 @@ async def test_a_destination_that_is_another_path_to_the_source_dir_is_refused(
     assert _files(source_dir) == before
 
 
+async def test_a_bare_source_log_name_is_found_in_the_working_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _build_source(tmp_path)
+    monkeypatch.chdir(tmp_path / "logs")
+    dest = str(tmp_path / "new.checkpoints")
+
+    await seed_from_source(
+        source=CheckpointSource(log="src.eval", sample_id="s1", checkpoint_id=3),
+        destination_eval_dir=dest,
+        epochs=[1],
+        log_location=str(tmp_path / "new.eval"),
+    )
+
+    assert (Path(sample_checkpoints_dir(dest, "s1", 1)) / "ckpt-00003.json").exists()
+
+
 async def test_a_stale_destination_dir_holds_only_the_seeded_copy(
     tmp_path: Path,
 ) -> None:

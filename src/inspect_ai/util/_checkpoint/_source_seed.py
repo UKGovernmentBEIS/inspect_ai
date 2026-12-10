@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 import anyio
 
 from inspect_ai._util._async import tg_collect
-from inspect_ai._util.file import local_path
+from inspect_ai._util.file import absolute_file_path, local_path
 from inspect_ai._util.log_layout import eval_checkpoints_dir
 from inspect_ai._util.trace import trace_action
 from inspect_ai.util._restic import resolve_restic
@@ -98,7 +98,10 @@ async def seed_from_source(
             or the destination is the source's own eval checkpoints dir,
             or the trim refuses the copy (see ``trim_to_committed``).
     """
-    source_eval_dir = local_path(eval_checkpoints_dir(source.log, None))
+    # absolute first: a bare file name has no dir to put the checkpoints dir in
+    source_eval_dir = local_path(
+        eval_checkpoints_dir(absolute_file_path(source.log), None)
+    )
     destination_eval_dir = local_path(destination_eval_dir)
     if _real_dir(destination_eval_dir) == _real_dir(source_eval_dir):
         raise ValueError(
