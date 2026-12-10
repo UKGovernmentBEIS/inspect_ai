@@ -14,7 +14,10 @@ from bisect import bisect_left, bisect_right
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Callable, Iterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterator
+
+if TYPE_CHECKING:
+    from inspect_ai.util._limit import _WorkingLimit
 
 
 class _Timeline:
@@ -152,24 +155,14 @@ class SampleTiming:
     _timeline: _Timeline = field(default_factory=_Timeline)
     # spans whose work is not yet closed (open, or pending classification)
     _spans: dict["_WorkSpan", None] = field(default_factory=dict)
-    # optional hook invoked when the sample resumes accruing working time
-    # after a wait (used by monitor_working_limit() to reschedule wakeups)
-    _on_working_resumed: Callable[[], None] | None = field(
+    # active scoped working limits while monitor_working_limit() is running
+    # (`None` when the monitor is not running)
+    _scoped_limits: dict["_WorkingLimit", None] | None = field(
         default=None, init=False, repr=False
     )
 
     def now(self) -> float:
         return self.clock()
-
-    def is_waiting(self) -> bool:
-        """Whether the sample is currently waiting (not accruing working time)."""
-        return self.open_waits > 0 and not any(
-            span._active_start is not None for span in self._spans
-        )
-
-    def _notify_working_resumed(self) -> None:
-        if self._on_working_resumed is not None:
-            self._on_working_resumed()
 
     def open_wait(self) -> None:
         if self.open_waits == 0:
@@ -182,7 +175,6 @@ class SampleTiming:
             start = self.open_start
             self.open_start = None
             self.add_wait(start, self.now())
-            self._notify_working_resumed()
 
     def add_wait(
         self,
@@ -317,8 +309,6 @@ class _WorkSpan:
         timing._spans[self] = None
         if parent is not None:
             parent.hold()
-        if timing.open_waits > 0:
-            timing._notify_working_resumed()
 
     def hold(self) -> None:
         if self._holds == 0:
@@ -337,8 +327,6 @@ class _WorkSpan:
                     self._parent.release()
             else:
                 self._active_start = self._timing.now()
-                if self._timing.open_waits > 0:
-                    self._timing._notify_working_resumed()
 
     def close(self) -> None:
         if self._closed:
