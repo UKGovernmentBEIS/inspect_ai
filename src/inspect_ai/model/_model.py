@@ -464,13 +464,22 @@ class ModelAPI(abc.ABC):
         self.base_url = base_url
         self.api_key = api_key
         self.api_key_vars = api_key_vars
-        self._client_requests = _ModelClientRequests()
+        self._init_client_requests()
         # Stable pooling identity for connection_key(). Captured from the
         # constructor before _apply_api_key_overrides() runs and never mutated
         # afterwards, so it survives api_key rotation (e.g. a credential hook
         # refreshing self.api_key via initialize()). See connection_key().
         self.initial_api_key = api_key
         self._apply_api_key_overrides()
+
+    def _init_client_requests(self) -> None:
+        """Create the tracker before requests, even if client setup is deferred.
+
+        Keep the same tracker across reinitialization so active requests and
+        pending rebuilds remain coordinated.
+        """
+        if not hasattr(self, "_client_requests"):
+            self._client_requests = _ModelClientRequests()
 
     def _apply_api_key_overrides(self) -> None:
         from inspect_ai.hooks._hooks import has_api_key_override, override_api_key
