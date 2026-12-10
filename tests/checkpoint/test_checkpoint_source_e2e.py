@@ -31,7 +31,7 @@ from checkpoint.transcript_store_cache import (
     CACHE_DIR_ENV,
     redirect_transcript_store_cache_dir,
 )
-from inspect_ai import Task, eval, eval_retry, task, task_with
+from inspect_ai import SampleSource, Task, eval, eval_retry, task, task_with
 from inspect_ai._sentinel._scope import ModelOrigin, sentinel_scope, sentinel_solving
 from inspect_ai._util import asyncfiles
 from inspect_ai._util.error import PrerequisiteError
@@ -484,6 +484,37 @@ def test_a_source_on_a_samples_own_config_is_refused(tmp_path: Path) -> None:
     ):
         eval(task, log_dir=str(tmp_path))
     assert not list(tmp_path.iterdir())
+
+
+def test_a_source_on_an_added_samples_own_config_is_refused(tmp_path: Path) -> None:
+    sample_config = CheckpointConfig(
+        source=CheckpointSource(log=UNREAD_SOURCE, sample_id=2)
+    )
+
+    class AddsASample(SampleSource):
+        def __init__(self) -> None:
+            self.added = False
+
+        def initial_samples(self) -> list[Sample]:
+            return [Sample(id=1, input="Count.", target=ANSWER)]
+
+        async def next_samples(self) -> list[Sample] | None:
+            if self.added:
+                return None
+            self.added = True
+            return [
+                Sample(id=2, input="Count.", target=ANSWER, checkpoint=sample_config)
+            ]
+
+    log = eval(
+        Task(dataset=AddsASample(), solver=generate()),
+        model=MODEL,
+        log_dir=str(tmp_path),
+    )[0]
+
+    assert log.status == "error"
+    assert log.error is not None
+    assert "(id 2) with a checkpoint source in its own" in log.error.message
 
 
 def test_a_source_sample_id_the_eval_does_not_run_fails_before_the_log(

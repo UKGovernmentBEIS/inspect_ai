@@ -2230,6 +2230,13 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         ``dynamic_id_token``).
                         """
                         nonlocal dynamic_count
+                        if getattr(sample.checkpoint, "source", None) is not None:
+                            raise ValueError(
+                                f"SampleSource added a sample (id {sample.id!r}) "
+                                "with a checkpoint source in its own checkpoint "
+                                "config. A source can only be set at the task or "
+                                "eval layer."
+                            )
                         generated = sample.id is None
                         if generated:
                             generated_id = ""
