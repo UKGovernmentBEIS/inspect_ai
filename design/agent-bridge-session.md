@@ -27,8 +27,9 @@ around the session that lets the error it raises propagate. Handlers never
 raise a sample-ending error: the session answers the request with an error
 response and ends the sample itself by raising the error when its block
 exits. The session is built from the same functions
-`sandbox_agent_bridge()` uses today; `sandbox_agent_bridge()` itself is
-not changed.
+`sandbox_agent_bridge()` uses today, imported from where they are;
+`sandbox_agent_bridge()` and the rest of the sandbox bridge's code are not
+changed.
 
 ## Why
 
@@ -91,22 +92,6 @@ Non-goals:
 
 ## Current behaviour
 
-### Callers
-
-Every caller enters `sandbox_agent_bridge()` and reads three attributes of
-the yielded `SandboxAgentBridge`. In inspect_swe (`src/inspect_swe/`:
-`_claude_code`, `_codex_cli`, `_gemini_cli`, `_opencode`, `_pi`,
-`_kimi_code`, `_mini_swe_agent`, `_deepseek_harness`, `_antigravity` and
-the three `acp/_agents`), uses are `bridge.state` (27), `bridge.port` (15)
-and `bridge.mcp_server_configs` (17), plus one read of
-`bridge.bridged_tools`. The repo's own direct uses are the examples
-`examples/evals_in_eval/claude.py` and `examples/http_proxy/claude.py`
-(`examples/http_proxy/remap.py` relays HTTP to the proxy) and tests in
-several areas, mostly `tests/agent/` with others under `tests/log/`,
-`tests/sentinel/`, `tests/tools/`, `tests/util/` and `tests/` itself.
-Nothing outside Inspect calls
-the service closures or `SandboxAgentBridge`'s constructor.
-
 ### What `sandbox_agent_bridge()` does
 
 The architecture, components and lifecycle are described in
@@ -148,10 +133,9 @@ flowchart TB
     BODY -.->|"unwinds into"| EXIT
 ```
 
-Split by whether the work depends on the transport:
-
-Transport-independent (`ai/agent/_bridge/sandbox/bridge.py`,
-`sandbox/service.py`, `sandbox/types.py`, `sandbox/host_tool.py`):
+Its host-side work, apart from the sandbox, proxy and file queue
+(`ai/agent/_bridge/sandbox/bridge.py`, `sandbox/service.py`,
+`sandbox/types.py`, `sandbox/host_tool.py`):
 
 - Refuses bridged tools under a tamper-evident store
   (`sample_record_writer().check_supported`). The in-process
@@ -184,8 +168,11 @@ Transport-independent (`ai/agent/_bridge/sandbox/bridge.py`,
 - Runs the failure monitor (`_monitor_failure`) in its task group, so a
   requested failure cancels the agent; after the block, raises a requested
   failure or the kept limits in place of what the agent unwound with
-  (`_error_after_unwind`); a termination found anywhere in the escaping
-  exception wins.
+  (`_error_after_unwind`); a termination that Inspect's control-flow
+  search (`find_control_flow()` in `ai/util/_sandbox/service.py`) finds in
+  the escaping exception wins over both. That search follows exception
+  group leaves, explicit causes (`raise ... from`) and implicit context, so
+  a termination survives a cleanup error raised while it was handled.
 - Yields inside `untracked_sandbox_execs()`, so sandbox commands in the
   block are not known work.
 
@@ -197,20 +184,6 @@ closed with `limit_error is None`, later requests refused, and the closed
 scope's limit returned by `_error_after_unwind`. The sandbox service runs
 its methods in tasks started before any such scope, so the sandbox bridge
 never meets this case.
-
-Transport-specific:
-
-- Injects the sandbox tools, makes the queue instance id, and runs
-  `sandbox_service()` (`ai/util/_sandbox/service.py`) as the tools user,
-  which polls the file queue, rejects malformed RPC envelopes, routes a
-  `LimitExceededError` raised by a method to the active sample, and on a
-  termination writes a `Terminating` reply (bounded by
-  `TERMINATING_REPLY_TIMEOUT`, 30 seconds) before raising it.
-- Starts the proxy with `exec_remote`, monitors it (`_monitor_proxy`,
-  `_ProxyStderr`), waits for it to listen inside a sandbox identity scope,
-  and kills it on exit; logs instead of raising a cleanup error after the
-  agent completed.
-- Builds `mcp_server_configs` with `http://localhost:<port>/mcp/<name>`.
 
 The proxy (`inspect_sandbox_tools/_agent_bridge/proxy.py`, shipped in the
 sandbox tools binary) does the HTTP side: it refuses with a 400 a body without
@@ -310,8 +283,11 @@ filtering and forwarding as a `dict`, so the session forwards only what
 `forward_client_headers` allows, as the sandbox bridge does. (The reused
 `filter_sandbox_client_headers()` drops any input that is not a `dict`
 today, so the session normalizes the mapping first.) The Google
-handler takes the model name the client put in the URL path and forwards
-no headers, as today.
+handler's `model` argument is the model name the client put in the URL
+path. That argument decides routing and the requested model the session
+records, even when the body names a different `model`, as the proxy makes
+the path's model authoritative today. The Google handler forwards no
+headers, as today.
 
 A transport is used like this, and wraps it in a context manager of its
 own for eval authors, with the shape of `sandbox_agent_bridge()`:
@@ -461,7 +437,11 @@ rules hold for every transport:
   returned normally first. That cancellation can cut off the transport's
   reply, as it can a requested failure's reply today. When both happen, a
   termination wins over a requested failure, whichever came first, as a
-  termination in the escaping exception wins today.
+  termination in the escaping exception wins today. Mechanism: a handler
+  catches the termination `_forward_provider_errors` re-raises, records it
+  in the session's own slot and passes it to the existing `request_fail`
+  to wake the monitor; the session's exit checks that slot first, so
+  `request_fail` keeping the first error it is given changes nothing.
 - **A termination wins over an enclosing cancellation.** Once a
   termination is recorded, the session raises it on every way out of the
   block, including an exit by cancellation from an enclosing scope (an
@@ -472,13 +452,16 @@ rules hold for every transport:
   delivering a pending enclosing cancellation before the error the
   session raises (`_deliver_enclosing_cancellation` in
   `_error_after_unwind`) applies to requested failures and kept limits
-  only. Mechanism: the session's exit checks for a recorded termination
-  before anything else, on the cancellation path too; no timer.
-- **A termination from the block wins too.** A termination that no
-  handler recorded but that escapes from the block (raised by native tool
-  approval or a sentinel in the agent's own code, say), bare or inside an
-  exception group, also wins over requested failures and kept limits, as
-  `sandbox_agent_bridge()` finds an escaping termination first today.
+  only. Mechanism: the session's exit checks its termination slot before
+  anything else, on the cancellation path too; no timer.
+- **A termination from the block wins too.** When no handler recorded a
+  termination, an exception leaving the block in which Inspect's
+  control-flow search (`find_control_flow()`) finds one (raised by native
+  tool approval or a sentinel in the agent's own code, say) has that
+  termination raised in place of requested failures and kept limits,
+  wherever the search finds it: the exception itself, an exception group
+  leaf, an explicit cause or an implicit context. This is the recognition
+  `sandbox_agent_bridge()` applies to its escaping exception today.
 - **Callers preserve the error.** The session ends the sample the way an
   agent does today: the error escapes as an ordinary exception and the
   sample runner handles it when it arrives (`TerminateSampleError` in
@@ -598,25 +581,26 @@ flowchart TB
 | The session block, the four handlers, error bodies per API, the termination route through the failure monitor and its precedence at exit, the misuse checks on each call, the entry refusals | Session (new module `ai/agent/_bridge/session.py`, error bodies in `ai/agent/_bridge/_errors.py`) |
 | Receiving requests, request format checks, authentication, size, rate, concurrency and timeout limits, SSE, owning and joining its handler tasks, process supervision, cleanup | Transport |
 
-`sandbox_agent_bridge()` is not changed, apart from any import moves the
-implementation makes: it keeps its proxy wire format, bridged tools,
-termination route and every entry context it has today. The session builds
-its bridge state with the existing bridge class (the spike constructed a
-`SandboxAgentBridge` with no sandbox); whether it uses that class with
-its sandbox-only attributes unused or a slimmer one, and whether the
-shared functions stay in `sandbox/` or move to a shared module, is the
-implementation's choice, provided `sandbox_agent_bridge()` is unchanged.
+`sandbox_agent_bridge()` is not changed, and no file under
+`ai/agent/_bridge/sandbox/` changes: it keeps its proxy wire format,
+bridged tools, termination route and every entry context it has today. The
+session imports the shared functions from where they are and uses a
+`SandboxAgentBridge` as its bridge state, with its sandbox-only attributes
+unused (the spike constructed one with no sandbox). So the session module
+imports private names from the sandbox package; moving them to a shared
+module belongs to the later rebuild of `sandbox_agent_bridge()` (see Not
+this design).
 
 ### Cost check
 
 - Handlers in the caller's task: no new mechanism; the spike shows the
   processing already runs there.
 - Failure monitor, kept limits, exit rules, provider-error forwarding and
-  the generate closures: the existing functions, reused. A termination from
-  a public handler goes to the same monitor, which must let a termination
-  replace an earlier requested failure (`request_fail` keeps the first
-  error today); `sandbox_agent_bridge()` never routes a termination there,
-  so that precedence does not change its behaviour.
+  the generate closures: the existing functions, reused unchanged. A
+  termination from a public handler is kept in the session's own slot and
+  wakes the same monitor through `request_fail`; the exit checks the slot
+  first, so the monitor needs no change for a termination to win over an
+  earlier requested failure.
 - The session block itself: about the size of the supervision part of
   `sandbox_agent_bridge()`'s body (a task group, the monitor task, the
   exit handling), without the sandbox, proxy and bridged-tool parts.
@@ -715,8 +699,9 @@ not apply to every transport. It can be added later on top of the session.
 
 No migration required.
 
-- `sandbox_agent_bridge()`: not changed, apart from any import moves.
-  The proxy and its RPC format do not change.
+- `sandbox_agent_bridge()`: not changed; no file under
+  `ai/agent/_bridge/sandbox/` changes. The proxy and its RPC format do not
+  change.
 - New public names in `inspect_ai.agent`: `agent_bridge_session`,
   `AgentBridgeSession`, `AgentBridgeResponse`. Additive.
 - `agent_bridge()` (in-process) is unchanged.
@@ -789,7 +774,7 @@ be exercised inside an eval on `mockllm`, in the ordinary test job.
 
 The implementation is agent code, so it runs the gated agent tests
 locally with `pytest --runslow --runapi tests/agent/`, as AGENTS.md's
-gated-test table says, whether or not shared functions move: Docker
+gated-test table says: Docker
 running for the slow tests, and an OpenAI or Anthropic key for the
 live-provider cases (without `--runapi` those are skipped even with
 `--runslow`). These include the existing sandbox bridge Docker tests
@@ -800,11 +785,12 @@ session's own tests and the affected bridge tests run a second time with
 `--runtrio` as well, as the repository's slow-tests guidance asks for
 async plumbing; the Trio run has the same Docker and key prerequisites.
 
-The CI `log` slow-test area runs a `sandbox_agent_bridge()` in Docker on
-changes under `src/inspect_ai/agent/_bridge/sandbox/`. If the
-implementation moves any shared function out of that directory, the
-area's path filter in `.github/workflows/build.yml` gains the module it
-moves to; if nothing moves, no CI change. No new job or secret.
+CI coverage is unchanged. The CI `log` slow-test area, which runs a
+`sandbox_agent_bridge()` in Docker, is triggered by changes under
+`src/inspect_ai/log/_tamper_evident/`, which this change's store
+requirement touches; the shared functions stay under
+`src/inspect_ai/agent/_bridge/sandbox/`, so its path filter needs no edit.
+No new job or secret.
 
 ## Implementation plan
 
@@ -816,11 +802,11 @@ moves to; if nothing moves, no CI change. No new job or secret.
    checks, the active-sample entry requirement, the refusal under a
    tamper-evident store, header mapping normalization, the termination
    route through the failure monitor with its precedence, and the per-API
-   error bodies (`ai/agent/_bridge/_errors.py`). Export the three names
-   from `inspect_ai/agent/__init__.py`. `sandbox_agent_bridge()` is not
-   changed beyond import moves; if a shared function moves out of
-   `sandbox/`, also extend the `log` area's path filter in
-   `.github/workflows/build.yml`.
+   error bodies (`ai/agent/_bridge/_errors.py`). Add the store requirement
+   naming `agent_bridge_session()` beside the existing ones in
+   `ai/log/_tamper_evident/_supported.py`. Export the three names from
+   `inspect_ai/agent/__init__.py`. Nothing under `ai/agent/_bridge/sandbox/`
+   changes.
 2. **Docs.** A "Custom transports" section in `docs/agent-bridge.qmd`
    (handler contract, what the transport owns, task ownership, the limit
    rule, preserving the session's error and shielding cleanup, the
