@@ -3,11 +3,13 @@
 import logging
 from unittest.mock import patch
 
+import anyio.to_thread
+
 from inspect_ai._util.constants import SKIP_TRANSCRIPT_DISPATCH
 from inspect_ai.event import Event
 from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._logger import LoggerEvent, LoggingMessage
-from inspect_ai.log._transcript import Transcript
+from inspect_ai.log._transcript import Transcript, suppress_events
 
 
 def _info(data: str) -> InfoEvent:
@@ -198,3 +200,34 @@ def test_reentrant_duplicate_callback_subscriptions_use_independent_guards() -> 
     tr._event(_info("outer"))
 
     assert seen == ["outer", "inner", "outer", "inner"]
+
+
+def test_suppressed_events_are_dropped() -> None:
+    """Events recorded or updated inside `suppress_events` are not stored or delivered."""
+    tr = Transcript()
+    received: list[Event] = []
+    tr._subscribe(received.append)
+    before, after = _info("before"), _info("after")
+    tr._event(before)
+
+    with suppress_events():
+        tr._event(_info("inside"))
+        tr._event_updated(before)
+    tr._event(after)
+
+    assert received == [before, after]
+    assert list(tr.events) == [before, after]
+
+
+async def test_suppressed_events_from_worker_thread_are_dropped() -> None:
+    """A worker thread started inside `suppress_events` copies the context."""
+    tr = Transcript()
+    received: list[Event] = []
+    tr._subscribe(received.append)
+
+    with suppress_events():
+        await anyio.to_thread.run_sync(tr._event, _info("worker inside"))
+    await anyio.to_thread.run_sync(tr._event, _info("worker after"))
+
+    assert _info_data(received) == ["worker after"]
+    assert _info_data(list(tr.events)) == ["worker after"]

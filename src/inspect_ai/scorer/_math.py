@@ -703,6 +703,10 @@ def _parse_plain_expression(
 ) -> Any | None:
     if "\\" in candidate or re.search(r"\^\s*\{", candidate):
         return None
+    # A base subscript such as "1011_2" is LaTeX, like "1011_{2}"; Python would
+    # read the underscore as a digit separator and parse it as 10112
+    if re.search(r"(?<!\w)\d+_\d{1,2}(?![\d_])", candidate):
+        return None
     # An equation's halves inherit the whole candidate's policy: "z = 1+i" is
     # complex on both sides even though "z" alone does not look complex.
     if policy is None:
@@ -1206,8 +1210,8 @@ def _score_answer_worker(
     from sympy.core.cache import clear_cache  # type: ignore[import-untyped]
 
     try:
-        candidates = _answer_candidates(completion)
         try:
+            candidates = _answer_candidates(completion)
             # Parse the answer under each target's own symbol policy (at most
             # one parse per distinct policy) so the pair shares assumptions.
             answers = {

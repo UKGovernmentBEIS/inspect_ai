@@ -4,7 +4,7 @@ from typing import Annotated, Any, Callable, Iterator
 from pydantic import BaseModel, Field, WrapSerializer, field_serializer
 
 from inspect_ai._util.json import jsonable_python
-from inspect_ai._util.redact import redact_credentials, redact_url_userinfo
+from inspect_ai._util.redact import redact_credentials, redact_url
 from inspect_ai.model._generate_config import GenerateConfig, GenerateConfigForLog
 from inspect_ai.model._model import Model, get_model
 
@@ -92,8 +92,8 @@ def model_config_to_model(model_config: ModelConfig) -> Model:
 
 
 def base_url_for_log(base_url: str | None) -> str | None:
-    """Base URL as logs record it, with `user:password@` credentials redacted."""
-    return redact_url_userinfo(base_url) if base_url else base_url
+    """Base URL as logs record it, with its credentials redacted (see `redact_url()`)."""
+    return redact_url(base_url) if base_url else base_url
 
 
 def model_args_for_log(

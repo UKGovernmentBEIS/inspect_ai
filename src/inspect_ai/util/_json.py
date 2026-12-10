@@ -365,8 +365,10 @@ def resolve_schema_references(schema: dict[str, Any]) -> dict[str, Any]:
 
     def _resolve_refs(obj: Any, expanding: frozenset[str] = frozenset()) -> Any:
         if isinstance(obj, dict):
-            if "$ref" in obj and obj["$ref"].startswith("#/$defs/"):
-                ref_key = obj["$ref"].split("/")[-1]
+            # "$ref" can also be a property name, whose value is a schema
+            ref = obj.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                ref_key = ref.split("/")[-1]
                 if ref_key in definitions:
                     # Replace with a deep copy of the definition
                     resolved = deepcopy(definitions[ref_key])

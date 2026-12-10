@@ -239,10 +239,13 @@ class ActiveSample:
         self.retry_wait: ActiveSampleRetryWait | None = None
         self._interrupt_action: SampleCancelAction | None = None
         self._limit_exceeded_error: LimitExceededError | None = None
+        self._sentinel_failure: Exception | None = None
+        self._solve_ended = False
         # One-shot terminal signal (see `terminal` / `wait_terminal`).
         # Created lazily on first wait — anyio.Event() needs a running async
         # context — and set by whichever terminal transition fires first
-        # (complete / interrupt / limit_exceeded, all on the eval's loop).
+        # (complete / interrupt / limit_exceeded / sentinel_failed, all on the
+        # eval's loop).
         self._terminal_event: anyio.Event | None = None
         self.event_send: MemoryObjectSendStream[SampleEvent] | None = None
         self.event_receive: MemoryObjectReceiveStream[SampleEvent] | None = None
@@ -308,6 +311,10 @@ class ActiveSample:
         if self._interrupt_action is not None:
             self._fire_on_interrupt("user_cancel")
             tg.cancel_scope.cancel()
+        elif self._sentinel_failure is not None:
+            # kept while the sample initialized (a checked step in a sample
+            # hook), when there was no task group to cancel
+            tg.cancel_scope.cancel()
 
     def complete(self) -> None:
         self.completed = datetime.now(timezone.utc).timestamp()
@@ -317,14 +324,15 @@ class ActiveSample:
     def terminal(self) -> bool:
         """Whether the sample has reached a terminal transition.
 
-        True once the sample completed, an interrupt was stamped, or a limit
-        fired — the point after which an observer (the interim-scoring pass)
-        must stop touching its live state.
+        True once the sample completed, an interrupt was stamped, a limit
+        fired, or a sentinel failure was kept — the point after which an
+        observer (the interim-scoring pass) must stop touching its live state.
         """
         return (
             self.completed is not None
             or self._interrupt_action is not None
             or self._limit_exceeded_error is not None
+            or self._sentinel_failure is not None
         )
 
     async def wait_terminal(self) -> None:
@@ -454,6 +462,24 @@ class ActiveSample:
         self._fire_on_interrupt("limit")
         self.tg.cancel_scope.cancel()
 
+    def sentinel_failed(self, failure: Exception) -> None:
+        """End this attempt with a sentinel monitor's or protocol's failure.
+
+        The first failure is kept and the attempt's task group cancelled, as
+        for a working limit; the runner records the kept failure as the
+        sample's error once the group has exited. Cancellation reaches every
+        later checkpoint in the attempt, so code that catches the failure as
+        an `Exception` can't carry on. Later failures change nothing, and
+        neither does one raised once the solve has ended (`solve_ended`).
+        `on_interrupt` is not fired: no `InterruptEvent` source describes it.
+        """
+        if self._sentinel_failure is not None or self._solve_ended:
+            return
+        self._sentinel_failure = failure
+        self._fire_terminal()
+        if self.tg is not None:
+            self.tg.cancel_scope.cancel()
+
     def _fire_on_interrupt(
         self, cause: Literal["user_cancel", "limit", "system"]
     ) -> None:
@@ -485,6 +511,23 @@ class ActiveSample:
     @property
     def limit_exceeded_error(self) -> LimitExceededError | None:
         return self._limit_exceeded_error
+
+    @property
+    def sentinel_failure(self) -> Exception | None:
+        return self._sentinel_failure
+
+    def solve_ended(self) -> None:
+        """Mark the attempt's solve as over, before scoring and cleanup.
+
+        From here a sentinel failure neither ends the attempt nor refuses its
+        steps (`sentinel_failed`): what the sample still runs (scoring and end
+        hooks, task cleanup) behaves as it does for a sample with no failure.
+        """
+        self._solve_ended = True
+
+    @property
+    def solve_has_ended(self) -> bool:
+        return self._solve_ended
 
 
 def init_active_samples() -> None:
@@ -757,13 +800,30 @@ _active_model_event: ContextVar[ModelEvent | None] = ContextVar(
     "_active_model_event", default=None
 )
 
+# the calls registered with the active model event, in order
+_active_model_event_calls: ContextVar[list["ModelCall"] | None] = ContextVar(
+    "_active_model_event_calls", default=None
+)
+
 
 @contextlib.contextmanager
-def track_active_model_event(event: ModelEvent) -> Iterator[None]:
+def track_active_model_event(event: ModelEvent) -> Iterator[list["ModelCall"]]:
+    """Make `event` the active model event for the duration of the block.
+
+    Yields the `ModelCall`s that providers register with the event
+    (`set_active_model_event_call()`), for a caller whose provider method does
+    not return its call (`ModelAPI.compact()`). The transcript replaces the
+    event's call with a condensed copy, so a response the provider sets on its
+    call afterwards reaches the event only when the caller completes the event
+    with the call itself.
+    """
+    calls: list["ModelCall"] = []
     token = _active_model_event.set(event)
+    calls_token = _active_model_event_calls.set(calls)
     try:
-        yield
+        yield calls
     finally:
+        _active_model_event_calls.reset(calls_token)
         _active_model_event.reset(token)
 
 
@@ -792,9 +852,18 @@ def set_active_model_event_call(
     model_call = ModelCall.create(request, None, filter)
     event = _active_model_event.get()
     if event is not None:
+        calls = _active_model_event_calls.get()
+        if calls is not None:
+            calls.append(model_call)
         event.call = model_call
         transcript()._event_updated(event)
     return model_call
+
+
+def active_model_event_call() -> "ModelCall | None":
+    """The call most recently registered with the active model event, if any."""
+    calls = _active_model_event_calls.get()
+    return calls[-1] if calls else None
 
 
 def report_active_sample_retry() -> None:

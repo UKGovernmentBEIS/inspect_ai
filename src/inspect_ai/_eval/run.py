@@ -3,7 +3,7 @@ import logging
 import os
 from contextlib import ExitStack, asynccontextmanager
 from contextvars import Context, copy_context
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import replace
 from typing import (
     Any,
@@ -71,8 +71,15 @@ from inspect_ai.dataset._dataset import Dataset, Sample
 from inspect_ai.log import EvalConfig, EvalLog
 from inspect_ai.log._file import EvalLogInfo
 from inspect_ai.log._recorders import Recorder
+from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model import GenerateConfigArgs
-from inspect_ai.model._model import Model, ModelName, ensure_model_controller
+from inspect_ai.model._model import (
+    Model,
+    ModelName,
+    ensure_model_controller,
+    model_usage,
+    role_usage,
+)
 from inspect_ai.review._policy import ReviewPolicy, config_from_review_policies
 from inspect_ai.scorer._metric import to_metric_specs
 from inspect_ai.scorer._reducer import ScoreReducer, reducer_log_names
@@ -84,6 +91,7 @@ from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._checkpoint._layout import (
     eval_checkpoints_dir_from_config,
 )
+from inspect_ai.util._checkpoint.config import merge_checkpoint_configs
 from inspect_ai.util._display import display_type
 from inspect_ai.util._sandbox.environment import (
     SandboxEnvironmentConfigType,
@@ -144,6 +152,7 @@ async def eval_run(
     review: list[ReviewPolicy] | None = None,
     sentinel: Sentinels | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    tamper_evident_store: str | None = None,
     solver: Solver | SolverSpec | None = None,
     scanner: "Scanners | None" = None,
     scan_id: str | None = None,
@@ -377,6 +386,15 @@ async def eval_run(
                 elif task.review:
                     task_eval_config.review = config_from_review_policies(task.review)
 
+                # every way a task enters the run is configured here
+                if tamper_evident_store is not None:
+                    check_supported(
+                        checkpoint=merge_checkpoint_configs(
+                            task.checkpoint, None, eval_checkpoint
+                        ),
+                        sentinel=task.sentinel,
+                    )
+
                 # sentinel (eval_config already reflects an eval-level one)
                 if sentinel is not None:
                     task.sentinel = sentinel
@@ -420,11 +438,12 @@ async def eval_run(
                     task_args_passed=resolved_task.task_args,
                     model_args=resolved_task.model.model_args,
                     eval_config=task_eval_config,
-                    metadata=((metadata or {}) | (task.metadata or {})) or None,
+                    metadata=((task.metadata or {}) | (metadata or {})) or None,
                     viewer=task.viewer,
                     recorder=recorder,
                     header_only=header_only,
                     dynamic_dataset=task.sample_source is not None,
+                    tamper_evident_store=tamper_evident_store,
                     prior_created=resolved_task.sample_source.prior_created
                     if resolved_task.sample_source is not None
                     else None,
@@ -723,6 +742,10 @@ async def _run_task(
                                     f"{inner}"
                                 )
                                 result = unwritten_task_log(options.logger, inner)
+                                # task_run ran in this context, so its usage
+                                # is available even when the final write fails.
+                                result.stats.model_usage = deepcopy(model_usage())
+                                result.stats.role_usage = deepcopy(role_usage())
                     written_log = options.logger.pop_finished_log()
                     # task_scope swallows only its own cancellation (a
                     # run-level one propagates), so no log here means the
@@ -1207,6 +1230,16 @@ async def dispatch_tasks(
                                     options,
                                     sample_source=sample_source,
                                     display_name=retry_display_name,
+                                    # An unwritten attempt can have empty stats.
+                                    # Keep its inherited usage in that case.
+                                    initial_model_usage=deepcopy(
+                                        result.stats.model_usage
+                                        or options.initial_model_usage
+                                    ),
+                                    initial_role_usage=deepcopy(
+                                        result.stats.role_usage
+                                        or options.initial_role_usage
+                                    ),
                                 )
                         elif result is not None:
                             # no retry follows — unwind the runner's pre-mark, which

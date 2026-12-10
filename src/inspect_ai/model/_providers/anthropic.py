@@ -1,7 +1,6 @@
 import functools
 import json
 import os
-import re
 import time
 from contextvars import ContextVar
 from copy import copy, deepcopy
@@ -191,6 +190,7 @@ from inspect_ai.util._json import (
     json_schema_dump,
     set_additional_properties_false,
 )
+from inspect_ai.util._limit import usage_reported
 
 from ..._util.httpx import httpx_classify_retry
 from .._call_tools import TOOL_CALLS_FAIL_FAST, repeated_call_ids
@@ -202,7 +202,7 @@ from .._chat_message import (
     ChatMessageUser,
 )
 from .._generate_config import GenerateConfig, normalized_batch_config
-from .._model import ModelAPI, RetryDecision
+from .._model import CompactionNotApplied, ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
 from .._model_output import (
     ChatCompletionChoice,
@@ -233,8 +233,6 @@ from .._stream import (
 )
 from ._anthropic_batch import AnthropicBatcher
 from ._claude import (
-    UNPLACED_CLAUDE_4,
-    UNRECOGNIZED_CLAUDE,
     Adaptive,
     AdaptiveOnly,
     Budget,
@@ -244,26 +242,24 @@ from ._claude import (
     Thinking,
     Unset,
     accepted_effort,
-    claude_capabilities,
     default_max_tokens,
     is_thinking,
+    lacks_text_editor,
+    named_claude_capabilities,
     parse_claude_model,
+    predates_prompt_cache,
     resolve_thinking,
+    standard_claude_name,
+    takes_mid_conversation_system,
 )
 from ._first_party import FRONTIER_MODELS
 from .util import (
     check_azure_deployment_mismatch,
     environment_prerequisite_error,
     forced_tool_choice_degraded_metadata,
-    is_claude_4_0_model,
-    is_claude_fable_5_1_model,
-    is_claude_haiku_5_5_model,
-    is_claude_opus_5_5_model,
-    is_claude_sonnet_5_5_model,
     is_forced_tool_choice,
     model_base_url,
     normalize_stream_arg,
-    rejects_forced_tool_choice,
     require_azure_base_url,
     resolve_api_key,
 )
@@ -353,6 +349,23 @@ _last_request_start: ContextVar[float | None] = ContextVar(
 
 
 @dataclass
+class _RequestProgress:
+    """What one request of a generate call delivered before it ended."""
+
+    output: bool = False
+    """Whether it delivered output: a content block, or a whole message."""
+
+    message: Message | None = None
+    """The message as far as it arrived: a stream's snapshot once `message_start` arrived."""
+
+    iterations: Any = None
+    """The stream's last reported `usage.iterations`, which its snapshot drops."""
+
+    usage_model: str | None = None
+    """The model serving the stream when it last reported usage."""
+
+
+@dataclass
 class _ContinuationChain:
     """The requests sent so far for one generate call (a head and its continuations)."""
 
@@ -374,11 +387,38 @@ class _ContinuationChain:
     fallbacks: list[ModelFallback] = field(default_factory=list)
     """Refusal fallbacks of the requests that had one, in request order."""
 
+    produced: bool = False
+    """Whether a request returned a message, or delivered output or reported usage before an error."""
+
     def add(self, output: ModelOutput, served: list[ServedModelUsage]) -> None:
         """Add a request's output, and its usage attributed by serving model."""
+        self._include(output, served)
         self.requests += 1
+        self.produced = True
+
+    def add_failed(
+        self,
+        output: ModelOutput,
+        served: list[ServedModelUsage],
+        delivered_output: bool,
+    ) -> None:
+        """Add what the request that raised delivered before its error.
+
+        Args:
+            output: The usage and fallback its message reported so far, as a
+                successful request's output would (no usage when no message
+                arrived).
+            served: That usage attributed by serving model.
+            delivered_output: Whether the request delivered any output.
+        """
+        if output.usage is not None:
+            self._include(output, served)
+        if delivered_output or usage_reported(output.usage):
+            self.produced = True
+
+    def _include(self, output: ModelOutput, served: list[ServedModelUsage]) -> None:
         self.usage = sum_usage(self.usage, output.usage)
-        if self.requests == 1:
+        if self.requests == 0:
             self.input_context_tokens = (
                 output.input_context_tokens
                 if output.input_context_tokens is not None
@@ -387,6 +427,29 @@ class _ContinuationChain:
         self.served.extend(served)
         if output.fallback is not None:
             self.fallbacks.append(output.fallback)
+
+    def report_error(self, output: ModelOutput) -> None:
+        """Give an output converted from an error the chain's totals.
+
+        Its usage is priced per request at the model that served it: when no
+        request fell back, `metadata["served_usage"]` holds the chain's
+        breakdown, as a fallback's metadata does (see
+        `AnthropicAPI.served_model_usage`). It is a rejection
+        (`ModelOutput._rejection`) when no request of the chain produced
+        anything (see `produced`).
+        """
+        output._rejection = not self.produced
+        self.report(output)
+        if output.fallback is None and self.served:
+            output.metadata = (output.metadata or {}) | {
+                "served_usage": self._served_usage()
+            }
+
+    def _served_usage(self) -> list[dict[str, Any]]:
+        return [
+            {"model": part.model, "usage": part.usage.model_dump()}
+            for part in self.served
+        ]
 
     def report(self, output: ModelOutput) -> None:
         """Give the output returned for the generate call the chain's totals.
@@ -416,12 +479,7 @@ class _ContinuationChain:
                 ]
                 for key in ("handoffs", "iterations")
             }
-            | {
-                "served_usage": [
-                    {"model": part.model, "usage": part.usage.model_dump()}
-                    for part in self.served
-                ]
-            },
+            | {"served_usage": self._served_usage()},
         )
 
 
@@ -444,8 +502,6 @@ class _ResolvedCacheTtl(NamedTuple):
 
 _CACHE_DIAGNOSIS_BETA = "cache-diagnosis-2026-04-07"
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
-_CLAUDE_NAME = re.compile(r"claude-[a-zA-Z]")
-_KNOWN_CLAUDE_5 = re.compile(r"claude-(?:fable|mythos|opus|sonnet|haiku)-5")
 _CACHE_MISS_WARNING = (
     "anthropic cache diagnostics: cache miss detected (reason: {reason})."
 )
@@ -869,9 +925,31 @@ class AnthropicAPI(ModelAPI):
 
     @override
     def served_model_usage(self, output: ModelOutput) -> list[ServedModelUsage] | None:
+        # a part with no reported usage costs nothing, and must not need cost
+        # data: a part without it prices the whole call at the called model
+        served = self._served_parts(output)
+        if served is None:
+            return None
+        return [part for part in served if usage_reported(part.usage)] or None
+
+    def _served_parts(self, output: ModelOutput) -> list[ServedModelUsage] | None:
+        """Usage of a generate call split by the model that served it (see `served_model_usage`)."""
         fallback = output.fallback
         if output.usage is None:
             return None
+        # a pause_turn chain in which some request fell back (see
+        # `_ContinuationChain.report`), or an error converted to an output
+        # (see `_ContinuationChain.report_error`)
+        served_usage = (
+            (fallback if fallback is not None else output).metadata or {}
+        ).get("served_usage")
+        if isinstance(served_usage, list):
+            return [
+                ServedModelUsage(
+                    part["model"], ModelUsage.model_validate(part["usage"])
+                )
+                for part in served_usage
+            ]
         if fallback is None:
             # a Foundry model name is a deployment name, which need not name
             # the model the deployment serves
@@ -882,16 +960,6 @@ class AnthropicAPI(ModelAPI):
             ):
                 return [ServedModelUsage(f"anthropic/{output.model}", output.usage)]
             return None
-        # a pause_turn chain in which some request fell back (see
-        # `_ContinuationChain.report`)
-        served_usage = (fallback.metadata or {}).get("served_usage")
-        if isinstance(served_usage, list):
-            return [
-                ServedModelUsage(
-                    part["model"], ModelUsage.model_validate(part["usage"])
-                )
-                for part in served_usage
-            ]
         iterations = (fallback.metadata or {}).get("iterations")
         if isinstance(iterations, list) and any(
             isinstance(it, dict) and it.get("type") == "fallback_message"
@@ -907,6 +975,29 @@ class AnthropicAPI(ModelAPI):
         return self.served_model_usage(output) or [
             ServedModelUsage(f"anthropic/{self.service_model_name()}", output.usage)
         ]
+
+    def _failed_request_served_usage(
+        self, output: ModelOutput, progress: _RequestProgress
+    ) -> list[ServedModelUsage]:
+        """Usage a request reported before it raised, attributed to the model that served it.
+
+        Once the final `message_delta` reports each attempt's usage
+        (`fallback_message` iterations), each attempt is priced at its own
+        model, as for a request that succeeded. Before that, a stream's usage
+        is the count it last reported, attributed to the model the stream
+        named then (`progress.usage_model`): the declining model before a
+        handoff, the model sticky routing sent the turn to, or the model an
+        Azure deployment serves. Tokens a fallback produced after that report
+        are not counted. A usage report after a handoff that has no
+        per-attempt iterations is attributed entirely to the fallback model.
+        """
+        if (
+            output.usage is None
+            or progress.usage_model is None
+            or _is_fallback_iterations(progress.iterations)
+        ):
+            return self._request_served_usage(output)
+        return [ServedModelUsage(f"anthropic/{progress.usage_model}", output.usage)]
 
     @override
     def cache_write_ttl(self) -> str | None:
@@ -931,7 +1022,7 @@ class AnthropicAPI(ModelAPI):
             model_call: ModelCall | None = None
 
             # an error converted to an output below still reports the usage of
-            # the requests that succeeded before it
+            # the requests before it, and of the failed request up to its error
             chain = _ContinuationChain()
 
             # generate
@@ -1070,7 +1161,7 @@ class AnthropicAPI(ModelAPI):
                     _add_edit_compaction(
                         request=request,
                         betas=betas,
-                        has_1mm_context=self.is_claude_frontier(),
+                        has_1mm_context=self.claude_capabilities().context_1m,
                     )
 
                 # add compaction beta header if required
@@ -1143,7 +1234,7 @@ class AnthropicAPI(ModelAPI):
             except BadRequestError as ex:
                 handled = self.handle_bad_request(ex)
                 if isinstance(handled, ModelOutput):
-                    chain.report(handled)
+                    chain.report_error(handled)
                 return handled, model_call or ModelCall(request={})
 
             except APIStatusError as ex:
@@ -1154,7 +1245,7 @@ class AnthropicAPI(ModelAPI):
                         stop_reason="model_length",
                         error=ex.message,
                     )
-                    chain.report(too_large)
+                    chain.report_error(too_large)
                     return too_large, model_call or ModelCall(request={})
                 # Content-filter errors that arrive mid-stream surface as a plain
                 # APIStatusError (the SDK can't infer the 400 subclass once the
@@ -1162,7 +1253,7 @@ class AnthropicAPI(ModelAPI):
                 # convert them into a content_filter refusal.
                 handled = self.handle_bad_request(ex)
                 if isinstance(handled, ModelOutput):
-                    chain.report(handled)
+                    chain.report_error(handled)
                     return handled, model_call or ModelCall(request={})
                 raise ex
 
@@ -1307,11 +1398,14 @@ class AnthropicAPI(ModelAPI):
                     ChatMessageUser(content="Please continue working."),
                 ], output.usage
             elif compaction is not None:
-                raise NotImplementedError(
-                    "Anthropic compaction triggered but failed to compact."
+                raise CompactionNotApplied(
+                    "Anthropic compaction triggered but failed to compact.",
+                    output.usage,
                 )
             else:
-                raise NotImplementedError("Anthropic compaction did not trigger.")
+                raise CompactionNotApplied(
+                    "Anthropic compaction did not trigger.", output.usage
+                )
         elif isinstance(output, BadRequestError):
             # Check if model doesn't support compaction
             error_msg = str(output)
@@ -1344,8 +1438,8 @@ class AnthropicAPI(ModelAPI):
         It considers the result from the initial request the "head" and the result
         from the continuation the "tail". The returned output's usage is the sum
         over the head and every continuation, since each one is billed; `chain`
-        holds that sum as requests complete, so a caller can still report it
-        when a later continuation raises.
+        holds that sum as requests complete, plus the usage a request that
+        raises reported before its error, so a caller can still report it.
         """
         # each continuation re-sends the same cache_control, so it refreshes the
         # cache entry at its own prefill -- record it as the gap baseline
@@ -1365,41 +1459,57 @@ class AnthropicAPI(ModelAPI):
         # TODO: Bogus that we have to do this on each call. Ideally, it would be
         # done only once and ideally by non-provider specific code.
         batch_config = normalized_batch_config(config.batch)
-        if batch_config:
-            if not self._batcher:
-                self._batcher = AnthropicBatcher(
-                    self.client,
-                    batch_config,
-                    # TODO: In the future, we could pass max_retries and timeout
-                    # from batch_config falling back to config
-                    batch_admin_retry_config(
-                        self.model_name,
-                        config,
-                        self.should_retry,
-                        qualified_model_name=self.qualified_model_name,
-                    ),
+        progress = _RequestProgress()
+        try:
+            if batch_config:
+                if not self._batcher:
+                    self._batcher = AnthropicBatcher(
+                        self.client,
+                        batch_config,
+                        # TODO: In the future, we could pass max_retries and timeout
+                        # from batch_config falling back to config
+                        batch_admin_retry_config(
+                            self.model_name,
+                            config,
+                            self.should_retry,
+                            qualified_model_name=self.qualified_model_name,
+                        ),
+                    )
+                head_message = await self._batcher.generate_for_request(request)
+            elif streaming:
+                async with self.client.messages.stream(
+                    **request, timeout=self._generate_timeout(request, True)
+                ) as stream:
+                    head_message, _ = await _capture_compaction_from_stream(
+                        stream, progress
+                    )
+            else:
+                head_message = await self.client.messages.create(
+                    **request,
+                    stream=False,
+                    timeout=self._generate_timeout(request, False),
                 )
-            head_message = await self._batcher.generate_for_request(request)
-        elif streaming:
-            async with self.client.messages.stream(
-                **request, timeout=self._generate_timeout(request, True)
-            ) as stream:
-                head_message, _ = await _capture_compaction_from_stream(stream)
-        else:
-            head_message = await self.client.messages.create(
-                **request, stream=False, timeout=self._generate_timeout(request, False)
-            )
+            progress.output = True
+            progress.message = head_message
 
-        head_model_output, continuation_required = await model_output_from_message(
-            self.client,
-            self.service_model_name(),
-            head_message,
-            tools,
-            pending_tool_uses=pending_tool_uses,
-            pending_mcp_tool_uses=pending_mcp_tool_uses,
-            cache_diagnostics=self.cache_diagnostics_enabled(config),
-            span_recorder=span_recorder,
-        )
+            head_model_output, continuation_required = await model_output_from_message(
+                self.client,
+                self.service_model_name(),
+                head_message,
+                tools,
+                pending_tool_uses=pending_tool_uses,
+                pending_mcp_tool_uses=pending_mcp_tool_uses,
+                cache_diagnostics=self.cache_diagnostics_enabled(config),
+                span_recorder=span_recorder,
+            )
+        except Exception:
+            partial = _partial_output(self.service_model_name(), progress)
+            chain.add_failed(
+                partial,
+                self._failed_request_served_usage(partial, progress),
+                progress.output,
+            )
+            raise
         chain.add(head_model_output, self._request_served_usage(head_model_output))
 
         if continuation_required:
@@ -1612,8 +1722,16 @@ class AnthropicAPI(ModelAPI):
                 )
             else:
                 betas.append(FALLBACK_BETA)
+                # The API checks each entry as a request to that entry's
+                # model, and only Sonnet 5.5 accepts `between_tools`.
+                entry_thinking: dict[str, Any] = (
+                    {"thinking": {"type": "disabled"}}
+                    if isinstance(thinking, Off) and thinking.type == "between_tools"
+                    else {}
+                )
                 extra_body["fallbacks"] = [
-                    {"model": model} for model in config.fallback_models
+                    {"model": model} | entry_thinking
+                    for model in config.fallback_models
                 ]
 
         # look for any of our native fields not in GenerateConfig in extra_body
@@ -1629,16 +1747,8 @@ class AnthropicAPI(ModelAPI):
         return params, extra_body, headers, betas
 
     def claude_capabilities(self) -> ClaudeCapabilities:
-        """What the configured model supports.
-
-        A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new
-        models work without a package update. A Claude 4 name whose version
-        can't be read gets `UNPLACED_CLAUDE_4`.
-        """
-        caps = claude_capabilities(parse_claude_model(self.model_family()))
-        if caps is not None:
-            return caps
-        return UNPLACED_CLAUDE_4 if self.is_claude_4() else UNRECOGNIZED_CLAUDE
+        """What the configured model supports."""
+        return named_claude_capabilities(self.model_family())
 
     def thinking(self, config: GenerateConfig) -> Thinking:
         """What `config` asks of the configured model's thinking."""
@@ -1671,52 +1781,31 @@ class AnthropicAPI(ModelAPI):
     def apply_thinking_block_binding(
         self, request: dict[str, Any], betas: list[str]
     ) -> None:
-        """Opt into dropping prefix-mismatched thinking blocks on bound-thinking models.
+        """Opt into dropping thinking blocks whose prefix no longer matches.
 
-        Fable 5.1+, Mythos 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 bind thinking blocks to
-        the request prefix that produced them; solvers legitimately edit history, and without
-        drop_block such an edit fails the replay with a 400. Applied to every
-        request for these models — not only those replaying thinking blocks —
-        so the beta header stays uniform across a task's requests (the batcher
-        submits a single header set per batch). Mythos 5.1 and
-        claude-mythos-preview don't run the binding check but are opted in
-        with the rest of their name patterns. Claude names Inspect doesn't
-        recognise (a new codename, or a version newer than any known release)
-        are assumed to bind as well: models that don't bind accept the opt-in
-        (verified live on Claude 4.6 through Fable 5 and on Mythos 5, 5.1,
-        and preview). Applied on the
-        first-party API and,
-        for Sonnet 5.5 (verified live), on Bedrock: the binding-controls beta
-        arrives per model on bedrock/vertex and is not offered on foundry, so
-        other model/platform pairs stay opted out until verified, and a
-        history edit there can still 400. The API accepts `block_binding`
-        only with adaptive thinking, so Sonnet 5.5's `between_tools` and Haiku
-        5.5's `disabled` (`reasoning_effort="none"`) requests carry the beta
-        header but no binding config, and a history edit before a replayed
-        thinking block can still 400 there. A caller-supplied
-        `extra_body.thinking` shallow-merges over the request body and
-        replaces this binding config.
+        Applied for a release the capability table opts in (see
+        `ClaudeCapabilities.binding`), on a platform that offers the beta.
+        Solvers legitimately edit history, and on a model that binds thinking
+        blocks such an edit fails the replay with a 400 unless `drop_block` is
+        set. Applied to every request for these models, not only those
+        replaying thinking blocks, so the beta header stays uniform across a
+        task's requests (the batcher submits a single header set per batch).
+
+        The API accepts `block_binding` only with adaptive thinking, so a
+        `between_tools` or `disabled` request carries the beta header but no
+        binding config, and a history edit before a replayed thinking block
+        can still 400 there. It can also still 400 on a platform that doesn't
+        offer the beta. A caller-supplied `extra_body.thinking` shallow-merges
+        over the request body and replaces this binding config.
         """
-        family = self.model_family()
-        binds_thinking = (
-            self.is_claude_fable_5_1_or_later()
-            or self.is_claude_opus_5_5_or_later()
-            or self.is_claude_sonnet_5_5_or_later()
-            or self.is_claude_haiku_5_5_or_later()
-            or (
-                # is_claude_latest() also matches non-Claude names (e.g. a
-                # compatible endpoint), which must not have thinking forced on
-                _CLAUDE_NAME.search(family) is not None
-                and (
-                    self.is_claude_latest()
-                    or (self.is_claude_5() and _KNOWN_CLAUDE_5.search(family) is None)
-                )
-            )
-        )
-        binding_offered = not (
-            self.is_bedrock() or self.is_vertex() or self.is_azure()
-        ) or (self.is_bedrock() and self.is_claude_sonnet_5_5_or_later())
-        if binds_thinking and binding_offered:
+        binding = self.claude_capabilities().binding
+        if binding is None:
+            return
+        if self.is_bedrock():
+            binding_offered = binding.on_bedrock
+        else:
+            binding_offered = not (self.is_vertex() or self.is_azure())
+        if binding_offered:
             betas.append(_THINKING_BINDING_BETA)
             # adaptive thinking is the server default for these models (assumed
             # for unrecognised names), so sending it explicitly is accepted
@@ -1732,8 +1821,9 @@ class AnthropicAPI(ModelAPI):
         remains the schema-enforcement path on Fable/Mythos 5.1, Opus 5.5, and
         Sonnet 5.5.
         """
-        if is_forced_tool_choice(tool_choice) and rejects_forced_tool_choice(
-            self.model_family()
+        if (
+            is_forced_tool_choice(tool_choice)
+            and not self.claude_capabilities().forced_tool_choice
         ):
             warn_once(
                 logger,
@@ -1748,54 +1838,6 @@ class AnthropicAPI(ModelAPI):
             config.max_tokens is not None
             and config.max_tokens >= AUTO_STREAMING_MAX_TOKENS
         )
-
-    def is_claude_3(self) -> bool:
-        return re.search(r"claude-3-[a-zA-Z]", self.model_family()) is not None
-
-    def is_claude_3_5(self) -> bool:
-        return "claude-3-5-" in self.model_family()
-
-    def is_claude_3_7(self) -> bool:
-        return "claude-3-7-" in self.model_family()
-
-    def is_claude_4(self) -> bool:
-        return re.search(r"claude-[a-zA-Z]+-4", self.model_family()) is not None
-
-    def is_claude_4_0(self) -> bool:
-        return is_claude_4_0_model(self.model_family())
-
-    def is_claude_4_1(self) -> bool:
-        return self._is_claude_4_x(1)
-
-    def is_claude_4_5(self) -> bool:
-        return self._is_claude_4_x(5)
-
-    def is_claude_4_6(self) -> bool:
-        return self._is_claude_4_x(6)
-
-    def is_claude_4_7(self) -> bool:
-        return self._is_claude_4_x(7)
-
-    def is_claude_4_8(self) -> bool:
-        return self._is_claude_4_x(8)
-
-    def is_claude_5(self) -> bool:
-        return _is_claude_5(self.model_family())
-
-    def is_claude_fable_5_1_or_later(self) -> bool:
-        return is_claude_fable_5_1_model(self.model_family())
-
-    def is_claude_opus_5_5_or_later(self) -> bool:
-        """Opus 5.5 or a later Opus 5 point release."""
-        return is_claude_opus_5_5_model(self.model_family())
-
-    def is_claude_sonnet_5_5_or_later(self) -> bool:
-        """Sonnet 5.5 or a later Sonnet 5 point release."""
-        return is_claude_sonnet_5_5_model(self.model_family())
-
-    def is_claude_haiku_5_5_or_later(self) -> bool:
-        """Haiku 5.5 or a later Haiku 5 point release."""
-        return is_claude_haiku_5_5_model(self.model_family())
 
     def computer_use_toolset(self) -> bool:
         """Whether the computer tool is declared as Anthropic's computer toolset.
@@ -1841,62 +1883,12 @@ class AnthropicAPI(ModelAPI):
             and self.computer_toolset_available()
         )
 
-    def _is_claude_4_x(self, x: int) -> bool:
-        return (
-            re.search(r"claude-[a-zA-Z]+-4-" + str(x), self.model_family()) is not None
-        )
-
-    # attempt to not require an inspect package update for new models
-    # (assume that all capabilities of claude 4.6 are available in
-    # future model versions)
-    def is_claude_latest(self) -> bool:
-        # future minor version
-        if self.is_claude_4() and not (
-            self.is_claude_4_0()
-            or self.is_claude_4_1()
-            or self.is_claude_4_5()
-            or self.is_claude_4_6()
-            or self.is_claude_4_7()
-            or self.is_claude_4_8()
-        ):
-            return True
-        # future major version (newer than Claude 5, which is a known version)
-        elif (
-            not self.is_claude_3()
-            and not self.is_claude_3_5()
-            and not self.is_claude_3_7()
-            and not self.is_claude_4()
-            and not self.is_claude_5()
-        ):
-            return True
-        else:
-            return False
-
-    # many feature are 4.6+ which we call "frontier"
-    def is_claude_frontier(self) -> bool:
-        return (
-            self.is_claude_4_6()
-            or self.is_claude_4_7()
-            or self.is_claude_4_8()
-            or self.is_claude_5()
-            or self.is_claude_latest()
-        )
-
-    def is_claude_4_8_or_later(self) -> bool:
-        return self.is_claude_4_8() or self.is_claude_5() or self.is_claude_latest()
-
     # https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
     # Claude API and Claude Platform on AWS only; not Bedrock, Vertex, or Foundry.
     def supports_mid_conversation_system(self) -> bool:
         if self.is_bedrock() or self.is_vertex():
             return False
-        # claude-mythos-preview falls through is_claude_latest() → True, but
-        # the endpoint rejects role:"system" in messages with
-        # "role 'system' is not supported on this model" (verified 2026-06-10
-        # vs. claude-opus-4-8 which accepts it). Route via <system-reminder>.
-        if "mythos-preview" in self.service_model_name():
-            return False
-        return self.is_claude_4_8_or_later()
+        return takes_mid_conversation_system(self.model_family())
 
     # https://platform.claude.com/docs/en/build-with-claude/cache-diagnostics
     # Claude API only; not Bedrock or Vertex. Enabled when the caller opts
@@ -1950,17 +1942,29 @@ class AnthropicAPI(ModelAPI):
             name = strip_bedrock_cross_region(name)
         return f"anthropic/{name}"
 
+    @override
+    def model_family(self) -> str:
+        """The family name with its version dashed and after the line.
+
+        The capability checks in this provider read this, so a dotted or
+        version-first name (see `standard_claude_name`) is one release to
+        each of them.
+        """
+        return standard_claude_name(super().model_family())
+
     def input_tokens_name(self) -> str:
         """Model name used for looking up model input tokens."""
         from inspect_ai.model._model_info import _get_model_info_direct
 
         if "context-1m-2025-08-07" in self.betas:
             return "anthropic/claude-opus-4-6"  # 1MM
-        elif self.is_claude_latest():
+        elif self.claude_capabilities().unknown_release:
             # Unknown future version: assume the current 1M frontier.
             return FRONTIER_MODELS["anthropic"]  # 1MM
         elif (
-            self.is_claude_5() and _get_model_info_direct(self.canonical_name()) is None
+            (model := parse_claude_model(self.model_family())) is not None
+            and model.major == 5
+            and _get_model_info_direct(self.canonical_name()) is None
         ):
             # A Claude 5 variant not yet registered in the model-info database
             # (e.g. a tier-named claude-*-5 or a new codename): assume the 1M
@@ -1970,7 +1974,8 @@ class AnthropicAPI(ModelAPI):
             # database below.
             return FRONTIER_MODELS["anthropic"]  # 1MM
         else:
-            return super().input_tokens_name()
+            # the model database lists names as the Claude API writes them
+            return standard_claude_name(super().input_tokens_name())
 
     @override
     def should_retry(self, ex: BaseException) -> bool | RetryDecision:
@@ -2118,14 +2123,8 @@ class AnthropicAPI(ModelAPI):
             cache_prompt = (
                 config.cache_prompt if isinstance(config.cache_prompt, bool) else True
             )
-            if cache_prompt:
-                model_name = self.model_family()
-                if (
-                    "claude-3-sonnet" in model_name
-                    or "claude-2" in model_name
-                    or "claude-instant" in model_name
-                ):
-                    cache_prompt = False
+            if cache_prompt and predates_prompt_cache(self.model_family()):
+                cache_prompt = False
             if cache_prompt:
                 marked = _count_cache_breakpoints(input)
                 if marked > MAX_CACHE_BREAKPOINTS:
@@ -2217,16 +2216,8 @@ class AnthropicAPI(ModelAPI):
         cache_prompt = (
             config.cache_prompt if isinstance(config.cache_prompt, bool) else True
         )
-
-        # only certain claude models qualify
-        if cache_prompt:
-            model_name = self.model_family()
-            if (
-                "claude-3-sonnet" in model_name
-                or "claude-2" in model_name
-                or "claude-instant" in model_name
-            ):
-                cache_prompt = False
+        if cache_prompt and predates_prompt_cache(self.model_family()):
+            cache_prompt = False
 
         if cache_prompt:
             # system
@@ -2538,9 +2529,7 @@ class AnthropicAPI(ModelAPI):
         | BetaToolTextEditor20250728Param
         | None
     ):
-        # See: https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/text-editor-tool#before-using-the-text-editor-tool
-        # TODO: It would be great to enhance our `is_claude_xxx` functions to help here.
-        if self.model_family().startswith(("claude-3-5-haiku", "claude-3-opus")):
+        if lacks_text_editor(self.model_family()):
             return None
 
         # check for compatible 'text editor' tool
@@ -2558,19 +2547,19 @@ class AnthropicAPI(ModelAPI):
                 ]
             )
         ):
-            return (
-                BetaToolTextEditor20250728Param(
-                    type="text_editor_20250728", name="str_replace_based_edit_tool"
-                )
-                if self.is_claude_4() or self.is_claude_5() or self.is_claude_latest()
-                else BetaToolTextEditor20241022Param(
-                    type="text_editor_20241022", name="str_replace_editor"
-                )
-                if self.is_claude_3_5()
-                else ToolTextEditor20250124Param(
-                    type="text_editor_20250124", name="str_replace_editor"
-                )
-            )
+            match self.claude_capabilities().text_editor:
+                case "text_editor_20250728":
+                    return BetaToolTextEditor20250728Param(
+                        type="text_editor_20250728", name="str_replace_based_edit_tool"
+                    )
+                case "text_editor_20241022":
+                    return BetaToolTextEditor20241022Param(
+                        type="text_editor_20241022", name="str_replace_editor"
+                    )
+                case "text_editor_20250124":
+                    return ToolTextEditor20250124Param(
+                        type="text_editor_20250124", name="str_replace_editor"
+                    )
         # not a text_editor tool
         else:
             return None
@@ -2590,7 +2579,7 @@ class AnthropicAPI(ModelAPI):
             tool.name == "web_search"
             and tool.options
             and "anthropic" in tool.options
-            and (_supports_web_search(self.model_family()) or self.is_claude_frontier())
+            and self.claude_capabilities().web_search
         ):
             # Bedrock rejects the web search and web fetch tools with a 400
             if self.is_bedrock():
@@ -2609,7 +2598,9 @@ class AnthropicAPI(ModelAPI):
             # do we support dynamic filtering? (claude 4.6 and later; not
             # available on vertex)
             # https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#dynamic-filtering
-            web_search_filtering = self.is_claude_frontier() and not self.is_vertex()
+            web_search_filtering = (
+                self.claude_capabilities().web_search_filtering and not self.is_vertex()
+            )
             return _web_search_tool_params(
                 tool.options["anthropic"], web_search_filtering
             )
@@ -2621,7 +2612,9 @@ class AnthropicAPI(ModelAPI):
     ) -> BetaCodeExecutionTool20250825Param | None:
         if (
             tool.name == "code_execution"
-            and _supports_code_interpreter(self.model_family())
+            and self.claude_capabilities().code_execution
+            # Bedrock rejects the code execution tool with a 400
+            and not self.is_bedrock()
             and tool.options
             and "anthropic" in tool.options.get("providers", {})
         ):
@@ -2650,8 +2643,8 @@ class AnthropicAPI(ModelAPI):
                 ]
             )
         ):
-            # memory tool supported on Claude 4+ models
-            if _supports_memory(self.model_family()):
+            caps = self.claude_capabilities()
+            if caps.memory_on_bedrock if self.is_bedrock() else caps.memory:
                 return BetaMemoryTool20250818Param(
                     type="memory_20250818",
                     name="memory",
@@ -2683,51 +2676,6 @@ def _messages_contain_compaction(messages: list[ChatMessage]) -> bool:
                 if _is_compaction_content(content):
                     return True
     return False
-
-
-def _is_claude_5(model_name: str) -> bool:
-    """Check if a model name is a Claude 5 model.
-
-    Claude 5 model names carry no tier word (e.g. claude-fable-5,
-    claude-mythos-5); match any claude-<name>-5. This deliberately also matches
-    point-release, tier-named, and new-codename variants (claude-fable-5-1,
-    claude-opus-5, claude-saga-5) so they are treated as known Claude 5 models
-    without requiring a package update. Existing names with a digit before the
-    trailing -5 (claude-haiku-4-5, claude-3-5-*) do not match.
-    """
-    return re.search(r"claude-[a-zA-Z]+-5", model_name) is not None
-
-
-def _supports_web_search(model_name: str) -> bool:
-    """Check if the model supports Anthropic's native web search tool."""
-    # https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/web-search-tool#supported-models
-    # https://docs.anthropic.com/en/docs/about-claude/models/overview#model-aliases
-    # https://docs.anthropic.com/en/docs/about-claude/model-deprecations
-    return model_name.startswith(
-        ("claude-opus-4", "claude-sonnet-4", "claude-haiku-4", "claude-3-7-sonnet")
-    ) or model_name in ("claude-3-5-sonnet-latest", "claude-3-5-haiku-latest")
-
-
-def _supports_code_interpreter(model_name: str) -> bool:
-    # https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool#model-compatibility
-    # (all Claude 5 models — Opus, Sonnet, Fable, Mythos — support it)
-    return model_name.startswith(
-        (
-            "claude-opus-4",
-            "claude-sonnet-4",
-            "claude-haiku-4",
-            "claude-3-7-sonnet",
-            "claude-3-5-haiku-latest",
-        )
-    ) or _is_claude_5(model_name)
-
-
-def _supports_memory(model_name: str) -> bool:
-    """Check if the model supports Anthropic's native memory tool."""
-    # https://docs.claude.com/en/docs/agents-and-tools/tool-use/memory-tool
-    return model_name.startswith(
-        ("claude-sonnet-4", "claude-opus-4", "claude-haiku-4")
-    ) or _is_claude_5(model_name)
 
 
 _WEB_SEARCH_TOOL_TYPES = ("web_search_20250305", "web_search_20260209")
@@ -3848,11 +3796,11 @@ async def assistant_message_block_params(
 
     # move the first instance of thinking to the front (we only need to do this
     # for claude 3 models as we enable interleaved thinking for claude 4)
-    if message.model and message.model.startswith("claude-3"):
+    model = parse_claude_model(message.model) if message.model else None
+    if model is not None and model.major == 3:
         for i, c in enumerate(block_params):
-            if c["type"] in ["thinking", "redacted_thinking"] and i > 0:
-                block_params.pop(i)
-                block_params.insert(0, c)
+            if c["type"] in ["thinking", "redacted_thinking"]:
+                block_params.insert(0, block_params.pop(i))
                 break
 
     # filter out empty text content (sometimes claude passes empty text
@@ -4534,21 +4482,7 @@ async def model_output_from_message(
     if fail_fast_tools:
         asst_metadata[TOOL_CALLS_FAIL_FAST] = fail_fast_tools
 
-    # server-side refusal fallback: collect handoffs (in content order) so we
-    # can surface the serving model and a structured metadata entry. on a
-    # streaming mid-output decline `message.model` names the *requested* model,
-    # so the serving model is the final handoff's `to` model.
-    fallback_handoffs = [
-        {"from": from_model, "to": to_model}
-        for block in message.content
-        if getattr(block, "type", None) == "fallback"
-        for from_model, to_model in [_fallback_block_models(block)]
-    ]
-    serving_model = (
-        fallback_handoffs[-1]["to"] or message.model
-        if fallback_handoffs
-        else message.model
-    )
+    accounting = _message_accounting(message, model, reasoning_tokens)
 
     # resolve choice
     stop_reason, pause_turn = message_stop_reason(message)
@@ -4556,7 +4490,7 @@ async def model_output_from_message(
         message=ChatMessageAssistant(
             content=content,
             tool_calls=tool_calls,
-            model=serving_model,
+            model=accounting.serving_model,
             source="generate",
             metadata=asst_metadata or None,
         ),
@@ -4579,7 +4513,111 @@ async def model_output_from_message(
     if message.container is not None and choice.message.id is not None:
         assistant_internal().containers[choice.message.id] = message.container.id
 
-    # return ModelOutput
+    # Capture any undeclared fields on the Message (SDK uses extra="allow")
+    # so callers can read response fields we don't model explicitly.
+    extra_body = getattr(message, "model_extra", None) or {}
+    metadata: dict[str, Any] | None = (
+        {"extra_body": dict(extra_body)} if extra_body else None
+    )
+
+    # thinking block binding (Fable 5.1, Mythos 5.2, Opus/Sonnet/Haiku 5.5): with the
+    # thinking-binding beta, replayed thinking blocks the server dropped (e.g.
+    # after a history edit) are reported via input_transformations. Warn so callers know
+    # reasoning context was lost; the raw entries (including the message path
+    # of each dropped block) are captured under metadata["extra_body"] above.
+    for transformation in extra_body.get("input_transformations") or []:
+        if (
+            isinstance(transformation, dict)
+            and transformation.get("type") == "thinking_dropped"
+        ):
+            warn_once(
+                logger,
+                _THINKING_DROPPED_WARNING.format(
+                    model=message.model,
+                    reason=transformation.get("reason", "unspecified"),
+                ),
+            )
+
+    # Cache diagnostics: surface the `diagnostics` response field as a
+    # top-level metadata key (in addition to its automatic capture under
+    # extra_body), and emit a one-time warning when a cache miss is named.
+    # Routed through ModelOutput.metadata rather than the assistant message
+    # because diagnostics is per-response, not part of the next-turn input.
+    if cache_diagnostics:
+        diagnostics = getattr(message, "diagnostics", None)
+        if diagnostics is not None:
+            diag_dict = (
+                diagnostics.model_dump()
+                if hasattr(diagnostics, "model_dump")
+                else dict(diagnostics)
+            )
+            metadata = (metadata or {}) | {"diagnostics": diag_dict}
+            reason = diag_dict.get("cache_miss_reason")
+            reason_type = reason.get("type") if isinstance(reason, dict) else None
+            if reason_type:
+                warn_once(logger, _CACHE_MISS_WARNING.format(reason=reason_type))
+
+    return (
+        ModelOutput(
+            model=accounting.serving_model,
+            choices=[choice],
+            usage=accounting.usage,
+            input_context_tokens=accounting.input_context_tokens,
+            fallback=accounting.fallback,
+            metadata=metadata,
+            response_id=message.id,
+        ),
+        pause_turn,
+    )
+
+
+def _message_handoffs(message: Message) -> tuple[list[dict[str, Any]], str]:
+    """A message's refusal-fallback handoffs, in content order, and the model serving it."""
+    # server-side refusal fallback: collect handoffs (in content order) so we
+    # can surface the serving model and a structured metadata entry. on a
+    # streaming mid-output decline `message.model` names the *requested* model,
+    # so the serving model is the final handoff's `to` model.
+    fallback_handoffs: list[dict[str, Any]] = [
+        {"from": from_model, "to": to_model}
+        for block in message.content
+        if getattr(block, "type", None) == "fallback"
+        for from_model, to_model in [_fallback_block_models(block)]
+    ]
+    serving_model = (
+        fallback_handoffs[-1]["to"] or message.model
+        if fallback_handoffs
+        else message.model
+    )
+    return fallback_handoffs, serving_model
+
+
+def _is_fallback_iterations(iterations: Any) -> bool:
+    """Whether `usage.iterations` holds a server-side fallback's per-attempt usage."""
+    return isinstance(iterations, list) and any(
+        isinstance(it, dict) and it.get("type") == "fallback_message"
+        for it in iterations
+    )
+
+
+class _MessageAccounting(NamedTuple):
+    serving_model: str
+    usage: ModelUsage
+    input_context_tokens: int | None
+    fallback: ModelFallback | None
+
+
+def _message_accounting(
+    message: Message, model: str | None, reasoning_tokens: int
+) -> _MessageAccounting:
+    """The serving model, usage, input context size and refusal fallback a message reports.
+
+    Args:
+        message: The message, complete or as far as a stream delivered it.
+        model: The requested model.
+        reasoning_tokens: Reasoning tokens of the message's output.
+    """
+    fallback_handoffs, serving_model = _message_handoffs(message)
+
     usage = message.usage.model_dump()
     input_tokens_cache_write = usage.get("cache_creation_input_tokens", None)
     input_tokens_cache_read = usage.get("cache_read_input_tokens", None)
@@ -4592,10 +4630,7 @@ async def model_output_from_message(
     # unbilled refused attempt must NOT be summed in — so detect fallback by
     # the `fallback_message` marker and use the top-level usage as-is.
     iterations = usage.get("iterations", None)
-    is_fallback_iterations = isinstance(iterations, list) and any(
-        isinstance(it, dict) and it.get("type") == "fallback_message"
-        for it in iterations
-    )
+    is_fallback_iterations = _is_fallback_iterations(iterations)
     input_context_tokens: int | None = None
     if (
         isinstance(iterations, list)
@@ -4643,31 +4678,6 @@ async def model_output_from_message(
         + output_tokens  # includes reasoning tokens
     )
 
-    # Capture any undeclared fields on the Message (SDK uses extra="allow")
-    # so callers can read response fields we don't model explicitly.
-    extra_body = getattr(message, "model_extra", None) or {}
-    metadata: dict[str, Any] | None = (
-        {"extra_body": dict(extra_body)} if extra_body else None
-    )
-
-    # thinking block binding (Fable 5.1, Mythos 5.2, Opus/Sonnet/Haiku 5.5): with the
-    # thinking-binding beta, replayed thinking blocks the server dropped (e.g.
-    # after a history edit) are reported via input_transformations. Warn so callers know
-    # reasoning context was lost; the raw entries (including the message path
-    # of each dropped block) are captured under metadata["extra_body"] above.
-    for transformation in extra_body.get("input_transformations") or []:
-        if (
-            isinstance(transformation, dict)
-            and transformation.get("type") == "thinking_dropped"
-        ):
-            warn_once(
-                logger,
-                _THINKING_DROPPED_WARNING.format(
-                    model=message.model,
-                    reason=transformation.get("reason", "unspecified"),
-                ),
-            )
-
     # server-side refusal fallback: record a typed ModelFallback so log
     # analysis can detect a fallback without parsing assistant content. the
     # handoff chain and per-attempt `usage.iterations` are surfaced as
@@ -4688,43 +4698,46 @@ async def model_output_from_message(
             metadata={"handoffs": fallback_handoffs, "iterations": iterations},
         )
 
-    # Cache diagnostics: surface the `diagnostics` response field as a
-    # top-level metadata key (in addition to its automatic capture under
-    # extra_body), and emit a one-time warning when a cache miss is named.
-    # Routed through ModelOutput.metadata rather than the assistant message
-    # because diagnostics is per-response, not part of the next-turn input.
-    if cache_diagnostics:
-        diagnostics = getattr(message, "diagnostics", None)
-        if diagnostics is not None:
-            diag_dict = (
-                diagnostics.model_dump()
-                if hasattr(diagnostics, "model_dump")
-                else dict(diagnostics)
-            )
-            metadata = (metadata or {}) | {"diagnostics": diag_dict}
-            reason = diag_dict.get("cache_miss_reason")
-            reason_type = reason.get("type") if isinstance(reason, dict) else None
-            if reason_type:
-                warn_once(logger, _CACHE_MISS_WARNING.format(reason=reason_type))
-
-    return (
-        ModelOutput(
-            model=serving_model,
-            choices=[choice],
-            usage=ModelUsage(
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                total_tokens=total_tokens,
-                input_tokens_cache_write=input_tokens_cache_write,
-                input_tokens_cache_read=input_tokens_cache_read,
-                reasoning_tokens=reasoning_tokens if reasoning_tokens > 0 else None,
-            ),
-            input_context_tokens=input_context_tokens,
-            fallback=fallback,
-            metadata=metadata,
-            response_id=message.id,
+    return _MessageAccounting(
+        serving_model=serving_model,
+        usage=ModelUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_tokens,
+            input_tokens_cache_write=input_tokens_cache_write,
+            input_tokens_cache_read=input_tokens_cache_read,
+            reasoning_tokens=reasoning_tokens if reasoning_tokens > 0 else None,
         ),
-        pause_turn,
+        input_context_tokens=input_context_tokens,
+        fallback=fallback,
+    )
+
+
+def _partial_output(model: str, progress: _RequestProgress) -> ModelOutput:
+    """The usage and fallback a request reported before it raised, as an output.
+
+    Usage is what a successful request would report from the message as far
+    as it arrived (none when no message arrived). Reasoning tokens are only
+    the count the API reported. See
+    `AnthropicAPI._failed_request_served_usage` for the model it is priced at.
+
+    Args:
+        model: The requested model.
+        progress: What the request delivered before it raised.
+    """
+    message = progress.message
+    if message is None:
+        return ModelOutput(model=model)
+    _patch_snapshot_iterations(message, progress.iterations)
+    details = message.usage.output_tokens_details
+    accounting = _message_accounting(
+        message, model, details.thinking_tokens if details is not None else 0
+    )
+    return ModelOutput(
+        model=accounting.serving_model,
+        usage=accounting.usage,
+        input_context_tokens=accounting.input_context_tokens,
+        fallback=accounting.fallback,
     )
 
 
@@ -5582,6 +5595,7 @@ def _strip_reasoning(message: ChatMessageAssistant) -> ChatMessageAssistant:
 
 async def _capture_compaction_from_stream(
     stream: AsyncMessageStream,
+    progress: _RequestProgress | None = None,
 ) -> tuple[Message, str | None]:
     """Consume a streaming response and capture content the SDK drops.
 
@@ -5595,6 +5609,8 @@ async def _capture_compaction_from_stream(
 
     Args:
         stream: The Anthropic AsyncMessageStream from messages.stream().
+        progress: Updated with the output and message snapshot received so
+            far, so that a caller can read them when the stream raises.
 
     Returns:
         A tuple of (message, compaction_content) where message is the final
@@ -5606,17 +5622,20 @@ async def _capture_compaction_from_stream(
     """
     compaction_content: str | None = None
     container: Container | None = None
-    iterations: Any = None
     # tool_use blocks by content index, so input_json_delta fragments can be
     # attributed to their call id / function when reported as stream deltas
     tool_blocks: dict[int, Any] = {}
 
     report_model_stream_start()
 
+    if progress is None:
+        progress = _RequestProgress()
+
     saw_event = False
     # Iterate through all streaming events to capture compaction_delta content
     async for event in stream:
         saw_event = True
+        _record_stream_progress(stream, event, progress)
         # WORKAROUND for an Anthropic python SDK bug: the non-beta stream
         # accumulator drops `message_delta.container`, so the final snapshot
         # always reports container=None even though the wire delivered the id
@@ -5668,7 +5687,6 @@ async def _capture_compaction_from_stream(
                 report_model_stream_progress()
         elif event.type == "message_delta":
             usage = getattr(event, "usage", None)
-            iterations = getattr(usage, "iterations", None) or iterations
             report_model_stream_progress(
                 getattr(usage, "output_tokens", None) if usage is not None else None
             )
@@ -5689,8 +5707,7 @@ async def _capture_compaction_from_stream(
         message.container = container
 
     # patch the usage.iterations the SDK snapshot dropped
-    if iterations is not None and getattr(message.usage, "iterations", None) is None:
-        setattr(message.usage, "iterations", iterations)
+    _patch_snapshot_iterations(message, progress.iterations)
 
     # Fix up compaction blocks with captured content
     if compaction_content is not None:
@@ -5700,6 +5717,32 @@ async def _capture_compaction_from_stream(
                 break
 
     return message, compaction_content
+
+
+def _record_stream_progress(
+    stream: AsyncMessageStream, event: Any, progress: _RequestProgress
+) -> None:
+    """Record the output, message snapshot and usage iterations a stream event delivered.
+
+    Events that only announce the message (`message_start`) or describe it
+    (`message_delta`) are not output; their usage is in the snapshot.
+    """
+    if event.type in ("content_block_start", "content_block_delta"):
+        progress.output = True
+    elif event.type == "message_delta":
+        usage = getattr(event, "usage", None)
+        progress.iterations = getattr(usage, "iterations", None) or progress.iterations
+    # the SDK keeps a snapshot from `message_start` on
+    if event.type == "message_start" or progress.message is not None:
+        progress.message = stream.current_message_snapshot
+        if event.type in ("message_start", "message_delta"):
+            progress.usage_model = _message_handoffs(progress.message)[1]
+
+
+def _patch_snapshot_iterations(message: Message, iterations: Any) -> None:
+    """Patch the `usage.iterations` the SDK's stream snapshot drops."""
+    if iterations is not None and getattr(message.usage, "iterations", None) is None:
+        setattr(message.usage, "iterations", iterations)
 
 
 def _internal_name_from_tool_call(tool_call: ToolCall) -> str | None:
@@ -5807,6 +5850,8 @@ def message_stop_reason(message: Message) -> tuple[StopReason, bool]:
             return message.stop_reason, False
         case "refusal":
             return "content_filter", False
+        case "model_context_window_exceeded":
+            return "model_length", False
         case _:
             return "unknown", message.stop_reason == "pause_turn"
 

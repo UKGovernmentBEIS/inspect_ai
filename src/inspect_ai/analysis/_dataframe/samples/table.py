@@ -46,7 +46,7 @@ from ..util import (
     verify_prerequisites,
 )
 from .columns import SampleColumn, SampleSummary
-from .extract import auto_detail_id, auto_sample_id
+from .extract import auto_detail_id, auto_sample_id, sample_path_reads_metadata
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -272,7 +272,7 @@ def _read_samples_df_serial(
         if isinstance(column, EvalColumn):
             columns_eval.append(column)
         elif isinstance(column, SampleColumn):
-            if full and not column._full and (column.name == "metadata_*"):
+            if full and not column._full and sample_path_reads_metadata(column.path):
                 column = deepcopy(column)
                 column._full = True
             columns_sample.append(column)

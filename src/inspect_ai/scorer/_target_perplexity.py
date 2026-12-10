@@ -3,7 +3,8 @@
 Measures how well a model predicts a target continuation by computing
 the negative log-likelihood (NLL) of the target tokens only, given a
 prompt context.  Supports both pre-computed token counts and automatic
-tokenization via the model provider's :meth:`~ModelAPI.tokenize` method.
+determination of the target token boundary from the prompt logprobs,
+falling back to the model provider's :meth:`~ModelAPI.tokenize` method.
 
 This corresponds to the ``loglikelihood`` evaluation pattern in:
     - EleutherAI lm-evaluation-harness, ``LM.loglikelihood()``:
@@ -19,7 +20,7 @@ Usage::
 
 Each ``Sample`` should have either:
 - ``metadata={"num_target_tokens": N}`` (pre-computed, no tokenization call), or
-- ``metadata={"target_text": "..."}`` (auto-tokenized via the provider).
+- ``metadata={"target_text": "..."}`` (boundary matched from the prompt logprobs).
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ import logging
 
 from inspect_ai._util.logger import warn_once
 from inspect_ai.model._model import get_model
+from inspect_ai.model._model_output import Logprob
 from inspect_ai.solver._task_state import TaskState
 
 from ._metric import Score
@@ -36,6 +38,56 @@ from ._scorer import Scorer, scorer
 from ._target import Target
 
 logger = logging.getLogger(__name__)
+
+
+def _token_text(lp: Logprob) -> str:
+    """Decode provider token text into the characters it represents."""
+    return lp.token.replace("Ġ", " ").replace("Ċ", "\n").replace("▁", " ")
+
+
+def _target_token_count(target_text: str, lps: list[Logprob]) -> int | None:
+    """Count trailing prompt tokens that make up ``target_text``.
+
+    Tokenizing the target in isolation can change its tokens at the prompt
+    boundary (e.g. ``"banana"`` is two tokens alone but one in
+    ``"The answer is banana"``). Matching the trailing prompt logprob tokens
+    keeps the boundary aligned with the tokens the provider actually scored.
+
+    Returns the matching suffix length, or ``None`` when the target cannot be
+    matched and the boundary must be resolved another way. The backward scan
+    stops as soon as a non-empty token makes a match impossible, so context
+    beyond the target is not examined; a long run of empty decoded tokens
+    before the target is still examined.
+
+    Args:
+        target_text: Target continuation recorded in sample metadata.
+        lps: Prompt logprobs for the scored choice.
+    """
+    # A target after a space is usually tokenized with the space attached to
+    # its first token, so accept both forms.
+    candidates = (target_text, f" {target_text}")
+    suffix = ""
+    matches: list[int] = []
+    for n, lp in enumerate(reversed(lps), start=1):
+        token_text = _token_text(lp)
+        if token_text:
+            suffix = token_text + suffix
+            # Adding more non-empty tokens only lengthens the suffix. Once it
+            # is no longer a suffix of a candidate, no match can follow.
+            if not any(candidate.endswith(suffix) for candidate in candidates):
+                break
+        if suffix in candidates:
+            matches.append(n)
+    if not matches:
+        return None
+
+    # Empty decoded tokens (one character split across several tokens) carry
+    # no text but are still part of the target span. Preceding non-empty
+    # tokens are context and must not be counted.
+    n = min(matches)
+    while n < len(lps) and _token_text(lps[-n - 1]) == "":
+        n += 1
+    return n
 
 
 @scorer(metrics=[perplexity_per_token(), perplexity_per_seq()])
@@ -49,20 +101,23 @@ def target_perplexity(
 
     1. The ``num_target_tokens`` argument (uniform for all samples).
     2. ``state.metadata["num_target_tokens"]`` (per-sample).
-    3. Auto-tokenize ``state.metadata[target_text_key]`` via the model
-       provider's :meth:`~ModelAPI.tokenize` method.
-    4. Raises an error if ``target_text`` is present but tokenization
-       fails (no silent fallback to incorrect results).
+    3. Match ``state.metadata[target_text_key]`` against the trailing
+       prompt-logprob tokens, which tokenizes the target as it appears in
+       the actual prompt. If the boundary cannot be determined, fall back
+       to the model provider's :meth:`~ModelAPI.tokenize` method.
+    4. Raises an error if ``target_text`` is present and its boundary
+       cannot be determined and tokenization fails (no silent fallback
+       to incorrect results).
 
     If neither ``num_target_tokens`` nor ``target_text`` is available,
     defaults to ``1`` (single-token targets like ``" A"``).
 
     Args:
         num_target_tokens: Fixed number of trailing prompt tokens.
-            When ``None``, resolved per-sample from metadata or
-            auto-tokenization.
-        target_text_key: Metadata key holding the target text for
-            auto-tokenization.  Defaults to ``"target_text"``.
+            When ``None``, resolved per-sample from metadata or from the
+            target token boundary in the prompt logprobs.
+        target_text_key: Metadata key holding the target text used to
+            locate its token boundary.  Defaults to ``"target_text"``.
     """
 
     async def score(state: TaskState, target: Target) -> Score:
@@ -82,17 +137,27 @@ def target_perplexity(
                 ),
             )
 
-        # Resolve N: argument > metadata > auto-tokenize > default 1
+        all_lps = choice.prompt_logprobs.content
+
+        # Resolve N: argument > metadata > prompt boundary > tokenize > default 1
         n = num_target_tokens
         if n is None:
             n = state.metadata.get("num_target_tokens")
         if n is None:
             target_text = state.metadata.get(target_text_key)
             if target_text:
-                # Count tokens via the provider. Errors are not caught
-                # because an incorrect n produces wrong scores.
-                token_ids = await get_model().api.tokenize(target_text)
-                n = len(token_ids)
+                n = _target_token_count(target_text, all_lps)
+                if n is None:
+                    warn_once(
+                        logger,
+                        "target_perplexity: cannot determine the target token "
+                        "boundary from prompt logprobs; "
+                        "falling back to provider tokenization.",
+                    )
+                    # Provider errors are not caught because an incorrect n
+                    # would silently produce wrong scores.
+                    token_ids = await get_model().api.tokenize(target_text)
+                    n = len(token_ids)
             else:
                 warn_once(
                     logger,
@@ -108,7 +173,6 @@ def target_perplexity(
                 explanation=f"num_target_tokens must be > 0, got {n}.",
             )
 
-        all_lps = choice.prompt_logprobs.content
         if len(all_lps) < n:
             return Score.unscored(
                 reason="scoring_failed",

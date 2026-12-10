@@ -1315,6 +1315,19 @@ def test_score_logs_log_model_base_url(
     assert f"base URL {LOG_BASE_URL}" in caplog.text
 
 
+def test_log_model_record_redacts_url_credentials(scorer_file: pathlib.Path) -> None:
+    from inspect_ai._eval.score import log_model_record
+
+    # a log written before base URL credentials were redacted
+    log = _scorer_log("name", task_file=scorer_file)
+    log.eval.model_base_url = "https://user:SECRET@scoring.invalid/v1?api-key=SECRET"
+
+    assert log_model_record(log) == (
+        "Scoring model mockllm/model from the log, "
+        "base URL https://<redacted>@scoring.invalid/v1?api-key=<redacted>."
+    )
+
+
 def test_records_escape_control_characters_from_the_log(
     scorer_file: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -2224,3 +2237,187 @@ def test_score_log_with_redacted_credentials(tmp_path: pathlib.Path) -> None:
         log, _model_calling_scorer(), action="append", model=get_model("mockllm/model")
     )
     assert scored.status == "success"
+
+
+def test_score_records_grader_model_usage(tmp_path: pathlib.Path) -> None:
+    from inspect_ai import Task, eval
+    from inspect_ai.model import Model, ModelUsage, get_model
+    from inspect_ai.scorer import model_graded_qa
+
+    def make_grader(model_name: str = "mockllm/grader") -> Model:
+        out = ModelOutput.from_content(model_name, "GRADE: C")
+        out.usage = ModelUsage(input_tokens=60, output_tokens=40, total_tokens=100)
+        return get_model(model_name, custom_outputs=[out] * 4)
+
+    dataset = [
+        Sample(input="2+2?", target="4"),
+        Sample(input="3+3?", target="6"),
+    ]
+    plain = eval(
+        Task(dataset=dataset),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+    original_sample_tokens = [
+        s.model_usage["mockllm/model"].total_tokens for s in plain.samples or []
+    ]
+    original_stats_tokens = plain.stats.model_usage["mockllm/model"].total_tokens
+
+    rescored = score(
+        plain,
+        model_graded_qa(model=make_grader("mockllm/grader")),
+        display="none",
+    )
+    assert rescored.samples is not None
+    for i, s in enumerate(rescored.samples):
+        assert s.model_usage["mockllm/model"].total_tokens == original_sample_tokens[i]
+        assert s.model_usage["mockllm/grader"].total_tokens == 100
+        score_events = [e for e in s.events if isinstance(e, ScoreEvent)]
+        assert len(score_events) == 1
+        assert score_events[0].model_usage is not None
+        assert (
+            score_events[0].model_usage["mockllm/model"].total_tokens
+            == original_sample_tokens[i]
+        )
+        assert score_events[0].model_usage["mockllm/grader"].total_tokens == 100
+
+    assert (
+        rescored.stats.model_usage["mockllm/model"].total_tokens
+        == original_stats_tokens
+    )
+    assert rescored.stats.model_usage["mockllm/grader"].total_tokens == 200
+
+    # Rescoring with the same model name accumulates onto existing usage
+    rescored_same = score(
+        plain,
+        model_graded_qa(model=make_grader("mockllm/model")),
+        display="none",
+    )
+    assert rescored_same.samples is not None
+    for i, s in enumerate(rescored_same.samples):
+        assert (
+            s.model_usage["mockllm/model"].total_tokens
+            == original_sample_tokens[i] + 100
+        )
+    assert (
+        rescored_same.stats.model_usage["mockllm/model"].total_tokens
+        == original_stats_tokens + 200
+    )
+
+
+def test_score_records_grader_role_usage(tmp_path: pathlib.Path) -> None:
+    from inspect_ai import Task, eval
+    from inspect_ai.model import ModelUsage, get_model
+
+    @scorer(metrics=[accuracy()])
+    def role_scorer() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            await get_model(role="grader").generate("Grade this")
+            return Score(value=1.0)
+
+        return score
+
+    out = ModelOutput.from_content("mockllm/grader", "ok")
+    out.usage = ModelUsage(input_tokens=30, output_tokens=20, total_tokens=50)
+    grader = get_model("mockllm/grader", custom_outputs=[out] * 2)
+
+    plain = eval(
+        Task(dataset=[Sample(input="2+2?", target="4")]),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+
+    rescored = score(
+        plain,
+        role_scorer(),
+        model_roles={"grader": grader},
+        display="none",
+    )
+    assert rescored.samples is not None
+    sample = rescored.samples[0]
+    assert sample.role_usage["grader"].total_tokens == 50
+    assert sample.model_usage["mockllm/grader"].total_tokens == 50
+    score_events = [e for e in sample.events if isinstance(e, ScoreEvent)]
+    assert len(score_events) == 1
+    assert score_events[0].role_usage is not None
+    assert score_events[0].role_usage["grader"].total_tokens == 50
+    assert rescored.stats.role_usage["grader"].total_tokens == 50
+
+
+async def test_score_accumulates_sample_model_fallbacks(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Rescoring keeps the sample's fallbacks and adds the grader's."""
+    from inspect_ai.model import ModelFallback, get_model
+    from inspect_ai.solver import Generate, Solver, solver
+
+    def with_fallback(primary: str, backup: str, content: str) -> ModelOutput:
+        output = ModelOutput.from_content(backup, content)
+        output.fallback = ModelFallback(model=primary, fallback_model=backup)
+        return output
+
+    solver_model = get_model(
+        "mockllm/solver",
+        memoize=False,
+        custom_outputs=[
+            with_fallback("solver/primary", "solver/backup", "draft"),
+            with_fallback("shared/primary", "shared/backup", "revision"),
+            with_fallback("shared/primary", "shared/backup", "final"),
+        ],
+    )
+    grader_model = get_model(
+        "mockllm/grader",
+        memoize=False,
+        custom_outputs=[with_fallback("shared/primary", "shared/backup", "GRADE: C")],
+    )
+
+    @solver
+    def three_turn_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await get_model().generate("first")
+            await get_model().generate("second")
+            state.output = await get_model().generate("third")
+            return state
+
+        return solve
+
+    @scorer(metrics=[accuracy()])
+    def fallback_grader() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            result = await grader_model.generate("Grade")
+            return Score(value=1.0 if "C" in result.completion else 0.0)
+
+        return score
+
+    plain = (
+        await eval_async(
+            Task(
+                dataset=[Sample(id="s1", input="2+2?", target="4")],
+                solver=three_turn_solver(),
+            ),
+            model=solver_model,
+            log_dir=str(tmp_path),
+        )
+    )[0]
+    assert plain.samples is not None
+    expected_initial = [
+        ModelFallback(model="solver/primary", fallback_model="solver/backup", count=1),
+        ModelFallback(model="shared/primary", fallback_model="shared/backup", count=2),
+    ]
+    assert plain.samples[0].model_fallbacks == expected_initial
+
+    rescored = await score_async(
+        log=plain,
+        scorers=[fallback_grader()],
+        action="overwrite",
+        display="none",
+    )
+
+    assert plain.samples[0].model_fallbacks == expected_initial
+    assert rescored.samples is not None
+    assert rescored.samples[0].model_fallbacks == [
+        ModelFallback(model="solver/primary", fallback_model="solver/backup", count=1),
+        ModelFallback(model="shared/primary", fallback_model="shared/backup", count=3),
+    ]

@@ -1,4 +1,4 @@
-from typing import Callable, Literal
+from typing import Awaitable, Callable, Literal
 
 import anyio
 import pytest
@@ -7,10 +7,11 @@ from test_helpers.limits import priced_models
 from inspect_ai._eval.eval import eval
 from inspect_ai._eval.task.task import Task
 from inspect_ai._util.exception import TerminateSampleError
+from inspect_ai.agent import Agent, AgentState, agent, run
 from inspect_ai.dataset._dataset import Sample
 from inspect_ai.event._sample_limit import SampleLimitEvent
 from inspect_ai.log._transcript import Transcript, init_transcript
-from inspect_ai.model import ModelOutput, get_model
+from inspect_ai.model import ChatMessageUser, ModelOutput, get_model
 from inspect_ai.model._model_output import ModelUsage
 from inspect_ai.solver._solver import Generate, solver
 from inspect_ai.solver._task_state import TaskState
@@ -166,6 +167,17 @@ async def test_apply_limits_handles_time_limit() -> None:
         await anyio.sleep(0.5)
 
     assert limit_scope.limit_error is not None
+
+
+@pytest.mark.anyio
+async def test_apply_limits_handles_working_limit() -> None:
+    limit = working_limit(0.1)
+    with apply_limits([limit], catch_errors=True) as limit_scope:
+        await anyio.sleep(0.5)
+
+    assert limit_scope.limit_error is not None
+    assert limit_scope.limit_error.type == "working"
+    assert limit_scope.limit_error.source is limit
 
 
 def test_get_sample_limits_when_no_sample_running() -> None:
@@ -611,3 +623,334 @@ async def test_exit_check_skips_time_and_working_limits() -> None:
     with time_limit(60) as time, working_limit(60) as working, token_limit(10) as token:
         record_model_usage(ModelUsage(total_tokens=10))
         check_limits_at_exit([time, working, token])
+
+
+def _agent_running(body: Callable[[AgentState], Awaitable[None]]) -> Agent:
+    @agent(name="limited")
+    def limited() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            await body(state)
+            return state
+
+        return execute
+
+    return limited()
+
+
+def _spend_tokens(tokens: int) -> None:
+    record_model_usage(ModelUsage(total_tokens=tokens))
+    check_limits()
+
+
+async def _spend_in_a_task_group(tokens: int) -> None:
+    async def spend() -> None:
+        _spend_tokens(tokens)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(spend)
+
+
+async def test_run_returns_its_limit_raised_in_a_task_group() -> None:
+    own = token_limit(10)
+
+    async def body(state: AgentState) -> None:
+        await _spend_in_a_task_group(11)
+
+    _, error = await run(_agent_running(body), "hi", limits=[own])
+
+    assert error is not None
+    assert error.source is own
+
+
+@pytest.mark.parametrize("other", ["enclosing_cost", "sample_message", "sourceless"])
+async def test_run_passes_a_group_with_a_limit_it_does_not_cover(other: str) -> None:
+    own = token_limit(10)
+    with cost_limit(1.0) as outer_cost, message_limit(2) as outer_message:
+        pass
+    other_error = {
+        "enclosing_cost": _error(outer_cost, "cost"),
+        "sample_message": _error(outer_message, "message"),
+        "sourceless": LimitExceededError("custom", value=1, limit=1),
+    }[other]
+    group = ExceptionGroup("g", [_error(own), other_error])
+
+    async def body(state: AgentState) -> None:
+        raise group
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        await run(_agent_running(body), "hi", limits=[own])
+
+    assert exc_info.value is group
+
+
+async def test_run_catches_its_limit_with_one_entered_inside_it() -> None:
+    own_token = token_limit(10)
+    own_cost = cost_limit(1.0)
+    inner: list[Limit] = []
+
+    async def body(state: AgentState) -> None:
+        with cost_limit(0.5) as inner_cost:
+            inner.append(inner_cost)
+            raise ExceptionGroup("g", [_error(own_token), _error(inner_cost, "cost")])
+
+    _, error = await run(_agent_running(body), "hi", limits=[own_token, own_cost])
+
+    assert error is not None
+    assert [limit.source for limit in error.limits] == [own_token, inner[0]]
+
+
+@pytest.mark.parametrize("kind", ["token", "cost"])
+async def test_run_returns_a_limit_entered_inside_it(kind: str) -> None:
+    inner: list[Limit] = []
+
+    async def body(state: AgentState) -> None:
+        with token_limit(1) if kind == "token" else cost_limit(1.0) as limit:
+            inner.append(limit)
+            record_model_usage(ModelUsage(total_tokens=2))
+            record_model_cost(2.0)
+            check_limits()
+
+    _, error = await run(_agent_running(body), "hi", limits=[token_limit(10)])
+
+    assert error is not None
+    assert error.source is inner[0]
+
+
+async def test_run_returns_the_combined_error_of_one_call() -> None:
+    own = token_limit(10)
+    inner: list[Limit] = []
+
+    async def body(state: AgentState) -> None:
+        with cost_limit(1.0) as inner_cost:
+            inner.append(inner_cost)
+            record_model_usage(ModelUsage(total_tokens=11))
+            record_model_cost(2.0)
+            check_limits()
+
+    _, error = await run(_agent_running(body), "hi", limits=[own])
+
+    assert error is not None
+    assert error.source is own
+    assert [limit.source for limit in error.limits] == [own, inner[0]]
+
+
+@pytest.mark.parametrize("kind", ["time", "working"])
+async def test_run_returns_a_time_or_working_limit_entered_inside_it(
+    kind: str,
+) -> None:
+    inner: list[Limit] = []
+
+    async def body(state: AgentState) -> None:
+        if kind == "time":
+            with time_limit(0.01) as limit:
+                inner.append(limit)
+                await anyio.sleep(1)
+        else:
+            with working_limit(60) as limit:
+                inner.append(limit)
+                raise LimitExceededError("working", value=61, limit=60, source=limit)
+
+    _, error = await run(_agent_running(body), "hi", limits=[token_limit(10)])
+
+    assert error is not None
+    assert error.type == kind
+    assert error.source is inner[0]
+
+
+@pytest.mark.parametrize("limits", ["time", "empty", "none"])
+@pytest.mark.parametrize("where", ["own_task", "child_task"])
+async def test_run_catches_a_limit_entered_in_the_agent_unless_limits_is_none(
+    limits: str, where: str
+) -> None:
+    run_limits: list[Limit] | None = (
+        [time_limit(60)] if limits == "time" else [] if limits == "empty" else None
+    )
+
+    async def enter_and_spend() -> None:
+        with token_limit(1):
+            _spend_tokens(2)
+
+    async def body(state: AgentState) -> None:
+        if where == "own_task":
+            await enter_and_spend()
+        else:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(enter_and_spend)
+
+    if run_limits is None:
+        with pytest.raises((LimitExceededError, ExceptionGroup)):
+            await run(_agent_running(body), "hi")
+    else:
+        _, error = await run(_agent_running(body), "hi", limits=run_limits)
+        assert error is not None and error.type == "token"
+
+
+async def test_run_passes_a_sibling_tasks_limit() -> None:
+    sibling_errors: list[LimitExceededError] = []
+
+    async def sibling() -> None:
+        with token_limit(1):
+            try:
+                _spend_tokens(2)
+            except LimitExceededError as ex:
+                sibling_errors.append(ex)
+
+    async def body(state: AgentState) -> None:
+        raise sibling_errors[0]
+
+    with token_limit(100):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(sibling)
+        with pytest.raises(LimitExceededError) as exc_info:
+            await run(_agent_running(body), "hi", limits=[])
+
+    assert exc_info.value is sibling_errors[0]
+
+
+async def test_run_returns_its_limit_swallowed_in_the_agent() -> None:
+    own = token_limit(10)
+
+    async def body(state: AgentState) -> None:
+        try:
+            _spend_tokens(11)
+        except LimitExceededError:
+            pass
+        state.messages.append(ChatMessageUser(content="after"))
+
+    state, error = await run(_agent_running(body), "hi", limits=[own])
+
+    # found by the exit check; the agent's state is returned
+    assert error is not None and error.source is own
+    assert state.messages[-1].text == "after"
+
+
+async def test_run_keeps_an_error_raised_after_a_swallowed_limit() -> None:
+    async def body(state: AgentState) -> None:
+        try:
+            _spend_tokens(11)
+        except LimitExceededError:
+            pass
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await run(_agent_running(body), "hi", limits=[token_limit(10)])
+
+
+async def test_run_leaves_an_enclosing_limit_swallowed_in_the_agent() -> None:
+    async def body(state: AgentState) -> None:
+        try:
+            _spend_tokens(11)
+        except LimitExceededError:
+            pass
+
+    with token_limit(10) as sample:
+        _, error = await run(_agent_running(body), "hi", limits=[token_limit(100)])
+        assert error is None
+        # the caller's next call is refused with it
+        with pytest.raises(LimitExceededError) as exc_info:
+            check_limits(raise_for_equal=True)
+
+    assert exc_info.value.source is sample
+
+
+def test_plain_block_refuses_the_next_call_and_has_no_exit_check() -> None:
+    with token_limit(10) as limit:
+        try:
+            _spend_tokens(11)
+        except LimitExceededError:
+            pass
+        with pytest.raises(LimitExceededError) as exc_info:
+            check_limits(raise_for_equal=True)
+        assert exc_info.value.source is limit
+    # the block's close raised nothing
+
+
+@pytest.mark.parametrize("other", ["time", "working"])
+async def test_apply_limits_exit_check_skips_its_time_and_working_limits(
+    other: str,
+) -> None:
+    other_limit = time_limit(60) if other == "time" else working_limit(60)
+    with apply_limits([other_limit, token_limit(10)], catch_errors=True) as scope:
+        record_model_usage(ModelUsage(total_tokens=10))
+
+    assert scope.limit_error is None
+
+
+def test_apply_limits_exit_check_raises_unless_catching() -> None:
+    own = token_limit(10)
+    with pytest.raises(LimitExceededError) as exc_info:
+        with apply_limits([own]) as scope:
+            record_model_usage(ModelUsage(total_tokens=11))
+
+    assert exc_info.value.source is own
+    assert scope.limit_error is exc_info.value
+
+
+async def test_run_passes_a_group_of_its_limit_and_an_unexpected_error() -> None:
+    own = token_limit(10)
+    group = ExceptionGroup(
+        "g", [ExceptionGroup("nested", [_error(own), ValueError("boom")])]
+    )
+
+    async def body(state: AgentState) -> None:
+        raise group
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        await run(_agent_running(body), "hi", limits=[own])
+
+    assert exc_info.value is group
+
+
+@pytest.mark.parametrize("other", ["enclosing_cost", "sourceless"])
+async def test_run_passes_a_combined_error_with_a_limit_it_does_not_cover(
+    other: str,
+) -> None:
+    own = token_limit(10)
+    with cost_limit(1.0) as outer_cost:
+        pass
+    other_error = (
+        _error(outer_cost, "cost")
+        if other == "enclosing_cost"
+        else LimitExceededError("custom", value=1, limit=1)
+    )
+
+    combined = _combine_limit_errors([_error(own), other_error])
+    assert combined is not None and len(combined.limits) == 2
+    raised: LimitExceededError = combined
+
+    async def body(state: AgentState) -> None:
+        raise raised
+
+    with pytest.raises(LimitExceededError) as exc_info:
+        await run(_agent_running(body), "hi", limits=[own])
+
+    assert exc_info.value is combined
+
+
+async def test_run_returns_its_cost_limit_swallowed_in_the_agent() -> None:
+    own = cost_limit(1.0)
+
+    async def body(state: AgentState) -> None:
+        record_model_cost(2.0)
+        try:
+            check_limits()
+        except LimitExceededError:
+            pass
+
+    _, error = await run(_agent_running(body), "hi", limits=[own])
+
+    assert error is not None and error.source is own
+
+
+def test_apply_limits_exit_check_raises_a_swallowed_cost_limit() -> None:
+    own = cost_limit(1.0)
+    with pytest.raises(LimitExceededError) as exc_info:
+        with apply_limits([own]) as scope:
+            record_model_cost(2.0)
+            try:
+                check_limits()
+            except LimitExceededError:
+                pass
+
+    assert exc_info.value.source is own
+    assert scope.limit_error is exc_info.value

@@ -1,0 +1,23 @@
+{
+  "wire": "google-genai",
+  "case": "transient",
+  "mode": "both",
+  "source": {
+    "kind": "incident",
+    "date": "2026-01-27",
+    "evidence": "https://github.com/googleapis/python-genai/issues/1993: A user's report of a 503 from generate_content; the error body is quoted from the issue. A status error is sent before any response body, in either mode; the content type is the one the API sends with its errors (recorded model_length fixture)."
+  },
+  "response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json; charset=UTF-8"
+    },
+    "body": {
+      "error": {
+        "code": 503,
+        "message": "The model is overloaded. Please try again later.",
+        "status": "UNAVAILABLE"
+      }
+    }
+  }
+}

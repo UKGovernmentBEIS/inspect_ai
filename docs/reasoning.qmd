@@ -27,13 +27,20 @@ eval("math.py", model="openai/gpt-6-luna", reasoning_effort="high")
 
 #### OpenAI
 
-| Inspect input                                   | API value                                    |
-|-------------------------------------------------|----------------------------------------------|
-| `none`                                          | reasoning omitted                            |
-| `minimal` / `low` / `medium` / `high` / `xhigh` | identical                                    |
-| `max`                                           | `max` on GPT-5.6+; `xhigh` on earlier models |
+| Inspect input                         | API value                                                             |
+|---------------------------------------|-----------------------------------------------------------------------|
+| `none`                                | reasoning omitted                                                     |
+| `minimal` / `low` / `medium` / `high` | identical                                                             |
+| `xhigh`                               | `xhigh` on GPT-5.2+; `high` on GPT-5, GPT-5.1 and the o-series        |
+| `max`                                 | `max` on GPT-5.6+; otherwise as `xhigh`                               |
+
+An effort above the highest a model accepts is sent as that highest effort. On Azure (`openai/azure`), where a deployment name need not name the model, nothing is lowered below `xhigh`.
+
+The Chat Completions API, which the `openai` provider uses when `responses_api=False` or `num_choices` is set, does not accept `max` for any model. The most Inspect sends there is `xhigh`, with a warning for GPT-5.6 and later. That API accepts `xhigh` for the o-series, so `xhigh` is sent unchanged to those models. Bedrock's Chat Completions endpoint (`openai/bedrock`) accepts `max` from GPT-5.6, so it is sent unchanged.
 
 GPT-5.5 and later reason at the server default effort when `reasoning_effort` is not set, and in that state the API rejects `temperature`, `top_p`, and `logprobs`. Inspect drops those options with a warning; pass `reasoning_effort="none"` to disable reasoning and have them sent.
+
+The o-series and GPT-5 (5.0) models always reason, so Inspect drops those options for them at any effort. On the Chat Completions API, Inspect also leaves out `temperature` for `-chat` models and for Azure deployments of GPT-5 and later models, whatever the effort.
 
 GPT-6 Sol, GPT-6 Luna, and GPT-6.1 Terra accept `none` and `low` through `max` (the API rejects `minimal`) and follow the GPT-5.5+ rules above (they reason at `medium` unless `reasoning_effort` is set). GPT-6 Astra and GPT-6.1 Sol always reason: they accept `low` through `max` only, and the API rejects `none` and `minimal` with an error. They also reject `temperature`, `top_p`, and `logprobs` regardless of effort, so Inspect drops those options with a warning for these models. GPT-6.2 Astra and GPT-6.2 Sol also always reason: the API rejects `none`, and Inspect drops `temperature`, `top_p`, and `logprobs` with a warning regardless of effort.
 
@@ -53,6 +60,8 @@ For Fable/Mythos 5.x and Opus 5.5 thinking is **always on** and cannot be disabl
 | `high`            | `high`                                                 |
 | `xhigh`           | `xhigh` on Claude 4.7+ and Claude 5; otherwise `high`  |
 | `max`             | `max`                                                  |
+
+When `max_tokens` is not set, a request that runs at `xhigh` or `max` effort asks for the model's output limit, 128,000 tokens on these models, because thinking at those efforts can use more than half of it. At lower efforts the default is 32,000 tokens plus room for thinking (4,096 at `low`, 10,000 at `medium`, 16,000 at `high`). Set `max_tokens` to cap output and cost.
 
 
 
@@ -200,11 +209,12 @@ Effort validity is model-dependent. No Fireworks model accepts `minimal` (→ `l
 
 Varies by hosted model family:
 
--   Claude 4.6 and later think adaptively at the effort. Claude 3.7 to 4.5 get it as a thinking budget, as in the Anthropic table above. The budget must be less than `max_tokens`, and a request that forces a tool call can't carry one; in either case Inspect sends the request without thinking and logs a warning. `none` sends no thinking setting, so the model's default applies.
+-   Claude 4.6 and later think adaptively at the effort. Claude 3.7 to 4.5 get it as a thinking budget, as in the Anthropic table above. A Claude name Inspect doesn't list is treated as a new release and thinks adaptively. If the name is an alias for an earlier model, register that model's id as its family with `set_model_info("<name>", ModelInfo(family="<model id>"))`. The budget must be less than `max_tokens`, and a request that forces a tool call can't carry one; in either case Inspect sends the request without thinking and logs a warning. `none` leaves thinking at the model's default. In a tool loop, Claude's thinking blocks go back with their signatures, and from Claude 4 a thinking budget opts into interleaved thinking, so the model thinks again after a tool result. Fable 5.1 and 5.2, Mythos 5.2 and the 5.5 models check that the history before a thinking block is unchanged. For these Inspect asks Bedrock to drop a block that fails the check, so a run that edits or compacts its history continues without that block instead of failing.
 -   Nova uses its own `reasoningConfig.maxReasoningEffort` scale.
 -   GPT-OSS passes effort through.
+-   OpenAI GPT models get it as `reasoning.effort`. `minimal` is sent as `low`, because Converse rejects `minimal`, and `max` is sent as `xhigh` before GPT-5.6. Models that always reason, such as GPT-6 Astra, GPT-6.1 Sol, GPT-6.2 Astra and GPT-6.2 Sol, reject `none`, so it is ignored with a warning.
 -   Amazon Ergo has no effort setting over Converse, so `reasoning_effort` is ignored with a warning (see [Amazon Ergo](providers.qmd#amazon-ergo-on-bedrock)).
--   For any other family, `reasoning_effort` is ignored with a warning and the model's default applies. That includes OpenAI's GPT-5.6 models; for those, use the `openai` provider with the `bedrock` qualifier (see [OpenAI on AWS Bedrock](providers.qmd#openai-on-aws-bedrock)).
+-   For any other family, `reasoning_effort` is ignored with a warning and the model's default applies.
 
 ### Model Defaults
 

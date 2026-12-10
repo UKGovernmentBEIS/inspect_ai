@@ -797,6 +797,9 @@
     "type: ignore": {
       "count": 1,
       "undescribed": 1
+    },
+    "type: ignore[import-not-found]": {
+      "count": 1
     }
   },
   "src/inspect_ai/model/_providers/util/bedrock_hosting.py": {
@@ -811,16 +814,6 @@
     },
     "type: ignore[unused-ignore]": {
       "count": 1
-    }
-  },
-  "src/inspect_ai/model/_providers/util/hooks.py": {
-    "type: ignore[assignment]": {
-      "count": 1,
-      "undescribed": 1
-    },
-    "type: ignore[method-assign]": {
-      "count": 1,
-      "undescribed": 1
     }
   },
   "src/inspect_ai/model/_providers/vllm.py": {
@@ -1499,12 +1492,6 @@
     "type: ignore[method-assign]": {
       "count": 3,
       "undescribed": 3
-    }
-  },
-  "tests/model/providers/test_anthropic_model_names.py": {
-    "type: ignore[attr-defined]": {
-      "count": 2,
-      "undescribed": 2
     }
   },
   "tests/model/providers/test_bedrock_adaptive_thinking.py": {

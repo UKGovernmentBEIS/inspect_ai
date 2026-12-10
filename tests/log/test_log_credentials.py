@@ -1,21 +1,21 @@
 import json
 import pickle
-import zipfile
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx2
 import pytest
 from pydantic import BaseModel
+from test_helpers.utils import written_text
 
 from inspect_ai import Task, eval, eval_set
 from inspect_ai._util.constants import HTTP
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.registry import registry_value
 from inspect_ai.agent._bridge.util import _same_request_config
-from inspect_ai.dataset import Sample
+from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.event._model import ModelEvent
-from inspect_ai.log import read_eval_log, write_eval_log
+from inspect_ai.log import EvalDataset, read_eval_log, write_eval_log
 from inspect_ai.model import (
     ChatMessageUser,
     GenerateConfig,
@@ -32,22 +32,6 @@ from inspect_ai.model._providers.util.hooks import HttpxHooks
 from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import Generate, Solver, SolverSpec, TaskState, generate, solver
 from inspect_ai.tool._tool_info import REDACTED
-
-
-def _written_text(directory: Path) -> str:
-    """Everything written beneath `directory` (zip members included)."""
-    text: list[str] = []
-    for path in directory.rglob("*"):
-        if not path.is_file():
-            continue
-        if zipfile.is_zipfile(path):
-            with zipfile.ZipFile(path) as zip:
-                text.extend(
-                    zip.read(name).decode(errors="replace") for name in zip.namelist()
-                )
-        else:
-            text.append(path.read_bytes().decode(errors="replace"))
-    return "\n".join(text)
 
 
 @scorer(metrics=[accuracy()])
@@ -111,7 +95,7 @@ def test_credentials_are_not_written_to_logs(
     )
     grader = get_model(
         "mockllm/grader",
-        base_url="https://user:URL-SECRET@grader-test.invalid/v1",
+        base_url="https://user:URL-SECRET@grader-test.invalid/v1?api-version=2&api-key=URL-SECRET",
         auth_token="GRADER-ARG-SECRET",
         config=GenerateConfig(extra_headers={"X-Api-Key": "GRADER-SECRET"}),
         memoize=False,
@@ -162,7 +146,7 @@ def test_credentials_are_not_written_to_logs(
     assert grader.config.extra_headers == {"X-Api-Key": "GRADER-SECRET"}
 
     # nothing written has them
-    written = _written_text(tmp_path)
+    written = written_text(tmp_path)
     for secret in secrets:
         assert secret not in written
 
@@ -182,7 +166,10 @@ def test_credentials_are_not_written_to_logs(
     role = log.eval.model_roles["grader"]
     assert isinstance(role, ModelConfig)
     assert role.config.extra_headers == {"X-Api-Key": REDACTED}
-    assert role.base_url == f"https://{REDACTED}@grader-test.invalid/v1"
+    grader_url = (
+        f"https://{REDACTED}@grader-test.invalid/v1?api-version=2&api-key={REDACTED}"
+    )
+    assert role.base_url == grader_url
     assert log.eval.model_base_url == f"https://{REDACTED}@redaction-test.invalid"
     assert role.args == {"auth_token": REDACTED}
     scorer_options = log.eval.scorers[0].options
@@ -190,7 +177,7 @@ def test_credentials_are_not_written_to_logs(
     assert scorer_options["model"] == {
         "model": "mockllm/grader",
         "config": {"extra_headers": {"X-Api-Key": REDACTED}},
-        "base_url": f"https://{REDACTED}@grader-test.invalid/v1",
+        "base_url": grader_url,
         "model_args": {"auth_token": REDACTED},
     }
     assert scorer_options["config"]["extra_headers"] == {"Cookie": REDACTED}
@@ -248,7 +235,7 @@ def test_credential_model_args_are_not_written_to_logs(tmp_path: Path) -> None:
     assert read_eval_log(logs[0].location).eval.model_args == recorded
     eval_set_info = json.loads((tmp_path / "eval-set.json").read_text())
     assert eval_set_info["tasks"][0]["model_args"] == recorded
-    written = _written_text(tmp_path)
+    written = written_text(tmp_path)
     for value in [
         "KEY-SECRET",
         "ACCESS-KEY-ID",
@@ -285,7 +272,7 @@ def test_model_in_solver_spec_is_not_written_to_logs(tmp_path: Path) -> None:
         model="mockllm/model",
     )[0]
     assert log.status == "success"
-    assert "SECRET" not in _written_text(tmp_path)
+    assert "SECRET" not in written_text(tmp_path)
     recorded = read_eval_log(log.location).eval.solver_args
     assert recorded is not None
     assert recorded["helper"]["model_args"] == {"auth_token": REDACTED}
@@ -299,19 +286,25 @@ def test_rewriting_a_log_redacts_its_credentials(tmp_path: Path) -> None:
         log_format="json",
         model=get_model(
             "mockllm/model",
-            base_url="https://user:p[w@model-test.invalid/v1",
+            base_url="https://user:p[w@model-test.invalid/v1?api-key=SECRET",
             auth_token="SECRET",
         ),
         extra_headers={"Authorization": "SECRET"},
     )[0]
-    assert log.eval.model_base_url == f"https://{REDACTED}@model-test.invalid/v1"
+    assert (
+        log.eval.model_base_url
+        == f"https://{REDACTED}@model-test.invalid/v1?api-key={REDACTED}"
+    )
 
     # a log written before credentials were redacted records them
     plaintext = tmp_path / "plaintext.json"
     plaintext.write_text(Path(log.location).read_text().replace(REDACTED, "SECRET"))
     before = read_eval_log(str(plaintext))
     assert before.eval.model_args == {"auth_token": "SECRET"}
-    assert before.eval.model_base_url == "https://SECRET@model-test.invalid/v1"
+    assert (
+        before.eval.model_base_url
+        == "https://SECRET@model-test.invalid/v1?api-key=SECRET"
+    )
     assert before.plan.config.extra_headers == {"Authorization": "SECRET"}
 
     rewritten = tmp_path / "rewritten.json"
@@ -385,9 +378,12 @@ async def test_model_refuses_to_send_redacted_credentials() -> None:
             await model.count_tokens("Hello", config=config)
     with pytest.raises(PrerequisiteError, match="Authorization"):
         await from_log[0][0].compact([ChatMessageUser(content="Hello")], [])
-    url = f"https://{REDACTED}@model-test.invalid/v1"
-    with pytest.raises(PrerequisiteError, match="base_url"):
-        await get_model("mockllm/model", base_url=url).generate("Hello")
+    for url in [
+        f"https://{REDACTED}@model-test.invalid/v1",
+        f"https://model-test.invalid/v1?api-version=1&mask={REDACTED}",
+    ]:
+        with pytest.raises(PrerequisiteError, match="base_url"):
+            await get_model("mockllm/model", base_url=url).generate("Hello")
 
     # the marker is refused whatever its name
     marked: list[dict[str, Any]] = [
@@ -401,7 +397,7 @@ async def test_model_refuses_to_send_redacted_credentials() -> None:
     # text that contains the marker is not a redacted credential
     model = get_model(
         "mockllm/model",
-        base_url=f"https://model-test.invalid/v1?mask={REDACTED}",
+        base_url=f"https://model-test.invalid/v1?mask=Bearer%20{REDACTED}",
         mask=f"Bearer {REDACTED}",
     )
     # a model is checked as it was created: args changed later (here to refer
@@ -442,6 +438,103 @@ async def test_http_log_message_redacts_base_url_credentials(
     )
     HttpxHooks(client)
     with caplog.at_level(HTTP, logger="inspect_ai.model._providers.util.hooks"):
-        await client.get("https://user:SECRET@example.test/v1/models")
-    assert "GET https://<redacted>@example.test/v1/models" in caplog.text
+        await client.get(
+            "https://user:SECRET@example.test/v1/models?api-version=2&api-key=SECRET"
+        )
+    assert (
+        "GET https://<redacted>@example.test/v1/models?api-version=2&api-key=<redacted> "
+        in caplog.text
+    )
     assert "SECRET" not in caplog.text
+
+
+async def test_http_log_message_omits_the_servers_reason_phrase(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # a server's reason phrase can repeat the request target
+    phrase = b"No route for /v1/models?api-key=SECRET"
+    client = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(
+            lambda request: httpx2.Response(404, extensions={"reason_phrase": phrase})
+        )
+    )
+    HttpxHooks(client)
+    with caplog.at_level(HTTP, logger="inspect_ai.model._providers.util.hooks"):
+        response = await client.get("https://example.test/v1/models?api-key=SECRET")
+    assert response.reason_phrase == phrase.decode()
+    assert '404 Not Found"' in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+async def test_http_log_message_for_a_status_code_with_no_standard_reason_phrase(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda request: httpx2.Response(529))
+    )
+    HttpxHooks(client)
+    with caplog.at_level(HTTP, logger="inspect_ai.model._providers.util.hooks"):
+        await client.get("https://example.test/v1/models")
+    assert 'GET https://example.test/v1/models "HTTP/1.1 529" ' in caplog.text
+
+
+def test_dataset_location_credentials_are_redacted(tmp_path: Path) -> None:
+    location = "https://user:SECRET@data.example/d.csv?sv=2024-01-01&sig=SECRET"
+    shown = f"https://{REDACTED}@data.example/d.csv?sv=2024-01-01&sig={REDACTED}"
+    log = eval(
+        Task(
+            dataset=MemoryDataset(
+                [Sample(input="Hello", target="Hello")], location=location
+            ),
+            solver=generate(),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        log_format="json",
+    )[0]
+    assert log.eval.dataset.location == shown
+    assert "SECRET" not in Path(log.location).read_text()
+
+    # rewriting a log written before the location was redacted redacts it
+    log.eval.dataset.location = location
+    rewritten = tmp_path / "rewritten.json"
+    write_eval_log(log, str(rewritten))
+    assert "SECRET" not in rewritten.read_text()
+    assert read_eval_log(str(rewritten)).eval.dataset.location == shown
+
+    # a URL's scheme can be in either case
+    dataset = EvalDataset(location="HTTPS://user:SECRET@data.example/d.csv")
+    assert dataset.model_dump()["location"] == f"HTTPS://{REDACTED}@data.example/d.csv"
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        # `@` and `#` mean other things outside an HTTP URL
+        "abfs://container@account.dfs.core.windows.net/d.csv",
+        "github://org:repo@main/data/d.csv",
+        "s3://bucket/run#3/key=train/d.jsonl",
+        "/data/run#3/key=train/d.jsonl",
+        None,
+    ],
+)
+def test_dataset_location_that_is_not_an_http_url_is_recorded_as_given(
+    location: str | None,
+) -> None:
+    assert EvalDataset(location=location).model_dump()["location"] == location
+
+
+def test_dataset_location_given_as_a_path_is_recorded(tmp_path: Path) -> None:
+    log = eval(
+        Task(
+            dataset=MemoryDataset(
+                [Sample(input="Hello", target="Hello")],
+                location=cast(str, Path.cwd() / "data" / "d.jsonl"),
+            ),
+            solver=generate(),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log.status == "success"
+    assert log.eval.dataset.location == "data/d.jsonl"

@@ -1,5 +1,6 @@
 import zlib
 from collections.abc import AsyncIterator, Callable, Generator
+from io import BytesIO
 from typing import IO, Protocol, cast
 
 import zstandard
@@ -282,16 +283,122 @@ class _SinkWriter:
         return len(data)
 
 
-def decompress_bytes(data: bytes, method: ZipCompressionMethod) -> bytes:
-    """Decompress a complete buffer using the given ZIP compression method."""
+class DecompressedSizeError(ValueError):
+    """Decompressed data is larger than the caller's limit."""
+
+    def __init__(self, max_size: int) -> None:
+        super().__init__(f"Decompressed data is larger than {max_size:,} bytes.")
+        self.max_size = max_size
+
+
+def decompress_bytes(
+    data: bytes, method: ZipCompressionMethod, max_size: int | None = None
+) -> bytes:
+    """Decompress a complete buffer using the given ZIP compression method.
+
+    Args:
+        data: Compressed data.
+        method: ZIP compression method.
+        max_size: Maximum decompressed size in bytes. Decompression stops as
+            soon as the output passes it, so a small input that expands to a
+            very large output is rejected without being held in memory.
+
+    Raises:
+        DecompressedSizeError: The decompressed data is larger than `max_size`.
+    """
+    if max_size is None:
+        if method == ZipCompressionMethod.STORED:
+            return data
+        elif method == ZipCompressionMethod.DEFLATE:
+            return zlib.decompress(data, -15)
+        elif method == ZipCompressionMethod.ZSTD:
+            return zstandard.ZstdDecompressor().stream_reader(data).read()
+        else:
+            raise NotImplementedError(f"Unsupported compression method: {method}")
+
     if method == ZipCompressionMethod.STORED:
+        if len(data) > max_size:
+            raise DecompressedSizeError(max_size)
         return data
-    elif method == ZipCompressionMethod.DEFLATE:
-        return zlib.decompress(data, -15)
-    elif method == ZipCompressionMethod.ZSTD:
-        return zstandard.ZstdDecompressor().stream_reader(data).read()
-    else:
-        raise NotImplementedError(f"Unsupported compression method: {method}")
+    return decompress_stream(BytesIO(data), method, max_size)
+
+
+class _Readable(Protocol):
+    def read(self, size: int, /) -> bytes: ...
+
+
+_STREAM_READ_SIZE = 1024 * 1024
+
+
+def decompress_stream(
+    source: _Readable, method: ZipCompressionMethod, max_size: int
+) -> bytes:
+    """Decompress a stream to its end, to no more than `max_size` bytes.
+
+    The source is read in chunks of at most 1 MiB, and both reading and
+    decompression stop as soon as the output passes `max_size`, so neither the
+    compressed nor the decompressed data is held whole when it is too large.
+
+    Raises:
+        DecompressedSizeError: The decompressed data is larger than `max_size`.
+        zlib.error: A deflate stream is incomplete, or bytes follow its end.
+        zstandard.ZstdError: A zstd frame is incomplete.
+    """
+    decompressor = BoundedDecompressor(method, max_size)
+    while chunk := source.read(_STREAM_READ_SIZE):
+        decompressor.write(chunk)
+    return decompressor.finish()
+
+
+class _BoundedOutput:
+    """Collects decompressed pieces, refusing more than `max_size` bytes.
+
+    The pieces go into one buffer: kept as separate objects, many very short
+    pieces (as many short zstd frames produce) would take far more memory than
+    the bytes they hold.
+    """
+
+    def __init__(self, max_size: int) -> None:
+        self.data = bytearray()
+        self._max_size = max_size
+
+    def add(self, piece: bytes) -> None:
+        if len(self.data) + len(piece) > self._max_size:
+            raise DecompressedSizeError(self._max_size)
+        self.data += piece
+
+
+class BoundedDecompressor:
+    """Decompress a ZIP member's data, pushed in chunks, to a limited size.
+
+    The output is produced in pieces of at most 1 MiB and decompression stops
+    as soon as it passes `max_size`, so a caller that pushes the compressed
+    data in chunks holds neither it nor an oversized result whole.
+    """
+
+    def __init__(self, method: ZipCompressionMethod, max_size: int) -> None:
+        # the output is a separate object, as a sink must not refer back to
+        # its PieceDecompressor
+        self._output = _BoundedOutput(max_size)
+        self._decompressor = PieceDecompressor(method, self._output.add)
+
+    def write(self, data: bytes) -> None:
+        """Decompress the next chunk of the member's data.
+
+        Raises:
+            DecompressedSizeError: The output is larger than the limit.
+        """
+        self._decompressor.write(data)
+
+    def finish(self) -> bytes:
+        """The decompressed data, once all of the member's data is written.
+
+        Raises:
+            zlib.error: A deflate stream ended before its final block.
+            zstandard.ZstdError: A zstd frame ended before its last block.
+        """
+        self._decompressor.finish()
+        return bytes(self._output.data)
 
 
 class Compressor(Protocol):

@@ -17,6 +17,7 @@ from test_helpers.utils import skip_if_trio
 
 from inspect_ai.model import ChatMessageUser, ModelInfo, set_model_info
 from inspect_ai.model._model_info import clear_model_info_cache
+from inspect_ai.model._providers._bedrock_family import NovaReasoningConfig
 
 pytest.importorskip("aiobotocore")
 pytest.importorskip("botocore")
@@ -45,7 +46,7 @@ def _nova_high_effort_reasoning(api: BedrockAPI, config: GenerateConfig) -> bool
     """Mirror the gate used in BedrockAPI.generate() for testability."""
     reasoning_cfg = api.reasoning_config(config)
     return (
-        api.is_nova()
+        isinstance(api.family().effort, NovaReasoningConfig)
         and reasoning_cfg.get("reasoningConfig", {}).get("maxReasoningEffort") == "high"
     )
 
@@ -162,7 +163,7 @@ def test_ergo_reasoning_effort_ignored_with_warning(
 @pytest.mark.parametrize(
     "model_name",
     [
-        "us.openai.gpt-5.6-sol",
+        "us.deepseek.r1-v1:0",
         "us.meta.llama3-3-70b-instruct-v1:0",
         "mistral.mistral-large-2407-v1:0",
     ],
@@ -412,8 +413,19 @@ async def test_nova_generate_request(
         ("global.amazon.ergo-1.0", {}, None, None, 900),
         ("us.amazon.ergo-1.0", {}, None, None, 900),
         ("global.amazon.ergo-1.0", {"read_timeout": 30}, 4096, 4096, 30),
-        ("amazon.nova-pro-v1:0", {}, None, 2048, 60),
+        # Nova gets a limit, because Bedrock's own default for it is 1,000 to 2,000
+        ("amazon.nova-pro-v1:0", {}, None, 10_000, 900),
+        ("us.amazon.nova-2-lite-v1:0", {}, None, 32_000, 900),
+        # GPT-OSS reasons, and Bedrock's own default for it is 4,096
+        ("openai.gpt-oss-120b-1:0", {}, None, 64_000, 900),
+        # a family the provider doesn't know gets no limit and a long wait
+        ("deepseek.v3.2", {}, None, None, 900),
+        ("qwen.qwen3-32b-v1:0", {}, None, None, 900),
+        ("deepseek.v3.2", {"read_timeout": 30}, 4096, 4096, 30),
         ("us.anthropic.claude-sonnet-4-6", {}, None, 32_000, 3600),
+        # GPT reasons by default, so it gets no limit and a longer wait too
+        ("us.openai.gpt-5.6-sol", {}, None, None, 1800),
+        ("global.openai.gpt-6.2-sol", {"read_timeout": 30}, 4096, 4096, 30),
         # opaque profile ids identified as Ergo after the model is created
         ("custom-ergo-profile", {}, None, None, 900),
         ("custom-ergo-canonical", {}, None, None, 900),
@@ -433,7 +445,7 @@ async def test_ergo_default_max_tokens_and_read_timeout(
 
     Ergo sends no output limit, so Bedrock applies the model's maximum; Claude
     gets the anthropic provider's default. Explicit max_tokens and
-    read_timeout override them; other models keep the provider-wide defaults.
+    read_timeout override them; each other family has its own defaults.
     """
     from inspect_ai.model import get_model
 
@@ -506,7 +518,12 @@ def test_explicit_null_read_timeout_is_rejected() -> None:
         (
             "global.anthropic.claude-opus-5-5",
             GenerateConfig(reasoning_effort="max"),
-            64_000,
+            128_000,
+        ),
+        (
+            "us.anthropic.claude-sonnet-4-6",
+            GenerateConfig(reasoning_effort="max"),
+            128_000,
         ),
         # a thinking budget adds the budget
         (
@@ -519,8 +536,14 @@ def test_explicit_null_read_timeout_is_rejected() -> None:
             GenerateConfig(reasoning_tokens=8000),
             32_000,
         ),
-        # the migration-guide floor for xhigh/max effort
-        ("us.anthropic.claude-opus-4-7", GenerateConfig(effort="max"), 64_000),
+        # a request at xhigh/max effort gets the model's output limit
+        ("us.anthropic.claude-opus-4-7", GenerateConfig(effort="max"), 128_000),
+        # this provider does not turn thinking off, so the effort is not lowered
+        (
+            "us.anthropic.claude-opus-5",
+            GenerateConfig(reasoning_effort="none", effort="max"),
+            128_000,
+        ),
         # reasoning_effort is sent as a budget before 4.6
         (
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -537,10 +560,10 @@ def test_explicit_null_read_timeout_is_rejected() -> None:
         (
             "us.anthropic.claude-opus-4-7",
             GenerateConfig(reasoning_tokens=2048, effort="max"),
-            64_000,
+            128_000,
         ),
-        # other models keep the provider-wide default
-        ("amazon.nova-pro-v1:0", GenerateConfig(reasoning_effort="high"), 2048),
+        # other families have their own default
+        ("amazon.nova-pro-v1:0", GenerateConfig(reasoning_effort="high"), 10_000),
     ],
 )
 def test_claude_default_max_tokens(
@@ -612,7 +635,9 @@ def test_claude_default_max_tokens_match_anthropic_provider(
         ("us.anthropic.claude-sonnet-4-6", {}, 8000, 3600),
         ("us.anthropic.claude-sonnet-4-6", {}, 2048, 60),
         ("us.anthropic.claude-sonnet-4-6", {"read_timeout": 120}, 32_000, 120),
-        ("amazon.nova-pro-v1:0", {}, 8000, 60),
+        ("amazon.nova-pro-v1:0", {}, 8000, 900),
+        ("openai.gpt-oss-120b-1:0", {}, None, 900),
+        ("deepseek.v3.2", {}, 2048, 900),
         ("global.amazon.ergo-1.0", {}, None, 900),
     ],
 )
@@ -630,3 +655,97 @@ def test_claude_read_timeout(
     api = BedrockAPI(model_name=model_name, base_url=None, **model_args)
     config = GenerateConfig(max_tokens=max_tokens)
     assert api.resolved_read_timeout(config) == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        ("meta.llama3-1-405b-instruct-v1:0", 4096),
+        ("us.meta.llama3-2-90b-instruct-v1:0", 4096),
+        # the 8B and 70B Llama 3 models can output no more than 2,048 tokens
+        ("meta.llama3-70b-instruct-v1:0", 2048),
+        ("meta.llama3-8b-instruct-v1:0", 2048),
+        ("mistral.mistral-large-2407-v1:0", 8192),
+        ("amazon.nova-lite-v1:0", 10_000),
+        ("us.amazon.nova-2-lite-v1:0", 32_000),
+        # a Nova name that doesn't say which model it is may be a first Nova
+        ("amazon/nova-pro", 10_000),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:default-prompt-router/amazon.nova:1",
+            10_000,
+        ),
+        ("openai.gpt-oss-20b-1:0", 64_000),
+        ("us.meta.llama4-scout-17b-instruct-v1:0", 8192),
+        ("mistral.mistral-7b-instruct-v0:2", 8192),
+        ("mistral.mixtral-8x7b-instruct-v0:1", 4096),
+        ("writer.palmyra-x4-v1:0", 8192),
+        ("us.writer.palmyra-x5-v1:0", 8192),
+        # no limit is sent for a family the provider doesn't know
+        ("mistral.mistral-small-2402-v1:0", None),
+        ("us.deepseek.r1-v1:0", None),
+        ("writer.palmyra-vision-7b", None),
+    ],
+)
+def test_default_max_tokens_by_family(model_name: str, expected: int | None) -> None:
+    assert _make_nova_api(model_name).max_tokens() == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        # Claude gets earlier reasoning back as text
+        (
+            "us.anthropic.claude-sonnet-4-6",
+            {"text": "<think>\nthinking it over\n</think>"},
+        ),
+        (
+            "amazon.nova-2-lite-v1:0",
+            {"reasoningContent": {"reasoningText": {"text": "thinking it over"}}},
+        ),
+    ],
+)
+@skip_if_trio
+async def test_reasoning_replay_by_family(
+    monkeypatch: pytest.MonkeyPatch, model_name: str, expected: dict[str, Any]
+) -> None:
+    from inspect_ai._util.content import ContentReasoning, ContentText
+    from inspect_ai.model import ChatMessageAssistant
+
+    captured: dict[str, Any] = {}
+
+    class Client:
+        async def converse(self, **kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {
+                "output": {
+                    "message": {"role": "assistant", "content": [{"text": "ok"}]}
+                },
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                "metrics": {"latencyMs": 1},
+            }
+
+        async def __aenter__(self) -> "Client":
+            return self
+
+        async def __aexit__(self, *exc: Any) -> None:
+            return None
+
+    api = BedrockAPI(model_name=model_name, base_url=None, streaming=False)
+    monkeypatch.setattr(api.session, "create_client", lambda **kwargs: Client())
+    await api.generate(
+        input=[
+            ChatMessageUser(content="hello"),
+            ChatMessageAssistant(
+                content=[
+                    ContentReasoning(reasoning="thinking it over"),
+                    ContentText(text="hi"),
+                ]
+            ),
+            ChatMessageUser(content="and again"),
+        ],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=2048, cache_prompt=False),
+    )
+    assert captured["messages"][1]["content"][0] == expected

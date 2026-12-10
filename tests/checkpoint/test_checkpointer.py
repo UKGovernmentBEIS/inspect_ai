@@ -20,8 +20,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
+import anyio
 import pytest
 from pydantic import JsonValue
 from test_helpers.checkpoint import RecordingCheckpointer
@@ -48,7 +49,7 @@ from inspect_ai.model._chat_message import (
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelOutput
-from inspect_ai.util import current_checkpointer
+from inspect_ai.util import Limit, current_checkpointer
 from inspect_ai.util._checkpoint import (
     Manual,
     TimeInterval,
@@ -718,6 +719,129 @@ def test_wrap_prior_run_reparents_existing_wraps_across_resumes() -> None:
     assert first_child.id == "checkpoint-2"
     assert first_child.parent_id == new_wrap.id
     _assert_spans_balanced(wrapped)
+
+
+def test_wrap_prior_run_reparents_only_references_outside_the_wrap() -> None:
+    """Pins the full output for nested, non-interleaved checkpoint spans.
+
+    Scaffolding before the first checkpoint span is dropped. Checkpoint spans
+    and events whose span began before the slice (or that carry no span) are
+    moved under the new wrap. Nested spans and the events inside them keep
+    their ids, as does a late event naming a span that already ended.
+    """
+    from inspect_ai.util._checkpoint.hydrate import _wrap_prior_run
+
+    def ckpt_event(checkpoint_id: int) -> CheckpointEvent:
+        return CheckpointEvent.from_details(_make_checkpoint(checkpoint_id)).model_copy(
+            update={"span_id": "agent0"}
+        )
+
+    ckpt_1, no_span, ckpt_2 = ckpt_event(1), InfoEvent(data="no span"), ckpt_event(2)
+    restored_events: list[Event] = [
+        SpanBeginEvent(id="agent0", name="react", type="agent"),
+        InfoEvent(data="setup", span_id="agent0"),
+        SpanBeginEvent(
+            id="checkpoint-1",
+            name="checkpoint 1",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        InfoEvent(data="work 1", span_id="checkpoint-1"),
+        SpanBeginEvent(id="tool-1", name="bash", type="tool", parent_id="checkpoint-1"),
+        SpanBeginEvent(id="inner-1", name="inner", parent_id="tool-1"),
+        InfoEvent(data="inner work", span_id="inner-1"),
+        SpanEndEvent(id="inner-1"),
+        InfoEvent(data="tool work", span_id="tool-1"),
+        SpanEndEvent(id="tool-1"),
+        SpanEndEvent(id="checkpoint-1"),
+        InfoEvent(data="late approval", span_id="tool-1"),
+        ckpt_1,
+        no_span,
+        SpanBeginEvent(
+            id="checkpoint-2",
+            name="checkpoint 2",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        InfoEvent(data="work 2", span_id="checkpoint-2"),
+        SpanEndEvent(id="checkpoint-2"),
+        ckpt_2,
+    ]
+
+    wrapped = _wrap_prior_run(restored_events, parent_span_id="current")
+
+    wrap, *inside, wrap_end = wrapped
+    assert isinstance(wrap, SpanBeginEvent)
+    assert (wrap.type, wrap.name, wrap.parent_id) == (
+        "prior_run",
+        "checkpoint restore 1",
+        "current",
+    )
+    assert isinstance(wrap_end, SpanEndEvent) and wrap_end.id == wrap.id
+
+    moved_to_wrap = (ckpt_1, no_span, ckpt_2)
+    expected = [
+        e.model_copy(update={"parent_id": wrap.id})
+        if isinstance(e, SpanBeginEvent) and e.type == "checkpoint"
+        else e.model_copy(update={"span_id": wrap.id})
+        if any(e is m for m in moved_to_wrap)
+        else e
+        for e in restored_events[2:]
+    ]
+    assert [e.model_dump() for e in inside] == [e.model_dump() for e in expected]
+
+
+def test_wrap_prior_run_reparents_checkpoint_spans_rotated_inside_a_tool() -> None:
+    """A checkpoint fired inside a tool rotates spans while the tool span is open.
+
+    ``checkpoint 2`` begins before ``tool-1`` ends, so the span events
+    interleave. Its stale parent (the prior attempt's agent span, which is
+    sliced away) must still be rewritten to the wrap.
+    """
+    from inspect_ai.util._checkpoint.hydrate import _wrap_prior_run
+
+    restored_events: list[Event] = [
+        SpanBeginEvent(id="agent0", name="react", type="agent"),
+        SpanBeginEvent(
+            id="checkpoint-1",
+            name="checkpoint 1",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        SpanBeginEvent(
+            id="tool-1", name="save_point", type="tool", parent_id="checkpoint-1"
+        ),
+        SpanEndEvent(id="checkpoint-1"),
+        SpanBeginEvent(
+            id="checkpoint-2",
+            name="checkpoint 2",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        SpanEndEvent(id="tool-1"),
+        SpanBeginEvent(
+            id="tool-2", name="save_point", type="tool", parent_id="checkpoint-2"
+        ),
+        SpanEndEvent(id="checkpoint-2"),
+    ]
+
+    wrapped = _wrap_prior_run(restored_events, parent_span_id="current")
+
+    wrap = next(
+        e for e in wrapped if isinstance(e, SpanBeginEvent) and e.type == "prior_run"
+    )
+    checkpoint_parents = {
+        e.id: e.parent_id
+        for e in wrapped
+        if isinstance(e, SpanBeginEvent) and e.type == "checkpoint"
+    }
+    assert checkpoint_parents == {"checkpoint-1": wrap.id, "checkpoint-2": wrap.id}
+    tool_parents = {
+        e.id: e.parent_id
+        for e in wrapped
+        if isinstance(e, SpanBeginEvent) and e.type == "tool"
+    }
+    assert tool_parents == {"tool-1": "checkpoint-1", "tool-2": "checkpoint-2"}
 
 
 def test_validate_resume_state_accepts_wrapped_checkpoint_shape(tmp_path: Path) -> None:
@@ -1866,40 +1990,105 @@ async def test_resume_for_scoring_over_limit_does_not_raise(tmp_path: Path) -> N
         setup.close()
 
 
-async def test_resume_over_limit_raises(tmp_path: Path) -> None:
-    """Normal resume calls check() after restore and raises when already over limit."""
+def _resume_over_limit(
+    tmp_path: Path, on_resume: AsyncMock, kind: Literal["token", "time"] = "token"
+) -> tuple[_CheckpointerSetup, HydrationResult, Limit]:
+    """A normal resume whose checkpoint restores more than the returned limit allows."""
     from inspect_ai.model._model_output import ModelUsage
-    from inspect_ai.util._limit import (
-        LimitExceededError,
-        record_model_usage,
-        token_limit,
-    )
+    from inspect_ai.util._checkpoint.sample_runtime import dump_sample_runtime
+    from inspect_ai.util._limit import record_model_usage, time_limit, token_limit
 
-    with token_limit(10):
-        record_model_usage(ModelUsage(total_tokens=11))
-        from inspect_ai.util._checkpoint.sample_runtime import dump_sample_runtime
-
-        payload = dump_sample_runtime()
+    payload: JsonValue
+    limit: Limit
+    if kind == "token":
+        with token_limit(10):
+            record_model_usage(ModelUsage(total_tokens=11))
+            payload = dump_sample_runtime()
+        limit = token_limit(10)
+    else:
+        payload = {"time_elapsed": 45.0}
+        limit = time_limit(30)
 
     hydration = _fake_hydration(str(tmp_path / "ckpts"), str(tmp_path / "work"))
     hydration.host.sample_runtime = payload
     setup = _CheckpointerSetup(
-        config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
+        config=ResolvedCheckpointConfig(
+            trigger=TurnInterval(every=1), on_resume=on_resume
+        ),
         log_location=str(tmp_path / "t.eval"),
         sample_id="s",
         epoch=0,
         resume_checkpoint=ResumeCheckpoint(attempt="resume"),
     )
+    return setup, hydration, limit
+
+
+@pytest.mark.parametrize("kind", ["token", "time"])
+async def test_resume_over_limit_is_a_scoring_resume_that_ends_on_the_limit(
+    tmp_path: Path, kind: Literal["token", "time"]
+) -> None:
+    """The agent is told to restore and return; the limit is raised as it leaves."""
+    from inspect_ai.event._sample_limit import SampleLimitEvent
+    from inspect_ai.util._limit import LimitExceededError
+
+    on_resume = AsyncMock(return_value=None)
+    setup, hydration, limit_scope = _resume_over_limit(tmp_path, on_resume, kind)
+    recorded = Transcript()
+    init_transcript(recorded)
     with (
-        token_limit(10),
+        limit_scope,
         patch(
             "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
             return_value=hydration,
         ),
-        pytest.raises(LimitExceededError) as exc_info,
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.sample_state",
+            return_value=MagicMock(),
+        ),
+    ):
+        cp = await setup.__aenter__()
+        assert cp.attempt == "resume_for_scoring"
+        # a spent deadline left armed would cancel the scope here
+        await anyio.sleep(0.05)
+        with pytest.raises(LimitExceededError) as exc_info:
+            await setup.__aexit__(None, None, None)
+        # raised once
+        await setup.__aexit__(None, None, None)
+    assert exc_info.value.type == kind
+    limit, resume = [
+        e for e in recorded.events if isinstance(e, (SampleLimitEvent, InfoEvent))
+    ]
+    assert isinstance(limit, SampleLimitEvent) and limit.type == kind
+    assert isinstance(resume, InfoEvent) and resume.source == "checkpoint"
+    assert resume.data == {
+        "event": "resume",
+        "attempt": "resume_for_scoring",
+        "report": None,
+    }
+    on_resume.assert_awaited_once_with(ANY, "resume_for_scoring")
+    setup.close()
+
+
+async def test_resume_over_limit_does_not_replace_the_agents_own_error(
+    tmp_path: Path,
+) -> None:
+    setup, hydration, limit_scope = _resume_over_limit(
+        tmp_path, AsyncMock(return_value=None)
+    )
+    init_transcript(Transcript())
+    with (
+        limit_scope,
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
+            return_value=hydration,
+        ),
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.sample_state",
+            return_value=MagicMock(),
+        ),
     ):
         await setup.__aenter__()
-    assert exc_info.value.type == "token"
+        await setup.__aexit__(RuntimeError, RuntimeError("agent failed"), None)
     setup.close()
 
 
