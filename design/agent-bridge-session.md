@@ -171,8 +171,11 @@ Transport-independent (`ai/agent/_bridge/sandbox/bridge.py`,
   it runs the pre-dispatch limit check, refuses every request once a limit
   is kept, returns provider errors, kept limits and requested failures as a
   `{PROVIDER_ERROR_KEY: payload}` result, calls `bridge.request_fail` for
-  `ModelRefusalError`, `ResponseFilterError`, the sentinel sidecar's sample
-  failures and `UnmeteredCallError`, and re-raises a termination. The
+  errors that must end the sample (`ModelRefusalError`,
+  `ResponseFilterError`, the sentinel sidecar's sample failures and
+  `UnmeteredCallError`; the shared approval code in
+  `agent/_bridge/_approval.py` also requests a `RuntimeError` failure for an
+  invalid approver modification), and re-raises a termination. The
   completions, responses and anthropic methods filter client headers with
   `filter_sandbox_client_headers`; Google forwards none.
 - Serves `list_tools` and `call_tool` (`execute_host_tool`, which consumes
@@ -447,11 +450,12 @@ The session, not the transport, ends the sample. It owns a task group
 around its `yield`, as `sandbox_agent_bridge()` does today, and these
 rules hold for every transport:
 
-- **Requested failures and terminations.** A refusal under
-  `fail_on_refusal`, a `ResponseFilterError`, a sentinel sidecar's sample
-  failure, an `UnmeteredCallError`, and a termination (an approver's
-  `terminate`, too many consecutive rejections, a filter that terminates)
-  are answered to the transport as an error response and cancel the block
+- **Requested failures and terminations.** Every failure the reused
+  request processing requests through `request_fail` (for example a refusal
+  under `fail_on_refusal`, a `ResponseFilterError`, a sentinel sidecar's
+  sample failure, an `UnmeteredCallError` or an approver's invalid
+  modification), and a termination (an approver's `terminate`, too many
+  consecutive rejections, a filter that terminates), are answered to the transport as an error response and cancel the block
   at once through the session's failure monitor; the session then raises
   the error in place of what the block unwound with, even when the agent
   returned normally first. That cancellation can cut off the transport's
