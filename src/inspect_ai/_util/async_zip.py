@@ -361,6 +361,9 @@ class _ZipMemberChunks(AsyncGenerator[bytes, None]):
         with anyio.CancelScope(shield=True):
             await self._stream.aclose()
         member._active_streams.discard(self._stream)
+        # as a finished generator drops its frame: a source may hold the
+        # whole member, and a caller may hold this iteration after its end
+        self._stream = None
         # reached only when the stream was consumed to its end: a stream
         # closed early is never treated as verified
         if member._verify is not None:

@@ -4,6 +4,7 @@ import json
 import os
 import struct
 import sys
+import weakref
 import zipfile
 import zlib
 from collections.abc import AsyncIterator
@@ -975,3 +976,26 @@ async def test_scope_cancelled_at_the_last_read_still_closes_the_member(
                 async for _ in member:
                     scope.cancel()
         assert source.closed
+
+
+async def test_exhausted_iteration_releases_its_source(
+    test_zip_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An iteration read to its end must not keep its source alive.
+
+    A source can hold a member's whole compressed bytes (S3 under trio), which
+    a caller that still holds the iteration would otherwise keep in memory.
+    """
+    sources = [_BytesByteReceiveStream(b"data")]
+    source = weakref.ref(sources[0])
+
+    async def open_source(*args: object) -> _BytesByteReceiveStream:
+        return sources.pop()
+
+    async with AsyncFilesystem() as fs:
+        reader = AsyncZipReader(fs, str(test_zip_file))
+        async with await reader.open_member_raw("test.json") as member:
+            monkeypatch.setattr(fs, "read_file_bytes", open_source)
+            chunks = aiter(member)
+            assert [chunk async for chunk in chunks] == [b"data"]
+            assert source() is None
