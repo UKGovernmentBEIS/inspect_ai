@@ -314,6 +314,39 @@ async def test_a_stale_destination_dir_holds_only_the_seeded_copy(
         assert {k: v for k, v in _files(d).items() if k != "source.json"} == expected
 
 
+async def test_seed_leaves_out_what_a_killed_checkpoint_left(tmp_path: Path) -> None:
+    """Restic lists none of these files, so the trim would not delete them."""
+    source_dir = _build_source(tmp_path)
+    expected = {
+        rel: content
+        for rel, content in _files(source_dir).items()
+        if rel not in {"context/events.json", "ckpt-00004.json", "ckpt-00005.json"}
+    }
+    for rel in [
+        # sandbox egress's scratch dir, beside the sandbox's repo
+        "restic/sandboxes/.egress-default/ckpt-00004.tar",
+        "restic/sandboxes/.egress-default/.ckpt-00004.tar.partial",
+        # sandbox egress's extraction into the sandbox's repo
+        f"restic/sandboxes/default/data/0e/{'0e' * 32}.partial",
+        # restic's own pack write
+        f"restic/host/data/4b/{'4b' * 32}-tmp-785733020",
+    ]:
+        (source_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+        (source_dir / rel).write_bytes(b"data from after checkpoint 3")
+    dest = str(tmp_path / "new.checkpoints")
+
+    await seed_from_source(
+        source=_src(tmp_path, checkpoint_id=3),
+        destination_eval_dir=dest,
+        epochs=[1, 2],
+        log_location=str(tmp_path / "new.eval"),
+    )
+
+    for epoch in (1, 2):
+        d = Path(sample_checkpoints_dir(dest, "s1", epoch))
+        assert {k: v for k, v in _files(d).items() if k != "source.json"} == expected
+
+
 async def test_failed_copy_leaves_no_destination_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

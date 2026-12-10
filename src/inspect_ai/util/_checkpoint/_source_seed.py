@@ -74,8 +74,9 @@ async def seed_from_source(
 
     Copies the source sample's checkpoints dir, cut at the chosen
     checkpoint and trimmed, into this eval's dir for the same sample id
-    and each of ``epochs``. The checkpoint files above the chosen one
-    and the source's own source record are left out. Each copy gets a
+    and each of ``epochs``. The checkpoint files above the chosen one,
+    the source's own source record and what a killed checkpoint left
+    (``_left_by_a_killed_checkpoint``) are left out. Each copy gets a
     record of this source. The source is only read. A destination dir
     that already exists is removed first, so each holds exactly the
     trimmed copy. If the seed fails, the destination dirs are removed
@@ -121,6 +122,7 @@ async def seed_from_source(
         return (
             rel != SOURCE_RECORD_FILE
             and (checkpoint_file_id(rel) or 0) <= checkpoint_id
+            and not _left_by_a_killed_checkpoint(rel)
         )
 
     async def copy_first_to(destination_dir: str) -> None:
@@ -172,6 +174,23 @@ async def seed_from_source(
                     log_location, source.sample_id, epochs[0]
                 )
     return checkpoint_id
+
+
+def _left_by_a_killed_checkpoint(rel: str) -> bool:
+    """Whether only a checkpoint that was killed while it was written leaves ``rel``.
+
+    Such a file can hold data from after the chosen checkpoint, and the
+    trim cannot delete it, because restic does not list it: a file in
+    sandbox egress's scratch dir beside a sandbox's repo, a ``.partial``
+    file of an unfinished copy out of the sandbox or extraction into the
+    repo, or restic's own ``-tmp-`` file of an unfinished pack write.
+    """
+    *dirs, name = rel.split("/")
+    return (
+        any(d.startswith(".egress-") for d in dirs)
+        or name.endswith(".partial")
+        or "-tmp-" in name
+    )
 
 
 async def trim_to_committed(sample_root: str, checkpoint_id: int) -> None:

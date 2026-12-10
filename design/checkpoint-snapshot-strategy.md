@@ -418,7 +418,9 @@ sandbox, where root can read the repository password from a restic
 process's environment, so data that only a forgotten snapshot
 referenced stays recoverable (`restic recover`). The seed enforces the
 requirement in its work dir (`_source_seed.trim_to_committed`): it
-leaves out the checkpoint files above the chosen one, forgets the host
+leaves out the checkpoint files above the chosen one and the files only
+a checkpoint killed while it was written leaves (restic does not list
+them, so the trim could not delete them), forgets the host
 snapshots tagged above it and every sandbox snapshot no remaining
 checkpoint records, deletes the data only those snapshots referenced
 (`restic prune --max-unused 0`; the archive strategy deletes the later
