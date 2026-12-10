@@ -663,6 +663,44 @@ def _is_chained_http_url(file: str) -> bool:
     )
 
 
+def chained_url_target(file: str) -> str:
+    """The URL of the filesystem a chained fsspec URL writes to, or `file`.
+
+    fsspec chains filesystems with `::`, as in `simplecache::s3://bucket/x`
+    or `simplecache://::s3://bucket/x`, and the outer layers write through to
+    the innermost one. fsspec resolves the chain here, so the path is the one
+    a write uses (which comes from the first link when it has one). Options
+    in the inner URL that are not part of its path, such as an Azure
+    account, are not kept. A URL that fsspec does not resolve to a wrapping
+    filesystem is returned as is.
+    """
+    if "::" not in file:
+        return file
+    fs, path = fsspec.core.url_to_fs(file)
+    if _wrapped_filesystem(fs) is None:
+        return file
+    while (inner := _wrapped_filesystem(fs)) is not None:
+        protocols = [fs.protocol] if isinstance(fs.protocol, str) else fs.protocol
+        if "dir" in protocols:
+            # a `DirFileSystem` path is relative to its own
+            path = fs._join(path)
+        fs = inner
+    return str(fs.unstrip_protocol(path))
+
+
+def _wrapped_filesystem(fs: Any) -> Any:
+    """The filesystem `fs` writes through to, if it wraps one.
+
+    Caching and `dir` filesystems keep it in `fs`, `AsyncFileSystemWrapper`
+    in `sync_fs`.
+    """
+    for name in ("fs", "sync_fs"):
+        inner = getattr(fs, name, None)
+        if isinstance(inner, fsspec.AbstractFileSystem):
+            return inner
+    return None
+
+
 def http_redirects_refused() -> bool:
     """Whether `refuse_http_redirects()` is active in this context."""
     return _refuse_http_redirects.get()
