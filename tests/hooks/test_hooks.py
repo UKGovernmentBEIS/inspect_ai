@@ -341,6 +341,53 @@ def test_model_usage_hook_reports_http_retries(mock_hooks: MockHooks) -> None:
     assert [event.retries for event in mock_hooks.model_usage_events] == [2]
 
 
+@pytest.mark.parametrize("applied", [True, False])
+def test_model_usage_hook_reports_compaction_http_retries(
+    mock_hooks: MockHooks, monkeypatch: pytest.MonkeyPatch, applied: bool
+) -> None:
+    from inspect_ai._util.retry import report_http_retry
+    from inspect_ai.model import ChatMessage, GenerateConfig, ModelUsage
+    from inspect_ai.model._model import CompactionNotApplied
+    from inspect_ai.model._providers.mockllm import MockLLM
+    from inspect_ai.tool import ToolInfo
+
+    usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+
+    async def compact(
+        self: MockLLM,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        config: GenerateConfig,
+        instructions: str | None = None,
+    ) -> tuple[list[ChatMessage], ModelUsage | None]:
+        # real providers report retries from inside compact()
+        report_http_retry()
+        report_http_retry()
+        if not applied:
+            # billed, but nothing compacted: its usage still reaches the hook
+            raise CompactionNotApplied("nothing compacted", usage)
+        return input, usage
+
+    monkeypatch.setattr(MockLLM, "compact", compact)
+
+    @solver
+    def compact_only() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with nullcontext() if applied else pytest.raises(CompactionNotApplied):
+                await get_model().compact(state.messages, [])
+            return state
+
+        return solve
+
+    log = eval(
+        Task(dataset=[Sample("sample_1")], solver=compact_only()),
+        model="mockllm/model",
+    )[0]
+
+    assert log.status == "success"
+    assert [event.retries for event in mock_hooks.model_usage_events] == [2]
+
+
 def test_model_retry_hook(mock_hooks: MockHooks) -> None:
     import anyio
 

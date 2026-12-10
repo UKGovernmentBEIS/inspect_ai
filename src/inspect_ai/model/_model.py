@@ -1807,15 +1807,16 @@ class Model:
         )
         from inspect_ai.util._concurrency import get_or_create_semaphore
 
-        async def record_usage(usage: ModelUsage | None, elapsed: float) -> None:
+        async def record_usage(
+            usage: ModelUsage | None, elapsed: float, event: ModelEvent
+        ) -> None:
             record_and_check_model_usage(self, usage, role=self.role)
             if usage is not None:
-                # compaction does not report its HTTP retries to this hook
                 await emit_model_usage(
                     model_name=str(self),
                     usage=usage,
                     call_duration=elapsed,
-                    retries=0,
+                    retries=event.retries or 0,
                 )
                 await send_telemetry_legacy(
                     "model_usage",
@@ -1851,7 +1852,7 @@ class Model:
             )
             async def _compact(
                 messages: list[ChatMessage],
-            ) -> tuple[list[ChatMessage], ModelOutput, float]:
+            ) -> tuple[list[ChatMessage], ModelOutput, float, ModelEvent]:
                 await wait_generate_dispatch(self, slot)
                 await retry_refresh.refresh()
                 # a concurrent call can reach a limit while this one waits for
@@ -1906,7 +1907,7 @@ class Model:
                         call.error = True
                     complete(ex, call)
                     if billed is not None:
-                        await record_usage(billed, elapsed)
+                        await record_usage(billed, elapsed, event)
                     raise
                 except anyio.get_cancelled_exc_class():
                     if event.pending:
@@ -1918,18 +1919,18 @@ class Model:
                 event.completed = datetime.now(timezone.utc)
                 event.working_time = elapsed
                 complete(output, calls[-1] if calls else None)
-                return compacted, output, elapsed
+                return compacted, output, elapsed, event
 
             # Call compact with retry handling
             with cleared_retry_wait(), sentinel_scope("compaction", final=True):
                 try:
-                    compacted_messages, output, elapsed = await _compact(input)
+                    compacted_messages, output, elapsed, event = await _compact(input)
                 finally:
                     attempts.commit()
 
             # checked also without usage: a concurrent call may have taken a
             # limit past its budget
-            await record_usage(output.usage, elapsed)
+            await record_usage(output.usage, elapsed, event)
             return compacted_messages, output.usage
 
     async def _prepare_input(
