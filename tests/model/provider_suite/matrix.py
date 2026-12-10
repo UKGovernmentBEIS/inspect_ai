@@ -47,8 +47,8 @@ MISSING: list[Missing] = [
     # google-genai: a mid-stream error and a safety block
     *_missing("google", "mid_stream_error", "streamed"),
     *_missing("google", "content_filter", "streamed", "non_streamed"),
-    # bedrock-converse: no recorded capture yet (it needs AWS credentials), so
-    # no streamed ok, non-streamed max_tokens or model_length; nor a safety block
+    # bedrock-converse: no streamed ok or non-streamed max_tokens capture yet;
+    # nor a safety block
     *_missing(
         "bedrock",
         "rate_limit",
@@ -59,7 +59,6 @@ MISSING: list[Missing] = [
     *_missing("bedrock", "connection_dropped", "streamed"),
     *_missing("bedrock", "empty_stream", "streamed"),
     *_missing("bedrock", "content_filter", "streamed", "non_streamed"),
-    *_missing("bedrock", "model_length", "non_streamed"),
     *_missing("bedrock", "max_tokens", "non_streamed"),
     *_missing("bedrock", "concurrent", "streamed", "non_streamed"),
     # xai-grpc: a mid-stream error and a streamed safety block
