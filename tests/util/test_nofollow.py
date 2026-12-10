@@ -80,6 +80,19 @@ def test_directory_follows_links_above_it(
         assert directory.stat.st_ino == (outside / "sub").stat().st_ino
 
 
+def test_directory_opens_current_directory_and_root(
+    handles: str, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``.`` and a root have no last component to refuse as a link."""
+    (work / "name").write_bytes(b"content")
+    monkeypatch.chdir(work)
+    with Directory(".") as directory, directory.open_file("name") as f:
+        assert f.read() == b"content"
+    root = Path(work.anchor)
+    with Directory(root) as directory:
+        assert os.path.samestat(directory.stat, root.stat())
+
+
 def test_open_file_reads_nested_regular_file(handles: str, work: Path) -> None:
     (work / "a" / "b").mkdir(parents=True)
     (work / "a" / "b" / "c").write_bytes(b"content")

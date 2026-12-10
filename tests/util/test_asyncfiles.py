@@ -51,6 +51,7 @@ from inspect_ai._util.asyncfiles import (
 )
 from inspect_ai._util.error import WriteConflictError
 from inspect_ai._util.file import filesystem, to_uri
+from inspect_ai._util.nofollow import is_temp_name
 
 S3_BUCKET = "s3://test-bucket"
 
@@ -2151,7 +2152,7 @@ async def test_get_file_replaces_link_at_destination(
     assert target.read_bytes() == b"outside"
     assert not dst.is_symlink()
     assert dst.read_bytes() == b"payload"
-    assert not list(tmp_path.glob("dst.bin.*"))
+    assert not [p for p in tmp_path.iterdir() if is_temp_name(p.name)]
 
 
 async def test_get_file_failure_leaves_destination(tmp_path: Path) -> None:
@@ -2166,6 +2167,48 @@ async def test_get_file_failure_leaves_destination(tmp_path: Path) -> None:
     assert sorted(p.name for p in tmp_path.iterdir()) == ["dst.bin"]
 
 
+async def test_get_file_to_file_uri(tmp_path: Path) -> None:
+    from inspect_ai._util.file import file
+
+    src = "memory://get_file_uri/src.bin"
+    with file(src, "wb") as f:
+        f.write(b"payload")
+    dst = tmp_path / "dst.bin"
+
+    async with AsyncFilesystem() as fs:
+        await fs.get_file(src, dst.as_uri())
+        assert dst.read_bytes() == b"payload"
+
+        dst.write_bytes(b"existing")
+        with pytest.raises(FileNotFoundError):
+            await fs.get_file("memory://get_file_uri/missing.bin", dst.as_uri())
+
+    assert dst.read_bytes() == b"existing"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["dst.bin"]
+
+
+async def test_get_and_copy_file_accept_long_destination_names(
+    tmp_path: Path,
+) -> None:
+    """The temp file's name does not extend the destination's."""
+    from inspect_ai._util.file import file
+
+    name = "d" * 225
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"local")
+    remote = "memory://get_file_long/src.bin"
+    with file(remote, "wb") as f:
+        f.write(b"remote")
+
+    async with AsyncFilesystem() as fs:
+        await fs.copy_file(str(src), str(tmp_path / name))
+        assert (tmp_path / name).read_bytes() == b"local"
+        await fs.get_file(remote, str(tmp_path / name))
+        assert (tmp_path / name).read_bytes() == b"remote"
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([name, "src.bin"])
+
+
 async def test_copy_file_local_replaces_link_at_destination(tmp_path: Path) -> None:
     src = tmp_path / "src.bin"
     src.write_bytes(b"payload")
@@ -2178,7 +2221,7 @@ async def test_copy_file_local_replaces_link_at_destination(tmp_path: Path) -> N
     assert target.read_bytes() == b"outside"
     assert not dst.is_symlink()
     assert dst.read_bytes() == b"payload"
-    assert not list(tmp_path.glob("dst.bin.*"))
+    assert not [p for p in tmp_path.iterdir() if is_temp_name(p.name)]
 
 
 def test_get_file_s3(mock_s3: None) -> None:

@@ -66,6 +66,7 @@ from inspect_ai._util.file import (
     local_path,
     to_uri,
 )
+from inspect_ai._util.nofollow import temp_name
 
 logger = logging.getLogger(__name__)
 
@@ -87,9 +88,10 @@ def _partial_beside(local: str) -> Iterator[str]:
 
     The rename replaces whatever entry `local` names, a link included,
     rather than writing through it. The temp file is removed if the body
-    raises or is cancelled.
+    raises or is cancelled. Its name does not extend `local`'s, so any
+    name the filesystem accepts for `local` works.
     """
-    partial_path = f"{local}.{uuid.uuid4().hex}.part"
+    partial_path = os.path.join(os.path.dirname(local), temp_name())
     try:
         yield partial_path
         os.replace(partial_path, local)
@@ -1554,8 +1556,10 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         non-S3 branch also downloads into a sibling temp file, so a link at
         `local` is replaced rather than written through; an async fsspec
         filesystem (``gs://``, ``az://``, ...) downloads on fsspec's own
-        event loop without blocking the caller's.
+        event loop without blocking the caller's. `local` may be a plain
+        path or a ``file://`` URI.
         """
+        local = local_path(local)
         if is_s3_filename(remote):
             bucket, key = s3_bucket_and_key(remote)
             with _map_missing_s3_object(remote):

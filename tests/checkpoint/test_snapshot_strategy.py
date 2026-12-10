@@ -1721,6 +1721,25 @@ async def test_copy_out_replaces_link_at_file_name(tmp_path: Path, at: str) -> N
     assert not os.path.lexists(copy_out_partial_path(dest))
 
 
+async def test_copy_out_relative_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A destination in the current directory has no named parent to open."""
+    sandbox_dir, payload = _copy_fixture(tmp_path, _COPY_CHUNK + 1)
+    monkeypatch.chdir(tmp_path)
+    await copy_out(
+        LocalShellSandbox(),
+        src=str(sandbox_dir / "blob"),
+        chunk_path=str(sandbox_dir / "chunk"),
+        size=len(payload),
+        dest=Path("snapshot"),
+        max_bytes=len(payload),
+        label="test copy",
+        chunk_size=_COPY_CHUNK,
+    )
+    assert (tmp_path / "snapshot").read_bytes() == payload
+
+
 async def test_copy_out_refuses_link_at_directory(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()

@@ -139,8 +139,10 @@ class Directory:
     """A directory whose entries are used without following links.
 
     Opening refuses a link at the last component of the path; links above it
-    are followed. Entry names are single components; :meth:`open_file` also
-    accepts a ``/``-separated relative path and follows no link along it.
+    are followed. The current directory (``.``) and a filesystem root have
+    no last component and are opened as they are. Entry names are single
+    components; :meth:`open_file` also accepts a ``/``-separated relative path
+    and follows no link along it.
     """
 
     def __init__(self, path: str | Path) -> None:
@@ -148,11 +150,15 @@ class Directory:
         self._fd: int | None = None
         try:
             if _DIR_FD:
-                parent = open_dir(self.path.parent)
-                try:
-                    self._fd = open_dir(self.path.name, parent=parent)
-                finally:
-                    os.close(parent)
+                if self.path.name:
+                    parent = open_dir(self.path.parent)
+                    try:
+                        self._fd = open_dir(self.path.name, parent=parent)
+                    finally:
+                        os.close(parent)
+                else:
+                    # "." or a filesystem root: there is no name to be a link
+                    self._fd = open_dir(self.path)
                 self._stat = os.fstat(self._fd)
             else:
                 self._stat = os.lstat(self.path)
