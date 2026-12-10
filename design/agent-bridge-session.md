@@ -407,14 +407,17 @@ service task holds the context taken when the bridge was entered.
 
 Sandbox commands the block body runs (the agent's launcher, say) are not
 known work, as for the sandbox bridge: the session yields inside
-`untracked_sandbox_execs()`. Request processing keeps today's accounting:
-the generations the handlers make, and sandbox commands their callbacks
-run (a request or response filter, an approver, a sentinel monitor), are
-known work, as in the sandbox bridge, whose service task starts before
-the block body enters `untracked_sandbox_execs()`. This holds although a
-transport's handler tasks start inside the block: a handler's processing
-is accounted as it would be in the session's entry context, using the
-existing working-time helpers in `ai/_util/working.py`.
+`untracked_sandbox_execs()`. Request processing preserves native
+working-time accounting and every active suspension: generations and the
+sandbox commands a request or response filter runs are known work, as in
+the sandbox bridge, whose service task starts before the block body
+enters `untracked_sandbox_execs()`; approvers and sentinel monitors run
+inside `suspend_limits()` as they do natively, so their work is not
+charged; and a suspension already active in the awaiting task stays in
+force (see [Limits](#limits)). This holds although a transport's handler
+tasks start inside the block: only the untracked flag the block body set
+is not inherited, using the existing working-time helpers in
+`ai/_util/working.py`.
 
 ### Cancellation
 
