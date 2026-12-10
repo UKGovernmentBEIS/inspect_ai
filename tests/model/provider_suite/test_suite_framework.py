@@ -512,6 +512,17 @@ def test_gap_origin_is_the_code_awaiting_a_python_future() -> None:
     assert not is_gap_failure(replace(EXCEPTION_GAP, origin="asyncio"), info.value)
 
 
+def test_gap_origin_keeps_an_error_asyncio_raises_itself() -> None:
+    async def notify_without_lock() -> None:
+        asyncio.Condition().notify()
+
+    with pytest.raises(RuntimeError) as info:
+        asyncio.run(notify_without_lock())
+    gap = replace(EXCEPTION_GAP, raises=RuntimeError)
+    assert not is_gap_failure(gap, info.value)
+    assert is_gap_failure(replace(gap, origin="asyncio.locks"), info.value)
+
+
 @skip_if_trio
 async def test_gap_fails_on_a_failure_before_the_call_under_test(
     monkeypatch: pytest.MonkeyPatch,
