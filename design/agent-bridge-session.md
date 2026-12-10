@@ -316,6 +316,13 @@ async with agent_bridge_session(approval=policies) as session:
     state = session.state
 ```
 
+Entering the session requires a running eval sample: outside one
+(`sample_active()` returns `None`), entry raises `RuntimeError` saying
+`agent_bridge_session()` must be entered inside a sample, so a transport
+cannot open a session at process or listener startup. Under the
+tamper-evident store entry raises the store's `PrerequisiteError` (see
+[Compatibility and migration](#compatibility-and-migration)).
+
 ### Responses
 
 Each handler returns one `AgentBridgeResponse` for every request it
@@ -475,8 +482,9 @@ into the session.
 
 That rule only reaches owners whose scopes are still open when the block
 exits, so a handler runs only under the limit owners the session was
-entered under. At entry the session records the innermost active limit of each
-kind (token, cost, message, turn, time, working), none included; a handler
+entered under. At entry, which requires a running sample (see
+[Public API](#public-api)), the session records the innermost active limit of each
+kind (token, cost, message, turn, time, working); a handler
 call whose innermost active limit of any kind is not the recorded one
 raises `RuntimeError` before doing any work. Its message names both
 causes: limits for a bridged agent are set around the session, and the
@@ -589,7 +597,8 @@ attributes and the proxy's wire format stay.
 - Misuse checks: compare the running event loop and the innermost limit
   of each kind with those recorded at entry, and a closed flag, all from
   existing state.
-- Tamper-evident store: one `check_supported` call at session entry, with
+- Entry refusals: a `sample_active()` check, and for the tamper-evident
+  store one `check_supported` call at session entry, with
   a requirement of its own that names `agent_bridge_session()` in the
   refusal, as the existing ones name `agent_bridge()` and
   `sandbox_agent_bridge()`.
