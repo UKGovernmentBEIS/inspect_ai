@@ -47,6 +47,7 @@ from .runner import (
     Outcome,
     baseline,
     generate,
+    is_gap_failure,
     prepare,
     recorded_retries,
     run,
@@ -395,7 +396,8 @@ def _capture_base_url(player: Player, wire: str) -> str:
     + [
         ("google-genai", "ok.recorded.streamed"),
         ("google-genai", "ok.recorded.non_streamed"),
-        ("bedrock-converse", "ok.documented.non_streamed"),
+        ("bedrock-converse", "ok.recorded.streamed"),
+        ("bedrock-converse", "ok.recorded.non_streamed"),
         ("bedrock-converse", "max_tokens.documented.streamed"),
     ],
 )
@@ -492,6 +494,35 @@ async def test_gap_fails_on_a_failure_from_another_origin(
         await run(replace(_suite_test(RATE_LIMIT), gap=gap), monkeypatch)
 
 
+def test_gap_origin_is_the_code_awaiting_a_python_future() -> None:
+    """`nest_asyncio` installs asyncio's pure-Python Future on Python 3.11.
+
+    That Future re-raises an exception set on it from asyncio's own frames.
+    """
+    python_future = vars(asyncio.futures)["_PyFuture"]
+
+    async def awaiting() -> None:
+        future = python_future()
+        future.set_exception(_ProviderFailure())
+        await future
+
+    with pytest.raises(_ProviderFailure) as info:
+        asyncio.run(awaiting())
+    assert is_gap_failure(EXCEPTION_GAP, info.value)
+    assert not is_gap_failure(replace(EXCEPTION_GAP, origin="asyncio"), info.value)
+
+
+def test_gap_origin_keeps_an_error_asyncio_raises_itself() -> None:
+    async def notify_without_lock() -> None:
+        asyncio.Condition().notify()
+
+    with pytest.raises(RuntimeError) as info:
+        asyncio.run(notify_without_lock())
+    gap = replace(EXCEPTION_GAP, raises=RuntimeError)
+    assert not is_gap_failure(gap, info.value)
+    assert is_gap_failure(replace(gap, origin="asyncio.locks"), info.value)
+
+
 @skip_if_trio
 async def test_gap_fails_on_a_failure_before_the_call_under_test(
     monkeypatch: pytest.MonkeyPatch,
@@ -568,7 +599,7 @@ def test_every_adapter_and_mode_has_a_concurrent_test() -> None:
     missing = {(m.adapter, m.mode) for m in MISSING if m.scenario == "concurrent"}
     expected = {(a.name, mode) for a in ADAPTERS.values() for mode in a.modes}
     assert covered == expected - missing
-    assert len(covered) == 12
+    assert len(covered) == 14
 
 
 @skip_if_trio
@@ -920,10 +951,10 @@ async def test_bedrock_text_joins_blocks_as_inspect_does(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     recorded = Path(__file__).parent / "fixtures/bedrock-converse"
-    fixture = json.loads((recorded / "ok.documented.non_streamed.json").read_text())
+    fixture = json.loads((recorded / "ok.recorded.non_streamed.json").read_text())
     content = fixture["response"]["body"]["output"]["message"]["content"]
     content.append({"text": "A second block."})
-    altered = load_fixture(_write(tmp_path, "ok.documented.non_streamed", fixture))
+    altered = load_fixture(_write(tmp_path, "ok.recorded.non_streamed", fixture))
     expected = content[0]["text"] + "\nA second block."
     assert WIRES["bedrock-converse"].text(altered) == expected
     adapter = ADAPTERS["bedrock"]
@@ -1007,7 +1038,7 @@ async def test_bedrock_preparation_ignores_an_ambient_default_profile(
     monkeypatch.setenv("AWS_DEFAULT_PROFILE", "a-developer-profile")
     fixture = load_fixture(
         Path(__file__).parent
-        / "fixtures/bedrock-converse/ok.documented.non_streamed.json"
+        / "fixtures/bedrock-converse/ok.recorded.non_streamed.json"
     )
     adapter = ADAPTERS["bedrock"]
     prepare(adapter, monkeypatch)
