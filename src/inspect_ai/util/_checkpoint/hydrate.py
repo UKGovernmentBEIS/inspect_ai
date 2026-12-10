@@ -303,7 +303,9 @@ async def hydrate(
     else:
         sample_staging = None
         sample_root = new_sample_checkpoints_dir
-    sample_context_dir = await ensure_context_dir(sample_root)
+    sample_context_dir = await ensure_context_dir(
+        sample_root, private=sample_staging is not None
+    )
 
     # remote destination: pull the payload into local staging (restic
     # can't run against S3). The egress manifest is seeded after Phase 2

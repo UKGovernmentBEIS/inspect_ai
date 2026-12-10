@@ -82,6 +82,28 @@ _RangeReader = Callable[[int, int], Awaitable[bytes]]
 
 
 @contextmanager
+def _partial_beside(local: str) -> Iterator[str]:
+    """Yield a sibling temp path for writing `local`, then rename it into place.
+
+    The rename replaces whatever entry `local` names, a link included,
+    rather than writing through it. The temp file is removed if the body
+    raises or is cancelled.
+    """
+    partial_path = f"{local}.{uuid.uuid4().hex}.part"
+    try:
+        yield partial_path
+        os.replace(partial_path, local)
+    finally:
+        with suppress(FileNotFoundError):
+            os.remove(partial_path)
+
+
+def _copy_local_file(source: str, destination: str) -> None:
+    with _partial_beside(destination) as partial_path:
+        shutil.copyfile(source, partial_path)
+
+
+@contextmanager
 def _map_missing_s3_object(filename: str) -> Iterator[None]:
     """Normalize S3 missing-object errors to ``FileNotFoundError``.
 
@@ -1529,34 +1551,33 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         existing read-only target (restic writes repo files ``0400``) is
         replaced rather than opened for writing. boto3's ``download_file``
         does this itself; the asyncio path streams into the temp file. The
-        non-S3 branch copies in place; an async fsspec filesystem (``gs://``,
-        ``az://``, ...) downloads on fsspec's own event loop without blocking
-        the caller's.
+        non-S3 branch also downloads into a sibling temp file, so a link at
+        `local` is replaced rather than written through; an async fsspec
+        filesystem (``gs://``, ``az://``, ...) downloads on fsspec's own
+        event loop without blocking the caller's.
         """
         if is_s3_filename(remote):
             bucket, key = s3_bucket_and_key(remote)
             with _map_missing_s3_object(remote):
                 if current_async_backend() == "asyncio":
                     client = await self.s3_client_async()
-                    partial_path = f"{local}.{uuid.uuid4().hex}.part"
-                    try:
+                    with _partial_beside(local) as partial_path:
                         await _s3_download_file_async(
                             client, bucket, key, partial_path, _s3_transfer_config()
                         )
-                        os.replace(partial_path, local)
-                    finally:
-                        with suppress(FileNotFoundError):
-                            os.remove(partial_path)
                 else:
                     await anyio.to_thread.run_sync(
                         s3_get_file, self.s3_client(), bucket, key, local
                     )
         else:
             fsw = filesystem(remote)
-            if _is_async_remote(fsw):
-                await _run_on_fsspec_loop(fsw.fs, fsw.fs._get_file(remote, local))
-            else:
-                fsw.get_file(remote, local)
+            with _partial_beside(local) as partial_path:
+                if _is_async_remote(fsw):
+                    await _run_on_fsspec_loop(
+                        fsw.fs, fsw.fs._get_file(remote, partial_path)
+                    )
+                else:
+                    fsw.get_file(remote, partial_path)
 
     async def get_file_if_match(self, remote: str, local: str, etag: str) -> None:
         """Download the S3 object `remote` to `local` only if its ETag is `etag`.
@@ -1625,7 +1646,9 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         An s3 → s3 pair copies server-side (single `CopyObject` — capped
         at 5GB per object by S3, well above any file this codebase
         copies; restic pack files top out at 128MiB). A local
-        destination's parent directory must already exist. Pairs
+        destination's parent directory must already exist; it is written
+        through a sibling temp file and renamed into place, so a link at
+        the destination is replaced rather than written through. Pairs
         involving a non-s3 remote (gs://, az://, ...) buffer the file
         through memory — never `to_thread` over fsspec's own event-loop
         thread (deadlock hazard; see AGENTS.md), and fine for the file
@@ -1660,7 +1683,7 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
             await _s3_put_with_retry(do_copy, location=destination)
         elif src_local and dst_local:
             await anyio.to_thread.run_sync(
-                shutil.copyfile, local_path(source), local_path(destination)
+                _copy_local_file, local_path(source), local_path(destination)
             )
         elif dst_local:
             await self.get_file(source, local_path(destination))

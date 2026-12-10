@@ -2118,6 +2118,69 @@ async def test_get_file_local() -> None:
         assert dst.read_bytes() == test_data
 
 
+def _link_to_outside(tmp_path: Path, link: Path) -> Path:
+    target = tmp_path / "outside"
+    target.write_bytes(b"outside")
+    try:
+        link.symlink_to(target)
+    except OSError as ex:
+        pytest.skip(f"cannot create symbolic links here: {ex}")
+    return target
+
+
+@pytest.mark.parametrize("source", ["local", "memory"])
+async def test_get_file_replaces_link_at_destination(
+    tmp_path: Path, source: str
+) -> None:
+    """A link at the destination is replaced, not written through."""
+    if source == "local":
+        src = str(tmp_path / "src.bin")
+        Path(src).write_bytes(b"payload")
+    else:
+        from inspect_ai._util.file import file
+
+        src = "memory://get_file_link/src.bin"
+        with file(src, "wb") as f:
+            f.write(b"payload")
+    dst = tmp_path / "dst.bin"
+    target = _link_to_outside(tmp_path, dst)
+
+    async with AsyncFilesystem() as fs:
+        await fs.get_file(src, str(dst))
+
+    assert target.read_bytes() == b"outside"
+    assert not dst.is_symlink()
+    assert dst.read_bytes() == b"payload"
+    assert not list(tmp_path.glob("dst.bin.*"))
+
+
+async def test_get_file_failure_leaves_destination(tmp_path: Path) -> None:
+    dst = tmp_path / "dst.bin"
+    dst.write_bytes(b"existing")
+
+    async with AsyncFilesystem() as fs:
+        with pytest.raises(FileNotFoundError):
+            await fs.get_file(str(tmp_path / "missing.bin"), str(dst))
+
+    assert dst.read_bytes() == b"existing"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["dst.bin"]
+
+
+async def test_copy_file_local_replaces_link_at_destination(tmp_path: Path) -> None:
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"payload")
+    dst = tmp_path / "dst.bin"
+    target = _link_to_outside(tmp_path, dst)
+
+    async with AsyncFilesystem() as fs:
+        await fs.copy_file(str(src), str(dst))
+
+    assert target.read_bytes() == b"outside"
+    assert not dst.is_symlink()
+    assert dst.read_bytes() == b"payload"
+    assert not list(tmp_path.glob("dst.bin.*"))
+
+
 def test_get_file_s3(mock_s3: None) -> None:
     """get_file downloads an S3 source to a local destination."""
     test_data = b"\xcd" * (10 * 1024 * 1024)  # 10MB, spans two 8MB ranged GETs
@@ -4384,8 +4447,9 @@ async def test_repeated_native_cancel_still_waits_for_the_backend(
         gated_fs.release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-    assert gated_fs.children_pending == 0
-    assert local.read_bytes() == _PAYLOAD
+    assert (gated_fs.children_pending, gated_fs.late_writes) == (0, 0)
+    # the download finished into a temp file, which the cancellation discards
+    assert list(tmp_path.iterdir()) == []
 
 
 async def test_async_fsspec_reads_overlap(gated_fs: _GatedFS) -> None:
@@ -4410,7 +4474,8 @@ async def test_cancelled_get_file_waits_for_backend_child_tasks(
     assert scope.cancelled_caught
     assert not gated_fs.backend_cancelled
     assert (gated_fs.children_pending, gated_fs.late_writes) == (0, 0)
-    assert local.read_bytes() == _PAYLOAD
+    # the download finished into a temp file, which the cancellation discards
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.timeout(30, method="thread")

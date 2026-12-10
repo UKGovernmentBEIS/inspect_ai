@@ -41,6 +41,7 @@ from test_helpers.local_shell_sandbox import (
     sandbox_path,
 )
 
+from inspect_ai._util.nofollow import UnsafePathError
 from inspect_ai.util._checkpoint._copy import copy_in, copy_out, copy_out_partial_path
 from inspect_ai.util._checkpoint._layout.schemas import Checkpoint, SnapshotDetails
 from inspect_ai.util._checkpoint._restore_scope import (
@@ -1676,6 +1677,59 @@ async def test_copy_out_cancelled_mid_transfer_leaves_no_partial(
 
     assert not dest.exists()
     assert not partial.exists()
+
+
+async def _copy_payload(tmp_path: Path, dest: Path) -> bytes:
+    sandbox_dir, payload = _copy_fixture(tmp_path, 3 * _COPY_CHUNK + 5)
+    await copy_out(
+        LocalShellSandbox(),
+        src=str(sandbox_dir / "blob"),
+        chunk_path=str(sandbox_dir / "chunk"),
+        size=len(payload),
+        dest=dest,
+        max_bytes=len(payload),
+        label="test copy",
+        chunk_size=_COPY_CHUNK,
+    )
+    return payload
+
+
+def _symlink(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError as ex:
+        pytest.skip(f"cannot create symbolic links here: {ex}")
+
+
+@pytest.mark.parametrize("at", ["partial", "dest"])
+async def test_copy_out_replaces_link_at_file_name(tmp_path: Path, at: str) -> None:
+    """A link at the in-flight or final name is replaced, never written through."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "target").write_bytes(b"outside")
+    dest = tmp_path / "host" / "blob.out"
+    _symlink(
+        copy_out_partial_path(dest) if at == "partial" else dest, outside / "target"
+    )
+
+    payload = await _copy_payload(tmp_path, dest)
+
+    assert (outside / "target").read_bytes() == b"outside"
+    assert not dest.is_symlink()
+    assert dest.read_bytes() == payload
+    assert not os.path.lexists(copy_out_partial_path(dest))
+
+
+async def test_copy_out_refuses_link_at_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink(tmp_path / "host", outside)
+
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        await _copy_payload(tmp_path, tmp_path / "host" / "blob.out")
+
+    assert list(outside.iterdir()) == []
 
 
 async def test_copy_in_roundtrip_multi_chunk(tmp_path: Path) -> None:

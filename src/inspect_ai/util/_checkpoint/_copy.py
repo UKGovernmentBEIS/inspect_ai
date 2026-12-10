@@ -18,10 +18,11 @@ because ``_snapshot/__init__`` imports the strategies, which import
 from __future__ import annotations
 
 import hashlib
-import os
+from contextlib import suppress
 from pathlib import Path
 from typing import NamedTuple
 
+from inspect_ai._util.nofollow import Directory
 from inspect_ai.util._sandbox._framework_operation import framework_sandbox_operation
 from inspect_ai.util._sandbox._privileged import privileged_shell
 from inspect_ai.util._sandbox.environment import SandboxEnvironment
@@ -104,7 +105,11 @@ async def copy_out(
     interrupted, over-cap, or digest-mismatched copy never leaves a
     completed file at ``dest``, including cancellation mid-transfer.
     Only a hard kill can leave the partial file behind; callers that
-    care sweep it by that name. ``label`` prefixes error messages.
+    care sweep it by that name, and ``copy_out`` removes one it finds
+    before creating its own. The partial file is created exclusively and
+    neither it nor the final rename follows a link: a link at either
+    name is replaced, and a link at ``dest``'s directory raises
+    ``UnsafePathError``. ``label`` prefixes error messages.
 
     Comparing the received bytes with a sandbox-reported digest detects
     a mismatch, such as accidental corruption during copying. A
@@ -121,53 +126,61 @@ async def copy_out(
     digest = hashlib.sha256()
     read_params = {"user": "root"} if env._supports_file_user("read_file") else {}
     dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = copy_out_partial_path(dest)
-    try:
-        with open(partial, "wb") as out:
-            index = 0
-            copied = 0
-            while copied < size:
-                script = (
-                    f"rm -f {chunk_path} && dd if={src} of={chunk_path} "
-                    f"bs={chunk_size} skip={index} count=1 "
-                    f"{'iflag=fullblock ' if dd_fullblock else ''}"
-                    f"2>/dev/null"
+    partial = copy_out_partial_path(dest).name
+    with Directory(dest.parent) as directory:
+        try:
+            with suppress(FileNotFoundError):
+                directory.unlink(partial)
+            with directory.create_file(partial) as out:
+                index = 0
+                copied = 0
+                while copied < size:
+                    script = (
+                        f"rm -f {chunk_path} && dd if={src} of={chunk_path} "
+                        f"bs={chunk_size} skip={index} count=1 "
+                        f"{'iflag=fullblock ' if dd_fullblock else ''}"
+                        f"2>/dev/null"
+                    )
+                    result = await privileged_shell(env, script, user="root")
+                    if not result.success:
+                        raise RuntimeError(
+                            f"{label}: chunk copy failed: {result.stderr}"
+                        )
+                    with (
+                        override_max_read_file_size(chunk_size * 2),
+                        framework_sandbox_operation(),
+                    ):
+                        data = await env.read_file(
+                            chunk_path, text=False, **read_params
+                        )
+                    if not data:
+                        raise RuntimeError(
+                            f"{label}: unexpected EOF at chunk {index} "
+                            f"({copied}/{size} bytes)"
+                        )
+                    copied += len(data)
+                    if copied > max_bytes:
+                        raise RuntimeError(
+                            f"{label}: transfer exceeded the max_sandbox_snapshot_bytes "
+                            f"cap of {max_bytes} bytes (aborted after {copied} bytes)"
+                        )
+                    if copied > size:
+                        raise RuntimeError(
+                            f"{label}: read {copied} bytes but the sandbox reported {size}"
+                        )
+                    out.write(data)
+                    digest.update(data)
+                    index += 1
+            if expected_sha256 is not None and digest.hexdigest() != expected_sha256:
+                raise RuntimeError(
+                    f"{label}: received bytes do not match the sandbox-reported SHA-256: "
+                    f"{expected_sha256} != host-read sha256 {digest.hexdigest()}"
                 )
-                result = await privileged_shell(env, script, user="root")
-                if not result.success:
-                    raise RuntimeError(f"{label}: chunk copy failed: {result.stderr}")
-                with (
-                    override_max_read_file_size(chunk_size * 2),
-                    framework_sandbox_operation(),
-                ):
-                    data = await env.read_file(chunk_path, text=False, **read_params)
-                if not data:
-                    raise RuntimeError(
-                        f"{label}: unexpected EOF at chunk {index} "
-                        f"({copied}/{size} bytes)"
-                    )
-                copied += len(data)
-                if copied > max_bytes:
-                    raise RuntimeError(
-                        f"{label}: transfer exceeded the max_sandbox_snapshot_bytes "
-                        f"cap of {max_bytes} bytes (aborted after {copied} bytes)"
-                    )
-                if copied > size:
-                    raise RuntimeError(
-                        f"{label}: read {copied} bytes but the sandbox reported {size}"
-                    )
-                out.write(data)
-                digest.update(data)
-                index += 1
-        if expected_sha256 is not None and digest.hexdigest() != expected_sha256:
-            raise RuntimeError(
-                f"{label}: received bytes do not match the sandbox-reported SHA-256: "
-                f"{expected_sha256} != host-read sha256 {digest.hexdigest()}"
-            )
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
-    os.replace(partial, dest)
+        except BaseException:
+            with suppress(FileNotFoundError):
+                directory.unlink(partial)
+            raise
+        directory.replace(partial, dest.name)
     return CopyOutResult(sha256=digest.hexdigest(), size=copied)
 
 
