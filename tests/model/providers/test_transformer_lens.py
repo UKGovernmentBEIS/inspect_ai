@@ -182,6 +182,42 @@ def probe_model(tl_model: LoopProbeTransformerBridge) -> Model:
     )
 
 
+class BridgeWaiters:
+    """Counts the calls that are waiting for a bridge another call holds.
+
+    Create it after the provider module is imported, e.g. after probe_model().
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.count = 0
+        module = sys.modules[PROVIDER_MODULE]
+        acquire = getattr(module, "_acquire_bridge_lock", None)
+        if acquire is None:
+            # with no bridge lock helper there is nothing to count, so
+            # wait_dispatched() waits for every call to reach the bridge: a
+            # provider that queues calls some other way times out there
+            return
+
+        async def counting_acquire(lock: threading.Lock) -> None:
+            if lock.acquire(blocking=False):
+                return
+            self.count += 1
+            try:
+                await acquire(lock)
+            finally:
+                self.count -= 1
+
+        monkeypatch.setattr(module, "_acquire_bridge_lock", counting_acquire)
+
+
+async def wait_dispatched(
+    tl_model: LoopProbeTransformerBridge, waiters: BridgeWaiters, calls: int
+) -> None:
+    """Wait until each of `calls` calls is inside generate() or waiting for the bridge."""
+    while len(tl_model.inputs) + waiters.count < calls:
+        await anyio.sleep(0.01)
+
+
 @pytest.mark.anyio
 async def test_transformer_lens_generate_does_not_block_event_loop(
     fake_transformer_lens: Callable[..., None],
@@ -203,17 +239,18 @@ async def test_transformer_lens_generate_does_not_block_event_loop(
 
 @pytest.mark.anyio
 async def test_transformer_lens_generate_calls_do_not_overlap(
-    fake_transformer_lens: Callable[..., None],
+    fake_transformer_lens: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_transformer_lens("4.0.0")
     tl_model = LoopProbeTransformerBridge()
     model = probe_model(tl_model)
+    waiters = BridgeWaiters(monkeypatch)
 
-    async def release_after_siblings_dispatched() -> None:
-        await wait_started(tl_model)
-        # give the other generate() calls time to reach the model if unguarded
-        await anyio.sleep(0.1)
-        tl_model.release.set()
+    async def release_when_dispatched() -> None:
+        try:
+            await wait_dispatched(tl_model, waiters, 3)
+        finally:
+            tl_model.release.set()
 
     completions: list[str] = []
 
@@ -221,10 +258,11 @@ async def test_transformer_lens_generate_calls_do_not_overlap(
         output = await model.generate(input=[ChatMessageUser(content=content)])
         completions.append(output.completion)
 
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(release_after_siblings_dispatched)
-        for i in range(3):
-            tg.start_soon(run_generate, f"Hello {i}")
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(release_when_dispatched)
+            for i in range(3):
+                tg.start_soon(run_generate, f"Hello {i}")
 
     assert completions == ["world"] * 3
     assert tl_model.max_active == 1
@@ -232,17 +270,19 @@ async def test_transformer_lens_generate_calls_do_not_overlap(
 
 @pytest.mark.anyio
 async def test_transformer_lens_generate_calls_on_shared_bridge_do_not_overlap(
-    fake_transformer_lens: Callable[..., None],
+    fake_transformer_lens: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_transformer_lens("4.0.0")
     tl_model = LoopProbeTransformerBridge()
     # e.g. the evaluated model and a grader built on the same bridge
     models = [probe_model(tl_model), probe_model(tl_model)]
+    waiters = BridgeWaiters(monkeypatch)
 
-    async def release_after_siblings_dispatched() -> None:
-        await wait_started(tl_model)
-        await anyio.sleep(0.1)
-        tl_model.release.set()
+    async def release_when_dispatched() -> None:
+        try:
+            await wait_dispatched(tl_model, waiters, 2)
+        finally:
+            tl_model.release.set()
 
     completions: list[str] = []
 
@@ -250,10 +290,11 @@ async def test_transformer_lens_generate_calls_on_shared_bridge_do_not_overlap(
         output = await model.generate(input=[ChatMessageUser(content="Hello")])
         completions.append(output.completion)
 
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(release_after_siblings_dispatched)
-        for model in models:
-            tg.start_soon(run_generate, model)
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(release_when_dispatched)
+            for model in models:
+                tg.start_soon(run_generate, model)
 
     assert completions == ["world"] * 2
     assert tl_model.max_active == 1
@@ -261,11 +302,12 @@ async def test_transformer_lens_generate_calls_on_shared_bridge_do_not_overlap(
 
 @pytest.mark.anyio
 async def test_transformer_lens_generate_cancelled_mid_generation(
-    fake_transformer_lens: Callable[..., None],
+    fake_transformer_lens: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_transformer_lens("4.0.0")
     tl_model = LoopProbeTransformerBridge()
     model = probe_model(tl_model)
+    waiters = BridgeWaiters(monkeypatch)
     first_scope = anyio.CancelScope()
 
     async def run_first() -> None:
@@ -281,12 +323,13 @@ async def test_transformer_lens_generate_cancelled_mid_generation(
     with anyio.fail_after(10):
         async with anyio.create_task_group() as tg:
             tg.start_soon(run_first)
-            await wait_started(tl_model)
-            first_scope.cancel()
-            tg.start_soon(run_second)
-            # give the second call time to reach the bridge if it were free
-            await anyio.sleep(0.1)
-            tl_model.release.set()
+            try:
+                await wait_started(tl_model)
+                first_scope.cancel()
+                tg.start_soon(run_second)
+                await wait_dispatched(tl_model, waiters, 2)
+            finally:
+                tl_model.release.set()
 
     assert completions == ["world"]
     assert tl_model.max_active == 1
@@ -295,30 +338,32 @@ async def test_transformer_lens_generate_cancelled_mid_generation(
 @skip_if_trio
 @pytest.mark.anyio
 async def test_transformer_lens_generate_task_cancelled_mid_generation(
-    fake_transformer_lens: Callable[..., None],
+    fake_transformer_lens: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Task.cancel() returns before the worker thread finishes; the bridge must stay locked."""
     fake_transformer_lens("4.0.0")
     tl_model = LoopProbeTransformerBridge()
     model = probe_model(tl_model)
+    waiters = BridgeWaiters(monkeypatch)
 
     with anyio.fail_after(10):
-        first = asyncio.create_task(
-            model.generate(input=[ChatMessageUser(content="first")])
-        )
-        await wait_started(tl_model)
-        first.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await first
-        # the first call's worker thread is still inside generate()
-        assert tl_model.active == 1
+        try:
+            first = asyncio.create_task(
+                model.generate(input=[ChatMessageUser(content="first")])
+            )
+            await wait_started(tl_model)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            # the first call's worker thread is still inside generate()
+            assert tl_model.active == 1
 
-        second = asyncio.create_task(
-            model.generate(input=[ChatMessageUser(content="second")])
-        )
-        # give the second call time to reach the bridge if it were free
-        await anyio.sleep(0.1)
-        tl_model.release.set()
+            second = asyncio.create_task(
+                model.generate(input=[ChatMessageUser(content="second")])
+            )
+            await wait_dispatched(tl_model, waiters, 2)
+        finally:
+            tl_model.release.set()
         response = await second
 
     assert response.completion == "world"
@@ -340,15 +385,16 @@ async def test_transformer_lens_generate_queued_call_times_out_without_generatin
     with anyio.fail_after(10):
         async with anyio.create_task_group() as tg:
             tg.start_soon(run_first)
-            await wait_started(tl_model)
+            try:
+                await wait_started(tl_model)
 
-            with anyio.move_on_after(0.2) as scope:
-                await model.generate(input=[ChatMessageUser(content="second")])
-            # the first generation is still holding the bridge
-            assert scope.cancelled_caught
-            assert tl_model.active == 1
-
-            tl_model.release.set()
+                with anyio.move_on_after(0.2) as scope:
+                    await model.generate(input=[ChatMessageUser(content="second")])
+                # the first generation is still holding the bridge
+                assert scope.cancelled_caught
+                assert tl_model.active == 1
+            finally:
+                tl_model.release.set()
 
     assert tl_model.inputs == ["user: first\n"]
 
@@ -356,28 +402,30 @@ async def test_transformer_lens_generate_queued_call_times_out_without_generatin
 @skip_if_trio
 @pytest.mark.anyio
 async def test_transformer_lens_generate_queued_call_task_cancelled_without_generating(
-    fake_transformer_lens: Callable[..., None],
+    fake_transformer_lens: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Task.cancel() on a call waiting for the bridge stops it before generate()."""
     fake_transformer_lens("4.0.0")
     tl_model = LoopProbeTransformerBridge()
     model = probe_model(tl_model)
+    waiters = BridgeWaiters(monkeypatch)
 
     with anyio.fail_after(10):
-        first = asyncio.create_task(
-            model.generate(input=[ChatMessageUser(content="first")])
-        )
-        await wait_started(tl_model)
+        try:
+            first = asyncio.create_task(
+                model.generate(input=[ChatMessageUser(content="first")])
+            )
+            await wait_started(tl_model)
 
-        queued = asyncio.create_task(
-            model.generate(input=[ChatMessageUser(content="queued")])
-        )
-        await anyio.sleep(0.1)
-        queued.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await queued
-
-        tl_model.release.set()
+            queued = asyncio.create_task(
+                model.generate(input=[ChatMessageUser(content="queued")])
+            )
+            await wait_dispatched(tl_model, waiters, 2)
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await queued
+        finally:
+            tl_model.release.set()
         await first
         # the bridge lock was not leaked by the cancelled call
         response = await model.generate(input=[ChatMessageUser(content="third")])
@@ -388,7 +436,7 @@ async def test_transformer_lens_generate_queued_call_task_cancelled_without_gene
 
 @pytest.mark.anyio
 async def test_transformer_lens_generate_queued_calls_hold_no_worker_threads(
-    fake_transformer_lens: Callable[..., None],
+    fake_transformer_lens: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Calls waiting for the bridge do not take threads from the shared pool."""
     fake_transformer_lens("4.0.0")
@@ -400,6 +448,7 @@ async def test_transformer_lens_generate_queued_calls_hold_no_worker_threads(
         tl_model=tl_model,
         tl_generate_args={},
     )
+    waiters = BridgeWaiters(monkeypatch)
     limiter = anyio.to_thread.current_default_thread_limiter()
 
     async def run_generate(content: str) -> None:
@@ -409,10 +458,11 @@ async def test_transformer_lens_generate_queued_calls_hold_no_worker_threads(
         async with anyio.create_task_group() as tg:
             for i in range(5):
                 tg.start_soon(run_generate, f"Hello {i}")
-            await wait_started(tl_model)
-            await anyio.sleep(0.1)
-            borrowed = limiter.borrowed_tokens
-            tl_model.release.set()
+            try:
+                await wait_dispatched(tl_model, waiters, 5)
+                borrowed = limiter.borrowed_tokens
+            finally:
+                tl_model.release.set()
 
     # only the running generation holds a worker thread
     assert borrowed == 1
@@ -439,15 +489,20 @@ async def test_transformer_lens_generate_cancelled_before_thread_starts(
         with anyio.fail_after(10):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(occupy_thread_pool)
-                while limiter.borrowed_tokens < 1:
-                    await anyio.sleep(0.01)
+                # the task group waits for the occupant thread on exit, so
+                # free it here, or a failure below would hang instead
+                try:
+                    while limiter.borrowed_tokens < 1:
+                        await anyio.sleep(0.01)
 
-                # the call takes the bridge, then waits for a free thread
-                with anyio.move_on_after(0.2) as scope:
-                    await model.generate(input=[ChatMessageUser(content="cancelled")])
-                assert scope.cancelled_caught
-
-                occupant_release.set()
+                    # the call takes the bridge, then waits for a free thread
+                    with anyio.move_on_after(0.2) as scope:
+                        await model.generate(
+                            input=[ChatMessageUser(content="cancelled")]
+                        )
+                    assert scope.cancelled_caught
+                finally:
+                    occupant_release.set()
 
             limiter.total_tokens = total_tokens
             tl_model.release.set()

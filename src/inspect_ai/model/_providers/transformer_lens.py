@@ -6,7 +6,7 @@ from functools import partial
 from typing import Any
 
 import anyio
-import torch  # type: ignore  # torch is an optional dependency with no stubs in CI
+import torch  # type: ignore[import-not-found]  # torch is not installed in CI (not in uv.lock)
 from transformer_lens import TransformerBridge  # type: ignore
 
 from inspect_ai._util.content import (
@@ -122,20 +122,16 @@ class TransformerLensAPI(ModelAPI):
 # TransformerBridge makes no thread-safety guarantees, so generate() calls on
 # one bridge run one at a time, across every provider instance that shares it.
 # The locks are kept outside the bridge so the bridge stays copyable and
-# picklable, and an entry goes away when its bridge is garbage collected.
+# picklable, and an entry goes away when its bridge is garbage collected. The
+# registry needs no lock of its own: it is only touched from the provider's
+# __init__, and setdefault() is one dict operation.
 _bridge_locks: "weakref.WeakKeyDictionary[Any, threading.Lock]" = (
     weakref.WeakKeyDictionary()
 )
-_bridge_locks_guard = threading.Lock()
 
 
 def _bridge_lock(bridge: Any) -> threading.Lock:
-    with _bridge_locks_guard:
-        lock = _bridge_locks.get(bridge)
-        if lock is None:
-            lock = threading.Lock()
-            _bridge_locks[bridge] = lock
-        return lock
+    return _bridge_locks.setdefault(bridge, threading.Lock())
 
 
 _BRIDGE_LOCK_POLL_INTERVAL = 0.01
