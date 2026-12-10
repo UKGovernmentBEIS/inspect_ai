@@ -2354,6 +2354,11 @@ def latest_completed_task_eval_logs(
 ) -> list[Log]:
     """Select each task's newest log, optionally removing the older ones.
 
+    The newest log is the one written last (file mtime). Object stores such
+    as S3 report mtime in whole seconds, so among a task's logs with the same
+    mtime the newest is the one with the latest `eval.created`, which every
+    retry sets at least a second past its prior attempt's.
+
     Every attempt's log is seeded from the task's prior log, so an older log
     holds nothing the newest lacks; with ``cleanup_older`` the older logs are
     removed. That includes a `started` log an interrupted attempt left
@@ -2394,9 +2399,13 @@ def latest_completed_task_eval_logs(
         if len(id_logs) == 0:
             continue
 
-        # sort by last file write time
+        # sort by last file write time, then by eval.created
         id_logs.sort(
-            key=lambda id_log: id_log[0].mtime if id_log[0].mtime else 0, reverse=True
+            key=lambda id_log: (
+                id_log[0].mtime if id_log[0].mtime else 0,
+                datetime.fromisoformat(id_log.header.eval.created),
+            ),
+            reverse=True,
         )
 
         # take the most recent
