@@ -316,10 +316,16 @@ async with agent_bridge_session(approval=policies) as session:
     state = session.state
 ```
 
-Entering the session requires a running eval sample: outside one
-(`sample_active()` returns `None`), entry raises `RuntimeError` saying
-`agent_bridge_session()` must be entered inside a sample, so a transport
-cannot open a session at process or listener startup. Under the
+Entering the session requires a running eval sample inside its limit
+scopes, where solvers and agents run: the sample is active
+(`sample_active()`) and each of the six limit kinds has an active node,
+which the sample runner opens for every sample whatever its limit values.
+Otherwise entry raises `RuntimeError` saying `agent_bridge_session()` must
+be entered while a sample runs. That refuses process or listener startup,
+where no sample is active, and the parts of a sample that run outside its
+limit scopes: initialization (`on_sample_init` hooks) and the end-of-sample
+hooks, where the sample is already active or still active but no limit
+node is. Under the
 tamper-evident store entry raises the store's `PrerequisiteError` (see
 [Compatibility and migration](#compatibility-and-migration)).
 
@@ -482,8 +488,8 @@ into the session.
 
 That rule only reaches owners whose scopes are still open when the block
 exits, so a handler runs only under the limit owners the session was
-entered under. At entry, which requires a running sample (see
-[Public API](#public-api)), the session records the innermost active limit of each
+entered under. At entry, which requires a running sample inside its
+limit scopes (see [Public API](#public-api)), the session records the innermost active limit of each
 kind (token, cost, message, turn, time, working); a handler
 call whose innermost active limit of any kind is not the recorded one
 raises `RuntimeError` before doing any work. Its message names both
@@ -597,7 +603,8 @@ attributes and the proxy's wire format stay.
 - Misuse checks: compare the running event loop and the innermost limit
   of each kind with those recorded at entry, and a closed flag, all from
   existing state.
-- Entry refusals: a `sample_active()` check, and for the tamper-evident
+- Entry refusals: a `sample_active()` check and a non-empty node for each
+  limit kind, and for the tamper-evident
   store one `check_supported` call at session entry, with
   a requirement of its own that names `agent_bridge_session()` in the
   refusal, as the existing ones name `agent_bridge()` and
