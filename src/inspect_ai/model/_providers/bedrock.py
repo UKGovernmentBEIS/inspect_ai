@@ -925,6 +925,8 @@ class BedrockAPI(ModelAPI):
                             or "is too long" in error_message
                             # input plus max_tokens over Claude's window
                             or "exceed context limit" in error_message
+                            # input over Nova's window
+                            or "input tokens exceeded" in error_message
                         ):
                             return (
                                 progress.settle(
