@@ -11,6 +11,7 @@ from docstring_parser import Docstring, parse
 from pydantic import BaseModel, Field, field_serializer
 
 from inspect_ai._util.redact import REDACTED as REDACTED
+from inspect_ai._util.redact import redact_url
 from inspect_ai.util._json import JSONType, json_schema
 
 from ._tool_description import tool_description
@@ -94,10 +95,17 @@ def redact_mcp_server_options(
         and name.startswith(MCP_SERVER_TOOL_PREFIX)
         and options.get("type") in ("http", "sse")
         and isinstance(options.get("url"), str)
-        and isinstance(headers := options.get("headers"), dict)
-        and headers
     ):
-        return options | {"headers": {key: REDACTED for key in headers}}
+        redacted = dict(options)
+        changed = False
+        redacted_url = redact_url(options["url"])
+        if redacted_url != options["url"]:
+            redacted["url"] = redacted_url
+            changed = True
+        if isinstance(headers := options.get("headers"), dict) and headers:
+            redacted["headers"] = {key: REDACTED for key in headers}
+            changed = True
+        return redacted if changed else options
     else:
         return options
 

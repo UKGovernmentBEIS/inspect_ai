@@ -25,6 +25,7 @@ from inspect_ai._util.package import (
 )
 from inspect_ai._util.path import cwd_relative_path
 from inspect_ai._util.registry import (
+    redact_mcp_dicts,
     redact_model_dicts,
     registry_log_name,
     registry_lookup,
@@ -315,11 +316,13 @@ class TaskLogger:
             task_attribs=task_attribs,
             task_args=task_args,
             # a retry replays these from a log, which can hold what logs once recorded
-            task_args_passed=redact_model_dicts(task_args_passed),
+            task_args_passed=redact_mcp_dicts(redact_model_dicts(task_args_passed)),
             solver=solver.solver if solver else None,
             tags=tags,
-            solver_args=redact_model_dicts(solver.args) if solver else None,
-            solver_args_passed=redact_model_dicts(solver.args_passed)
+            solver_args=redact_mcp_dicts(redact_model_dicts(solver.args))
+            if solver
+            else None,
+            solver_args_passed=redact_mcp_dicts(redact_model_dicts(solver.args_passed))
             if solver
             else None,
             model=f"{ModelName(model).api}/{model.name}",
@@ -1434,8 +1437,12 @@ def plan_to_eval_plan(plan: Plan, config: GenerateConfig) -> EvalPlan:
     def eval_plan_step(solver: Solver) -> EvalPlanStep:
         return EvalPlanStep(
             solver=registry_log_name(solver),
-            params=getattr(solver, SOLVER_ALL_PARAMS_ATTR, {}),
-            params_passed=registry_params(solver),
+            params=redact_mcp_dicts(
+                redact_model_dicts(getattr(solver, SOLVER_ALL_PARAMS_ATTR, {}))
+            ),
+            params_passed=redact_mcp_dicts(
+                redact_model_dicts(registry_params(solver))
+            ),
         )
 
     eval_plan = EvalPlan(

@@ -920,6 +920,36 @@ def redact_model_dicts(value: Any) -> Any:
         return value
 
 
+def redact_mcp_dicts(value: Any) -> Any:
+    """Copy of `value` with MCP server configs and credentialed URLs/dicts redacted."""
+    from inspect_ai._util.redact import REDACTED, redact_credentials, redact_url
+
+    if isinstance(value, dict):
+        redacted: dict[str, Any] = {}
+        is_http_mcp = value.get("type") in ("http", "sse") and isinstance(
+            value.get("url"), str
+        )
+        is_stdio_mcp = value.get("type") == "stdio" and isinstance(
+            value.get("command"), str
+        )
+        for k, v in value.items():
+            if is_http_mcp and k == "headers" and isinstance(v, dict):
+                redacted[k] = {hk: REDACTED for hk in v}
+            elif is_http_mcp and k == "url" and isinstance(v, str):
+                redacted[k] = redact_url(v)
+            elif is_stdio_mcp and k == "env" and isinstance(v, dict):
+                redacted[k] = redact_credentials(v)
+            else:
+                redacted[k] = redact_mcp_dicts(v)
+        return redacted
+    elif isinstance(value, list):
+        return [redact_mcp_dicts(v) for v in value]
+    elif isinstance(value, tuple):
+        return tuple(redact_mcp_dicts(v) for v in value)
+    else:
+        return value
+
+
 def model_create_from_dict(d: ModelDict) -> object:
     from inspect_ai.model._generate_config import GenerateConfig
     from inspect_ai.model._model import get_model
