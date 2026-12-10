@@ -108,6 +108,7 @@ from inspect_ai.review._policy import (
 from inspect_ai.scorer._reducer import reducer_log_names
 from inspect_ai.solver._chain import chain, is_solver_sequence
 from inspect_ai.solver._solver import Solver, SolverSpec
+from inspect_ai.tool._mcp._config import redacted_mcp_server_names
 from inspect_ai.util import SandboxEnvironmentType
 from inspect_ai.util._checkpoint import CheckpointConfig, normalize_checkpoint
 from inspect_ai.util._concurrency import AdaptiveConcurrency
@@ -2003,6 +2004,21 @@ async def eval_retry_async(
 
         # collect the rest of the params we need for the eval
         task_args = eval_log.eval.task_args_passed
+
+        # an MCP server config read from the log has its credentials redacted,
+        # and the task or solver rebuilt from it would send the marker to the
+        # server: refuse before running rather than fail at its first request
+        redacted_servers = redacted_mcp_server_names(
+            [task_args, eval_log.eval.solver_args_passed]
+        )
+        if redacted_servers:
+            names = ", ".join(dict.fromkeys(redacted_servers))
+            raise PrerequisiteError(
+                f"Task '{eval_log.eval.task}' can't be retried: the credentials of "
+                f"its MCP servers are redacted ({names}). Eval logs don't record "
+                "credentials. Run the eval again with the servers' credentials "
+                "instead of retrying it."
+            )
         tags = eval_log.eval.tags
         metadata = eval_log.eval.metadata
         limit = eval_log.eval.config.limit

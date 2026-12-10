@@ -35,6 +35,7 @@ from inspect_ai._eval.loader import (
 from inspect_ai._eval.task.task import resolve_scorer, resolve_scorer_metrics
 from inspect_ai._sentinel._scope import sentinel_scope
 from inspect_ai._util._async import configured_async_backend, run_coroutine, tg_collect
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.platform import platform_init, running_in_notebook
 from inspect_ai._util.redact import redact_url
 from inspect_ai._util.registry import (
@@ -105,6 +106,7 @@ from inspect_ai.scorer._reducer import (
 )
 from inspect_ai.scorer._scorer import ScorerSpec, as_scorer_spec, unique_scorer_name
 from inspect_ai.solver import TaskState
+from inspect_ai.tool._mcp._config import redacted_mcp_server_names
 from inspect_ai.util._display import (
     DisplayType,
     display_type,
@@ -1138,20 +1140,25 @@ def resolve_scorers(
         ]
     # See if we can create scorers from the eval itself
     elif log.eval.scorers is not None:
-        return [
-            scorer_from_log_name(score.name, task_path, **(score.options or {}))
-            for score in log.eval.scorers
-        ]
-
+        recorded = [(score.name, score.options or {}) for score in log.eval.scorers]
     # Otherwise, perhaps we can re-create them from the results
-    return (
-        [
-            scorer_from_log_name(score.name, task_path, **score.params)
-            for score in log.results.scores
-        ]
-        if log.results
-        else []
-    )
+    elif log.results:
+        recorded = [(score.name, score.params) for score in log.results.scores]
+    else:
+        return []
+
+    # an MCP server config read from the log has its credentials redacted, and
+    # a scorer rebuilt from it would send the marker to the server
+    redacted_servers = redacted_mcp_server_names([args for _, args in recorded])
+    if redacted_servers:
+        names = ", ".join(dict.fromkeys(redacted_servers))
+        raise PrerequisiteError(
+            f"The scorers of '{log.eval.task}' can't be rebuilt from its log: the "
+            f"credentials of their MCP servers are redacted ({names}). Eval logs "
+            "don't record credentials. Pass the scorer to score with its arguments "
+            "instead."
+        )
+    return [scorer_from_log_name(name, task_path, **args) for name, args in recorded]
 
 
 def named_scorers_from_log_header(

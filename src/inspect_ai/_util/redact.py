@@ -224,14 +224,38 @@ def _url_parts(url: str) -> _UrlParts:
     return _UrlParts(start=start, query=mark + query, fragment=hash + fragment)
 
 
-def _redacted_parameter(parameter: re.Match[str]) -> str:
+def has_redacted_url_credentials(url: str | None) -> bool:
+    """Whether `redact_url()` has put the redaction marker in `url`.
+
+    That is the marker as its `user:password@` or as the value of a query or
+    fragment parameter that `redact_url()` redacts, percent-encoded or not.
+    Unlike `is_redacted_url()`, the marker as the value of another parameter
+    (`?label=<redacted>`) is taken as given, since `redact_url()` leaves such
+    a parameter as it is.
+    """
+    if not url:
+        return False
+    userinfo = _URL_USERINFO.match(url)
+    parts = _url_parts(url)
+    return (userinfo is not None and unquote(userinfo[2]) == REDACTED) or any(
+        unquote(parameter[2]) == REDACTED and _is_url_credential_parameter(parameter[1])
+        for part in (parts.query, parts.fragment)
+        for parameter in _URL_PARAMETER.finditer(part)
+    )
+
+
+def _is_url_credential_parameter(raw_name: str) -> bool:
     # a name is matched as a server reads it, percent-decoded (`token%5B%5D`)
-    name = unquote(parameter[1])
+    name = unquote(raw_name)
     squashed = _squashed(name)
-    if (
+    return (
         is_credential_name(name)
         or squashed.endswith(_URL_CREDENTIAL_SUFFIXES)
         or squashed in _URL_CREDENTIAL_NAMES
-    ):
+    )
+
+
+def _redacted_parameter(parameter: re.Match[str]) -> str:
+    if _is_url_credential_parameter(parameter[1]):
         return f"{parameter[1]}={REDACTED}"
     return parameter[0]

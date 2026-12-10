@@ -12,6 +12,7 @@ from inspect_ai.dataset import Sample
 from inspect_ai.model import GenerateConfig, Model, get_model
 from inspect_ai.scorer import exact
 from inspect_ai.solver import generate
+from inspect_ai.tool import MCPServerConfigHTTP
 
 # Expected task identifiers for each version. These values must NOT be changed.
 # If the computed identifier changes, add a new version entry with the new
@@ -32,11 +33,15 @@ _EXPECTED_TASK_IDENTIFIERS: dict[int, str] = {
     # form, for a model passed as a task or solver argument (the fixture passes
     # one, so its hash is not comparable with 4's).
     5: "tests/test_task_identifier_version.py@version_test_task#95e888356760e6f5e9df80254d2a51218b9b5a424cc8a36e34e6f84324ff52bb/mockllm/model/d483f9479695fa68ca7dec4fd29dcdb4488a8e503cf371baf26899a7c8128c34",
+    # 6 hashes the header values and URL credentials of an MCP server config
+    # passed as a task or solver argument in their redacted form (the fixture
+    # passes one, so its hash is not comparable with 5's).
+    6: "tests/test_task_identifier_version.py@version_test_task#3399a575ab4dd588c0f97497323e4dc311096f4bf66bff51b7d1959ea546fed2/mockllm/model/d483f9479695fa68ca7dec4fd29dcdb4488a8e503cf371baf26899a7c8128c34",
 }
 
 
 def _create_resolved_task_with_all_fields(
-    credentials: bool = True, url_credentials: bool = True
+    credentials: bool = True, url_credentials: bool = True, mcp_credentials: bool = True
 ):
     """Create a ResolvedTask that exercises all fields contributing to task_identifier.
 
@@ -91,7 +96,11 @@ def _create_resolved_task_with_all_fields(
     )
 
     @task
-    def version_test_task(task_arg: str = "test_value", grader: Model | None = None):
+    def version_test_task(
+        task_arg: str = "test_value",
+        grader: Model | None = None,
+        servers: list[MCPServerConfigHTTP] | None = None,
+    ):
         return Task(
             dataset=[Sample(input="test input", target="test target")],
             solver=[generate()],
@@ -105,15 +114,22 @@ def _create_resolved_task_with_all_fields(
             cost_limit=0.5,
         )
 
-    t = (
-        version_test_task(
-            grader=get_model(
-                "mockllm/grader", base_url="http://test:8000/v1?token=credential&v=1"
-            )
+    task_kwargs: dict[str, Any] = {}
+    if url_credentials:
+        task_kwargs["grader"] = get_model(
+            "mockllm/grader", base_url="http://test:8000/v1?token=credential&v=1"
         )
-        if url_credentials
-        else version_test_task()
-    )
+    # an MCP server config with a credential header and a credential in its URL
+    if mcp_credentials:
+        task_kwargs["servers"] = [
+            MCPServerConfigHTTP(
+                name="vault",
+                type="http",
+                url="https://mcp.example.com/mcp?token=credential",
+                headers={"Authorization": "Bearer credential"},
+            )
+        ]
+    t = version_test_task(**task_kwargs)
     task_with(t, model=model, model_roles={"scorer": scorer_model})
     resolved = resolve_tasks([t], {}, model, None, None, None)
     return resolved[0]
@@ -132,7 +148,9 @@ def test_task_identifier_version_stability():
         f"Run this test to get the computed value and add it to _EXPECTED_TASK_IDENTIFIERS."
     )
 
-    identifier = _task_identifier(credentials=True, url_credentials=True)
+    identifier = _task_identifier(
+        credentials=True, url_credentials=True, mcp_credentials=True
+    )
     assert identifier == _EXPECTED_TASK_IDENTIFIERS[TASK_IDENTIFIER_VERSION], (
         f"Task identifier for version {TASK_IDENTIFIER_VERSION} has changed! "
         f"Expected: {_EXPECTED_TASK_IDENTIFIERS[TASK_IDENTIFIER_VERSION]}\n"
@@ -142,18 +160,33 @@ def test_task_identifier_version_stability():
 
 
 def test_task_identifier_without_credentials_is_unchanged_by_version_4():
-    identifier = _task_identifier(credentials=False, url_credentials=False)
+    identifier = _task_identifier(
+        credentials=False, url_credentials=False, mcp_credentials=False
+    )
     assert identifier == _EXPECTED_TASK_IDENTIFIERS[3]
 
 
 def test_task_identifier_without_url_credentials_is_unchanged_by_version_5():
-    identifier = _task_identifier(credentials=True, url_credentials=False)
+    identifier = _task_identifier(
+        credentials=True, url_credentials=False, mcp_credentials=False
+    )
     assert identifier == _EXPECTED_TASK_IDENTIFIERS[4]
 
 
-def _task_identifier(credentials: bool, url_credentials: bool) -> str:
+def test_task_identifier_without_mcp_credentials_is_unchanged_by_version_6():
+    identifier = _task_identifier(
+        credentials=True, url_credentials=True, mcp_credentials=False
+    )
+    assert identifier == _EXPECTED_TASK_IDENTIFIERS[5]
+
+
+def _task_identifier(
+    credentials: bool, url_credentials: bool, mcp_credentials: bool
+) -> str:
     return task_identifier(
-        _create_resolved_task_with_all_fields(credentials, url_credentials),
+        _create_resolved_task_with_all_fields(
+            credentials, url_credentials, mcp_credentials
+        ),
         EvalSetArgsInTaskIdentifier(
             config=GenerateConfig(temperature=0.7, max_retries=3),
             message_limit=100,
