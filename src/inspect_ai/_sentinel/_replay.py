@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from inspect_ai._util.content import Content
 from inspect_ai._util.json import json_equal, jsonable_python
 from inspect_ai.event._approval import ApprovalEvent
-from inspect_ai.event._compaction import CompactionEvent
+from inspect_ai.event._compaction import CompactionEvent, compaction_failed
 from inspect_ai.event._event import Event
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._pool import _build_msg_index, condense_model_event_inputs
@@ -28,6 +28,7 @@ from inspect_ai.event._timeline import (
     TimelineSpan,
     _call_failed,
     _timeline_build,
+    is_utility_wrapper,
 )
 from inspect_ai.event._tool import ToolEvent
 from inspect_ai.model._chat_message import (
@@ -179,7 +180,7 @@ def steps_from_events(
             "steps_from_events requires an Inspect log written by inspect_ai "
             "0.3.100 or later. Replay this transcript from its messages instead."
         )
-    conversations = _timeline_conversations(timeline) if timeline else None
+    conversations = _timeline_conversations(timeline, events) if timeline else None
     pool: list[ChatMessage] | Sequence[ChatMessage] = message_pool
     if any(isinstance(e, ModelEvent) and e.input_refs is None for e in events):
         condensed, pool = _condensed(events, message_pool)
@@ -242,12 +243,14 @@ def _has_spanless_native_tool(events: Sequence[Event]) -> bool:
 def _tool_spans(events: Sequence[Event]) -> dict[int, str]:
     """The `tool` span of each `ToolEvent` that has one, by event index.
 
-    `call_tool` records the event, which names the span that called the tool, first in the tool's span (under a `handoff` span for a handoff), so the span is the event's previous sibling in the span tree. Rescoring rebuilds the events from that tree, which moves the event after the span's end. A handoff span's tool span is its last child span, since the handoff ends with the `StoreEvent` of an agent that changes the store. An event that names the tool span itself is paired with it when it is the span's first child.
+    `call_tool` records the event, which names the span that called the tool, first in the tool's span (under a `handoff` span for a handoff), so the span is the event's previous sibling in the span tree. Rescoring rebuilds the events from that tree, which moves the event after the span's end. A handoff span's tool span is its last child span, since the handoff ends with the `StoreEvent` of an agent that changes the store. An event that names the tool span itself is paired with it when it is the span's first child, unless another event is paired with the span as its sibling: a call refused after a sentinel failure is logged without a span of its own, which a tool that makes the call leaves inside its own span.
     """
     begins: dict[str, SpanBeginEvent] = {}
     last_child: dict[str | None, Event] = {}
     last_span: dict[str | None, SpanBeginEvent] = {}
     spans: dict[int, str] = {}
+    # the events paired with the span they name, by event index
+    named: dict[int, str] = {}
     for index, event in enumerate(events):
         if isinstance(event, SpanEndEvent):
             continue
@@ -258,7 +261,8 @@ def _tool_spans(events: Sequence[Event]) -> dict[int, str]:
             parent = event.span_id
         if isinstance(event, ToolEvent):
             own = begins.get(parent) if parent is not None else None
-            if own is not None and parent not in last_child:
+            names_own = own is not None and parent not in last_child
+            if names_own:
                 candidate: Event | None = own
             else:
                 candidate = last_child.get(parent)
@@ -272,10 +276,12 @@ def _tool_spans(events: Sequence[Event]) -> dict[int, str]:
                 and candidate.type == "tool"
                 and candidate.name == event.function
             ):
-                spans[index] = candidate.id
+                (named if names_own else spans)[index] = candidate.id
         last_child[parent] = event
         if isinstance(event, SpanBeginEvent):
             last_span[parent] = event
+    taken = set(spans.values())
+    spans.update((index, span) for index, span in named.items() if span not in taken)
     return spans
 
 
@@ -975,6 +981,8 @@ class _Driver:
                         (index, event, owner.conversation if owner else own)
                     )
             elif isinstance(event, CompactionEvent):
+                if compaction_failed(event):
+                    continue
                 conversation = self._conversation(event)
                 self._at(index, 2, partial(self._count_compaction, conversation))
             elif isinstance(event, ToolEvent):
@@ -2809,14 +2817,43 @@ def _event_key(event: Event) -> object:
     return event.uuid if event.uuid is not None else id(event)
 
 
-def _timeline_conversations(timeline: Timeline) -> dict[object, str]:
-    """The conversation of each event a stored timeline holds."""
+def _timeline_conversations(
+    timeline: Timeline, events: Sequence[Event]
+) -> dict[object, str]:
+    """The conversation of each event a stored timeline holds.
+
+    A call the timeline wrapped (a warm-up, a helper under another system prompt) stays in the conversation of the agent span holding it when it was recorded in that span, as live it was made there. One recorded outside the span (a solver's warm-up beside the sole agent the timeline made its root) keeps the wrapper's conversation.
+    """
     conversations: dict[object, str] = {}
+    parents = {e.id: e.parent_id for e in events if isinstance(e, SpanBeginEvent)}
+
+    def recorded_in(event: Event, conversation: str) -> bool:
+        """Whether `event` was recorded in the span `conversation` names; True when it names no recorded span (a root or branch the timeline made)."""
+        if conversation not in parents:
+            return True
+        span_id = event.span_id
+        seen: set[str] = set()
+        while span_id is not None and span_id not in seen:
+            if span_id == conversation:
+                return True
+            seen.add(span_id)
+            span_id = parents.get(span_id)
+        return False
+
+    def wrapper_conversation(wrapper: TimelineSpan, conversation: str) -> str:
+        wrapped = wrapper.content[0]
+        if isinstance(wrapped, TimelineEvent) and recorded_in(
+            wrapped.event, conversation
+        ):
+            return conversation
+        return wrapper.id
 
     def walk(span: TimelineSpan, conversation: str) -> None:
         for item in span.content:
             if isinstance(item, TimelineEvent):
                 conversations[_event_key(item.event)] = conversation
+            elif is_utility_wrapper(item):
+                walk(item, wrapper_conversation(item, conversation))
             else:
                 walk(
                     item,

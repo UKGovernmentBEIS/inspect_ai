@@ -17,6 +17,7 @@ from typing import (
     Mapping,
     NamedTuple,
     Protocol,
+    Sequence,
     TypeAlias,
 )
 
@@ -153,6 +154,7 @@ from inspect_ai.log._samples import (
     active_sample,
 )
 from inspect_ai.log._sentinel_stats import SentinelStats, eval_sentinel_stats
+from inspect_ai.log._tamper_evident import init_sample_record_writer
 from inspect_ai.log._transcript import (
     DEFAULT_RESIDENT_TAIL,
     Transcript,
@@ -191,6 +193,7 @@ from inspect_ai.solver._solver import Solver
 from inspect_ai.solver._task_state import sample_state, set_sample_state, state_jsonable
 from inspect_ai.util._anyio import inner_exception
 from inspect_ai.util._checkpoint._layout import (
+    delete_eval_checkpoints_dir,
     delete_sample_checkpoints_dir,
     eval_checkpoints_dir_from_config,
 )
@@ -212,6 +215,8 @@ from inspect_ai.util._early_stopping import (
 from inspect_ai.util._limit import (
     Limit,
     LimitExceededError,
+    check_sample_limits_at_exit,
+    first_or_combined_limit,
     monitor_working_limit,
     record_sample_limit_data,
     reset_sample_limit_data,
@@ -245,7 +250,12 @@ from .images import (
     sample_without_base64_content,
     state_without_base64_content,
 )
-from .log import TaskLogger, collect_eval_data, plan_to_eval_plan
+from .log import (
+    TaskLogger,
+    collect_eval_data,
+    is_reusable_sample,
+    plan_to_eval_plan,
+)
 from .results import eval_results
 from .sample_source import (
     EnqueuedSample,
@@ -359,12 +369,15 @@ class EvalSampleSource(NamedTuple):
     `prior_created` is the prior log's `eval.created` (None with no prior
     log): the attempt's own `created` is made later than it, which keeps
     generated sample ids from repeating (see `dynamic_id_token`).
+    `prior_eval_id` is the prior log's eval id: the eval a reused sample
+    comes from (the tamper-evident store's start record holds it).
     """
 
     lookup: SampleLookup
     seed: SeedSource | None = None
     prior_checkpoints_dir: str | None = None
     prior_created: str | None = None
+    prior_eval_id: str | None = None
 
 
 # Bound on concurrent checkpoint-dir probes/deletes in `run_sample` (a retry
@@ -682,6 +695,13 @@ class SampleAttempt:
     ``TaskState`` mints one).
     """
 
+    sample_started: bool = False
+    """Whether an earlier attempt of this run emitted sample start.
+
+    Sample start is emitted once per run, by the first attempt that starts;
+    an attempt that fails during initialization does not emit it.
+    """
+
     @property
     def number(self) -> int:
         """1-based attempt number."""
@@ -701,6 +721,7 @@ class SampleAttempt:
             retry_limit=self.retry_limit,
             errors=self.errors + (retry.error,),
             sample_uuid=retry.sample_uuid,
+            sample_started=self.sample_started or retry.sample_started,
         )
 
 
@@ -713,6 +734,9 @@ class _SampleRetry:
 
     sample_uuid: str
     """The attempt's sample uuid, carried to the retry."""
+
+    sample_started: bool
+    """Whether this attempt emitted sample start."""
 
 
 @dataclass(frozen=True)
@@ -858,7 +882,11 @@ class TaskRunOptions:
     startup_sandboxes: Callable[[Iterable[Sample]], Awaitable[None]] | None = field(
         default=None
     )
-    """Run-level incremental sandbox startup for samples a SampleSource adds."""
+    """Run-level incremental sandbox startup for the seed samples."""
+    startup_added_sandboxes: (
+        Callable[[Sequence[Sample]], Awaitable[list[Exception | None]]] | None
+    ) = field(default=None)
+    """Run-level sandbox startup for samples a SampleSource adds; returns each sample's setup error."""
     apply_sandbox_bindings: Callable[[SandboxEnvironmentSpec], None] | None = field(
         default=None
     )
@@ -1174,6 +1202,13 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     # (sample id, epoch) -> fanout index for samples added with an explicit epoch
     epoch_sample_indexes: dict[SampleKey, int] = {}
 
+    # this attempt's own eval checkpoints dir (None when checkpointing is
+    # off or vetoed): the startup copy's destination, and where a retried
+    # or requeued sample's checkpoint (if any) is later looked for
+    eval_checkpoints_dir = eval_checkpoints_dir_from_config(
+        location, checkpoint, eval_checkpoint
+    )
+
     async def finish_task_log(
         status: EvalStatus,
         stats: EvalStats,
@@ -1237,7 +1272,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             and not task_retry_abandoned(logger.eval.task_id)
         ):
             mark_eval_retry_pending(logger.eval.eval_id)
-        return await _finish_task_log(
+        eval_log = await _finish_task_log(
             logger=logger,
             status=status,
             stats=stats,
@@ -1255,6 +1290,20 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             prune_unplanned=status == "success" and not record_logged_samples,
             total_samples=total_samples,
         )
+        # with retention="delete", an attempt deletes its own eval
+        # checkpoints dir after a success in which every planned sample is
+        # logged without error (is_reusable_sample). Every other outcome
+        # keeps the dir. A deleted dir never fails a retry: a sample that
+        # the retry runs again starts from the beginning.
+        if (
+            status == "success"
+            and eval_checkpoints_dir is not None
+            and logger.samples_completed >= total_samples
+        ):
+            await _apply_checkpoint_retention(
+                eval_checkpoints_dir, checkpoint, eval_checkpoint
+            )
+        return eval_log
 
     # hooks whose on_task_start was entered and that are still owed their
     # on_task_end (see emit_task_start / emit_task_end)
@@ -1306,13 +1355,6 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             raise TaskRetryAbandonedError()
 
     dynamic_token = dynamic_id_token(logger.eval.created)
-
-    # this attempt's own eval checkpoints dir (None when checkpointing is
-    # off or vetoed): the startup copy's destination, and where a retried
-    # or requeued sample's checkpoint (if any) is later looked for
-    eval_checkpoints_dir = eval_checkpoints_dir_from_config(
-        location, checkpoint, eval_checkpoint
-    )
 
     # a checkpoint source's config errors fail before any copy is made
     checkpoint_source = checkpoint_source_from_config(checkpoint, eval_checkpoint)
@@ -1398,6 +1440,8 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     store_len = len(sample_store)
     injected_samples: list[Sample | None] = []
     injected_uncompleted_epochs: dict[SampleIndex, set[int]] = {}
+    # the sandbox setup error of an injected sample, raised as its error
+    sandbox_setup_errors: dict[SampleIndex, Exception] = {}
 
     def get_sample(sample_index: int) -> Sample:
         if sample_index < store_len:
@@ -1426,6 +1470,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                 del epoch_sample_indexes[run_key]
             injected_samples[sample_index - store_len] = None
             del injected_uncompleted_epochs[sample_index]
+            sandbox_setup_errors.pop(sample_index, None)
 
     # register the sample enqueuer that buffers additions to a
     # SampleSource-driven task (callback-returned samples / enqueue_sample);
@@ -1497,7 +1542,9 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
         # that the log is initialized)
         eval_plan = plan_to_eval_plan(plan, generate_config)
         try:
-            await logger.log_start(eval_plan)
+            await logger.log_start(
+                eval_plan, sample_source.prior_eval_id if sample_source else None
+            )
         except BaseException as ex:
             # the dispatcher reports the task's own abort/retry here as an
             # errored attempt and moves on, so show the task as finished
@@ -1998,6 +2045,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         max_sandboxes=config.max_sandboxes,
                         sandbox_cleanup=sandbox_cleanup,
                         apply_sandbox_bindings=options.apply_sandbox_bindings,
+                        sandbox_setup_error=sandbox_setup_errors.get(sample_index),
                         task_dir=task_run_dir(task, options.eval_wd),
                         plan=plan,
                         scorers=scorers,
@@ -2145,6 +2193,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
 
                     class AddedSamples(NamedTuple):
                         samples: list[Sample]
+                        indexes: list[int]
                         runs: list[SampleIndexEpoch]
                         run_ids: list[SampleIdEpoch]
                         all_epoch_ids: list[int | str]
@@ -2231,7 +2280,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         than after either.
                         """
                         nonlocal total_samples
-                        added = AddedSamples([], [], [], [], [])
+                        added = AddedSamples([], [], [], [], [], [])
                         over_limit = 0
                         for source_sample, epoch in samples:
                             sample, planned_epochs = reserve_runs(source_sample, epoch)
@@ -2245,6 +2294,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                             index = store_len + len(injected_samples) - 1
                             injected_uncompleted_epochs[index] = set(planned_epochs)
                             added.samples.append(sample)
+                            added.indexes.append(index)
                             added.runs.extend((index, e) for e in planned_epochs)
                             added.run_ids.extend((sample.id, e) for e in planned_epochs)
                             total_samples += len(planned_epochs)
@@ -2273,9 +2323,9 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         as the seed (``task_init`` for configs not seen
                         before: image build/pull, validation, cleanup
                         registration) before they spawn; already-started
-                        configs are a cheap no-op. A startup failure
-                        propagates and fails the task, matching a seed
-                        config failing startup.
+                        configs are a cheap no-op. A startup failure becomes
+                        the error of each sample that needs that setup, so
+                        the task and its other samples carry on.
                         """
                         added = add_samples(samples)
                         if (
@@ -2310,8 +2360,18 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                             td.sample_complete(
                                 complete=len(progress_results), total=total_samples
                             )
-                        if added.samples and options.startup_sandboxes is not None:
-                            await options.startup_sandboxes(added.samples)
+                        if (
+                            added.samples
+                            and options.startup_added_sandboxes is not None
+                        ):
+                            setup_errors = await options.startup_added_sandboxes(
+                                added.samples
+                            )
+                            for index, setup_error in zip(
+                                added.indexes, setup_errors, strict=True
+                            ):
+                                if setup_error is not None:
+                                    sandbox_setup_errors[index] = setup_error
                         scheduler.add(added.runs)
                         return bool(added.runs)
 
@@ -2852,6 +2912,7 @@ async def task_run_sample(
     max_sandboxes: int | None,
     sandbox_cleanup: bool,
     apply_sandbox_bindings: Callable[[SandboxEnvironmentSpec], None] | None,
+    sandbox_setup_error: Exception | None,
     task_dir: str,
     plan: Plan,
     scorers: list[Scorer] | None,
@@ -2910,6 +2971,7 @@ async def task_run_sample(
             max_sandboxes=max_sandboxes,
             sandbox_cleanup=sandbox_cleanup,
             apply_sandbox_bindings=apply_sandbox_bindings,
+            sandbox_setup_error=sandbox_setup_error,
             task_dir=task_dir,
             plan=plan,
             scorers=scorers,
@@ -2964,6 +3026,7 @@ async def _task_run_sample_attempt(
     max_sandboxes: int | None,
     sandbox_cleanup: bool,
     apply_sandbox_bindings: Callable[[SandboxEnvironmentSpec], None] | None,
+    sandbox_setup_error: Exception | None,
     task_dir: str,
     plan: Plan,
     scorers: list[Scorer] | None,
@@ -3056,6 +3119,14 @@ async def _task_run_sample_attempt(
         if sample_id is None:
             raise ValueError("sample must have id to run")
 
+        sample_record_writer = (
+            logger.tamper_evident.sample_writer(
+                logger.buffer_db, sample_id, state.epoch, attempt.number
+            )
+            if logger and logger.tamper_evident and logger.buffer_db
+            else None
+        )
+
         def on_sample_event_buffered(
             event: Event, call_attachments: Mapping[str, str]
         ) -> None:
@@ -3087,6 +3158,7 @@ async def _task_run_sample_attempt(
         init_subtask_store(state.store)
         sample_transcript._subscribe_store(on_sample_event_buffered)
         sample_transcript._subscribe(on_sample_event)
+        init_sample_record_writer(sample_record_writer)
         if scorers:
             init_scoring_context(scorers, Target(sample.target))
         init_sample_assistant_internal()
@@ -3137,6 +3209,12 @@ async def _task_run_sample_attempt(
             inner = inner_exception(ex) if isinstance(ex, Exception) else ex
             if isinstance(inner, SentinelFailure):
                 ex = decisive_sentinel_exception(inner.error)
+
+            # a failed tamper-evident store write stops the eval: no retry, no
+            # score (also when the solver raised a different error in its place)
+            if sample_record_writer is not None and sample_record_writer.failed:
+                attempt = replace(attempt, retry_limit=len(attempt.errors))
+                score_on_error = False
 
             # a refused sample would be refused again, and never ran
             if isinstance(inner, SampleRefusedError):
@@ -3231,6 +3309,7 @@ async def _task_run_sample_attempt(
             start_time: float | None = None
             failure: _AttemptError | _AttemptCancel | None = None
             solver_cancel: BaseException | None = None
+            solvers_returned = False
             scoring_finished = False
             monitor_state_copied = False
             # the interrupt the solver phase handled; one stamped later (the
@@ -3240,6 +3319,7 @@ async def _task_run_sample_attempt(
             limit: EvalSampleLimit | None = None
             sample_summary: EvalSampleSummary | None = None
             attempt_started = False
+            sample_start_emitted = False
             sample_row_started = False
             # the realtime row's start is the sample's admission; the flushed
             # record's `started_at` is taken later, after sandbox init, and
@@ -3272,6 +3352,18 @@ async def _task_run_sample_attempt(
                     )
                 else:
                     failure = recorded
+
+            def deciding_sentinel_failure() -> Exception | None:
+                """The sentinel failure that decides the attempt's outcome, if any.
+
+                The failure cancelled the attempt (`ActiveSample.sentinel_failed`)
+                and is raised in place of whatever the solvers then did. An
+                operator interrupt or a working limit the solver phase handled
+                keeps its precedence.
+                """
+                if handled_interrupt is None and limit is None:
+                    return active.sentinel_failure
+                return None
 
             def record_cancel(ex: BaseException) -> None:
                 nonlocal failure
@@ -3378,6 +3470,12 @@ async def _task_run_sample_attempt(
                         sample_summary,
                     )
 
+                if sandbox_setup_error is not None:
+                    raise RuntimeError(
+                        "Sandbox setup failed: "
+                        f"{exception_message(sandbox_setup_error)}"
+                    ) from sandbox_setup_error
+
                 async with sandboxenv_cm:
                     try:
                         # update active sample wth sandboxes now that we are initialised
@@ -3430,7 +3528,7 @@ async def _task_run_sample_attempt(
                             async def run(tg: TaskGroup) -> None:
                                 # access to state, limit, and errors
                                 nonlocal state, limit, solver_cancel
-                                nonlocal handled_interrupt
+                                nonlocal handled_interrupt, solvers_returned
 
                                 try:
                                     # start the sample
@@ -3486,6 +3584,7 @@ async def _task_run_sample_attempt(
                                     async with span("solvers"):
                                         with sentinel_solving():
                                             state = await plan(state, generate)
+                                    solvers_returned = True
 
                                 # some 'cancel' exceptions are actually user interrupts or the
                                 # result of monitor_working_limit() - for these exceptions we
@@ -3587,8 +3686,10 @@ async def _task_run_sample_attempt(
                                 if logger is not None and not sample_row_started:
                                     await logger.start_sample(sample_summary)
 
-                                # only emit the sample start once: not on retries
-                                if attempt.is_first:
+                                # once per run, by the first attempt that
+                                # gets here
+                                if not attempt.sample_started:
+                                    sample_start_emitted = True
                                     await emit_sample_start(
                                         eval_set_id,
                                         run_id,
@@ -3609,7 +3710,10 @@ async def _task_run_sample_attempt(
 
                                 async with anyio.create_task_group() as tg:
                                     tg.start_soon(run, tg)
-                                if solver_cancel is not None:
+                                if (
+                                    solver_cancel is not None
+                                    and deciding_sentinel_failure() is None
+                                ):
                                     # the group exited normally, so no enclosing scope was
                                     # cancelled: nothing inspect issued cancelled the solver
                                     raise RuntimeError(
@@ -3617,15 +3721,34 @@ async def _task_run_sample_attempt(
                                         "cancellation (not a sample limit, an operator "
                                         "interrupt, or an eval cancel)"
                                     ) from solver_cancel
+                                # a limit swallowed by the solvers or by work
+                                # that finished in the group's cleanup; a
+                                # resume for scoring restores spent budgets
+                                # on purpose
+                                if solvers_returned and not (
+                                    resume_checkpoint is not None
+                                    and resume_checkpoint.attempt
+                                    == "resume_for_scoring"
+                                ):
+                                    check_sample_limits_at_exit()
                             except Exception as ex:
-                                raise_unwrapped(ex, inner_exception(ex))
+                                if deciding_sentinel_failure() is None:
+                                    raise_unwrapped(ex, first_or_combined_limit(ex))
                             finally:
                                 # capture sample limits
                                 record_sample_limit_data(
                                     len((sample_state() or state).messages)
                                 )
+                            # raised outside the handler: the error it replaces
+                            # may have the failure as its cause
+                            sentinel_failure = deciding_sentinel_failure()
+                            if sentinel_failure is not None:
+                                raise sentinel_failure
 
                     except SandboxTimeoutError as ex:
+                        # leaves past the marker below, and the end hooks
+                        # still run
+                        active.solve_ended()
                         raise RuntimeError(str(ex)) from ex
 
                     except TimeoutError:
@@ -3702,6 +3825,7 @@ async def _task_run_sample_attempt(
 
                     # mark completed
                     state.completed = True
+                    active.solve_ended()
 
                     # set timeout for scoring. if the original timeout was hit we still
                     # want to provide opportunity for scoring, but we don't necessarily
@@ -3793,7 +3917,7 @@ async def _task_run_sample_attempt(
                                                     results[scorer_name] = SampleScore(
                                                         score=score_result,
                                                         sample_id=sample.id,
-                                                        sample_metadata=sample.metadata,
+                                                        sample_metadata=state.metadata,
                                                         scorer=registry_unqualified_name(
                                                             scorer
                                                         ),
@@ -3891,6 +4015,10 @@ async def _task_run_sample_attempt(
                         await save_sidecar_monitor_state(
                             state, cancelled=isinstance(outcome, _AttemptCancelled)
                         )
+
+                    if sample_record_writer is not None:
+                        await sample_record_writer.close(results)
+
                     sidecar_stats = sidecar_sample_stats(
                         state.uuid, cancelled=isinstance(outcome, _AttemptCancelled)
                     )
@@ -3977,6 +4105,9 @@ async def _task_run_sample_attempt(
                                 eval_sample.epoch,
                                 eval_sample.sentinel_stats,
                             )
+                        # a boundary in a scanner or hook below would add a
+                        # record after the closing record
+                        init_sample_record_writer(None)
                         await scan_eval_sample(
                             eval_sample,
                             scanner,
@@ -4053,7 +4184,11 @@ async def _task_run_sample_attempt(
 
             # hand the error back to the task_run_sample loop, which advances
             # the attempt (appending the error, carrying the uuid) and re-enters
-            return _SampleRetry(error=retry_error, sample_uuid=state.uuid)
+            return _SampleRetry(
+                error=retry_error,
+                sample_uuid=state.uuid,
+                sample_started=sample_start_emitted,
+            )
 
         case _AttemptAbandoned():
             await emit_attempt_end(will_retry=False)
@@ -4432,7 +4567,7 @@ def eval_log_sample_source(
         id: int | str, epoch: int, sample: EvalSample | None
     ) -> PriorResolution:
         """Resolve a prior record: clean → reuse it, otherwise seed the re-run."""
-        if sample is not None and sample.error is None and sample.invalidation is None:
+        if sample is not None and is_reusable_sample(sample):
             return sample
         return _seed_retry(sample)
 
@@ -4520,6 +4655,7 @@ def eval_log_sample_source(
             ),
             prior_checkpoints_dir=eval_checkpoints_dir,
             prior_created=eval_log.eval.created,
+            prior_eval_id=eval_log.eval.eval_id,
         )
     else:
 
@@ -4543,6 +4679,7 @@ def eval_log_sample_source(
             ),
             prior_checkpoints_dir=eval_checkpoints_dir,
             prior_created=eval_log.eval.created,
+            prior_eval_id=eval_log.eval.eval_id,
         )
 
 
@@ -4785,6 +4922,27 @@ def unwritten_task_log(logger: TaskLogger, ex: BaseException) -> EvalLog:
         error=eval_error(inner, type(inner), inner, inner.__traceback__),
         location=logger.location or "",
     )
+
+
+async def _apply_checkpoint_retention(
+    eval_checkpoints_dir: str,
+    task_checkpoint: CheckpointConfig | None,
+    eval_checkpoint: CheckpointConfig | None,
+) -> None:
+    """Delete the eval checkpoints dir when the resolved ``retention`` is ``"delete"``.
+
+    Called once the eval's success log is written. A failure only logs a
+    warning: the eval has succeeded and its log is final.
+    """
+    try:
+        resolved = merge_checkpoint_configs(task_checkpoint, eval_=eval_checkpoint)
+        if resolved is not None and resolved.retention == "delete":
+            await delete_eval_checkpoints_dir(eval_checkpoints_dir)
+    except Exception as ex:
+        py_logger.warning(
+            f"Unable to delete checkpoints dir {eval_checkpoints_dir} after the "
+            f"eval succeeded: {exception_message(ex)}"
+        )
 
 
 async def _finish_task_log(

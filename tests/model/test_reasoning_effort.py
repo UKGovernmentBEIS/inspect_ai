@@ -26,6 +26,7 @@ from google.genai.types import ThinkingLevel
 
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._providers._claude import Adaptive, Budget, Unset
 from inspect_ai.model._providers.anthropic import AnthropicAPI
 from inspect_ai.model._providers.google import GoogleGenAIAPI
 from inspect_ai.model._providers.openrouter import OpenRouterAPI
@@ -109,13 +110,10 @@ def test_anthropic_effort_bridge_pre_4_6(effort, expected_budget):
     Should use the fixed-table translation for budget_tokens.
     """
     api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
-    # bridged value should equal the table
-    assert (
-        api.bridged_reasoning_tokens(GenerateConfig(reasoning_effort=effort))
-        == expected_budget
+    # the effort becomes a budget even though reasoning_tokens is unset
+    assert api.thinking(GenerateConfig(reasoning_effort=effort)) == Budget(
+        expected_budget
     )
-    # and is_using_thinking should now fire even though reasoning_tokens is unset
-    assert api.is_using_thinking(GenerateConfig(reasoning_effort=effort))
     # the budget should flow into the thinking param
     params, _extra_body, _headers, _betas = api.completion_config(
         GenerateConfig(reasoning_effort=effort, max_tokens=64000)
@@ -126,28 +124,26 @@ def test_anthropic_effort_bridge_pre_4_6(effort, expected_budget):
 
 def test_anthropic_effort_none_does_not_trigger_thinking():
     api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
-    assert not api.is_using_thinking(GenerateConfig(reasoning_effort="none"))
-    assert api.bridged_reasoning_tokens(GenerateConfig(reasoning_effort="none")) is None
+    assert api.thinking(GenerateConfig(reasoning_effort="none")) == Unset()
 
 
 def test_anthropic_explicit_reasoning_tokens_wins_over_effort():
     api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
     cfg = GenerateConfig(reasoning_effort="high", reasoning_tokens=2048)
-    assert api.bridged_reasoning_tokens(cfg) == 2048
+    assert api.thinking(cfg) == Budget(2048)
 
 
 def test_anthropic_frontier_does_not_use_bridge():
     """Claude 4.6 / 4.7 use adaptive thinking with effort, not budget_tokens."""
     api = AnthropicAPI(model_name="claude-sonnet-4-6", api_key="test-key")
-    # bridged_reasoning_tokens returns None for frontier (adaptive path)
-    assert api.bridged_reasoning_tokens(GenerateConfig(reasoning_effort="high")) is None
+    assert api.thinking(GenerateConfig(reasoning_effort="high")) == Adaptive("high")
 
 
 def test_anthropic_claude_4_6_still_honors_reasoning_tokens():
     """Claude 4.6 still accepts `budget_tokens` (deprecated), so honor it."""
     api = AnthropicAPI(model_name="claude-opus-4-6", api_key="test-key")
     cfg = GenerateConfig(reasoning_tokens=2048)
-    assert api.bridged_reasoning_tokens(cfg) == 2048
+    assert api.thinking(cfg) == Budget(2048)
 
 
 @pytest.mark.parametrize(
@@ -625,7 +621,7 @@ def _openai_responses_params(effort, supports_max):
     model_info.is_deep_research.return_value = False
     model_info.is_codex.return_value = False
     model_info.is_latest.return_value = False
-    model_info.supports_max_reasoning_effort.return_value = supports_max
+    model_info.top_reasoning_effort.return_value = "max" if supports_max else "xhigh"
     model_info.reasons_by_default.return_value = False
 
     return completion_params_responses(
@@ -664,6 +660,9 @@ def test_openai_responses_max_passed_through_when_supported():
     assert params["reasoning"]["effort"] == "max"
 
 
+_AZURE_URL = "https://test.openai.azure.com"
+
+
 def _responses_params_for(model_name, config):
     from openai._types import NOT_GIVEN
 
@@ -672,7 +671,11 @@ def _responses_params_for(model_name, config):
         completion_params_responses,
     )
 
-    api = OpenAIAPI(model_name=model_name, api_key="test-key")
+    api = OpenAIAPI(
+        model_name=model_name,
+        api_key="test-key",
+        base_url=_AZURE_URL if model_name.startswith("azure/") else None,
+    )
     return completion_params_responses(
         model_name,
         model_info=api,
@@ -694,6 +697,16 @@ def _responses_params_for(model_name, config):
         ("gpt-5.6", "max"),
         ("gpt-5.6-sol", "max"),
         ("gpt-5.5", "xhigh"),
+        ("gpt-5.2", "xhigh"),
+        # o-series, gpt-5.0 and gpt-5.1 top out at `high`
+        ("gpt-5.1", "high"),
+        ("gpt-5", "high"),
+        ("gpt-5-mini", "high"),
+        ("o3", "high"),
+        # an Azure deployment name need not name its model
+        ("azure/gpt-5.1", "xhigh"),
+        ("azure/o3", "xhigh"),
+        ("azure/gpt-5.6-sol", "max"),
         ("gpt-6-astra", "max"),
         ("gpt-6-sol", "max"),
         ("gpt-6-luna", "max"),
@@ -706,6 +719,40 @@ def _responses_params_for(model_name, config):
 def test_openai_responses_max_effort_by_model(model_name, expected):
     params = _responses_params_for(model_name, GenerateConfig(reasoning_effort="max"))
     assert params["reasoning"]["effort"] == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,effort,expected",
+    [
+        ("gpt-5.1", "xhigh", "high"),
+        ("o3", "xhigh", "high"),
+        ("gpt-5.1", "high", "high"),
+        ("gpt-5.1", "low", "low"),
+        ("gpt-5.2", "xhigh", "xhigh"),
+        ("gpt-5.6-sol", "xhigh", "xhigh"),
+    ],
+)
+def test_openai_responses_effort_above_model_top(
+    model_name: str, effort: Literal["low", "high", "xhigh"], expected: str
+) -> None:
+    params = _responses_params_for(model_name, GenerateConfig(reasoning_effort=effort))
+    assert params["reasoning"]["effort"] == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,expected", [("gpt-5.1", "high"), ("gpt-5.5", "xhigh")]
+)
+def test_openai_token_count_reasoning_effort_capped(
+    model_name: str, expected: str
+) -> None:
+    from inspect_ai.model._providers.openai import OpenAIAPI
+
+    api = OpenAIAPI(model_name=model_name, api_key="test-key")
+    reasoning = api._get_reasoning_params_for_config(
+        GenerateConfig(reasoning_effort="max")
+    )
+    assert reasoning is not None
+    assert reasoning.get("effort") == expected
 
 
 # -- OpenAI Responses reasoning.mode (pro mode) --
@@ -734,6 +781,26 @@ def test_openai_responses_reasoning_mode_composes_with_effort():
     )
     assert params["reasoning"]["mode"] == "pro"
     assert params["reasoning"]["effort"] == "high"
+
+
+@pytest.mark.parametrize("model_name,sent", [("gpt-5.4", False), ("gpt-4.1", True)])
+def test_openai_responses_pro_mode_drops_sampling_params(
+    model_name: str, sent: bool
+) -> None:
+    # from gpt-5.1, pro mode reasons whatever the effort
+    params = _responses_params_for(
+        model_name,
+        GenerateConfig(reasoning_mode="pro", reasoning_effort="none", top_p=0.9),
+    )
+    assert ("top_p" in params) is sent
+
+
+def test_openai_responses_sampling_params_kept_before_gpt_5_1() -> None:
+    # an effort does not make a model before gpt-5.1 reason, unless it always does
+    params = _responses_params_for(
+        "gpt-4.1", GenerateConfig(reasoning_effort="low", top_p=0.9)
+    )
+    assert params["top_p"] == 0.9
 
 
 # -- OpenAI Responses `reasoning` object in extra_body --
@@ -850,24 +917,35 @@ def test_openai_reasons_by_default(model_name, api_expected, compat_expected):
 @pytest.mark.parametrize(
     "model_name,expected",
     [
-        ("gpt-5", False),
-        ("gpt-5.5", False),
-        ("gpt-5.5-pro", False),
-        ("gpt-5.6", True),
-        ("gpt-5.6-sol", True),
-        ("gpt-5.6-terra", True),
-        ("gpt-5.6-luna", True),
-        ("gpt-6", True),
-        ("gpt-4o", False),
-        ("o3", False),
-        ("foo-bar-22", True),  # codename frontier
+        ("gpt-5", "high"),
+        ("gpt-5-pro", "high"),
+        ("gpt-5.1", "high"),
+        ("gpt-5.2", "xhigh"),
+        ("gpt-5.3-codex", "xhigh"),
+        ("gpt-5.5", "xhigh"),
+        ("gpt-5.5-pro", "xhigh"),
+        ("azure/gpt-5.1", "xhigh"),
+        ("bedrock/gpt-5.5", "xhigh"),
+        ("gpt-5.6", "max"),
+        ("gpt-5.6-sol", "max"),
+        ("gpt-5.6-terra", "max"),
+        ("gpt-5.6-luna", "max"),
+        ("gpt-6", "max"),
+        ("gpt-4o", "xhigh"),
+        ("o3", "high"),
+        ("o3-pro", "high"),
+        ("foo-bar-22", "max"),  # codename frontier
     ],
 )
-def test_openai_supports_max_reasoning_effort(model_name, expected):
+def test_openai_top_reasoning_effort(model_name: str, expected: str) -> None:
     from inspect_ai.model._providers.openai import OpenAIAPI
 
-    api = OpenAIAPI(model_name=model_name, api_key="test-key")
-    assert api.supports_max_reasoning_effort() is expected
+    api = OpenAIAPI(
+        model_name=model_name,
+        api_key="test-key",
+        base_url=_AZURE_URL if model_name.startswith("azure/") else None,
+    )
+    assert api.top_reasoning_effort() == expected
 
 
 # -- OpenAI-compatible providers: `max` support hook reaches the Responses request --
@@ -895,6 +973,9 @@ def test_openai_compatible_supports_max_reasoning_effort(model_name, expected):
     )
     assert api.supports_max_reasoning_effort() is expected
     assert ModelInfo(model_name).supports_max_reasoning_effort() is expected
+    assert ModelInfo(model_name).top_reasoning_effort() == (
+        "max" if expected else "xhigh"
+    )
 
 
 @pytest.mark.parametrize("supports_max", [True, False])

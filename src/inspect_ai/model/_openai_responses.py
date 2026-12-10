@@ -187,7 +187,8 @@ from inspect_ai.model._model_output import (
     TopLogprob,
     collect_stop_details,
 )
-from inspect_ai.model._openai import is_gpt_5_model
+from inspect_ai.model._openai_models import TopEffort, is_gpt_5_model
+from inspect_ai.model._tool_search_policy import apply_tool_search_tools_policy
 from inspect_ai.tool._mcp._remote import is_mcp_server_tool, mcp_server_config
 from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_choice import ToolChoice
@@ -239,7 +240,7 @@ class ResponsesModelInfo(Protocol):
     def is_gpt_5_plus(self) -> bool: ...
     def always_reasons(self) -> bool: ...
     def is_gpt_5_pro(self) -> bool: ...
-    def supports_max_reasoning_effort(self) -> bool: ...
+    def top_reasoning_effort(self) -> TopEffort: ...
     def reasons_by_default(self) -> bool: ...
     def is_gpt_5_chat(self) -> bool: ...
     def is_o_series(self) -> bool: ...
@@ -267,6 +268,53 @@ class ResponsesModelInfo(Protocol):
         ...
 
 
+def reasons_at_effort(model_info: ResponsesModelInfo, effort: str | None) -> bool:
+    """Whether a model with reasoning options reasons at this `reasoning_effort`.
+
+    While it does, the API rejects sampling params (`temperature`, `top_p`,
+    logprobs) on both the Responses and Chat Completions APIs.
+    """
+    return model_info.always_reasons() or (
+        model_info.is_gpt_5_plus()
+        and (
+            effort not in [None, "none"]
+            or (effort is None and model_info.reasons_by_default())
+        )
+    )
+
+
+def compaction_content_data(
+    encrypted_content: str, id: str | None, *, has_id: bool = True
+) -> ContentData:
+    """Hold an OpenAI compaction item in a message's content.
+
+    `_extract_compaction_from_content_data()` reads it back into the item, so
+    the provider replays it natively. With `has_id` false, the item had no
+    `id`, and none is kept or replayed.
+    """
+    metadata: dict[str, JsonValue] = {"type": "openai_compact"}
+    if has_id:
+        metadata["id"] = id
+    metadata["encrypted_content"] = encrypted_content
+    return ContentData(data={"compaction_metadata": metadata})
+
+
+def compaction_from_item(item: ResponseCompactionItemParamParam) -> ContentData:
+    """Hold a `compaction` input item as the provider holds one it receives.
+
+    Raises:
+        ValueError: If `encrypted_content` is not a string, or `id` is neither a
+            non-empty string nor null.
+    """
+    encrypted_content = item.get("encrypted_content")
+    if not isinstance(encrypted_content, str):
+        raise ValueError("A compaction item's encrypted_content must be a string.")
+    id = item.get("id")
+    if id is not None and (not isinstance(id, str) or not id):
+        raise ValueError("A compaction item's id must be a non-empty string or null.")
+    return compaction_content_data(encrypted_content, id, has_id="id" in item)
+
+
 def _extract_compaction_from_content_data(
     content: str | list[Content],
 ) -> ResponseCompactionItemParamParam | None:
@@ -289,11 +337,14 @@ def _extract_compaction_from_content_data(
                 and isinstance(metadata, dict)
                 and metadata.get("type") == "openai_compact"
             ):
-                return ResponseCompactionItemParamParam(
+                compaction = ResponseCompactionItemParamParam(
                     type="compaction",
-                    id=str(metadata.get("id")) if metadata.get("id") else None,
                     encrypted_content=str(metadata["encrypted_content"]),
                 )
+                # an id the item was read without stays out of it
+                if "id" in metadata:
+                    compaction["id"] = str(metadata["id"]) if metadata["id"] else None
+                return compaction
     return None
 
 
@@ -405,12 +456,7 @@ async def _openai_input_item_from_chat_message(
         )
     elif message.role == "tool":
         # recover the original call (by call_id) to replay the matching output item
-        call_id = message.tool_call_id or str(message.function)
-        responses_tool_call = (
-            assistant_internal().tool_calls.get(call_id)
-            if from_call is None or call_id not in from_call
-            else None
-        )
+        responses_tool_call = _cached_call_for_result(message, from_call)
         if (
             responses_tool_call is not None
             and responses_tool_call["type"] == "tool_search_call"
@@ -470,6 +516,7 @@ def tool_search_output_tools(message: ChatMessageTool) -> list[Any]:
     replayed to the model carries. Anything else that reasons about what the
     model was told by a tool-search result (the agent bridge's grant resolution)
     must go through this same function so it cannot disagree with the wire.
+    The encoder then applies a policy set with `tool_search_tools_policy`.
     """
     content = message.content
     tools_json = (
@@ -506,7 +553,7 @@ def _tool_search_output_param_from_tool_message(
     return ResponseToolSearchOutputItemParamParam(
         type="tool_search_output",
         call_id=call_id,
-        tools=tool_search_output_tools(message),
+        tools=apply_tool_search_tools_policy(tool_search_output_tools(message)),
         execution=execution,
         status="completed",
     )
@@ -1990,6 +2037,60 @@ def _maybe_native_tool_param(
     )
 
 
+def _cached_call_replay(
+    call: ToolCall, from_call: set[str] | None
+) -> dict[str, Any] | None:
+    """The cached item `call` replays as (`_replayed_item`), noting in `from_call` if none.
+
+    A call with a cached item that cannot replay for it is added to
+    `from_call`; any other call is removed from it.
+    """
+    cached = assistant_internal().tool_calls.get(call.id, None)
+    replayed = (
+        _replayed_item(cast(dict[str, Any], cached), call)
+        if cached is not None
+        else None
+    )
+    if from_call is not None:
+        if replayed is None and cached is not None:
+            from_call.add(call.id)
+        else:
+            from_call.discard(call.id)
+    return replayed
+
+
+def _cached_call_for_result(
+    message: ChatMessageTool, from_call: set[str] | None
+) -> Any | None:
+    """The cached item of the call `message` answers, as its result replays against it."""
+    call_id = message.tool_call_id or str(message.function)
+    return (
+        assistant_internal().tool_calls.get(call_id)
+        if from_call is None or call_id not in from_call
+        else None
+    )
+
+
+def tool_search_results(messages: Sequence[ChatMessage]) -> list[ChatMessageTool]:
+    """The tool messages that `openai_responses_inputs` replays as `tool_search_output` items.
+
+    Uses the encoder's own classification of each result, so anything that
+    reasons about what the model was told by a tool search result agrees with
+    the wire.
+    """
+    from_call: set[str] = set()
+    results: list[ChatMessageTool] = []
+    for message in messages:
+        if isinstance(message, ChatMessageAssistant):
+            for call in message.tool_calls or []:
+                _cached_call_replay(call, from_call)
+        elif isinstance(message, ChatMessageTool):
+            cached = _cached_call_for_result(message, from_call)
+            if cached is not None and cached["type"] == "tool_search_call":
+                results.append(message)
+    return results
+
+
 def _tool_call_items_from_assistant_message(
     message: ChatMessageAssistant,
     swap_todo_write: bool = False,
@@ -2008,17 +2109,7 @@ def _tool_call_items_from_assistant_message(
     for call in message.tool_calls or []:
         # see if we have it in assistant_internal (computer/custom/tool_search are
         # cached at parse time, and the bridge seeds tool_search calls on replay)
-        cached = assistant_internal().tool_calls.get(call.id, None)
-        replayed = (
-            _replayed_item(cast(dict[str, Any], cached), call)
-            if cached is not None
-            else None
-        )
-        if from_call is not None:
-            if replayed is None and cached is not None:
-                from_call.add(call.id)
-            else:
-                from_call.discard(call.id)
+        replayed = _cached_call_replay(call, from_call)
         if replayed is not None:
             tool_calls.append(cast(ResponseInputItemParam, replayed))
         else:
@@ -2554,6 +2645,14 @@ def is_item_reference(
     return param.get("type") == "item_reference"
 
 
+def is_compaction_item(
+    param: ResponseInputItemParam,
+) -> TypeGuard[ResponseCompactionItemParamParam]:
+    # tolerate items without a "type" key (e.g. simple user messages) since this
+    # is scanned over raw input items, some of which omit "type"
+    return param.get("type") == "compaction"
+
+
 def is_agent_message(param: ResponseInputItemParam) -> bool:
     # tolerate items without a "type" key (e.g. simple user messages) since this
     # is scanned over raw input items, some of which omit "type". The OpenAI SDK
@@ -2783,20 +2882,9 @@ def chat_messages_from_compact_response(
             flush_pending_items()
 
             found_compaction = True
-            # Add the compaction item as a ChatMessageUser with ContentData
             messages.append(
                 ChatMessageUser(
-                    content=[
-                        ContentData(
-                            data={
-                                "compaction_metadata": {
-                                    "type": "openai_compact",
-                                    "id": item.id,
-                                    "encrypted_content": item.encrypted_content,
-                                }
-                            }
-                        )
-                    ],
+                    content=[compaction_content_data(item.encrypted_content, item.id)],
                     source="generate",
                 )
             )

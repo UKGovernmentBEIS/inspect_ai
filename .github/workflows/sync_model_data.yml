@@ -32,7 +32,7 @@ jobs:
       # the file. actions-cache none: this job holds API keys, so it restores
       # no cache (tests/test_workflow_cache.py).
       - name: Install Python dependencies
-        uses: meridianlabs-ai/actions/install-python-dependencies@40b7c888e3a8c34a083e8354099b18d1d7e936a0 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"

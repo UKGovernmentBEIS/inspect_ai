@@ -80,7 +80,19 @@ For incomplete samples, Inspect locates the checkpoint directory, restores each 
 2.  Sandbox: The sandbox setup script is run and the configured sandbox paths are restored from backup into a fresh sandbox container (only those paths — see [What can be restored](#restore-constraints)).
 3.  Events and Store: Inspect's internal per-sample state is rehydrated (the events appear under a synthesized `prior_run` span in the new `.eval` log).
 
-By default checkpoints are deleted once the eval completes successfully; use `retention="retain"` in the `CheckpointConfig` to preserve them.
+`retention="delete"` is the default; use `retention="retain"` in the `CheckpointConfig` to preserve checkpoints. With `retention="delete"`, an attempt deletes its own eval checkpoints dir after a success in which every planned sample is logged without error. Every other outcome keeps the dir, apart from the rare retry cases below. A deleted dir never fails a retry: a sample that the retry runs again starts from the beginning.
+
+For example, Inspect keeps the dir in each of these cases:
+
+- A cancel or an error ends the eval with the status `error` or `cancelled`, not `success`.
+- Any sample ends with an error or is cancelled, or does not run, even when the eval succeeds.
+- The eval stops early (early stopping) or runs with `log_samples=False`, so the log does not hold every sample.
+
+In rare cases, a successful retry deletes checkpoints that it copied for a sample that it did not run. For example, a retry with a smaller `limit` does this. A dynamic `SampleSource` eval does this when its retry is drained or gracefully cancelled (a task cancel that ends the eval as a success) before it re-adds that sample. That sample then starts from the beginning on a later run.
+
+Each attempt deletes only its own checkpoint directory, and only after it succeeds. The checkpoint directories of earlier attempts (from `eval-retry` or from `eval_set()` retries) remain.
+
+A retry reuses a logged sample that completed without error and is not invalidated when it requests the same sample id and epoch. Samples without stable ids, such as samples a `SampleSource` adds without an id, run from the start on any retry, because their ids are attempt-local.
 
 ### Starting from a Checkpoint {#checkpoint-source}
 
@@ -385,7 +397,7 @@ The `Checkpointer` context has the following members:
 | `await cp.tick()` | Turn-boundary signal; may fire a checkpoint depending on the trigger. |
 | `await cp.checkpoint()` | Force a checkpoint regardless of trigger. |
 | `cp.track(key, callback, initial_value, *, value_type=None)` | Declare a piece of persisted agent state. `callback` is invoked at every checkpoint fire to capture the current value; the method returns the value captured at the most recent prior checkpoint on a retry, or `initial_value` on a fresh run. |
-| `cp.attempt` | `"initial"` (fresh), `"resume"` (mid-agent resume), or `"resume_for_scoring"` (agent completed in the prior attempt — restore tracked state and return). |
+| `cp.attempt` | `"initial"` (fresh), `"resume"` (mid-agent resume), or `"resume_for_scoring"` (restore tracked state and return: the agent completed in the prior attempt, or the restored usage already exceeds a limit). |
 | `cp.resume_origin` | `"source"` (resuming from a checkpoint copied from another eval, with nothing committed since), `"retry"` (resuming from this eval's own checkpoints), or `None` (`attempt` is `"initial"`). See [Starting from a Checkpoint](#checkpoint-source). |
 
 `cp.track()` is generic over the value type. Pydantic models and JSON primitive values are handled automatically; for other shapes (collections, generics, dataclasses, lists of models) pass `value_type=...`.
@@ -414,6 +426,8 @@ Checkpointing enables restoration of the most important agent context after a cr
 - Nested limit scopes are not restored — Sample-root token, cost, turn, time, and working usage is snapshotted at fire time and reseeded on resume (downtime between fire and resume is not charged against `time_limit`). Nested `apply_limits` scopes are not. Checkpoints written by older Inspect versions still resume with usage reset to zero.
 
 - Scoring-only resume does not enforce the budget — When the agent finished and only scoring needs to re-run, the restored usage is reported but the time and working limits are not re-armed, so a sample that spent its budget can still be scored.
+
+- A resume over its budget is scored, not continued — When the usage a normal resume restores already exceeds a token, cost, turn, working or time limit, the agent gets `cp.attempt == "resume_for_scoring"`: it restores its tracked state and returns without running. The sample then ends on that limit and is scored on the restored state. An agent that keeps running on `"resume_for_scoring"` is not stopped by the spent time or working budget. A `message_limit` lower than the restored conversation is not handled this way: the sample ends on the message limit when the agent assigns the restored messages, and is scored without them.
 
 - Filesystem state only — Anything outside `sandbox_paths` is not captured. In-memory process state inside the sandbox (running daemons, open sockets, RAM) is lost on resume. The agent is responsible for tolerating this.
 

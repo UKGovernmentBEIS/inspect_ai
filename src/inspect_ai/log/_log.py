@@ -10,6 +10,7 @@ from pydantic import (
     PrivateAttr,
     ValidationInfo,
     field_serializer,
+    field_validator,
     model_validator,
 )
 from shortuuid import uuid
@@ -24,7 +25,9 @@ from inspect_ai._util.json import to_json_str_safe
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.metadata import MT, metadata_as
 from inspect_ai._util.model_validator import model_wrap_validator
+from inspect_ai._util.redact import redact_url
 from inspect_ai._util.rich import format_traceback
+from inspect_ai._util.url import is_http_url
 from inspect_ai.approval._policy import ApprovalPolicyConfig
 from inspect_ai.event._timeline import Timeline
 from inspect_ai.log._config_update import ConfigUpdate
@@ -36,7 +39,12 @@ from inspect_ai.model import (
     ModelOutput,
     ModelUsage,
 )
-from inspect_ai.model._model_config import ModelConfig
+from inspect_ai.model._generate_config import GenerateConfigForLog
+from inspect_ai.model._model_config import (
+    ModelArgsForLog,
+    ModelConfig,
+    base_url_for_log,
+)
 from inspect_ai.review._policy import ReviewPolicyConfig
 from inspect_ai.scorer import Score
 from inspect_ai.util._concurrency import LimitChangeReason
@@ -227,7 +235,7 @@ class EvalConfig(BaseModel):
     """Log events in realtime (enables live viewing of samples in inspect view)."""
 
     log_images: bool | None = Field(default=None)
-    """Log base64 encoded versions of images."""
+    """Retain inline image and other media bytes in the log file."""
 
     log_model_api: bool | None = Field(default=None)
     """Log raw model api requests and responses.
@@ -812,7 +820,7 @@ class EvalPlan(BaseModel):
     finish: EvalPlanStep | None = Field(default=None)
     """Step to always run at the end."""
 
-    config: GenerateConfig = Field(default=GenerateConfig())
+    config: GenerateConfigForLog = Field(default=GenerateConfig())
     """Generation config."""
 
 
@@ -1027,6 +1035,18 @@ class EvalResults(BaseModel):
         return values
 
 
+def dataset_location_for_log(location: str | None) -> str | None:
+    """`location` as an eval log records it: an HTTP URL has its credentials redacted.
+
+    Any other location is recorded as given. In a path, or in a URL of another
+    protocol (`abfs://container@account/data.csv`), an `@`, `?` or `#` need not
+    mean what it does in an HTTP URL.
+    """
+    if location and is_http_url(location.lower()):
+        return redact_url(location)
+    return location
+
+
 class EvalDataset(BaseModel):
     """Dataset used for evaluation."""
 
@@ -1035,6 +1055,10 @@ class EvalDataset(BaseModel):
 
     location: str | None = Field(default=None)
     """Dataset location (file path or remote URL)"""
+
+    @field_serializer("location")
+    def _serialize_location(self, location: str | None) -> str | None:
+        return dataset_location_for_log(location)
 
     samples: int | None = Field(default=None)
     """Number of samples in the dataset."""
@@ -1056,6 +1080,9 @@ class EvalMetricDefinition(BaseModel):
 class EvalScorer(BaseModel):
     name: str
     """Scorer name"""
+
+    score_name: str | None = Field(default=None)
+    """Name of this scorer's scores, if recorded: its key in a dict of scorers passed to `score()`, or the name generated for it when appended to a log that records names."""
 
     options: dict[str, Any] | None = Field(default=None)
     """Scorer arguments"""
@@ -1208,13 +1235,13 @@ class EvalSpec(BaseModel):
     model: str
     """Model used for eval."""
 
-    model_generate_config: GenerateConfig = Field(default_factory=GenerateConfig)
+    model_generate_config: GenerateConfigForLog = Field(default_factory=GenerateConfig)
     """Generate config specified for model instance."""
 
     model_base_url: str | None = Field(default=None)
     """Optional override of model base url"""
 
-    model_args: dict[str, Any] = Field(default_factory=dict)
+    model_args: ModelArgsForLog = Field(default_factory=dict)
     """Model specific arguments."""
 
     model_roles: dict[str, ModelConfig | list[ModelConfig]] | None = Field(default=None)
@@ -1256,6 +1283,10 @@ class EvalSpec(BaseModel):
 
     # allow field model_args
     model_config = ConfigDict(protected_namespaces=())
+
+    @field_serializer("model_base_url")
+    def _serialize_model_base_url(self, model_base_url: str | None) -> str | None:
+        return base_url_for_log(model_base_url)
 
     def model_post_init(self, __context: Any) -> None:
         # check if deserializing
@@ -1456,6 +1487,18 @@ class EvalLog(BaseModel):
                     del sample.scores[SCORER_PLACEHOLDER]
 
         return self
+
+    @field_validator("samples", "reductions", mode="before")
+    @classmethod
+    def _validate_lazy_list(cls, value: object) -> object:
+        """Materialize lazy lists before Pydantic reads their list storage."""
+        if value is None:
+            return value
+        from ._recorders.eval import LazyList
+
+        if isinstance(value, LazyList):
+            value._ensure_loaded()
+        return value
 
     @field_serializer("samples")
     @classmethod

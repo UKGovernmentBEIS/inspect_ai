@@ -6,7 +6,9 @@ The source seeds the task with `initial_samples()`, observes each result via
 samples are live: they start as soon as there is free capacity.
 """
 
+import gc
 import tempfile
+import weakref
 from pathlib import Path
 from typing import Any, Literal, overload
 from zipfile import ZIP_STORED, ZipFile
@@ -1406,7 +1408,19 @@ class _EventsSandbox(SandboxEnvironment):
     async def task_init(
         cls, task_name: str, config: SandboxEnvironmentConfigType | None
     ) -> None:
-        _sandbox_events.append(f"task_init:{_config_name(config)}")
+        name = _config_name(config)
+        _sandbox_events.append(f"task_init:{name}")
+        if name.startswith("bad"):
+            raise RuntimeError(f"task_init failed for {name}")
+
+    @override
+    @classmethod
+    async def task_init_environment(
+        cls, config: SandboxEnvironmentConfigType | None, metadata: dict[str, str]
+    ) -> dict[str, str]:
+        if "bad_env" in metadata:
+            raise RuntimeError("task_init_environment failed")
+        return {}
 
     @override
     @classmethod
@@ -1576,6 +1590,215 @@ def test_sample_source_sandbox_same_config_not_reinited() -> None:
     assert _sandbox_events.count("task_init:A") == 1
     assert _sandbox_events.count("sample_init:A") == 2
     assert _sandbox_events.count("task_cleanup:A") == 1
+
+
+class _AddedSandboxSource(SampleSource):
+    """Seeds one sample, then adds each batch once nothing is in flight."""
+
+    def __init__(self, batches: list[list[Sample]]) -> None:
+        self._batches = batches
+
+    def initial_samples(self) -> list[Sample]:
+        return [Sample(id="seed", input="seed", target="ok")]
+
+    async def next_samples(self) -> list[Sample] | None:
+        return self._batches.pop(0) if self._batches else None
+
+
+def test_sample_source_failed_sandbox_setup_fails_only_its_samples() -> None:
+    # an added sample whose configuration fails setup (task_init, or resolving
+    # its configuration) errors alone: the task and its other samples carry
+    # on, and the failed configuration is not set up again in the run, not
+    # for a later batch nor for a sample's error retry
+    _sandbox_events.clear()
+    bad = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="bad"))
+    good = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="B"))
+    source = _AddedSandboxSource(
+        [
+            [
+                Sample(id="bad1", input="bad1", target="ok", sandbox=bad),
+                Sample(id="good", input="good", target="ok", sandbox=good),
+            ],
+            [
+                Sample(id="bad2", input="bad2", target="ok", sandbox=bad),
+                Sample(
+                    id="bad_env", input="bad_env", target="ok", metadata={"bad_env": 1}
+                ),
+            ],
+        ]
+    )
+
+    logs = eval(
+        Task(
+            dataset=source,
+            solver=[generate()],
+            sandbox=SandboxEnvironmentSpec("source_events", _SandboxConfig(name="A")),
+            fail_on_error=False,
+        ),
+        model="mockllm/model",
+        retry_on_error=1,
+        display="none",
+    )
+
+    assert logs[0].status == "success"
+    assert logs[0].samples is not None
+    errors = {
+        sample.id: sample.error.message if sample.error else None
+        for sample in logs[0].samples
+    }
+    assert errors["seed"] is None and errors["good"] is None
+    for id in ["bad1", "bad2"]:
+        message = errors[id]
+        assert message is not None
+        assert "Sandbox setup failed" in message
+        assert "task_init failed for bad" in message
+    assert errors["bad_env"] is not None
+    assert "Sandbox setup failed" in errors["bad_env"]
+    assert "task_init_environment failed" in errors["bad_env"]
+    retried = {sample.id: len(sample.error_retries or []) for sample in logs[0].samples}
+    assert retried["bad1"] == 1 and retried["bad2"] == 1
+    assert _sandbox_events.count("task_init:bad") == 1
+    assert "sample_init:bad" not in _sandbox_events
+    assert "task_cleanup:bad" not in _sandbox_events
+    assert _sandbox_events.count("sample_init:B") == 1
+
+
+def test_sample_source_failed_sandbox_setup_keeps_only_its_sample() -> None:
+    # the kept setup error holds its own sample (requeueable), not its batch:
+    # a sibling from the same batch is freed once it completes
+    _sandbox_events.clear()
+    refs: dict[str, weakref.ref[Sample]] = {}
+    alive: dict[str, bool] = {}
+
+    class _Src(SampleSource):
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def initial_samples(self) -> list[Sample]:
+            return [Sample(id="seed", input="seed", target="ok")]
+
+        async def next_samples(self) -> list[Sample] | None:
+            self._calls += 1
+            if self._calls == 1:
+                batch = [
+                    Sample(
+                        id="bad_env",
+                        input="bad_env",
+                        target="ok",
+                        metadata={"bad_env": 1},
+                    ),
+                    Sample(id="good", input="good", target="ok"),
+                ]
+                refs.update({str(sample.id): weakref.ref(sample) for sample in batch})
+                return batch
+            if self._calls == 2:
+                # the feeder holds the last batch it was given until the next
+                return [Sample(id="next", input="next", target="ok")]
+            gc.collect()
+            alive.update({id: ref() is not None for id, ref in refs.items()})
+            return None
+
+    logs = eval(
+        Task(
+            dataset=_Src(),
+            solver=[generate()],
+            sandbox=SandboxEnvironmentSpec("source_events", _SandboxConfig(name="A")),
+            fail_on_error=False,
+        ),
+        model="mockllm/model",
+        display="none",
+    )
+
+    assert logs[0].status == "success"
+    assert logs[0].samples is not None
+    [errored] = [sample for sample in logs[0].samples if sample.id == "bad_env"]
+    assert errored.error is not None
+    assert alive == {"bad_env": True, "good": False}
+
+
+async def test_sample_source_failed_sandbox_setup_spares_a_running_sibling() -> None:
+    # an added sample fails setup while a sibling is running: the sibling
+    # finishes, and a sample added afterwards runs in the same task
+    _sandbox_events.clear()
+    sibling_started = anyio.Event()
+    released = anyio.Event()
+    order: list[str] = []
+    bad = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="bad"))
+
+    @solver
+    def router() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            if state.input_text == "sibling":
+                sibling_started.set()
+                with anyio.fail_after(10):
+                    await released.wait()
+                order.append("sibling-end")
+            elif state.input_text == "injector":
+                await sibling_started.wait()
+                enqueue_sample(Sample(id="bad", input="bad", target="ok", sandbox=bad))
+            elif state.input_text == "after":
+                order.append("after")
+            return state
+
+        return solve
+
+    class _Src(SampleSource):
+        def initial_samples(self) -> list[Sample]:
+            return [
+                Sample(id="sibling", input="sibling", target="ok"),
+                Sample(id="injector", input="injector", target="ok"),
+            ]
+
+        async def next_samples(self) -> list[Sample] | None:
+            return None
+
+        async def sample_complete(self, sample: EvalSample) -> list[Sample] | None:
+            if sample.id != "bad":
+                return None
+            order.append("bad-errored" if sample.error else "bad-ok")
+            released.set()
+            return [Sample(id="after", input="after", target="ok")]
+
+    with anyio.fail_after(30):
+        logs = await eval_async(
+            Task(dataset=_Src(), solver=[router()], fail_on_error=False),
+            model="mockllm/model",
+        )
+
+    [log] = logs
+    assert log.status == "success"
+    assert log.samples is not None
+    errors = {sample.id: sample.error for sample in log.samples}
+    assert errors.keys() == {"sibling", "injector", "bad", "after"}
+    assert errors["bad"] is not None
+    assert "task_init failed for bad" in errors["bad"].message
+    assert errors["sibling"] is None and errors["after"] is None
+    assert order[0] == "bad-errored"
+    assert sorted(order[1:]) == ["after", "sibling-end"]
+
+
+def test_sample_source_failed_sandbox_setup_counts_under_fail_on_error() -> None:
+    # the failed setup is an ordinary sample error: under the default
+    # fail_on_error it fails the task as any sample error does
+    _sandbox_events.clear()
+    bad = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="bad"))
+    source = _AddedSandboxSource(
+        [[Sample(id="bad1", input="bad1", target="ok", sandbox=bad)]]
+    )
+
+    logs = eval(
+        Task(dataset=source, solver=[generate()]),
+        model="mockllm/model",
+        display="none",
+    )
+
+    assert logs[0].status == "error"
+    assert logs[0].error is not None
+    assert "Sandbox setup failed" in logs[0].error.message
+    assert "task_init failed for bad" in logs[0].error.message
+    assert logs[0].samples is not None
+    [errored] = [sample for sample in logs[0].samples if sample.id == "bad1"]
+    assert errored.error is not None
 
 
 class _EarlyStoppingStub:
@@ -2522,8 +2745,10 @@ def test_sample_source_retry_filters_prior_payloads_before_publication(
                 name for name in archive.namelist() if name.startswith("samples/")
             } == {f"samples/{selected_id}_epoch_1.json"}
 
-    async def check_start(logger: TaskLogger, plan: EvalPlan) -> None:
-        await start(logger, plan)
+    async def check_start(
+        logger: TaskLogger, plan: EvalPlan, prior_eval_id: str | None = None
+    ) -> None:
+        await start(logger, plan, prior_eval_id)
         assert logger.prior_seeded
         check_snapshot(_initialized_location(logger))
         snapshots.append(_initialized_location(logger))
@@ -2642,8 +2867,10 @@ def test_sample_source_retry_applies_limit_and_epochs_before_publication(
                 }
                 assert bodies <= {f"samples/{id}_epoch_1.json" for id in expected_ids}
 
-    async def check_start(logger: TaskLogger, plan: EvalPlan) -> None:
-        await start(logger, plan)
+    async def check_start(
+        logger: TaskLogger, plan: EvalPlan, prior_eval_id: str | None = None
+    ) -> None:
+        await start(logger, plan, prior_eval_id)
         assert logger.prior_seeded
         check_snapshot(_initialized_location(logger))
         snapshots.append(_initialized_location(logger))

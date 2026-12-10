@@ -1,0 +1,25 @@
+{
+  "wire": "anthropic-messages",
+  "case": "rate_limit",
+  "mode": "both",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-03",
+    "url": "https://platform.claude.com/docs/en/api/errors#http-errors",
+    "evidence": "'HTTP errors': 429 rate_limit_error, with the error shape of 'Error shapes'. The message is the documented description of the error; the retry-after header is the one rate-limits#response-headers says a rate-limit 429 carries, with an illustrative value. A status error is sent before any response body, in either mode."
+  },
+  "response": {
+    "status": 429,
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "1"
+    },
+    "body": {
+      "type": "error",
+      "error": {
+        "type": "rate_limit_error",
+        "message": "Your organization has hit a rate limit."
+      }
+    }
+  }
+}

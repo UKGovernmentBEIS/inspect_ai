@@ -126,6 +126,19 @@ async def test_model_complexity_rejection_is_incorrect() -> None:
     assert result.metadata == {"math_scorer_status": "answer_limit"}
 
 
+async def test_model_output_over_length_limit_is_incorrect() -> None:
+    scorer = math()
+    state = simple_task_state(
+        model_output="1 " * (math_module._MAX_COMPLETION_CHARS // 2 + 1)
+    )
+    result = await scorer(state, Target(["1"]))
+
+    assert result is not None
+    assert result.value == INCORRECT
+    assert result.reason == "invalid_response_format"
+    assert result.metadata == {"math_scorer_status": "answer_limit"}
+
+
 @pytest.mark.parametrize(
     "output",
     [
@@ -415,6 +428,32 @@ def test_constant_tuple_self_match_is_correct() -> None:
 def test_grouped_thousands_are_treated_as_numbers(answer: str, target: str) -> None:
     result = _score_answer(answer, (target,))
     assert result.status == "correct"
+
+
+@pytest.mark.parametrize(
+    "answer,target,status",
+    [
+        (r"\boxed{11010_{2}}", "11010_2", "correct"),
+        (r"\boxed{11010_2}", "11010_{2}", "correct"),
+        (r"\boxed{-221_{3}}", "-221_3", "correct"),
+        (r"\boxed{0.0011_2}", "0.0011_{2}", "correct"),
+        (r"\boxed{141_13}", "141_{13}", "correct"),
+        # the underscore is a base subscript, not Python's digit separator
+        (r"\boxed{110102}", "11010_2", "incorrect"),
+    ],
+)
+def test_base_subscript_with_or_without_braces(
+    answer: str, target: str, status: str
+) -> None:
+    assert _score_answer(answer, (target,)).status == status
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [("1_000", "1000"), ("1_000_000", "1000000"), ("1_2_3", "123")],
+)
+def test_underscore_digit_grouping_is_still_a_number(answer: str, target: str) -> None:
+    assert _score_answer(answer, (target,)).status == "correct"
 
 
 @pytest.mark.parametrize(
@@ -843,6 +882,48 @@ def test_security_payloads_do_not_execute_in_eval(
     assert all(
         sample.score and sample.score.value == INCORRECT for sample in log.samples
     )
+
+
+@pytest.mark.parametrize("fail_on_error", [True, False])
+def test_over_length_output_is_scored_in_eval(
+    tmp_path: Path, fail_on_error: bool
+) -> None:
+    completions = {
+        "correct": r"\boxed{1}",
+        "length": "1 " * (math_module._MAX_COMPLETION_CHARS // 2 + 1),
+    }
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=lambda input, *_: ModelOutput.from_content(
+            "mockllm/model", completions[input[-1].text]
+        ),
+    )
+    log = eval(
+        Task(
+            dataset=[Sample(input=key, target="1") for key in completions],
+            solver=generate(),
+            scorer=math(),
+        ),
+        model=model,
+        display="none",
+        log_dir=str(tmp_path),
+        fail_on_error=fail_on_error,
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert all(sample.error is None for sample in log.samples)
+    scores = {
+        str(sample.input): sample.scores["math"]
+        for sample in log.samples
+        if sample.scores
+    }
+    assert scores["correct"].value == CORRECT
+    assert scores["length"].value == INCORRECT
+    assert scores["length"].metadata == {"math_scorer_status": "answer_limit"}
+    assert log.results is not None
+    assert log.results.completed_samples == 2
+    assert log.results.scores[0].metrics["accuracy"].value == pytest.approx(0.5)
 
 
 def test_long_output_extraction_is_bounded() -> None:

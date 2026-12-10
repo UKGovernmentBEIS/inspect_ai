@@ -628,7 +628,6 @@ class Gap(NamedTuple):
 def known_gap(
     family: str,
     responses_api: bool,
-    stream: bool,
     scenario: str,
     *,
     redacted: bool,
@@ -643,7 +642,6 @@ def known_gap(
     Args:
         family: Provider wire format (a `FakeProvider` name).
         responses_api: Inspect uses the Responses API.
-        stream: Inspect streams.
         scenario: `tool_loop` or `text`.
         redacted: The provider returns redacted thinking.
         checked: Replayed reasoning is compared with the response (live
@@ -661,12 +659,6 @@ def known_gap(
         )
     if not checked:
         return None
-    if family == "anthropic" and responses_api and stream:
-        return Gap(
-            "LiteLLM #43010: the streaming Responses bridge doubles the thinking text "
-            "(the signature chunk repeats the full text)",
-            ReplayError,
-        )
     if family == "gemini" and responses_api and (scenario == "text" or text_with_tools):
         return Gap(
             "LiteLLM #43011: the Responses bridge drops thought signatures on text "
@@ -684,7 +676,6 @@ def _matrix_param(
     gap = known_gap(
         provider.name,
         responses_api,
-        stream,
         scenario,
         redacted=True,
         checked=True,
@@ -1090,7 +1081,6 @@ def _live_param(
     gap = provider.gap or known_gap(
         provider.family,
         responses_api,
-        stream,
         "tool_loop" if scenario == "redacted_tool_loop" else scenario,
         redacted=scenario == "redacted_tool_loop",
         checked=not stream,
@@ -1318,7 +1308,7 @@ LIVE_EFFORT_SENT: dict[str, dict[str, str | None]] = {
     "grok": {"none": None, "max": "xhigh"},
     "meta": {"none": None},
 }
-"""Efforts the upstream rejects, and what is sent instead (None: no effort)."""
+"""Efforts not sent as requested, and what is sent instead (None: no effort)."""
 
 
 @skip_if_no_openai_package

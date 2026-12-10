@@ -41,6 +41,7 @@ from google.genai.types import (
     HarmBlockThreshold,
     HarmCategory,
     HttpOptions,
+    HttpRetryOptions,
     Image,
     Language,
     Outcome,
@@ -170,6 +171,7 @@ from inspect_ai.tool import (
     ToolInfo,
 )
 from inspect_ai.util._json import json_schema_dump
+from inspect_ai.util._limit import usage_reported
 
 from ._first_party import FRONTIER_MODELS
 from ._gemini_function_calling import (
@@ -247,13 +249,20 @@ class _ContinuationChain:
     """The requests sent so far for one generate call (continuations and retries)."""
 
     responses: list[GenerateContentResponse] = field(default_factory=list)
-    """Response of each request that returned one, in order."""
+    """Response of each request of this call that returned one, in order."""
 
     usage: ModelUsage | None = None
-    """Usage summed over those requests (each one is billed)."""
+    """Usage reported by every request of this call so far.
+
+    That includes a stream that failed (its last report). It is summed because
+    each request is billed.
+    """
 
     input_context_tokens: int | None = None
     """Input size of the first request, the one built from the generate input."""
+
+    delivered: bool = False
+    """Whether any request of this call so far delivered output or reported usage."""
 
     http_hooks: HttpHooks | None = None
     """Hooks tracking the requests under `request_id`."""
@@ -264,17 +273,43 @@ class _ContinuationChain:
     time: float = 0
     """Time spent on the requests that returned responses."""
 
-    def add(self, response: GenerateContentResponse) -> None:
-        """Add a request's response."""
+    def add(
+        self, response: GenerateContentResponse, delivered: bool | None = None
+    ) -> None:
+        """Add a request's response.
+
+        Args:
+            response: The response.
+            delivered: Whether the request delivered output or reported usage
+                (by default, whether the response has output, see
+                `_has_output`, or reported usage).
+        """
         self.responses.append(response)
         usage = usage_metadata_to_model_usage(response.usage_metadata)
         self.usage = sum_usage(self.usage, usage)
         if len(self.responses) == 1:
             self.input_context_tokens = usage_input_tokens(usage)
+        self.delivered = self.delivered or (
+            _has_output(response) or usage_reported(usage)
+            if delivered is None
+            else delivered
+        )
         # the next request (a continuation or a malformed function call retry)
         # is a new one, not an HTTP retry of this one
         if self.http_hooks is not None and self.request_id is not None:
             self.time += self.http_hooks.restart_request(self.request_id)
+
+    def add_failed(self, leg: "_StreamedLeg") -> None:
+        """Add a streamed request that ended in an error, with what it received.
+
+        Its usage is the last the stream reported. As the first request, that
+        usage gives the call's input size.
+        """
+        usage = usage_metadata_to_model_usage(leg.usage)
+        self.usage = sum_usage(self.usage, usage)
+        if not self.responses:
+            self.input_context_tokens = usage_input_tokens(usage)
+        self.delivered = self.delivered or leg.delivered
 
     def end_request(self) -> float:
         """End the request id, returning the time spent on all its requests.
@@ -314,6 +349,8 @@ class _StreamedLeg:
         self.checkpoint_usage: GenerateContentResponseUsageMetadata | None = None
         self.prompt_feedback: GenerateContentResponsePromptFeedback | None = None
         self.last_chunk: GenerateContentResponse | None = None
+        # whether a chunk carried output or reported usage
+        self.delivered = False
 
     @property
     def finished(self) -> bool:
@@ -331,6 +368,10 @@ class _StreamedLeg:
         self.last_chunk = chunk
         if chunk.usage_metadata is not None:
             self.usage = chunk.usage_metadata
+        if _has_output(chunk) or usage_reported(
+            usage_metadata_to_model_usage(chunk.usage_metadata)
+        ):
+            self.delivered = True
         if chunk.prompt_feedback is not None:
             self.prompt_feedback = chunk.prompt_feedback
 
@@ -439,6 +480,18 @@ class _StreamedLeg:
                 - _output_token_count(self.usage),
             }
         )
+
+
+def _has_output(response: GenerateContentResponse) -> bool:
+    """Whether a response or chunk has output: a candidate's part or finish reason.
+
+    A candidate with neither only announces the message.
+    """
+    return any(
+        (candidate.content is not None and bool(candidate.content.parts))
+        or candidate.finish_reason is not None
+        for candidate in response.candidates or []
+    )
 
 
 def _output_token_count(usage: GenerateContentResponseUsageMetadata | None) -> int:
@@ -759,9 +812,17 @@ class GoogleGenAIAPI(ModelAPI):
         return "v1beta"
 
     def _http_options(self, config: GenerateConfig | None = None) -> HttpOptions:
+        """HTTP options for a client that sends requests.
+
+        `retry_options` with one attempt turns off google-genai's own retries:
+        without it, the SDK's aiohttp transport retries a failed connection
+        once, after a sleep, where Inspect's retry loop never sees it.
+        `should_retry()` handles the connection error instead.
+        """
         http_options = HttpOptions(
             base_url=self.base_url,
             api_version=self._effective_api_version(),
+            retry_options=HttpRetryOptions(attempts=1),
         )
 
         if config is not None and config.timeout is not None:
@@ -871,10 +932,6 @@ class GoogleGenAIAPI(ModelAPI):
                 # of each) is billed; the first one is the request built from
                 # the input
                 chain = _ContinuationChain(http_hooks=http_hooks, request_id=request_id)
-                # usage of the retry loop's completed attempts: as in the SDK, a
-                # continued attempt that fails partway fails like one request
-                attempts_usage: ModelUsage | None = None
-                attempts_input_context_tokens: int | None = None
 
                 try:
                     # google sometimes requires retries for malformed function calls
@@ -884,8 +941,6 @@ class GoogleGenAIAPI(ModelAPI):
                         legs = await self._generate_with_continuations(
                             client, gemini_contents, parameters, chain
                         )
-                        attempts_usage = chain.usage
-                        attempts_input_context_tokens = chain.input_context_tokens
                         response = _merge_continuation_legs(legs)
                         # retry for MALFORMED_FUNCTION_CALL
                         if (
@@ -923,8 +978,12 @@ class GoogleGenAIAPI(ModelAPI):
                     )
                     handled = self.handle_client_error(ex)
                     if isinstance(handled, ModelOutput):
-                        handled.usage = attempts_usage
-                        handled.input_context_tokens = attempts_input_context_tokens
+                        # every request of the call is billed, the failed one
+                        # included; it is a rejection only if none of them
+                        # delivered output or usage
+                        handled.usage = chain.usage
+                        handled.input_context_tokens = chain.input_context_tokens
+                        handled._rejection = not chain.delivered
                     return handled, model_call
 
                 assert response is not None  # mypy confused by retry loop
@@ -1055,14 +1114,19 @@ class GoogleGenAIAPI(ModelAPI):
                 state,
                 leg,
             )
-            # several candidates are never continued (see `_continuation_token`),
-            # so a stream that drops or ends early is not resumed either
-            if len(leg.parts) > 1 or (parameters.candidate_count or 1) > 1:
-                if error is not None:
-                    raise error
-                resume = False
-            else:
-                resume = state.end_hop(error)
+            try:
+                # several candidates are never continued (see
+                # `_continuation_token`), so a stream that drops or ends early is
+                # not resumed either
+                if len(leg.parts) > 1 or (parameters.candidate_count or 1) > 1:
+                    if error is not None:
+                        raise error
+                    resume = False
+                else:
+                    resume = state.end_hop(error)
+            except Exception:
+                chain.add_failed(leg)
+                raise
             cut_off = resume and not leg.finished
             response = leg.response(cut_off=cut_off, continued=resume or bool(legs))
             if response is None:
@@ -1073,7 +1137,7 @@ class GoogleGenAIAPI(ModelAPI):
                     f"{self.service_model_name()}"
                 )
             legs.append(response)
-            chain.add(response)
+            chain.add(response, delivered=leg.delivered)
             if not resume:
                 _continuation_token(response, parameters)
                 return legs
@@ -1219,7 +1283,7 @@ class GoogleGenAIAPI(ModelAPI):
         # predeployment/codename models are treated as the current frontier;
         # restricted to the dev endpoint (vertex custom endpoints/deployments
         # have arbitrary names that say nothing about the model behind them).
-        # Mirrors OpenAI's is_latest_model() / Anthropic's is_claude_latest().
+        # Mirrors OpenAI's is_latest_model() and Anthropic's unlisted releases.
         if self.is_vertex():
             return False
         return gemini_is_latest(self.model_family())
@@ -1280,8 +1344,8 @@ class GoogleGenAIAPI(ModelAPI):
             if ex.code == 503 and "RESOURCE_EXHAUSTED" in status.upper():
                 return RetryDecision.rate_limit(retry_after=retry_after)
             return RetryDecision.transient(retry_after=retry_after)
-        # genai's _async_request_once retries these exactly once inline;
-        # without this branch a second failure terminates the sample.
+        # connection errors on genai's aiohttp transport; its own retry of
+        # them is off (see _http_options), so they are retried here
         if isinstance(
             ex,
             (
@@ -3204,7 +3268,7 @@ def _merge_continuation_legs(
                 }
             )
         shifted_legs.append(leg)
-        text_length += len(_output_text(leg))
+        text_length += len(_output_text(leg).encode("utf-8"))
 
     merged = merge_continuation_responses(shifted_legs)
     if not merged.candidates:

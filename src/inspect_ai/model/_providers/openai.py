@@ -12,16 +12,16 @@ from openai import (
     DefaultAsyncHttpxClient,
     NotGiven,
     RateLimitError,
-    omit,
 )
 from openai._types import NOT_GIVEN
 from openai.types.chat import ChatCompletion
-from openai.types.responses import Response
+from openai.types.responses import Response, ResponseCompactionItem
 from openai.types.shared_params.reasoning import Reasoning
 from typing_extensions import override
 
 from inspect_ai._util.http_defaults_httpx2 import default_client_kwargs
 from inspect_ai._util.logger import warn_once
+from inspect_ai.log._samples import set_active_model_event_call
 from inspect_ai.model._generate_config import has_image_output, normalized_batch_config
 from inspect_ai.model._providers.openai_completions import (
     generate_completions,
@@ -33,19 +33,24 @@ from inspect_ai.tool import ToolChoice, ToolInfo
 
 from .._chat_message import ChatMessage
 from .._generate_config import GenerateConfig
-from .._model import ModelAPI, RetryDecision
-from .._model_call import ModelCall
+from .._model import CompactionResponseUnusable, ModelAPI, RetryDecision
+from .._model_call import ModelCall, as_error_response
 from .._model_output import ModelOutput, ModelUsage, ServedModelUsage
 from .._openai import (
-    always_reasons_model,
-    is_gpt_5_model,
-    is_gpt_5_plus_model,
     is_latest_model,
-    is_o_series_model,
     openai_classify_retry,
+    openai_media_filter,
     openai_should_retry,
     reasons_by_default_model,
-    supports_native_max_reasoning_effort,
+)
+from .._openai_models import (
+    TopEffort,
+    always_reasons_model,
+    cap_reasoning_effort,
+    is_gpt_5_model,
+    is_gpt_5_plus_model,
+    is_o_series_model,
+    top_reasoning_effort_model,
 )
 from .._openai_responses import (
     chat_messages_from_compact_response,
@@ -509,10 +514,13 @@ class OpenAIAPI(ModelAPI):
         name = self.model_family()
         return self.is_gpt_5() and "-pro" in name
 
-    def supports_max_reasoning_effort(self) -> bool:
-        return supports_native_max_reasoning_effort(self.model_family()) or (
-            self.is_latest()
-        )
+    def top_reasoning_effort(self) -> TopEffort:
+        if self.is_latest():
+            return "max"
+        top = top_reasoning_effort_model(self.model_family())
+        # an Azure deployment name need not say which model it serves, so
+        # nothing is lowered below `xhigh` there
+        return "xhigh" if top == "high" and self.is_azure() else top
 
     def reasons_by_default(self) -> bool:
         # strict version check, no codename fold-in: whether a codename reasons
@@ -737,7 +745,7 @@ class OpenAIAPI(ModelAPI):
         """Model name used for looking up model input tokens (context window)."""
         # codename/predeployment models alias to the current frontier so the
         # context window / token accounting match (bump when a newer frontier
-        # ships). Mirrors Anthropic's is_claude_latest() aliasing.
+        # ships). The Anthropic provider does the same for an unlisted release.
         if self.is_latest():
             return FRONTIER_MODELS["openai"]
         return super().input_tokens_name()
@@ -851,6 +859,11 @@ class OpenAIAPI(ModelAPI):
                     )
 
     @override
+    def _native_compaction_available(self) -> bool:
+        # compact() refuses a model off the Responses API before any request
+        return self.responses_api
+
+    @override
     async def compact(
         self,
         input: list[ChatMessage],
@@ -870,6 +883,8 @@ class OpenAIAPI(ModelAPI):
         Raises:
             NotImplementedError: If the model is not using the Responses API or
                 the native compaction endpoint is unavailable.
+            CompactionResponseUnusable: If the response has no compaction item
+                (a `ValueError`).
         """
         if not self.responses_api:
             raise NotImplementedError(
@@ -882,27 +897,47 @@ class OpenAIAPI(ModelAPI):
         )
 
         # Call compact endpoint (note: compact() doesn't accept reasoning params)
-        try:
-            response = await self.client.responses.compact(
+        with self._http_hooks.request() as request_id:
+            request: dict[str, Any] = dict(
                 model=self.api_model_name(),
                 input=input_params,
-                instructions=instructions if instructions is not None else omit,
+                extra_headers={HttpxHooks.REQUEST_ID_HEADER: request_id},
             )
-        except APIStatusError as ex:
-            # 404 means the endpoint has no route. 405 can mean the real
-            # GET /responses/{response_id} route matched "compact" when the
-            # POST /responses/compact route is unavailable.
-            if ex.status_code not in (404, 405):
-                raise
-            raise NotImplementedError(
-                f"Native compaction endpoint not available for {self.service_model_name()}"
-            ) from None
+            if instructions is not None:
+                request["instructions"] = instructions
+            model_call = set_active_model_event_call(request, openai_media_filter)
+            try:
+                response = await self.client.responses.compact(**request)
+            except APIStatusError as ex:
+                model_call.set_error(
+                    as_error_response(ex.body),
+                    self._http_hooks.end_request(request_id),
+                )
+                # 404 means the endpoint has no route. 405 can mean the real
+                # GET /responses/{response_id} route matched "compact" when the
+                # POST /responses/compact route is unavailable.
+                if ex.status_code not in (404, 405):
+                    raise
+                raise NotImplementedError(
+                    f"Native compaction endpoint not available for {self.service_model_name()}"
+                ) from None
+            model_call.set_response(
+                response.model_dump(warnings=False),
+                self._http_hooks.end_request(request_id),
+            )
+
+        usage = model_usage_from_compact_response(response)
+        if not any(
+            isinstance(item, ResponseCompactionItem) for item in response.output
+        ):
+            raise CompactionResponseUnusable(
+                "No ResponseCompactionItem found in CompactedResponse output", usage
+            )
 
         # Extract compaction item and create ChatMessage with ContentData
         compacted_messages = chat_messages_from_compact_response(
             response, model=self.service_model_name()
         )
-        usage = model_usage_from_compact_response(response)
 
         return compacted_messages, usage
 
@@ -915,13 +950,8 @@ class OpenAIAPI(ModelAPI):
 
         reasoning: Reasoning = {}
         if config.reasoning_effort is not None:
-            effort = (
-                "xhigh"
-                if (
-                    config.reasoning_effort == "max"
-                    and not self.supports_max_reasoning_effort()
-                )
-                else config.reasoning_effort
+            effort = cap_reasoning_effort(
+                config.reasoning_effort, self.top_reasoning_effort()
             )
             reasoning["effort"] = effort  # type: ignore
         if config.reasoning_mode is not None:

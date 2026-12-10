@@ -940,7 +940,10 @@ class _BindingsSandbox(SandboxEnvironment):
             _manager.set(_SharedManager())
         _running.set([])
         _run_id.set(config.name)
-        if config.fail:
+        if config.fail or (
+            config.name.endswith("FailsOnce")
+            and len(_calls("task_init", config.name)) == 1
+        ):
             raise RuntimeError(f"task_init failed for {config.name}")
         if config.name in _bindings_events:
             # a test waiting for this setup to return
@@ -1117,6 +1120,39 @@ async def test_setup_bindings_failed_task_init(tmp_path: Path) -> None:
     assert [c["config"] for c in _calls("task_cleanup")] == ["A"]
     # setup binds nothing in the caller's context
     assert _run_id.get(None) is None
+
+
+async def test_failed_added_setup_is_not_set_up_again(tmp_path: Path) -> None:
+    """A config that failed for an added sample fails a later seed without a second task_init."""
+    _bindings_calls.clear()
+    added = TaskSandboxEnvironment(_bindings_spec("FailsOnce"), str(tmp_path), ())
+    seed = TaskSandboxEnvironment(_bindings_spec("SeedFailsOnce"), str(tmp_path), ())
+    manager = SandboxManager(EvalConfig(), cleanup=True, launch_dir=str(tmp_path))
+    manager.open()
+    try:
+        # an added sample's failure is kept for the run
+        await manager._start_sandboxenvs({added}, isolate_failures=True)
+        failed = manager._failed[added]
+        # a later task's seed gets that error, not a second task_init
+        with pytest.raises(RuntimeError, match="task_init failed for FailsOnce") as ex:
+            await manager._start_sandboxenvs({added})
+        assert "Sandbox setup failed" in str(ex.value)
+        assert ex.value.__cause__ is failed
+        # and so does a later addition
+        await manager._start_sandboxenvs({added}, isolate_failures=True)
+        assert added not in manager._started
+        assert manager._failed[added] is failed
+
+        # a seed's own failure is not kept: a task retry sets it up again
+        with pytest.raises(RuntimeError, match="task_init failed for SeedFailsOnce"):
+            await manager._start_sandboxenvs({seed})
+        await manager._start_sandboxenvs({seed})
+        assert seed in manager._started
+    finally:
+        await manager.shutdown()
+
+    assert len(_calls("task_init", "FailsOnce")) == 1
+    assert len(_calls("task_init", "SeedFailsOnce")) == 2
 
 
 @skip_if_trio

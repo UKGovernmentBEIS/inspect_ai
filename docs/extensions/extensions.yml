@@ -117,9 +117,9 @@
   author: "[Ivan Skachek](https://github.com/IvanSFlowGit)"
   categories: ["Analysis"]
 
-- name: "[Hermes Rubric](https://github.com/hermes-labs-ai/hermes-rubric/blob/v1.2.1/docs/ADAPTERS.md#inspect-ai-scorer)"
+- name: "[Hermes Rubric](https://github.com/hermes-labs-ai/hermes-rubric/blob/v1.2.3/docs/ADAPTERS.md#inspect-ai-scorer)"
   description: |
-    Rubric-based scorer that preserves assessment details in Inspect score metadata and can report assessment failures as unscored.
+    Rescore eval logs against a rubric without rerunning the evaluated agent. Keeps citations and coverage in score metadata and can report grader failures as unscored.
   author: "[Hermes Labs](https://hermes-labs.ai)"
   categories: ["Analysis"]
 
@@ -334,3 +334,32 @@
     Pairwise ranking scorer (`supposing/pairwise_rank`): places each sample's output among its reference answers by comparing them two at a time against a rubric with an LLM judge, and reports the output's place with a range. The judge can be the model bound to the `grader` role.
   author: "[Supposing](https://github.com/simulplatform-ai)"
   categories: ["Analysis"]
+
+- name: "[YORIAI](https://github.com/ogasurfproject-jpg/yoriai/blob/main/integrations/README.md#inspect-ai)"
+  description: |
+    How many independent judgements does a grader panel hold? Reads an Inspect log (`yoriai measure LOG.json --from inspect`), takes each grader of a `model_graded_qa` panel and each other scorer as a voter, and reports effective voters (1 when all always agree, N only when their vote vectors are orthogonal) against a baseline that keeps each question's mix of answers. Agreement is not correctness: with gold it also reports each grader's accuracy, the majority's, and how often all graders were wrong together.
+  author: "[Yakumo Co., Ltd.](https://yoriai-ai.com)"
+  categories: ["Analysis"]
+
+- name: "[UncensoredLabs Model API](https://github.com/xenxenxen00/inspect-uncensoredlabs)"
+  description: |
+    Model API provider (`uncensoredlabs/<model>`) for UncensoredLabs' OpenAI-compatible catalog of abliterated and standard open-weight models, with `reasoning_effort` normalization and native `max` effort support.
+  author: "[UncensoredLabs](https://uncensoredlabs.dev)"
+  
+- name: "[PACE (pace-eval)](https://github.com/mahmoudsajjadi/pace)"
+  description: |
+    Parity-Aware Compute Evaluation for comparing multi-agent LLM solvers against compute-matched single-agent baselines. Reads Inspect logs (`pace import-logs --format inspect`), classifies the baseline rung (Categories A to D), audits a resource vector with six dimensions, computes token-equated independent sample pool sizes (`pace pool-size`), and exports a seven-field PACE Evaluation Card (`pace card --latex`).
+  author: "[Seyed Mahmoud Sajjadi Mohammadabadi](https://github.com/mahmoudsajjadi)"
+  categories: ["Analysis"]
+
+- name: "[benchmark-disclosure](https://github.com/Krishnachaitanyakc/benchmark-disclosure#quick-start)"
+  description: |
+    Checks which items of Epoch AI's Benchmark Reviews rubric a set of Inspect logs can answer. `benchmark-disclosure report` reads `.eval` and `.json` logs plus an optional manifest of benchmark facts and marks each item found, incomplete or not found, with the log location of the evidence. An opt-in hook (`BENCHMARK_DISCLOSURE=1`) writes a report next to each local log. It reports evidence, not a verdict.
+  author: "[Krishna Balusu](https://github.com/Krishnachaitanyakc)"
+  categories: ["Analysis"]
+  
+- name: "[belay](https://github.com/Allexsen/belay/blob/main/python/README.md#using-belay-with-inspect)"
+  description: |
+    Checks that an agent left protected files alone (tests, graders, configs). A setup solver records the sandbox before the agent runs, and a scorer reports which protected files were modified, created or deleted by the end. No judge model.
+  author: "[Aleksi Svanidze](https://github.com/Allexsen)"
+  categories: ["Tooling"]

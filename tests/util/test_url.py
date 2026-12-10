@@ -1,6 +1,10 @@
 import pytest
 
-from inspect_ai._util.url import data_uri_mime_type, data_uri_to_base64, is_data_uri
+from inspect_ai._util.url import (
+    data_uri_mime_type,
+    data_uri_to_base64,
+    is_data_uri,
+)
 
 
 @pytest.mark.parametrize(

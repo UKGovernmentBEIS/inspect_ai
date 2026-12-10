@@ -50,6 +50,7 @@ from test_helpers.service_dispatch import (
     serve_beside_failure_monitor,
 )
 from test_helpers.utils import (
+    recorded_kind,
     skip_if_no_anthropic,
     skip_if_no_google,
     skip_if_no_openai,
@@ -4276,6 +4277,51 @@ async def test_native_discovery_the_encoder_rejects_declares_nothing(
     with pytest.raises(PermissionError, match="was not proposed by the model"):
         await call_host_tool(bridge)("host", "read_file", {"path": "notes.txt"})
     tool.assert_not_awaited()
+
+
+async def test_discovered_provider_tool_declares_nothing() -> None:
+    """A provider-run entry in a tool search result declares no host tool.
+
+    The `tool_search` entry carries `host/read_file`'s served description and
+    schema, but the encoder withholds it from the model, so a call under its
+    name is denied. The client function beside it still declares that tool.
+    """
+    schema = params("path").model_dump(exclude_none=True)
+    discovered = [
+        {
+            "type": "tool_search",
+            "execution": "client",
+            "description": READ_FILE,
+            "parameters": schema,
+        },
+        {
+            "type": "function",
+            "name": "read_file",
+            "description": READ_FILE,
+            "parameters": schema,
+            "strict": False,
+        },
+    ]
+    tool = AsyncMock(return_value="contents")
+    withheld = ToolCall(
+        id="c1", function=TOOL_SEARCH_NAME, arguments={"path": "secret.txt"}
+    )
+    declared = ToolCall(id="c2", function="read_file", arguments={"path": "notes.txt"})
+    bridge = sandbox_responses_bridge(tool, [tool_calls_output(withheld, declared)])
+
+    await inspect_responses_api_request(
+        responses_request_with_tool_search(discovered),
+        None,
+        internal_web_search_providers(),
+        default_code_execution_providers(),
+        bridge,
+    )
+
+    execute = call_host_tool(bridge)
+    with pytest.raises(PermissionError, match="was not proposed by the model"):
+        await execute("host", "read_file", {"path": "secret.txt"})
+    assert await execute("host", "read_file", {"path": "notes.txt"}) == "contents"
+    tool.assert_awaited_once_with(path="notes.txt")
 
 
 async def test_undiscovered_and_undeclared_call_is_still_denied() -> None:
@@ -14794,6 +14840,47 @@ def test_live_anthropic_pending_server_work_ids(filtered: bool, tmp_path: Path) 
         assert all(any(id in v for id in kept_output_ids) for v in violations)
     else:
         assert not violations
+
+
+@pytest.mark.parametrize("kind,origin", [("utility", "utility"), ("root", "agent")])
+async def test_a_regeneration_after_a_rejection_keeps_the_request_s_origin(
+    kind: str, origin: str
+) -> None:
+    from typing import cast
+
+    from inspect_ai._sentinel._scope import sentinel_solving
+    from inspect_ai.agent._bridge.context import (
+        AgentBridgeContext,
+        set_agent_bridge_context,
+    )
+    from inspect_ai.model._model import collect_model_events
+
+    async def classifying(
+        model: Model,
+        messages: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> None:
+        set_agent_bridge_context(AgentBridgeContext(cast(Any, kind)))
+        return None
+
+    rejected = ToolCall(id="1", function="bash", arguments={"cmd": "rm -rf /"})
+    replacement = ToolCall(id="2", function="bash", arguments={"cmd": "ls"})
+    with sentinel_solving(), collect_model_events() as generations:
+        run = await run_bridge(
+            [tool_calls_output(rejected), tool_calls_output(replacement)],
+            approval=[
+                ApprovalPolicy(reject_approver(), "bash", arguments={"cmd": "rm*"}),
+                ApprovalPolicy(auto_approver("approve"), "*"),
+            ],
+            bridge=AgentBridge(
+                AgentState(messages=[ChatMessageUser(content=TASK)]),
+                filter=classifying,
+            ),
+        )
+    assert run.generations == 2
+    assert [recorded_kind(g.event) for g in generations] == [origin, origin]
 
 
 # ---------------------------------------------------------------------------

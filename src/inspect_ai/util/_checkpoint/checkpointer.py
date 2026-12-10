@@ -71,9 +71,11 @@ class Checkpointer(Protocol):
         - ``"initial"`` — fresh start; perform one-time setup.
         - ``"resume"`` — prior agent loop crashed; framework state has
           been rehydrated, agent continues from where it left off.
-        - ``"resume_for_scoring"`` — prior agent loop finished cleanly
-          but scoring crashed; agent should restore tracked state and
-          return immediately so scoring can re-run.
+        - ``"resume_for_scoring"`` — agent should restore tracked state
+          and return immediately so the sample can be scored. Either the
+          prior agent loop finished cleanly but scoring crashed, or the
+          restored usage already exceeds a limit (the sample then ends on
+          that limit).
         """
         ...
 

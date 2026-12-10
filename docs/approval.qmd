@@ -15,6 +15,8 @@ Custom approvers are very flexible, and can implement a wide variety of decision
 
 Approvers can be specified at either the eval level or at the task level. The examples below will demonstrate eval-level approvers, see the [Task Approvers](#task-approvers) section for details on task-level approvers.
 
+See [Sentinels](sentinel.qmd#approval-and-review) for how approvers are ordered with a sentinel.
+
 ## Human Approver
 
 The simplest approval policy is interactive human approval of all tool calls. You can enable this policy by using the `--approval human` CLI option (or the `approval = "human"`) argument to `eval()`:
@@ -67,7 +69,7 @@ approvers:
     tools: "*"
 ```
 
-An argument glob must match the whole value: `key` matches only `key`, while `*_click` matches `left_click`, `right_click` and the other click actions. A string is matched as is; any other value is matched as its JSON (e.g. `true` or `10`). That JSON has a space after each comma and colon, keeps object keys in the order the model sent them, and does not escape Unicode characters. `10` and `10.0` differ. For example, `'{"force": true}'` matches the object `{"force": true}`. In a glob `[` starts a character set, so write `[[]` to match a literal `[`. Every listed argument must be present and match, and the call may have other arguments. Globs must be strings, so quote boolean or numeric values in config files, for example `arguments: {timeout: "10", sudo: "true"}`.
+An argument glob must match the whole value: `key` matches only `key`, while `*_click` matches `left_click`, `right_click` and the other click actions. A string is matched as is; any other value is matched as the JSON of the value after it is converted to the tool parameter's type. That JSON has a space after each comma and colon and does not escape Unicode characters. `10` and `10.0` differ, so a `10` the model sends matches `"10.0"` for a `float` parameter and `"10"` for an `int` parameter. Object keys follow the parameter's declaration order: a Pydantic model shows every field in field order, defaults included, so `'{"force": true, "dry_run": false}'` does not match `{"dry_run": false, "force": true}`, while a `dict` parameter keeps the order the model sent, so `'{"force": true}'` matches `{"force": true}`. In a glob `[` starts a character set, so write `[[]` to match a literal `[`. Every listed argument must be present and match, and the call may have other arguments. Globs must be strings, so quote boolean or numeric values in config files, for example `arguments: {timeout: "10", sudo: "true"}`.
 
 Argument globs are case-sensitive. Function names are case-sensitive too, except on Windows, where they ignore case (but not in the legacy form below).
 
@@ -122,7 +124,7 @@ from inspect_ai import Task, task
 from inspect_ai.scorer import match
 from inspect_ai.solver import generate, use_tools
 from inspect_ai.tool import bash, python
-from inspect_ai.approval import human_approver
+from inspect_ai.approval import ApprovalPolicy, human_approver
 
 @task
 def linux_task():
@@ -134,7 +136,7 @@ def linux_task():
         ],
         scorer=match(),
         sandbox=("docker", "compose.yaml"),
-        approval=human_approver()
+        approval=[ApprovalPolicy(human_approver(), "*")]
     )
 ```
 

@@ -1,8 +1,11 @@
 import csv as csv_module
+import functools
+import http.server
 import inspect
 import json as json_module
 import os
 import random
+import threading
 from pathlib import Path
 from typing import Any, Callable, Type, TypeVar
 from unittest.mock import Mock
@@ -24,6 +27,7 @@ from inspect_ai.dataset import (
     file_dataset,
     json_dataset,
 )
+from inspect_ai.dataset._sources.util import default_dataset_name
 from inspect_ai.dataset._util import read_choices
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.util import (
@@ -659,7 +663,10 @@ def test_dataset_empty_string_files_not_resolved(tmp_path: Path) -> None:
         )
         + "\n"
     )
-    sample = json_dataset(dataset_file.as_posix())[0]
+    sample = json_dataset(
+        dataset_file.as_posix(),
+        FieldSpec(sandbox="sandbox", files="files", setup="setup"),
+    )[0]
     assert sample.files == {"submission/report.md": ""}
     assert sample.setup == ""
     assert sample.sandbox is not None and sample.sandbox.config == ""
@@ -700,7 +707,9 @@ def test_dataset_nan_target_treated_as_missing() -> None:
 def test_dataset_nan_fields_treated_as_missing() -> None:
     from inspect_ai.dataset._util import record_to_sample_fn
 
-    rec2sample = record_to_sample_fn(FieldSpec())
+    rec2sample = record_to_sample_fn(
+        FieldSpec(sandbox="sandbox", files="files", setup="setup")
+    )
 
     # NaN input should raise ValueError("No input in dataset")
     with pytest.raises(ValueError, match="No input in dataset"):
@@ -1392,7 +1401,9 @@ def test_csv_well_formed_blank_row_is_still_skipped(tmp_path: Path) -> None:
     assert [sample.input for sample in dataset] == ["2+2", "3+3"]
 
 
-sample_field_spec = FieldSpec(input="input", target="label", metadata=["extra"])
+sample_field_spec = FieldSpec(
+    input="input", target="label", metadata=["extra"], sandbox="sandbox"
+)
 
 
 def data_to_sample(data: dict) -> Sample:
@@ -1759,3 +1770,44 @@ def test_csv_dataset_rejects_duplicate_column_names(tmp_path: Path) -> None:
     assert len(ds) == 1
     assert ds[0].input == "Question"
     assert ds[0].target == "correct"
+
+
+@pytest.mark.parametrize(
+    ("file", "name"),
+    [
+        ("data/d.jsonl", "d"),
+        ("https://h.example/data/d.jsonl", "d"),
+        # an HTTP URL's query and fragment are not part of its filename
+        ("https://h.example/data/d.jsonl?token=a.b.c&v=1.0", "d"),
+        ("HTTPS://h.example/data/d.csv#key=a.b", "d"),
+        # with no filename, the host names it
+        ("http://localhost:8123", "localhost:8123"),
+        ("https://api.example.com/", "api.example.com"),
+        ("http://user:pass@localhost:8123/?token=a.b", "localhost:8123"),
+        # elsewhere `?` and `#` are ordinary characters
+        ("s3://bucket/data/d#1?.jsonl", "d#1?"),
+        ("/data/d#1?.csv", "d#1?"),
+    ],
+)
+def test_default_dataset_name(file: str, name: str) -> None:
+    assert default_dataset_name(file) == name
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+def test_json_dataset_name_from_an_http_url_omits_its_query(tmp_path: Path) -> None:
+    (tmp_path / "d.jsonl").write_text('{"input": "hi", "target": "there"}\n')
+    handler = functools.partial(_QuietHandler, directory=str(tmp_path))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            dataset = json_dataset(
+                f"http://127.0.0.1:{server.server_port}/d.jsonl?token=a.b.c&v=1.0"
+            )
+        finally:
+            server.shutdown()
+    assert dataset.name == "d"
+    assert len(dataset) == 1
