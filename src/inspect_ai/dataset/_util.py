@@ -96,8 +96,8 @@ def record_to_sample_fn(
             ):
                 warned_target = True
                 logger.warning(
-                    f"Dataset records have no '{sample_fields.target}' field to read "
-                    "the target from, so their samples have a blank target."
+                    f"A dataset record has no '{sample_fields.target}' field to read the "
+                    "target from, so its sample has a blank target."
                 )
 
         def record_to_sample(record: DatasetRecord) -> Sample:
