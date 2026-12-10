@@ -485,16 +485,16 @@ async def copy_sample_member(
     copy = _SampleCopy(zf, name, member)
     chunks: AsyncGenerator[bytes, None] | None = None
     try:
-        raw = await member.reader.open_member_raw(member.entry)
-        chunks = raw.__aiter__()
-        async for chunk in chunks:
-            await run_owned(functools.partial(copy.write, chunk))
+        # the context closes the member's input, which a loop left early does not
+        async with await member.reader.open_member_raw(member.entry) as raw:
+            chunks = raw.__aiter__()
+            async for chunk in chunks:
+                await run_owned(functools.partial(copy.write, chunk))
         parsed = await run_owned(copy.finish)
     finally:
         with anyio.CancelScope(shield=True):
             try:
                 if chunks is not None:
-                    # closes the member's input, which a loop left early does not
                     await chunks.aclose()
             finally:
                 if not copy.closed:
