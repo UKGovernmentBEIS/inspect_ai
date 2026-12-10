@@ -1640,6 +1640,11 @@ def _bedrock_validation_error(message: str) -> dict[str, Any]:
         ),
         (
             "bedrock-converse",
+            "bedrock-converse/model_length.recorded.non_streamed.json",
+            True,
+        ),
+        (
+            "bedrock-converse",
             "bedrock-converse/bad_request.validation.both.json",
             False,
         ),

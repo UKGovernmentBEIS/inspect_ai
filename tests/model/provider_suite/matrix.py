@@ -75,10 +75,8 @@ MISSING: list[Missing] = [
     # google-genai: a mid-stream error and a safety block
     *_missing("google", "mid_stream_error", "streamed"),
     *_missing("google", "content_filter", "streamed", "non_streamed"),
-    # bedrock-converse: a safety block, and a model_length rejection Inspect
-    # classifies (Nova's "Input Tokens Exceeded" is raised as an error today)
+    # bedrock-converse: a safety block
     *_missing("bedrock", "content_filter", "streamed", "non_streamed"),
-    *_missing("bedrock", "model_length", "non_streamed"),
     # xai-grpc: a mid-stream error and a streamed safety block
     *_missing("grok", "mid_stream_error", "streamed"),
     *_missing("grok", "content_filter", "streamed"),
