@@ -784,7 +784,8 @@ another error (decision: Ransom, 2026-11-16).
 - **Error text.** A refused generation request's reply is the provider-error
   payload (`provider_error_payload()` in `agent/_bridge/_errors.py`): a
   status and the limit error's message, for a combined error the primary
-  limit's, which by default names its type and budget but not its usage. A
+  limit's; the built-in token, cost and turn checks put the current usage
+  and the budget in that message. There are no structured limit fields. A
   host-tool request gets the mapped `ToolError` text for the primary limit.
 - **Spend.** The unpriced-model check runs on the model a bridged request
   resolves to, whatever name the CLI sent. Suspension is set by host code,
