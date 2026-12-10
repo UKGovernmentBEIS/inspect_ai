@@ -862,6 +862,44 @@ def test_bedrock_internal_failure_classifies_as_transient() -> None:
     assert decision.kind == "transient"
 
 
+@pytest.mark.parametrize(
+    ("cause", "retry"),
+    [
+        ("transfer_encoding", True),
+        ("content_length", True),
+        ("other", False),
+        (None, False),
+    ],
+)
+def test_bedrock_client_payload_error_retries_only_a_cut_off_body(
+    cause: str | None, retry: bool
+) -> None:
+    """A body cut off mid-stream is transient; other payload errors are not."""
+    import aiohttp
+    from aiohttp import http_exceptions
+
+    from inspect_ai.model._providers.bedrock import BedrockAPI
+
+    causes: dict[str, BaseException] = {
+        "transfer_encoding": http_exceptions.TransferEncodingError(
+            message="Not enough data to satisfy transfer length header."
+        ),
+        "content_length": http_exceptions.ContentLengthError(
+            message="Not enough data to satisfy content length header."
+        ),
+        "other": ValueError("Error -3 while decompressing data"),
+    }
+    api = BedrockAPI.__new__(BedrockAPI)
+    ex = aiohttp.ClientPayloadError("Response payload is not completed")
+    if cause is not None:
+        ex.__cause__ = causes[cause]
+    decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is retry
+    if retry:
+        assert decision.kind == "transient"
+
+
 def test_bedrock_unknown_code_does_not_retry() -> None:
     from botocore.exceptions import ClientError
 

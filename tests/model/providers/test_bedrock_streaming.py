@@ -25,6 +25,7 @@ from inspect_ai.model import (
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._providers.bedrock import (
     BedrockAPI,
+    BedrockStreamIncompleteError,
     ConverseResponse,
     bedrock_error_code,
     converse_response_from_stream,
@@ -411,14 +412,24 @@ def test_bedrock_error_code_normalises_case() -> None:
     assert api.is_auth_failure(client_error("ExpiredTokenException")) is True
 
 
-async def test_bedrock_stream_without_stop_reason_raises() -> None:
+def _assert_transient(ex: Exception) -> None:
+    decision = _make_api().should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is True
+    assert decision.kind == "transient"
+
+
+async def test_bedrock_stream_without_stop_reason_retries() -> None:
     events: list[dict[str, Any]] = [{"messageStart": {"role": "assistant"}}]
-    with pytest.raises(RuntimeError, match="without delivering a stop reason"):
+    with pytest.raises(
+        BedrockStreamIncompleteError, match="without delivering a stop reason"
+    ) as excinfo:
         await converse_response_from_stream(_events(events))
+    _assert_transient(excinfo.value)
 
 
-async def test_bedrock_stream_without_usage_raises() -> None:
-    """A stream missing its trailing metadata event fails loudly.
+async def test_bedrock_stream_without_usage_retries() -> None:
+    """A stream missing its trailing metadata event is retried.
 
     Fabricating zero usage would silently under-count tokens.
     """
@@ -427,8 +438,11 @@ async def test_bedrock_stream_without_usage_raises() -> None:
         {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}},
         {"messageStop": {"stopReason": "end_turn"}},
     ]
-    with pytest.raises(RuntimeError, match="without delivering usage"):
+    with pytest.raises(
+        BedrockStreamIncompleteError, match="without delivering usage"
+    ) as excinfo:
         await converse_response_from_stream(_events(events))
+    _assert_transient(excinfo.value)
 
 
 @pytest.mark.anyio

@@ -563,6 +563,7 @@ class BedrockAPI(ModelAPI):
     def should_retry(self, ex: Exception) -> bool | RetryDecision:
         from botocore.exceptions import ClientError
 
+        from .util.aiohttp_retry import is_truncated_payload
         from .util.botocore_retry import BOTOCORE_TRANSPORT_ERRORS
 
         if isinstance(ex, ClientError):
@@ -573,6 +574,12 @@ class BedrockAPI(ModelAPI):
             if error_code in self._BEDROCK_TRANSIENT_CODES:
                 return RetryDecision.transient()
         elif isinstance(ex, BOTOCORE_TRANSPORT_ERRORS):
+            return RetryDecision.transient()
+        # aiobotocore reads a stream's body through aiohttp, which raises a cut
+        # off body as ClientPayloadError rather than a botocore error
+        elif is_truncated_payload(ex):
+            return RetryDecision.transient()
+        elif isinstance(ex, BedrockStreamIncompleteError):
             return RetryDecision.transient()
         return RetryDecision.no()
 
@@ -1193,6 +1200,16 @@ class _StreamProgress:
         return converted
 
 
+class BedrockStreamIncompleteError(RuntimeError):
+    """A ConverseStream ended before its stop reason or its usage arrived.
+
+    Every well-formed stream ends with a `messageStop` event and then a
+    `metadata` event carrying usage, so a stream missing either was cut off.
+    Retried as transient by `BedrockAPI.should_retry`. Subclass of
+    `RuntimeError` so existing `except RuntimeError` handling still applies.
+    """
+
+
 class _StreamContentBlock:
     """Accumulated state for one streamed content block."""
 
@@ -1330,12 +1347,16 @@ async def converse_response_from_stream(
             )
 
     if stop_reason is None:
-        raise RuntimeError("Streaming response ended without delivering a stop reason.")
+        raise BedrockStreamIncompleteError(
+            "Streaming response ended without delivering a stop reason."
+        )
     usage = progress.usage
     if usage is None:
         # the metadata event trails messageStop on every well-formed stream;
         # fabricating zero usage here would silently under-count tokens
-        raise RuntimeError("Streaming response ended without delivering usage.")
+        raise BedrockStreamIncompleteError(
+            "Streaming response ended without delivering usage."
+        )
 
     content: list[ConverseMessageContent] = []
     for index in sorted(blocks):
