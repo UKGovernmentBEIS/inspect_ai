@@ -133,13 +133,27 @@ def is_gap_failure(gap: Gap, ex: BaseException) -> bool:
         return False
     if not isinstance(ex, gap.raises) or isinstance(ex, PlayerError):
         return False
-    tb = ex.__traceback__
-    if tb is None:
+    module = _raising_module(ex)
+    if module is None:
         return False
-    while tb.tb_next is not None:
-        tb = tb.tb_next
-    module = str(tb.tb_frame.f_globals.get("__name__", ""))
     return module == gap.origin or module.startswith(gap.origin + ".")
+
+
+def _raising_module(ex: BaseException) -> str | None:
+    """The module of the innermost traceback frame outside asyncio.
+
+    An exception set on asyncio's pure-Python Future (installed by
+    `nest_asyncio` on Python 3.11) is re-raised from asyncio's own frames, so
+    the code that awaited the future is the one that raised it.
+    """
+    module = None
+    tb = ex.__traceback__
+    while tb is not None:
+        name = str(tb.tb_frame.f_globals.get("__name__", ""))
+        if module is None or not (name == "asyncio" or name.startswith("asyncio.")):
+            module = name
+        tb = tb.tb_next
+    return module
 
 
 def named_check(test: SuiteTest, check: GapCheck, passed: bool, message: str) -> None:
