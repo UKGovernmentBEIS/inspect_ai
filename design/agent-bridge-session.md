@@ -316,19 +316,12 @@ async with agent_bridge_session(approval=policies) as session:
     state = session.state
 ```
 
-Entering the session requires a running eval sample inside its limit
-scopes, where solvers and agents run: the sample is active
-(`sample_active()`) and each of the six limit kinds has an active node,
-which the sample runner opens for every sample whatever its limit values.
-Otherwise entry raises `RuntimeError` saying `agent_bridge_session()` must
-be entered while the sample's solvers run, not during sample
-initialization, scoring or end-of-sample hooks. That refuses process or
-listener startup, where no sample is active, and the parts of a sample
-that run outside its limit scopes: initialization (`on_sample_init`
-hooks), scoring (scorers run after the solver's limit scopes close, under
-a scoring time limit alone) and the end-of-sample hooks. These refusals
-belong to the public session only; `sandbox_agent_bridge()` keeps its
-entry contexts (see [Ownership](#ownership)). Under the
+Entering the session requires an active eval sample: outside one
+(`sample_active()` returns `None`), entry raises `RuntimeError` saying
+`agent_bridge_session()` must be entered inside a sample, so a transport
+cannot open a session at process or listener startup. Any phase of a
+running sample is allowed, as for `sandbox_agent_bridge()`: solvers,
+sample initialization hooks, scoring and end-of-sample hooks. Under the
 tamper-evident store entry raises the store's `PrerequisiteError` (see
 [Compatibility and migration](#compatibility-and-migration)).
 
@@ -368,9 +361,10 @@ A handler raises only:
 
 - `RuntimeError` for misuse, before doing any work: a handler awaited after
   the session closed, on an event loop other than the one the session was
-  entered on (another thread's, say), or with active limits other than
-  those active when the session was entered, which also refuses a call
-  from another sample or from outside any sample (see [Limits](#limits)).
+  entered on (another thread's, say), from a task whose active sample is
+  not the one the session was entered in (another sample's, or none), or
+  with active limits other than those active when the session was
+  entered (see [Limits](#limits)). Each of these has its own message.
 - Cancellation, when the caller's scope is cancelled.
 
 So a transport needs no knowledge of Inspect's exception types: it relays
@@ -381,8 +375,7 @@ every response and lets the two raises propagate.
 A handler runs in the task that awaits it. It must be awaited while the
 session is open, on the session's event loop, in the sample the session
 was entered in; a call that breaks this is refused with a `RuntimeError`
-naming the rule (the sample rule is enforced by the limit comparison in
-[Limits](#limits)). A transport that serves several samples from one
+naming the rule. A transport that serves several samples from one
 listener routes each request to a task in the right sample.
 
 The transport owns the tasks that await handlers. It cancels and joins all
@@ -491,20 +484,18 @@ into the session.
 
 That rule only reaches owners whose scopes are still open when the block
 exits, so a handler runs only under the limit owners the session was
-entered under. At entry, which requires a running sample inside its
-limit scopes (see [Public API](#public-api)), the session records the innermost active limit of each
-kind (token, cost, message, turn, time, working); a handler
-call whose innermost active limit of any kind is not the recorded one
-raises `RuntimeError` before doing any work. Its message names both
-causes: limits for a bridged agent are set around the session, and the
-call must come from a task in the session's sample. This holds whatever
+entered under. At entry the session records the innermost active limit
+of each kind (token, cost, message, turn, time, working), none for a kind
+with no active limit (as during scoring, where only a scoring time limit
+is active); a handler call whose innermost active limit of any kind is
+not the recorded one raises `RuntimeError` before doing any work, saying
+that limits for a bridged agent are set around the session. This holds whatever
 task or listener the call comes through: a limit scope the transport
 opened around the call is refused, and so is a call from a task started
 before the session (say, a listener's) that lacks the session's limits,
-which would not apply to it. Every sample opens its own node of all six
-kinds, whatever its limit values, so a call from another sample, or from
-outside any sample, fails the same comparison; no separate sample check
-is needed. A transport that wants per-request limits applies them as
+which would not apply to it. A call from another sample, or from outside
+any sample, is refused by the separate sample check (see
+[Raised to the transport](#raised-to-the-transport)). A transport that wants per-request limits applies them as
 its own checks before calling the handler. A limit entered inside the
 session and closed before the call is not detected, and needs not be: it
 was never active around the call, so nothing can keep it. Mechanism: each
@@ -583,10 +574,12 @@ sandbox transport in `ai/agent/_bridge/sandbox/`: tool injection,
 the tamper-evident store check for bridged tools, bridged tools
 (`list_tools`, `call_tool`, `mcp_server_configs`), which the session holds
 privately for it. The sandbox transport enters the session through its
-private path, which skips the public session's entry refusals (the
-sample and limit-scope requirement and the store refusal), so
-`sandbox_agent_bridge()` keeps working wherever it does today, under the
-store and during scoring included. Its `SandboxAgentBridge` keeps every public
+private path, which skips the public session's store refusal, so
+`sandbox_agent_bridge()` keeps working under the store as today. The
+private path has none of the public handlers' per-call checks, so it
+does not need their sample-at-entry requirement either, and
+`sandbox_agent_bridge()` can still be entered with no active sample, as
+its tests that fake the sandbox do today. Its `SandboxAgentBridge` keeps every public
 attribute (`state`, `port`, `mcp_server_configs`, `bridged_tools`), and the
 service keeps the RPC result format the shipped proxy reads
 (`PROVIDER_ERROR_KEY` payloads, RPC errors for tool failures): the sandbox
@@ -605,11 +598,10 @@ attributes and the proxy's wire format stay.
   uses the same monitor, which must let a termination replace an earlier
   requested failure (`request_fail` keeps the first error today).
 - Error bodies: three small functions mirrored from the proxy.
-- Misuse checks: compare the running event loop and the innermost limit
-  of each kind with those recorded at entry, and a closed flag, all from
-  existing state.
-- Entry refusals: a `sample_active()` check and a non-empty node for each
-  limit kind, and for the tamper-evident
+- Misuse checks: compare the running event loop, `sample_active()` and
+  the innermost limit of each kind with those recorded at entry, and a
+  closed flag, all from existing state.
+- Entry refusals: a `sample_active()` check, and for the tamper-evident
   store one `check_supported` call at session entry, with
   a requirement of its own that names `agent_bridge_session()` in the
   refusal, as the existing ones name `agent_bridge()` and
