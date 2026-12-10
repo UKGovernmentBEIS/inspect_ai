@@ -286,6 +286,25 @@ async def test_latest_skips_a_torn_newest_checkpoint(tmp_path: Path) -> None:
     ]
 
 
+async def test_a_destination_that_is_another_path_to_the_source_dir_is_refused(
+    tmp_path: Path,
+) -> None:
+    source_dir = _build_source(tmp_path)
+    before = _files(source_dir)
+    alias = tmp_path / "alias.checkpoints"
+    alias.symlink_to(source_dir.parent, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="the source's own checkpoints dir"):
+        await seed_from_source(
+            source=_src(tmp_path, checkpoint_id=3),
+            destination_eval_dir=str(alias),
+            epochs=[1],
+            log_location=str(tmp_path / "new.eval"),
+        )
+
+    assert _files(source_dir) == before
+
+
 async def test_a_stale_destination_dir_holds_only_the_seeded_copy(
     tmp_path: Path,
 ) -> None:

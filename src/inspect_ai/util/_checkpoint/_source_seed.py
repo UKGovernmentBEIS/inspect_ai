@@ -21,9 +21,11 @@ covers.
 
 from __future__ import annotations
 
+import os
 from functools import partial
 from logging import getLogger
 from typing import Sequence
+from urllib.parse import urlparse
 
 import anyio
 
@@ -98,7 +100,7 @@ async def seed_from_source(
     """
     source_eval_dir = local_path(eval_checkpoints_dir(source.log, None))
     destination_eval_dir = local_path(destination_eval_dir)
-    if destination_eval_dir == source_eval_dir:
+    if _real_dir(destination_eval_dir) == _real_dir(source_eval_dir):
         raise ValueError(
             "checkpoint source: the destination is the source's own checkpoints "
             f"dir {source_eval_dir}"
@@ -174,6 +176,11 @@ async def seed_from_source(
                     log_location, source.sample_id, epochs[0]
                 )
     return checkpoint_id
+
+
+def _real_dir(path: str) -> str:
+    """``path`` with its symlinks resolved when it is local, else unchanged."""
+    return path if urlparse(path).scheme else os.path.realpath(path)
 
 
 def _left_by_a_killed_checkpoint(rel: str) -> bool:
