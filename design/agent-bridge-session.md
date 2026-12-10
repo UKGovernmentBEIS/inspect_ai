@@ -16,7 +16,10 @@ likes, passes them to the session, and relays the answers.
 The session keeps every restriction and guarantee the sandbox bridge has
 today: the same withheld capabilities, model selection, header filtering
 and media rules, the sample's approvers, limits and transcript, response
-filters, and an approver's `terminate` still ends the sample. That holds
+filters, and an approver's `terminate` still ends the sample. (Limits meter
+the generations that return: a transport that cancels a handler during a
+generation leaves that work unmetered; see [Cancellation](#cancellation).)
+That holds
 for any transport that keeps the one duty the session gives it, cancelling
 and joining its handler tasks before the session closes, and for code
 around the session that lets the error it raises propagate. Handlers never
@@ -107,8 +110,9 @@ The architecture, components and lifecycle are described in
 [agent-bridge-trust-model.md](agent-bridge-trust-model.md#components) and
 [its Lifecycle section](agent-bridge-trust-model.md#lifecycle). The
 diagram shows how the pieces are put together today and which task each
-runs in. The model processing is reachable only through the file queue,
-and the supervision runs only inside `sandbox_agent_bridge()`:
+runs in. The model processing is reachable through private functions or
+the file queue, and the supervision runs only inside
+`sandbox_agent_bridge()`:
 
 ```mermaid
 flowchart TB
@@ -137,6 +141,7 @@ flowchart TB
     REQ -.->|"termination, raised out of the service task"| BODY
     MONF -.->|"cancel the block"| BODY
     MONP -.->|"watches"| PROXY
+    MONP -.->|"proxy exits with a failure or before listening: raises, cancels the block"| BODY
     BODY -.->|"unwinds into"| EXIT
 ```
 
@@ -488,45 +493,58 @@ entry state, as for any other code that task runs.
 
 ### Ownership
 
-The diagram shows the same view with the session. A session is entered
-once per bridged agent; a custom transport is opened inside its block
-and calls its four public handlers, and `sandbox_agent_bridge()` is the session plus the
-sandbox transport, which reaches the same processing through the
-session's private path (bridged tools included). Handlers run in the
-transport's tasks; the transport owns those tasks and cancels and joins
-them before the session closes.
+The diagram shows the same view with the session, for two bridged
+agents: one served by a custom transport through the public handlers,
+and one served by `sandbox_agent_bridge()`, which is its own session,
+entered through the private path, plus the sandbox transport. Each
+session has its own bridge state, failure monitor and exit; the
+processing code is shared, not a runtime instance. Handlers run in the
+transport's tasks; each transport owns its tasks and they end before its
+session closes. The sandbox transport keeps today's termination route:
+its dispatcher answers with a `Terminating` reply and then raises.
 
 ```mermaid
 flowchart TB
-    subgraph session["agent_bridge_session() block"]
-        BODY["agent's task: the block body<br/>under untracked_sandbox_execs()"]
+    subgraph s1["agent_bridge_session() block, custom transport"]
+        BODY1["agent's task: the block body<br/>under untracked_sandbox_execs()"]
         HANDLERS["handlers: chat_completions, responses,<br/>anthropic_messages, google_generate_content<br/>misuse checks, returns AgentBridgeResponse"]
-        CORE["bridge processing<br/>routing, header and media rules, translation,<br/>filters, approval, limits, recording"]
-        MONF["failure monitor task<br/>(session task group)"]
-        EXIT["session exit: termination, then<br/>requested failure or kept limits"]
+        CORE1["bridge processing, this session's state<br/>routing, header and media rules, translation,<br/>filters, approval, limits, recording"]
+        MONF1["failure monitor task<br/>(session task group)"]
+        EXIT1["session exit: termination, then<br/>requested failure or kept limits"]
         subgraph custom["custom transport, opened inside the block"]
             RECV["receiver: request format, authentication,<br/>size, rate, timeouts, SSE"]
             TTG["transport task group: one task per request,<br/>awaits a handler; cancelled and joined<br/>before the session closes"]
         end
     end
-    subgraph sbt["sandbox_agent_bridge(): its own session, entered privately, plus the sandbox transport"]
-        SSVC["sandbox_service task and per-request tasks"]
-        SMON["proxy injection, _monitor_proxy,<br/>identity-scope wait"]
-        STOOLS["bridged tools: list_tools, call_tool"]
+    subgraph s2["sandbox_agent_bridge() block: its own session, entered privately"]
+        BODY2["agent's task: the block body<br/>under untracked_sandbox_execs()"]
+        CORE2["bridge processing, this session's state<br/>(same code as above)"]
+        MONF2["failure monitor task<br/>(session task group)"]
+        EXIT2["session exit: termination, then<br/>requested failure or kept limits"]
+        subgraph sbt["sandbox transport"]
+            SSVC["sandbox_service dispatcher task<br/>and per-request tasks"]
+            SMON["proxy injection, _monitor_proxy,<br/>identity-scope wait"]
+            STOOLS["bridged tools: list_tools, call_tool"]
+        end
     end
     CLIENT["client of the custom transport<br/>(agent in a sandbox, or elsewhere)"]
     SPROXY["model proxy and file queue<br/>in the sandbox, unchanged"]
     CLIENT --> RECV
+    BODY1 -->|"opens"| RECV
     RECV --> TTG
     TTG -->|"await handler"| HANDLERS
-    HANDLERS --> CORE
-    BODY -->|"opens"| RECV
-    CORE -.->|"requested failure, termination"| MONF
-    MONF -.->|"cancel the block"| BODY
-    BODY -.->|"unwinds into"| EXIT
+    HANDLERS --> CORE1
+    CORE1 -.->|"requested failure, termination"| MONF1
+    MONF1 -.->|"cancel the block"| BODY1
+    BODY1 -.->|"unwinds into"| EXIT1
     SPROXY --> SSVC
-    SSVC -->|"private path, same processing"| CORE
+    SSVC -->|"private path"| CORE2
     SSVC --> STOOLS
+    CORE2 -.->|"requested failure"| MONF2
+    MONF2 -.->|"cancel the block"| BODY2
+    SSVC -.->|"termination, raised after the Terminating reply"| BODY2
+    SMON -.->|"proxy exits with a failure or before listening"| BODY2
+    BODY2 -.->|"unwinds into"| EXIT2
 ```
 
 | Work | Owner |
