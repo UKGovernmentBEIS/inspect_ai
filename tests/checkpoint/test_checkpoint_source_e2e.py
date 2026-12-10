@@ -707,7 +707,9 @@ def test_sourced_sandbox_cannot_recover_the_sources_later_data(tmp_path: Path) -
 
     The probe does what an agent that read the password from a restic
     process's environment can: ``restic recover`` on the repo the sandbox
-    holds, then restores every snapshot. The source's storage keeps it all.
+    holds, then restores every snapshot. It prints the first turn's file
+    from what it restored, so a probe that restored nothing fails the test.
+    The source's storage keeps it all.
     """
     restic = f"{_SANDBOX_RESTIC_DIR}/restic"
     with checkpoint_docker_projects(tmp_path):
@@ -724,8 +726,9 @@ def test_sourced_sandbox_cannot_recover_the_sources_later_data(tmp_path: Path) -
             f"{restic} -r /tmp/repo recover >/dev/null 2>&1; "
             f"for s in $({restic} -r /tmp/repo list snapshots); do "
             f"{restic} -r /tmp/repo restore $s --target /tmp/rec/$s >/dev/null 2>&1; "
+            f"done; echo restored:$(cat /tmp/rec/*/root/f1); "
             # a pattern that is not the text, so the command never shows it
-            f"done; grep -rh '{LATER[:-1]}[{LATER[-1]}]' /tmp/rec; echo probed"
+            f"grep -rh '{LATER[:-1]}[{LATER[-1]}]' /tmp/rec; echo probed"
         )
 
         branch = eval(
@@ -745,7 +748,9 @@ def test_sourced_sandbox_cannot_recover_the_sources_later_data(tmp_path: Path) -
     assert branch.samples is not None and len(branch.samples) == 2
     for sample in branch.samples:
         result = _first_tool_result(sample)
-        assert isinstance(result, str) and "one" in result and "probed" in result
+        assert isinstance(result, str) and "probed" in result
+        # the sandbox holds the first turn's file, and so does a snapshot
+        assert {"one", "restored:one"} <= set(result.splitlines()), result
         assert LATER not in result
         # what a retry or resume of the branch would copy
         sample_dir = Path(_sample_dir(branch, sample.epoch))
