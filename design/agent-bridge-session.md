@@ -320,8 +320,12 @@ Entering the session requires an active eval sample: outside one
 (`sample_active()` returns `None`), entry raises `RuntimeError` saying
 `agent_bridge_session()` must be entered inside a sample, so a transport
 cannot open a session at process or listener startup. Any phase of a
-running sample is allowed, as for `sandbox_agent_bridge()`: solvers,
-sample initialization hooks, scoring and end-of-sample hooks. Under the
+running sample is allowed: solvers, sample initialization hooks, scoring
+and end-of-sample hooks. What a transport itself needs is its own
+prerequisite: one that uses the sample's sandbox, as
+`sandbox_agent_bridge()` does, cannot run during initialization, which
+comes before the sandboxes are created, and in end-of-sample hooks only
+while the sandboxes have not yet been cleaned up. Under the
 tamper-evident store entry raises the store's `PrerequisiteError` (see
 [Compatibility and migration](#compatibility-and-migration)).
 
@@ -574,12 +578,10 @@ sandbox transport in `ai/agent/_bridge/sandbox/`: tool injection,
 the tamper-evident store check for bridged tools, bridged tools
 (`list_tools`, `call_tool`, `mcp_server_configs`), which the session holds
 privately for it. The sandbox transport enters the session through its
-private path, which skips the public session's store refusal, so
-`sandbox_agent_bridge()` keeps working under the store as today. The
-private path has none of the public handlers' per-call checks, so it
-does not need their sample-at-entry requirement either, and
-`sandbox_agent_bridge()` can still be entered with no active sample, as
-its tests that fake the sandbox do today. Its `SandboxAgentBridge` keeps every public
+private path, which skips only the public session's store refusal, so
+`sandbox_agent_bridge()` keeps working under the store as today. It
+shares the requirement of an active sample at entry (see
+[Compatibility and migration](#compatibility-and-migration)). Its `SandboxAgentBridge` keeps every public
 attribute (`state`, `port`, `mcp_server_configs`, `bridged_tools`), and the
 service keeps the RPC result format the shipped proxy reads
 (`PROVIDER_ERROR_KEY` payloads, RPC errors for tool failures): the sandbox
@@ -684,7 +686,12 @@ No migration required.
 - `sandbox_agent_bridge()`: same signature, yields the same
   `SandboxAgentBridge` with the same attributes; same requests served,
   replies, errors, events, limits and sample-ending behaviour. The proxy and
-  its RPC format do not change.
+  its RPC format do not change. It now requires an active sample at
+  entry, as the session does (decision: Ransom, 2026-12-10). In an eval
+  it always has one, since it needs the sample's sandbox; only code that
+  enters it outside a sample with a faked sandbox, as some of its unit
+  tests do, sees the new `RuntimeError`, and those tests adapt their
+  setup.
 - New public names in `inspect_ai.agent`: `agent_bridge_session`,
   `AgentBridgeSession`, `AgentBridgeResponse`. Additive.
 - `agent_bridge()` (in-process) is unchanged.
@@ -784,7 +791,8 @@ same Docker coverage. No new job or secret.
    `sandbox/service.py`, `sandbox/types.py`, `sandbox/host_tool.py` as
    needed, `.github/workflows/build.yml`.
 2. **Public handlers and responses.** Add `AgentBridgeSession`,
-   `AgentBridgeResponse`, the misuse checks, the refusal under a
+   `AgentBridgeResponse`, the misuse checks, the active-sample entry
+   requirement (shared with `sandbox_agent_bridge()`), the refusal under a
    tamper-evident store, header mapping normalization, the termination
    route through the failure monitor, and the per-API error bodies
    (`ai/agent/_bridge/_errors.py`), and export the three names from
