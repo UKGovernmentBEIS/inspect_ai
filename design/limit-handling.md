@@ -88,7 +88,8 @@ The aim is a small set of rules a consumer can rely on.
    continuation requests within an attempt (Anthropic's pause-turn chain,
    Google's continuation and malformed-function-call retry loops) belong
    to that admitted attempt: they are not checked one by one, and their
-   usage is checked when it returns.
+   usage is checked when it returns. A native cache hit is served before
+   the pre-dispatch check ("Recording and checking").
 3. **One check.** The check walks the token, cost and turn trees root to
    leaf, skipping suspended kinds, and raises every node that has been
    reached, as one error. After a call it uses `>`, so an outer node the
@@ -536,8 +537,16 @@ Tests: `tests/checkpoint/test_sample_runtime.py`.
   `apply_limits()` catches it there as its own. In a combined error it
   comes after every limit with an entry number.
 - **Working.** No entry number; records the scope marker. The sample's
-  working limit is enforced by the monitor's cancellation. Nested working
-  limits are not polled; they are checked only at a checkpoint restore.
+  working limit is enforced by the monitor's cancellation. A scoped
+  `working_limit()` inside a sample's solvers is checked by the same monitor
+  and, like a time limit, cancels its block and raises its
+  `LimitExceededError` where it was entered, so the scope that entered it
+  (an `apply_limits()` or `run()` scope, a tool call) owns it. Outside a
+  sample (a standalone `run()`, a script) it enforces wall-clock time
+  directly. Where it may be entered within a sample, and where it is not
+  enforced, are in `working_limit()` and `monitor_working_limit()` in
+  `util/_limit.py`, `tests/util/test_limit_working.py` and Working Limit
+  under [Scoped Limits](../docs/setting-limits.qmd#scoped-limits).
 - **Message.** Ordered by entry number like token, cost and turn limits,
   with its own check, and out of the owners' exit checks.
 
@@ -577,9 +586,14 @@ inspect_swarm does for each member.
    exit check ("Recovery boundaries"). For a bridged agent the error arrives
    when its CLI exits.
 2. **A reached limit stays reached under its current budget.** Within the
-   attempt, every later model attempt under the node, including the
-   runtime's own model calls, native compaction and bridged requests, is refused with
-   its error or one holding it and every other node since reached.
+   attempt, every later model attempt under the node that would call a
+   provider, including the runtime's own model calls, native compaction and
+   bridged requests, is refused with its error or one holding it and every
+   other node since reached. A native cache hit is not refused before it is
+   served: it records a turn and no usage, so it raises an exceeded token or
+   cost limit and a turn limit it takes past its budget, but passes a token
+   or cost limit at exactly its budget. The bridge's admission check refuses
+   at the budget whatever the request would be served from.
    Suspended approval, review and sentinel calls are not refused. Raising or
    removing the budget (a `limit` setter, a live override) lets dispatch
    through again, except at a sandbox bridge that has already kept the
@@ -592,9 +606,10 @@ inspect_swarm does for each member.
 3. **The runtime may hold the error.** It can catch it, stop its agents,
    write its ledger and re-raise it, bare or in a group whose first leaf is
    a limit error; the runner records the combined error's primary fields
-   as the sample's limit. During the stop no unsuspended dispatch can
-   succeed under the reached limit, so the runtime's final step must make
-   none.
+   as the sample's limit. During the stop no unsuspended provider call can
+   succeed under the reached limit (only a cache hit under a token or cost
+   limit at exactly its budget is served), so the runtime's final step must
+   make none.
 4. **Losing it is not silent.** When the solvers return normally, the
    sample's exit check records the sample limits exceeded at exit, after
    background cleanup, covering a runtime or a cancelled bridged agent that
@@ -818,8 +833,6 @@ another error (decision: Ransom, 2026-11-16).
 - `SampleLimitEvent` is emitted by every token, cost, turn and message node
   that raises, scoped or not, so the viewer shows an agent's limit as a
   sample limit. inspect_swarm subclasses nodes to avoid it.
-- Nested `working_limit()` scopes are not polled; only a checkpoint restore
-  checks them.
 - Ranking limits against non-limit errors in groups differs by site (tools
   rank unexpected errors first, the runner takes the first leaf).
 - A public extension point for custom limit nodes (owner, message, no
