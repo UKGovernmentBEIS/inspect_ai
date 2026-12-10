@@ -871,9 +871,11 @@ async def test_cancelled_parse_does_not_leak_descriptors(
     """Cancelling a parse mid-read must still release the member's descriptor.
 
     ijson reads through an adapter, so a cancellation can land with a read in
-    flight. That leaves the member generator suspended with a send pending, and
-    a generator in that state cannot be closed — so cleanup living in the
-    generator body never runs and __aexit__ has to own it.
+    flight. ijson's C parser does not pass the cancellation on: the read stays
+    suspended until the parser is freed, and is then closed, where nothing may
+    await — so the iteration cannot close its stream there and __aexit__ has
+    to own it. Before Python 3.13 that close does not reach an async generator
+    at all, so the iteration must not be one.
 
     Both cancellation shapes matter. A bare task.cancel() delivers once, so
     cleanup awaits normally; an enclosing cancel scope stays cancelled, and an
@@ -916,3 +918,27 @@ async def test_cancelled_parse_does_not_leak_descriptors(
     assert landed >= 10, f"only {landed}/40 cancellations landed mid-parse"
     after = psutil.Process().num_fds()
     assert after <= before, f"leaked {after - before} descriptors over 40 cancellations"
+
+
+async def test_member_iteration_refuses_a_concurrent_read(
+    test_zip_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with AsyncFilesystem() as fs:
+        opening = anyio.Event()
+
+        async def never_opens(*args: object) -> None:
+            opening.set()
+            await anyio.sleep_forever()
+
+        reader = AsyncZipReader(fs, str(test_zip_file))
+        async with await reader.open_member("test.json") as member:
+            monkeypatch.setattr(fs, "read_file_bytes", never_opens)
+            chunks = aiter(member)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(chunks.__anext__)
+                await opening.wait()
+                # an error, as from a generator, not a member that ends early
+                with pytest.raises(RuntimeError, match="already running"):
+                    with anyio.fail_after(5):
+                        await anext(chunks)
+                tg.cancel_scope.cancel()
