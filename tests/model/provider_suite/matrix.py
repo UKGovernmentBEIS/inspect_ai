@@ -8,17 +8,11 @@ this.
 
 from __future__ import annotations
 
-from aiohttp import ClientPayloadError
-
 from .fixtures import Mode
 from .scenarios import DoesNotApply, Gap, Missing
 
 TRACKING = "https://github.com/meridianlabs-ai/inspect_ai/issues/580"
 """The issue tracking the first wave's missing fixtures."""
-
-BEDROCK_STREAM_RETRY = "https://github.com/meridianlabs-ai/inspect_ai/issues/664"
-"""The bug: Inspect does not retry a cut-off Bedrock stream or one with no stop
-reason."""
 
 
 def _missing(adapter: str, scenario: str, *modes: Mode) -> list[Missing]:
@@ -37,28 +31,6 @@ GAPS: list[Gap] = [
             ("connection_dropped", f"ok.recorded.{mode}"),
         ]
     ],
-    # Inspect does not retry a Bedrock stream that is cut off or that ends
-    # before its stop reason
-    Gap(
-        "bedrock",
-        "connection_dropped",
-        "streamed",
-        "ok.recorded.streamed",
-        "inspect",
-        BEDROCK_STREAM_RETRY,
-        raises=ClientPayloadError,
-        origin="aiohttp",
-    ),
-    Gap(
-        "bedrock",
-        "empty_stream",
-        "streamed",
-        "ok.recorded.streamed",
-        "inspect",
-        BEDROCK_STREAM_RETRY,
-        raises=RuntimeError,
-        origin="inspect_ai.model._providers.bedrock",
-    ),
 ]
 
 # These cells wait on an incident or a documented error shape.
