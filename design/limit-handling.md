@@ -123,8 +123,8 @@ The aim is a small set of rules a consumer can rely on.
    cost data of its own is refused before dispatch.
 
 Rules 3 and 7 make node state the record of limits. A swallowed token, cost
-or turn limit error costs time, not budget: the next call under the limit is
-refused before dispatch, and if no limit error reaches the limit's owner,
+or turn limit error costs time, not budget: the next call under the limit
+that would reach a provider is refused before dispatch, and if no limit error reaches the limit's owner,
 that owner's exit check finds it if it is exceeded. The cases where neither
 happens are listed once, under "Recovery boundaries". Inspect's own error
 paths (rules 4, 6 and 8) are shaped so that the right owner hears of every
@@ -304,7 +304,7 @@ conversation is the sample's.
 
 **Why message limits count as a tool's own.** Token, cost and turn usage
 only grows, so a tool error that hid a foreign one would only delay it to
-the next call. A message limit measures one conversation's length and
+the next provider call. A message limit measures one conversation's length and
 accumulates nothing: reaching it inside an `as_tool()` agent means that
 sub-conversation got too long, not that the sample is out of budget.
 
@@ -363,8 +363,8 @@ Ransom, 2026-11-19).
 exit check (decision: Ransom, 2026-11-17). Their author may catch the
 block's error inside it on purpose, which an exit check would raise again,
 and inspect_swarm enters its member nodes this way and handles their errors
-itself. While the block is open its reached limit refuses every call under
-it. An author who needs the outcome either way reads the node after the
+itself. While the block is open its reached limit refuses every provider
+call under it. An author who needs the outcome either way reads the node after the
 block (`limit.usage` against `limit.limit`) or uses `apply_limits()`.
 
 **A resume for scoring** restores a spent budget on purpose and runs no
@@ -523,7 +523,9 @@ A spent time or working budget is reported this way too, not by
 cancellation. The restore checks token, cost, turn, working and time in that
 order, and the first kind that fails raises alone: the one exception to
 combined checking. A restored token, cost or turn limit at exactly its
-budget refuses the next call. The message limit is not checked at restore;
+budget refuses the next call that would reach a provider; at a token or
+cost budget a native cache hit still goes through, while a turn limit
+counts it. The message limit is not checked at restore;
 a restored conversation longer than it raises when the agent assigns it to
 its state. A resume for scoring restores reported usage and checks nothing.
 
@@ -641,14 +643,19 @@ the runtime, or the runner, receives both.
 
 Within an attempt, a token, cost or turn limit error that a handler swallowed
 (such as MCP sampling, which returns it to the MCP server as a sampling
-error) comes back at the next call under the limit, refused before dispatch, or, if
-the limit is exceeded, at its owner's normal exit. It can still be lost in
-these cases, each with spend still bounded by the reached limit refusing
-later calls under it:
+error) comes back at the next call under the limit that would reach a
+provider, refused before dispatch, or, if the limit is exceeded, at its
+owner's normal exit. Native cache hits return before the pre-dispatch check
+and add no token or cost usage, so they do not bring back a swallowed token
+or cost refusal; a turn limit still counts them, and the bridge's admission
+check still refuses at the budget. A limit can still be lost in these
+cases, each with spend still bounded by the reached limit refusing later
+provider calls under it:
 
 - **A limit at exactly its budget** whose refusal was swallowed, with no
-  later call: exit checks raise only exceeded limits. That is mainly a
-  swallowed turn refusal (decision: Ransom, 2026-11-19: "if someone
+  later call that would reach a provider (for a token or cost limit, only
+  cache hits after it): exit checks raise only exceeded limits. That is
+  mainly a swallowed turn refusal (decision: Ransom, 2026-11-19: "if someone
   swallows a turn refusal I'm not too worried that it is unrecorded").
 - **A plain `with` block**, which has no exit check (for example ReAct's
   forced-compaction fallback consuming the block's limit before the agent
@@ -847,8 +854,9 @@ another error (decision: Ransom, 2026-11-16).
   `CompactionAuto`'s native-to-summary fallback (`model/_compaction/auto.py`),
   hooks run through `_call_hook_safely()` (`hooks/_hooks.py`), MCP sampling
   (`sampling_fn()` in `tool/_mcp/sampling.py`, which returns any error to the
-  MCP server as `ErrorData`), and `tg_collect()`'s first-error reduction. A limit error swallowed there
-  surfaces at the next call under the limit or at the owner's exit check,
-  except under "Recovery boundaries"; an unpriced-model refusal swallowed
-  there is refused again at the next call to that model.
+  MCP server as `ErrorData`), and `tg_collect()`'s first-error reduction.
+  A limit error swallowed there surfaces at the next provider call under the
+  limit or at the owner's exit check, except under "Recovery boundaries";
+  an unpriced-model refusal swallowed there is refused again at the next
+  uncached call to that model.
 - Routing `background()` work to the `run()` or runtime that started it.
