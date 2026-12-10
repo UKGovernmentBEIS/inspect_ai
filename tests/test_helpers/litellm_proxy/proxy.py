@@ -1,9 +1,10 @@
 """Run a LiteLLM proxy in Docker for tests, optionally capturing upstream traffic.
 
 The proxy runs from a locally available image (it is never pulled), so tests
-work offline once the image is present:
+work offline once the image is present. `compose.yaml` in this directory pins
+the images:
 
-    docker pull ghcr.io/berriai/litellm:main-latest
+    docker compose -f tests/test_helpers/litellm_proxy/compose.yaml pull
 
 Set `LITELLM_PROXY_IMAGE` to use a different image or tag.
 
@@ -45,9 +46,14 @@ import yaml
 
 F = TypeVar("F", bound=Callable[..., Any])
 
-LITELLM_PROXY_IMAGE = os.environ.get(
-    "LITELLM_PROXY_IMAGE", "ghcr.io/berriai/litellm:main-latest"
-)
+PINNED_IMAGES: dict[str, str] = {
+    name: service["image"]
+    for name, service in yaml.safe_load(
+        (Path(__file__).parent / "compose.yaml").read_text()
+    )["services"].items()
+}
+
+LITELLM_PROXY_IMAGE = os.environ.get("LITELLM_PROXY_IMAGE", PINNED_IMAGES["litellm"])
 
 # The proxy refuses to start with a weak master key.
 MASTER_KEY = "sk-inspect-litellm-test-6f3a9c2e8b1d4705a"
@@ -141,16 +147,40 @@ def litellm_proxy_image_available() -> bool:
     return result.returncode == 0
 
 
-def skip_if_no_litellm_proxy(func: F) -> F:
-    return pytest.mark.slow(
-        pytest.mark.skipif(
-            not litellm_proxy_image_available(),
-            reason=f"Requires Docker and the {LITELLM_PROXY_IMAGE} image available locally.",
-        )(func)
+_TIME_THE_TEST_ALONE = pytest.mark.timeout(func_only=True)
+"""Keeps fixture setup out of a proxy test's `--timeout`.
+
+A test waits there for a machine slot for as long as other test processes hold
+them all, which under xdist is as long as those processes' proxy tests take.
+The Docker commands a fixture runs have their own deadline (see `_docker`).
+"""
+
+
+def _docker(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run a Docker command, giving it 2 minutes.
+
+    `--timeout` does not cover a proxy test's fixtures, and a command that
+    hung there would keep the process's machine slot.
+    """
+    return subprocess.run(
+        ["docker", *args], capture_output=True, text=True, check=check, timeout=120
     )
 
 
-POSTGRES_IMAGE = os.environ.get("LITELLM_PROXY_POSTGRES_IMAGE", "postgres:16")
+def skip_if_no_litellm_proxy(func: F) -> F:
+    return pytest.mark.slow(
+        _TIME_THE_TEST_ALONE(
+            pytest.mark.skipif(
+                not litellm_proxy_image_available(),
+                reason=f"Requires Docker and the {LITELLM_PROXY_IMAGE} image available locally.",
+            )(func)
+        )
+    )
+
+
+POSTGRES_IMAGE = os.environ.get(
+    "LITELLM_PROXY_POSTGRES_IMAGE", PINNED_IMAGES["postgres"]
+)
 """Database image for `run_litellm_proxy(database=True)` (virtual keys)."""
 
 
@@ -171,11 +201,13 @@ def postgres_image_available() -> bool:
 
 def skip_if_no_litellm_proxy_database(func: F) -> F:
     return pytest.mark.slow(
-        pytest.mark.skipif(
-            not postgres_image_available(),
-            reason=f"Requires Docker and the {LITELLM_PROXY_IMAGE} and "
-            f"{POSTGRES_IMAGE} images available locally.",
-        )(func)
+        _TIME_THE_TEST_ALONE(
+            pytest.mark.skipif(
+                not postgres_image_available(),
+                reason=f"Requires Docker and the {LITELLM_PROXY_IMAGE} and "
+                f"{POSTGRES_IMAGE} images available locally.",
+            )(func)
+        )
     )
 
 
@@ -240,12 +272,7 @@ def owner_label() -> str:
 @functools.cache
 def proxy_slots() -> int:
     """How many test processes may run proxies at once: one per 15 GiB of the Docker host's memory."""
-    memory = subprocess.run(
-        ["docker", "info", "--format", "{{.MemTotal}}"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
+    memory = _docker("info", "--format", "{{.MemTotal}}", check=True).stdout
     return max(1, int(memory) // (15 * 2**30))
 
 
@@ -359,7 +386,7 @@ def run_litellm_proxy(
                 base_url=f"{base_url}/v1", api_key=MASTER_KEY, capture_dir=capture_dir
             )
         finally:
-            subprocess.run(["docker", "rm", "-f", "-v", container], capture_output=True)
+            _docker("rm", "-f", "-v", container)
 
 
 class _Database(NamedTuple):
@@ -370,41 +397,27 @@ class _Database(NamedTuple):
 @contextmanager
 def _postgres(timeout: float = 60) -> Iterator[_Database]:
     name = f"inspect-litellm-db-{uuid.uuid4().hex[:8]}"
-    subprocess.run(
-        ["docker", "network", "create", "--label", owner_label(), name],
-        capture_output=True,
-        check=True,
-    )
+    _docker("network", "create", "--label", owner_label(), name, check=True)
     try:
-        subprocess.run(
-            [
-                "docker",
-                "run",
-                "-d",
-                "--pull=never",
-                "--label",
-                owner_label(),
-                "--name",
-                name,
-                "--network",
-                name,
-                "-e",
-                "POSTGRES_PASSWORD=litellm",
-                "-e",
-                "POSTGRES_DB=litellm",
-                POSTGRES_IMAGE,
-            ],
-            capture_output=True,
+        _docker(
+            "run",
+            "-d",
+            "--pull=never",
+            "--label",
+            owner_label(),
+            "--name",
+            name,
+            "--network",
+            name,
+            "-e",
+            "POSTGRES_PASSWORD=litellm",
+            "-e",
+            "POSTGRES_DB=litellm",
+            POSTGRES_IMAGE,
             check=True,
         )
         deadline = time.monotonic() + timeout
-        while (
-            subprocess.run(
-                ["docker", "exec", name, "pg_isready", "-U", "postgres"],
-                capture_output=True,
-            ).returncode
-            != 0
-        ):
+        while _docker("exec", name, "pg_isready", "-U", "postgres").returncode != 0:
             if time.monotonic() > deadline:
                 raise TimeoutError(f"Postgres did not start within {timeout:g}s")
             time.sleep(0.5)
@@ -412,8 +425,8 @@ def _postgres(timeout: float = 60) -> Iterator[_Database]:
             network=name, url=f"postgresql://postgres:litellm@{name}:5432/litellm"
         )
     finally:
-        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True)
-        subprocess.run(["docker", "network", "rm", name], capture_output=True)
+        _docker("rm", "-f", "-v", name)
+        _docker("network", "rm", name)
 
 
 def _with_master_key(config: dict[str, Any]) -> dict[str, Any]:
@@ -436,7 +449,6 @@ def _start_proxy(
     database: "_Database | None" = None,
 ) -> str:
     args = [
-        "docker",
         "run",
         "-d",
         "--pull=never",
@@ -463,20 +475,12 @@ def _start_proxy(
         "--port",
         "4000",
     ]
-    result = subprocess.run(args, capture_output=True, text=True, check=True)
-    return result.stdout.strip()
+    return _docker(*args, check=True).stdout.strip()
 
 
 def _wait_for_proxy(container: str, timeout: float = 120) -> str:
     port = (
-        subprocess.run(
-            ["docker", "port", container, "4000/tcp"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        .stdout.split(":")[-1]
-        .strip()
+        _docker("port", container, "4000/tcp", check=True).stdout.split(":")[-1].strip()
     )
     base_url = f"http://127.0.0.1:{port}"
     deadline = time.monotonic() + timeout
@@ -487,7 +491,7 @@ def _wait_for_proxy(container: str, timeout: float = 120) -> str:
         except httpx.TransportError:
             pass
         time.sleep(1)
-    logs = subprocess.run(["docker", "logs", container], capture_output=True, text=True)
+    logs = _docker("logs", container)
     raise RuntimeError(
         f"LiteLLM proxy did not become healthy within {timeout}s:\n"
         f"{logs.stdout}{logs.stderr}"

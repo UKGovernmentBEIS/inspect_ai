@@ -5850,6 +5850,8 @@ def message_stop_reason(message: Message) -> tuple[StopReason, bool]:
             return message.stop_reason, False
         case "refusal":
             return "content_filter", False
+        case "model_context_window_exceeded":
+            return "model_length", False
         case _:
             return "unknown", message.stop_reason == "pause_turn"
 

@@ -556,6 +556,8 @@ For inline YAML/JSON examples and role-resolution details, see [Model Roles](mod
 
 The `--run-config` option specifies a single YAML or JSON file that captures a full eval configuration (task, model, model roles, generation parameters, solver, and eval settings) in one place. CLI flags still override values from the file.
 
+`-S` merges solver arguments by key with those in the file, as `-T` and `-M` do for task and model arguments, unless `--solver` replaces the solver and its arguments. When the file sets both `epochs` and `epochs_reducer`, `--epochs` alone changes the epoch count and keeps the file's reducer.
+
 ``` bash
 inspect eval --run-config run.yaml
 ```
@@ -769,7 +771,7 @@ A dataset's `eval.yaml` file defines a list of tasks. Here are the fields that c
 - `field_spec.target` can be:
     - A literal value, specified as `literal:<value>`, where `<value>` will be used directly as the target.
     - A field name corresponding to a letter, or an integer; in this case, the integer (e.g., 0, 1, 2) will be mapped to a letter (`A`, `B`, `C`, etc.) for use as the target.
-- `field_spec.input_image` is an optional field name for multimodal tasks. When specified, it should reference a field containing image data as a data URI (base64 encoded). The image will be combined with the text input to create a multimodal chat message. For example:
+- `field_spec.input_image` is an optional field name for multimodal tasks. When specified, it should reference a field containing image data as a data URI (base64 encoded). The image will be combined with the text input to create a multimodal chat message. An http(s) URL is also accepted; a file path is refused, because the dataset is not trusted to name files on your machine. For example:
 
 ### Multiple Tasks
 

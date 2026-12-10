@@ -9,6 +9,7 @@ Reasoning round trips through a proxy are in `test_litellm_proxy_reasoning.py`.
 
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -36,6 +37,7 @@ from test_helpers.litellm_proxy.errors import (
 from test_helpers.litellm_proxy.proxy import (
     CALL_ID_HEADER,
     OWNER_LABEL,
+    PINNED_IMAGES,
     LiteLLMProxy,
     isolate_model_info,
     machine_slot,
@@ -198,6 +200,14 @@ def _proxy_model(proxy: LiteLLMProxy, **model_args: Any) -> Model:
     )
 
 
+def test_litellm_proxy_test_images_are_pinned_by_digest() -> None:
+    # The live tests hand provider keys to the proxy container. A name with
+    # no registry host is a Docker Hub image, the only kind whose bumps
+    # Dependabot holds back for the cooldown.
+    for image in PINNED_IMAGES.values():
+        assert re.fullmatch(r"[a-z0-9/_-]+:\S+@sha256:[0-9a-f]{64}", image), image
+
+
 @skip_if_no_openai_package
 @skip_if_no_litellm_proxy
 async def test_litellm_proxy_generate(litellm_proxy: LiteLLMProxy) -> None:
@@ -314,9 +324,13 @@ def test_litellm_proxy_model_info_unknown_key(
             base_url=litellm_proxy.base_url,
             api_key="sk-wrong-key",
         )
-    # the test proxy has no database, so it cannot check keys other than the
-    # master key (a proxy with one returns 401)
-    assert "HTTP 400: No connected db." in str(ex.value.message)
+    # the test proxy has no database to check keys other than the master key:
+    # LiteLLM answers 401 from 1.112, and 400 up to 1.110
+    message = str(ex.value.message)
+    assert (
+        "HTTP 401; the proxy rejected the API key" in message
+        or "HTTP 400: No connected db." in message
+    )
 
 
 @skip_if_no_openai_package
@@ -1257,6 +1271,24 @@ def test_model_info_fetch_connection_refused(clear_model_info_cache: None) -> No
         ),
         "ConnectError",
     )
+
+
+@skip_if_no_openai_package
+def test_model_info_fetch_error_redacts_url_credentials(
+    clear_model_info_cache: None,
+) -> None:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with pytest.raises(PrerequisiteError) as ex:
+        get_model(
+            "litellm-proxy/claude",
+            base_url=f"http://user:URLSECRET@127.0.0.1:{port}/v1",
+            api_key="sk-stub",
+        )
+    message = str(ex.value.message)
+    assert f"http://<redacted>@127.0.0.1:{port}/v1/model/info" in message
+    assert "URLSECRET" not in message
 
 
 def _assert_fetch_error(construct: Any, cause: str) -> None:
@@ -2702,6 +2734,7 @@ PARAMETER_REJECTED = (
             "none",
             "value",
         ),
+        # xAI's wording for a value it does not know, as `max` once was
         (
             'litellm.BadRequestError: XaiException - {"code":"invalid-argument",'
             '"error":"Invalid reasoning effort."}',
@@ -2805,18 +2838,18 @@ SUMMARIZED = {"type": "adaptive", "display": "summarized"}
 
 
 def _xai_effort_rejection(body: dict[str, Any]) -> Reply | None:
-    """XAI's rejection of an effort grok-4.7 doesn't take (verified live)."""
+    """XAI's rejection of `none`, which grok-4.7 doesn't take (verified live).
+
+    It accepts `max`, which its documentation does not list.
+    """
     effort = (
         body.get("reasoning_effort")
         if "messages" in body
         else (body.get("reasoning") or {}).get("effort")
     )
-    if effort == "none":
-        error = "This model does not support `reasoning_effort` value `none`."
-    elif effort == "max":
-        error = "Invalid reasoning effort."
-    else:
+    if effort != "none":
         return None
+    error = "This model does not support `reasoning_effort` value `none`."
     return Reply(400, {"code": "invalid-argument", "error": error})
 
 
@@ -2842,7 +2875,7 @@ def _meta_effort_rejection(body: dict[str, Any]) -> Reply | None:
 def _strict_openai_route(request: StubRequest) -> dict[str, Any] | SSE | Reply | None:
     """The fake upstreams, plus an OpenAI model that rejects other efforts.
 
-    Also grok-4.7, which rejects `none` and `max` as xAI does, and
+    Also grok-4.7, which rejects `none` as xAI does, and
     muse-wonder-1.0, which rejects `none` as Meta does.
     """
     body = request.body or {}
@@ -3156,6 +3189,15 @@ def test_litellm_proxy_gemini_effort(
     alias: str, effort: Effort, sent: str | None, thinking: dict[str, Any] | None
 ) -> None:
     assert _gemini_request(alias, effort) == (sent, thinking)
+
+
+@pytest.mark.parametrize(
+    "effort,sent", [("max", "xhigh"), ("xhigh", "xhigh"), ("none", "none")]
+)
+def test_litellm_proxy_grok_effort(effort: Effort, sent: str) -> None:
+    # xAI accepts `max` but documents no level above `xhigh`; `none` is
+    # dropped only once xAI rejects it
+    assert _gemini_request("xai/grok-4.7", effort) == (sent, None)
 
 
 def test_litellm_proxy_gemini_budget_yields_to_extra_body() -> None:
@@ -4987,16 +5029,22 @@ def _owned(kind: list[str], label: str) -> list[str]:
     ).stdout.split()
 
 
+@pytest.fixture
+def held_proxy_slot() -> Iterator[None]:
+    """This process's machine slot, for a proxy that a helper process starts."""
+    with proxy_slot():
+        yield
+
+
 @skip_if_no_litellm_proxy_database
 @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
 @pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGKILL"])
 def test_killed_test_process_leaves_no_containers(
-    signal_name: str, tmp_path: Path
+    signal_name: str, tmp_path: Path, held_proxy_slot: None
 ) -> None:
     sig = signal.Signals[signal_name]
     label = None
-    # the helper's proxy runs under this process's slot
-    with proxy_slot(), _helper_process(_OWNER_SCRIPT, str(tmp_path)) as owner:
+    with _helper_process(_OWNER_SCRIPT, str(tmp_path)) as owner:
         assert owner.stdout is not None
         try:
             assert select.select([owner.stdout], [], [], 120)[0], "nothing started"

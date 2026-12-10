@@ -164,7 +164,7 @@ cd inspect_ai
 uv sync --locked
 ```
 
-`uv sync --locked` installs Inspect in editable mode with its development dependencies (the `dev` dependency group, which uv installs by default) at exactly the versions recorded in `uv.lock`. It fails if `uv.lock` is out of date with `pyproject.toml`. Inspect's dependencies are declared in `pyproject.toml`, in `dependencies` and the `optional-dependencies` extras.
+`uv sync --locked` installs Inspect in editable mode with its development dependencies (the `dev` dependency group, which uv installs by default) at exactly the versions recorded in `uv.lock`. It fails if `uv.lock` is out of date with `pyproject.toml`. The development environment needs Python 3.11.5 or later, the Python versions `uv.lock` supports (`environments` in `pyproject.toml`). Inspect's dependencies are declared in `pyproject.toml`, in `dependencies` and the `optional-dependencies` extras.
 
 [DEPENDENCIES.md](https://github.com/meridianlabs-ai/actions/blob/main/DEPENDENCIES.md) in the meridianlabs-ai/actions repository tells how Inspect and the other Inspect repositories install and change dependencies. It covers the lock file, the seven-day cooldown and its six-hour exception, emergency entries, Dependabot, the canaries, and the procedures to add or update a dependency. Follow it. This file does not repeat it. For this repository:
 

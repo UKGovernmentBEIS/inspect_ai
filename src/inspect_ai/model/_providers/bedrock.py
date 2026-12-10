@@ -1,6 +1,5 @@
 import base64
 import json
-from dataclasses import replace
 from logging import getLogger
 from typing import (
     TYPE_CHECKING,
@@ -88,20 +87,17 @@ from ._bedrock_family import (
     bedrock_family,
 )
 from ._claude import (
-    CLAUDE_4,
     Adaptive,
     AdaptiveOnly,
     Budget,
     ClaudeCapabilities,
     Off,
-    OptInThinking,
     Thinking,
     Unset,
     accepted_effort,
-    claude_capabilities,
     default_max_tokens,
     is_thinking,
-    parse_claude_model,
+    named_claude_capabilities,
     resolve_thinking,
 )
 from .util import (
@@ -133,14 +129,6 @@ _INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 
 # Takes `thinking.block_binding` (see `ThinkingBinding`).
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
-
-# a Claude name the capability table doesn't place: a new model or a prompt
-# router. It may not take the interleaved thinking beta.
-_UNPLACED_CLAUDE = replace(
-    CLAUDE_4,
-    thinking=OptInThinking(effort_as_budget=False),
-    interleaved_thinking=False,
-)
 
 # Model for Bedrock Converse API (Response)
 # generated from: https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/bedrock-runtime/client/converse.html#converse
@@ -642,18 +630,10 @@ class BedrockAPI(ModelAPI):
         return cache_prompt and self.family().prompt_cache
 
     def claude_capabilities(self) -> ClaudeCapabilities | None:
-        """What the model supports, if it is Claude.
-
-        A Claude name that is no known release (a new model, a prompt router)
-        thinks only on an explicit `reasoning_tokens` here. The native
-        anthropic provider assumes adaptive thinking.
-        """
+        """What the model supports, if it is Claude."""
         if not isinstance(self.family().effort, ClaudeThinking):
             return None
-        return (
-            claude_capabilities(parse_claude_model(self.model_family()))
-            or _UNPLACED_CLAUDE
-        )
+        return named_claude_capabilities(self.model_family())
 
     def claude_thinking(
         self,
@@ -701,18 +681,6 @@ class BedrockAPI(ModelAPI):
                     f"({config.max_tokens}); ignoring reasoning_effort. Lower "
                     "reasoning_effort, set reasoning_tokens, or raise "
                     "max_tokens if the model allows more.",
-                )
-                return Unset()
-            case Unset() if (
-                isinstance(caps.thinking, OptInThinking)
-                and not caps.thinking.effort_as_budget
-                and config.reasoning_effort not in (None, "none")
-            ):
-                warn_once(
-                    logger,
-                    f"bedrock model '{self.model_name}' is not a Claude "
-                    "release Inspect recognizes, so 'reasoning_effort' is "
-                    "ignored; set 'reasoning_tokens' to turn thinking on.",
                 )
                 return Unset()
             case Off():
@@ -810,7 +778,7 @@ class BedrockAPI(ModelAPI):
                 forbid_sampling_params = not family.sampling_params or (
                     caps is not None
                     and (
-                        isinstance(caps.thinking, AdaptiveOnly)
+                        not caps.sampling_params
                         or is_thinking(
                             self.claude_thinking(caps, config, forced_tool_choice)
                         )

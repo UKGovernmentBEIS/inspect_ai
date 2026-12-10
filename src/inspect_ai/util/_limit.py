@@ -292,9 +292,12 @@ def apply_limits(
         limit be exceeded, a `LimitExceededError` is raised.
       catch_errors: If True, catch a limit error (or an exception group of limit
         errors) whose limits were all applied here or entered inside the scope.
-        Callers can determine whether any limits were exceeded by checking the
-        limit_error property of the `LimitScope` object yielded by this function. If
-        False, all `LimitExceededError` exceptions will be allowed to propagate.
+        An error that holds any other limit propagates unchanged. Callers can
+        determine whether any limits were exceeded by checking the limit_error
+        property of the `LimitScope` object yielded by this function, which holds
+        the combined error when several limits raised together (see
+        `LimitExceededError.limits`). If False, all `LimitExceededError`
+        exceptions will be allowed to propagate.
     """
     limit_scope = LimitScope()
     # Try scope is outside the `with ExitStack()` so that we can catch any errors raised
@@ -776,10 +779,12 @@ def token_limit(
 
     These limits can be stacked.
 
-    This relies on "cooperative" checking - consumers must call `check_token_limit()`
-    themselves whenever tokens are consumed.
-
-    When a limit is exceeded, a `LimitExceededError` is raised.
+    Each model call records its tokens against every active token limit, then
+    the token, cost and turn limits are checked together. When a limit is
+    exceeded, a `LimitExceededError` is raised; several limits can raise as one
+    error (see `LimitExceededError.limits`). Once the limit is reached, later
+    requests to the provider in its scope are refused. Calls already in flight
+    can take token usage past the limit.
 
     Args:
       limit: The maximum number of tokens that can be used while the context manager is
@@ -791,7 +796,8 @@ def token_limit(
         arithmetic formula over the variables `input` and `output`, e.g.
         "(input * 0.1) + output". In a formula, `input` is the true prompt size
         (including cached tokens) and `output` includes reasoning tokens; the result is
-        floored to an integer.
+        floored to an integer. Use a formula whose value does not fall as tokens are
+        used, such as a sum of `input` and `output` with non-negative weights.
     """
     if isinstance(limit, TokenLimit):
         if type != "all":
@@ -845,7 +851,9 @@ def suspend_token_limit() -> AbstractContextManager[None]:
 
     - Token usage is not recorded against any active `token_limit()` scope
       (including sample-level, agent-scoped, and arbitrary block limits).
-    - Calls to `check_token_limit()` are no-ops.
+    - Token limits do not check or refuse the model calls made in the block,
+      and calls to `check_token_limit()` are no-ops. Other kinds of limits
+      still apply.
     - This applies to any `token_limit()` contexts opened inside the block
       as well — suspension wins over nested limits.
 
@@ -873,10 +881,18 @@ def cost_limit(limit: float | None) -> _CostLimit:
 
     These limits can be stacked.
 
-    This relies on "cooperative" checking - consumers must call `check_cost_limit()`
-    themselves whenever cost is recorded.
+    Each model call records its cost against every active cost limit, then the
+    token, cost and turn limits are checked together. When a limit is exceeded,
+    a `LimitExceededError` is raised; several limits can raise as one error
+    (see `LimitExceededError.limits`). Once the limit is reached, later
+    requests to the provider in its scope are refused. Calls already in flight
+    can take spend past the limit.
 
-    When a limit is exceeded, a `LimitExceededError` is raised.
+    A cost limit requires cost data for each model a request is sent to (see
+    `set_model_cost()` and `set_model_info()`), and reported usage in each
+    successful provider response. Missing required cost data or usage fails
+    the sample. Calls made while cost is suspended (see `suspend_cost_limit()`)
+    are not metered.
 
     Args:
       limit: The maximum cost (in dollars) that can be used while the context manager is
@@ -1077,10 +1093,13 @@ def turn_limit(limit: int | None) -> _TurnLimit:
 
     These limits can be stacked.
 
-    This relies on "cooperative" checking - the model generation path records
-    one turn per completed generation and then checks the limit.
-
-    When a limit is exceeded, a `LimitExceededError` is raised.
+    Each generation records one turn against every active turn limit, then
+    the token, cost and turn limits are checked together. A generation that
+    exceeds a token or cost limit still counts as a turn. A limit of N allows N
+    generations: once it is reached, later model calls in its scope, including
+    `Model.compact()`, are refused with a `LimitExceededError`. Calls already in
+    flight, or served from the cache, can take the count past N. Several limits
+    can raise as one error (see `LimitExceededError.limits`).
 
     Args:
       limit: The maximum number of turns that can be used while the context

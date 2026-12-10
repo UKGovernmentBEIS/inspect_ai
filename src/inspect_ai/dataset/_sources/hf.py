@@ -29,6 +29,7 @@ from .._util import (
     resolve_shuffle,
     shuffle_choices_if_requested,
 )
+from .util import check_sample_input_media
 
 logger = logging.getLogger(__name__)
 
@@ -421,6 +422,11 @@ def hf_dataset(
         location=path,
         shuffled=resolved_shuffle.enabled,
     )
+
+    # input read from data (not built by a record_to_sample function) may not
+    # reference media files on the host
+    if not callable(sample_fields):
+        check_sample_input_media(memory_dataset, None)
 
     shuffle_choices_if_requested(memory_dataset, shuffle_choices)
 

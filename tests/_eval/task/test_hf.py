@@ -414,3 +414,58 @@ def test_eval_yaml_read_as_utf8_under_non_utf8_locale(tmp_path):
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
     assert data["tasks"][0]["solvers"][0]["args"]["system_message"] == "You are Ɓ"
+
+
+def _hf_task_samples(monkeypatch, record, field_spec):
+    """The dataset of an `hf/` task whose Hub dataset holds `record`."""
+    from inspect_ai._eval.task import hf
+    from inspect_ai.dataset import MemoryDataset
+
+    def fake_hf_dataset(path, sample_fields, **kwargs):
+        return MemoryDataset([sample_fields(record)], name=path)
+
+    monkeypatch.setattr(hf, "hf_dataset", fake_hf_dataset)
+    hf_task = HFTask.model_validate({**_valid_task_config(), "field_spec": field_spec})
+    return hf._hf_task_dataset("org/repo", "main", hf_task)
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "/etc/passwd",
+        "~/.aws/credentials",
+        "../secret.png",
+        "file:///etc/passwd",
+        "local:///etc/passwd",
+    ],
+)
+def test_hf_task_refuses_input_image_that_names_a_host_file(monkeypatch, image):
+    record = {"question": "What is this?", "answer": "A", "image": image}
+    field_spec = {"input": "question", "input_image": "image", "target": "answer"}
+    with pytest.raises(ValueError, match="not inside its dataset's directory"):
+        _hf_task_samples(monkeypatch, record, field_spec)
+
+
+def test_hf_task_refuses_host_files_in_input_messages(monkeypatch):
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "summarise"},
+                {"type": "document", "document": "/etc/passwd"},
+            ],
+        }
+    ]
+    record = {"question": messages, "answer": "A"}
+    with pytest.raises(ValueError, match="not inside its dataset's directory"):
+        _hf_task_samples(monkeypatch, record, {"input": "question", "target": "answer"})
+
+
+@pytest.mark.parametrize(
+    "image", ["data:image/png;base64,iVBORw0KGgo=", "https://example.com/a.png"]
+)
+def test_hf_task_allows_input_image_data_uris_and_urls(monkeypatch, image):
+    record = {"question": "What is this?", "answer": "A", "image": image}
+    field_spec = {"input": "question", "input_image": "image", "target": "answer"}
+    dataset = _hf_task_samples(monkeypatch, record, field_spec)
+    assert dataset[0].input[0].content[1].image == image

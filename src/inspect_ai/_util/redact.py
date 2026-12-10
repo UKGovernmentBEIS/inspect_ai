@@ -1,9 +1,15 @@
-"""Redaction of credentials in model args and header maps recorded in logs."""
+"""Redaction of credentials in the model args, header maps and URLs that logs record."""
 
 import re
-from typing import Any, Collection, Mapping
+from typing import Any, Collection, Mapping, NamedTuple
+from urllib.parse import unquote
 
-from inspect_ai.tool._tool_info import REDACTED
+REDACTED = "<redacted>"
+"""Logged in place of credentials.
+
+Never change it: a value read from a log is known to be redacted only by being
+this text, and a log with another marker would have it sent as a credential.
+"""
 
 _CREDENTIAL_SUFFIXES = (
     "key",
@@ -39,10 +45,14 @@ def is_credential_name(name: str) -> bool:
     or idempotency key (`prompt_cache_key`, `Idempotency-Key`) or a tokenizer
     special token (`pad_token`).
     """
-    squashed = re.sub(r"[^a-z0-9]", "", name.lower())
+    squashed = _squashed(name)
     return squashed.endswith(_CREDENTIAL_SUFFIXES) and not squashed.endswith(
         _NOT_CREDENTIAL_SUFFIXES
     )
+
+
+def _squashed(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
 def redact_credentials(
@@ -132,17 +142,96 @@ def fill_redacted(
     return filled
 
 
-# the userinfo of a URL is what precedes the last `@` of its authority, which
-# ends at the first `/`, `?` or `#` after `//`
+# a URL's userinfo is what precedes the last `@` of its authority, which
+# follows `//` and ends at the first `/`, `?` or `#`
 _URL_USERINFO = re.compile(r"^([^/?#]*//)([^/?#]*)@")
+# a `name=value` parameter of a query or of a fragment (see `_url_parts()`). A
+# name starts after the nearest `?`, `#` or `&`, which also matches the
+# parameters of a route kept in a fragment (`#/callback?code=...`). A value
+# ends at the next `&`, so it can hold a `?` or a `#`.
+_URL_PARAMETER = re.compile(r"(?<=[?&#])([^=&#?]*)=([^&]+)")
+# a signed link's signature (`X-Amz-Signature`, `sig`, `hmac`) is its
+# credential, and so is a `jwt` parameter. In a model arg or header these
+# words name other things, so only URLs match them. The short forms of
+# `password` are matched here too, and not in `is_credential_name()`, so that
+# the names matched in model args and headers stay as they are.
+_URL_CREDENTIAL_SUFFIXES = ("sig", "signature", "hmac", "jwt", "passwd", "pwd")
+# a `code` parameter is an access key (Azure Functions) or an OAuth
+# authorization code, and a `sign` parameter is a signature. Only the whole
+# name counts, compared as the other names are (`Code`, `_code`): `postcode`,
+# `error_code` and `design` name other things.
+_URL_CREDENTIAL_NAMES = ("code", "sign")
 
 
-def redact_url_userinfo(url: str) -> str:
-    """`url` with its `user:password@` replaced by the redaction marker."""
-    return _URL_USERINFO.sub(lambda match: f"{match[1]}{REDACTED}@", url)
+def redact_url(url: str) -> str:
+    """`url` with the credentials it carries replaced by the redaction marker.
+
+    `user:password@` becomes `<redacted>@`. A parameter of the query or
+    fragment keeps its name and has the marker as its value when its name
+    `is_credential_name()` or, compared in the same way, ends with `sig`,
+    `signature`, `hmac`, `jwt`, `passwd` or `pwd`, or is `code` or `sign`.
+    Nothing else changes, and nothing is parsed or encoded again, so any
+    string is accepted: a URL with no scheme or host has its parameters
+    redacted.
+    Matching is by name only, so a credential under another name, in a
+    parameter with no name or in the path is not redacted. Redacting twice
+    gives the same result.
+    """
+    url = _URL_USERINFO.sub(lambda match: f"{match[1]}{REDACTED}@", url)
+    parts = _url_parts(url)
+    return parts.start + "".join(
+        _URL_PARAMETER.sub(_redacted_parameter, part)
+        for part in (parts.query, parts.fragment)
+    )
 
 
 def is_redacted_url(url: str | None) -> bool:
-    """Whether `url` has the redaction marker in place of `user:password@`."""
-    match = _URL_USERINFO.match(url) if url else None
-    return match is not None and match[2] == REDACTED
+    """Whether `url` has the redaction marker in place of a credential.
+
+    That is the marker as its `user:password@` or as the value of a query or
+    fragment parameter, whatever the parameter's name (see `redacted_names()`).
+    The marker counts when it is percent-encoded (`%3Credacted%3E`), as it is
+    once a URL has been normalised. Other text that contains the marker is not.
+    """
+    if not url:
+        return False
+    userinfo = _URL_USERINFO.match(url)
+    parts = _url_parts(url)
+    return (userinfo is not None and unquote(userinfo[2]) == REDACTED) or any(
+        unquote(parameter[2]) == REDACTED
+        for part in (parts.query, parts.fragment)
+        for parameter in _URL_PARAMETER.finditer(part)
+    )
+
+
+class _UrlParts(NamedTuple):
+    start: str
+    """The text before the query."""
+    query: str
+    """The query with its `?`, or empty when the URL has none."""
+    fragment: str
+    """The fragment with its `#`, or empty when the URL has none."""
+
+
+def _url_parts(url: str) -> _UrlParts:
+    """`url` split at its query and its fragment.
+
+    The fragment starts at the first `#` and the query at the first `?` before
+    it.
+    """
+    rest, hash, fragment = url.partition("#")
+    start, mark, query = rest.partition("?")
+    return _UrlParts(start=start, query=mark + query, fragment=hash + fragment)
+
+
+def _redacted_parameter(parameter: re.Match[str]) -> str:
+    # a name is matched as a server reads it, percent-decoded (`token%5B%5D`)
+    name = unquote(parameter[1])
+    squashed = _squashed(name)
+    if (
+        is_credential_name(name)
+        or squashed.endswith(_URL_CREDENTIAL_SUFFIXES)
+        or squashed in _URL_CREDENTIAL_NAMES
+    ):
+        return f"{parameter[1]}={REDACTED}"
+    return parameter[0]

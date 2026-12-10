@@ -53,6 +53,7 @@ from inspect_ai.log._log import (
     EvalSampleReductions,
     EvalSampleSummary,
     EvalScorer,
+    dataset_location_for_log,
     eval_config_defaults,
 )
 from inspect_ai.log._recorders import Recorder
@@ -327,7 +328,7 @@ class TaskLogger:
             model_roles=model_roles_to_model_roles_config(model_roles),
             dataset=EvalDataset(
                 name=dataset.name,
-                location=cwd_relative_path(dataset.location),
+                location=dataset_location_for_log(cwd_relative_path(dataset.location)),
                 samples=len(dataset),
                 sample_ids=sample_ids,
                 shuffled=dataset.shuffled,
