@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import json
 import os
+import random
 import struct
 import sys
 import weakref
@@ -883,39 +884,51 @@ async def test_cancelled_parse_does_not_leak_descriptors(
     unshielded close would be abandoned at its first checkpoint.
     """
     zip_path = tmp_path / "cancel.zip"
+    rng = random.Random(0)  # random data, so a deflated member spans many reads too
     with zipfile.ZipFile(zip_path, "w", compression) as zf:
         zf.writestr(
-            "big.json", json.dumps([{"i": i, "pad": "y" * 80} for i in range(30000)])
+            "big.json",
+            json.dumps(
+                [{"i": i, "pad": rng.randbytes(40).hex()} for i in range(30000)]
+            ),
         )
 
-    events = 0
+    loop = asyncio.get_running_loop()
+    read_to_end = 0
 
-    async def parse() -> None:
-        nonlocal events
+    async def parse(
+        cancel_after: float | None = None, scope: anyio.CancelScope | None = None
+    ) -> None:
+        nonlocal read_to_end
         async with AsyncFilesystem() as fs:
             reader = AsyncZipReader(fs, str(zip_path))
             async with await reader.open_member("big.json") as member:
                 async for _ in ijson.parse_async(adapt_to_reader(member)):
-                    events += 1
+                    if cancel_after is not None:
+                        # Timed from the first event, so that a slow start
+                        # cannot use up the delay before there is a read.
+                        if scope is not None:
+                            loop.call_later(cancel_after, scope.cancel)
+                        else:
+                            loop.call_later(cancel_after, task.cancel)
+                        cancel_after = None
+                read_to_end += 1
 
     await parse()  # warm up one-time allocations
     before = psutil.Process().num_fds()
-    landed = 0
+    read_to_end = 0
     for i in range(40):
-        seen = events
         if scoped:
-            with anyio.move_on_after(i * 0.0004):
-                await parse()
+            with anyio.CancelScope() as scope:
+                await parse(i * 0.0004, scope)
         else:
-            task = asyncio.ensure_future(parse())
-            await asyncio.sleep(i * 0.0004)
-            task.cancel()
+            task = asyncio.ensure_future(parse(i * 0.0004))
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-        landed += events > seen
 
-    # A sweep whose cancellations all fired before their parse began would leak
-    # nothing and prove nothing, so require that most of them landed mid-parse.
+    # A cancellation that fired once the member had been read to its end would
+    # leak nothing and prove nothing, so require that most cut the read short.
+    landed = 40 - read_to_end
     assert landed >= 10, f"only {landed}/40 cancellations landed mid-parse"
     after = psutil.Process().num_fds()
     assert after <= before, f"leaked {after - before} descriptors over 40 cancellations"
