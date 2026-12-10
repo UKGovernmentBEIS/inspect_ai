@@ -415,8 +415,10 @@ and the raise at unwind is `_error_after_unwind()` in
   `limit` tool error
   ([bridge-host-tool-events.md](bridge-host-tool-events.md#errors-limits-and-cancellation)).
   A host-tool request made after a limit is reached but before the bridge
-  keeps it still runs its tool; the tool's own model calls are refused by
-  the reached limit as any call is.
+  keeps it still runs its tool; the tool's own model calls that would reach
+  a provider are refused by the reached limit as any call is (a native cache
+  hit is served at exactly a token or cost budget, as under "Recording and
+  checking").
 - **At unwind.** `sandbox_agent_bridge()` raises the kept limits only once
   the agent has unwound or returned. Limit errors the agent unwound with
   are added to them, so a kept cost limit owned by an enclosing `run()` and
@@ -432,8 +434,10 @@ and the raise at unwind is `_error_after_unwind()` in
   no model call or tool (a host-tool request's ordinary server, tool, depth
   and grant rejections still come first);
 - a generation request admitted before the limit was kept makes its
-  remaining model attempts under node state alone: each refuses a reached
-  token, cost or turn node on its own path and checks its own
+  remaining model attempts under node state alone: each that would reach a
+  provider refuses a reached token, cost or turn node on its own path (a
+  native cache hit is served at exactly a token or cost budget, still
+  raises one already exceeded and counts its turn), and each checks its own
   conversation's message limit, so it continues when the kept limit is a
   message limit, a sourceless limit, or a limit entered only on another
   request's path (decision: Ransom, 2026-11-19);
@@ -830,7 +834,10 @@ another error (decision: Ransom, 2026-11-16).
   status and the limit error's message, for a combined error the primary
   limit's; the built-in token, cost and turn checks put the current usage
   and the budget in that message. There are no structured limit fields. A
-  host-tool request gets the mapped `ToolError` text for the primary limit.
+  host-tool request refused because a limit is kept gets a `limit` tool
+  error saying the tool was not run and naming the kept primary limit's
+  type and budget; a host tool that itself raises a limit gets the mapped
+  `ToolError` text for the primary limit (`tool_call_error()`).
 - **Spend.** The unpriced-model check runs on the model a bridged request
   resolves to, whatever name the CLI sent. Suspension is set by host code,
   not by a sandboxed agent or model output. Outside the cost bound are
