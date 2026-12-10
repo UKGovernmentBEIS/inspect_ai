@@ -105,8 +105,42 @@ the service closures or `SandboxAgentBridge`'s constructor.
 
 The architecture, components and lifecycle are described in
 [agent-bridge-trust-model.md](agent-bridge-trust-model.md#components) and
-[its Lifecycle section](agent-bridge-trust-model.md#lifecycle). Split by
-whether the work depends on the transport:
+[its Lifecycle section](agent-bridge-trust-model.md#lifecycle). The
+diagram shows how the pieces are put together today and which task each
+runs in. The model processing is reachable only through the file queue,
+and the supervision runs only inside `sandbox_agent_bridge()`:
+
+```mermaid
+flowchart TB
+    subgraph sandbox["sandbox"]
+        AGENT["bridged agent<br/>(process started with sandbox().exec())"]
+        PROXY["model proxy, tools user<br/>(exec_remote process)<br/>HTTP, SSE, per-API error bodies"]
+        QUEUE[("file queue<br/>requests/ responses/")]
+    end
+    subgraph host["Inspect host: sandbox_agent_bridge() block"]
+        BODY["agent's task: the block body<br/>under untracked_sandbox_execs()"]
+        subgraph tg["bridge task group"]
+            SVC["sandbox_service task<br/>polls the queue"]
+            REQ["one task per request (service task group)<br/>_forward_provider_errors(generate_*)<br/>list_tools, call_tool"]
+            MONP["_monitor_proxy task"]
+            MONF["_monitor_failure task"]
+        end
+        BRIDGE["SandboxAgentBridge<br/>routing, header and media rules, translation,<br/>filters, approval, limits, recording"]
+        EXIT["block exit: _error_after_unwind<br/>requested failure or kept limits,<br/>termination wins"]
+    end
+    AGENT -->|"HTTP: model APIs, MCP"| PROXY
+    PROXY -->|"write request, poll response"| QUEUE
+    SVC -->|"exec: read and write files"| QUEUE
+    SVC -->|"start"| REQ
+    REQ --> BRIDGE
+    REQ -.->|"request_fail"| MONF
+    REQ -.->|"termination, raised out of the service task"| BODY
+    MONF -.->|"cancel the block"| BODY
+    MONP -.->|"watches"| PROXY
+    BODY -.->|"unwinds into"| EXIT
+```
+
+Split by whether the work depends on the transport:
 
 Transport-independent (`ai/agent/_bridge/sandbox/bridge.py`,
 `sandbox/service.py`, `sandbox/types.py`, `sandbox/host_tool.py`):
@@ -453,6 +487,47 @@ awaiting task's ordinary Inspect context and is not compared with the
 entry state, as for any other code that task runs.
 
 ### Ownership
+
+The diagram shows the same view with the session. A session is entered
+once per bridged agent; a custom transport is opened inside its block
+and calls its four public handlers, and `sandbox_agent_bridge()` is the session plus the
+sandbox transport, which reaches the same processing through the
+session's private path (bridged tools included). Handlers run in the
+transport's tasks; the transport owns those tasks and cancels and joins
+them before the session closes.
+
+```mermaid
+flowchart TB
+    subgraph session["agent_bridge_session() block"]
+        BODY["agent's task: the block body<br/>under untracked_sandbox_execs()"]
+        HANDLERS["handlers: chat_completions, responses,<br/>anthropic_messages, google_generate_content<br/>misuse checks, returns AgentBridgeResponse"]
+        CORE["bridge processing<br/>routing, header and media rules, translation,<br/>filters, approval, limits, recording"]
+        MONF["failure monitor task<br/>(session task group)"]
+        EXIT["session exit: termination, then<br/>requested failure or kept limits"]
+        subgraph custom["custom transport, opened inside the block"]
+            RECV["receiver: request format, authentication,<br/>size, rate, timeouts, SSE"]
+            TTG["transport task group: one task per request,<br/>awaits a handler; cancelled and joined<br/>before the session closes"]
+        end
+    end
+    subgraph sbt["sandbox_agent_bridge(): its own session, entered privately, plus the sandbox transport"]
+        SSVC["sandbox_service task and per-request tasks"]
+        SMON["proxy injection, _monitor_proxy,<br/>identity-scope wait"]
+        STOOLS["bridged tools: list_tools, call_tool"]
+    end
+    CLIENT["client of the custom transport<br/>(agent in a sandbox, or elsewhere)"]
+    SPROXY["model proxy and file queue<br/>in the sandbox, unchanged"]
+    CLIENT --> RECV
+    RECV --> TTG
+    TTG -->|"await handler"| HANDLERS
+    HANDLERS --> CORE
+    BODY -->|"opens"| RECV
+    CORE -.->|"requested failure, termination"| MONF
+    MONF -.->|"cancel the block"| BODY
+    BODY -.->|"unwinds into"| EXIT
+    SPROXY --> SSVC
+    SSVC -->|"private path, same processing"| CORE
+    SSVC --> STOOLS
+```
 
 | Work | Owner |
 |---|---|
