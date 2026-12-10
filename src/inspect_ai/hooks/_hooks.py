@@ -263,10 +263,10 @@ class ModelUsageData:
     task_name: str | None = None
     """The name of the task that generated this usage (if any)."""
     retries: int = 0
-    """The number of HTTP retries made within the successful model call.
+    """The number of HTTP retries made within the attempt that reported this usage.
 
-    Retries made by Inspect's outer retry loop, and those made within
-    attempts that failed, are not counted -- so this plus the number of
+    Retries made by Inspect's outer retry loop, and those made within the
+    call's other attempts, are not counted -- so this plus the number of
     `on_model_retry` firings is not the call's total.
     """
 
