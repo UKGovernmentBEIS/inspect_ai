@@ -325,7 +325,9 @@ and end-of-sample hooks. What a transport itself needs is its own
 prerequisite: one that uses the sample's sandbox, as
 `sandbox_agent_bridge()` does, cannot run during initialization, which
 comes before the sandboxes are created, and in end-of-sample hooks only
-while the sandboxes have not yet been cleaned up. Under the
+while the sandboxes have not yet been cleaned up. In any sample hook the
+session's sample-ending errors stop at the hook dispatcher, except a kept
+limit (see [Sample-ending errors](#sample-ending-errors)). Under the
 tamper-evident store entry raises the store's `PrerequisiteError` (see
 [Compatibility and migration](#compatibility-and-migration)).
 
@@ -468,7 +470,13 @@ rules hold for every transport:
   stops at that boundary; where an enclosing caller replaces the
   exception, the sample is not ended, as for a `TerminateSampleError` an
   agent raises today. The sample runner does not enforce termination
-  separately (decision: Ransom, 2026-12-09).
+  separately (decision: Ransom, 2026-12-09). Hook dispatch is such a
+  caller: Inspect runs each hook through `_call_hook_safely()`
+  (`ai/hooks/_hooks.py`), which logs and drops any ordinary exception a
+  hook raises, so a session entered in a sample hook cannot end the
+  sample with a termination or a requested failure; the warning is logged
+  and the sample goes on. The helper propagates a `LimitExceededError`,
+  so the sample hooks still pass on a kept limit.
 - **Enclosing cancellation** otherwise passes through unchanged, as
   today.
 - **Other errors** from the block propagate unchanged.
