@@ -31,7 +31,8 @@ and published to PyPI and npm by GitHub Actions with trusted publishing.
 3. **Checks.** `release-pr-checks.yml` fails the release PR if the version is
    not newer than PyPI's latest or is already tagged, if any sandbox-tools
    artifact pinned in `SHA256SUMS` is not on S3 with its digest, or if the PR
-   head fails the build gates (`build-dist`). `publish-parity.yml`, which
+   head fails the build gates (`build-dist`), which include the [viewer bundle
+   check](#viewer-bundle-check). `publish-parity.yml`, which
    rebuilds PyPI's latest version and compares it with PyPI, runs on PRs that
    change the build or publish files, not on the release PR, whose only
    build-file change is `fallback_version`, which tagged builds don't read.
@@ -146,8 +147,9 @@ uppercase); that is how the 0.3.279 publish failed.
 `main` publishes an older tag with the current publish steps.
 
 Both registries build in a job without `id-token`, so the dependencies and
-build tools never run where they could publish. The PyPI `build` job uploads
-the sdist and wheel; `npm-publish.yml`'s `build` job installs the ts-mono
+build tools never run where they could publish. The PyPI `build` job checks
+the viewer bundle, then builds and uploads the sdist and wheel;
+`npm-publish.yml`'s `build` job installs the ts-mono
 workspace, runs the viewer's checks and `prepublishOnly`, and uploads the
 packed tarball. Each publish job only checks the downloaded files against the
 release tag and uploads them; neither builds anything or installs the
@@ -160,6 +162,36 @@ publisher. The `pypi` and `npm` environments must allow deployments from
 `main` (release.yml) and from version tags (break-glass). The `github-pages`
 environment must allow `main`, and the Pages source must be "GitHub Actions".
 `publish-docs.yml` refuses any tag that is not a published release's.
+
+## Viewer bundle check
+
+The wheel ships the committed viewer bundle (`src/inspect_ai/_view/dist`); no
+release job rebuilds it. So `build-dist` builds the viewer from the ts-mono
+commit that the built tree pins and, before it builds the sdist and wheel,
+fails unless the committed bundle is that build. A `dist` that differs, is
+missing, or is not a directory in the commit (a symlink, for example) stops
+the build. Every job that builds the distributions runs the check: `build` in
+`release.yml` and `publish.yml`, `release-pr-checks.yml` on the release PR
+head, and `publish-parity.yml` on the tag it rebuilds.
+
+The comparison is the one `dist-validation` (`log_viewer.yml`) makes on pull
+requests and pushes to `main`; both call `scripts/build-dist/viewer-dist.sh
+check`. It hashes the build output, without source maps, as a git tree and
+compares it with the `dist` tree in the commit. `dist-validation` builds in
+the submodule. `build-dist` builds a copy of the pinned commit's files outside
+the checkout (`viewer-dist.sh export`), because a build in the submodule
+replaces `dist` with its output, source maps included, and the distributions
+are packaged from that checkout. These jobs restore no cache and set
+`cache-mode: none`, so the viewer's dependencies come from ts-mono's lockfile
+and the npm registry, which a release build therefore needs.
+
+The release PR's checks show a mismatch before the merge. A tag whose bundle
+does not match cannot be built by `release.yml` or `publish.yml`: merge a PR
+that rebuilds `dist` and release the next version. A dispatched
+`publish-parity.yml` run for an older version fails the same way if that tag's
+bundle does not match its pin. `release.yml` and `publish.yml` build with the
+`build-dist` at the tag, so a recovery or break-glass build of a tag older
+than the check does not run it.
 
 ## Sandbox tools S3 publishing
 

@@ -1,7 +1,8 @@
 """Cache safety for the workflows' jobs.
 
-Jobs that hold credentials, and the viewer bundle check, restore no cache.
-Every job that does not save to the Actions cache declares a cache-mode.
+Jobs that hold credentials, and the jobs that check the viewer bundle, restore
+no cache. Every job that does not save to the Actions cache declares a
+cache-mode.
 
 A malicious package installed by any job can write to the shared Actions
 cache, so a job holding secrets, an id-token or write permissions must not
@@ -9,9 +10,10 @@ restore one. The shared install actions move the uv setup behind a call, so a
 call counts as a restore from the Actions cache unless it sets
 actions-cache: none.
 
-The viewer bundle check compares the committed bundle with a fresh build. An
-earlier revision of a PR can write that PR's cache, so a restored package
-store could make the build emit the committed bundle.
+The viewer bundle check compares the committed bundle with a fresh build, in
+dist-validation and in every job that builds the distributions (the build-dist
+action). An earlier revision of a PR can write that PR's cache, so a restored
+package store could make the build emit the committed bundle.
 
 cache-mode, which the Actions cache enforces, is the only setting that stops a
 write by any step holding the Actions cache token (save-cache: false stops only
@@ -54,9 +56,15 @@ CREDENTIAL_JOBS = [
     ("sandbox-tools-publish.yml", "publish"),
 ]
 
-# dist-validation is the only check tying the committed viewer bundle, which
-# the wheel ships, to the pinned ts-mono source.
-INTEGRITY_GATE_JOBS = [("log_viewer.yml", "dist-validation")]
+# The jobs that tie the committed viewer bundle, which the wheel ships, to the
+# pinned ts-mono source: dist-validation and the callers of build-dist.
+INTEGRITY_GATE_JOBS = [
+    ("log_viewer.yml", "dist-validation"),
+    ("release.yml", "build"),
+    ("publish.yml", "build"),
+    ("release-pr-checks.yml", "checks"),
+    ("publish-parity.yml", "parity"),
+]
 
 # The cache-mode each job that does not save to the Actions cache must declare.
 # actions-cache none -> cache-mode none; restore-only -> a cache-mode that
@@ -69,6 +77,10 @@ CACHE_MODE_JOBS = {
     ("suppressions-comment.yml", "comment"): "none",
     ("build.yml", "slow-tool-tests-dev"): "read",
     ("log_viewer.yml", "dist-validation"): "none",
+    ("release.yml", "build"): "none",
+    ("publish.yml", "build"): "none",
+    ("release-pr-checks.yml", "checks"): "none",
+    ("publish-parity.yml", "parity"): "none",
 }
 NO_CACHE_MODE_JOBS = {("build.yml", "docs")}
 

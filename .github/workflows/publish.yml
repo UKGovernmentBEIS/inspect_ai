@@ -42,6 +42,10 @@ jobs:
   build:
     name: Build and verify
     runs-on: ubuntu-latest
+    # build-dist checks the committed viewer bundle against a build of the
+    # pinned source, so this job can neither restore a cache, which a pull
+    # request could have written, nor write one.
+    cache-mode: none
     timeout-minutes: 30
     permissions:
       contents: read
@@ -49,9 +53,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # full history and tags for setuptools_scm and the main-ancestry
-          # check; blob:none skips historical file contents. The submodule
-          # is not built, but setuptools_scm records its file list in the
-          # sdist.
+          # check; blob:none skips historical file contents. build-dist
+          # builds the viewer from the submodule to check the committed
+          # bundle, and setuptools_scm records the submodule's file list in
+          # the sdist.
           fetch-depth: 0
           filter: "blob:none"
           submodules: true

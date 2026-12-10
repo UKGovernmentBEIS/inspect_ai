@@ -1,9 +1,11 @@
 name: Build inspect_ai distributions
 description: >-
-  Download and digest-gate the sandbox tools, build the sdist and wheel, and
-  check their version and contents. Shared by the publish and parity
-  workflows so both build the same way. Runs this action's revision of
-  scripts/pypi-release.py against the tree in `source`.
+  Download and digest-gate the sandbox tools, check the committed viewer
+  bundle against a build of the pinned ts-mono submodule, build the sdist and
+  wheel, and check their version and contents. Shared by the publish and
+  parity workflows so both build the same way. Runs this action's revision of
+  scripts/pypi-release.py and scripts/build-dist/viewer-dist.sh against the
+  tree in `source`.
 
 inputs:
   version:
@@ -44,6 +46,51 @@ runs:
       env:
         RELEASE_SCRIPT: ${{ github.action_path }}/../../../scripts/pypi-release.py
       run: python "$RELEASE_SCRIPT" prepare
+
+    # The wheel ships the committed viewer bundle (src/inspect_ai/_view/dist)
+    # without rebuilding it, so the steps below build the viewer from the
+    # pinned ts-mono commit and fail unless the committed bundle is that
+    # build. The build runs on a copy of the pinned source outside the
+    # checkout: built in the submodule, the viewer replaces the bundle the
+    # distributions package. Nothing here restores a cache, which a pull
+    # request could have written; the calling jobs also set cache-mode: none.
+    - name: Export pinned viewer source
+      id: viewer
+      shell: bash
+      working-directory: ${{ inputs.source }}
+      env:
+        VIEWER_SCRIPT: ${{ github.action_path }}/../../../scripts/build-dist/viewer-dist.sh
+      run: |
+        dir="$(mktemp -d "$RUNNER_TEMP/viewer-source.XXXXXX")"
+        bash "$VIEWER_SCRIPT" export "$dir"
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+    # Reads pnpm's version from the submodule checkout, which the export step
+    # requires to be at the pinned commit.
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      with:
+        package_json_file: ${{ inputs.source }}/src/inspect_ai/_view/ts-mono/package.json
+
+    - name: Set up Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: "22.x"
+        package-manager-cache: false
+
+    - name: Build viewer from pinned source
+      shell: bash
+      working-directory: ${{ steps.viewer.outputs.dir }}
+      run: |
+        pnpm install --frozen-lockfile
+        pnpm --filter @meridianlabs/log-viewer build
+
+    - name: Check committed viewer bundle
+      shell: bash
+      working-directory: ${{ inputs.source }}
+      env:
+        VIEWER_SCRIPT: ${{ github.action_path }}/../../../scripts/build-dist/viewer-dist.sh
+        VIEWER_BUILD: ${{ steps.viewer.outputs.dir }}/apps/inspect/dist
+      run: bash "$VIEWER_SCRIPT" check "$VIEWER_BUILD"
 
     - name: Build
       shell: bash

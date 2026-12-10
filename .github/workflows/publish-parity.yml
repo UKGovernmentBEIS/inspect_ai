@@ -2,7 +2,9 @@ name: Publish parity
 
 # Rebuilds a version already on PyPI with this revision's shared build steps
 # (.github/actions/build-dist) and release script, and compares the result
-# with PyPI's files member by member. Never publishes.
+# with PyPI's files member by member. The build steps include the viewer
+# bundle check, so the rebuilt tag's committed bundle must match a build of
+# the ts-mono commit it pins. Never publishes.
 on:
   pull_request:
     branches:
@@ -36,6 +38,10 @@ jobs:
   parity:
     name: Rebuild and compare with PyPI
     runs-on: ubuntu-latest
+    # build-dist checks the committed viewer bundle against a build of the
+    # pinned source, so this job can neither restore a cache, which a pull
+    # request could have written, nor write one.
+    cache-mode: none
     timeout-minutes: 30
     permissions:
       contents: read

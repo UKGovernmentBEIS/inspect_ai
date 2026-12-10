@@ -5,8 +5,9 @@ name: Release PR checks
 #   - the manifest version is newer than PyPI's latest and not yet tagged;
 #   - every sandbox-tools artifact pinned in SHA256SUMS is published on S3
 #     with its pinned digest;
-#   - the release PR head builds, and passes the pre-build sandbox tools gate
-#     and the post-build wheel gate (the shared build-dist action).
+#   - the release PR head builds, and passes the pre-build sandbox tools gate,
+#     the viewer bundle check and the post-build wheel gate (the shared
+#     build-dist action).
 #
 # Release Please pushes the release PR with GITHUB_TOKEN, which does not
 # trigger pull_request workflows, so release.yml dispatches this workflow
@@ -30,6 +31,10 @@ jobs:
     name: Version, sandbox tools and build gate
     if: github.event_name == 'workflow_dispatch' || github.head_ref == 'release-please--branches--main'
     runs-on: ubuntu-latest
+    # build-dist checks the committed viewer bundle against a build of the
+    # pinned source, so this job can neither restore a cache, which a pull
+    # request could have written, nor write one.
+    cache-mode: none
     timeout-minutes: 30
     permissions:
       contents: read
