@@ -107,32 +107,35 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
         completion,
     )
 
-    # First check whether the string strictly ends with the expected answer
-    # In this case, we're looking for a single line which contains the expected
+    # First find strict answer lines. We're looking for a line which contains the expected
     # ANSWER: <answer> string with only whitespace or a period/full stop at the end.
     # The CoT templates instruct the model to put the answer on the LAST line,
     # so if there are multiple matching lines we take the last one.
     # Possessive quantifiers keep matching linear on long runs of spaces. The
     # second branch keeps the whitespace-only answer that `\s*` reached by
     # backtracking (e.g. "ANSWER: \n").
-    matches = re.findall(
-        r"(?i)^ANSWER\s*:(?:\s*+|[^\S ]*+)([A-Za-z\d ,]++)\s*(?:$|\n|\.)",
-        completion,
-        flags=re.MULTILINE,
-    )
-
-    # If we couldn't match the strict version, we can try the less strict
-    # version for backward compatibility
-    if not matches:
-        matches = re.findall(
-            r"(?i)ANSWER\s*:\s*([A-Za-z\d ,]+)(?:[^\w]|\n|$|\.)",
+    matches = list(
+        re.finditer(
+            r"(?i)^ANSWER\s*:(?:\s*+|[^\S ]*+)([A-Za-z\d ,]++)\s*(?:$|\n|\.)",
             completion,
+            flags=re.MULTILINE,
         )
+    )
+    last_strict = matches[-1] if matches else None
 
-    if not matches:
+    # A later lenient answer supersedes a strict one, but a strict match wins
+    # at the same position. Avoid rescanning earlier answers with the lenient pattern.
+    matches = list(
+        re.compile(r"(?i)ANSWER\s*:\s*([A-Za-z\d ,]+)(?:[^\w]|\n|$|\.)").finditer(
+            completion, last_strict.start() + 1 if last_strict else 0
+        )
+    )
+    match = matches[-1] if matches else last_strict
+
+    if match is None:
         return set()
 
-    matched = matches[-1]
+    matched = match.group(1)
 
     # Strip trailing period / full stop, and uppercase so that e.g.
     # "ANSWER: b" is accepted (the regex above is case-insensitive)
