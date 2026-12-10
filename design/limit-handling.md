@@ -194,8 +194,12 @@ calls `check_limits()` once. Every model call goes through it:
   limit only when one is already exceeded.
 - **Native compaction** (`Model.compact()`) records the usage it returns
   and no turn, then checks.
-- **A sentinel sidecar's recovery of a billed refusal** records and checks
-  only when the sidecar supplies billed usage, and records no turn.
+- **A sentinel sidecar's recovery of a failed call as a refusal**
+  (`refusal_after_error()`, reached from `Model._generate_prepared()` after
+  Inspect stopped retrying) records and checks only when the sidecar
+  supplies billed usage, and records no turn. A refusal recovered inside the
+  generation itself is recorded as an ordinary generation, its turn
+  included.
 
 The pre-dispatch check (`_check_limits_before_dispatch()`) runs the same
 check with a limit at exactly its budget counted as reached, so equality
@@ -203,11 +207,13 @@ refuses dispatch. It runs on every generate and compaction attempt, after
 the cache lookup, so a request that waited for a connection
 slot, the pause gate or a retry while another call reached a limit is
 refused with every limit reached at that moment. The sandbox bridge runs it
-at the start of every request as its admission check.
+at the start of every generation request as its admission check; host-tool
+requests have no such check ("The sandbox bridge").
 
 `turn_limit(N)` allows N generations: the (N+1)th is refused before it is
 dispatched with "Turn limit reached" (decision: Ransom, 2026-11-12), and
-native compaction and bridged requests are refused once a turn limit is
+native compaction and bridged generation requests are refused once a turn
+limit is
 reached.
 
 `check_token_limit()`, `check_cost_limit()` and `check_turn_limit()` remain
@@ -403,10 +409,14 @@ and the raise at unwind is `_error_after_unwind()` in
   not own ("Ownership"): an owned error stays a tool error and later
   requests go on. Kept errors accumulate, once per limit node; none is
   replaced or dropped.
-- **Host-tool requests** are refused once a limit is kept: nothing the call
-  would run (the tool, its input validation, any model call of its own)
-  runs, and the scaffold gets a `limit` tool error
+- **Host-tool requests** run no pre-dispatch check. They are refused once a
+  limit is kept: nothing the call would run (the tool, its input
+  validation, any model call of its own) runs, and the scaffold gets a
+  `limit` tool error
   ([bridge-host-tool-events.md](bridge-host-tool-events.md#errors-limits-and-cancellation)).
+  A host-tool request made after a limit is reached but before the bridge
+  keeps it still runs its tool; the tool's own model calls are refused by
+  the reached limit as any call is.
 - **At unwind.** `sandbox_agent_bridge()` raises the kept limits only once
   the agent has unwound or returned. Limit errors the agent unwound with
   are added to them, so a kept cost limit owned by an enclosing `run()` and
@@ -590,12 +600,13 @@ inspect_swarm does for each member.
 2. **A reached limit stays reached under its current budget.** Within the
    attempt, every later model attempt under the node that would call a
    provider, including the runtime's own model calls, native compaction and
-   bridged requests, is refused with its error or one holding it and every
+   bridged generation requests, is refused with its error or one holding it and every
    other node since reached. A native cache hit is not refused before it is
    served: it records a turn and no usage, so it raises an exceeded token or
    cost limit and a turn limit it takes past its budget, but passes a token
    or cost limit at exactly its budget. The bridge's admission check refuses
-   at the budget whatever the request would be served from.
+   a generation request at the budget whatever it would be served from; a
+   host-tool request is refused only once the bridge has kept a limit.
    Suspended approval, review and sentinel calls are not refused. Raising or
    removing the budget (a `limit` setter, a live override) lets dispatch
    through again, except at a sandbox bridge that has already kept the
@@ -603,8 +614,9 @@ inspect_swarm does for each member.
    admitted complete, with any provider continuations, are recorded, and
    run the post-call check against the nodes' current totals, raising every
    node past its budget whichever call put it there; a call that adds no
-   usage has no exemption. A generation a sentinel sidecar recovers as a
-   refusal records and checks only billed usage it supplies.
+   usage has no exemption. A failed call that a sentinel sidecar recovers
+   as a refusal after Inspect stopped retrying records and checks only
+   billed usage it supplies.
 3. **The runtime may hold the error.** It can catch it, stop its agents,
    write its ledger and re-raise it, bare or in a group whose first leaf is
    a limit error; the runner records the combined error's primary fields
@@ -646,9 +658,11 @@ Within an attempt, a token, cost or turn limit error that a handler swallowed
 error) comes back at the next call under the limit that would reach a
 provider, refused before dispatch, or, if the limit is exceeded, at its
 owner's normal exit. Native cache hits return before the pre-dispatch check
-and add no token or cost usage, so they do not bring back a swallowed token
-or cost refusal; a turn limit still counts them, and the bridge's admission
-check still refuses at the budget. A limit can still be lost in these
+and add no token or cost usage, so a token or cost limit swallowed at
+exactly its budget does not come back at a cache hit; one already exceeded
+still raises at the hit's post-call check, a turn limit still counts the
+hit, and the bridge's admission check still refuses a generation request at
+the budget. A limit can still be lost in these
 cases, each with spend still bounded by the reached limit refusing later
 provider calls under it:
 
@@ -804,12 +818,13 @@ another error (decision: Ransom, 2026-11-16).
 - **A sandboxed agent cannot change the outcome.** The trees, entry numbers,
   scope markers, kept limits and the ownership test live in the host process
   and depend only on which scopes host code entered. A CLI that floods
-  requests after a limit gets the kept error's reply with no model call or
+  requests after a limit is kept gets the kept error's reply with no model call or
   tool run. The kept set holds one entry per limit node (sourceless errors
   by identity). Work admitted before the first kept limit can add to it, and
-  so can a later request's admission check when a limit is newly reached
-  there (a lowered budget); that request still dispatches no model call or
-  host tool.
+  so can a later generation request's admission check when a limit is
+  newly reached there (a lowered budget); that request still dispatches no
+  model call. A host-tool request made before any limit is kept runs, as
+  under "The sandbox bridge".
 - **Error text.** A refused generation request's reply is the provider-error
   payload (`provider_error_payload()` in `agent/_bridge/_errors.py`): a
   status and the limit error's message, for a combined error the primary
