@@ -405,9 +405,18 @@ Approval policies are those of the awaiting task's context, replaced during
 each approval by `approval=` when given, as for the sandbox bridge, whose
 service task holds the context taken when the bridge was entered.
 
-Sandbox commands run inside the block are not known work, as for the
-sandbox bridge: the session yields inside `untracked_sandbox_execs()`. The
-generations the handlers make are known work, as today.
+Sandbox commands the block body runs (the agent's launcher, say) are not
+known work, as for the sandbox bridge: the session yields inside
+`untracked_sandbox_execs()`. Request processing keeps today's accounting:
+the generations the handlers make, and sandbox commands their callbacks
+run (a request or response filter, an approver, a sentinel monitor), are
+known work, as in the sandbox bridge, whose service task starts before
+the block body enters `untracked_sandbox_execs()`. A transport's handler
+tasks start inside the block and inherit its untracked flag, so each
+handler runs its processing with the flag the session's own context had
+at entry. Mechanism: the flag is a context variable
+(`_untracked_sandbox_execs` in `ai/_util/working.py`); a handler sets it
+back to the entry value for the call.
 
 ### Cancellation
 
@@ -697,9 +706,12 @@ No migration required.
   `AgentBridgeSession`, `AgentBridgeResponse`. Additive.
 - `agent_bridge()` (in-process) is unchanged.
 - Logs and checkpoints: no format change. The session records the same
-  `ModelEvent`, `ApprovalEvent` and `ToolEvent`s and tracks the same
-  checkpoint keys (`bridge_messages`, `bridge_output`,
-  `bridge_message_ids`). No viewer type changes.
+  `ModelEvent`s and `ApprovalEvent`s the sandbox bridge records for model
+  requests, and tracks the same checkpoint keys (`bridge_messages`,
+  `bridge_output`, `bridge_message_ids`). Client tool calls stay proposals
+  in `ModelEvent.output`; the session records no execution `ToolEvent`s,
+  which the sandbox bridge records only from its bridged host-tool
+  endpoints, outside this session. No viewer type changes.
 - Tamper-evident stores: `agent_bridge_session()` refuses to start while
   the store is active, with the store's `PrerequisiteError` naming
   `agent_bridge_session()`, as `agent_bridge()` is refused (decision:
@@ -760,18 +772,21 @@ transport's duties above.
 The session's own behaviour needs no network, Docker or provider: it can
 be exercised inside an eval on `mockllm`, in the ordinary test job.
 
-`sandbox_agent_bridge()` is not changed. If the implementation moves any
-of the shared functions out of `ai/agent/_bridge/sandbox/`, the existing
-Docker tests in `tests/agent/` (`test_bridge_tool_grants.py`,
-`test_bridge_provider_errors.py`, `test_bridge_refusals.py`,
-`test_bridge_headers.py`, `test_bridge_peer_check.py`, and others) are
-run locally with `--runslow --runapi`, as AGENTS.md's gated-test table
-says for agent code (without `--runapi` the live-provider cases are
-skipped even with `--runslow`, and some need an OpenAI or Anthropic key),
-and the CI `log` slow-test area's path filter in
-`.github/workflows/build.yml`, which runs on changes under
-`src/inspect_ai/agent/_bridge/sandbox/`, gains the module they move to.
-If nothing moves, no CI change. No new job or secret.
+The implementation is agent code, so it runs the gated agent tests
+locally with `pytest --runslow --runapi tests/agent/`, as AGENTS.md's
+gated-test table says, whether or not shared functions move: Docker
+running for the slow tests, and an OpenAI or Anthropic key for the
+live-provider cases (without `--runapi` those are skipped even with
+`--runslow`). These include the existing sandbox bridge Docker tests
+(`test_bridge_tool_grants.py`, `test_bridge_provider_errors.py`,
+`test_bridge_refusals.py`, `test_bridge_headers.py`,
+`test_bridge_peer_check.py`, and others), which CI does not run.
+
+The CI `log` slow-test area runs a `sandbox_agent_bridge()` in Docker on
+changes under `src/inspect_ai/agent/_bridge/sandbox/`. If the
+implementation moves any shared function out of that directory, the
+area's path filter in `.github/workflows/build.yml` gains the module it
+moves to; if nothing moves, no CI change. No new job or secret.
 
 ## Implementation plan
 
