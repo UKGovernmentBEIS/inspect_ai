@@ -31,9 +31,9 @@ The core data type underlying the use of datasets with Inspect is the `Sample`, 
 | `id` | `int | str | None` | Optional. Unique identifier for sample. |
 | `description` | `str | None` | Optional. Short statement of what the sample asks of the agent (recorded in the eval log). |
 | `metadata` | `dict[str, Any] | None` | Optional. Arbitrary metadata associated with the sample. |
-| `sandbox` | `str | tuple[str,str]` | Optional. Sandbox environment type (or optionally a tuple with type and config file) | 
-| `files` | `dict[str, str] | None` | Optional. Files that go along with the sample (copied to sandbox environments). |
-| `setup` | `str | None` | Optional. Setup script to run for sample (executed within default sandbox environment). |
+| `sandbox` | `str | tuple[str,str]` | Optional. Sandbox environment type (or optionally a tuple with type and config file). Only read from data files when [mapped explicitly](#sandbox-fields). |
+| `files` | `dict[str, str] | None` | Optional. Files that go along with the sample (copied to sandbox environments). Only read from data files when [mapped explicitly](#sandbox-fields). |
+| `setup` | `str | None` | Optional. Setup script to run for sample (executed within default sandbox environment). Only read from data files when [mapped explicitly](#sandbox-fields). |
 
 : {tbl-colwidths="\[20,40,40\]"}
 
@@ -99,6 +99,32 @@ dataset = json_dataset(
 To read `Sample.description` (a short statement of what the sample asks of the agent) from a dataset field, name the field with `FieldSpec(description=...)`. Descriptions are not read unless the field is named, so existing datasets with a `description` column are unaffected. The description is recorded with the sample in the eval log and appears as the `description` column of `samples_df()`.
 
 A `checkpoint` field is read as the sample's checkpoint configuration (`Sample.checkpoint`). Use `FieldSpec(checkpoint=...)` to read it from a different field, or `FieldSpec(checkpoint=None)` if your dataset has an unrelated `checkpoint` column. Dataset records cannot set the checkpoint `trigger`; set it on the task or eval instead.
+
+### Sandbox Fields {#sandbox-fields}
+
+The `sandbox`, `files`, and `setup` fields are not read from data files unless you name them in a `FieldSpec`:
+
+``` python
+dataset = json_dataset(
+    "ctf.jsonl",
+    FieldSpec(sandbox="sandbox", files="files", setup="setup"),
+)
+```
+
+These fields can run code and read files on the machine running the eval: `setup` is a script, `files` can name paths on the host, and `sandbox` chooses where both of those happen (including the `local` sandbox, which is the host itself). Naming them is how you say that you trust the dataset to do this, in the same way that you trust your task code. If a dataset has these fields and you don't map them, Inspect ignores them and logs a warning.
+
+Samples you create in Python (including in a `record_to_sample` function, described below) can set these fields directly.
+
+For the same reason, images, audio, video, and documents in an `input` read with a `FieldSpec` must be data URIs, http(s) URLs, or file paths inside the dataset's directory (relative paths are resolved against it). These files are read and sent to the model, so a path elsewhere on the host is an error. To use files from other locations, build the input in a `record_to_sample` function.
+
+::: {.callout-note appearance="simple"}
+#### Upgrading from Inspect 0.3.296 or earlier
+
+Earlier versions read `sandbox`, `files`, and `setup` from data files by default, and allowed media paths in `input` to point anywhere on the host. If you have a dataset that relied on that:
+
+-   Records with `sandbox`, `files`, or `setup` fields: add `FieldSpec(sandbox="sandbox", files="files", setup="setup")` (naming only the fields you use). Without it the fields are ignored and a warning is logged.
+-   Records whose `input` names media files outside the dataset's directory: move the files under the dataset's directory, or build the input in a `record_to_sample` function.
+:::
 
 If you need to do more than just map field names and actually do custom processing of the data, you can instead pass a function which takes a `record` (represented as a `dict`) from the underlying file and returns a `Sample`. For example:
 

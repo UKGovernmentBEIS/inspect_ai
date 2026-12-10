@@ -33,7 +33,7 @@ Note that when limits are exceeded during an agent's execution, the way this is 
 -   For agents used via `as_solver()`, if a limit is exceeded then the sample will terminate (this is exactly how sample-level limits work).
 
 
--   For agents that are `run()` directly with limits, their limit exceptions will be caught and returned in a tuple. Limits other than the ones passed to `run()` will propagate up the stack.
+-   For agents that are `run()` directly with limits, a limit error is caught and returned in a tuple when every limit in it was passed to `run()` or entered inside the agent. An error that holds any other limit (for example the sample's) propagates up the stack. `run()` without `limits` catches nothing.
 
     ``` python
     from inspect_ai.agent import run
@@ -48,4 +48,6 @@ Note that when limits are exceeded during an agent's execution, the way this is 
     ```
 
 
--   For tool based agents (`handoff()` and `as_tool()`), if a limit is exceeded then a message to that effect is returned to the model but the *sample continues running*.
+-   For tool based agents (`handoff()` and `as_tool()`), a limit error becomes a message to the model, and the *sample continues running*, only when every limit in it is the agent's own: limits passed to `handoff()` or `as_tool()`, limits entered inside the agent, message limits, and limit errors with no `source` (e.g. a [custom limit](setting-limits.qmd#custom-limit)). Otherwise the error propagates to the nearest enclosing code that owns all of its limits.
+
+A limit error can hold several limits (see [Limit Errors](setting-limits.qmd#limit-errors)).

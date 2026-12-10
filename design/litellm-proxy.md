@@ -295,7 +295,10 @@ completions worked.
 **LiteLLM bugs (reported upstream; not worked around):**
 6. **Streaming Responses with Anthropic doubles the thinking text**
    ([#43010](https://github.com/BerriAI/litellm/issues/43010)) in
-   `encrypted_content`. Anthropic accepts the doubled text; with Claude 4+ the
+   `encrypted_content`. LiteLLM closed it on 2026-10-03 and 1.106 has the
+   fix; the Responses path still does not stream to Anthropic by default
+   (see §9).
+   Anthropic accepts the doubled text; with Claude 4+ the
    reasoning state travels in the signature, so the impact is likely small.
    The same join runs over every block of a message, so interleaved thinking
    may merge text between blocks (not verified).
@@ -359,6 +362,16 @@ finish reason to `stop` and never reads `finishMessage` (the attempted call).
 | Candidate with thought parts, not streamed | `stop`, `reasoning_content`, `thought_signatures`, no text, no tool calls | same, plus `choices[0].provider_specific_fields.native_finish_reason` |
 | Candidate without content, not streamed | **no choices** | `stop` with `native_finish_reason` |
 | Streamed, either way | `stop`, reasoning deltas, nothing else | same (chunks carry no `native_finish_reason`) |
+
+From 1.112 a non-streamed `MALFORMED_FUNCTION_CALL` candidate with no text and
+no tool call is an error instead: LiteLLM resends the request up to its
+`num_retries` (3 upstream requests by default) and then answers 500 "Gemini
+finished with MALFORMED_FUNCTION_CALL and returned no output", with no usage.
+The provider treats that 500 as the malformed turn and records it as the model
+call's error. The OpenAI client resends a 500 twice before the provider sees
+it, so with default settings a turn that exhausts the provider's 3 attempts is
+27 upstream requests. Streams are unchanged (probed 2026-12-08 on 1.110,
+1.112, 1.113 and `main-latest`; 1.110 still returns the turn).
 
 Usage shows what happened: `completion_tokens == reasoning_tokens`,
 `text_tokens: 0`. The provider therefore recognizes the turn by its shape
@@ -527,6 +540,10 @@ message matches its rejection patterns:
 
 The native provider sends `xhigh` for `max` and drops `none`.
 
+Since December 2026 xAI accepts `max` (checked directly for `grok-4.7`,
+`grok-4.6` and `grok-4.3`), though its documentation and SDK stop at `xhigh`.
+It still answers `Invalid reasoning effort.` for a value it does not know.
+
 **Errors.**
 
 - Context overflow becomes `model_length` on all four paths. It matches only
@@ -562,8 +579,10 @@ and removes `strict` from tool schemas on chat. Parallel tool calls work.
    by default, as on the OpenAI route (§9).
 2. Both rejection wordings are recognized (`_litellm_proxy_reasoning_effort`).
    "Invalid reasoning effort." names no value, so it counts as rejecting the
-   value sent. `max` is lowered to `xhigh` and `none` is dropped, with the
-   usual warning (verified live on both paths).
+   value sent. `none` is dropped, with the usual warning (verified live on
+   both paths). `max` was lowered to `xhigh` the same way until xAI began
+   accepting it; the provider now sends `xhigh` for `max` up front
+   (`_mapped_effort`), as the native provider does, with no warning.
 3. `input_too_large` is a context window marker, `upstream_message` reads
    `{"error": "<string>"}` bodies (preferring a sibling `message`), and
    `safety_check` / "can't help with that request" are content policy
@@ -581,8 +600,8 @@ it reaches `handle_stream_error`, so the provider checks
 **Tests.** `grok-4.7` is in the live round-trip matrix, the live Responses
 default test, and `test_live_reasoning_effort_lowered` (every effort on both
 paths, with the value sent upstream). Offline: an `xai` fake in the round-trip
-matrix, `grok-4.7` in the effort guarantee with a fake that rejects `none` and
-`max` in xAI's wording, and `grok-context`, `grok-refusal` and `grok-rate-limit`
+matrix, `grok-4.7` in the effort guarantee with a fake that rejects `none` in
+xAI's wording and accepts `max`, and `grok-context`, `grok-refusal` and `grok-rate-limit`
 error scenarios. Live, on `main-latest` and 1.96.0: 12 passed.
 
 ### Working around LiteLLM behavior
@@ -699,8 +718,9 @@ deployments.
   `model_info=False`. A failure at construction stops an eval at startup
   rather than partway through a run. LiteLLM's `{"error": {"message"}}` text
   is shown when present. A proxy without a database cannot check virtual
-  keys and answers any key but the master key with `400 No connected db.`;
-  one with a database returns 401, which the error reports as a rejected key.
+  keys and answers any key but the master key with `400 No connected db.`
+  (LiteLLM up to 1.110) or 401 (from 1.112); one with a database returns
+  401. The error reports a 401 as a rejected key.
 - The `get_model_info()` dummy-key path already catches exceptions and returns
   None, so it is unaffected.
 - The fetch blocks the event loop once per (base URL, key) per process when
@@ -900,14 +920,21 @@ The messages name what was rejected:
 - the parameter: `<provider> does not support parameters:
   ['reasoning_effort']` (chat), `<model> doesn't support \`reasoning.effort\``
   (Responses);
-- a value: `reasoning_effort=xhigh is not supported` (OpenAI, Azure),
+- a value: `reasoning_effort=xhigh is not supported` (OpenAI, Azure; from
+  1.110 `reasoning.effort=none is not supported` on Responses),
   ``Invalid `reasoning_effort`: 'max'`` (Gemini), `effort='xhigh' is not
-  supported` (Anthropic), and from OpenAI `Unsupported value:
-  'reasoning_effort' does not support 'max'` (chat) or `Unsupported value:
-  'max' is not supported with the 'gpt-5' model` with `param:
-  reasoning.effort` (Responses).
+  supported` (Anthropic), `does not support reasoning_effort=none`
+  (Anthropic and Bedrock; from 1.114 for a Claude model that always thinks),
+  and from OpenAI
+  `Unsupported value: 'reasoning_effort' does not support 'max'` (chat) or
+  `Unsupported value: 'max' is not supported with the 'gpt-5' model` with
+  `param: reasoning.effort` (Responses).
 
-A value rejection counts only when it names the value sent.
+A value rejection counts only when it names the value sent. OpenAI's
+Responses message does not name the parameter. LiteLLM up to 1.110 passes
+OpenAI's error JSON through in the message, and from 1.112 it sends the
+message alone and puts the parameter in the proxy error's own `param`. The
+provider reads both.
 
 **Handling** (`LiteLLMProxyAPI.generate`). On a rejection the provider records
 it for the model (per provider instance), picks the next value, and retries:
@@ -917,7 +944,8 @@ model's default. One warning names the requested and the sent value. Later
 requests use the recorded result without a failed attempt. Rejections are
 fast 400s (LiteLLM's before any upstream call). `supports_max_reasoning_effort()`
 is true, so `max` is sent rather than lowered by the family check (which only
-recognizes OpenAI models, and would lower Claude's `max`).
+recognizes OpenAI models, and would lower Claude's `max`). Grok is the
+exception: its `max` is sent as `xhigh` (see Grok above).
 
 **Limitation.** LiteLLM refuses effort entirely for models its map does not
 mark as reasoning models (e.g. grok-3-mini, and any unknown model on the
@@ -1113,7 +1141,15 @@ verbatim, because the Responses code otherwise requires `store=True` for any
   listed model routes to the alias target, a team alias wins over a key alias
   of the same name, and aliases chain.
 - The master key has no key record (404); a proxy without a database answers
-  500 "Database not connected" (master key) or 400 `no_db_connection`.
+  500 "Database not connected" (master key) or 400 `no_db_connection`. From
+  1.109 the master key's 500 gives no cause (type `internal_error`), and a
+  proxy whose database stops answering gives the same 500.
+  `/health/readiness` tells them apart: it reports `db: "Not connected"`
+  only when the proxy has no database client (probed 2026-12-08 on 1.106,
+  1.110, 1.113 and `main-latest`; the 1.109 boundary is read from the
+  released wheels). A proxy that started without reaching its configured
+  database (`allow_requests_on_db_unavailable`) has no client either, and on
+  `main-latest` no endpoint tells it from a proxy without a database.
 
 So the provider fetches the aliases whenever it fetches `/model/info`
 (cached per base URL and key), merges `{**key, **team}`, follows chains with

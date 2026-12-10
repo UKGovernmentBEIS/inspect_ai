@@ -1,4 +1,11 @@
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+from typing import Any
+
+import anyio
 import pytest
+from anyio.abc import TaskStatus
 from test_helpers.utils import skip_if_github_action, skip_if_no_vllm
 
 from inspect_ai.model import (
@@ -6,6 +13,7 @@ from inspect_ai.model import (
     GenerateConfig,
     get_model,
 )
+from inspect_ai.model._model_config import model_to_model_config
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import _get_model_info_direct, set_model_info
 from inspect_ai.model._providers.vllm import (
@@ -13,6 +21,105 @@ from inspect_ai.model._providers.vllm import (
     VLLMAPI,
     _server_context_length,
 )
+
+
+@pytest.mark.parametrize(
+    "provider,model_args,path",
+    [
+        pytest.param("vllm", {}, "/v1/chat/completions", id="default-lazy"),
+        pytest.param("vllm", {"lazy_init": False}, "/v1/chat/completions", id="eager"),
+        pytest.param("vllm-completions", {}, "/v1/completions", id="completions"),
+    ],
+)
+async def test_vllm_generate_against_http_server(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_model_registry: None,
+    provider: str,
+    model_args: dict[str, Any],
+    path: str,
+) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    paths: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, payload: dict[str, object]) -> None:
+            paths.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def do_GET(self) -> None:
+            self.reply({"data": [{"id": "my-model", "max_model_len": 4096}]})
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            chat = self.path == "/v1/chat/completions"
+            choice = (
+                {"message": {"role": "assistant", "content": "ok"}}
+                if chat
+                else {"text": "ok"}
+            )
+            self.reply(
+                {
+                    "id": "stub-completion",
+                    "created": 0,
+                    "model": "my-model",
+                    "object": "chat.completion" if chat else "text_completion",
+                    "choices": [{"index": 0, "finish_reason": "stop", **choice}],
+                }
+            )
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            async with get_model(
+                f"{provider}/my-model",
+                base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                config=GenerateConfig(max_retries=0),
+                memoize=False,
+                **model_args,
+            ) as model:
+                assert (await model.generate("Hi")).completion == "ok"
+        finally:
+            server.shutdown()
+            thread.join()
+    assert paths == ["/v1/models", path]
+
+
+async def test_vllm_reresolve_preserves_pending_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    api = VLLMAPI("my-model", base_url="http://localhost:8000/v1", lazy_init=False)
+    requests = api._client_requests
+    await api.aclose()
+
+    rebuild_queued = anyio.Event()
+
+    async def request(*, task_status: TaskStatus[anyio.CancelScope]) -> None:
+        with requests.request(), anyio.CancelScope() as scope:
+            task_status.started(scope)
+            await anyio.Event().wait()
+
+    async def rebuild() -> None:
+        rebuild_queued.set()
+        async with requests.rebuild():
+            assert request_scope.cancel_called
+
+    try:
+        async with anyio.create_task_group() as tasks:
+            request_scope = await tasks.start(request)
+            tasks.start_soon(rebuild)
+            await rebuild_queued.wait()
+            await api._resolve_server_off_loop()
+            assert api._client_requests is requests
+            assert requests.rebuilding
+            request_scope.cancel()
+        assert not requests.rebuilding
+    finally:
+        await api.aclose()
 
 
 @pytest.mark.anyio
@@ -364,3 +471,35 @@ async def test_close_reregisters_context_window(
     assert client.calls == 2
     registered = _get_model_info_direct("my/model")
     assert registered is not None and registered.context_length == 8192
+
+
+def test_eager_init_sends_nothing_to_a_redacted_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a base URL read back from an eval log: the model refuses requests, so
+    # the provider must not send its own before that
+    resolved: list[str | None] = []
+    monkeypatch.setattr(
+        VLLMAPI, "_resolve_server", lambda self: resolved.append(self._init_base_url)
+    )
+    for base_url in (
+        "http://<redacted>@localhost:8000/v1",
+        "http://localhost:8000/v1?api-key=<redacted>",
+        "http://localhost:8000/v1",
+    ):
+        VLLMAPI(model_name="org/model", base_url=base_url, lazy_init=False)
+    assert resolved == ["http://localhost:8000/v1"]
+
+
+@pytest.mark.parametrize("lazy_init", [True, False])
+def test_redacted_base_url_is_kept_for_the_log(
+    monkeypatch: pytest.MonkeyPatch, lazy_init: bool
+) -> None:
+    # a log of a model created from a redacted base URL records it again, so
+    # that a retry of that log is refused too
+    monkeypatch.setenv("VLLM_BASE_URL", "http://localhost:9000/v1")
+    base_url = "http://localhost:8000/v1?api-key=<redacted>"
+    model = get_model(
+        "vllm/org/model", base_url=base_url, lazy_init=lazy_init, memoize=False
+    )
+    assert model_to_model_config(model).base_url == base_url

@@ -40,7 +40,13 @@ from inspect_ai.scorer._metric import (
     metric_create,
 )
 from inspect_ai.scorer._metrics import aggregate, grouped
-from inspect_ai.scorer._metrics.std import _t_inv_cdf, ci, ci_wilson, stderr
+from inspect_ai.scorer._metrics.std import (
+    _t_inv_cdf,
+    bootstrap_stderr,
+    ci,
+    ci_wilson,
+    stderr,
+)
 from inspect_ai.scorer._target import Target
 from inspect_ai.solver._task_state import TaskState
 
@@ -1436,6 +1442,126 @@ def test_ci_clustered_bootstrap_runs():
     ]
     interval = ci(method="bootstrap", cluster="c", num_samples=500)(scores)
     assert interval["lower"] <= interval["upper"]
+
+
+def _bootstrap_scores() -> list[SampleScore]:
+    return [
+        SampleScore(
+            score=Score(value=float((i * 13) % 37) / 7),
+            sample_id=i,
+            sample_metadata={"c": i % 5},
+        )
+        for i in range(37)
+    ]
+
+
+def _seeded_bootstrap_metrics(seed: int) -> dict[str, MetricProtocol]:
+    metrics = {
+        "bootstrap_stderr": bootstrap_stderr(num_samples=200, seed=seed),
+        "ci": ci(method="bootstrap", num_samples=200, seed=seed),
+        "ci_cluster": ci(method="bootstrap", cluster="c", num_samples=200, seed=seed),
+    }
+    return {name: cast(MetricProtocol, m) for name, m in metrics.items()}
+
+
+def test_seeded_bootstrap_ignores_global_rng_state() -> None:
+    import numpy as np
+
+    scores = _bootstrap_scores()
+    for name, metric_fn in _seeded_bootstrap_metrics(seed=42).items():
+        np.random.seed(1)
+        first = metric_fn(scores)
+        np.random.seed(2)
+        state_before = np.random.get_state(legacy=False)
+        second = metric_fn(scores)
+        state_after = np.random.get_state(legacy=False)
+        assert first == second, name
+        # a seeded metric must not consume the global state either
+        key_before = state_before["state"].pop("key")
+        key_after = state_after["state"].pop("key")
+        assert np.array_equal(key_before, key_after), name
+        assert state_before == state_after, name
+
+
+def test_seeded_bootstrap_ignores_score_order() -> None:
+    import random
+
+    scores = _bootstrap_scores()
+    shuffled = list(scores)
+    random.Random(7).shuffle(shuffled)
+    # put a different cluster first so the cluster partition order changes too
+    while shuffled[0].sample_metadata == scores[0].sample_metadata:
+        shuffled.append(shuffled.pop(0))
+    for name, metric_fn in _seeded_bootstrap_metrics(seed=42).items():
+        assert metric_fn(scores) == metric_fn(shuffled), name
+
+
+def test_seeded_bootstrap_depends_on_seed() -> None:
+    scores = _bootstrap_scores()
+    a = _seeded_bootstrap_metrics(seed=1)
+    b = _seeded_bootstrap_metrics(seed=2)
+    for name in a:
+        assert a[name](scores) != b[name](scores), name
+
+
+def test_unseeded_bootstrap_matches_global_rng_draws() -> None:
+    # seed=None keeps drawing from NumPy's global state, so results under a
+    # given global seed are unchanged from earlier releases
+    import numpy as np
+
+    scores = _bootstrap_scores()
+    values = [cast(float, s.score.value) for s in scores]
+
+    np.random.seed(0)
+    expected = float(
+        np.std([np.mean(np.random.choice(values, len(values))) for _ in range(200)])
+    )
+    np.random.seed(0)
+    unseeded = cast(MetricProtocol, bootstrap_stderr(num_samples=200))
+    assert unseeded(scores) == expected
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_seeded_bootstrap_recompute_after_reload(tmp_path, log_format: str) -> None:
+    import numpy as np
+
+    from inspect_ai.log import read_eval_log, recompute_metrics, write_eval_log
+
+    @scorer(
+        metrics=[
+            bootstrap_stderr(num_samples=200, seed=42),
+            ci(method="bootstrap", num_samples=200, seed=42),
+            ci(method="bootstrap", cluster="c", num_samples=200, seed=42),
+        ]
+    )
+    def fixed_scorer() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            return Score(value=float((int(state.sample_id) * 13) % 37) / 7)
+
+        return score
+
+    task = Task(
+        dataset=[
+            Sample(id=i, input="q", target="a", metadata={"c": i % 5})
+            for i in range(1, 38)
+        ],
+        scorer=fixed_scorer(),
+    )
+    log = eval(tasks=task, model="mockllm/model", log_dir=str(tmp_path))[0]
+    assert log.status == "success" and log.results is not None
+    expected = [s.model_dump() for s in log.results.scores]
+
+    path = tmp_path / f"saved.{log_format}"
+    write_eval_log(log, path)
+    reloaded = read_eval_log(str(path))
+    assert reloaded.results is not None
+    for metric_result in reloaded.results.scores[0].metrics.values():
+        assert metric_result.params.get("seed") == 42
+
+    for noise in (11, 93):
+        np.random.seed(noise)
+        recompute_metrics(reloaded)
+        assert [s.model_dump() for s in reloaded.results.scores] == expected
 
 
 def test_ci_clustered_missing_metadata_raises():

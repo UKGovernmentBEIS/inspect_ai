@@ -19,6 +19,8 @@ from subprocess import Popen
 import anyio
 import httpx
 
+from inspect_ai._util.httpx import httpx_raise_for_status
+
 logger = logging.getLogger(__name__)
 
 
@@ -253,7 +255,7 @@ def _load_adapter(base_url: str, adapter: LoRAAdapter, api_key: str) -> None:
                 f"  - Adapter rank exceeds server's max_lora_rank"
             )
 
-        response.raise_for_status()
+        httpx_raise_for_status(response)
         logger.info(f"Loaded LoRA adapter: {adapter.name}")
 
 
@@ -266,7 +268,7 @@ def _adapter_on_server(base_url: str, adapter_name: str, api_key: str) -> bool:
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=10.0,
         )
-        response.raise_for_status()
+        httpx_raise_for_status(response)
         model_ids = [m.get("id") for m in response.json().get("data", [])]
         return adapter_name in model_ids
 
