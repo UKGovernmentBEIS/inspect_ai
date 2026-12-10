@@ -182,7 +182,7 @@ def without_excluded_dirs(
 
 
 def list_eval_logs(
-    log_dir: str = os.environ.get("INSPECT_LOG_DIR", "./logs"),
+    log_dir: str | None = None,
     formats: list[Literal["eval", "json"]] | None = None,
     filter: Callable[[EvalLog], bool] | None = None,
     recursive: bool = True,
@@ -196,7 +196,7 @@ def list_eval_logs(
     names) are not listed.
 
     Args:
-      log_dir (str): Log directory (defaults to INSPECT_LOG_DIR)
+      log_dir (str | None): Log directory (defaults to INSPECT_LOG_DIR)
       formats (Literal["eval", "json"]): Formats to list (default
         to listing all formats)
       filter (Callable[[EvalLog], bool]): Filter to limit logs returned.
@@ -211,6 +211,8 @@ def list_eval_logs(
        List of EvalLog Info.
 
     """
+    if log_dir is None:
+        log_dir = os.environ.get("INSPECT_LOG_DIR", "./logs")
     # don't mix trio and asyncio (guard only the filter path: it reads log
     # headers via the trio-incompatible sync read_eval_log; unfiltered listing
     # is called from async code and only reads headers as a best-effort
@@ -240,7 +242,7 @@ def list_eval_logs(
 
 
 async def list_eval_logs_async(
-    log_dir: str = os.environ.get("INSPECT_LOG_DIR", "./logs"),
+    log_dir: str | None = None,
     formats: list[Literal["eval", "json"]] | None = None,
     filter: Callable[[EvalLog], bool] | None = None,
     recursive: bool = True,
@@ -259,7 +261,7 @@ async def list_eval_logs_async(
     context.
 
     Args:
-      log_dir (str): Log directory (defaults to INSPECT_LOG_DIR)
+      log_dir (str | None): Log directory (defaults to INSPECT_LOG_DIR)
       formats (Literal["eval", "json"]): Formats to list (default
         to listing all formats)
       filter (Callable[[EvalLog], bool]): Filter to limit logs returned.
@@ -274,6 +276,8 @@ async def list_eval_logs_async(
        List of EvalLog Info.
 
     """
+    if log_dir is None:
+        log_dir = os.environ.get("INSPECT_LOG_DIR", "./logs")
     logger.debug(f"Listing eval logs for {log_dir}")
     eval_logs = await _list_eval_logs_async(
         log_dir, formats, recursive, descending, fs_options
