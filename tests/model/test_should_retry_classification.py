@@ -929,7 +929,7 @@ def test_bedrock_cut_off_stream_classifies_as_transient() -> None:
 
 
 def test_bedrock_client_payload_non_encoding_cause_does_not_retry() -> None:
-    """A payload error that is not a cut-off body (corrupt compression) fails."""
+    """A payload error without an aiohttp payload parser cause is not retried."""
     import aiohttp
 
     from inspect_ai.model._providers.bedrock import BedrockAPI
@@ -944,8 +944,7 @@ def test_bedrock_client_payload_non_encoding_cause_does_not_retry() -> None:
     assert decision.retry is False
 
 
-@pytest.mark.parametrize("missing", ["a stop reason", "usage"])
-def test_bedrock_stream_ended_early_classifies_as_transient(missing: str) -> None:
+def test_bedrock_stream_without_stop_reason_classifies_as_transient() -> None:
     from inspect_ai.model._providers.bedrock import (
         BedrockAPI,
         BedrockStreamEndedError,
@@ -953,7 +952,7 @@ def test_bedrock_stream_ended_early_classifies_as_transient(missing: str) -> Non
 
     api = BedrockAPI.__new__(BedrockAPI)
     ex = BedrockStreamEndedError(
-        f"Streaming response ended without delivering {missing}."
+        "Streaming response ended without delivering a stop reason."
     )
     decision = api.should_retry(ex)
     assert isinstance(decision, RetryDecision)

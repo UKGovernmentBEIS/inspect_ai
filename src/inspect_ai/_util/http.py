@@ -26,14 +26,13 @@ def status_code_of(ex: BaseException) -> int | None:
 
 
 def is_truncated_aiohttp_payload(ex: BaseException) -> bool:
-    """Whether `ex` is an aiohttp response body cut off part-way through.
+    """Whether `ex` is an aiohttp payload parser error.
 
     aiohttp raises `ClientPayloadError` with the parser error as its
-    `__cause__`. A `PayloadEncodingError` cause covers both the chunked
+    `__cause__`. A `PayloadEncodingError` cause includes the chunked
     (`TransferEncodingError`) and Content-Length (`ContentLengthError`)
-    framings of a body cut off mid-stream (connection reset by the peer or
-    an intermediary), which a retry can recover from. Other causes, such as
-    corrupt compression, are not truncation.
+    errors of a body cut off part-way through (connection reset by the peer
+    or an intermediary), which a retry can recover from.
     """
     try:
         import aiohttp

@@ -430,7 +430,7 @@ async def test_bedrock_stream_without_usage_raises() -> None:
         {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}},
         {"messageStop": {"stopReason": "end_turn"}},
     ]
-    with pytest.raises(BedrockStreamEndedError, match="without delivering usage"):
+    with pytest.raises(RuntimeError, match="without delivering usage"):
         await converse_response_from_stream(_events(events))
 
 

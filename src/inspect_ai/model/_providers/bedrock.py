@@ -1167,11 +1167,11 @@ class BedrockAPI(ModelAPI):
 
 
 class BedrockStreamEndedError(RuntimeError):
-    """A ConverseStream response ended before its stop reason or usage.
+    """A ConverseStream response ended before its stop reason.
 
-    A well-formed stream ends with `messageStop` and then a `metadata` event.
-    One that ends without them was cut short by the server or the
-    connection, so `BedrockAPI.should_retry` retries it as transient.
+    A well-formed stream delivers `messageStop`. One that ends without it
+    was cut short by the server or the connection, so
+    `BedrockAPI.should_retry` retries it as transient.
     """
 
 
@@ -1349,9 +1349,7 @@ async def converse_response_from_stream(
     if usage is None:
         # the metadata event trails messageStop on every well-formed stream;
         # fabricating zero usage here would silently under-count tokens
-        raise BedrockStreamEndedError(
-            "Streaming response ended without delivering usage."
-        )
+        raise RuntimeError("Streaming response ended without delivering usage.")
 
     content: list[ConverseMessageContent] = []
     for index in sorted(blocks):
