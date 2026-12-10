@@ -82,8 +82,13 @@ The aim is a small set of rules a consumer can rely on.
    opened only in another sibling.
 2. **Record, then check.** After a provider call, Inspect records the call
    into every token and cost node that meters it, and a generation's turn
-   into every turn node, then runs one check. Before each provider dispatch
-   it runs the same check with `>=` in place of `>`.
+   into every turn node, then runs one check. Before each model attempt
+   (each `generate()` or native compaction attempt of the model layer) it
+   runs the same check with `>=` in place of `>`. A provider's own
+   continuation requests within an attempt (Anthropic's pause-turn chain,
+   Google's continuation and malformed-function-call retry loops) belong
+   to that admitted attempt: they are
+   not checked one by one, and their usage is checked when it returns.
 3. **One check.** The check walks the token, cost and turn trees root to
    leaf, skipping suspended kinds, and raises every node that has been
    reached, as one error. After a call it uses `>`, so an outer node the
@@ -416,7 +421,7 @@ and the raise at unwind is `_error_after_unwind()` in
   no model call or tool (a host-tool request's ordinary server, tool, depth
   and grant rejections still come first);
 - a generation request admitted before the limit was kept makes its
-  remaining provider calls under node state alone: each refuses a reached
+  remaining model attempts under node state alone: each refuses a reached
   token, cost or turn node on its own path and checks its own
   conversation's message limit, so it continues when the kept limit is a
   message limit, a sourceless limit, or a limit entered only on another
@@ -430,7 +435,8 @@ and the raise at unwind is `_error_after_unwind()` in
 - a kept limit whose budget a `limit` setter or a live override has since
   raised no longer refuses admitted work; the entry refusal still uses it.
 
-Spend after a kept limit is bounded by the work already in flight and the
+Spend after a kept limit is bounded by the work already in flight
+(including provider continuations within an admitted attempt) and the
 limits on its own path. Because kept limits accumulate, the order in which
 requests reach them does not change what the bridge raises, and a bridge
 inside a tool hands the tool's ownership test every limit it kept.
@@ -571,14 +577,15 @@ inspect_swarm does for each member.
    exit check ("Recovery boundaries"). For a bridged agent the error arrives
    when its CLI exits.
 2. **A reached limit stays reached under its current budget.** Within the
-   attempt, every later dispatch under the node, including the runtime's
-   own model calls, native compaction and bridged requests, is refused with
+   attempt, every later model attempt under the node, including the
+   runtime's own model calls, native compaction and bridged requests, is refused with
    its error or one holding it and every other node since reached.
    Suspended approval, review and sentinel calls are not refused. Raising or
    removing the budget (a `limit` setter, a live override) lets dispatch
    through again, except at a sandbox bridge that has already kept the
-   limit, which refuses new requests until it unwinds. Calls already dispatched complete, are recorded, and run
-   the post-call check against the nodes' current totals, raising every
+   limit, which refuses new requests until it unwinds. Attempts already
+   admitted complete, with any provider continuations, are recorded, and
+   run the post-call check against the nodes' current totals, raising every
    node past its budget whichever call put it there; a call that adds no
    usage has no exemption. A generation a sentinel sidecar recovers as a
    refusal records and checks only billed usage it supplies.
