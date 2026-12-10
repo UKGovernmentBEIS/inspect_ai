@@ -5,8 +5,8 @@
 `sandbox_agent_bridge()` does two jobs today: it is Inspect's side of the
 bridge (model routing, filters, approval, limits, recording, the tracked
 agent state) and it is one particular transport (an HTTP proxy in the
-sandbox that relays requests through a file queue). This design separates
-the two. A new public async context manager, `agent_bridge_session()`,
+sandbox that relays requests through a file queue). This design makes the
+Inspect side available on its own. A new public async context manager, `agent_bridge_session()`,
 opens the Inspect side alone and yields a session whose methods each take
 one parsed model request body (an OpenAI Chat Completions, OpenAI
 Responses, Anthropic Messages or Google `generateContent` body) and return
@@ -26,9 +26,9 @@ and joining its handler tasks before the session closes, and for code
 around the session that lets the error it raises propagate. Handlers never
 raise a sample-ending error: the session answers the request with an error
 response and ends the sample itself by raising the error when its block
-exits. `sandbox_agent_bridge()`
-becomes the session plus its existing proxy transport, with an unchanged
-signature and unchanged behaviour.
+exits. The session is built from the same functions
+`sandbox_agent_bridge()` uses today; `sandbox_agent_bridge()` itself is
+not changed.
 
 ## Why
 
@@ -61,11 +61,13 @@ Goals:
   included.
 - The same restrictions, recording and sample-ending behaviour for every
   transport, owned by the session rather than by each transport.
-- `sandbox_agent_bridge()` rebuilt on the session with no change a caller,
-  a log reader or the shipped sandbox proxy can see.
+- `sandbox_agent_bridge()` unchanged; the session reuses the functions it
+  is built from rather than copying them.
 
 Non-goals:
 
+- Rebuilding `sandbox_agent_bridge()` on the session (see Not this
+  design).
 - A `transport=` parameter on `sandbox_agent_bridge()` or a public
   transport interface. The issue leaves this for later; a transport wraps
   the session in its own context manager (see Not this design).
@@ -414,8 +416,8 @@ cancels its generation as cancelling any sample subtask does, the same
 path an in-process `agent_bridge()` takes when the scaffold's own task is
 cancelled. What the bridge recorded before the cancellation stays, as it
 does today for a response lost before it reached the scaffold. (Execution
-grants for bridged host tools belong to the sandbox transport's private
-path, which does not cancel its handlers this way.) A transport that
+grants for bridged host tools belong to `sandbox_agent_bridge()`, which
+does not cancel its handlers this way.) A transport that
 wants today's sandbox behaviour, where the proxy giving up does not stop
 the host's work, does not cancel the handler.
 
@@ -476,18 +478,18 @@ rules hold for every transport:
   today.
 - **Other errors** from the block propagate unchanged.
 
-The sandbox transport keeps today's termination path: its dispatcher
-answers the request with a `Terminating` reply and raises the termination
-out of the service task, so the sandbox bridge's behaviour and the
-replies existing tests assert do not change.
+The session has one termination route, the failure monitor. The sandbox
+dispatcher's route (answer with a `Terminating` reply, then raise out of
+the service task) stays in `sandbox_agent_bridge()`, which this design
+does not change.
 
 <a id="limits"></a>**Limits.** A limit a generation reaches is answered as
 an error response and kept; every later request is refused with it. When
 the block exits, the session raises the combined error of the kept limits,
 with any limit the block unwound with added, so the scope that set each
 limit (`run()`, the sample, an `apply_limits()` around the session) handles
-it as for a native agent. This is `_error_after_unwind`'s rule today, moved
-into the session.
+it as for a native agent. This is `_error_after_unwind`'s rule today,
+reused by the session.
 
 That rule only reaches owners whose scopes are still open when the block
 exits, so a handler runs only under the limit owners the session was
@@ -514,94 +516,86 @@ entry state, as for any other code that task runs.
 
 ### Ownership
 
-The diagram shows the same view with the session, for two bridged
-agents: one served by a custom transport through the public handlers,
-and one served by `sandbox_agent_bridge()`, which is its own session,
-entered through the private path, plus the sandbox transport. Each
-session has its own bridge state, failure monitor and exit; the
-processing code is shared, not a runtime instance. Handlers run in the
-transport's tasks; each transport owns its tasks and they end before its
-session closes. The sandbox transport keeps today's termination route:
-its dispatcher answers with a `Terminating` reply and then raises.
+The diagram shows the same view with the session: a session served by a
+custom transport, beside an unchanged `sandbox_agent_bridge()`. Each
+block has its own bridge state, failure monitor and exit; both call the
+same existing functions, which the session imports rather than copies.
+Handlers run in the transport's tasks; the transport owns those tasks and
+they end before the session closes.
 
 ```mermaid
 flowchart TB
-    subgraph s1["agent_bridge_session() block, custom transport"]
+    subgraph s1["agent_bridge_session() block"]
         BODY1["agent's task: the block body<br/>under untracked_sandbox_execs()"]
         HANDLERS["handlers: chat_completions, responses,<br/>anthropic_messages, google_generate_content<br/>misuse checks, returns AgentBridgeResponse"]
-        CORE1["bridge processing, this session's state<br/>routing, header and media rules, translation,<br/>filters, approval, limits, recording"]
-        MONF1["failure monitor task<br/>(session task group)"]
-        EXIT1["session exit: termination, then<br/>requested failure or kept limits"]
+        MONF1["_monitor_failure task<br/>(session task group)"]
+        EXIT1["session exit: termination, then<br/>_error_after_unwind"]
         subgraph custom["custom transport, opened inside the block"]
             RECV["receiver: request format, authentication,<br/>size, rate, timeouts, SSE"]
             TTG["transport task group: one task per request,<br/>awaits a handler; cancelled and joined<br/>before the session closes"]
         end
     end
-    subgraph s2["sandbox_agent_bridge() block: its own session, entered privately"]
+    subgraph shared["existing functions, shared"]
+        FWD["_forward_provider_errors(generate_*)"]
+        STATE["bridge state<br/>routing, header and media rules, translation,<br/>filters, approval, limits, recording"]
+    end
+    subgraph s2["sandbox_agent_bridge() block, unchanged"]
         BODY2["agent's task: the block body<br/>under untracked_sandbox_execs()"]
-        CORE2["bridge processing, this session's state<br/>(same code as above)"]
-        MONF2["failure monitor task<br/>(session task group)"]
-        EXIT2["session exit: termination, then<br/>requested failure or kept limits"]
-        subgraph sbt["sandbox transport"]
-            SSVC["sandbox_service dispatcher task<br/>and per-request tasks"]
-            SMON["proxy injection, _monitor_proxy,<br/>identity-scope wait"]
-            STOOLS["bridged tools: list_tools, call_tool"]
-        end
+        SSVC["sandbox_service dispatcher task<br/>and per-request tasks"]
+        SMON["proxy injection, _monitor_proxy,<br/>identity-scope wait"]
+        STOOLS["bridged tools: list_tools, call_tool"]
+        MONF2["_monitor_failure task"]
+        EXIT2["block exit: _error_after_unwind,<br/>termination wins"]
     end
     CLIENT["client of the custom transport<br/>(agent in a sandbox, or elsewhere)"]
-    SPROXY["model proxy and file queue<br/>in the sandbox, unchanged"]
+    SPROXY["model proxy and file queue<br/>in the sandbox"]
     CLIENT --> RECV
     BODY1 -->|"opens"| RECV
     RECV --> TTG
     TTG -->|"await handler"| HANDLERS
-    HANDLERS --> CORE1
-    CORE1 -.->|"requested failure, termination"| MONF1
+    HANDLERS --> FWD
+    FWD --> STATE
+    HANDLERS -.->|"requested failure, termination"| MONF1
     MONF1 -.->|"cancel the block"| BODY1
     BODY1 -.->|"unwinds into"| EXIT1
     SPROXY --> SSVC
-    SSVC -->|"private path"| CORE2
+    SSVC --> FWD
     SSVC --> STOOLS
-    CORE2 -.->|"requested failure"| MONF2
-    MONF2 -.->|"cancel the block"| BODY2
     SSVC -.->|"termination, raised after the Terminating reply"| BODY2
+    FWD -.->|"requested failure"| MONF2
+    MONF2 -.->|"cancel the block"| BODY2
     SMON -.->|"proxy exits with a failure, or (inside an identity scope) before listening"| BODY2
     BODY2 -.->|"unwinds into"| EXIT2
 ```
 
 | Work | Owner |
 |---|---|
-| Model routing, header and media rules, withheld capabilities, translation, filters, approval, grants, limits, recording, tracked state, checkpointing | Session (the existing `AgentBridge`/`SandboxAgentBridge` code and the bridge's `util` and per-API modules) |
-| Error bodies per API, failure monitor (requested failures and terminations), kept limits at exit, the misuse checks on each call, the refusal under a tamper-evident store | Session (new module `ai/agent/_bridge/session.py`) |
+| Model routing, header and media rules, withheld capabilities, translation, filters, approval, limits, recording, tracked state, checkpointing; provider-error forwarding, the four generate closures, the failure monitor and the exit rules | Existing code, shared: the bridge state classes, the bridge's `util` and per-API modules, and the standalone functions in `ai/agent/_bridge/sandbox/` (`_forward_provider_errors`, `generate_completions` and the other three, `_monitor_failure`, `_error_after_unwind`) |
+| The session block, the four handlers, error bodies per API, the termination route through the failure monitor and its precedence at exit, the misuse checks on each call, the entry refusals | Session (new module `ai/agent/_bridge/session.py`, error bodies in `ai/agent/_bridge/_errors.py`) |
 | Receiving requests, request format checks, authentication, size, rate, concurrency and timeout limits, SSE, owning and joining its handler tasks, process supervision, cleanup | Transport |
 
-`sandbox_agent_bridge()` becomes `agent_bridge_session()` plus the
-sandbox transport in `ai/agent/_bridge/sandbox/`: tool injection,
-`sandbox_service()`, the proxy and its monitors, the identity-scope wait,
-the tamper-evident store check for bridged tools, bridged tools
-(`list_tools`, `call_tool`, `mcp_server_configs`), which the session holds
-privately for it. The sandbox transport enters the session through its
-private path, which skips the public session's entry refusals (the store
-refusal and the active-sample requirement), so `sandbox_agent_bridge()`
-keeps every entry context it has today: under the store, in interim
-scoring, and without an active sample as its faked-sandbox tests enter it
-(decision: Ransom, 2026-12-10). Its `SandboxAgentBridge` keeps every public
-attribute (`state`, `port`, `mcp_server_configs`, `bridged_tools`), and the
-service keeps the RPC result format the shipped proxy reads
-(`PROVIDER_ERROR_KEY` payloads, RPC errors for tool failures): the sandbox
-transport calls the session's processing and encodes its answers as today,
-so no sandbox tools release is needed. Which class holds which attribute,
-and how the sandbox transport reaches the session's processing below the
-public handlers, is the implementation's choice, provided the public
-attributes and the proxy's wire format stay.
+`sandbox_agent_bridge()` is not changed, apart from any import moves the
+implementation makes: it keeps its proxy wire format, bridged tools,
+termination route and every entry context it has today. The session builds
+its bridge state with the existing bridge class (the spike constructed a
+`SandboxAgentBridge` with no sandbox); whether it uses that class with
+its sandbox-only attributes unused or a slimmer one, and whether the
+shared functions stay in `sandbox/` or move to a shared module, is the
+implementation's choice, provided `sandbox_agent_bridge()` is unchanged.
 
 ### Cost check
 
 - Handlers in the caller's task: no new mechanism; the spike shows the
   processing already runs there.
-- Failure monitor, kept limits, exit rules: moved from
-  `sandbox_agent_bridge()`, not new. A termination from a public handler
-  uses the same monitor, which must let a termination replace an earlier
-  requested failure (`request_fail` keeps the first error today).
+- Failure monitor, kept limits, exit rules, provider-error forwarding and
+  the generate closures: the existing functions, reused. A termination from
+  a public handler goes to the same monitor, which must let a termination
+  replace an earlier requested failure (`request_fail` keeps the first
+  error today); `sandbox_agent_bridge()` never routes a termination there,
+  so that precedence does not change its behaviour.
+- The session block itself: about the size of the supervision part of
+  `sandbox_agent_bridge()`'s body (a task group, the monitor task, the
+  exit handling), without the sandbox, proxy and bridged-tool parts.
 - Error bodies: three small functions mirrored from the proxy.
 - Misuse checks: compare the running event loop, `sample_active()` and
   the innermost limit of each kind with those recorded at entry, and a
@@ -637,6 +631,17 @@ it), rather than either being silently ignored; and the only cost of cancelling 
 the accounting undercount described under [Cancellation](#cancellation).
 Which task runs a handler is public behaviour, so switching later changes
 which approvers, limits and spans apply to existing transports.
+
+**Rebuild `sandbox_agent_bridge()` on the session now.** One host-side
+block for both, with the sandbox bridge reaching the session through a
+private path. The rebuilt sandbox bridge would skip almost every public
+feature: it needs the shipped proxy's wire format, bridged tools, its own
+termination reply, and entry contexts the public session refuses (the
+tamper-evident store, interim scoring, tests with no active sample). The
+two would share only about 25 lines of skeleton beyond the functions both
+already call, while the private path and its list of bypassed checks drew
+review findings of their own. Deferred (decision: Ransom, 2026-12-10;
+see Not this design).
 
 **Raise a termination to the transport and keep it.** The handler would
 raise `TerminateSampleError` so the transport could answer before letting
@@ -686,11 +691,8 @@ not apply to every transport. It can be added later on top of the session.
 
 No migration required.
 
-- `sandbox_agent_bridge()`: same signature, yields the same
-  `SandboxAgentBridge` with the same attributes; same requests served,
-  replies, errors, events, limits and sample-ending behaviour. The proxy and
-  its RPC format do not change, and it can be entered wherever it can
-  today.
+- `sandbox_agent_bridge()`: not changed, apart from any import moves.
+  The proxy and its RPC format do not change.
 - New public names in `inspect_ai.agent`: `agent_bridge_session`,
   `AgentBridgeSession`, `AgentBridgeResponse`. Additive.
 - `agent_bridge()` (in-process) is unchanged.
@@ -735,7 +737,7 @@ What the session does not do, and a transport must:
 
 - **Authentication.** The session cannot tell who sent a request. Anyone
   the transport lets through drives the eval's model with the eval's
-  credentials, within the configuration above. The sandbox transport's
+  credentials, within the configuration above. The sandbox bridge's
   peer check is described in
   [Sandbox identity scopes and the peer check](agent-bridge-trust-model.md#sandbox-identity-scopes-and-the-peer-check).
 - **Resource limits.** Body size, request rate, concurrency and timeouts.
@@ -749,60 +751,50 @@ What the session does not do, and a transport must:
 A transport may refuse more than the session does (text-only requests, one
 API), which narrows the surface further.
 
-The trust model document gains the session/transport split: the session is
-the host-side boundary for every transport, and the sandbox proxy and
-service queue become the sandbox transport's components.
+The trust model document gains the session as a second host-side entry
+point beside `sandbox_agent_bridge()`, sharing its processing, with the
+transport's duties above.
 
 ## Test environment
 
 The session's own behaviour needs no network, Docker or provider: it can
 be exercised inside an eval on `mockllm`, in the ordinary test job.
 
-The `sandbox_agent_bridge()` refactor is covered by the existing Docker
-tests in `tests/agent/` (`test_bridge_tool_grants.py`,
+`sandbox_agent_bridge()` is not changed. If the implementation moves any
+of the shared functions out of `ai/agent/_bridge/sandbox/`, the existing
+Docker tests in `tests/agent/` (`test_bridge_tool_grants.py`,
 `test_bridge_provider_errors.py`, `test_bridge_refusals.py`,
-`test_bridge_headers.py`, `test_bridge_peer_check.py`, and others), which
-CI does not run; they are run locally with `--runslow --runapi` as
-AGENTS.md's gated-test table says for agent code. `--runapi` is needed
-as well as the provider credentials: without it the live-provider cases
-(such as the live host-ID tests in `test_bridge_approval.py`) are skipped
-even with `--runslow`, and some cases need an OpenAI or Anthropic key.
-
-The CI `log` slow-test area exercises a `sandbox_agent_bridge()` in
-Docker and runs on changes under `src/inspect_ai/agent/_bridge/sandbox/`.
-The shared processing moves out of that directory, so the area's path
-filter in `.github/workflows/build.yml` gains the new session and error
-modules (`src/inspect_ai/agent/_bridge/session.py`,
-`src/inspect_ai/agent/_bridge/_errors.py`), and a change to them runs the
-same Docker coverage. No new job or secret.
+`test_bridge_headers.py`, `test_bridge_peer_check.py`, and others) are
+run locally with `--runslow --runapi`, as AGENTS.md's gated-test table
+says for agent code (without `--runapi` the live-provider cases are
+skipped even with `--runslow`, and some need an OpenAI or Anthropic key),
+and the CI `log` slow-test area's path filter in
+`.github/workflows/build.yml`, which runs on changes under
+`src/inspect_ai/agent/_bridge/sandbox/`, gains the module they move to.
+If nothing moves, no CI change. No new job or secret.
 
 ## Implementation plan
 
-1. **Move the supervision into a session, privately.** Add
-   `ai/agent/_bridge/session.py` with the session context manager, the
-   failure monitor and the exit rules moved from `sandbox/bridge.py`
-   (`_monitor_failure`, `_error_after_unwind` and its helpers), and move
-   the transport-independent generate methods and `_forward_provider_errors`
-   out of `sandbox/service.py`. Rebuild `sandbox_agent_bridge()` on it,
-   keeping bridged tools and the tamper-evident check on the sandbox side.
-   Add `session.py` and `_errors.py` to the `log` slow-test area's path
-   filter. Files: `ai/agent/_bridge/session.py`, `sandbox/bridge.py`,
-   `sandbox/service.py`, `sandbox/types.py`, `sandbox/host_tool.py` as
-   needed, `.github/workflows/build.yml`.
-2. **Public handlers and responses.** Add `AgentBridgeSession`,
-   `AgentBridgeResponse`, the misuse checks, the active-sample entry
-   requirement (public session only), the refusal under a
+1. **Session and handlers.** Add `ai/agent/_bridge/session.py` with
+   `agent_bridge_session()`, `AgentBridgeSession` and
+   `AgentBridgeResponse`, built from the existing functions
+   (`_monitor_failure`, `_error_after_unwind` and its helpers,
+   `_forward_provider_errors`, the four generate closures): the misuse
+   checks, the active-sample entry requirement, the refusal under a
    tamper-evident store, header mapping normalization, the termination
-   route through the failure monitor, and the per-API error bodies
-   (`ai/agent/_bridge/_errors.py`), and export the three names from
-   `inspect_ai/agent/__init__.py`.
-3. **Docs.** A "Custom transports" section in `docs/agent-bridge.qmd`
+   route through the failure monitor with its precedence, and the per-API
+   error bodies (`ai/agent/_bridge/_errors.py`). Export the three names
+   from `inspect_ai/agent/__init__.py`. `sandbox_agent_bridge()` is not
+   changed beyond import moves; if a shared function moves out of
+   `sandbox/`, also extend the `log` area's path filter in
+   `.github/workflows/build.yml`.
+2. **Docs.** A "Custom transports" section in `docs/agent-bridge.qmd`
    (handler contract, what the transport owns, task ownership, the limit
    rule, preserving the session's error and shielding cleanup, the
    example), the reference pages, the refused
    `agent_bridge_session()` in the Supported Setups table and prose of
-   `docs/tamper-evident-logs.qmd`, the session/transport split in
-   `design/agent-bridge-trust-model.md`, and every authored working-time
+   `docs/tamper-evident-logs.qmd`, the session as a second host-side entry
+   point in `design/agent-bridge-trust-model.md`, and every authored working-time
    description that names `sandbox_agent_bridge()` as untracked, which
    gains `agent_bridge_session()`: `working_limit()` and
    `suspend_working_limit()` in `ai/util/_limit.py`, the two working-time
@@ -819,6 +811,13 @@ None.
 
 ## Not this design
 
+- Rebuilding `sandbox_agent_bridge()` on the session, as a later change
+  that preserves behaviour and has its own Docker run. That change must
+  say how the sandbox transport keeps a termination that arrives after the
+  agent completes: today one `except` block in `sandbox_agent_bridge()`
+  applies a termination first, then a requested failure or kept limit,
+  then swallows a cleanup error after the agent completed, and splitting
+  those across two layers can swallow a late termination.
 - A `transport=` parameter on `sandbox_agent_bridge()` and a public
   transport protocol.
 - A host-side helper that turns a complete response into SSE events, which
