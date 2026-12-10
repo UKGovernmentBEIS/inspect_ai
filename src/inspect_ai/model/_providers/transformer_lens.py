@@ -1,5 +1,12 @@
+import threading
+import weakref
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from functools import partial
 from typing import Any
 
+import anyio
+import torch  # type: ignore[import-not-found]  # torch is not installed in CI (not in uv.lock)
 from transformer_lens import TransformerBridge  # type: ignore
 
 from inspect_ai._util.content import (
@@ -49,6 +56,8 @@ class TransformerLensAPI(ModelAPI):
         )
         self.tl_generate_args = model_args["tl_generate_args"]
 
+        self._generate_lock = _bridge_lock(self.model)
+
     async def generate(
         self,
         input: list[ChatMessage],
@@ -59,10 +68,21 @@ class TransformerLensAPI(ModelAPI):
         # convert input to a list of strings
         input_str = message_content_to_string(input)
 
-        input_and_response = self.model.generate(
-            input=input_str,
-            **self.tl_generate_args,
-        )
+        torch_state = _capture_torch_state()
+
+        await _acquire_bridge_lock(self._generate_lock)
+        # whoever takes the handoff lock first releases the bridge lock: the
+        # worker thread once generate() returns, or this task if the thread
+        # never started
+        handoff = threading.Lock()
+        try:
+            input_and_response = await anyio.to_thread.run_sync(
+                partial(self._generate_sync, input_str, torch_state, handoff)
+            )
+        except BaseException:
+            if handoff.acquire(blocking=False):
+                self._generate_lock.release()
+            raise
         assert isinstance(input_and_response, str), (
             "List[str] and Tensor are not supported yet"
         )
@@ -79,6 +99,100 @@ class TransformerLensAPI(ModelAPI):
         )
 
         return ModelOutput(model=self.model_name, choices=[choice])
+
+    def _generate_sync(
+        self,
+        input_str: str,
+        torch_state: Callable[[], AbstractContextManager[None]],
+        handoff: threading.Lock,
+    ) -> Any:
+        if not handoff.acquire(blocking=False):
+            # the caller was cancelled before this thread started and has
+            # already released the bridge, so skip a generation nobody awaits
+            return None
+        # the worker thread releases the bridge lock, so it stays held until
+        # the bridge returns, even if the awaiting task was cancelled first
+        try:
+            with torch_state():
+                return self.model.generate(input=input_str, **self.tl_generate_args)
+        finally:
+            self._generate_lock.release()
+
+
+# TransformerBridge makes no thread-safety guarantees, so generate() calls on
+# one bridge run one at a time, across every provider instance that shares it.
+# The locks are kept outside the bridge so the bridge stays copyable and
+# picklable, and an entry goes away when its bridge is garbage collected. The
+# registry needs no lock of its own: it is only touched from the provider's
+# __init__, and setdefault() is one dict operation.
+_bridge_locks: "weakref.WeakKeyDictionary[Any, threading.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _bridge_lock(bridge: Any) -> threading.Lock:
+    return _bridge_locks.setdefault(bridge, threading.Lock())
+
+
+_BRIDGE_LOCK_POLL_INTERVAL = 0.01
+
+
+async def _acquire_bridge_lock(lock: threading.Lock) -> None:
+    """Wait for the bridge lock on the event loop.
+
+    Polling keeps the wait cancellable by timeouts and Task.cancel(), and a
+    waiting call holds no worker thread. A blocking acquire in a worker
+    thread would be neither.
+    """
+    while not lock.acquire(blocking=False):
+        await anyio.sleep(_BRIDGE_LOCK_POLL_INTERVAL)
+
+
+_AUTOCAST_DEVICE_TYPES = (
+    "cpu",
+    "cuda",
+    "mps",
+    "xpu",
+    "hpu",
+    "xla",
+    "mtia",
+    "maia",
+    "privateuseone",
+)
+
+
+def _capture_torch_state() -> Callable[[], AbstractContextManager[None]]:
+    """Capture the calling thread's grad, inference and autocast modes.
+
+    PyTorch keeps these modes per thread, so a worker thread starts with the
+    defaults. The returned factory gives a context manager that applies the
+    captured modes in whichever thread enters it. Other per-thread PyTorch
+    state, such as dispatch and function mode stacks, is not carried over.
+    """
+    inference_mode = torch.is_inference_mode_enabled()
+    grad_enabled = torch.is_grad_enabled()
+    autocast_cache = torch.is_autocast_cache_enabled()
+    autocast = [
+        (device_type, torch.get_autocast_dtype(device_type))
+        for device_type in _AUTOCAST_DEVICE_TYPES
+        if torch.amp.is_autocast_available(device_type)
+        and torch.is_autocast_enabled(device_type)
+    ]
+
+    @contextmanager
+    def apply() -> Iterator[None]:
+        with ExitStack() as stack:
+            stack.enter_context(torch.inference_mode(inference_mode))
+            stack.enter_context(torch.set_grad_enabled(grad_enabled))
+            for device_type, dtype in autocast:
+                stack.enter_context(
+                    torch.autocast(
+                        device_type, dtype=dtype, cache_enabled=autocast_cache
+                    )
+                )
+            yield
+
+    return apply
 
 
 def message_content_to_string(messages: list[ChatMessage]) -> str:

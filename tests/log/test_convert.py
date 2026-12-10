@@ -1,9 +1,12 @@
+import importlib
 import json
+import os
 import pathlib
 import re
 import shutil
 import zipfile
 from typing import Any, Callable, Literal, NamedTuple
+from urllib.parse import urlsplit
 
 import pytest
 from pydantic import JsonValue
@@ -13,6 +16,7 @@ from inspect_ai import Task
 from inspect_ai import eval as inspect_eval
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.content import ContentImage, ContentText
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import filesystem, to_uri
 from inspect_ai._util.hash import mm3_hash
 from inspect_ai.dataset import Sample
@@ -27,7 +31,11 @@ from inspect_ai.event import (
 )
 from inspect_ai.log import EvalError, EvalRetryError
 from inspect_ai.log._condense import MAX_JSON_VALUE_DEPTH, resolve_sample_attachments
-from inspect_ai.log._convert import convert_eval_logs
+from inspect_ai.log._convert import (
+    _is_same_log_file,
+    _stream_convert_file_in_place,
+    convert_eval_logs,
+)
 from inspect_ai.log._edit import (
     MetadataEdit,
     ProvenanceData,
@@ -62,6 +70,7 @@ from inspect_ai.log._recorders.chunked.format import (
     skeleton_entry_name,
 )
 from inspect_ai.log._recorders.chunked.stats import event_stats
+from inspect_ai.log._recorders.create import recorder_type_for_location
 from inspect_ai.log._recorders.eval import _parse_sample_data
 from inspect_ai.log._resolve import resolve_sample_events_data
 from inspect_ai.model import (
@@ -474,6 +483,658 @@ def test_convert_in_place_preserves_reductions(
     converted = read_eval_log(str(source_file))
     assert converted.samples
     assert converted.reductions == log.reductions
+
+
+def _write_four_sample_log(location: str) -> None:
+    input_file = (
+        _TESTS_DIR
+        / "test_list_logs/2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
+    )
+    log = read_eval_log(str(input_file))
+    assert log.samples
+    log.samples = [log.samples[0].model_copy(update={"id": id}) for id in range(1, 5)]
+    write_eval_log(log, location)
+
+
+@pytest.mark.parametrize("stream", [1, 2])
+@pytest.mark.parametrize("format", ["eval", "json"])
+def test_stream_convert_in_place_keeps_every_sample(
+    tmp_path: pathlib.Path, stream: int, format: Literal["eval", "json"]
+) -> None:
+    source_file = tmp_path / f"log.{format}"
+    _write_four_sample_log(str(source_file))
+
+    convert_eval_logs(
+        str(source_file), format, str(tmp_path), overwrite=True, stream=stream
+    )
+
+    converted = read_eval_log(str(source_file))
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+    assert converted.status == "success"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [source_file.name]
+
+
+def test_stream_convert_in_place_through_symlink(tmp_path: pathlib.Path) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_file = real_dir / "log.eval"
+    _write_four_sample_log(str(real_file))
+    link_file = tmp_path / "log.eval"
+    try:
+        link_file.symlink_to(real_file)
+    except OSError:
+        pytest.skip("symlinks are not supported here")
+
+    convert_eval_logs(str(link_file), "eval", str(tmp_path), overwrite=True, stream=1)
+
+    assert link_file.is_symlink()
+    converted = read_eval_log(str(real_file))
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+    assert converted.status == "success"
+    assert sorted(path.name for path in real_dir.iterdir()) == [real_file.name]
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+@pytest.mark.parametrize("format", ["eval", "json"])
+def test_stream_convert_in_place_failure_leaves_input_unchanged(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    format: Literal["eval", "json"],
+    error: type[BaseException],
+) -> None:
+    source_file = tmp_path / f"log.{format}"
+    _write_four_sample_log(str(source_file))
+    original = source_file.read_bytes()
+
+    # fail (or interrupt) the conversion after the first sample has been
+    # converted and flushed (stream=1 flushes after every sample)
+    recorder = recorder_type_for_location(str(source_file))
+    read_log_sample = recorder.read_log_sample
+
+    async def failing_read_log_sample(
+        cls: Any, location: str, id: str | int | None = None, *args: Any, **kwargs: Any
+    ) -> EvalSample:
+        if id != 1:
+            raise error("conversion interrupted")
+        return await read_log_sample(location, id, *args, **kwargs)
+
+    monkeypatch.setattr(
+        recorder, "read_log_sample", classmethod(failing_read_log_sample)
+    )
+
+    with pytest.raises(BaseException) as raised:
+        convert_eval_logs(
+            str(source_file), format, str(tmp_path), overwrite=True, stream=1
+        )
+    if isinstance(raised.value, BaseExceptionGroup):
+        assert raised.group_contains(error)
+    else:
+        assert isinstance(raised.value, error)
+
+    assert source_file.read_bytes() == original
+    assert sorted(path.name for path in tmp_path.iterdir()) == [source_file.name]
+
+
+@pytest.mark.parametrize(
+    "source_file,output_dir",
+    [
+        ("memory://logs/log.eval", "memory://logs"),
+        ("memory:///logs/log.eval", "memory://logs"),
+        ("memory://logs/log.eval", "memory:///logs/"),
+        ("memory://logs/log.eval", "simplecache::memory://logs"),
+        ("memory://logs/log.eval", "simplecache://::memory://logs"),
+        ("simplecache::memory://logs/log.eval", "simplecache://::memory://logs"),
+    ],
+    ids=[
+        "same-spelling",
+        "source-root-slash",
+        "output-root-slash",
+        "chained-output",
+        "chained-output-with-slashes",
+        "chained-both",
+    ],
+)
+def test_stream_convert_remote_in_place_is_refused(
+    monkeypatch: pytest.MonkeyPatch, source_file: str, output_dir: str
+) -> None:
+    memory_fs = filesystem("memory://").fs
+    monkeypatch.setattr(type(memory_fs), "store", {})
+    monkeypatch.setattr(type(memory_fs), "pseudo_dirs", [""])
+    _write_four_sample_log(source_file)
+    original = memory_fs.cat_file("/logs/log.eval")
+
+    with pytest.raises(PrerequisiteError, match="in place"):
+        convert_eval_logs(source_file, "eval", output_dir, overwrite=True, stream=1)
+
+    assert memory_fs.cat_file("/logs/log.eval") == original
+    assert memory_fs.find("/logs") == ["/logs/log.eval"]
+
+
+@pytest.mark.parametrize(
+    "output_dir",
+    [
+        "s3://test-bucket//{root}",
+        "s3://test-bucket///{root}/",
+        "s3://test-bucket/{root}/log.eval#",
+        "s3://test-bucket/{root}/log.eval?",
+        "s3://test-bucket/{root}/log.eval?x=1",
+    ],
+    ids=["double-slash", "triple-slash", "fragment", "empty-query", "query"],
+)
+def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
+    mock_s3: None, output_dir: str
+) -> None:
+    import boto3
+    import shortuuid
+
+    # inspect's S3 reads and writes drop the slashes at the start of a key and
+    # any query or fragment, so each output here replaces the input object
+    root = f"convert-{shortuuid.uuid()}"
+    source_file = f"s3://test-bucket/{root}/log.eval"
+    _write_four_sample_log(source_file)
+    s3 = boto3.client("s3")
+
+    def source_bytes() -> bytes:
+        response = s3.get_object(Bucket="test-bucket", Key=f"{root}/log.eval")
+        return bytes(response["Body"].read())
+
+    original = source_bytes()
+
+    with pytest.raises(PrerequisiteError, match="in place"):
+        convert_eval_logs(
+            source_file,
+            "eval",
+            output_dir.format(root=root),
+            overwrite=True,
+            stream=1,
+        )
+
+    assert source_bytes() == original
+    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix="")["Contents"]
+    assert [item["Key"] for item in listed if root in item["Key"]] == [
+        f"{root}/log.eval"
+    ]
+
+
+@pytest.mark.parametrize(
+    "input_file,output_file,same",
+    [
+        ("s3://bucket/logs/log.eval", "s3a://bucket/logs/log.eval", True),
+        ("s3://bucket/logs/log.eval", "s3://bucket/logs/other.eval", False),
+        ("s3://bucket/logs/log.eval", "s3://other/logs/log.eval", False),
+        ("s3://bucket/logs/log.eval", "s3://bucket//logs/log.eval", True),
+        ("s3://bucket/logs/log.eval", "s3://bucket/logs//log.eval", True),
+        ("memory://bucket/logs/log.eval", "s3://bucket/logs/log.eval", False),
+    ],
+    ids=[
+        "protocol-alias",
+        "different-key",
+        "different-bucket",
+        "leading-key-slash",
+        "inner-key-slash",
+        "different-store",
+    ],
+)
+def test_is_same_log_file_remote(input_file: str, output_file: str, same: bool) -> None:
+    assert _is_same_log_file(input_file, output_file) is same
+
+
+@pytest.mark.parametrize(
+    "input_file,output_file,same",
+    [
+        ("memory://logs/log.eval", "simplecache::memory://logs/log.eval", True),
+        ("simplecache::s3://bucket/log.eval", "s3://bucket/log.eval", True),
+        ("filecache::s3://bucket/log.eval", "s3://other/log.eval", False),
+        ("memory://logs/log.eval", "simplecache://::memory://logs/log.eval", True),
+        # fsspec takes the path from the first link when it has one
+        ("memory://logs/log.eval", "simplecache://logs/log.eval::memory://x", True),
+        ("memory://logs/log.eval", "async_wrapper::memory://logs/log.eval", True),
+    ],
+    ids=[
+        "simplecache",
+        "chained-input",
+        "different-target",
+        "first-link-with-slashes",
+        "first-link-path",
+        "async-wrapper",
+    ],
+)
+def test_is_same_log_file_chained(
+    input_file: str, output_file: str, same: bool
+) -> None:
+    assert _is_same_log_file(input_file, output_file) is same
+
+
+def test_is_same_log_file_chained_azure(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("adlfs")
+    _clear_azure_environment(monkeypatch)
+    # the target's URL rebuilt from the chain has no account, so adlfs can't
+    # open it on its own: the chain may name the input, so it counts as the same
+    assert _is_same_log_file(
+        "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+        "simplecache::abfss://logs@destinationaccount.dfs.core.windows.net/log.json",
+    )
+
+
+def test_stream_convert_local_in_place_through_chain_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # convert_eval_logs() makes the chained output dir as a relative local
+    # path (as on main), so keep that out of the working tree
+    monkeypatch.chdir(tmp_path)
+    source_file = tmp_path / "logs" / "log.eval"
+    source_file.parent.mkdir()
+    _write_four_sample_log(str(source_file))
+    original = source_file.read_bytes()
+
+    for output_dir in (
+        f"simplecache::file://{source_file.parent}",
+        f"simplecache://::file://{source_file.parent}",
+    ):
+        assert _is_same_log_file(str(source_file), f"{output_dir}/log.eval")
+        with pytest.raises(PrerequisiteError, match="in place"):
+            convert_eval_logs(
+                str(source_file), "eval", output_dir, overwrite=True, stream=1
+            )
+        assert source_file.read_bytes() == original
+
+
+_CONNECTION_STRING = (
+    "DefaultEndpointsProtocol=https;AccountName=source;"
+    "AccountKey=a2V5;EndpointSuffix=core.windows.net"
+)
+
+_MemoryFileSystem: Any = importlib.import_module(
+    "fsspec.implementations.memory"
+).MemoryFileSystem
+
+
+class _AccountMemoryFileSystem(_MemoryFileSystem):
+    """An in-memory store whose URLs name an account, the way adlfs URLs do.
+
+    `fakeaccount://container@name.account/path` opens the store of account
+    `name`. As with adlfs, the account reaches the filesystem only through
+    `_get_kwargs_from_urls()`, and `_strip_protocol()` drops it, so the same
+    path in two accounts strips to the same string. Also as with adlfs, a
+    connection string (an option, or `AZURE_STORAGE_CONNECTION_STRING`)
+    picks the account whatever the URL names.
+    """
+
+    protocol = ("fakeaccount",)
+    cachable = False
+    stores: dict[str | None, dict[str, Any]] = {}
+
+    def __init__(
+        self,
+        account_name: str | None = None,
+        connection_string: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.connection_string = connection_string or os.getenv(
+            "AZURE_STORAGE_CONNECTION_STRING"
+        )
+        if self.connection_string:
+            fields = dict(
+                field.split("=", 1) for field in self.connection_string.split(";")
+            )
+            account_name = fields["AccountName"]
+        self.store = self.stores.setdefault(account_name, {})
+        self.pseudo_dirs = [""]
+
+    @classmethod
+    def _strip_protocol(cls, path: Any) -> Any:
+        if str(path).startswith("fakeaccount://"):
+            url = urlsplit(str(path))
+            path = f"/{url.username or url.hostname}{url.path}"
+        return super()._strip_protocol(path)
+
+    @staticmethod
+    def _get_kwargs_from_urls(path: str) -> dict[str, Any]:
+        url = urlsplit(path)
+        if url.username and str(url.hostname).endswith(".account"):
+            return {"account_name": str(url.hostname).removesuffix(".account")}
+        return {}
+
+
+@pytest.fixture
+def account_fs(monkeypatch: pytest.MonkeyPatch) -> type[_AccountMemoryFileSystem]:
+    # fsspec has no public way to unregister a protocol, so patch its registry
+    registry = importlib.import_module("fsspec.registry")._registry
+    monkeypatch.setitem(registry, "fakeaccount", _AccountMemoryFileSystem)
+    monkeypatch.setattr(_AccountMemoryFileSystem, "stores", {})
+    return _AccountMemoryFileSystem
+
+
+def test_stream_convert_remote_to_other_account(
+    account_fs: type[_AccountMemoryFileSystem], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AZURE_STORAGE_CONNECTION_STRING", raising=False)
+    source_file = "fakeaccount://logs@source.account/log.eval"
+    _write_four_sample_log(source_file)
+    original = account_fs.stores["source"]["/logs/log.eval"].getvalue()
+
+    convert_eval_logs(
+        source_file,
+        "eval",
+        "fakeaccount://logs@destination.account",
+        overwrite=True,
+        stream=1,
+    )
+
+    converted = read_eval_log("fakeaccount://logs@destination.account/log.eval")
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+    assert account_fs.stores["source"]["/logs/log.eval"].getvalue() == original
+
+
+def test_stream_convert_remote_with_connection_string_is_refused(
+    account_fs: type[_AccountMemoryFileSystem], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the connection string picks the source account, so the URL naming
+    # another account still reaches the input
+    monkeypatch.setenv("AZURE_STORAGE_CONNECTION_STRING", _CONNECTION_STRING)
+    source_file = "fakeaccount://logs@source.account/log.eval"
+    _write_four_sample_log(source_file)
+    original = account_fs.stores["source"]["/logs/log.eval"].getvalue()
+
+    with pytest.raises(PrerequisiteError, match="in place"):
+        convert_eval_logs(
+            source_file,
+            "eval",
+            "fakeaccount://logs@destination.account",
+            overwrite=True,
+            stream=1,
+        )
+
+    assert account_fs.stores["source"]["/logs/log.eval"].getvalue() == original
+    assert "destination" not in account_fs.stores
+
+
+@pytest.mark.parametrize(
+    "output_dir",
+    [
+        "fakeaccount://logs@source.account",
+        "fakeaccount://logs@source.account/",
+        # no account in the URL and none configured: the check cannot tell
+        # which account the output is in, so it refuses
+        "fakeaccount://logs",
+    ],
+    ids=["same-account", "trailing-slash", "account-unknown"],
+)
+def test_stream_convert_remote_same_account_is_refused(
+    account_fs: type[_AccountMemoryFileSystem],
+    monkeypatch: pytest.MonkeyPatch,
+    output_dir: str,
+) -> None:
+    monkeypatch.delenv("AZURE_STORAGE_CONNECTION_STRING", raising=False)
+    source_file = "fakeaccount://logs@source.account/log.eval"
+    _write_four_sample_log(source_file)
+    original = account_fs.stores["source"]["/logs/log.eval"].getvalue()
+
+    with pytest.raises(PrerequisiteError, match="in place"):
+        convert_eval_logs(source_file, "eval", output_dir, overwrite=True, stream=1)
+
+    assert account_fs.stores["source"]["/logs/log.eval"].getvalue() == original
+
+
+@pytest.mark.parametrize(
+    "input_file,output_file,same",
+    [
+        (
+            "webhdfs://hosta:50070/logs/log.eval",
+            "webhdfs://hosta:50070/logs/log.eval",
+            True,
+        ),
+        (
+            "webhdfs://hosta/logs/log.eval",
+            "webhdfs://hosta:50070/logs/log.eval",
+            True,
+        ),
+        (
+            "webhdfs://alice@hosta:50070/logs/log.eval",
+            "webhdfs://hosta:50070/logs/log.eval",
+            True,
+        ),
+        (
+            "webhdfs://hosta:50070/logs/log.eval",
+            "webhdfs://hostb:50070/logs/log.eval",
+            False,
+        ),
+        (
+            "webhdfs://hosta:50070/logs/log.eval",
+            "webhdfs://hosta:9870/logs/log.eval",
+            False,
+        ),
+        (
+            "webhdfs://namenode:50070/logs/log.eval",
+            "webhdfs://NameNode:50070/logs/log.eval",
+            True,
+        ),
+        (
+            "webhdfs://namenode.example.com:50070/logs/log.eval",
+            "webhdfs://namenode.example.com.:50070/logs/log.eval",
+            True,
+        ),
+        # a port stated on one side only can't tell the stores apart
+        (
+            "webhdfs://hosta/logs/log.eval",
+            "webhdfs://hosta:9870/logs/log.eval",
+            True,
+        ),
+    ],
+    ids=[
+        "same-endpoint",
+        "default-port",
+        "user-is-not-location",
+        "different-host",
+        "different-port",
+        "host-case",
+        "trailing-dot",
+        "port-on-one-side",
+    ],
+)
+def test_is_same_log_file_webhdfs(
+    input_file: str, output_file: str, same: bool
+) -> None:
+    assert _is_same_log_file(input_file, output_file) is same
+
+
+@pytest.mark.parametrize(
+    "input_file,output_file,environment,same",
+    [
+        (
+            "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+            "abfss://logs@destinationaccount.dfs.core.windows.net/log.json",
+            None,
+            False,
+        ),
+        # the connection string picks the account, whatever the URLs name
+        (
+            "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+            "abfss://logs@destinationaccount.dfs.core.windows.net/log.json",
+            {"AZURE_STORAGE_CONNECTION_STRING": _CONNECTION_STRING},
+            True,
+        ),
+        # inspect passes the SAS token instead, but adlfs still reads the
+        # connection string from the environment and connects with it
+        (
+            "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+            "abfss://logs@destinationaccount.dfs.core.windows.net/log.json",
+            {
+                "AZURE_STORAGE_SAS_TOKEN": "sv=2024-01-01&sig=c2ln",
+                "AZURE_STORAGE_CONNECTION_STRING": _CONNECTION_STRING,
+            },
+            True,
+        ),
+        (
+            "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+            "abfs://logs@sourceaccount.dfs.core.windows.net/log.json",
+            None,
+            True,
+        ),
+        (
+            "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+            "az://logs@sourceaccount.blob.core.windows.net/log.json",
+            None,
+            True,
+        ),
+        (
+            "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+            "abfss://logs@SourceAccount.dfs.core.windows.net/log.json",
+            None,
+            True,
+        ),
+        (
+            "az://logs/log.json",
+            "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+            {"AZURE_STORAGE_ACCOUNT_NAME": "sourceaccount"},
+            True,
+        ),
+    ],
+    ids=[
+        "different-account",
+        "connection-string",
+        "connection-string-with-sas",
+        "abfs-alias",
+        "blob-endpoint",
+        "account-case",
+        "account-from-environment",
+    ],
+)
+def test_is_same_log_file_azure(
+    monkeypatch: pytest.MonkeyPatch,
+    input_file: str,
+    output_file: str,
+    environment: dict[str, str] | None,
+    same: bool,
+) -> None:
+    pytest.importorskip("adlfs")
+    _clear_azure_environment(monkeypatch)
+    # inspect passes these to adlfs in the storage options
+    for name, value in (environment or {}).items():
+        monkeypatch.setenv(name, value)
+    assert _is_same_log_file(input_file, output_file) is same
+
+
+def test_is_same_log_file_azure_account_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("adlfs")
+    _clear_azure_environment(monkeypatch)
+    fsspec_config = importlib.import_module("fsspec.config").conf
+    # adlfs connects to account_host when it is set (here through fsspec's
+    # config, as FSSPEC_ABFSS_ACCOUNT_HOST would), whatever account the URL names
+    monkeypatch.setitem(
+        fsspec_config, "abfss", {"account_host": "sourceaccount.blob.core.windows.net"}
+    )
+    assert _is_same_log_file(
+        "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+        "abfss://logs@destinationaccount.dfs.core.windows.net/log.json",
+    )
+
+
+def _clear_azure_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "AZURE_STORAGE_ACCOUNT_NAME",
+        "AZURE_ACCOUNT_NAME",
+        "AZURE_STORAGE_SAS_TOKEN",
+        "AZURE_SAS_TOKEN",
+        "AZURE_STORAGE_ACCOUNT_KEY",
+        "AZURE_ACCOUNT_KEY",
+        "AZURE_STORAGE_CONNECTION_STRING",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _home_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> pathlib.Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    return home
+
+
+def _local_spelling(spelling: str, path: pathlib.Path, home: pathlib.Path) -> str:
+    if spelling == "tilde":
+        return "~/" + path.relative_to(home).as_posix()
+    return "local://" + path.as_posix()
+
+
+# The spelling tests use JSON logs: the streaming .eval reader does not open
+# `~` or `local://` paths, whether or not the conversion is in place.
+@pytest.mark.parametrize("spelling", ["tilde", "local-url"])
+def test_stream_convert_in_place_local_spellings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, spelling: str
+) -> None:
+    home = _home_dir(monkeypatch, tmp_path)
+    source_file = home / "logs" / "log.json"
+    source_file.parent.mkdir()
+    _write_four_sample_log(str(source_file))
+
+    convert_eval_logs(
+        _local_spelling(spelling, source_file, home),
+        "json",
+        _local_spelling(spelling, source_file.parent, home),
+        overwrite=True,
+        stream=1,
+    )
+
+    converted = read_eval_log(str(source_file))
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+    assert converted.status == "success"
+    assert sorted(path.name for path in source_file.parent.iterdir()) == [
+        source_file.name
+    ]
+
+
+@pytest.mark.parametrize("spelling", ["tilde", "local-url"])
+def test_stream_convert_file_in_place_resolves_output_spelling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, spelling: str
+) -> None:
+    home = _home_dir(monkeypatch, tmp_path)
+    source_file = home / "logs" / "log.json"
+    source_file.parent.mkdir()
+    _write_four_sample_log(str(source_file))
+    monkeypatch.chdir(tmp_path)
+
+    _stream_convert_file_in_place(
+        str(source_file),
+        _local_spelling(spelling, source_file, home),
+        resolve_attachments=False,
+        stream=1,
+    )
+
+    converted = read_eval_log(str(source_file))
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+    assert sorted(path.name for path in source_file.parent.iterdir()) == [
+        source_file.name
+    ]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["home"]
+
+
+@pytest.mark.parametrize("spelling", ["tilde", "local-url"])
+def test_stream_convert_local_spellings_to_existing_destination(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, spelling: str
+) -> None:
+    home = _home_dir(monkeypatch, tmp_path)
+    source_file = home / "logs" / "log.json"
+    source_file.parent.mkdir()
+    _write_four_sample_log(str(source_file))
+    original = source_file.read_bytes()
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    output_file = output_dir / "log.json"
+    output_file.write_bytes(b"stale")
+
+    convert_eval_logs(
+        _local_spelling(spelling, source_file, home),
+        "json",
+        str(output_dir),
+        overwrite=True,
+        stream=1,
+    )
+
+    converted = read_eval_log(str(output_file))
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+    assert source_file.read_bytes() == original
 
 
 @pytest.mark.parametrize("stream", [True, False], ids=["stream", "no-stream"])

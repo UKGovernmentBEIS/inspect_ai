@@ -478,6 +478,8 @@ def _bedrock_context_length(response: Response) -> bool:
         or "too many input tokens" in message
         # input plus max_tokens over Claude's window
         or "exceed context limit" in message
+        # input over Nova's window
+        or "input tokens exceeded" in message
     )
 
 

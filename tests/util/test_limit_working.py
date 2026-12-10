@@ -1110,7 +1110,7 @@ async def test_credential_refresh_is_not_provider_time(
 
     assert output.time == 2
     usage_hook.assert_awaited_once_with(
-        model_name=str(model), usage=output.usage, call_duration=2
+        model_name=str(model), usage=output.usage, call_duration=2, retries=0
     )
     assert sample_waiting_time() == 10 + (3 if reports_request_time else 0) + (
         1 if retry_again else 0
