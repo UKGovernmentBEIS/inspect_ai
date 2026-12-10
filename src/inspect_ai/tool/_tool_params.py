@@ -4,9 +4,13 @@ from typing import (
     TypeAlias,
 )
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
-from inspect_ai.util._json import JSONSchema, omit_additional_properties
+from inspect_ai.util._json import (
+    JSONSchema,
+    dump_with_null_extra_fields,
+    omit_additional_properties,
+)
 
 ToolParam: TypeAlias = JSONSchema
 """Description of tool parameter in JSON Schema format."""
@@ -21,6 +25,13 @@ class ToolParams(BaseModel):
 
     model_config = ConfigDict(
         extra="allow", json_schema_extra=omit_additional_properties
+    )
+
+    # A lambda, because pydantic takes a return annotation as the JSON Schema
+    # of the dump (`Any` would erase this model from the log schema). With
+    # none, the schema still comes from the fields.
+    _keep_null_extra_fields = model_serializer(mode="wrap")(
+        lambda self, handler, info: dump_with_null_extra_fields(self, handler, info)
     )
 
     type: Literal["object"] = Field(default="object")

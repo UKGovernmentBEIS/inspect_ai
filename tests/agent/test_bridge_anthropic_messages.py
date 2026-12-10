@@ -1,6 +1,6 @@
 import copy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 from anthropic.types import ThinkingBlockParam
@@ -866,3 +866,145 @@ def test_tool_params_for_pydantic_arg_tool_send_only_modelled_keywords() -> None
         "required": ["args"],
         "additionalProperties": False,
     }
+
+
+# keywords set to null, at every place a schema can nest: a JSONSchema field
+# (`items`, `anyOf`, `properties`, `additionalProperties`), an extra keyword
+# (`$defs`, `oneOf`) and the top-level ToolParams
+NULL_KEYWORD_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "$comment": None,
+    "$defs": {"nothing": {"const": None, "default": None}},
+    "required": ["pick"],
+    "properties": {
+        "pick": {"const": None},
+        "maybe": {"type": ["string", "null"], "enum": ["a", None], "default": None},
+        "list": {"type": "array", "items": {"const": None, "examples": [None]}},
+        "any": {"anyOf": [{"const": None}, {"type": "string", "const": "x"}]},
+        "one": {"oneOf": [{"const": None}, {"$ref": "#/$defs/nothing"}]},
+        "map": {
+            "type": "object",
+            "properties": {"inner": {"const": None}},
+            "additionalProperties": {"const": None},
+        },
+    },
+    "additionalProperties": False,
+}
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_bridged_tool_null_keywords_round_trip_through_eval_log(
+    tmp_path: Path, log_format: Literal["eval", "json"]
+) -> None:
+    """A tool declaration rebuilt from a saved log matches the live one.
+
+    Runs a real eval whose agent declares a tool through the Anthropic bridge,
+    then reads the log back. Keywords set to null (`const: null`) must survive,
+    or the declaration rebuilt from the log differs from the one the model got.
+    """
+    import json
+
+    from anthropic import AsyncAnthropic
+
+    from inspect_ai import Task, eval
+    from inspect_ai.agent import Agent, AgentState, agent, agent_bridge
+    from inspect_ai.dataset import Sample
+    from inspect_ai.event._model import ModelEvent
+    from inspect_ai.log import read_eval_log
+    from inspect_ai.model import GenerateInput, Model
+    from inspect_ai.model._chat_message import ChatMessage
+    from inspect_ai.model._generate_config import GenerateConfig
+    from inspect_ai.model._model_output import ModelOutput
+    from inspect_ai.tool._tool_choice import ToolChoice
+    from inspect_ai.util._json import json_schema_dump
+
+    live: list[ToolInfo] = []
+
+    async def capture(
+        model: Model,
+        messages: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput | GenerateInput | None:
+        live.extend(tool.model_copy(deep=True) for tool in tools)
+        return None
+
+    @agent
+    def declares_tool() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            async with agent_bridge(state, filter=capture) as bridge:
+                async with AsyncAnthropic(api_key="unused") as client:
+                    await client.messages.create(
+                        model="inspect",
+                        max_tokens=64,
+                        messages=[{"role": "user", "content": "hi"}],
+                        tools=[
+                            {
+                                "name": "pick",
+                                "description": "d",
+                                "input_schema": NULL_KEYWORD_TOOL_SCHEMA,
+                            }
+                        ],
+                    )
+            return bridge.state
+
+        return execute
+
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")], solver=declares_tool()),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        log_format=log_format,
+    )
+    assert log.status == "success", log.error
+    [live_tool] = live
+    # the live declaration carries every null keyword the client wrote
+    wire = json_schema_dump(live_tool.parameters, include_extra=True)
+    assert wire == NULL_KEYWORD_TOOL_SCHEMA | {
+        "properties": NULL_KEYWORD_TOOL_SCHEMA["properties"]
+        | {"maybe": {"type": ["string", "null"], "enum": ["a", None]}}
+    }
+
+    saved = read_eval_log(log.location)
+    assert saved.samples
+    events = [e for e in saved.samples[0].events if isinstance(e, ModelEvent)]
+    assert events
+    for event in events:
+        [saved_tool] = event.tools
+        assert saved_tool == live_tool
+        assert json_schema_dump(saved_tool.parameters, include_extra=True) == wire
+
+    if log_format == "eval":
+        # the chunked layout the viewer reads writes events with its own dump
+        import zipfile
+
+        from inspect_ai.log._recorders.chunked import convert_eval_logs_to_chunked
+
+        convert_eval_logs_to_chunked(log.location, str(tmp_path / "chunked"))
+        [chunked] = (tmp_path / "chunked").glob("*.eval")
+        with zipfile.ZipFile(chunked) as zf:
+            chunked_events = [
+                item
+                for name in zf.namelist()
+                if "/events/" in name and name.endswith(".json")
+                for item in json.loads(zf.read(name))
+                if isinstance(item, dict) and item.get("event") == "model"
+            ]
+        assert len(chunked_events) == len(events)
+        for chunked_event in chunked_events:
+            [chunked_tool] = chunked_event["tools"]
+            assert ToolInfo.model_validate(chunked_tool) == live_tool
+
+    # the events dataframe reads the same JSON
+    from inspect_ai.analysis import EventInfo, ModelEventColumns, events_df
+
+    df = events_df(
+        log.location,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+    )
+    [tools_json] = df["model_event_tools"].dropna().unique()
+    [df_tool] = json.loads(tools_json)
+    assert df_tool["parameters"]["properties"]["pick"] == {"const": None}
+    assert df_tool["parameters"]["$comment"] is None

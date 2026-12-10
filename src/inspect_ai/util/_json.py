@@ -23,8 +23,15 @@ from typing import (
     get_type_hints,
 )
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
-from pydantic_core import to_jsonable_python
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    create_model,
+    model_serializer,
+)
 from typing_extensions import is_typeddict
 
 T = TypeVar("T")
@@ -44,6 +51,35 @@ def omit_additional_properties(schema: dict[str, Any]) -> None:
     schema.pop("additionalProperties", None)
 
 
+def dump_with_null_extra_fields(
+    model: BaseModel, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+) -> Any:
+    """Serialize a schema model, keeping extra fields whose value is null.
+
+    Extra fields hold schema keywords as their author wrote them, so a null
+    there is a value (e.g. `const: null`), not an unset keyword. Without this,
+    `exclude_none`, which the log writers use, drops them and a schema read
+    back from a log differs from the one that was sent. Only the model's own
+    extra fields are put back; a null modelled field such as `default` is
+    still treated as unset.
+    """
+    result = handler(model)
+    if not (
+        info.exclude_none and model.__pydantic_extra__ and isinstance(result, dict)
+    ):
+        return result
+    include, exclude = info.include, info.exclude
+    for key, value in model.__pydantic_extra__.items():
+        if (
+            value is None
+            and key not in result
+            and (include is None or key in include)
+            and (exclude is None or key not in exclude)
+        ):
+            result[key] = None
+    return result
+
+
 class JSONSchema(BaseModel):
     """JSON Schema for type.
 
@@ -54,6 +90,13 @@ class JSONSchema(BaseModel):
 
     model_config = ConfigDict(
         extra="allow", json_schema_extra=omit_additional_properties
+    )
+
+    # A lambda, because pydantic takes a return annotation as the JSON Schema
+    # of the dump (`Any` would erase this model from the log schema). With
+    # none, the schema still comes from the fields.
+    _keep_null_extra_fields = model_serializer(mode="wrap")(
+        lambda self, handler, info: dump_with_null_extra_fields(self, handler, info)
     )
 
     type: JSONType | list[JSONType] | None = Field(default=None)
@@ -143,11 +186,9 @@ def json_schema_dump(
     Returns:
         Dict representation of the schema with unset (None) fields removed.
     """
-    if include_extra:
-        result = schema.model_dump(mode="json", exclude_none=True)
-        _restore_extra_fields(schema, result)
-    else:
-        result = without_extra_fields(schema).model_dump(mode="json", exclude_none=True)
+    if not include_extra:
+        schema = without_extra_fields(schema)
+    result = schema.model_dump(mode="json", exclude_none=True)
     if exclude:
         _strip_keys_recursive(result, exclude)
     return result
@@ -172,28 +213,6 @@ def without_extra_fields(value: T) -> T:
     if isinstance(value, dict):
         return cast(T, {key: without_extra_fields(item) for key, item in value.items()})
     return value
-
-
-def _restore_extra_fields(value: Any, dumped: Any) -> None:
-    """Put the extra fields of every model in *value* into its dump as given.
-
-    `exclude_none` drops an extra field set to null (e.g. `const: null`) and
-    nulls nested inside one. Extra fields hold client JSON, so a null there is
-    a value, not an unset keyword.
-    """
-    if isinstance(value, BaseModel) and isinstance(dumped, dict):
-        for key, item in (value.__pydantic_extra__ or {}).items():
-            dumped[key] = to_jsonable_python(item)
-        for name in type(value).model_fields:
-            if name in dumped:
-                _restore_extra_fields(getattr(value, name), dumped[name])
-    elif isinstance(value, list) and isinstance(dumped, list):
-        for item, dumped_item in zip(value, dumped):
-            _restore_extra_fields(item, dumped_item)
-    elif isinstance(value, dict) and isinstance(dumped, dict):
-        for key, item in value.items():
-            if key in dumped:
-                _restore_extra_fields(item, dumped[key])
 
 
 def _strip_keys_recursive(d: dict[str, Any], keys: set[str]) -> None:

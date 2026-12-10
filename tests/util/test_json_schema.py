@@ -802,3 +802,58 @@ def test_log_schema_omits_additional_properties_for_extra_fields():
     # the field of that name is still described
     assert "additionalProperties" in schema["properties"]
     assert params["properties"]["additionalProperties"]["default"] is False
+
+
+def test_exclude_none_dump_keeps_null_extra_fields():
+    """`exclude_none`, as the log writers use it, keeps a keyword set to null.
+
+    A null modelled field (`default`) is still left out as unset, and
+    `exclude` and `include` still apply to the extra fields.
+    """
+    from inspect_ai._util.json import to_json_safe
+
+    schema: dict[str, Any] = {
+        "type": "object",
+        "$comment": None,
+        "properties": {"a": {"const": None, "default": None, "title": "A"}},
+    }
+    params = ToolParams.model_validate(schema)
+    dumped = params.model_dump(mode="json", exclude_none=True)
+    assert dumped["$comment"] is None
+    assert dumped["properties"]["a"] == {"const": None, "title": "A"}
+    assert json.loads(to_json_safe(params)) == dumped
+    assert (
+        ToolParams.model_validate_json(params.model_dump_json(exclude_none=True))
+        == params
+    )
+
+    tool = ToolInfo(name="t", description="d", parameters=params)
+    excluded = tool.model_dump(
+        exclude_none=True,
+        exclude={"parameters": {"$comment": True, "properties": {"a": {"const"}}}},
+    )
+    assert "$comment" not in excluded["parameters"]
+    assert excluded["parameters"]["properties"]["a"] == {"title": "A"}
+    included = tool.model_dump(
+        exclude_none=True, include={"parameters": {"properties": {"a": {"title"}}}}
+    )
+    assert included == {"parameters": {"properties": {"a": {"title": "A"}}}}
+
+    # providers other than Anthropic still get only the modelled keywords
+    assert json_schema_dump(params)["properties"]["a"] == {}
+
+
+def test_log_schema_describes_serialized_schema_models_by_their_fields():
+    """The null-keeping serializer doesn't change the generated log schema.
+
+    A return annotation on it would make pydantic describe the dump as that
+    type (e.g. `Any`), which would erase both models from the log schema.
+    """
+    from inspect_ai.event._model import ModelEvent
+
+    for model in (ToolInfo, ModelEvent):
+        validation = model.model_json_schema(mode="validation")["$defs"]
+        serialization = model.model_json_schema(mode="serialization")["$defs"]
+        for name in ("JSONSchema", "ToolParams"):
+            assert "properties" in serialization[name]
+            assert serialization[name] == validation[name]
