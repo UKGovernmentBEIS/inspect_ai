@@ -341,6 +341,44 @@ def test_model_usage_hook_reports_http_retries(mock_hooks: MockHooks) -> None:
     assert [event.retries for event in mock_hooks.model_usage_events] == [2]
 
 
+def test_model_usage_hook_counts_only_its_attempt_http_retries(
+    mock_hooks: MockHooks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai._util.retry import report_http_retry
+    from inspect_ai.model import ChatMessage, GenerateConfig, ModelOutput, get_model
+    from inspect_ai.model._providers.mockllm import MockLLM
+    from inspect_ai.tool import ToolChoice, ToolInfo
+
+    attempts = 0
+
+    def custom_output(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            report_http_retry()
+            report_http_retry()
+            raise TimeoutError("transient")
+        report_http_retry()
+        return ModelOutput.from_content(model="mockllm", content="ok")
+
+    monkeypatch.setattr(
+        MockLLM, "should_retry", lambda self, ex: isinstance(ex, TimeoutError)
+    )
+
+    eval(
+        Task(dataset=[Sample("sample_1")]),
+        model=get_model("mockllm/model", custom_outputs=custom_output),
+    )
+
+    # not the failed attempt's two, nor the outer loop's retry between the attempts
+    assert [event.retries for event in mock_hooks.model_usage_events] == [1]
+
+
 @pytest.mark.parametrize("applied", [True, False])
 def test_model_usage_hook_reports_compaction_http_retries(
     mock_hooks: MockHooks, monkeypatch: pytest.MonkeyPatch, applied: bool
