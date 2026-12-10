@@ -579,6 +579,8 @@ def test_retry_of_a_sourced_eval_ignores_the_source(
     config = _source(
         str(source_dir / Path(first_log.location).name), sample_id=1, checkpoint_id=3
     )
+    # the retry succeeds, and its checkpoints dir is read below
+    config.retention = "retain"
     log_dir = str(tmp_path / "logs")
     # one call succeeds and commits checkpoint 4, the next raises
     sourced = eval(counting(fail_at=2), log_dir=log_dir, checkpoint=config)[0]
