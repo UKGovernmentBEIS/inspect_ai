@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -80,3 +80,49 @@ def strip_bearer(authorization: str) -> str:
         if authorization.upper().startswith("BEARER ")
         else authorization
     )
+
+
+def mcp_server_config_for_log(config: MCPServerConfigHTTP) -> MCPServerConfigHTTP:
+    """Copy of `config` with credential-named headers and URL credentials redacted.
+
+    Uses the same header-name and URL rules as model arguments. Subclasses
+    retain their additional fields as given. The live config is unchanged.
+    """
+    from inspect_ai._util.redact import redact_credentials, redact_url
+
+    return config.model_copy(
+        update={
+            "url": redact_url(config.url),
+            "headers": redact_credentials(config.headers),
+        }
+    )
+
+
+def redacted_mcp_server_names(value: Any) -> list[str]:
+    """Names of saved HTTP MCP server configs whose credentials are redacted.
+
+    Descends dicts, lists and tuples. A saved config is a dict with type
+    `http` or `sse` and string `name` and `url`; headers are optional. It
+    counts when a header value is the redaction marker or its URL has the
+    marker where `redact_url()` puts it. A user's header value equal to the
+    marker cannot be distinguished from a redacted credential.
+    """
+    from inspect_ai._util.redact import REDACTED, has_redacted_url_credentials
+
+    if isinstance(value, dict):
+        if (
+            value.get("type") in ("http", "sse")
+            and isinstance(value.get("name"), str)
+            and isinstance(value.get("url"), str)
+        ):
+            headers = value.get("headers")
+            if (
+                isinstance(headers, dict) and REDACTED in headers.values()
+            ) or has_redacted_url_credentials(value["url"]):
+                return [value["name"]]
+            return []
+        return [name for v in value.values() for name in redacted_mcp_server_names(v)]
+    elif isinstance(value, (list, tuple)):
+        return [name for v in value for name in redacted_mcp_server_names(v)]
+    else:
+        return []

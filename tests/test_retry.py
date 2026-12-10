@@ -22,6 +22,7 @@ from inspect_ai import (
     task_with,
 )
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai.approval import Approval, ApprovalPolicy, Approver, approver
 from inspect_ai.dataset import Sample
 from inspect_ai.log import (
     EvalLog,
@@ -33,9 +34,17 @@ from inspect_ai.log import (
     retryable_eval_logs,
     write_eval_log,
 )
-from inspect_ai.model import GenerateConfig, Model, ModelConfig, get_model
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageTool,
+    GenerateConfig,
+    Model,
+    ModelConfig,
+    get_model,
+)
 from inspect_ai.model._model_info import clear_model_info_cache
 from inspect_ai.model._providers.mockllm import MockLLM
+from inspect_ai.review import Review, Reviewer, ReviewPolicy, reviewer
 from inspect_ai.scorer import (
     Score,
     Scorer,
@@ -46,7 +55,8 @@ from inspect_ai.scorer import (
     scorer,
     stderr,
 )
-from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
+from inspect_ai.solver import Generate, Solver, SolverSpec, TaskState, generate, solver
+from inspect_ai.tool import MCPServerConfigHTTP, ToolCall, ToolCallView, ToolResult
 from inspect_ai.util import (
     ExecResult,
     SandboxEnvironment,
@@ -833,6 +843,7 @@ def test_eval_retry_resolves_relative_sandbox_paths():
         task_file = task_dir / "task.py"
         task_file.write_text(
             """from inspect_ai import Task, task
+from inspect_ai.approval import Approval, ApprovalPolicy, Approver, approver
 from inspect_ai.dataset import Sample
 
 @task
@@ -936,6 +947,7 @@ def test_eval_retry_sandbox_config_from_another_directory(
     task_file = task_dir / "probe_task.py"
     task_file.write_text(
         f"""from inspect_ai import Task, task
+from inspect_ai.approval import Approval, ApprovalPolicy, Approver, approver
 from inspect_ai.dataset import Sample
 
 
@@ -1765,3 +1777,159 @@ def test_eval_retry_model_cost_config(tmp_path: Path) -> None:
         [log.location, "--model-cost-config", str(pricing_file), "--display", "none"],
     )
     assert res.exit_code == 0, f"CLI retry failed: {res.output}\n{res.exception}"
+
+
+def _mcp_server(credentials: str) -> MCPServerConfigHTTP:
+    return MCPServerConfigHTTP(
+        name="vault",
+        type="http",
+        url="https://mcp-test.invalid/mcp?api_key=secret"
+        if credentials == "url"
+        else "https://mcp-test.invalid/mcp",
+        headers={"Authorization": "Bearer secret"} if credentials == "header" else None,
+    )
+
+
+@solver
+def _uses_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if os.environ.get("MCP_OUTAGE"):
+            raise RuntimeError("outage")
+        return state
+
+    return solve
+
+
+@task
+def _task_with_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Task:
+    return Task(dataset=[Sample(input="Hello")], solver=_uses_mcp_servers(servers))
+
+
+@task
+def _task_without_solver() -> Task:
+    return Task(dataset=[Sample(input="Hello")])
+
+
+@pytest.mark.parametrize("passed_to", ["task", "solver", "solver_spec"])
+@pytest.mark.parametrize("credentials", ["header", "url", "none"])
+def test_eval_retry_refuses_redacted_mcp_server_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, passed_to: str, credentials: str
+) -> None:
+    monkeypatch.setenv("MCP_OUTAGE", "1")
+    servers = [_mcp_server(credentials)]
+    args = {"servers": servers}
+    retry_solver = (
+        SolverSpec("_uses_mcp_servers", args=args, args_passed=args)
+        if passed_to == "solver_spec"
+        else _uses_mcp_servers(servers)
+        if passed_to == "solver"
+        else None
+    )
+    log = eval(
+        _task_with_mcp_servers(servers)
+        if passed_to == "task"
+        else _task_without_solver(),
+        solver=retry_solver,
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.status == "error"
+    monkeypatch.delenv("MCP_OUTAGE")
+    if passed_to == "solver_spec" and credentials == "url":
+        saved = read_eval_log(log.location).eval.solver_args_passed
+        assert saved is not None
+        assert "headers" not in saved["servers"][0]
+
+    if credentials != "none":
+        # the log does not record the server's credentials, so the task or
+        # solver rebuilt from it would send the redaction marker to the server
+        with pytest.raises(PrerequisiteError) as ex:
+            eval_retry(log.location, log_dir=str(tmp_path))
+        message = str(ex.value.message)
+        assert "MCP servers are redacted (vault)" in message
+        assert "secret" not in message
+        assert log.location in message
+        assert "eval set" in message
+        # it is refused before a log is started or a sample runs
+        assert len(list_eval_logs(str(tmp_path))) == 1
+    else:
+        # a server without credentials is replayed as it was
+        assert eval_retry(log.location, log_dir=str(tmp_path))[0].status == "success"
+
+
+def test_eval_retry_checks_all_logs_for_mcp_credentials_before_starting_any(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MCP_OUTAGE", "1")
+    logs = [
+        eval(
+            _task_with_mcp_servers([_mcp_server(credentials)]),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )[0]
+        for credentials in ("none", "header")
+    ]
+    assert all(log.status == "error" for log in logs)
+    monkeypatch.delenv("MCP_OUTAGE")
+    original_logs = {log.name for log in list_eval_logs(str(tmp_path))}
+    with pytest.raises(PrerequisiteError) as ex:
+        eval_retry([log.location for log in logs], log_dir=str(tmp_path))
+    assert {log.name for log in list_eval_logs(str(tmp_path))} == original_logs
+    assert logs[1].location in str(ex.value.message)
+
+
+@approver
+def _approver_with_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Approver:
+    async def approve(
+        message: str, call: ToolCall, view: ToolCallView, history: list[ChatMessage]
+    ) -> Approval:
+        return Approval(decision="approve")
+
+    return approve
+
+
+@reviewer
+def _reviewer_with_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Reviewer:
+    async def review(
+        message: str,
+        call: ToolCall,
+        result: ChatMessageTool,
+        output: ToolResult,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Review:
+        return Review(decision="continue")
+
+    return review
+
+
+@pytest.mark.parametrize("policy", ["approval", "review"])
+@pytest.mark.parametrize("credentials", ["header", "url", "none"])
+def test_eval_retry_checks_mcp_credentials_in_policies(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str, credentials: str
+) -> None:
+    servers = [_mcp_server(credentials)]
+    monkeypatch.setenv("MCP_OUTAGE", "1")
+    log = eval(
+        _task_with_mcp_servers([]),
+        approval=[ApprovalPolicy(_approver_with_mcp_servers(servers), "*")]
+        if policy == "approval"
+        else None,
+        review=[ReviewPolicy(_reviewer_with_mcp_servers(servers), "*")]
+        if policy == "review"
+        else None,
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.status == "error"
+    monkeypatch.delenv("MCP_OUTAGE")
+    if credentials == "none":
+        assert eval_retry(log.location, log_dir=str(tmp_path))[0].status == "success"
+    else:
+        with pytest.raises(PrerequisiteError) as ex:
+            eval_retry(log.location, log_dir=str(tmp_path))
+        message = str(ex.value.message)
+        assert log.location in message
+        assert "MCP servers are redacted (vault)" in message
+        assert "eval set" in message
+        assert len(list_eval_logs(str(tmp_path))) == 1

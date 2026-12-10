@@ -35,6 +35,7 @@ from inspect_ai._eval.loader import (
 from inspect_ai._eval.task.task import resolve_scorer, resolve_scorer_metrics
 from inspect_ai._sentinel._scope import sentinel_scope
 from inspect_ai._util._async import configured_async_backend, run_coroutine, tg_collect
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.platform import platform_init, running_in_notebook
 from inspect_ai._util.redact import redact_url
 from inspect_ai._util.registry import (
@@ -105,6 +106,7 @@ from inspect_ai.scorer._reducer import (
 )
 from inspect_ai.scorer._scorer import ScorerSpec, as_scorer_spec, unique_scorer_name
 from inspect_ai.solver import TaskState
+from inspect_ai.tool._mcp._config import redacted_mcp_server_names
 from inspect_ai.util._display import (
     DisplayType,
     display_type,
@@ -1138,8 +1140,24 @@ def resolve_scorers(
                 **(scorer_args or {}),
             )
         ]
-    # See if we can create scorers from the eval itself
-    elif log.eval.scorers is not None:
+    recorded_args = (
+        [score.options or {} for score in log.eval.scorers]
+        if log.eval.scorers is not None
+        else [score.params for score in log.results.scores]
+        if log.results
+        else []
+    )
+    redacted_servers = redacted_mcp_server_names(recorded_args)
+    if redacted_servers:
+        names = ", ".join(dict.fromkeys(redacted_servers))
+        raise PrerequisiteError(
+            f"The scorers of '{log.eval.task}' can't be rebuilt from its log: the "
+            f"credentials of their MCP servers are redacted ({names}). Eval logs "
+            "don't record credentials. Pass the scorer to score with its arguments "
+            "instead."
+        )
+
+    if log.eval.scorers is not None:
         return [
             hf_scorer_from_log(log.eval.task, score.name, score.options or {})
             if (score.metadata or {}).get(HF_SCORER_METADATA) is True
