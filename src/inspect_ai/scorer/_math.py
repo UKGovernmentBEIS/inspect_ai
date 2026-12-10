@@ -434,10 +434,20 @@ def _validate_candidate(candidate: str) -> None:
         raise _MathLimitError("expression contains an oversized matrix")
 
 
+_MATH_WORD_CONSTANTS = frozenset({"inf", "infinity", "pi"})
+
+
 def _looks_like_prose(candidate: str) -> bool:
     if "\\" in candidate or any(char in candidate for char in "=+-*/^<>[]{}()"):
         return False
-    return len(_WORD.findall(candidate)) >= 2
+    words = _WORD.findall(candidate)
+    if len(words) >= 2:
+        return True
+    if len(words) == 1 and re.search(r"\d", candidate):
+        return words[0].casefold() not in _MATH_WORD_CONSTANTS and bool(
+            re.search(r"\d\s+[A-Za-z]{2,}|[A-Za-z]{2,}\s+\d", candidate)
+        )
+    return False
 
 
 def _is_short_composite_answer(candidate: str) -> bool:

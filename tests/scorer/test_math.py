@@ -515,10 +515,17 @@ def test_assignment_targets_accept_their_value(answer: str, target: str) -> None
         ("42 because geometry proves it", "42"),
         ("First compute 6*7.\n42", "42"),
         ("Final answer: 42", "42"),
+        ("ANSWER: 18 dollars", "18"),
+        ("ANSWER: 18 dollars total", "18"),
+        ("ANSWER: 18 dollars", "18 dollars"),
     ],
 )
 def test_prose_wrapped_numeric_answers_are_extracted(answer: str, target: str) -> None:
     assert _score_answer(answer, (target,)).status == "correct"
+
+
+def test_prose_unit_answer_does_not_match_wrong_target() -> None:
+    assert _score_answer("ANSWER: 18 dollars", ("42",)).status == "incorrect"
 
 
 @pytest.mark.parametrize(
