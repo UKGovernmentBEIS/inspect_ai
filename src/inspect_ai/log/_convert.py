@@ -1,11 +1,20 @@
 import os
-from typing import Literal
+import re
+import shutil
+import tempfile
+from typing import Any, Literal
 
 import anyio
 
 from inspect_ai._util._async import run_coroutine
+from inspect_ai._util.asyncfiles import is_s3_filename, s3_bucket_and_key
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.file import exists, filesystem
+from inspect_ai._util.file import (
+    chained_url_target,
+    exists,
+    filesystem,
+    local_path,
+)
 from inspect_ai.log import resolve_sample_attachments
 from inspect_ai.log._condense import condense_sample
 from inspect_ai.log._file import (
@@ -93,15 +102,20 @@ def convert_eval_logs(
 
         # do a full read/write (normalized deprecated constructs and adds sample summaries)
         if stream:
-            run_coroutine(
-                _stream_convert_file(
-                    input_file,
-                    output_file,
-                    output_dir,
-                    resolve_attachments,
-                    stream,
+            if _is_same_log_file(input_file, output_file):
+                _stream_convert_file_in_place(
+                    input_file, output_file, resolve_attachments, stream
                 )
-            )
+            else:
+                run_coroutine(
+                    _stream_convert_file(
+                        input_file,
+                        output_file,
+                        output_dir,
+                        resolve_attachments,
+                        stream,
+                    )
+                )
         else:
             log = read_eval_log(input_file, resolve_attachments=resolve_attachments)
             write_eval_log(log, output_file)
@@ -121,6 +135,172 @@ def convert_eval_logs(
             for destination in destinations:
                 convert_file(destination.relative, destination.destination)
                 p.update()
+
+
+def _is_same_log_file(input_file: str, output_file: str) -> bool:
+    """Whether writing `output_file` would replace `input_file`.
+
+    Local paths are resolved with `resolve_local_path()` (so `~`, `file://`
+    and `local://` spellings and symlinks are handled) and compared with
+    `os.path.samefile()`, which also detects hard links. Remote paths are
+    the same file when they use the same fsspec filesystem class (which
+    covers protocol aliases such as `s3://` and `s3a://`), the backend
+    normalizes them to the same path (so `memory://logs/x` and
+    `memory:///logs/x` match) up to repeated, leading and trailing slashes,
+    and they reach the same store (see `_same_remote_store()`). An S3 URL
+    also matches on the bucket and key inspect's own S3 I/O reads and writes
+    (see `_remote_paths()`). A chained URL such as `simplecache::s3://b/x`
+    is compared by the filesystem and path fsspec resolves it to (see
+    `chained_url_target()`).
+    """
+    chained = "::" in input_file + output_file
+    try:
+        input_file = chained_url_target(input_file)
+        output_file = chained_url_target(output_file)
+        input_fs = filesystem(input_file)
+        output_fs = filesystem(output_file)
+    except Exception:
+        if not chained:
+            raise
+        # a chain whose target can't be opened on its own (its rebuilt URL
+        # loses an Azure account or a WebHDFS host) may still name the input
+        return True
+    if input_fs.is_local() and output_fs.is_local():
+        output_path = resolve_local_path(output_file)
+        return os.path.exists(output_path) and os.path.samefile(
+            resolve_local_path(input_file), output_path
+        )
+    if type(input_fs.fs) is not type(output_fs.fs):
+        return False
+    if not _remote_paths(input_file, input_fs.fs) & _remote_paths(
+        output_file, output_fs.fs
+    ):
+        return False
+    return _same_remote_store(input_file, input_fs.fs, output_file, output_fs.fs)
+
+
+def _remote_paths(url: str, fs: Any) -> set[str]:
+    """The paths a remote URL may name, compared with `_comparable_path()`.
+
+    One is the path fsspec reads and writes. For S3 there is also the bucket
+    and key from `s3_bucket_and_key()`, which inspect's own S3 I/O uses and
+    which leaves out a query or fragment that fsspec keeps (so
+    `s3://bucket/x#` and `s3://bucket/x` are one object to that I/O). URLs
+    that share any path count as the same file.
+    """
+    paths = {_comparable_path(fs._strip_protocol(url))}
+    if is_s3_filename(url):
+        paths.add(_comparable_path("/".join(s3_bucket_and_key(url))))
+    return paths
+
+
+def _comparable_path(path: str) -> str:
+    """A remote path with repeated, leading and trailing slashes removed.
+
+    fsspec keeps an extra slash that inspect's own I/O does not:
+    `s3_bucket_and_key()` drops the slashes at the start of an S3 key, so
+    `s3://bucket//logs/x` and `s3://bucket/logs/x` are one object. Paths that
+    differ only in slashes count as the same file on every backend, even
+    where `//x` is a key of its own (as on Azure or in memory). That can
+    refuse a separate destination but never replaces the input.
+    """
+    return re.sub("/+", "/", path).strip("/")
+
+
+# Filesystem options that pick the endpoint whatever the URL names: adlfs
+# connects with a connection string whenever one is set, and to account_host
+# when given, so the account in the URL no longer says which store is used.
+_ENDPOINT_OPTIONS = ("connection_string", "account_host")
+
+# URL parts that say who connects rather than where. They do not change which
+# object a path names, so the store comparison leaves them out.
+_URL_CREDENTIAL_OPTIONS = frozenset({"user", "username", "password", "token"})
+
+
+def _same_remote_store(
+    input_file: str, input_fs: Any, output_file: str, output_fs: Any
+) -> bool:
+    """Whether two URLs for one fsspec filesystem class may reach the same store.
+
+    Some backends keep part of the store's location out of the stripped path
+    and read it from the URL with `_get_kwargs_from_urls()` instead: adlfs
+    reads the storage account this way, and WebHDFS the host and port. The
+    URLs reach different stores when both state such an option with
+    different values. Host and account names are compared without case or a
+    trailing dot, as DNS compares them. An option only one URL states can't
+    tell them apart, so they count as the same store, and an in-place
+    conversion is refused rather than risked. The URLs can't tell the stores
+    apart either when a filesystem option picks the endpoint (see
+    `_ENDPOINT_OPTIONS`), such as an Azure connection string. Two names for
+    one host (a DNS alias, or a name and its IP address) can't be recognised
+    from the URLs.
+    """
+    if any(
+        getattr(fs, option, None) or fs.storage_options.get(option)
+        for fs in (input_fs, output_fs)
+        for option in _ENDPOINT_OPTIONS
+    ):
+        return True
+    fs_class = type(input_fs)
+    input_options = fs_class._get_kwargs_from_urls(input_file)
+    output_options = fs_class._get_kwargs_from_urls(output_file)
+    shared = (input_options.keys() & output_options.keys()) - _URL_CREDENTIAL_OPTIONS
+    for option in shared:
+        input_value = _url_option_value(input_options[option])
+        output_value = _url_option_value(output_options[option])
+        if None not in (input_value, output_value) and input_value != output_value:
+            return False
+    return True
+
+
+def _url_option_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.casefold().rstrip(".")
+    return value
+
+
+def _stream_convert_file_in_place(
+    input_file: str,
+    output_file: str,
+    resolve_attachments: bool | Literal["full", "core"],
+    stream: int | Literal[True],
+) -> None:
+    """Stream-convert a log onto its own location.
+
+    Streaming flushes the output every few samples, while later samples are
+    still read from the input. So the conversion is written to a temporary
+    file next to the output, and the output is replaced only once the
+    conversion has finished. A failed or cancelled conversion leaves the
+    input as it was.
+
+    Remote logs are refused, as the filesystem layer offers no atomic
+    replace for every remote store.
+    """
+    if not filesystem(output_file).is_local():
+        raise PrerequisiteError(
+            f"Error: cannot convert log '{input_file}' in place with "
+            f"--stream, as the output '{output_file}' is, or may be, the same "
+            "object. Write the converted log to a different --output-dir, "
+            "or convert without --stream."
+        )
+
+    # resolved the same way as in _is_same_log_file(); a symlink resolves to
+    # its referent, which is replaced rather than the link, as atomic_write does
+    target = resolve_local_path(output_file)
+    # a temporary directory keeps the log file name (and so its format) and
+    # sits on the same filesystem as the target, so os.replace() is atomic
+    temp_dir = tempfile.mkdtemp(prefix=".inspect_convert_", dir=os.path.dirname(target))
+    try:
+        temp_file = os.path.join(temp_dir, os.path.basename(local_path(output_file)))
+        run_coroutine(
+            _stream_convert_file(
+                input_file, temp_file, temp_dir, resolve_attachments, stream
+            )
+        )
+        shutil.copymode(target, temp_file)
+        os.replace(temp_file, target)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 async def _stream_convert_file(
@@ -163,7 +343,6 @@ async def _stream_convert_file(
     log_header = await read_eval_log_async(
         input_file, header_only=True, resolve_attachments=resolve_attachments
     )
-    # read before log_init: an in-place conversion flushes over the input
     reductions = await input_recorder.read_log_reductions(input_file)
     await output_recorder.log_init(log_header.eval, location=output_file)
     await output_recorder.log_start(log_header.eval, log_header.plan)
