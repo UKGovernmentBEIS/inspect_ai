@@ -16,7 +16,9 @@ likes, passes them to the session, and relays the answers.
 The session keeps every restriction and guarantee the sandbox bridge has
 today: the same withheld capabilities, model selection, header filtering
 and media rules, the sample's approvers, limits and transcript, response
-filters, and an approver's `terminate` still ends the sample. (As
+filters, and an approver's `terminate` still ends the sample while the
+solver runs; in other phases of a sample the session behaves as the
+sandbox bridge does there today. (As
 anywhere in Inspect, a generation cancelled mid-call is not counted in
 reported usage and cost; see [Cancellation](#cancellation).) That holds
 for any transport that keeps the one duty the session gives it, cancelling
@@ -320,14 +322,13 @@ Entering the session requires an active eval sample: outside one
 (`sample_active()` returns `None`), entry raises `RuntimeError` saying
 `agent_bridge_session()` must be entered inside a sample, so a transport
 cannot open a session at process or listener startup. Any phase of a
-running sample is allowed: solvers, sample initialization hooks, scoring
-and end-of-sample hooks. What a transport itself needs is its own
-prerequisite: one that uses the sample's sandbox, as
-`sandbox_agent_bridge()` does, cannot run during initialization, which
-comes before the sandboxes are created, and in end-of-sample hooks only
-while the sandboxes have not yet been cleaned up. In any sample hook the
-session's sample-ending errors stop at the hook dispatcher, except a kept
-limit (see [Sample-ending errors](#sample-ending-errors)). Under the
+running sample is allowed.
+
+The guarantees this design states (a termination ends the sample, limits
+are kept and raised, every call is recorded in the sample's transcript)
+are for the solver phase. Outside the solver, a session's errors, limits
+and recording follow that phase's existing handling, as for
+`sandbox_agent_bridge()` today (decision: Ransom, 2026-12-10). Under the
 tamper-evident store entry raises the store's `PrerequisiteError` (see
 [Compatibility and migration](#compatibility-and-migration)).
 
@@ -470,13 +471,7 @@ rules hold for every transport:
   stops at that boundary; where an enclosing caller replaces the
   exception, the sample is not ended, as for a `TerminateSampleError` an
   agent raises today. The sample runner does not enforce termination
-  separately (decision: Ransom, 2026-12-09). Hook dispatch is such a
-  caller: Inspect runs each hook through `_call_hook_safely()`
-  (`ai/hooks/_hooks.py`), which logs and drops any ordinary exception a
-  hook raises, so a session entered in a sample hook cannot end the
-  sample with a termination or a requested failure; the warning is logged
-  and the sample goes on. The helper propagates a `LimitExceededError`,
-  so the sample hooks still pass on a kept limit.
+  separately (decision: Ransom, 2026-12-09).
 - **Enclosing cancellation** otherwise passes through unchanged, as
   today.
 - **Other errors** from the block propagate unchanged.
@@ -498,8 +493,7 @@ That rule only reaches owners whose scopes are still open when the block
 exits, so a handler runs only under the limit owners the session was
 entered under. At entry the session records the innermost active limit
 of each kind (token, cost, message, turn, time, working), none for a kind
-with no active limit (as during scoring, where only a scoring time limit
-is active); a handler call whose innermost active limit of any kind is
+with no active limit; a handler call whose innermost active limit of any kind is
 not the recorded one raises `RuntimeError` before doing any work, saying
 that limits for a bridged agent are set around the session. This holds whatever
 task or listener the call comes through: a limit scope the transport
@@ -586,10 +580,11 @@ sandbox transport in `ai/agent/_bridge/sandbox/`: tool injection,
 the tamper-evident store check for bridged tools, bridged tools
 (`list_tools`, `call_tool`, `mcp_server_configs`), which the session holds
 privately for it. The sandbox transport enters the session through its
-private path, which skips only the public session's store refusal, so
-`sandbox_agent_bridge()` keeps working under the store as today. It
-shares the requirement of an active sample at entry (see
-[Compatibility and migration](#compatibility-and-migration)). Its `SandboxAgentBridge` keeps every public
+private path, which skips the public session's entry refusals (the store
+refusal and the active-sample requirement), so `sandbox_agent_bridge()`
+keeps every entry context it has today: under the store, in interim
+scoring, and without an active sample as its faked-sandbox tests enter it
+(decision: Ransom, 2026-12-10). Its `SandboxAgentBridge` keeps every public
 attribute (`state`, `port`, `mcp_server_configs`, `bridged_tools`), and the
 service keeps the RPC result format the shipped proxy reads
 (`PROVIDER_ERROR_KEY` payloads, RPC errors for tool failures): the sandbox
@@ -694,12 +689,8 @@ No migration required.
 - `sandbox_agent_bridge()`: same signature, yields the same
   `SandboxAgentBridge` with the same attributes; same requests served,
   replies, errors, events, limits and sample-ending behaviour. The proxy and
-  its RPC format do not change. It now requires an active sample at
-  entry, as the session does (decision: Ransom, 2026-12-10). In an eval
-  it always has one, since it needs the sample's sandbox; only code that
-  enters it outside a sample with a faked sandbox, as some of its unit
-  tests do, sees the new `RuntimeError`, and those tests adapt their
-  setup.
+  its RPC format do not change, and it can be entered wherever it can
+  today.
 - New public names in `inspect_ai.agent`: `agent_bridge_session`,
   `AgentBridgeSession`, `AgentBridgeResponse`. Additive.
 - `agent_bridge()` (in-process) is unchanged.
@@ -800,7 +791,7 @@ same Docker coverage. No new job or secret.
    needed, `.github/workflows/build.yml`.
 2. **Public handlers and responses.** Add `AgentBridgeSession`,
    `AgentBridgeResponse`, the misuse checks, the active-sample entry
-   requirement (shared with `sandbox_agent_bridge()`), the refusal under a
+   requirement (public session only), the refusal under a
    tamper-evident store, header mapping normalization, the termination
    route through the failure monitor, and the per-API error bodies
    (`ai/agent/_bridge/_errors.py`), and export the three names from
