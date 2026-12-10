@@ -109,8 +109,9 @@ The aim is a small set of rules a consumer can rely on.
    does the same for its own limits once all its work has joined.
 8. **The bridge keeps the limits it does not own.** A sandbox bridge keeps
    every limit its generation requests reach, and the limits of a host-tool
-   error the call does not own; it refuses every later request at entry with
-   their combined error, and raises it when the agent has unwound.
+   error the call does not own. Once it has kept one, no later request runs
+   a model call or a tool, and it raises their combined error when the agent
+   has unwound.
 9. **A cost limit refuses an unpriced model.** While a cost limit with a
    budget is active and cost is not suspended, a call to a model with no
    cost data of its own is refused before dispatch.
@@ -402,8 +403,8 @@ and the raise at unwind is `_error_after_unwind()` in
   ([bridge-host-tool-events.md](bridge-host-tool-events.md#errors-limits-and-cancellation)).
 - **At unwind.** `sandbox_agent_bridge()` raises the kept limits only once
   the agent has unwound or returned. Limit errors the agent unwound with
-  are added to them, so a kept owned cost limit and an escaping sample
-  token limit both reach their owner. With nothing kept, a group led by a
+  are added to them, so a kept cost limit owned by an enclosing `run()` and
+  an escaping sample token limit both reach their owner. With nothing kept, a group led by a
   limit is reduced to the combined error of its limits. A termination, a
   requested sample failure and a pending enclosing cancellation decide
   ahead of the limits; a cancellation delivered first drops them, and node
@@ -411,7 +412,9 @@ and the raise at unwind is `_error_after_unwind()` in
 
 **After a limit is kept**, this is what still runs:
 
-- every new generation and host-tool request is refused at entry;
+- every new generation and host-tool request is refused at entry and runs
+  no model call or tool (a host-tool request's ordinary server, tool, depth
+  and grant rejections still come first);
 - a generation request admitted before the limit was kept makes its
   remaining provider calls under node state alone: each refuses a reached
   token, cost or turn node on its own path and checks its own
@@ -421,16 +424,16 @@ and the raise at unwind is `_error_after_unwind()` in
 - a host tool admitted before then runs on, and its child `run()` agent can
   keep generating until its own limits or a reached limit on its path stop
   it;
-- suspended approval, review and monitor calls for admitted work run and
-  count against no limit;
+- suspended approval, review and monitor calls for admitted work run under
+  suspended token, cost, turn and working limits; message limits and time
+  limits still apply to them;
 - a kept limit whose budget a `limit` setter or a live override has since
   raised no longer refuses admitted work; the entry refusal still uses it.
 
 Spend after a kept limit is bounded by the work already in flight and the
-limits on its own path. Because the bridge keeps every limit, the order in
-which requests reach them does not change what it raises, and a bridge
-inside a tool hands the tool's ownership test every limit its requests
-reached.
+limits on its own path. Because kept limits accumulate, the order in which
+requests reach them does not change what the bridge raises, and a bridge
+inside a tool hands the tool's ownership test every limit it kept.
 
 Tests: `tests/agent/test_bridge_provider_errors.py`,
 `tests/tools/test_tools_bridge.py`.
@@ -555,21 +558,26 @@ inspect_swarm does for each member.
    in a tool, a handoff, a subagent or a filter, reaches the runtime as a
    `LimitExceededError` whose `limits` include the sample node's error, bare
    or in a group. No Inspect code between the call and the runtime converts
-   it, and no other limit reached with it removes it, while it remains the
+   it, except the handlers that catch every exception (MCP sampling and the
+   others under "Not this design"), and no other limit reached with it
+   removes it, while it remains the
    deciding outcome under each site's ranking of limits against other errors
    (a termination, an unexpected tool error, a response-filter group mixing
    it with an ordinary error, or a sample failure the bridge selects decides
    first). Rule 3's exceptions apply: a call that only brings the sample
    limit to its budget raises it at the next pre-dispatch check, or not at
-   all if no call follows, and a message limit is checked first. For a
-   bridged agent the error arrives when its CLI exits.
+   all if no call follows, and a message limit is checked first. A limit
+   one of those handlers swallows relies on a later dispatch or the owner's
+   exit check ("Recovery boundaries"). For a bridged agent the error arrives
+   when its CLI exits.
 2. **A reached limit stays reached under its current budget.** Within the
    attempt, every later dispatch under the node, including the runtime's
    own model calls, native compaction and bridged requests, is refused with
    its error or one holding it and every other node since reached.
    Suspended approval, review and sentinel calls are not refused. Raising or
    removing the budget (a `limit` setter, a live override) lets dispatch
-   through again. Calls already dispatched complete, are recorded, and run
+   through again, except at a sandbox bridge that has already kept the
+   limit, which refuses new requests until it unwinds. Calls already dispatched complete, are recorded, and run
    the post-call check against the nodes' current totals, raising every
    node past its budget whichever call put it there; a call that adds no
    usage has no exemption. A generation a sentinel sidecar recovers as a
@@ -610,7 +618,8 @@ the runtime, or the runner, receives both.
 ### Recovery boundaries
 
 Within an attempt, a token, cost or turn limit error that a handler swallowed
-comes back at the next call under the limit, refused before dispatch, or, if
+(such as MCP sampling, which returns it to the MCP server as a sampling
+error) comes back at the next call under the limit, refused before dispatch, or, if
 the limit is exceeded, at its owner's normal exit. It can still be lost in
 these cases, each with spend still bounded by the reached limit refusing
 later calls under it:
@@ -669,9 +678,10 @@ another error (decision: Ransom, 2026-11-16).
   before dispatch.
 - 2026-11-12: a cost limit refuses a call to an unpriced model rather than
   warning.
-- 2026-11-16: failed attempts and calls cancelled in flight stay uncharged,
-  with the retry policy as their bound; no mark for possibly billed
-  failures.
+- 2026-11-16: failed attempts and calls cancelled in flight are charged
+  only for the billed usage they report (native compaction that compacted
+  nothing records the usage it returns), with the retry policy as their
+  bound; no mark for possibly billed failures that report none.
 - 2026-11-16: a limit error that reaches its owner stands; it is not
   reconciled with node state.
 - 2026-11-16: a sentinel monitor's limit keeps the `SentinelFailure`
@@ -751,7 +761,8 @@ another error (decision: Ransom, 2026-11-16).
   `SampleLimitEvent` for each. Log recovery takes the last limit event of
   the recorded type, so when several limits of one kind fire together, a
   recovered log can name a different one of them than the live run did.
-  The checkpoint sample-runtime payload has no limit-handling fields. No
+  The checkpoint sample-runtime payload keeps its shape; combined errors,
+  entry numbers and scope markers are not persisted. No
   generated TypeScript type is involved.
 
 ## Security
@@ -770,13 +781,16 @@ another error (decision: Ransom, 2026-11-16).
   so can a later request's admission check when a limit is newly reached
   there (a lowered budget); that request still dispatches no model call or
   host tool.
-- **Error text** forwarded to the CLI is the limit error's
-  `provider_error_payload` (type, value and limit), for a combined error its
-  primary fields.
+- **Error text.** A refused generation request's reply is the provider-error
+  payload (`provider_error_payload()` in `agent/_bridge/_errors.py`): a
+  status and the limit error's message, for a combined error the primary
+  limit's, which by default names its type and budget but not its usage. A
+  host-tool request gets the mapped `ToolError` text for the primary limit.
 - **Spend.** The unpriced-model check runs on the model a bridged request
   resolves to, whatever name the CLI sent. Suspension is set by host code,
   not by a sandboxed agent or model output. Outside the cost bound are
-  failed attempts, calls cancelled in flight, admitted bridged work after a
+  failed attempts that report no usage, calls cancelled in flight,
+  admitted bridged work after a
   kept limit, and the unmetered cases in
   [cost-limit-unreported-usage.md](cost-limit-unreported-usage.md#guarantees-and-limits).
 
@@ -810,8 +824,9 @@ another error (decision: Ransom, 2026-11-16).
 - Handlers that catch every exception between a model call and its owner:
   ReAct's overflow recovery (`_handle_overflow()` in `agent/_react.py`),
   `CompactionAuto`'s native-to-summary fallback (`model/_compaction/auto.py`),
-  hooks run through `_call_hook_safely()` (`hooks/_hooks.py`), and
-  `tg_collect()`'s first-error reduction. A limit error swallowed there
+  hooks run through `_call_hook_safely()` (`hooks/_hooks.py`), MCP sampling
+  (`sampling_fn()` in `tool/_mcp/sampling.py`, which returns any error to the
+  MCP server as `ErrorData`), and `tg_collect()`'s first-error reduction. A limit error swallowed there
   surfaces at the next call under the limit or at the owner's exit check,
   except under "Recovery boundaries"; an unpriced-model refusal swallowed
   there is refused again at the next call to that model.

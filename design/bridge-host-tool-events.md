@@ -20,8 +20,10 @@ the logged `ModelEvent` may not contain.
 `metadata["bridge"]` on the event names the bridged server and tool, the name
 the model called it by, the proposing call and whether a proposal matched.
 While it runs the event is pending and the operator can cancel it. Errors
-and limits are classified, and text results truncated, as for a native tool
-call.
+are classified, and text results truncated, as for a native tool call. A
+limit the call owns is a tool error, as natively; one it does not own is
+also answered as a tool error, where a native call would propagate it, and
+the bridge keeps it until the agent unwinds.
 
 The code is [`host_tool.py`](../src/inspect_ai/agent/_bridge/sandbox/host_tool.py)
 (`execute_host_tool()`), the grant record in
@@ -396,9 +398,10 @@ decisive leaf (`decisive_tool_exception()`) and classified with
   a `ToolError` with the mapped message for the primary limit (chained from
   the original); several limits in a group decide as one combined error. It
   does not reach the service dispatcher's limit branch, which would end the
-  sample, so the agent's model reads it as a tool error. A limit the call does not own is
-  also kept by the bridge. Which limits a call owns, and what a kept limit
-  does until the agent unwinds, are in
+  sample, so the agent's model reads it as a tool error, whether or not the
+  call owns it ([ownership](limit-handling.md#ownership)). A limit the call
+  does not own is also kept by the bridge; what a kept limit does until the
+  agent unwinds is in
   [limit-handling.md](limit-handling.md#the-sandbox-bridge). A limit with a
   termination in its history propagates unchanged, as a termination (below)
   (decision: Ransom, with Charles, 2026-10-27).
@@ -637,10 +640,11 @@ proposal, and fixing the pairing would mean keeping evicted grants.
 - 2026-10-14: on an exempt server, pairing is first come, first served; the
   limitation is documented and the matching is unchanged (decision: Ransom,
   2026-10-14).
-- 2026-10-27: a limit raised in a host tool is a tool error, as natively; a
-  termination in its history still ends the sample (decision: Ransom, with
-  Charles, 2026-10-27). A limit the call does not own is also kept by the
-  bridge ([limit-handling.md](limit-handling.md#the-sandbox-bridge)).
+- 2026-10-27: a limit raised in a host tool is a tool error; a termination
+  in its history still ends the sample (decision: Ransom, with Charles,
+  2026-10-27). A limit the call owns is handled as natively; one it does not
+  own, which a native call would propagate, is also kept by the bridge
+  ([limit-handling.md](limit-handling.md#the-sandbox-bridge)).
 
 ## Alternatives considered
 
