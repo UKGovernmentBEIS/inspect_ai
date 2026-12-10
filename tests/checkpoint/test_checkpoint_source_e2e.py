@@ -20,7 +20,7 @@ import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -58,6 +58,7 @@ from inspect_ai.log import _samples as log_samples
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageTool,
+    ChatMessageUser,
     GenerateConfig,
     ModelOutput,
     get_model,
@@ -391,6 +392,21 @@ def test_model_call_check_of_a_sourced_sample(
                 _check_checkpoint_source_restored()
         else:
             _check_checkpoint_source_restored()
+
+
+async def test_native_compaction_of_a_sourced_sample_is_refused_before_entry() -> None:
+    active = SimpleNamespace(
+        checkpoint_sourced=True, checkpointer=SimpleNamespace(was_entered=False)
+    )
+    # the context variable, not a patched `sample_active`: a module first
+    # imported during the call would keep the patched function
+    token = log_samples._sample_active.set(cast(Any, active))
+    try:
+        with sentinel_solving(), sentinel_scope("agent"):
+            with pytest.raises(RuntimeError, match="did not restore from it"):
+                await get_model(MODEL).compact([ChatMessageUser(content="Count.")], [])
+    finally:
+        log_samples._sample_active.reset(token)
 
 
 @pytest.mark.slow

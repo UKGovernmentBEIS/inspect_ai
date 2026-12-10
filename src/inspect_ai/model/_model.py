@@ -1780,6 +1780,8 @@ class Model:
         Raises:
             NotImplementedError: For providers without native compaction support.
         """
+        _check_checkpoint_source_restored()
+
         _validate_model_input_media(input)
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
