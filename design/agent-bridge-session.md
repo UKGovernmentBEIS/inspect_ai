@@ -16,10 +16,9 @@ likes, passes them to the session, and relays the answers.
 The session keeps every restriction and guarantee the sandbox bridge has
 today: the same withheld capabilities, model selection, header filtering
 and media rules, the sample's approvers, limits and transcript, response
-filters, and an approver's `terminate` still ends the sample. (Limits meter
-the generations that return: a transport that cancels a handler during a
-generation leaves that work unmetered; see [Cancellation](#cancellation).)
-That holds
+filters, and an approver's `terminate` still ends the sample. (As
+anywhere in Inspect, a generation cancelled mid-call is not counted in
+reported usage and cost; see [Cancellation](#cancellation).) That holds
 for any transport that keeps the one duty the session gives it, cancelling
 and joining its handler tasks before the session closes, and for code
 around the session that lets the error it raises propagate. Handlers never
@@ -141,7 +140,7 @@ flowchart TB
     REQ -.->|"termination, raised out of the service task"| BODY
     MONF -.->|"cancel the block"| BODY
     MONP -.->|"watches"| PROXY
-    MONP -.->|"proxy exits with a failure or before listening: raises, cancels the block"| BODY
+    MONP -.->|"proxy exits with a failure, or (inside an identity scope) before listening: raises, cancels the block"| BODY
     BODY -.->|"unwinds into"| EXIT
 ```
 
@@ -353,9 +352,9 @@ A handler raises only:
 
 - `RuntimeError` for misuse, before doing any work: a handler awaited after
   the session closed, on an event loop other than the one the session was
-  entered on (another thread's, say), from a task whose active sample is
-  not the one the session was entered in, or with active limits other than
-  those active when the session was entered (see [Limits](#limits)).
+  entered on (another thread's, say), or with active limits other than
+  those active when the session was entered, which also refuses a call
+  from another sample or from outside any sample (see [Limits](#limits)).
 - Cancellation, when the caller's scope is cancelled.
 
 So a transport needs no knowledge of Inspect's exception types: it relays
@@ -366,7 +365,8 @@ every response and lets the two raises propagate.
 A handler runs in the task that awaits it. It must be awaited while the
 session is open, on the session's event loop, in the sample the session
 was entered in; a call that breaks this is refused with a `RuntimeError`
-naming the rule. A transport that serves several samples from one
+naming the rule (the sample rule is enforced by the limit comparison in
+[Limits](#limits)). A transport that serves several samples from one
 listener routes each request to a task in the right sample.
 
 The transport owns the tasks that await handlers. It cancels and joins all
@@ -399,16 +399,19 @@ path an in-process `agent_bridge()` takes when the scaffold's own task is
 cancelled. What the bridge recorded before the cancellation stays, as it
 does today for a response lost before it reached the scaffold. (Execution
 grants for bridged host tools belong to the sandbox transport's private
-path, which does not cancel its handlers this way.) A generation cancelled
-before its output returns is not metered: Inspect charges token, cost and
-turn usage from the returned output, so provider work already under way
-is outside those meters and limits (what the provider itself bills for
-an abandoned request is its own matter). A transport that lets a client's
-disconnect cancel the handler therefore lets that client spend model work
-the limits do not see. A transport that wants today's sandbox behaviour,
-where the proxy giving up does not stop the host's work and every
-generation is metered, does not cancel the handler when its client goes
-away, and bounds it with its own request deadline instead.
+path, which does not cancel its handlers this way.) A transport that
+wants today's sandbox behaviour, where the proxy giving up does not stop
+the host's work, does not cancel the handler.
+
+A cancelled generation is an accounting undercount, not a way around the
+limits. Inspect records token, cost and turn usage from a generation's
+returned output, so a generation cancelled mid-call is not in the reported
+usage and cost, although the provider may bill for it. The agent gets no
+response for that request, so it gains nothing past its limits. This is
+an existing limitation of Inspect's generation path, not new with the
+session: a `time_limit` that cancels a generation mid-call leaves its
+usage unrecorded the same way. With a custom transport the likely cause
+is an ordinary scaffold's client-side timeouts and retries.
 
 ### Sample-ending errors
 
@@ -475,12 +478,16 @@ exits, so a handler runs only under the limit owners the session was
 entered under. At entry the session records the innermost active limit of each
 kind (token, cost, message, turn, time, working), none included; a handler
 call whose innermost active limit of any kind is not the recorded one
-raises `RuntimeError` before doing any work, saying that limits for a
-bridged agent are set around the session. This holds whatever task or
-listener the call comes through: a limit scope the transport opened around
-the call is refused, and so is a call from a task started before the
-session (say, a listener's) that lacks the session's limits, which would
-not apply to it. A transport that wants per-request limits applies them as
+raises `RuntimeError` before doing any work. Its message names both
+causes: limits for a bridged agent are set around the session, and the
+call must come from a task in the session's sample. This holds whatever
+task or listener the call comes through: a limit scope the transport
+opened around the call is refused, and so is a call from a task started
+before the session (say, a listener's) that lacks the session's limits,
+which would not apply to it. Every sample opens its own node of all six
+kinds, whatever its limit values, so a call from another sample, or from
+outside any sample, fails the same comparison; no separate sample check
+is needed. A transport that wants per-request limits applies them as
 its own checks before calling the handler. A limit entered inside the
 session and closed before the call is not detected, and needs not be: it
 was never active around the call, so nothing can keep it. Mechanism: each
@@ -543,7 +550,7 @@ flowchart TB
     CORE2 -.->|"requested failure"| MONF2
     MONF2 -.->|"cancel the block"| BODY2
     SSVC -.->|"termination, raised after the Terminating reply"| BODY2
-    SMON -.->|"proxy exits with a failure or before listening"| BODY2
+    SMON -.->|"proxy exits with a failure, or (inside an identity scope) before listening"| BODY2
     BODY2 -.->|"unwinds into"| EXIT2
 ```
 
@@ -579,9 +586,9 @@ attributes and the proxy's wire format stay.
   uses the same monitor, which must let a termination replace an earlier
   requested failure (`request_fail` keeps the first error today).
 - Error bodies: three small functions mirrored from the proxy.
-- Misuse checks: compare the running event loop, `sample_active()` and
-  the innermost limit of each kind with those recorded at entry, and a
-  closed flag, all from existing state.
+- Misuse checks: compare the running event loop and the innermost limit
+  of each kind with those recorded at entry, and a closed flag, all from
+  existing state.
 - Tamper-evident store: one `check_supported` call at session entry, with
   a requirement of its own that names `agent_bridge_session()` in the
   refusal, as the existing ones name `agent_bridge()` and
@@ -593,21 +600,25 @@ attributes and the proxy's wire format stay.
 work to a dispatcher task the session starts at entry and wait for its
 result, so every request runs with the session's entry context: its
 sample, limits and approval policies, as the sandbox service's requests do
-today. That would remove the per-call limit and sample checks and the
+today. That would remove the per-call limit check and the
 transport's duty to cancel and join its handler tasks, since the session
 would cancel and join its own work at exit. It costs a dispatcher and a
 result channel per call, with edge cases of their own (a caller cancelled
-as its answer arrives, the session closing with calls waiting); a limit a
-transport opens around a call would be silently not applied rather than
-refused; and model events would be recorded under the session's entry
-span rather than the caller's. It would not change how a termination
+as its answer arrives, the session closing with calls waiting); a limit or
+`approval()` block a transport opens around a call would be silently not
+applied rather than refused, and the transport could no longer stop a
+generation by cancelling its call; and model events would be recorded
+under the session's entry span rather than the caller's. It would not change how a termination
 fares under an enclosing caller's cleanup, because the transport's frames
-still enclose the session block. Declined for now (decision: Ransom,
-2026-12-09): the caller-task design's extra rules are each a comparison
-with state recorded at entry or one stated duty, and each fails loudly
-when broken. Which task runs a handler is public behaviour, so switching
-later changes which approvers, limits and spans apply to existing
-transports.
+still enclose the session block. Declined (decision: Ransom, 2026-12-09,
+confirmed 2026-12-10): with handlers in its own tasks the transport keeps
+control of stopping generations (deadlines, concurrency caps, a client
+that hangs up); a limit opened around a call is refused and an
+`approval()` block opened around it applies (unless `approval=` replaces
+it), rather than either being silently ignored; and the only cost of cancelling is
+the accounting undercount described under [Cancellation](#cancellation).
+Which task runs a handler is public behaviour, so switching later changes
+which approvers, limits and spans apply to existing transports.
 
 **Raise a termination to the transport and keep it.** The handler would
 raise `TerminateSampleError` so the transport could answer before letting
@@ -709,10 +720,10 @@ What the session does not do, and a transport must:
   peer check is described in
   [Sandbox identity scopes and the peer check](agent-bridge-trust-model.md#sandbox-identity-scopes-and-the-peer-check).
 - **Resource limits.** Body size, request rate, concurrency and timeouts.
-  The session processes what it is given. Cancelling a handler leaves a
-  generation in flight unmetered (see [Cancellation](#cancellation)), so a
-  transport that relies on Inspect's token and cost limits as caps does
-  not cancel handlers on client disconnect.
+  The session processes what it is given. A cancelled handler's
+  generation is missing from reported usage and cost, an accounting
+  undercount rather than a way past the limits (see
+  [Cancellation](#cancellation)).
 - **Reply content.** Error bodies carry provider and Inspect messages, as
   the proxy's do; tracebacks stay in the host log, as today.
 
