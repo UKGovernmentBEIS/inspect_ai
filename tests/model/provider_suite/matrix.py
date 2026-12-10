@@ -8,6 +8,8 @@ this.
 
 from __future__ import annotations
 
+from aiohttp import ClientPayloadError
+
 from .fixtures import Mode
 from .scenarios import DoesNotApply, Gap, Missing
 
@@ -31,6 +33,28 @@ GAPS: list[Gap] = [
             ("connection_dropped", f"ok.recorded.{mode}"),
         ]
     ],
+    # Inspect does not retry a Bedrock stream that is cut off or that ends
+    # before its stop reason
+    Gap(
+        "bedrock",
+        "connection_dropped",
+        "streamed",
+        "ok.recorded.streamed",
+        "inspect",
+        TRACKING,
+        raises=ClientPayloadError,
+        origin="aiohttp",
+    ),
+    Gap(
+        "bedrock",
+        "empty_stream",
+        "streamed",
+        "ok.recorded.streamed",
+        "inspect",
+        TRACKING,
+        raises=RuntimeError,
+        origin="inspect_ai.model._providers.bedrock",
+    ),
 ]
 
 # These cells wait on an incident or a documented error shape.
@@ -47,21 +71,10 @@ MISSING: list[Missing] = [
     # google-genai: a mid-stream error and a safety block
     *_missing("google", "mid_stream_error", "streamed"),
     *_missing("google", "content_filter", "streamed", "non_streamed"),
-    # bedrock-converse: no recorded capture yet (it needs AWS credentials), so
-    # no streamed ok, non-streamed max_tokens or model_length; nor a safety block
-    *_missing(
-        "bedrock",
-        "rate_limit",
-        "streamed",
-    ),
-    *_missing("bedrock", "transient", "streamed"),
-    *_missing("bedrock", "mid_stream_error", "streamed"),
-    *_missing("bedrock", "connection_dropped", "streamed"),
-    *_missing("bedrock", "empty_stream", "streamed"),
+    # bedrock-converse: a safety block, and a model_length rejection Inspect
+    # classifies (Nova's "Input Tokens Exceeded" is raised as an error today)
     *_missing("bedrock", "content_filter", "streamed", "non_streamed"),
     *_missing("bedrock", "model_length", "non_streamed"),
-    *_missing("bedrock", "max_tokens", "non_streamed"),
-    *_missing("bedrock", "concurrent", "streamed", "non_streamed"),
     # xai-grpc: a mid-stream error and a streamed safety block
     *_missing("grok", "mid_stream_error", "streamed"),
     *_missing("grok", "content_filter", "streamed"),

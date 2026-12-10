@@ -1,0 +1,40 @@
+{
+  "wire": "bedrock-converse",
+  "case": "ok",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-10",
+    "model": "amazon.nova-pro-v1:0",
+    "sdk_version": "botocore 1.43.117"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "x-amzn-requestid": "e59d46e2-5679-432b-9bd1-82724550184c"
+    },
+    "body": {
+      "metrics": {
+        "latencyMs": 666
+      },
+      "output": {
+        "message": {
+          "content": [
+            {
+              "text": "Hello! How can I assist you today?"
+            }
+          ],
+          "role": "assistant"
+        }
+      },
+      "stopReason": "end_turn",
+      "usage": {
+        "inputTokens": 6,
+        "outputTokens": 10,
+        "serverToolUsage": {},
+        "totalTokens": 16
+      }
+    }
+  }
+}
