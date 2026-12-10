@@ -9,11 +9,13 @@ import pytest
 from inspect_ai import Epochs, Task, eval_async, task
 from inspect_ai._eval.score import score_async
 from inspect_ai._util.constants import get_deserializing_context
+from inspect_ai._util.registry import DisallowedRegistryArg, registry_arg
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.event._score_edit import ScoreEditEvent
 from inspect_ai.log import (
     EvalLog,
     exclude_samples,
+    read_eval_log_async,
     read_eval_log_sample_async,
     write_eval_log_async,
 )
@@ -35,7 +37,12 @@ from inspect_ai.scorer import (
     stderr,
     value_to_float,
 )
-from inspect_ai.scorer._metric import ScoreEdit, as_metric_spec, score_is_excluded
+from inspect_ai.scorer._metric import (
+    VALUE_TO_FLOAT_ARG_KEYS,
+    ScoreEdit,
+    as_metric_spec,
+    score_is_excluded,
+)
 from inspect_ai.scorer._scorer import Scorer
 from inspect_ai.solver import Generate, TaskState, solver
 from inspect_ai.solver._solver import Solver
@@ -1695,6 +1702,9 @@ async def test_value_to_float_metric_option_survives_recompute(
         return next(iter(log.results.scores[0].metrics.values())).value
 
     assert metric_value(log) == 0.75
+    log_file = tmp_path / "log.eval"
+    await write_eval_log_async(log, str(log_file))
+    log = await read_eval_log_async(str(log_file))
     recompute_metrics(log, trust_log=trust_log)
     assert metric_value(log) == 0.75
     assert log.eval.scorers
@@ -1715,3 +1725,48 @@ def test_value_to_float_metric_option_recorded_with_arguments():
             "noanswer": "N",
         },
     }
+
+
+def test_value_to_float_decoder_reads_only_recorded_arguments():
+    converter = registry_arg(
+        {"type": "value_to_float", "params": {"correct": "pass", "extra": object()}}
+    )
+
+    assert callable(converter)
+    assert converter("pass") == 1.0
+
+
+def test_value_to_float_decoder_runs_under_untrusted_allowed_types():
+    """The decoder is reached for an untrusted log, whose options may build only metrics."""
+    converter = registry_arg(
+        {"type": "value_to_float", "params": {"correct": "pass"}},
+        allowed_types=frozenset({"metric"}),
+    )
+
+    assert converter("pass") == 1.0
+
+
+def test_value_to_float_decoder_does_not_exempt_its_siblings():
+    """A registry dict next to a converter is still checked against allowed_types."""
+    with pytest.raises(DisallowedRegistryArg):
+        registry_arg(
+            {
+                "to_float": {"type": "value_to_float", "params": {"correct": "pass"}},
+                "nested": {"type": "solver", "name": "solver", "params": {}},
+            },
+            allowed_types=frozenset({"metric"}),
+        )
+
+
+def test_value_to_float_decoder_leaves_other_shapes_alone():
+    """Only a str type with dict params is decoded."""
+    assert registry_arg({"type": 1}) == {"type": 1}
+    assert registry_arg({"type": "value_to_float", "params": []}) == {
+        "type": "value_to_float",
+        "params": [],
+    }
+
+
+def test_value_to_float_arg_keys_match_recorded_params():
+    spec = as_metric_spec(accuracy(to_float=value_to_float()))
+    assert set(spec.args["to_float"]["params"]) == set(VALUE_TO_FLOAT_ARG_KEYS)
