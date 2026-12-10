@@ -656,6 +656,7 @@ def eval_set(
         | list[ResolvedTask | PreviousTask],
         eval_set_tasks: list[str],
         selection_completion: Literal["runner", "definition"] | None = None,
+        keep_acp_transport: bool = False,
         solver_override: Solver | None = None,
     ) -> list[EvalLog]:
         if selection_completion is None:
@@ -744,8 +745,14 @@ def eval_set(
             # to the caller: of the definition shapes an external runner drives,
             # only some can pass the flag at all. A failed bind fails the
             # worker (see `acp_server`) rather than degrading, because the
-            # channel it would degrade to is the dead end above.
-            acp_server=True if selection_completion is not None else acp_server,
+            # channel it would degrade to is the dead end above. Under the
+            # selection's `acp_transport="definition"` the definition's
+            # transport is kept, so a runner can reach the worker.
+            acp_server=(
+                ((acp_server or True) if keep_acp_transport else True)
+                if selection_completion is not None
+                else acp_server
+            ),
             # Demoted to a plain on/off: eval-set owns the keep-alive park
             # itself (after the display closes), so the inner eval() must
             # not park inside the task display. See the park below.
@@ -1082,6 +1089,7 @@ def eval_set(
                     worker_tasks,
                     resolved_task_names(resolved),
                     selection_completion=selection.completion or "runner",
+                    keep_acp_transport=selection.acp_transport == "definition",
                     # after matching, which used the definition's solver
                     solver_override=empty_attempt()
                     if selection.empty_attempt

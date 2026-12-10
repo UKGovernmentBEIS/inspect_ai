@@ -89,6 +89,10 @@ That is `completion="runner"`, the default. Under `completion="definition"`
 (version 9) a worker keeps the definition's failure thresholds and retry
 budget; see `EvalSetSelection.completion`.
 
+A worker always serves ACP, its only human channel: on the default owner-only
+socket, or under `acp_transport="definition"` (version 10) on the transport the
+definition chose; see `EvalSetSelection.acp_transport`.
+
 Scanning in selection mode is **record-only**: a worker dispatches scanners
 per settled sample and writes scout's per-transcript buffer, but never touches
 the scan directory's lifecycle — no init, no finalize, no orphan cleanup. The
@@ -128,7 +132,7 @@ from .eval_set_overrides import EvalSetOverrides, validate_eval_set_overrides
 
 INSPECT_EVAL_SET_SELECTION = "INSPECT_EVAL_SET_SELECTION"
 
-EVAL_SET_SELECTION_VERSION = 9
+EVAL_SET_SELECTION_VERSION = 10
 
 
 def eval_set_selection_requested() -> str | None:
@@ -228,6 +232,14 @@ class EvalSetSelection(BaseModel):
     Either way a `resume` log is always resumed, recovered first with the default disposition if it crashed: which logs to resume is the runner's decision, for example from a capture's `log` and `complete`.
     """
 
+    acp_transport: Literal["default", "definition"] | None = None
+    """Where the worker serves ACP (`None` is `"default"`).
+
+    `"default"`: on the default owner-only socket, whatever the definition passes as `acp_server`.
+
+    `"definition"`: on the transport the definition passes as `acp_server`, so a runner can reach the worker: a port or a `host:port`, bound without authentication, or a socket path. Two workers given the same one must not share a network namespace (for a port) or a filesystem (for a path). A definition that passes none still gets the default socket. For an `inspect eval-set` definition, `INSPECT_EVAL_ACP_SERVER` in the worker's environment sets it.
+    """
+
 
 # The version each optional field was introduced in. A document may not use a
 # field newer than the version it declares: the declaration is what an older
@@ -244,6 +256,7 @@ _FIELD_MIN_VERSION: dict[str, int] = {
     "scanners": 7,
     "empty_attempt": 8,
     "completion": 9,
+    "acp_transport": 10,
 }
 
 # the same rule for fields of a *task* entry. It needs its own dict rather than
