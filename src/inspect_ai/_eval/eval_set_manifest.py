@@ -3,7 +3,7 @@
 When the `INSPECT_EVAL_SET_CAPTURE` environment variable names a file path,
 `eval_set()` resolves its tasks (tasks × models), writes an `EvalSetCapture`
 manifest describing every resolved task to that path, and exits the process
-without running anything (and without touching `log_dir`). This gives external
+without running anything (and without writing to `log_dir`). This gives external
 runners a static enumeration of an eval set while preserving the side effects
 of executing the definition that produced the `eval_set()` call.
 
@@ -16,7 +16,7 @@ Schema changes require a version bump and corresponding golden-test updates
 
 import hashlib
 import os
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, NamedTuple
 
 from pydantic import BaseModel
 from pydantic_core import to_json
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 INSPECT_EVAL_SET_CAPTURE = "INSPECT_EVAL_SET_CAPTURE"
 
-EVAL_SET_CAPTURE_VERSION = 3
+EVAL_SET_CAPTURE_VERSION = 4
 
 
 def eval_set_capture_requested() -> str | None:
@@ -104,6 +104,22 @@ class EvalSetCaptureTask(BaseModel):
 
     epochs: int
     """Effective number of epochs."""
+
+    log: str | None = None
+    """This task's log in the capture's own `log_dir`, as the directory's listing names it (a `file://` URI for a local directory): the log an unsharded `eval_set` would reuse or resume. Added in version 4."""
+
+    complete: bool | None = None
+    """Whether an unsharded `eval_set` would count `log` complete: `True` means it would not rerun the task, `False` that it would resume it from `log`, and `None` that it has no log to use and would run the task fresh. Added in version 4.
+
+    The verdict covers the evaluation, not scanning: while the eval set's scan is unfinished, `eval_set` still resumes a complete log to scan it. A `started` log is `False` whatever `incomplete_action` says, whether it crashed or a live worker is still writing it, since capture never recovers a log.
+    """
+
+
+class TaskLogVerdict(NamedTuple):
+    """A task's `EvalSetCaptureTask.log` and `EvalSetCaptureTask.complete`."""
+
+    location: str
+    complete: bool
 
 
 class EvalSetCaptureScan(BaseModel):
@@ -263,6 +279,7 @@ def build_eval_set_capture(
     options: dict[str, Any],
     overrides: "EvalSetOverrides | None" = None,
     scan: "EvalSetCaptureScan | None" = None,
+    task_logs: Mapping[str, TaskLogVerdict],
 ) -> EvalSetCapture:
     """Build a capture manifest for a set of resolved tasks.
 
@@ -276,6 +293,7 @@ def build_eval_set_capture(
         options: Informational `eval_set()` options as the definition passed them.
         overrides: Operational overrides in force, or `None`.
         scan: Serialized scanner configuration, or `None` when the definition declares no scanners.
+        task_logs: Each task's log and completion verdict by task identifier, for tasks that have a log.
 
     Returns:
         Capture manifest for the eval set.
@@ -296,6 +314,8 @@ def build_eval_set_capture(
         epoch_count = resolve_task_epochs(task.task, eval_epochs).epochs
 
         args_full = getattr(task.task, TASK_ALL_PARAMS_ATTR, None)
+        identifier = task_identifier(task, eval_set_args)
+        task_log = task_logs.get(identifier)
 
         capture_tasks.append(
             EvalSetCaptureTask(
@@ -320,11 +340,13 @@ def build_eval_set_capture(
                     else None
                 ),
                 sequence=task.sequence,
-                identifier=task_identifier(task, eval_set_args),
+                identifier=identifier,
                 samples=samples_selected(
                     task.task.dataset, limit, sample_id, task.task.name, task_names
                 ),
                 epochs=epoch_count,
+                log=task_log.location if task_log else None,
+                complete=task_log.complete if task_log else None,
             )
         )
 

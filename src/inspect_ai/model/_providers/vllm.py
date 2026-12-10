@@ -182,6 +182,7 @@ class VLLMAPI(OpenAICompatibleAPI):
         self.api_key_vars = ["VLLM_API_KEY"]
         self.model_name = model_name
         self.base_url: str | None = None
+        self._init_client_requests()
 
         # Store for deferred OpenAICompatibleAPI.__init__()
         self._init_config = config

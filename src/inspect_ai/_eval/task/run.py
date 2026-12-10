@@ -221,9 +221,9 @@ from inspect_ai.util._limit import (
     token_limit_usage,
     turn_count,
 )
+from inspect_ai.util._limit import sample_working_limit as create_working_limit
 from inspect_ai.util._limit import time_limit as create_time_limit
 from inspect_ai.util._limit import turn_limit as create_turn_limit
-from inspect_ai.util._limit import working_limit as create_working_limit
 from inspect_ai.util._limit_overrides import sample_limit_override_scope
 from inspect_ai.util._sandbox import SandboxTimeoutError
 from inspect_ai.util._sandbox.context import (

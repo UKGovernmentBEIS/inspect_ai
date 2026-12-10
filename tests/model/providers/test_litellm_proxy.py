@@ -2734,6 +2734,7 @@ PARAMETER_REJECTED = (
             "none",
             "value",
         ),
+        # xAI's wording for a value it does not know, as `max` once was
         (
             'litellm.BadRequestError: XaiException - {"code":"invalid-argument",'
             '"error":"Invalid reasoning effort."}',
@@ -2837,18 +2838,18 @@ SUMMARIZED = {"type": "adaptive", "display": "summarized"}
 
 
 def _xai_effort_rejection(body: dict[str, Any]) -> Reply | None:
-    """XAI's rejection of an effort grok-4.7 doesn't take (verified live)."""
+    """XAI's rejection of `none`, which grok-4.7 doesn't take (verified live).
+
+    It accepts `max`, which its documentation does not list.
+    """
     effort = (
         body.get("reasoning_effort")
         if "messages" in body
         else (body.get("reasoning") or {}).get("effort")
     )
-    if effort == "none":
-        error = "This model does not support `reasoning_effort` value `none`."
-    elif effort == "max":
-        error = "Invalid reasoning effort."
-    else:
+    if effort != "none":
         return None
+    error = "This model does not support `reasoning_effort` value `none`."
     return Reply(400, {"code": "invalid-argument", "error": error})
 
 
@@ -2874,7 +2875,7 @@ def _meta_effort_rejection(body: dict[str, Any]) -> Reply | None:
 def _strict_openai_route(request: StubRequest) -> dict[str, Any] | SSE | Reply | None:
     """The fake upstreams, plus an OpenAI model that rejects other efforts.
 
-    Also grok-4.7, which rejects `none` and `max` as xAI does, and
+    Also grok-4.7, which rejects `none` as xAI does, and
     muse-wonder-1.0, which rejects `none` as Meta does.
     """
     body = request.body or {}
@@ -3188,6 +3189,15 @@ def test_litellm_proxy_gemini_effort(
     alias: str, effort: Effort, sent: str | None, thinking: dict[str, Any] | None
 ) -> None:
     assert _gemini_request(alias, effort) == (sent, thinking)
+
+
+@pytest.mark.parametrize(
+    "effort,sent", [("max", "xhigh"), ("xhigh", "xhigh"), ("none", "none")]
+)
+def test_litellm_proxy_grok_effort(effort: Effort, sent: str) -> None:
+    # xAI accepts `max` but documents no level above `xhigh`; `none` is
+    # dropped only once xAI rejects it
+    assert _gemini_request("xai/grok-4.7", effort) == (sent, None)
 
 
 def test_litellm_proxy_gemini_budget_yields_to_extra_body() -> None:
@@ -5019,16 +5029,22 @@ def _owned(kind: list[str], label: str) -> list[str]:
     ).stdout.split()
 
 
+@pytest.fixture
+def held_proxy_slot() -> Iterator[None]:
+    """This process's machine slot, for a proxy that a helper process starts."""
+    with proxy_slot():
+        yield
+
+
 @skip_if_no_litellm_proxy_database
 @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
 @pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGKILL"])
 def test_killed_test_process_leaves_no_containers(
-    signal_name: str, tmp_path: Path
+    signal_name: str, tmp_path: Path, held_proxy_slot: None
 ) -> None:
     sig = signal.Signals[signal_name]
     label = None
-    # the helper's proxy runs under this process's slot
-    with proxy_slot(), _helper_process(_OWNER_SCRIPT, str(tmp_path)) as owner:
+    with _helper_process(_OWNER_SCRIPT, str(tmp_path)) as owner:
         assert owner.stdout is not None
         try:
             assert select.select([owner.stdout], [], [], 120)[0], "nothing started"

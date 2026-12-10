@@ -69,8 +69,10 @@ provider keys to the proxy container: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 
 Each proxy holds about 1 GB, so a test process waits for one of a few slots
 before it starts its proxies (one slot per 15 GiB of Docker memory, 7
-proxies at most per slot). The wait counts toward a test's `--timeout`. A
-reaper process removes the containers of a test run that is killed.
+proxies at most per slot). The wait is in fixture setup, and `--timeout`
+times only the test function of a proxy test, so the wait does not count
+toward it. A reaper process removes the containers of a test run that is
+killed.
 
 ## Docker
 

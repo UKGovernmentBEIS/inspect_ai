@@ -169,6 +169,17 @@ async def test_apply_limits_handles_time_limit() -> None:
     assert limit_scope.limit_error is not None
 
 
+@pytest.mark.anyio
+async def test_apply_limits_handles_working_limit() -> None:
+    limit = working_limit(0.1)
+    with apply_limits([limit], catch_errors=True) as limit_scope:
+        await anyio.sleep(0.5)
+
+    assert limit_scope.limit_error is not None
+    assert limit_scope.limit_error.type == "working"
+    assert limit_scope.limit_error.source is limit
+
+
 def test_get_sample_limits_when_no_sample_running() -> None:
     with pytest.raises(RuntimeError):
         sample_limits()

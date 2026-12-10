@@ -1033,13 +1033,6 @@ async def test_claude_tool_loop_sends_thinking_back_as_returned(
         (CLAUDE_45, GenerateConfig(reasoning_effort="low"), "any", False),
         # Claude 3.7 has no interleaved thinking
         (CLAUDE_37, GenerateConfig(reasoning_tokens=2048), "auto", False),
-        # a name the table doesn't place may not take the beta
-        (
-            "anthropic.claude-saga-9-v1:0",
-            GenerateConfig(reasoning_tokens=2048),
-            "auto",
-            False,
-        ),
     ],
 )
 async def test_claude_budget_thinking_opts_into_interleaved_thinking(
@@ -1433,6 +1426,22 @@ def test_reasoning_effort_none_sends_no_budget_before_claude_46():
     assert api.reasoning_config(GenerateConfig(reasoning_effort="none")) == {}
 
 
+@pytest.mark.parametrize(
+    "model",
+    ["anthropic.claude-opus-6", "anthropic.claude-mythos-preview", "anthropic.claude"],
+)
+def test_unrecognized_claude_name_thinks_adaptively(model: str):
+    """A name the table can't place is sent what the native provider would send it."""
+    api = _make_api(model)
+    adaptive = {"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}}
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="max")) == adaptive
+    assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "high"},
+    }
+    assert api.reasoning_config(GenerateConfig()) == {}
+
+
 # --- behavior this provider keeps that the native anthropic provider doesn't --
 
 
@@ -1440,18 +1449,6 @@ def test_reasoning_effort_none_sends_no_budget_before_claude_46():
 def test_reasoning_effort_none_sends_no_thinking(model: str):
     api = _make_api(model)
     assert api.reasoning_config(GenerateConfig(reasoning_effort="none")) == {}
-
-
-def test_unrecognized_claude_name_is_budget_only(monkeypatch: pytest.MonkeyPatch):
-    warnings = _warnings(monkeypatch)
-    api = _make_api("anthropic.claude-opus-6")
-    assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
-        "thinking": {"type": "enabled", "budget_tokens": 4096}
-    }
-    assert api.reasoning_config(GenerateConfig(reasoning_effort="none")) == {}
-    assert warnings == []
-    assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {}
-    assert len(warnings) == 1 and "reasoning_tokens" in warnings[0]
 
 
 def test_dotted_claude_4_version_is_not_read_as_a_newer_release():
@@ -1524,6 +1521,12 @@ async def _inference_config(model_name: str, config: GenerateConfig) -> dict:
         # 4.7 and later reject sampling params whether or not they think
         (CLAUDE_47, GenerateConfig(), False),
         ("anthropic.claude-opus-5", GenerateConfig(), False),
+        # a name that is no known release is sent what the config asks for
+        ("anthropic.claude-opus-6", GenerateConfig(), True),
+        ("anthropic.claude-opus-6", GenerateConfig(reasoning_effort="high"), False),
+        # a 4.x minor or a Claude 5 line the table doesn't list is a later model
+        ("anthropic.claude-opus-4-9", GenerateConfig(), False),
+        ("anthropic.claude-saga-5", GenerateConfig(), False),
         # earlier models reject them only while thinking
         (CLAUDE_45, GenerateConfig(reasoning_tokens=2048), False),
         (CLAUDE_46, GenerateConfig(reasoning_effort="high"), False),

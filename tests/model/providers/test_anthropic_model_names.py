@@ -7,7 +7,7 @@ across all Claude model generations.
 import pytest
 
 from inspect_ai.model._providers._claude import (
-    claude_capabilities,
+    named_claude_capabilities,
     parse_claude_model,
 )
 from inspect_ai.model._providers.anthropic import AnthropicAPI
@@ -19,8 +19,8 @@ def _check_release(model_name: str, major: int, minor: int | None = None) -> Non
     assert model is not None and model.major == major
     if minor is not None:
         assert model.minor == minor
-    caps = claude_capabilities(model)
-    assert caps is not None and not caps.unknown_release
+    caps = named_claude_capabilities(model_name)
+    assert not caps.unknown_release
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     assert api.claude_capabilities() is caps
 
