@@ -16,6 +16,10 @@ from .scenarios import DoesNotApply, Gap, Missing
 TRACKING = "https://github.com/meridianlabs-ai/inspect_ai/issues/580"
 """The issue tracking the first wave's missing fixtures."""
 
+BEDROCK_STREAM_RETRY = "https://github.com/meridianlabs-ai/inspect_ai/issues/664"
+"""The bug: Inspect does not retry a cut-off Bedrock stream or one with no stop
+reason."""
+
 
 def _missing(adapter: str, scenario: str, *modes: Mode) -> list[Missing]:
     return [Missing(adapter, scenario, mode, TRACKING) for mode in modes]
@@ -41,7 +45,7 @@ GAPS: list[Gap] = [
         "streamed",
         "ok.recorded.streamed",
         "inspect",
-        TRACKING,
+        BEDROCK_STREAM_RETRY,
         raises=ClientPayloadError,
         origin="aiohttp",
     ),
@@ -51,7 +55,7 @@ GAPS: list[Gap] = [
         "streamed",
         "ok.recorded.streamed",
         "inspect",
-        TRACKING,
+        BEDROCK_STREAM_RETRY,
         raises=RuntimeError,
         origin="inspect_ai.model._providers.bedrock",
     ),
