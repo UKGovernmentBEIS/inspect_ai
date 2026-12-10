@@ -1,0 +1,34 @@
+{
+  "wire": "anthropic-messages",
+  "case": "content_filter",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-03",
+    "url": "https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback#what-a-refusal-looks-like",
+    "evidence": "'What a refusal looks like': the 200 response with stop_reason refusal, verbatim. The page's requests are not streamed."
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "msg_01XFUDYJgAACzvnptvVoYEL",
+      "type": "message",
+      "role": "assistant",
+      "model": "claude-fable-5",
+      "content": [],
+      "stop_reason": "refusal",
+      "stop_details": {
+        "type": "refusal",
+        "category": "cyber",
+        "explanation": "This request was declined because it could enable cyber harm."
+      },
+      "usage": {
+        "input_tokens": 412,
+        "output_tokens": 0
+      }
+    }
+  }
+}

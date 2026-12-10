@@ -1,0 +1,154 @@
+---
+title: Sentinels
+llms-description: Monitors and protocols from the inspect_sentinel package that watch an agent's model calls and tool calls while it runs, configured with Task(sentinel=...), eval(sentinel=...), eval_set(sentinel=...) or --sentinel, and recorded as SentinelEvents.
+---
+
+::: callout-note
+Sentinels are experimental. The `sentinel` parameters are not yet a stable API and may change without notice.
+:::
+
+## Overview
+
+A *sentinel* oversees an agent while it runs. It runs your code before and after each call to the agent's model and before and after each tool call, and it can let the agent go ahead, reject a tool call and tell the agent why, change a tool call, end the sample, or ask a person. Every score and decision is recorded in the log.
+
+Sentinels are written with the [Inspect Sentinel](https://meridianlabs-ai.github.io/inspect_sentinel/) package. Inspect runs them: you give a task its sentinel with `Task(sentinel=...)`, or replace it for one run with `eval(sentinel=...)`, `eval_set(sentinel=...)` or `inspect eval --sentinel`.
+
+A sentinel is built from two kinds of parts:
+
+-   A *monitor* looks at a step, such as a tool call about to run, and reports a suspicion score. A monitor never acts.
+-   A *protocol* decides what happens at a step: `proceed`, `reject`, `modify`, `terminate` or `escalate`. It may run monitors first and act on their scores. A protocol that runs no monitors is a *rule*.
+
+This page is an overview. See the [Inspect Sentinel documentation](https://meridianlabs-ai.github.io/inspect_sentinel/) for writing monitors and protocols.
+
+## Installation
+
+Install the package from PyPI:
+
+``` bash
+pip install inspect-sentinel
+```
+
+## Example
+
+This task rejects any `bash()` command that uses `curl`, `wget` or `pip install`:
+
+``` python
+from inspect_ai import Task, task
+from inspect_ai.agent import react
+from inspect_ai.dataset import Sample
+from inspect_ai.tool import bash
+
+from inspect_sentinel import (
+    BeforeToolCall, Context, Decision, Escalations, Protocol,
+    call_text, find_words, protocol,
+)
+
+NETWORK_COMMANDS = ["curl", "wget", "pip install"]
+
+@protocol
+def no_network() -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        if step.call.function != "bash":
+            return None  # abstain
+        used = find_words(call_text(step.call), NETWORK_COMMANDS)
+        if used:
+            return Decision.reject(
+                f"command uses {', '.join(used)}",  # for the log
+                message=f"`{used[0]}` needs the network, which this task does not allow.",  # for the agent
+            )
+        return Decision.proceed()
+
+    return decide
+
+@task
+def network_free() -> Task:
+    return Task(
+        dataset=[Sample(input="Download https://example.com/data.csv and count its rows.")],
+        solver=react(tools=[bash(timeout=60)]),
+        sandbox="docker",
+        sentinel=no_network(),
+    )
+```
+
+The type of `step` sets when the protocol runs: `BeforeToolCall` runs before each tool call. A rejected call doesn't run, and the agent receives the decision's `message` as the tool call's error and continues. The first argument, the explanation, is recorded in the log and never shown to the agent.
+
+## Stages
+
+A sentinel runs at four stages of each turn of the agent loop:
+
+| Stage | When it runs | Actions a protocol may take |
+|---|---|---|
+| `BeforeGenerate` | Before the agent's model is called | `proceed`, `escalate`, `terminate` |
+| `AfterGenerate` | After the agent's model replies, before the agent receives the reply | `proceed`, `escalate`, `terminate` |
+| `BeforeToolCall` | Before a tool call runs | `proceed`, `reject`, `modify`, `escalate`, `terminate` |
+| `AfterToolCall` | After a tool call runs, before the agent's model sees its result | `proceed`, `escalate`, `terminate` |
+
+The generate stages check only the agent's own model calls, including those of sub-agents and of agents run through the [Agent Bridge](agent-bridge.qmd). Model calls made inside a tool, by a scorer, an approver or a reviewer, for compaction, or by the sentinel's own monitors are not checked. See [Stages and Steps](https://meridianlabs-ai.github.io/inspect_sentinel/stages.html) for what each step holds.
+
+## Configuration
+
+`Task(sentinel=...)` takes one protocol, a list of monitors and protocols, or a mapping of instance names to monitors and protocols. A list or mapping must include at least one protocol: every protocol in it runs, and the strongest decision wins. A sentinel made only of monitors is an error; wrap the monitors in `observe_only()` to record their scores without acting.
+
+To try a different sentinel on the same task, pass `sentinel` to `eval()` or `eval_set()`. It replaces the task's sentinel for that run:
+
+``` python
+from inspect_ai import eval
+from inspect_sentinel import threshold
+from my_monitors import suspicion  # an LLM monitor you have written
+
+eval("network_free.py", model="openai/gpt-5-mini",
+     sentinel=threshold(suspicion(), reject_at=0.8))
+```
+
+See [LLM Monitors](https://meridianlabs-ai.github.io/inspect_sentinel/llm-monitors.html) for writing a monitor like `suspicion()`.
+
+The `sentinel` parameter also accepts the path of a YAML or JSON configuration file, so thresholds and monitors can change without editing code:
+
+```{.yaml filename="sentinel.yaml"}
+sentinel:
+  name: threshold
+  params:
+    reject_at: 0.8
+  monitors:
+    - name: suspicion
+```
+
+A name in a configuration file must be registered when the eval starts: the task file defines or imports the factory, or an installed package declares it as an `inspect_ai` entry point. The built-in protocols (`threshold`, `concurrent`, `sequential`, `observe_only`, `human` and `handle_escalation`) are always available. For the file above, `network_free.py` would need to import `suspicion`.
+
+On the command line, pass a configuration file or a registered name to `--sentinel`, with the factory's arguments in `--sentinel-arg` (values are parsed as YAML, as `-T` task arguments are):
+
+``` bash
+inspect eval network_free.py --model openai/gpt-5-mini --sentinel sentinel.yaml
+
+inspect eval network_free.py --model openai/gpt-5-mini \
+  --sentinel human --sentinel-arg 'stages=[tool_call]'
+```
+
+The `INSPECT_EVAL_SENTINEL` and `INSPECT_EVAL_SENTINEL_ARGS` environment variables set the same options.
+
+LLM monitors get their model from the `monitor` [model role](models.qmd#model-roles), so set it with `--model-role monitor=<model>` or `model_roles=`. The log records the sentinel that ran in `eval.config.sentinel`, and `eval_retry()` rebuilds it from that record. See [Configuration](https://meridianlabs-ai.github.io/inspect_sentinel/configuration.html) for the file format and how names are found.
+
+## Asking a Person
+
+The `human()` protocol asks a person to decide about a step, through Inspect's human approval channels: an attached ACP client, the approval panel in the full-screen display, or the console. Usually a rule, or `threshold()` acting on a monitor's scores, settles the clear cases and escalates the rest, and `human()` after it in a `sequential()` is asked only about the escalated steps. See [Human Decisions](https://meridianlabs-ai.github.io/inspect_sentinel/human-decisions.html).
+
+## Approval and Review
+
+A sentinel runs alongside [Tool Approval](approval.qmd) and [Tool Result Review](review.qmd), in a fixed order around each tool call:
+
+-   **Before a call**, the approval policy runs first, then the sentinel. A call an approver rejects or terminates on never reaches the sentinel, and a call an approver modifies reaches it modified.
+-   **After a call**, the review policy runs first, then the sentinel. A result a reviewer terminates on never reaches the sentinel.
+
+Use approval for per-tool gates that decide from the call alone, and review for per-tool checks on what a call returned. Use a sentinel when the decision depends on scoring the agent's behaviour, when you want every score in the log, or when you want to oversee the agent's model calls as well as its tool calls. See [Approval and Review](https://meridianlabs-ai.github.io/inspect_sentinel/approval.html) in the Inspect Sentinel documentation.
+
+## Transcript
+
+Each observation and decision is recorded in the sample's transcript as a `SentinelEvent`, next to the model call or tool call it was about. Inspect View shows the checks inside each tool call: the decision that took effect, every monitor's score and explanation, and what the agent was told when a call was rejected. Monitor model calls are recorded under the `monitor` role in `role_usage`.
+
+Each sample's summary also records what its sentinels did (steps seen and judged at each stage, decisions by action, and questions put to a person). To read these across logs, add `SentinelEventColumns` to `events_df()`, or the `SampleSentinelStats` and `EvalSentinelStats` column groups to `samples_df()` and `evals_df()` (see [Data Frames](dataframe.qmd)).
+
+## Replay
+
+The same monitors and protocols can run over existing eval logs through [Inspect Scout](https://meridianlabs-ai.github.io/inspect_scout/), so you can see what a new monitor would flag, choose thresholds, and compare monitors before attaching them to an eval. See [Replay](https://meridianlabs-ai.github.io/inspect_sentinel/replay.html).

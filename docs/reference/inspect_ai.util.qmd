@@ -1,0 +1,141 @@
+---
+reference: inspect_ai.util
+description: Miscellaneous utility functions.
+---
+
+## Store
+
+### Store
+### store
+### store_as
+### StoreModel
+### store_from_events
+### store_from_events_as
+### tool_state_scope
+### tool_state_instance
+### private_tool_instance
+
+## Limits
+
+### message_limit
+### turn_limit
+### cost_limit
+### time_limit
+### working_limit
+### token_limit
+### TokenLimit
+### apply_limits
+### sample_limits
+### SampleLimits
+### Limit
+### LimitExceededError
+### suspend_token_limit
+### suspend_cost_limit
+### suspend_working_limit
+### suspend_limits
+
+## Concurrency
+
+### concurrency
+### subprocess
+### ExecResult
+### AdaptiveConcurrency
+
+## Display
+
+### display_counter
+### display_type
+### DisplayType
+
+## Utilities
+
+### span
+### current_span_id
+### span_id_provider
+### collect
+### throttle
+### background
+### trace_action
+### trace_message
+### materialize_media
+### media_resolver
+### resource
+### download
+### gdrive_download
+
+## Sandbox
+
+### sandbox
+### sandbox_with
+### sandbox_default
+### SandboxEnvironment
+### SandboxConnection
+### SandboxTimeoutError
+### SandboxTimeoutReason
+### SandboxUnavailableError
+### SandboxUserUnsupportedError
+### sandboxenv
+### sandbox_service
+### override_sandbox_output_limit
+### ExecRemoteProcess
+### ExecRemoteStreamingOptions
+### ExecRemoteAwaitableOptions
+### ExecOutput
+### ExecStdout
+### ExecStderr
+### ExecCompleted
+
+## Intervention
+
+### notify
+### request_input
+### InputRequest
+### InputResult
+### InputResult
+
+## Checkpointing
+
+### checkpointer
+### Checkpointer
+### CheckpointConfig
+### CheckpointSampleConfig
+### CheckpointTrigger
+### TimeInterval
+### TokenInterval
+### TurnInterval
+### Manual
+### SandboxSnapshotConfig
+### SnapshotStrategyConfig
+### ResticSnapshots
+### ArchiveSnapshots
+
+## Registry
+
+### registry_info
+### registry_create
+### RegistryInfo
+### RegistryType
+
+## JSON
+
+### JSONType
+### JSONSchema
+### json_schema
+
+## Early Stopping
+
+### EarlyStopping
+### EarlyStoppingSummary
+### EarlyStop
+
+## Compose
+
+### parse_compose_yaml
+### is_compose_yaml
+### is_dockerfile
+### ComposeConfig
+### ComposeService
+### ComposeVolumeMount
+### ComposeBuild
+### ComposeHealthcheck
+

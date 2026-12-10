@@ -1,0 +1,70 @@
+---
+reference: inspect_ai.tool
+description: Built-in and custom tool functions.
+---
+
+## Computing Tools
+
+### web_search
+### bash
+### python
+### bash_session
+### text_editor
+### computer
+### code_execution
+### read_file
+### list_files
+### grep
+### view_image
+
+## Agentic Tools
+
+### skill
+### memory
+### todo_write
+### think
+
+## MCP
+
+### mcp_connection
+### mcp_server_stdio
+### mcp_server_http
+### mcp_server_sandbox
+### mcp_server_sse
+### mcp_tools
+### MCPServer
+### MCPServerConfig 
+### MCPServerConfigStdio
+### MCPServerConfigHTTP 
+
+## Skills
+
+### skill
+### read_skills
+### install_skills
+### Skill
+### SkillInfo
+
+## Dynamic 
+
+### tool_with
+### ToolDef
+
+## Types
+
+### Tool
+### ToolResult
+### ToolError
+### ToolCallError
+### ToolChoice
+### ToolFunction
+### ToolInfo
+### ToolParams
+### ToolParam
+### ToolSource
+### WebSearchProviders
+### CodeExecutionProviders
+
+## Decorator
+
+### tool

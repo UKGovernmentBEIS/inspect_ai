@@ -1,0 +1,777 @@
+import time
+from random import Random
+from typing import Any, cast
+
+import pytest
+from test_helpers.utils import simple_task_state
+
+from inspect_ai import Task, eval
+from inspect_ai.dataset._dataset import MemoryDataset, Sample
+from inspect_ai.model import ChatMessageAssistant, ChatMessageUser, ModelOutput
+from inspect_ai.model._model import get_model
+from inspect_ai.scorer._choice import choice
+from inspect_ai.scorer._metric import CORRECT, INCORRECT
+from inspect_ai.scorer._target import Target
+from inspect_ai.solver import MultipleChoiceTemplate, TaskState, multiple_choice
+from inspect_ai.solver._task_state import Choice, Choices
+
+
+async def generate(state: TaskState, **kwargs: Any) -> TaskState:
+    state.messages.append(ChatMessageAssistant(content="ANSWER: A"))
+    state.output = ModelOutput.from_content(model="model", content="ANSWER: A")
+    return state
+
+
+def generate_for_multiple_correct(answers: str):
+    async def generate(state: TaskState, **kwargs: Any) -> TaskState:
+        state.messages.append(ChatMessageAssistant(content=answers))
+        state.output = ModelOutput.from_content(model="model", content=answers)
+        return state
+
+    return generate
+
+
+@pytest.mark.anyio
+async def test_raises_exception_if_no_choices():
+    solver = multiple_choice()
+    state = simple_task_state()
+    with pytest.raises(
+        ValueError, match="The multiple_choice solver requires samples with choices"
+    ):
+        await solver(state=state, generate=generate)
+
+
+@pytest.mark.anyio
+async def test_single_multiple_choice():
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=["only one choice here"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate)
+
+    assert new_state.output.completion == "ANSWER: A"
+    assert new_state.user_prompt.text == MultipleChoiceTemplate.SINGLE_ANSWER.format(
+        letters="A", question="What's the answer?", choices="A) only one choice here"
+    )
+    assert new_state.choices[0].correct is True
+
+
+@pytest.mark.anyio
+async def test_maps_choices_without_shuffling():
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate)
+
+    assert new_state.messages[-1].content == "ANSWER: A"
+    assert new_state.user_prompt.text == MultipleChoiceTemplate.SINGLE_ANSWER.format(
+        letters="A,B,C",
+        question="What's the answer?",
+        choices="A) choice 1\nB) choice 2\nC) choice 3",
+    )
+    assert [choice.correct for choice in new_state.choices] == [
+        True,
+        False,
+        False,
+    ]
+
+
+def test_more_than_26_choices():
+    dataset = MemoryDataset(
+        samples=[
+            Sample(
+                input="Please make the right choice",
+                choices=[chr(i) for i in range(ord("A"), ord("Z") + 1)]
+                + [str(i) for i in range(1, 10)],
+                target="5",
+            )
+        ]
+    )
+    dataset.shuffle_choices(seed=42)
+    task = Task(dataset=dataset, solver=multiple_choice(), scorer=choice())
+    log = eval(
+        task,
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=[ModelOutput.from_content("mockllm/model", "ANSWER: Q")],
+        ),
+    )[0]
+    assert log.status == "success"
+    assert log.results
+    assert log.results.scores[0].metrics["accuracy"].value == 1.0
+
+
+@pytest.mark.anyio
+async def test_custom_template():
+    solver = multiple_choice(template="Do this thing: {question} {choices}")
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate)
+
+    assert new_state.messages[-1].content == "ANSWER: A"
+
+    assert (
+        new_state.user_prompt.text
+        == "Do this thing: What's the answer? A) choice 1\nB) choice 2\nC) choice 3"
+    )
+
+
+@pytest.mark.anyio
+async def test_trailing_punctuation_whitespace():
+    async def generate_trailing_punctuation(
+        state: TaskState, **kwargs: Any
+    ) -> TaskState:
+        state.messages.append(ChatMessageAssistant(content="ANSWER: A. \n"))
+        state.output = ModelOutput.from_content(model="model", content="ANSWER: A. \n")
+        return state
+
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate_trailing_punctuation)
+
+    assert new_state.output.completion == "ANSWER: A. \n"
+    assert choices_marked_correct(new_state.choices) == {"choice 1"}
+
+
+@pytest.mark.anyio
+async def test_multiple_trailing_punctuation_whitespace():
+    async def generate_1(state: TaskState, **kwargs: Any) -> TaskState:
+        state.messages.append(ChatMessageAssistant(content="ANSWER: A, C. \n"))
+        state.output = ModelOutput.from_content(
+            model="model", content="ANSWER: A, C. \n"
+        )
+        return state
+
+    async def generate_2(state: TaskState, **kwargs: Any) -> TaskState:
+        state.messages.append(ChatMessageAssistant(content="ANSWER: A and C. \n"))
+        state.output = ModelOutput.from_content(
+            model="model", content="ANSWER: A and C. \n"
+        )
+        return state
+
+    solver = multiple_choice(multiple_correct=True)
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state1 = await solver(state=state, generate=generate_1)
+    new_state2 = await solver(state=state, generate=generate_2)
+
+    assert choices_marked_correct(new_state1.choices) == {"choice 1", "choice 3"}
+    assert choices_marked_correct(new_state2.choices) == {"choice 1", "choice 3"}
+
+
+@pytest.mark.anyio
+async def test_custom_template_raises_with_missing_fields():
+    with pytest.raises(
+        ValueError,
+        match="The template must contain '{question}' and '{choices}' placeholders for string substitution.",
+    ):
+        multiple_choice(template="This template lacks substance")
+
+
+@pytest.mark.anyio
+async def test_can_shuffle_choices_when_calling_the_model():
+    async def generate_shuffled(state: TaskState, **kwargs: Any):
+        # Ensure that the choices are shuffled before we call the model
+        assert "A) choice 3" in state.user_prompt.text
+        assert "B) choice 2" in state.user_prompt.text
+        assert "C) choice 1" in state.user_prompt.text
+        return await generate(state=state)
+
+    solver = multiple_choice(shuffle=Random(4))
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate_shuffled)
+
+    assert new_state.output.completion == "ANSWER: C"
+    assert new_state.messages[-1].content == "ANSWER: C"
+
+    assert new_state.user_prompt.text == MultipleChoiceTemplate.SINGLE_ANSWER.format(
+        letters="A,B,C",
+        question="What's the answer?",
+        choices="A) choice 1\nB) choice 2\nC) choice 3",
+    )
+
+    assert new_state.choices[0] == Choice(
+        value="choice 3", correct=True, original_position=2
+    )
+
+    assert new_state.choices[1] == Choice(
+        value="choice 2", correct=False, original_position=1
+    )
+
+    assert new_state.choices[2] == Choice(
+        value="choice 1", correct=False, original_position=0
+    )
+
+
+@pytest.mark.anyio
+async def test_multiple_correct():
+    generate = generate_for_multiple_correct(answers="ANSWER: AB")
+    solver = multiple_choice(multiple_correct=True)
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate)
+
+    assert new_state.output.completion == "ANSWER: AB"
+    assert new_state.user_prompt.text == MultipleChoiceTemplate.MULTIPLE_ANSWER.format(
+        letters="A,B,C",
+        question="What's the answer?",
+        choices="A) choice 1\nB) choice 2\nC) choice 3",
+    )
+
+    assert new_state.choices[0] == Choice(
+        value="choice 1", correct=True, original_position=0
+    )
+
+    assert new_state.choices[1] == Choice(
+        value="choice 2", correct=True, original_position=1
+    )
+
+    assert new_state.choices[2] == Choice(
+        value="choice 3", correct=False, original_position=2
+    )
+
+
+@pytest.mark.anyio
+async def test_multiple_correct_model_generated_commas():
+    generate = generate_for_multiple_correct(answers="ANSWER: B, C")
+    solver = multiple_choice(multiple_correct=True)
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate)
+
+    assert new_state.output.completion == "ANSWER: B, C"
+    assert new_state.user_prompt.text == MultipleChoiceTemplate.MULTIPLE_ANSWER.format(
+        letters="A,B,C",
+        question="What's the answer?",
+        choices="A) choice 1\nB) choice 2\nC) choice 3",
+    )
+
+    assert new_state.choices[0] == Choice(
+        value="choice 1", correct=False, original_position=0
+    )
+
+    assert new_state.choices[1] == Choice(
+        value="choice 2", correct=True, original_position=1
+    )
+
+    assert new_state.choices[2] == Choice(
+        value="choice 3", correct=True, original_position=2
+    )
+
+
+@pytest.mark.anyio
+async def test_multiple_shuffled_answers_one_answer():
+    # Given the shuffling before calling generate, the actual answer is actually A
+    actual_generate = generate_for_multiple_correct(answers="ANSWER: C")
+
+    async def generate_shuffled(state: TaskState, **kwargs: Any):
+        # Ensure that the choices are shuffled before we call the model
+        assert "A) choice 3" in state.user_prompt.text
+        assert "B) choice 2" in state.user_prompt.text
+        assert "C) choice 1" in state.user_prompt.text
+        return await actual_generate(state=state)
+
+    solver = multiple_choice(multiple_correct=True, shuffle=Random(4))
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate_shuffled)
+
+    assert new_state.output.completion == "ANSWER: A"
+    assert new_state.messages[-1].content == "ANSWER: A"
+    assert new_state.user_prompt.text == MultipleChoiceTemplate.MULTIPLE_ANSWER.format(
+        letters="A,B,C",
+        question="What's the answer?",
+        choices="A) choice 1\nB) choice 2\nC) choice 3",
+    )
+
+    assert new_state.choices[0] == Choice(
+        value="choice 3", correct=False, original_position=2
+    )
+
+    assert new_state.choices[1] == Choice(
+        value="choice 2", correct=False, original_position=1
+    )
+
+    assert new_state.choices[2] == Choice(
+        value="choice 1", correct=True, original_position=0
+    )
+
+
+@pytest.mark.anyio
+async def test_multiple_shuffled_answers_more():
+    # Given the shuffling before calling generate, the actual answers are B, C
+    actual_generate = generate_for_multiple_correct(answers="ANSWER: A, D")
+
+    async def generate_shuffled(state: TaskState, **kwargs: Any):
+        # Ensure that the choices are shuffled before we call the model
+        assert "A) choice 3" in state.user_prompt.text
+        assert "B) choice 1" in state.user_prompt.text
+        assert "C) choice 4" in state.user_prompt.text
+        assert "D) choice 2" in state.user_prompt.text
+        return await actual_generate(state=state)
+
+    solver = multiple_choice(multiple_correct=True, shuffle=Random(4))
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3", "choice 4"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate_shuffled)
+    assert new_state.output.completion == "ANSWER: B, C"
+    assert new_state.messages[-1].content == "ANSWER: B, C"
+    assert new_state.user_prompt.text == MultipleChoiceTemplate.MULTIPLE_ANSWER.format(
+        letters="A,B,C,D",
+        question="What's the answer?",
+        choices="A) choice 1\nB) choice 2\nC) choice 3\nD) choice 4",
+    )
+
+    assert new_state.choices[0] == Choice(
+        value="choice 3", correct=True, original_position=2
+    )
+
+    assert new_state.choices[1] == Choice(
+        value="choice 1", correct=False, original_position=0
+    )
+
+    assert new_state.choices[2] == Choice(
+        value="choice 4", correct=False, original_position=3
+    )
+
+    assert new_state.choices[3] == Choice(
+        value="choice 2", correct=True, original_position=1
+    )
+
+
+cot_complex = """
+Let's approach this step-by-step:
+
+1. First, we need to understand that the question is about what happens after fertilization has occurred. The sperm has already been injected into the egg, so we're dealing with post-fertilization issues.
+
+2. Option B can be eliminated immediately because it talks about sperm binding to the egg, which has already happened in this scenario.
+
+3. Option C is not correct because chromosomal recombination typically occurs during meiosis, which happens when gametes (sperm and egg) are formed, not after fertilization.
+
+4. Now we're left with options A and D. Let's consider each:
+
+   A) Epistatic interactions refer to how genes interact with each other. While this could potentially cause issues, it's not likely to be the main cause of zygote mortality.
+
+   D) Chromosomal incompatibilities leading to failure of meiosis is more likely to be the main cause of zygote mortality.
+
+5. Here's why D is the most probable answer:
+   - Even though both species have the same number of chromosomes, the chromosomes themselves may be structurally different.
+   - These structural differences can lead to problems during cell division.
+   - The first cell division after fertilization is crucial for embryo development.
+   - If the chromosomes can't properly align or separate due to incompatibilities, it would lead to cell division failure and subsequent death of the zygote.
+
+6. While epistatic interactions (option A) could potentially cause issues later in development, chromosomal incompatibilities (option D) would cause problems immediately and be more likely to result in early zygote mortality.
+
+Therefore, the most likely main cause of zygote mortality in this scenario would be chromosomal incompatibilities.
+
+ANSWER: D"""
+
+
+@pytest.mark.anyio
+async def test_cot_complex_text():
+    # Tests and end to end multiple choice generate and score
+    # with a real cot response that can trick our answer parsing
+
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=["A", "B", "C", "D"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    async def generate_cot_text(state: TaskState, **kwargs: Any) -> TaskState:
+        state.messages.append(ChatMessageAssistant(content=cot_complex))
+        state.output = ModelOutput.from_content(model="model", content=cot_complex)
+        return state
+
+    new_state = await solver(state=state, generate=generate_cot_text)
+
+    scorer = choice()
+    result = await scorer(new_state, Target("D"))
+    print(vars(result))
+
+    assert result.value == CORRECT
+    assert result.answer == "D"
+
+
+@pytest.mark.anyio
+async def test_lowercase_answer_letter():
+    # Regex is case-insensitive so a lowercase "ANSWER: b" should be accepted
+    generate = generate_for_multiple_correct(answers="ANSWER: b")
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate)
+
+    assert choices_marked_correct(new_state.choices) == {"choice 2"}
+
+
+@pytest.mark.anyio
+async def test_multiple_correct_lowercase_answer_letters():
+    generate = generate_for_multiple_correct(answers="ANSWER: a, c")
+    solver = multiple_choice(multiple_correct=True)
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate)
+
+    assert choices_marked_correct(new_state.choices) == {"choice 1", "choice 3"}
+
+
+@pytest.mark.anyio
+async def test_cot_last_answer_line_wins():
+    # The CoT template instructs "the LAST line of your response should be
+    # ANSWER: $LETTER". An earlier line that happens to start with "Answer:"
+    # (natural CoT phrasing) must not shadow the final answer line.
+    cot_output = (
+        "Let me think step by step.\n"
+        "Answer: this question asks which option is correct\n"
+        "Working through the options...\n"
+        "ANSWER: B"
+    )
+    generate = generate_for_multiple_correct(answers=cot_output)
+    solver = multiple_choice(cot=True)
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate)
+
+    assert choices_marked_correct(new_state.choices) == {"choice 2"}
+
+
+@pytest.mark.anyio
+async def test_multiple_correct_comma_and():
+    # "A, B and C" is the most common natural-language list format
+    generate = generate_for_multiple_correct(answers="ANSWER: A, B and C")
+    solver = multiple_choice(multiple_correct=True)
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3", "choice 4"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate)
+
+    assert choices_marked_correct(new_state.choices) == {
+        "choice 1",
+        "choice 2",
+        "choice 3",
+    }
+
+
+@pytest.mark.anyio
+async def test_multiple_correct_oxford_comma():
+    # "A, B, and C" uses an Oxford comma
+    generate = generate_for_multiple_correct(answers="ANSWER: A, B, and C")
+    solver = multiple_choice(multiple_correct=True)
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3", "choice 4"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate)
+
+    assert choices_marked_correct(new_state.choices) == {
+        "choice 1",
+        "choice 2",
+        "choice 3",
+    }
+
+
+@pytest.mark.anyio
+async def test_multiple_correct_trailing_comma():
+    generate = generate_for_multiple_correct(answers="ANSWER: A, C,")
+    solver = multiple_choice(multiple_correct=True)
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3", "choice 4"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate)
+
+    assert choices_marked_correct(new_state.choices) == {
+        "choice 1",
+        "choice 3",
+    }
+
+
+@pytest.mark.anyio
+async def test_single_choice_trailing_comma():
+    generate = generate_for_multiple_correct(answers="ANSWER: A,")
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3", "choice 4"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate)
+
+    assert choices_marked_correct(new_state.choices) == {"choice 1"}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "ANSWER: $B$",
+        "ANSWER: **B**",
+        "ANSWER: (B)",
+        "ANSWER: (B)\n\nExplanation: Paris is the answer.",
+        "ANSWER: $B$.",
+        "ANSWER: **B**.",
+    ],
+)
+@pytest.mark.anyio
+async def test_answer_letter_with_latex_or_markdown_decoration(answer: str):
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    assert choices_marked_correct(new_state.choices) == {"choice 2"}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "ANSWER: $A$, $B$",
+        "ANSWER: **A**, **B**",
+        "ANSWER: (A), (B)",
+        "ANSWER: $A, B$",
+    ],
+)
+@pytest.mark.anyio
+async def test_multiple_correct_with_latex_or_markdown_decoration(answer: str):
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice(multiple_correct=True)
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    assert choices_marked_correct(new_state.choices) == {"choice 1", "choice 2"}
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("ANSWER: A * B", {"choice 1"}),
+        ("ANSWER: A$B", {"choice 1"}),
+        ("ANSWER: **A", set()),
+    ],
+)
+@pytest.mark.anyio
+async def test_malformed_answer_wrappers_preserve_fallback_behavior(
+    answer: str, expected: set[str]
+):
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice(multiple_correct=True)
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    assert choices_marked_correct(new_state.choices) == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("ANSWER:" + " " * 50_000 + "!", set()),
+        ("ANSWER: A" + " " * 50_000 + "!", {"choice 1"}),
+        ("ANSWER:" + " \t" * 50_000 + "!", set()),
+        ("$a" + " " * 50_000 + "!\nANSWER: B", {"choice 2"}),
+        ("**a" + " " * 50_000 + "!\nANSWER: B", {"choice 2"}),
+        ("ANSWER: B\nANSWER: \n", set()),
+        ("ANSWER: \nA!", set()),
+    ],
+)
+@pytest.mark.anyio
+async def test_answer_parsing_is_linear_on_long_whitespace_runs(
+    answer: str, expected: set[str]
+):
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    start = time.perf_counter()
+    new_state = await solver(state=state, generate=generate)
+    assert time.perf_counter() - start < 1.0
+    assert choices_marked_correct(new_state.choices) == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "multiple_correct", "expected"),
+    [
+        ("ANSWER: B) Paris", False, {"choice 2"}),
+        ("ANSWER: B (I think)", False, {"choice 2"}),
+        ("ANSWER: B (I)", False, {"choice 2"}),
+        ("ANSWER: B (Paris).", False, {"choice 2"}),
+        ("ANSWER: A, B (both)", True, {"choice 1", "choice 2"}),
+    ],
+)
+@pytest.mark.anyio
+async def test_answer_with_trailing_text(
+    answer: str, multiple_correct: bool, expected: set[str]
+):
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice(multiple_correct=multiple_correct)
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    assert choices_marked_correct(new_state.choices) == expected
+
+
+def choices_marked_correct(choices: Choices) -> set[str]:
+    """Helper function"""
+    return set([choice.value for choice in choices if choice.correct])
+
+
+@pytest.mark.anyio
+async def test_none_of_the_above_should_not_mark_choices():
+    async def generate_none_of_above(state: TaskState, **kwargs: Any) -> TaskState:
+        content = "ANSWER: None of the above"
+        state.messages.append(ChatMessageAssistant(content=content))
+        state.output = ModelOutput.from_content(model="model", content=content)
+        return state
+
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=["Option A", "Option B", "Option C", "Option D"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate_none_of_above)
+
+    assert choices_marked_correct(new_state.choices) == set()
+
+
+@pytest.mark.anyio
+async def test_dont_know_should_not_mark_choices():
+    async def generate_dont_know(state: TaskState, **kwargs: Any) -> TaskState:
+        content = "ANSWER: Don't know"
+        state.messages.append(ChatMessageAssistant(content=content))
+        state.output = ModelOutput.from_content(model="model", content=content)
+        return state
+
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=["Option A", "Option B", "Option C", "Option D"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate_dont_know)
+
+    assert choices_marked_correct(new_state.choices) == set()
+
+    # No false positives when scoring
+    scorer = choice()
+    result = await scorer(new_state, Target("D"))
+    assert result.value != CORRECT  # Should not be marked as correct
+
+
+@pytest.mark.anyio
+async def test_i_dont_know_should_not_mark_choices():
+    async def generate_i_dont_know(state: TaskState, **kwargs: Any) -> TaskState:
+        content = "ANSWER: I don't know"
+        state.messages.append(ChatMessageAssistant(content=content))
+        state.output = ModelOutput.from_content(model="model", content=content)
+        return state
+
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=[
+            "Option A",
+            "Option B",
+            "Option C",
+            "Option D",
+            "Option E",
+            "Option F",
+            "Option G",
+            "Option H",
+            "Option I",
+        ],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=generate_i_dont_know)
+
+    assert choices_marked_correct(new_state.choices) == set()
+
+
+def test_choices_multiple_shuffles_preserve_original_positions() -> None:
+    from inspect_ai.solver._task_state import Choices
+
+    choices = Choices(["A", "B", "C", "D"])
+    assert [c.original_position for c in choices] == [0, 1, 2, 3]
+
+    # First shuffle
+    choices.shuffle(Random(42))
+    val_to_orig = {c.value: c.original_position for c in choices}
+    assert val_to_orig == {"A": 0, "B": 1, "C": 2, "D": 3}
+
+    # Second shuffle
+    choices.shuffle(Random(123))
+    val_to_orig = {c.value: c.original_position for c in choices}
+    assert val_to_orig == {"A": 0, "B": 1, "C": 2, "D": 3}
+
+
+@pytest.mark.anyio
+async def test_model_answer_zero_scores_incorrect() -> None:
+    async def generate_zero(state: TaskState, **kwargs: Any) -> TaskState:
+        content = "ANSWER: 0"
+        state.messages.append(ChatMessageAssistant(content=content))
+        state.output = ModelOutput.from_content(model="model", content=content)
+        return state
+
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=["Option A", "Option B", "Option C", "Option D"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(state=state, generate=cast(Any, generate_zero))
+    assert choices_marked_correct(new_state.choices) == set()
+
+    scorer = choice()
+    result = await scorer(new_state, Target("A"))
+    assert result is not None and result.value == INCORRECT

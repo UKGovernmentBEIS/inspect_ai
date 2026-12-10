@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+from copy import copy
+from typing import TYPE_CHECKING, Sequence
+
+from inspect_ai._util.error import PrerequisiteError
+from inspect_ai.model._model import (
+    Model,
+    ModelRoles,
+    get_model,
+    unpriced_model_message,
+)
+
+if TYPE_CHECKING:
+    from inspect_ai._eval.task.resolved import ResolvedTask
+
+
+def resolve_model_roles(
+    model_roles: ModelRoles | None,
+) -> dict[str, Model | list[Model]] | None:
+    if model_roles is not None:
+        resolved_model_roles: dict[str, Model | list[Model]] = {}
+        for k, v in model_roles.items():
+            if isinstance(v, str | Model):
+                resolved_model_roles[k] = _resolve_role_model(k, v)
+            else:
+                # guard against untyped values (e.g. CLI YAML parsing can
+                # yield None or numeric scalars) so they get a clean error
+                # rather than a TypeError/AttributeError downstream
+                if not isinstance(v, Sequence) or not all(
+                    isinstance(m, str | Model) for m in v
+                ):
+                    raise PrerequisiteError(
+                        f"Model role '{k}' has an invalid value ({v!r}): "
+                        + "expected a model name, a Model instance, or a "
+                        + "list of these."
+                    )
+                if len(v) == 0:
+                    raise PrerequisiteError(
+                        f"Model role '{k}' was assigned an empty list "
+                        + "(at least one model is required)."
+                    )
+                models = [_resolve_role_model(k, m) for m in v]
+                # a single-model list is equivalent to a single model --
+                # collapse it so downstream consumers (get_model, scorer
+                # fan-out, the log) all see the canonical single-model shape
+                resolved_model_roles[k] = models if len(models) > 1 else models[0]
+        return resolved_model_roles
+    else:
+        return None
+
+
+def _resolve_role_model(role: str, model: str | Model) -> Model:
+    # memoize=False for strings / copy for Model instances so that each role
+    # gets a distinct Model instance; otherwise roles sharing the same model
+    # collapse onto one object and per-role usage is misattributed (see #4450)
+    resolved = (
+        get_model(model, memoize=False) if isinstance(model, str) else copy(model)
+    )
+    resolved._set_role(role)
+    return resolved
+
+
+def resolve_model(model: str | Model | None) -> Model | None:
+    if isinstance(model, str):
+        return get_model(model)
+    else:
+        return model
+
+
+def resolve_model_costs(
+    resolved_tasks: list[ResolvedTask], cost_limit: float | None
+) -> None:
+    """Require cost data for each task's own model when the task has a cost limit.
+
+    Model-role models are not checked: a role may serve only calls made with
+    cost suspended (an approver, a sentinel monitor), which need no price,
+    and this check cannot tell how a role will be used. An unsuspended call
+    to an unpriced model under a cost limit is refused when it is made
+    (`UnmeteredCallError`).
+
+    Raises:
+        PrerequisiteError: If a task under a cost limit has a model with no
+            cost data.
+    """
+    for task in resolved_tasks:
+        task_cost_limit = cost_limit if cost_limit is not None else task.task.cost_limit
+        if task_cost_limit is None:
+            continue
+        message = unpriced_model_message(task.model)
+        if message is not None:
+            raise PrerequisiteError(message)

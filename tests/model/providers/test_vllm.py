@@ -1,0 +1,505 @@
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+from typing import Any
+
+import anyio
+import pytest
+from anyio.abc import TaskStatus
+from test_helpers.utils import skip_if_github_action, skip_if_no_vllm
+
+from inspect_ai.model import (
+    ChatMessageUser,
+    GenerateConfig,
+    get_model,
+)
+from inspect_ai.model._model_config import model_to_model_config
+from inspect_ai.model._model_data.model_data import ModelInfo
+from inspect_ai.model._model_info import _get_model_info_direct, set_model_info
+from inspect_ai.model._providers.vllm import (
+    CONTEXT_WINDOW_MAX_ATTEMPTS,
+    VLLMAPI,
+    _server_context_length,
+)
+
+
+@pytest.mark.parametrize(
+    "provider,model_args,path",
+    [
+        pytest.param("vllm", {}, "/v1/chat/completions", id="default-lazy"),
+        pytest.param("vllm", {"lazy_init": False}, "/v1/chat/completions", id="eager"),
+        pytest.param("vllm-completions", {}, "/v1/completions", id="completions"),
+    ],
+)
+async def test_vllm_generate_against_http_server(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_model_registry: None,
+    provider: str,
+    model_args: dict[str, Any],
+    path: str,
+) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    paths: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, payload: dict[str, object]) -> None:
+            paths.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def do_GET(self) -> None:
+            self.reply({"data": [{"id": "my-model", "max_model_len": 4096}]})
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            chat = self.path == "/v1/chat/completions"
+            choice = (
+                {"message": {"role": "assistant", "content": "ok"}}
+                if chat
+                else {"text": "ok"}
+            )
+            self.reply(
+                {
+                    "id": "stub-completion",
+                    "created": 0,
+                    "model": "my-model",
+                    "object": "chat.completion" if chat else "text_completion",
+                    "choices": [{"index": 0, "finish_reason": "stop", **choice}],
+                }
+            )
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            async with get_model(
+                f"{provider}/my-model",
+                base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                config=GenerateConfig(max_retries=0),
+                memoize=False,
+                **model_args,
+            ) as model:
+                assert (await model.generate("Hi")).completion == "ok"
+        finally:
+            server.shutdown()
+            thread.join()
+    assert paths == ["/v1/models", path]
+
+
+async def test_vllm_reresolve_preserves_pending_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    api = VLLMAPI("my-model", base_url="http://localhost:8000/v1", lazy_init=False)
+    requests = api._client_requests
+    await api.aclose()
+
+    rebuild_queued = anyio.Event()
+
+    async def request(*, task_status: TaskStatus[anyio.CancelScope]) -> None:
+        with requests.request(), anyio.CancelScope() as scope:
+            task_status.started(scope)
+            await anyio.Event().wait()
+
+    async def rebuild() -> None:
+        rebuild_queued.set()
+        async with requests.rebuild():
+            assert request_scope.cancel_called
+
+    try:
+        async with anyio.create_task_group() as tasks:
+            request_scope = await tasks.start(request)
+            tasks.start_soon(rebuild)
+            await rebuild_queued.wait()
+            await api._resolve_server_off_loop()
+            assert api._client_requests is requests
+            assert requests.rebuilding
+            request_scope.cancel()
+        assert not requests.rebuilding
+    finally:
+        await api.aclose()
+
+
+@pytest.mark.anyio
+@skip_if_github_action
+@skip_if_no_vllm
+async def test_vllm_api() -> None:
+    model = get_model(
+        "vllm/EleutherAI/pythia-70m",
+        config=GenerateConfig(
+            max_tokens=1,
+            seed=42,
+            temperature=0.7,
+            top_p=0.9,
+            top_k=None,
+            frequency_penalty=0.0,
+            presence_penalty=0.0,
+        ),
+        device=0,
+        # this allows us to run base models with the chat message scaffolding:
+        chat_template="{% for message in messages %}{{ message.content }}{% endfor %}",
+    )
+    message = ChatMessageUser(content="Lorem ipsum dolor")
+    response = await model.generate(input=[message])
+    assert len(response.completion) >= 1
+
+
+def test_server_context_length_matches_model_id() -> None:
+    data = {
+        "data": [
+            {"id": "other/model", "max_model_len": 4096},
+            {"id": "my/model", "max_model_len": 8192},
+        ]
+    }
+    assert _server_context_length(data, "my/model") == 8192
+
+
+def test_server_context_length_falls_back_to_sole_entry() -> None:
+    data = {"data": [{"id": "served/model", "max_model_len": 8192}]}
+    assert _server_context_length(data, "unmatched") == 8192
+
+
+def test_server_context_length_ambiguous_no_match_returns_none() -> None:
+    data = {
+        "data": [
+            {"id": "a/model", "max_model_len": 4096},
+            {"id": "b/model", "max_model_len": 8192},
+        ]
+    }
+    assert _server_context_length(data, "unmatched") is None
+
+
+def test_server_context_length_missing_or_empty() -> None:
+    assert (
+        _server_context_length({"data": [{"id": "served/model"}]}, "served/model")
+        is None
+    )
+    assert _server_context_length({"data": []}, "x") is None
+    assert _server_context_length({}, "x") is None
+
+
+# vLLM sets max_model_len on base model cards only; a LoRA adapter's card
+# carries `parent` instead. That has held since max_model_len was added to
+# ModelCard in v0.5.0 (PR #4643, which touched the base card only) through
+# current main, where OpenAIServingModels.show_available_models() appends
+# lora_cards built without it. Base cards always come first, and the base
+# model is always listed (base_model_paths is never empty).
+def _lora_models_response() -> dict:
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": "meta-llama/Llama-3-8B",
+                "object": "model",
+                "owned_by": "vllm",
+                "root": "meta-llama/Llama-3-8B",
+                "parent": None,
+                "max_model_len": 8192,
+            },
+            {
+                "id": "my-adapter",
+                "object": "model",
+                "owned_by": "vllm",
+                "root": "/adapters/my-adapter",
+                "parent": "meta-llama/Llama-3-8B",
+                "max_model_len": None,
+            },
+        ],
+    }
+
+
+def test_server_context_length_lora_adapter_uses_parent() -> None:
+    """An adapter card has no window of its own; its parent's applies."""
+    assert (
+        _server_context_length(
+            _lora_models_response(), "my-adapter", "meta-llama/Llama-3-8B"
+        )
+        == 8192
+    )
+
+
+def test_server_context_length_lora_adapter_without_parent() -> None:
+    """Adapter cards omitted `parent` in vLLM before v0.6.3."""
+    data = _lora_models_response()
+    del data["data"][1]["parent"]
+    assert _server_context_length(data, "my-adapter", "meta-llama/Llama-3-8B") == 8192
+
+
+def test_server_context_length_lora_adapter_with_served_model_name() -> None:
+    """`--served-model-name` renames the base card; `parent` still points at it."""
+    data = _lora_models_response()
+    data["data"][0]["id"] = "llama3"
+    data["data"][1]["parent"] = "llama3"
+    assert _server_context_length(data, "my-adapter", "meta-llama/Llama-3-8B") == 8192
+
+
+def test_server_context_length_unrelated_parent_not_borrowed() -> None:
+    """A dangling parent doesn't reach across to an unrelated model's window."""
+    data = _lora_models_response()
+    data["data"][1]["parent"] = "someone/else"
+    assert _server_context_length(data, "my-adapter", "other/base") is None
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict, status: int = 200) -> None:
+        self._payload = payload
+        self._status = status
+
+    def raise_for_status(self) -> None:
+        if self._status >= 400:
+            raise RuntimeError(f"HTTP {self._status}")
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class _FakeClient:
+    """Stands in for ``http_client``, replaying one outcome per GET."""
+
+    def __init__(self, *outcomes: object) -> None:
+        self._outcomes = list(outcomes)
+        self._last: object = None
+        self.calls = 0
+
+    async def get(self, url: str, **kwargs: object) -> _FakeResponse:
+        self.calls += 1
+        outcome = self._outcomes.pop(0) if self._outcomes else self._last
+        self._last = outcome
+        if isinstance(outcome, BaseException):
+            raise outcome
+        assert isinstance(outcome, _FakeResponse)
+        return outcome
+
+
+def _vllm_api(model_name: str, client: _FakeClient) -> VLLMAPI:
+    api = VLLMAPI(model_name=model_name, base_url="http://localhost:8000/v1")
+    api.base_url = "http://localhost:8000/v1"
+    api.http_client = client
+    return api
+
+
+@pytest.fixture
+def isolated_model_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep set_model_info() writes out of the process-wide registry."""
+    import inspect_ai.model._model_info as _model_info
+    import inspect_ai.model._providers.vllm as _vllm
+
+    monkeypatch.setattr(_model_info, "_custom_models", dict(_model_info._custom_models))
+    monkeypatch.setattr(_model_info, "_result_cache", {})
+    monkeypatch.setattr(_vllm, "_registered_context_windows", {})
+
+
+@pytest.mark.anyio
+async def test_context_window_unreachable_server_retries(
+    isolated_model_registry: None,
+) -> None:
+    """A server that is briefly unreachable doesn't permanently latch the catalog.
+
+    generate() itself retries through a transient connection failure, so
+    latching on the first one would silently revert to the catalog window for
+    the rest of the run.
+    """
+    client = _FakeClient(
+        ConnectionError("connection refused"),
+        _FakeResponse({"data": [{"id": "my/model", "max_model_len": 4096}]}),
+    )
+    api = _vllm_api("my/model", client)
+
+    await api._register_context_window()
+    assert api._context_window_registered is False
+
+    await api._register_context_window()
+    assert api._context_window_registered is True
+    assert client.calls == 2
+    registered = _get_model_info_direct("my/model")
+    assert registered is not None and registered.context_length == 4096
+
+
+@pytest.mark.anyio
+async def test_context_window_unreachable_server_gives_up(
+    isolated_model_registry: None,
+) -> None:
+    """Retries are bounded so an unreachable endpoint isn't re-probed forever."""
+    client = _FakeClient(ConnectionError("connection refused"))
+    api = _vllm_api("my/model", client)
+
+    for _ in range(CONTEXT_WINDOW_MAX_ATTEMPTS + 2):
+        await api._register_context_window()
+
+    assert api._context_window_registered is True
+    assert client.calls == CONTEXT_WINDOW_MAX_ATTEMPTS
+
+
+@pytest.mark.anyio
+async def test_context_window_error_response_latches(
+    isolated_model_registry: None,
+) -> None:
+    """An HTTP response settles the question, whatever its status."""
+    client = _FakeClient(_FakeResponse({}, status=404))
+    api = _vllm_api("my/model", client)
+
+    await api._register_context_window()
+    await api._register_context_window()
+
+    assert api._context_window_registered is True
+    assert client.calls == 1
+
+
+@pytest.mark.anyio
+async def test_context_window_lookup_does_not_resolve_provider(
+    isolated_model_registry: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Looking up the catalog entry must not instantiate another provider.
+
+    A model whose org prefix collides with an Inspect provider name and which
+    misses the catalog (``openai/...``, ``google/...``) would otherwise import
+    and construct that provider mid-generate(), just for metadata.
+    """
+    import inspect_ai.model._model as _model
+
+    # recorded rather than raised: _resolve_model_info swallows any exception
+    # from the resolution it attempts, so raising here would go unnoticed
+    resolved: list[object] = []
+
+    def spy(model: object, *args: object, **kwargs: object) -> object:
+        resolved.append(model)
+        raise ValueError("provider unavailable")
+
+    monkeypatch.setattr(_model, "get_model", spy)
+
+    name = "openai/gpt-oss-safeguard-20b"
+    assert _get_model_info_direct(name) is None  # catalog miss
+
+    client = _FakeClient(_FakeResponse({"data": [{"id": name, "max_model_len": 4096}]}))
+    await _vllm_api(name, client)._register_context_window()
+
+    assert resolved == []
+    registered = _get_model_info_direct(name)
+    assert registered is not None and registered.context_length == 4096
+
+
+@pytest.mark.anyio
+async def test_context_window_overrides_explicit_input_tokens(
+    isolated_model_registry: None,
+) -> None:
+    """The served window replaces a catalog entry's explicit input_tokens.
+
+    ``ModelInfo.input_tokens`` prefers the private override read from the
+    catalog YAML over ``context_length``, and that is the value compaction
+    consumes, so registering the served window has to clear it. max_model_len
+    bounds input and output together, so it caps input capacity too.
+    """
+    catalog = _get_model_info_direct("openai/gpt-5.1")
+    assert catalog is not None
+    assert catalog.input_tokens != catalog.context_length  # the trap
+
+    client = _FakeClient(
+        _FakeResponse({"data": [{"id": "openai/gpt-5.1", "max_model_len": 8192}]})
+    )
+    api = _vllm_api("openai/gpt-5.1", client)
+
+    await api._register_context_window()
+
+    registered = _get_model_info_direct("openai/gpt-5.1")
+    assert registered is not None
+    assert registered.context_length == 8192
+    assert registered.input_tokens == 8192
+
+
+@pytest.mark.anyio
+@skip_if_github_action
+@skip_if_no_vllm
+async def test_vllm_disable_chat_template() -> None:
+    model = get_model(
+        "vllm/EleutherAI/pythia-70m",
+        config=GenerateConfig(
+            max_tokens=1,
+            seed=42,
+            temperature=0.7,
+        ),
+        device=0,
+        use_chat_template=False,
+    )
+    message = ChatMessageUser(content="Lorem ipsum dolor")
+    response = await model.generate(input=[message])
+    assert len(response.completion) >= 1
+
+
+@pytest.mark.anyio
+async def test_context_window_keeps_explicit_set_model_info(
+    isolated_model_registry: None,
+) -> None:
+    """An explicit set_model_info() wins over the served window.
+
+    Registering it is the caller stating the window they want, sometimes
+    deliberately below what the server reports.
+    """
+    set_model_info("my/model", ModelInfo(context_length=2048))
+
+    client = _FakeClient(
+        _FakeResponse({"data": [{"id": "my/model", "max_model_len": 4096}]})
+    )
+    api = _vllm_api("my/model", client)
+
+    await api._register_context_window()
+
+    registered = _get_model_info_direct("my/model")
+    assert registered is not None and registered.context_length == 2048
+
+
+@pytest.mark.anyio
+async def test_close_reregisters_context_window(
+    isolated_model_registry: None,
+) -> None:
+    """A restarted server may serve a different max_model_len."""
+    client = _FakeClient(
+        _FakeResponse({"data": [{"id": "my/model", "max_model_len": 4096}]}),
+        _FakeResponse({"data": [{"id": "my/model", "max_model_len": 8192}]}),
+    )
+    api = _vllm_api("my/model", client)
+
+    await api._register_context_window()
+    registered = _get_model_info_direct("my/model")
+    assert registered is not None and registered.context_length == 4096
+
+    api.close()
+    assert api._context_window_registered is False
+
+    await api._register_context_window()
+    assert client.calls == 2
+    registered = _get_model_info_direct("my/model")
+    assert registered is not None and registered.context_length == 8192
+
+
+def test_eager_init_sends_nothing_to_a_redacted_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a base URL read back from an eval log: the model refuses requests, so
+    # the provider must not send its own before that
+    resolved: list[str | None] = []
+    monkeypatch.setattr(
+        VLLMAPI, "_resolve_server", lambda self: resolved.append(self._init_base_url)
+    )
+    for base_url in (
+        "http://<redacted>@localhost:8000/v1",
+        "http://localhost:8000/v1?api-key=<redacted>",
+        "http://localhost:8000/v1",
+    ):
+        VLLMAPI(model_name="org/model", base_url=base_url, lazy_init=False)
+    assert resolved == ["http://localhost:8000/v1"]
+
+
+@pytest.mark.parametrize("lazy_init", [True, False])
+def test_redacted_base_url_is_kept_for_the_log(
+    monkeypatch: pytest.MonkeyPatch, lazy_init: bool
+) -> None:
+    # a log of a model created from a redacted base URL records it again, so
+    # that a retry of that log is refused too
+    monkeypatch.setenv("VLLM_BASE_URL", "http://localhost:9000/v1")
+    base_url = "http://localhost:8000/v1?api-key=<redacted>"
+    model = get_model(
+        "vllm/org/model", base_url=base_url, lazy_init=lazy_init, memoize=False
+    )
+    assert model_to_model_config(model).base_url == base_url

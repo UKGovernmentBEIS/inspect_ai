@@ -1,0 +1,358 @@
+from inspect_ai._sentinel._config import SentinelConfig, SentinelEntry
+from inspect_ai._util.deprecation import relocated_module_attribute
+from inspect_ai._util.error import EvalError, WriteConflictError
+
+from ._bundle import bundle_log_dir
+from ._condense import (
+    condense_events,
+    condense_sample,
+    expand_events,
+    resolve_sample_attachments,
+)
+from ._config_update import (
+    ConfigUpdate,
+    ConfigValueChange,
+    effective_eval_config,
+    effective_generate_config,
+)
+from ._convert import convert_eval_logs
+from ._disposition import (
+    SampleSelector,
+    exclude_samples,
+    zero_samples,
+)
+from ._edit import (
+    LogEdit,
+    LogUpdate,
+    MetadataEdit,
+    ProvenanceData,
+    TagsEdit,
+    edit_eval_log,
+    invalidate_samples,
+    uninvalidate_samples,
+)
+from ._file import (
+    EvalLogInfo,
+    WriteEvalLogResult,
+    list_eval_logs,
+    list_eval_logs_async,
+    read_eval_log,
+    read_eval_log_async,
+    read_eval_log_headers_async,
+    read_eval_log_sample,
+    read_eval_log_sample_async,
+    read_eval_log_sample_summaries,
+    read_eval_log_sample_summaries_async,
+    read_eval_log_samples,
+    read_eval_log_samples_by_id,
+    read_eval_log_samples_by_id_async,
+    write_eval_log,
+    write_eval_log_async,
+    write_log_dir_manifest,
+)
+from ._headline import ResolvedHeadlineMetric, headline_metric
+from ._log import (
+    ConnectionLimitChange,
+    EvalConfig,
+    EvalDataset,
+    EvalLog,
+    EvalMetric,
+    EvalPlan,
+    EvalPlanStep,
+    EvalResults,
+    EvalRetryError,
+    EvalRevision,
+    EvalSample,
+    EvalSampleLimit,
+    EvalSampleReductions,
+    EvalSampleScore,
+    EvalSampleSummary,
+    EvalScore,
+    EvalShardEntry,
+    EvalShards,
+    EvalSpec,
+    EvalStats,
+    EvalStatus,
+    EventsData,
+    HeadlineMetric,
+)
+from ._metric import recompute_metrics
+from ._recover import (
+    IncompleteAction,
+    RecoverableEvalLog,
+    RecoveryNotAvailable,
+    RecoveryThresholdExceeded,
+    recover_eval_log,
+    recoverable_eval_logs,
+)
+from ._resolve import resolve_sample_events_data
+from ._retry import retryable_eval_logs
+from ._score import edit_score
+from ._sentinel_stats import (
+    SentinelEvalStats,
+    SentinelHumanReviewCounts,
+    SentinelRemoteStats,
+    SentinelStats,
+    SentinelStepCounts,
+)
+from ._shards._api import (
+    ShardMergeResult,
+    merge_eval_log_shards,
+    merge_eval_log_shards_async,
+)
+from ._shards._errors import ShardSelectionError, ShardSetError, ShardSetIncomplete
+from ._transcript import (
+    Transcript,
+    TranscriptHistory,
+    TranscriptHistoryUnavailableError,
+    transcript,
+)
+
+__all__ = [
+    "WriteConflictError",
+    "ConfigUpdate",
+    "ConfigValueChange",
+    "effective_eval_config",
+    "effective_generate_config",
+    "EvalConfig",
+    "SentinelConfig",
+    "SentinelEntry",
+    "EvalError",
+    "EvalDataset",
+    "EvalLog",
+    "EvalMetric",
+    "EvalPlan",
+    "EvalPlanStep",
+    "EvalResults",
+    "EvalRetryError",
+    "EvalRevision",
+    "EvalSample",
+    "EvalSampleLimit",
+    "EvalSampleScore",
+    "EvalSampleReductions",
+    "EvalSampleSummary",
+    "EvalScore",
+    "EvalShardEntry",
+    "EvalShards",
+    "ShardMergeResult",
+    "ShardSelectionError",
+    "ShardSetError",
+    "ShardSetIncomplete",
+    "merge_eval_log_shards",
+    "merge_eval_log_shards_async",
+    "EvalSpec",
+    "EvalStats",
+    "EvalStatus",
+    "SentinelEvalStats",
+    "SentinelHumanReviewCounts",
+    "SentinelRemoteStats",
+    "SentinelStats",
+    "SentinelStepCounts",
+    "EvalLogInfo",
+    "WriteEvalLogResult",
+    "HeadlineMetric",
+    "ResolvedHeadlineMetric",
+    "headline_metric",
+    "Transcript",
+    "TranscriptHistory",
+    "TranscriptHistoryUnavailableError",
+    "transcript",
+    "convert_eval_logs",
+    "list_eval_logs",
+    "list_eval_logs_async",
+    "read_eval_log",
+    "read_eval_log_async",
+    "read_eval_log_headers_async",
+    "read_eval_log_sample",
+    "read_eval_log_sample_async",
+    "read_eval_log_sample_summaries",
+    "read_eval_log_sample_summaries_async",
+    "read_eval_log_samples",
+    "read_eval_log_samples_by_id",
+    "read_eval_log_samples_by_id_async",
+    "condense_sample",
+    "condense_events",
+    "EventsData",
+    "expand_events",
+    "resolve_sample_attachments",
+    "resolve_sample_events_data",
+    "write_eval_log",
+    "write_eval_log_async",
+    "write_log_dir_manifest",
+    "retryable_eval_logs",
+    "bundle_log_dir",
+    "edit_score",
+    "recompute_metrics",
+    "ProvenanceData",
+    "LogEdit",
+    "LogUpdate",
+    "MetadataEdit",
+    "TagsEdit",
+    "edit_eval_log",
+    "invalidate_samples",
+    "uninvalidate_samples",
+    "exclude_samples",
+    "zero_samples",
+    "SampleSelector",
+    "recover_eval_log",
+    "recoverable_eval_logs",
+    "IncompleteAction",
+    "RecoverableEvalLog",
+    "RecoveryNotAvailable",
+    "RecoveryThresholdExceeded",
+    "ConnectionLimitChange",
+]
+
+
+_EVENT_MODULE_VERSION_3_137 = "0.3.137"
+_REMOVED_IN = "0.4"
+relocated_module_attribute(
+    "ApprovalEvent",
+    "inspect_ai.event.ApprovalEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "ErrorEvent",
+    "inspect_ai.event.ErrorEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "Event",
+    "inspect_ai.event.Event",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "InfoEvent",
+    "inspect_ai.event.InfoEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "InputEvent",
+    "inspect_ai.event.InputEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "LoggerEvent",
+    "inspect_ai.event.LoggerEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "LoggingLevel",
+    "inspect_ai.event.LoggingLevel",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "LoggingMessage",
+    "inspect_ai.event.LoggingMessage",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "ModelEvent",
+    "inspect_ai.event.ModelEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "SampleInitEvent",
+    "inspect_ai.event.SampleInitEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "SampleLimitEvent",
+    "inspect_ai.event.SampleLimitEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "SandboxEvent",
+    "inspect_ai.event.SandboxEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "ScoreEvent",
+    "inspect_ai.event.ScoreEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "SpanBeginEvent",
+    "inspect_ai.event.SpanBeginEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "SpanEndEvent",
+    "inspect_ai.event.SpanEndEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "StateEvent",
+    "inspect_ai.event.StateEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "StepEvent",
+    "inspect_ai.event.StepEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "StoreEvent",
+    "inspect_ai.event.StoreEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "SubtaskEvent",
+    "inspect_ai.event.SubtaskEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "ToolEvent",
+    "inspect_ai.event.ToolEvent",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "EventNode",
+    "inspect_ai.event.EventNode",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "EventTree",
+    "inspect_ai.event.EventTree",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "SpanNode",
+    "inspect_ai.event.SpanNode",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "event_sequence",
+    "inspect_ai.event.event_sequence",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)
+relocated_module_attribute(
+    "event_tree",
+    "inspect_ai.event.event_tree",
+    _EVENT_MODULE_VERSION_3_137,
+    _REMOVED_IN,
+)

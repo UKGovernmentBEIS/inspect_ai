@@ -1,0 +1,69 @@
+---
+reference: inspect_ai.event
+description: Transcript events.
+---
+
+## Core Events
+
+### ModelEvent
+### ToolEvent
+### BranchEvent
+### CompactionEvent
+### ApprovalEvent
+### SentinelEvent
+### SandboxEvent
+### InfoEvent
+### ScoreEvent
+### LoggerEvent
+### ErrorEvent
+### SpanBeginEvent
+### SpanEndEvent
+
+## Multi-Agent Events
+
+### CommunicationEvent
+### SwarmEvent
+
+## Event Tree
+
+### event_tree
+### event_tree_walk
+### event_sequence
+### EventTree
+### EventTreeSpan
+### EventTreeNode
+
+## Timeline
+
+### timeline_build
+### timeline_dump
+### timeline_filter
+### timeline_load
+### timeline_branch
+### Timeline
+### TimelineEvent
+### TimelineSpan
+### Outline
+### OutlineNode
+
+## Eval Events
+
+### SampleInitEvent
+### SampleLimitEvent
+### StateEvent
+### StoreEvent
+### InputEvent
+### ScoreEditEvent
+### InterruptEvent
+
+## Types
+
+### LoggingLevel
+### LoggingMessage
+### CommunicationKind
+### CommunicationRecord
+### CommunicationRejection
+### CommunicationSend
+### CommunicationDelivery
+### CommunicationWait
+

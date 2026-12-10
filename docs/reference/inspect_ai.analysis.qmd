@@ -1,0 +1,63 @@
+---
+reference: inspect_ai.analysis
+description: Data frames for analysis.
+---
+
+## Evals
+
+### evals_df
+### EvalColumn
+### EvalColumns
+### EvalInfo
+### EvalTask
+### EvalModel
+### EvalConfiguration
+### EvalResults
+### EvalScores
+### EvalSentinelStats
+
+## Samples
+
+### samples_df
+### SampleColumn
+### SampleSummary
+### SampleMessages
+### SampleScores
+### SampleSentinelStats
+
+## Messages
+
+### messages_df
+### MessageFilter
+### MessageColumn
+### MessageContent
+### MessageToolCalls
+### MessageColumns
+
+## Events
+
+### events_df
+### EventColumn
+### EventInfo
+### EventTiming
+### ModelEventColumns
+### ToolEventColumns
+### SentinelEventColumns
+
+## Prepare
+
+### prepare
+### log_viewer
+### model_info
+### task_info
+### frontier
+### score_to_float
+### Operation
+### ModelInfo
+
+## Columns
+
+### Column
+### ColumnType
+### ColumnError
+
