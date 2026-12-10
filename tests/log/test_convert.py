@@ -1,9 +1,11 @@
+import importlib
 import json
 import pathlib
 import re
 import shutil
 import zipfile
 from typing import Any, Callable, Literal, NamedTuple
+from urllib.parse import urlsplit
 
 import pytest
 from pydantic import JsonValue
@@ -608,6 +610,225 @@ def test_stream_convert_remote_in_place_is_refused(
     ids=["protocol-alias", "different-key", "different-bucket", "different-store"],
 )
 def test_is_same_log_file_remote(input_file: str, output_file: str, same: bool) -> None:
+    assert _is_same_log_file(input_file, output_file) is same
+
+
+_MemoryFileSystem: Any = importlib.import_module(
+    "fsspec.implementations.memory"
+).MemoryFileSystem
+
+
+class _AccountMemoryFileSystem(_MemoryFileSystem):
+    """An in-memory store whose URLs name an account, the way adlfs URLs do.
+
+    `fakeaccount://container@name.account/path` opens the store of account
+    `name`. As with adlfs, the account reaches the filesystem only through
+    `_get_kwargs_from_urls()`, and `_strip_protocol()` drops it, so the same
+    path in two accounts strips to the same string.
+    """
+
+    protocol = ("fakeaccount",)
+    cachable = False
+    stores: dict[str | None, dict[str, Any]] = {}
+
+    def __init__(self, account_name: str | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.store = self.stores.setdefault(account_name, {})
+        self.pseudo_dirs = [""]
+
+    @classmethod
+    def _strip_protocol(cls, path: Any) -> Any:
+        if str(path).startswith("fakeaccount://"):
+            url = urlsplit(str(path))
+            path = f"/{url.username or url.hostname}{url.path}"
+        return super()._strip_protocol(path)
+
+    @staticmethod
+    def _get_kwargs_from_urls(path: str) -> dict[str, Any]:
+        url = urlsplit(path)
+        if url.username and str(url.hostname).endswith(".account"):
+            return {"account_name": str(url.hostname).removesuffix(".account")}
+        return {}
+
+
+@pytest.fixture
+def account_fs(monkeypatch: pytest.MonkeyPatch) -> type[_AccountMemoryFileSystem]:
+    # fsspec has no public way to unregister a protocol, so patch its registry
+    registry = importlib.import_module("fsspec.registry")._registry
+    monkeypatch.setitem(registry, "fakeaccount", _AccountMemoryFileSystem)
+    monkeypatch.setattr(_AccountMemoryFileSystem, "stores", {})
+    return _AccountMemoryFileSystem
+
+
+def test_stream_convert_remote_to_other_account(
+    account_fs: type[_AccountMemoryFileSystem],
+) -> None:
+    source_file = "fakeaccount://logs@source.account/log.eval"
+    _write_four_sample_log(source_file)
+    original = account_fs.stores["source"]["/logs/log.eval"].getvalue()
+
+    convert_eval_logs(
+        source_file,
+        "eval",
+        "fakeaccount://logs@destination.account",
+        overwrite=True,
+        stream=1,
+    )
+
+    converted = read_eval_log("fakeaccount://logs@destination.account/log.eval")
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+    assert account_fs.stores["source"]["/logs/log.eval"].getvalue() == original
+
+
+@pytest.mark.parametrize(
+    "output_dir",
+    [
+        "fakeaccount://logs@source.account",
+        "fakeaccount://logs@source.account/",
+        # no account in the URL and none configured: the check cannot tell
+        # which account the output is in, so it refuses
+        "fakeaccount://logs",
+    ],
+    ids=["same-account", "trailing-slash", "account-unknown"],
+)
+def test_stream_convert_remote_same_account_is_refused(
+    account_fs: type[_AccountMemoryFileSystem], output_dir: str
+) -> None:
+    source_file = "fakeaccount://logs@source.account/log.eval"
+    _write_four_sample_log(source_file)
+    original = account_fs.stores["source"]["/logs/log.eval"].getvalue()
+
+    with pytest.raises(PrerequisiteError, match="in place"):
+        convert_eval_logs(source_file, "eval", output_dir, overwrite=True, stream=1)
+
+    assert account_fs.stores["source"]["/logs/log.eval"].getvalue() == original
+
+
+@pytest.mark.parametrize(
+    "input_file,output_file,same",
+    [
+        (
+            "webhdfs://hosta:50070/logs/log.eval",
+            "webhdfs://hosta:50070/logs/log.eval",
+            True,
+        ),
+        (
+            "webhdfs://hosta/logs/log.eval",
+            "webhdfs://hosta:50070/logs/log.eval",
+            True,
+        ),
+        (
+            "webhdfs://alice@hosta:50070/logs/log.eval",
+            "webhdfs://hosta:50070/logs/log.eval",
+            True,
+        ),
+        (
+            "webhdfs://hosta:50070/logs/log.eval",
+            "webhdfs://hostb:50070/logs/log.eval",
+            False,
+        ),
+        (
+            "webhdfs://hosta:50070/logs/log.eval",
+            "webhdfs://hosta:9870/logs/log.eval",
+            False,
+        ),
+        (
+            "webhdfs://namenode:50070/logs/log.eval",
+            "webhdfs://NameNode:50070/logs/log.eval",
+            True,
+        ),
+        (
+            "webhdfs://namenode.example.com:50070/logs/log.eval",
+            "webhdfs://namenode.example.com.:50070/logs/log.eval",
+            True,
+        ),
+        # a port stated on one side only can't tell the stores apart
+        (
+            "webhdfs://hosta/logs/log.eval",
+            "webhdfs://hosta:9870/logs/log.eval",
+            True,
+        ),
+    ],
+    ids=[
+        "same-endpoint",
+        "default-port",
+        "user-is-not-location",
+        "different-host",
+        "different-port",
+        "host-case",
+        "trailing-dot",
+        "port-on-one-side",
+    ],
+)
+def test_is_same_log_file_webhdfs(
+    input_file: str, output_file: str, same: bool
+) -> None:
+    assert _is_same_log_file(input_file, output_file) is same
+
+
+@pytest.mark.parametrize(
+    "input_file,output_file,environment_account,same",
+    [
+        (
+            "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+            "abfss://logs@destinationaccount.dfs.core.windows.net/log.json",
+            None,
+            False,
+        ),
+        (
+            "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+            "abfs://logs@sourceaccount.dfs.core.windows.net/log.json",
+            None,
+            True,
+        ),
+        (
+            "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+            "az://logs@sourceaccount.blob.core.windows.net/log.json",
+            None,
+            True,
+        ),
+        (
+            "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+            "abfss://logs@SourceAccount.dfs.core.windows.net/log.json",
+            None,
+            True,
+        ),
+        (
+            "az://logs/log.json",
+            "abfss://logs@sourceaccount.dfs.core.windows.net/log.json",
+            "sourceaccount",
+            True,
+        ),
+    ],
+    ids=[
+        "different-account",
+        "abfs-alias",
+        "blob-endpoint",
+        "account-case",
+        "account-from-environment",
+    ],
+)
+def test_is_same_log_file_azure(
+    monkeypatch: pytest.MonkeyPatch,
+    input_file: str,
+    output_file: str,
+    environment_account: str | None,
+    same: bool,
+) -> None:
+    pytest.importorskip("adlfs")
+    for name in (
+        "AZURE_STORAGE_ACCOUNT_NAME",
+        "AZURE_ACCOUNT_NAME",
+        "AZURE_STORAGE_SAS_TOKEN",
+        "AZURE_SAS_TOKEN",
+        "AZURE_STORAGE_ACCOUNT_KEY",
+        "AZURE_ACCOUNT_KEY",
+        "AZURE_STORAGE_CONNECTION_STRING",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    if environment_account:
+        # inspect passes this account to adlfs in the storage options
+        monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", environment_account)
     assert _is_same_log_file(input_file, output_file) is same
 
 

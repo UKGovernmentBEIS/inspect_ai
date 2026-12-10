@@ -1,7 +1,7 @@
 import os
 import shutil
 import tempfile
-from typing import Literal
+from typing import Any, Literal
 
 import anyio
 
@@ -134,9 +134,10 @@ def _is_same_log_file(input_file: str, output_file: str) -> bool:
     and `local://` spellings and symlinks are handled) and compared with
     `os.path.samefile()`, which also detects hard links. Remote paths are
     the same file when they use the same fsspec filesystem class (which
-    covers protocol aliases such as `s3://` and `s3a://`) and the backend
+    covers protocol aliases such as `s3://` and `s3a://`), the backend
     normalizes them to the same path (so `memory://logs/x` and
-    `memory:///logs/x` match).
+    `memory:///logs/x` match), and they reach the same store (see
+    `_same_remote_store()`).
     """
     input_fs = filesystem(input_file)
     output_fs = filesystem(output_file)
@@ -147,10 +148,46 @@ def _is_same_log_file(input_file: str, output_file: str) -> bool:
         )
     if type(input_fs.fs) is not type(output_fs.fs):
         return False
-    return bool(
-        input_fs.fs._strip_protocol(input_file)
-        == output_fs.fs._strip_protocol(output_file)
-    )
+    if input_fs.fs._strip_protocol(input_file) != output_fs.fs._strip_protocol(
+        output_file
+    ):
+        return False
+    return _same_remote_store(input_file, output_file, type(input_fs.fs))
+
+
+# URL parts that say who connects rather than where. They do not change which
+# object a path names, so the store comparison leaves them out.
+_URL_CREDENTIAL_OPTIONS = frozenset({"user", "username", "password", "token"})
+
+
+def _same_remote_store(input_file: str, output_file: str, fs_class: Any) -> bool:
+    """Whether two URLs for one fsspec filesystem class may reach the same store.
+
+    Some backends keep part of the store's location out of the stripped path
+    and read it from the URL with `_get_kwargs_from_urls()` instead: adlfs
+    reads the storage account this way, and WebHDFS the host and port. The
+    URLs reach different stores when both state such an option with
+    different values. Host and account names are compared without case or a
+    trailing dot, as DNS compares them. An option only one URL states can't
+    tell them apart, so they count as the same store, and an in-place
+    conversion is refused rather than risked. Two names for one host (a DNS
+    alias, or a name and its IP address) can't be recognised from the URLs.
+    """
+    input_options = fs_class._get_kwargs_from_urls(input_file)
+    output_options = fs_class._get_kwargs_from_urls(output_file)
+    shared = (input_options.keys() & output_options.keys()) - _URL_CREDENTIAL_OPTIONS
+    for option in shared:
+        input_value = _url_option_value(input_options[option])
+        output_value = _url_option_value(output_options[option])
+        if None not in (input_value, output_value) and input_value != output_value:
+            return False
+    return True
+
+
+def _url_option_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.casefold().rstrip(".")
+    return value
 
 
 def _stream_convert_file_in_place(
@@ -173,7 +210,8 @@ def _stream_convert_file_in_place(
     if not filesystem(output_file).is_local():
         raise PrerequisiteError(
             f"Error: cannot convert remote log '{input_file}' in place with "
-            "--stream. Write the converted log to a different --output-dir, "
+            f"--stream, as the output '{output_file}' is, or may be, the same "
+            "object. Write the converted log to a different --output-dir, "
             "or convert without --stream."
         )
 
