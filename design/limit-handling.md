@@ -87,8 +87,8 @@ The aim is a small set of rules a consumer can rely on.
    runs the same check with `>=` in place of `>`. A provider's own
    continuation requests within an attempt (Anthropic's pause-turn chain,
    Google's continuation and malformed-function-call retry loops) belong
-   to that admitted attempt: they are
-   not checked one by one, and their usage is checked when it returns.
+   to that admitted attempt: they are not checked one by one, and their
+   usage is checked when it returns.
 3. **One check.** The check walks the token, cost and turn trees root to
    leaf, skipping suspended kinds, and raises every node that has been
    reached, as one error. After a call it uses `>`, so an outer node the
