@@ -321,11 +321,14 @@ scopes, where solvers and agents run: the sample is active
 (`sample_active()`) and each of the six limit kinds has an active node,
 which the sample runner opens for every sample whatever its limit values.
 Otherwise entry raises `RuntimeError` saying `agent_bridge_session()` must
-be entered while a sample runs. That refuses process or listener startup,
-where no sample is active, and the parts of a sample that run outside its
-limit scopes: initialization (`on_sample_init` hooks) and the end-of-sample
-hooks, where the sample is already active or still active but no limit
-node is. Under the
+be entered while the sample's solvers run, not during sample
+initialization, scoring or end-of-sample hooks. That refuses process or
+listener startup, where no sample is active, and the parts of a sample
+that run outside its limit scopes: initialization (`on_sample_init`
+hooks), scoring (scorers run after the solver's limit scopes close, under
+a scoring time limit alone) and the end-of-sample hooks. These refusals
+belong to the public session only; `sandbox_agent_bridge()` keeps its
+entry contexts (see [Ownership](#ownership)). Under the
 tamper-evident store entry raises the store's `PrerequisiteError` (see
 [Compatibility and migration](#compatibility-and-migration)).
 
@@ -580,8 +583,10 @@ sandbox transport in `ai/agent/_bridge/sandbox/`: tool injection,
 the tamper-evident store check for bridged tools, bridged tools
 (`list_tools`, `call_tool`, `mcp_server_configs`), which the session holds
 privately for it. The sandbox transport enters the session through its
-private path, which skips the public session's store refusal, so
-`sandbox_agent_bridge()` keeps working under the store as today. Its `SandboxAgentBridge` keeps every public
+private path, which skips the public session's entry refusals (the
+sample and limit-scope requirement and the store refusal), so
+`sandbox_agent_bridge()` keeps working wherever it does today, under the
+store and during scoring included. Its `SandboxAgentBridge` keeps every public
 attribute (`state`, `port`, `mcp_server_configs`, `bridged_tools`), and the
 service keeps the RPC result format the shipped proxy reads
 (`PROVIDER_ERROR_KEY` payloads, RPC errors for tool failures): the sandbox
