@@ -911,6 +911,56 @@ def test_bedrock_non_transport_botocore_error_does_not_retry() -> None:
     assert decision.retry is False
 
 
+def test_bedrock_cut_off_stream_classifies_as_transient() -> None:
+    """A stream body cut off on aiobotocore's aiohttp transport is retried."""
+    import aiohttp
+
+    from inspect_ai.model._providers.bedrock import BedrockAPI
+
+    api = BedrockAPI.__new__(BedrockAPI)
+    ex = aiohttp.ClientPayloadError("Response payload is not completed")
+    ex.__cause__ = aiohttp.http_exceptions.TransferEncodingError(
+        message="Not enough data to satisfy transfer length header."
+    )
+    decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is True
+    assert decision.kind == "transient"
+
+
+def test_bedrock_client_payload_non_encoding_cause_does_not_retry() -> None:
+    """A payload error that is not a cut-off body (corrupt compression) fails."""
+    import aiohttp
+
+    from inspect_ai.model._providers.bedrock import BedrockAPI
+
+    api = BedrockAPI.__new__(BedrockAPI)
+    ex = aiohttp.ClientPayloadError("Response payload is not completed")
+    ex.__cause__ = ValueError(
+        "Error -3 while decompressing data: incorrect header check"
+    )
+    decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is False
+
+
+@pytest.mark.parametrize("missing", ["a stop reason", "usage"])
+def test_bedrock_stream_ended_early_classifies_as_transient(missing: str) -> None:
+    from inspect_ai.model._providers.bedrock import (
+        BedrockAPI,
+        BedrockStreamEndedError,
+    )
+
+    api = BedrockAPI.__new__(BedrockAPI)
+    ex = BedrockStreamEndedError(
+        f"Streaming response ended without delivering {missing}."
+    )
+    decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is True
+    assert decision.kind == "transient"
+
+
 # ---------- Google ----------
 
 

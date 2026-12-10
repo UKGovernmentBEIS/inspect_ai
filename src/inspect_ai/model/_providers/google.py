@@ -77,6 +77,7 @@ from inspect_ai._util.content import (
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.http import (
     is_retryable_http_status,
+    is_truncated_aiohttp_payload,
     parse_retry_after_from_exception,
 )
 from inspect_ai._util.http_defaults import default_async_client
@@ -1356,15 +1357,7 @@ class GoogleGenAIAPI(ModelAPI):
             ),
         ):
             return RetryDecision.transient()
-        # A ClientPayloadError means the response body was truncated mid-stream
-        # (connection reset by peer / intermediary), not a request defect. aiohttp
-        # exposes the parser cause as __cause__; PayloadEncodingError covers both
-        # the chunked (TransferEncodingError) and Content-Length (ContentLengthError)
-        # framings of a cut-off stream, while leaving a corrupt-compression
-        # DecompressionError to fall through as non-retryable.
-        if isinstance(ex, aiohttp.ClientPayloadError) and isinstance(
-            ex.__cause__, aiohttp.http_exceptions.PayloadEncodingError
-        ):
+        if is_truncated_aiohttp_payload(ex):
             return RetryDecision.transient()
         return RetryDecision.no()
 

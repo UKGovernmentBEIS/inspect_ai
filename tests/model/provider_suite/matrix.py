@@ -8,8 +8,6 @@ this.
 
 from __future__ import annotations
 
-from aiohttp import ClientPayloadError
-
 from .fixtures import Mode
 from .scenarios import DoesNotApply, Gap, Missing
 
@@ -33,28 +31,6 @@ GAPS: list[Gap] = [
             ("connection_dropped", f"ok.recorded.{mode}"),
         ]
     ],
-    # Inspect does not retry a Bedrock stream that is cut off or that ends
-    # before its stop reason
-    Gap(
-        "bedrock",
-        "connection_dropped",
-        "streamed",
-        "ok.recorded.streamed",
-        "inspect",
-        TRACKING,
-        raises=ClientPayloadError,
-        origin="aiohttp",
-    ),
-    Gap(
-        "bedrock",
-        "empty_stream",
-        "streamed",
-        "ok.recorded.streamed",
-        "inspect",
-        TRACKING,
-        raises=RuntimeError,
-        origin="inspect_ai.model._providers.bedrock",
-    ),
 ]
 
 # These cells wait on an incident or a documented error shape.

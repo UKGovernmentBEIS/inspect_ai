@@ -27,6 +27,7 @@ from inspect_ai._util.content import (
     ContentText,
 )
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
+from inspect_ai._util.http import is_truncated_aiohttp_payload
 from inspect_ai._util.images import inline_media_data
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.version import verify_required_version
@@ -572,7 +573,11 @@ class BedrockAPI(ModelAPI):
                 return RetryDecision.rate_limit()
             if error_code in self._BEDROCK_TRANSIENT_CODES:
                 return RetryDecision.transient()
-        elif isinstance(ex, BOTOCORE_TRANSPORT_ERRORS):
+        elif isinstance(ex, (*BOTOCORE_TRANSPORT_ERRORS, BedrockStreamEndedError)):
+            return RetryDecision.transient()
+        elif is_truncated_aiohttp_payload(ex):
+            # a stream cut off part-way through its body on aiobotocore's
+            # aiohttp transport, which botocore does not wrap or retry
             return RetryDecision.transient()
         return RetryDecision.no()
 
@@ -1161,6 +1166,15 @@ class BedrockAPI(ModelAPI):
         return fields
 
 
+class BedrockStreamEndedError(RuntimeError):
+    """A ConverseStream response ended before its stop reason or usage.
+
+    A well-formed stream ends with `messageStop` and then a `metadata` event.
+    One that ends without them was cut short by the server or the
+    connection, so `BedrockAPI.should_retry` retries it as transient.
+    """
+
+
 class _StreamProgress:
     """What a stream delivered before it ended or failed.
 
@@ -1328,12 +1342,16 @@ async def converse_response_from_stream(
             )
 
     if stop_reason is None:
-        raise RuntimeError("Streaming response ended without delivering a stop reason.")
+        raise BedrockStreamEndedError(
+            "Streaming response ended without delivering a stop reason."
+        )
     usage = progress.usage
     if usage is None:
         # the metadata event trails messageStop on every well-formed stream;
         # fabricating zero usage here would silently under-count tokens
-        raise RuntimeError("Streaming response ended without delivering usage.")
+        raise BedrockStreamEndedError(
+            "Streaming response ended without delivering usage."
+        )
 
     content: list[ConverseMessageContent] = []
     for index in sorted(blocks):

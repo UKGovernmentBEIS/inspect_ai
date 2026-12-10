@@ -25,6 +25,7 @@ from inspect_ai.model import (
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._providers.bedrock import (
     BedrockAPI,
+    BedrockStreamEndedError,
     ConverseResponse,
     bedrock_error_code,
     converse_response_from_stream,
@@ -413,7 +414,9 @@ def test_bedrock_error_code_normalises_case() -> None:
 
 async def test_bedrock_stream_without_stop_reason_raises() -> None:
     events: list[dict[str, Any]] = [{"messageStart": {"role": "assistant"}}]
-    with pytest.raises(RuntimeError, match="without delivering a stop reason"):
+    with pytest.raises(
+        BedrockStreamEndedError, match="without delivering a stop reason"
+    ):
         await converse_response_from_stream(_events(events))
 
 
@@ -427,7 +430,7 @@ async def test_bedrock_stream_without_usage_raises() -> None:
         {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}},
         {"messageStop": {"stopReason": "end_turn"}},
     ]
-    with pytest.raises(RuntimeError, match="without delivering usage"):
+    with pytest.raises(BedrockStreamEndedError, match="without delivering usage"):
         await converse_response_from_stream(_events(events))
 
 
