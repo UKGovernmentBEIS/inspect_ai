@@ -10,9 +10,11 @@ from dataclasses import replace
 import pytest
 from test_helpers.utils import skip_if_trio
 
-from .fixtures import load_fixtures
+from .adapters import ADAPTERS
+from .fixtures import WIRES, load_fixtures
 from .matrix import DOES_NOT_APPLY, GAPS, MISSING
-from .runner import run
+from .player import Delivery
+from .runner import baseline, generate, outcome, prepare, recorded_retries, run
 from .scenarios import SuiteTest, check_matrix, plan
 
 FIXTURES = load_fixtures()
@@ -55,3 +57,44 @@ async def test_scenario(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> Non
 def test_matrix_is_complete() -> None:
     problems = check_matrix(CELLS, FIXTURES, GAPS, MISSING, DOES_NOT_APPLY)
     assert not problems, "\n".join(problems)
+
+
+@skip_if_trio
+async def test_bedrock_stream_without_usage_is_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Bedrock stream that ends after `messageStop`, before `metadata`, is retried.
+
+    No scenario row ends a stream cleanly before its last event, so this
+    serves the recorded `ok` stream without its trailing `metadata` event,
+    then the whole `ok`, with botocore's retries off.
+    """
+    adapter = ADAPTERS["bedrock"]
+    ok = next(
+        f
+        for f in FIXTURES
+        if f.wire == adapter.wire and f.case == "ok" and f.mode == "streamed"
+    )
+    events = ok.response.events
+    assert events is not None and events[-1].event == "metadata"
+    assert events[-2].event == "messageStop"
+    without_usage = ok.model_copy(
+        update={
+            "name": f"{ok.name}.without_metadata",
+            "response": ok.response.model_copy(update={"events": events[:-1]}),
+        }
+    )
+    assert WIRES[adapter.wire].usage(without_usage) is None
+
+    prepare(adapter, monkeypatch)
+    expected = await baseline(adapter, "streamed", ok)
+    with recorded_retries(monkeypatch) as retries:
+        outputs, player = await generate(
+            adapter,
+            "streamed",
+            [Delivery(without_usage), Delivery(ok)],
+            "inspect",
+        )
+    assert outcome(outputs[0]) == expected
+    assert retries == ["transient"]
+    assert player.requests == 2
