@@ -411,12 +411,10 @@ known work, as for the sandbox bridge: the session yields inside
 the generations the handlers make, and sandbox commands their callbacks
 run (a request or response filter, an approver, a sentinel monitor), are
 known work, as in the sandbox bridge, whose service task starts before
-the block body enters `untracked_sandbox_execs()`. A transport's handler
-tasks start inside the block and inherit its untracked flag, so each
-handler runs its processing with the flag the session's own context had
-at entry. Mechanism: the flag is a context variable
-(`_untracked_sandbox_execs` in `ai/_util/working.py`); a handler sets it
-back to the entry value for the call.
+the block body enters `untracked_sandbox_execs()`. This holds although a
+transport's handler tasks start inside the block: a handler's processing
+is accounted as it would be in the session's entry context, using the
+existing working-time helpers in `ai/_util/working.py`.
 
 ### Cancellation
 
@@ -528,7 +526,9 @@ entry state, as for any other code that task runs.
 The diagram shows the same view with the session: a session served by a
 custom transport, beside an unchanged `sandbox_agent_bridge()`. Each
 block has its own bridge state, failure monitor and exit; both call the
-same existing functions, which the session imports rather than copies.
+same existing code, which the session imports rather than copies, each
+with its own state, so a requested failure reaches the monitor of the
+block whose state recorded it.
 Handlers run in the transport's tasks; the transport owns those tasks and
 they end before the session closes.
 
@@ -537,6 +537,7 @@ flowchart TB
     subgraph s1["agent_bridge_session() block"]
         BODY1["agent's task: the block body<br/>under untracked_sandbox_execs()"]
         HANDLERS["handlers: chat_completions, responses,<br/>anthropic_messages, google_generate_content<br/>misuse checks, returns AgentBridgeResponse"]
+        STATE1["this session's bridge state"]
         MONF1["_monitor_failure task<br/>(session task group)"]
         EXIT1["session exit: termination, then<br/>_error_after_unwind"]
         subgraph custom["custom transport, opened inside the block"]
@@ -545,14 +546,14 @@ flowchart TB
         end
     end
     subgraph shared["existing functions, shared"]
-        FWD["_forward_provider_errors(generate_*)"]
-        STATE["bridge state<br/>routing, header and media rules, translation,<br/>filters, approval, limits, recording"]
+        FWD["_forward_provider_errors(generate_*)<br/>and the bridge's processing code: routing, header<br/>and media rules, translation, filters, approval,<br/>limits, recording"]
     end
     subgraph s2["sandbox_agent_bridge() block, unchanged"]
         BODY2["agent's task: the block body<br/>under untracked_sandbox_execs()"]
         SSVC["sandbox_service dispatcher task<br/>and per-request tasks"]
         SMON["proxy injection, _monitor_proxy,<br/>identity-scope wait"]
         STOOLS["bridged tools: list_tools, call_tool"]
+        STATE2["this bridge's state"]
         MONF2["_monitor_failure task"]
         EXIT2["block exit: _error_after_unwind,<br/>termination wins"]
     end
@@ -562,16 +563,18 @@ flowchart TB
     BODY1 -->|"opens"| RECV
     RECV --> TTG
     TTG -->|"await handler"| HANDLERS
-    HANDLERS --> FWD
-    FWD --> STATE
-    HANDLERS -.->|"requested failure, termination"| MONF1
+    HANDLERS -->|"calls, with its state"| FWD
+    FWD -.->|"requested failure"| STATE1
+    STATE1 -.-> MONF1
+    HANDLERS -.->|"termination"| MONF1
     MONF1 -.->|"cancel the block"| BODY1
     BODY1 -.->|"unwinds into"| EXIT1
     SPROXY --> SSVC
-    SSVC --> FWD
+    SSVC -->|"calls, with its state"| FWD
     SSVC --> STOOLS
     SSVC -.->|"termination, raised after the Terminating reply"| BODY2
-    FWD -.->|"requested failure"| MONF2
+    FWD -.->|"requested failure"| STATE2
+    STATE2 -.-> MONF2
     MONF2 -.->|"cancel the block"| BODY2
     SMON -.->|"proxy exits with a failure, or (inside an identity scope) before listening"| BODY2
     BODY2 -.->|"unwinds into"| EXIT2
@@ -780,7 +783,10 @@ live-provider cases (without `--runapi` those are skipped even with
 `--runslow`). These include the existing sandbox bridge Docker tests
 (`test_bridge_tool_grants.py`, `test_bridge_provider_errors.py`,
 `test_bridge_refusals.py`, `test_bridge_headers.py`,
-`test_bridge_peer_check.py`, and others), which CI does not run.
+`test_bridge_peer_check.py`, and others), which CI does not run. The
+session's own tests and the affected bridge tests run a second time with
+`--runtrio` as well, as the repository's slow-tests guidance asks for
+async plumbing; the Trio run has the same Docker and key prerequisites.
 
 The CI `log` slow-test area runs a `sandbox_agent_bridge()` in Docker on
 changes under `src/inspect_ai/agent/_bridge/sandbox/`. If the
