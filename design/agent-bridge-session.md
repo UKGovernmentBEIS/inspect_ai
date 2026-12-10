@@ -467,6 +467,11 @@ rules hold for every transport:
   `_error_after_unwind`) applies to requested failures and kept limits
   only. Mechanism: the session's exit checks for a recorded termination
   before anything else, on the cancellation path too; no timer.
+- **A termination from the block wins too.** A termination that no
+  handler recorded but that escapes from the block (raised by native tool
+  approval or a sentinel in the agent's own code, say), bare or inside an
+  exception group, also wins over requested failures and kept limits, as
+  `sandbox_agent_bridge()` finds an escaping termination first today.
 - **Callers preserve the error.** The session ends the sample the way an
   agent does today: the error escapes as an ordinary exception and the
   sample runner handles it when it arrives (`TerminateSampleError` in
