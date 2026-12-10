@@ -4,7 +4,7 @@ import functools
 import json
 import zipfile
 import zlib
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple
 
 import anyio
@@ -483,28 +483,22 @@ async def copy_sample_member(
     parsed whole.
     """
     copy = _SampleCopy(zf, name, member)
-    chunks: AsyncGenerator[bytes, None] | None = None
     try:
         # the context closes the member's input, which a loop left early does not
         async with await member.reader.open_member_raw(member.entry) as raw:
-            chunks = raw.__aiter__()
-            async for chunk in chunks:
+            async for chunk in raw:
                 await run_owned(functools.partial(copy.write, chunk))
         parsed = await run_owned(copy.finish)
     finally:
         with anyio.CancelScope(shield=True):
-            try:
-                if chunks is not None:
-                    await chunks.aclose()
-            finally:
-                if not copy.closed:
-                    # the close writes to the zip, so it runs in a
-                    # worker; closing again here is a no-op unless the worker
-                    # never ran (a native cancellation)
-                    try:
-                        await run_owned(copy.close)
-                    finally:
-                        copy.close()
+            if not copy.closed:
+                # the close writes to the zip, so it runs in a
+                # worker; closing again here is a no-op unless the worker
+                # never ran (a native cancellation)
+                try:
+                    await run_owned(copy.close)
+                finally:
+                    copy.close()
     if parsed is None:
         data = await member.reader.read_member_fully(member.entry)
         parsed = await run_owned(functools.partial(_parse_whole, data))

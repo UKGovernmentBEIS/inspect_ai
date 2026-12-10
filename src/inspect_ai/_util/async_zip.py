@@ -430,9 +430,10 @@ class _ZipMemberBytes:
         error: Exception | None = None
         for stream in list(self._active_streams):
             # Shielded: a close that yields to a cancelled scope would be
-            # abandoned mid-flight, and these streams cannot be closed twice
-            # (aclose() marks itself done before awaiting), so a skipped
-            # close is a permanent leak. Untrack only once the close lands.
+            # abandoned mid-flight, and a decompressing stream cannot be
+            # closed twice (its aclose() marks itself done before awaiting),
+            # so its file would be left to the finalizer. Untrack only once
+            # the close lands.
             with anyio.CancelScope(shield=True):
                 try:
                     await stream.aclose()
@@ -530,6 +531,8 @@ class AsyncZipReader:
         Content-Encoding: deflate).
 
         Returns a "cold" iterable - the stream is not opened until iteration.
+        Must be used as an async context manager, as for open_member(): an
+        iteration abandoned before exhaustion is closed at context exit.
 
         Args:
             member: Name or ZipEntry of the member file within the archive

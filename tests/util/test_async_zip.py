@@ -860,7 +860,8 @@ async def test_reader_reuses_a_given_central_directory(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="counts open file descriptors")
-@skip_if_trio  # ijson.parse_async is asyncio-only
+# ijson's C backend is asyncio-only (the log reader uses the Python one under trio)
+@skip_if_trio
 @pytest.mark.parametrize(
     "compression",
     [zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED],
