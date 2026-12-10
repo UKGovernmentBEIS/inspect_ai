@@ -2548,9 +2548,8 @@ class Model:
                 self, output.usage, role=self.role, output=output, turn=True
             )
             if output.usage:
+                # send telemetry to hooks
                 assert isinstance(event, ModelEvent)
-                # retries must come from `event`: this frame is outside
-                # track_active_model_event, so the contextvar is unset here
                 await emit_model_usage(
                     model_name=str(self),
                     usage=output.usage,
