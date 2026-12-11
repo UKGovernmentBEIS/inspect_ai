@@ -159,7 +159,9 @@ jobs:
           path: npm-package/
 
       # The build job chose the name and version; publish only the release
-      # being run (or, for a prerelease, a beta version).
+      # being run (or, for a prerelease, a beta version). npm reads the
+      # manifest from package/package.json, so the tarball must hold exactly
+      # one, and every member must sit under package/.
       - name: Check the package
         id: package
         env:
@@ -171,7 +173,23 @@ jobs:
           # Absolute: npm reads a bare `dir/file.tgz` as a GitHub shorthand.
           TARBALLS=("$PWD"/npm-package/*.tgz)
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
+          # GNU tar lists one member per line (it escapes newlines in names);
+          # --absolute-names lists leading slashes and `..` as stored.
+          MEMBERS=$(tar -tz --absolute-names -f "${TARBALLS[0]}")
+          while IFS= read -r MEMBER; do
+            [[ "$MEMBER" != /* ]] || fail "Package member '$MEMBER' has an absolute path"
+            [[ ! "$MEMBER" =~ (^|/)\.\.(/|$) ]] || fail "Package member '$MEMBER' has a '..' path component"
+            [[ "$MEMBER" == package/* ]] || fail "Package member '$MEMBER' is not under package/"
+            [[ ! "$MEMBER" =~ (^|/)package\.json$ || "$MEMBER" == package/package.json ]] ||
+              fail "Package member '$MEMBER' is a second package.json"
+          done <<< "$MEMBERS"
+          DUPLICATES=$(sort <<< "$MEMBERS" | uniq -d)
+          [ -z "$DUPLICATES" ] || fail "Package members appear more than once: $DUPLICATES"
+          grep -qx package/package.json <<< "$MEMBERS" || fail "Package has no package/package.json"
           MANIFEST=$(tar -xOzf "${TARBALLS[0]}" package/package.json)
+          # The publish step sets the registry and dist-tag itself.
+          [ "$(jq 'has("publishConfig")' <<< "$MANIFEST")" = false ] ||
+            fail "Package manifest has a publishConfig"
           NAME=$(jq -r .name <<< "$MANIFEST")
           VERSION=$(jq -r .version <<< "$MANIFEST")
           [ "$NAME" = "@meridianlabs/log-viewer" ] || fail "Unexpected package name '$NAME'"
@@ -201,8 +219,10 @@ jobs:
             echo "published=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # The registry and dist-tag are set here, never taken from the manifest.
       - name: Publish to NPM
         if: ${{ steps.npm-version.outputs.published != 'true' }}
         env:
           TARBALL: ${{ steps.package.outputs.tarball }}
-        run: npm publish "$TARBALL" --ignore-scripts --access public ${{ inputs.prerelease && '--tag beta' || '' }}
+          DIST_TAG: ${{ inputs.prerelease && 'beta' || 'latest' }}
+        run: npm publish "$TARBALL" --ignore-scripts --access public --tag "$DIST_TAG" --registry https://registry.npmjs.org/

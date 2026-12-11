@@ -11,6 +11,7 @@ They also check the build/publish split: only the publish job holds the
 publishing id-token, and it runs nothing from the repository.
 """
 
+import io
 import json
 import os
 import pathlib
@@ -178,17 +179,26 @@ def run_package_check(
     prerelease: str = "",
     name: str = "@meridianlabs/log-viewer",
     tarballs: int = 1,
+    manifest: dict[str, Any] | None = None,
+    members: tuple[str, ...] = (),
+    with_manifest: bool = True,
 ) -> PackageCheck:
-    """Run the publish job's "Check the package" script on packed tarballs."""
-    package = tmp_path / "package"
-    package.mkdir()
-    (package / "package.json").write_text(
-        json.dumps({"name": name, "version": version})
-    )
+    """Run the publish job's "Check the package" script on packed tarballs.
+
+    ``manifest`` adds fields to ``package/package.json``; ``members`` adds
+    archive members with those exact names.
+    """
+    contents = [(member, b"{}") for member in members]
+    if with_manifest:
+        fields = {"name": name, "version": version, **(manifest or {})}
+        contents.insert(0, ("package/package.json", json.dumps(fields).encode()))
     (tmp_path / "npm-package").mkdir()
     for i in range(tarballs):
         with tarfile.open(tmp_path / "npm-package" / f"pkg{i}.tgz", "w:gz") as tar:
-            tar.add(package, arcname="package")
+            for member, data in contents:
+                info = tarfile.TarInfo(member)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
     output = tmp_path / "github_output"
     output.touch()
 
@@ -258,3 +268,81 @@ def test_package_check_rejects_anything_but_one_log_viewer_tarball(
     assert check.returncode != 0
     assert f"::error::{error}" in check.stdout
     assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.parametrize(
+    "members,error",
+    [
+        (("package.json",), "Package member 'package.json' is not under package/"),
+        (
+            ("package/lib/package.json",),
+            "Package member 'package/lib/package.json' is a second package.json",
+        ),
+        (
+            ("package/package.json",),
+            "Package members appear more than once: package/package.json",
+        ),
+        (("other/index.js",), "Package member 'other/index.js' is not under package/"),
+        (("/package/x.js",), "Package member '/package/x.js' has an absolute path"),
+        (
+            ("package/../x.js",),
+            "Package member 'package/../x.js' has a '..' path component",
+        ),
+    ],
+)
+def test_package_check_refuses_members_npm_would_not_pack(
+    tmp_path: pathlib.Path, members: tuple[str, ...], error: str
+) -> None:
+    check = run_package_check(tmp_path, "0.3.285", "0.3.285", members=members)
+    assert check.returncode != 0
+    assert f"::error::{error}" in check.stdout
+    assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+def test_package_check_requires_the_manifest(tmp_path: pathlib.Path) -> None:
+    check = run_package_check(
+        tmp_path,
+        "0.3.285",
+        "0.3.285",
+        members=("package/index.js",),
+        with_manifest=False,
+    )
+    assert check.returncode != 0
+    assert "::error::Package has no package/package.json" in check.stdout
+    assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.parametrize(
+    "publish_config",
+    [
+        {"registry": "https://registry.example.com/"},
+        {"tag": "next"},
+        {"access": "public"},
+    ],
+)
+def test_package_check_refuses_a_publish_config(
+    tmp_path: pathlib.Path, publish_config: dict[str, str]
+) -> None:
+    # No manifest in the repository sets publishConfig; the publish step
+    # chooses the registry and dist-tag.
+    check = run_package_check(
+        tmp_path, "0.3.285", "0.3.285", manifest={"publishConfig": publish_config}
+    )
+    assert check.returncode != 0
+    assert "::error::Package manifest has a publishConfig" in check.stdout
+    assert check.outputs == {}
+
+
+def test_publish_sets_the_dist_tag_and_registry() -> None:
+    publish = next(s for s in job_steps("publish") if s.get("name") == "Publish to NPM")
+    command = shlex.split(publish["run"])
+    assert command[command.index("--tag") + 1] == "$DIST_TAG"
+    assert command[command.index("--registry") + 1] == "https://registry.npmjs.org/"
+    # latest for a normal release (inputs.prerelease unset or false), beta
+    # for a prerelease.
+    assert (
+        publish["env"]["DIST_TAG"] == "${{ inputs.prerelease && 'beta' || 'latest' }}"
+    )
