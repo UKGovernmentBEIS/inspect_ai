@@ -851,17 +851,13 @@ async def messages_from_openai(
                 content.insert(0, reasoning)
 
             # return message
-            if "tool_calls" in message:
-                tool_calls: list[ToolCall] = []
-                for call in message["tool_calls"]:
-                    # TODO: For now, we don't yet support "custom" tool calls
-                    if call["type"] != "function":
-                        continue
-                    tool_calls.append(tool_call_from_openai(call))
-                    tool_names[call["id"]] = call["function"]["name"]
-
-            else:
-                tool_calls = []
+            tool_calls: list[ToolCall] = []
+            for call in message.get("tool_calls") or []:
+                # TODO: For now, we don't yet support "custom" tool calls
+                if call["type"] != "function":
+                    continue
+                tool_calls.append(tool_call_from_openai(call))
+                tool_names[call["id"]] = call["function"]["name"]
 
             chat_messages.append(
                 ChatMessageAssistant(
@@ -913,14 +909,14 @@ def openai_assistant_message_reducer(
         len(messages) >= 2
         # new message is an assistant message w/ content and no tool calls
         and message["role"] == "assistant"
-        and "tool_calls" not in message
-        and "content" in message
+        and not message.get("tool_calls")
+        and message.get("content") is not None
         # last existing message is a tool result
         and messages[-1]["role"] == "tool"
         # second to last existing message is an assistant message w/ tool
         # calls and no content
         and messages[-2]["role"] == "assistant"
-        and "tool_calls" in messages[-2]
+        and bool(messages[-2].get("tool_calls"))
         and messages[-2].get("content", None) is None
     ):
         # move content from new assistant message (which is not appended)
