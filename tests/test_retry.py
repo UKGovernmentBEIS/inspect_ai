@@ -47,6 +47,7 @@ from inspect_ai.scorer import (
     stderr,
 )
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
+from inspect_ai.tool import MCPServerConfigHTTP
 from inspect_ai.util import (
     ExecResult,
     SandboxEnvironment,
@@ -1765,3 +1766,67 @@ def test_eval_retry_model_cost_config(tmp_path: Path) -> None:
         [log.location, "--model-cost-config", str(pricing_file), "--display", "none"],
     )
     assert res.exit_code == 0, f"CLI retry failed: {res.output}\n{res.exception}"
+
+
+def _mcp_server(credentials: str) -> MCPServerConfigHTTP:
+    return MCPServerConfigHTTP(
+        name="vault",
+        type="http",
+        url="https://mcp-test.invalid/mcp?api_key=secret"
+        if credentials == "url"
+        else "https://mcp-test.invalid/mcp",
+        headers={"Authorization": "Bearer secret"} if credentials == "header" else None,
+    )
+
+
+@solver
+def _uses_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if os.environ.get("MCP_OUTAGE"):
+            raise RuntimeError("outage")
+        return state
+
+    return solve
+
+
+@task
+def _task_with_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Task:
+    return Task(dataset=[Sample(input="Hello")], solver=_uses_mcp_servers(servers))
+
+
+@task
+def _task_without_solver() -> Task:
+    return Task(dataset=[Sample(input="Hello")])
+
+
+@pytest.mark.parametrize("passed_to", ["task", "solver"])
+@pytest.mark.parametrize("credentials", ["header", "url", "none"])
+def test_eval_retry_refuses_redacted_mcp_server_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, passed_to: str, credentials: str
+) -> None:
+    monkeypatch.setenv("MCP_OUTAGE", "1")
+    servers = [_mcp_server(credentials)]
+    log = eval(
+        _task_with_mcp_servers(servers)
+        if passed_to == "task"
+        else _task_without_solver(),
+        solver=None if passed_to == "task" else _uses_mcp_servers(servers),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.status == "error"
+    monkeypatch.delenv("MCP_OUTAGE")
+
+    if credentials != "none":
+        # the log does not record the server's credentials, so the task or
+        # solver rebuilt from it would send the redaction marker to the server
+        with pytest.raises(PrerequisiteError) as ex:
+            eval_retry(log.location, log_dir=str(tmp_path))
+        message = str(ex.value.message)
+        assert "MCP servers are redacted (vault)" in message
+        assert "secret" not in message
+        # it is refused before a log is started or a sample runs
+        assert len(list_eval_logs(str(tmp_path))) == 1
+    else:
+        # a server without credentials is replayed as it was
+        assert eval_retry(log.location, log_dir=str(tmp_path))[0].status == "success"

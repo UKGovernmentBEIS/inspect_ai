@@ -547,6 +547,20 @@ def create_registry_object(
     anywhere in `args` raises `DisallowedRegistryArg` instead of being
     constructed, before the factory for `name` is called.
     """
+    from inspect_ai._util.error import PrerequisiteError
+    from inspect_ai.tool._mcp._config import redacted_mcp_server_names
+
+    # an MCP server config restored from a log has its credentials redacted:
+    # the object would send the marker to the server, so it is not created
+    if redacted_servers := redacted_mcp_server_names(args):
+        names = ", ".join(dict.fromkeys(redacted_servers))
+        raise PrerequisiteError(
+            f"{type.replace('_', ' ').capitalize()} '{name}' can't be created from "
+            f"these arguments: the credentials of their MCP servers are redacted "
+            f"({names}). Eval logs don't record credentials, so pass it the "
+            f"servers with their credentials instead of restoring it from a log."
+        )
+
     obj = registry_lookup(type, name)
 
     if isclass(obj) or callable(obj):
@@ -761,6 +775,12 @@ def registry_value(o: object) -> Any:
         generate_config_for_log,
     )
     from inspect_ai.model._model import Model
+    from inspect_ai.tool._mcp._config import (
+        MCPServerConfigHTTP,
+        is_mcp_server_config_http_dict,
+        mcp_server_config_dict_for_log,
+        mcp_server_config_for_log,
+    )
 
     # treat tuple as list
     if isinstance(o, tuple):
@@ -769,6 +789,9 @@ def registry_value(o: object) -> Any:
     # recurse through collection types
     if isinstance(o, list):
         return [registry_value(x) for x in o]
+    elif is_mcp_server_config_http_dict(o):
+        # a config given in the form a log records it
+        return mcp_server_config_dict_for_log(cast(dict[str, Any], o))
     elif isinstance(o, dict):
         return {k: registry_value(v) for k, v in o.items()}
     elif has_registry_params(o):
@@ -788,6 +811,8 @@ def registry_value(o: object) -> Any:
         )
     elif isinstance(o, GenerateConfig):
         return generate_config_for_log(o)
+    elif type(o) is MCPServerConfigHTTP:
+        return mcp_server_config_for_log(o)
     else:
         return o
 
@@ -894,6 +919,12 @@ def redact_model_dicts(value: Any) -> Any:
         generate_config_for_log,
     )
     from inspect_ai.model._model_config import base_url_for_log, model_args_for_log
+    from inspect_ai.tool._mcp._config import (
+        MCPServerConfigHTTP,
+        is_mcp_server_config_http_dict,
+        mcp_server_config_dict_for_log,
+        mcp_server_config_for_log,
+    )
 
     if is_model_dict(value):
         # a dict with a model dict's keys can hold anything, so check each value
@@ -910,12 +941,17 @@ def redact_model_dicts(value: Any) -> Any:
                 model_dict["model_args"], as_plain=_param_as_plain
             )
         return model_dict
+    elif is_mcp_server_config_http_dict(value):
+        # as recorded before MCP server credentials were redacted
+        return mcp_server_config_dict_for_log(value)
     elif isinstance(value, dict):
         return {k: redact_model_dicts(v) for k, v in value.items()}
     elif isinstance(value, (list, tuple)):
         return [redact_model_dicts(v) for v in value]
     elif isinstance(value, GenerateConfig):
         return generate_config_for_log(value)
+    elif type(value) is MCPServerConfigHTTP:
+        return mcp_server_config_for_log(value)
     else:
         return value
 

@@ -9,9 +9,16 @@ from pydantic import BaseModel
 from test_helpers.utils import written_text
 
 from inspect_ai import Task, eval, eval_set
+from inspect_ai._eval.eval_set_manifest import task_args_hash
+from inspect_ai._eval.score import resolve_scorers
 from inspect_ai._util.constants import HTTP
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.registry import registry_value
+from inspect_ai._util.registry import (
+    create_registry_object,
+    redact_model_dicts,
+    registry_value,
+)
+from inspect_ai.agent import Agent, AgentState, agent
 from inspect_ai.agent._bridge.util import _same_request_config
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.event._model import ModelEvent
@@ -29,8 +36,23 @@ from inspect_ai.model._model_config import (
     model_to_model_config,
 )
 from inspect_ai.model._providers.util.hooks import HttpxHooks
-from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
+from inspect_ai.scorer import (
+    Metric,
+    SampleScore,
+    Score,
+    Scorer,
+    Target,
+    accuracy,
+    metric,
+    scorer,
+)
 from inspect_ai.solver import Generate, Solver, SolverSpec, TaskState, generate, solver
+from inspect_ai.tool import MCPServerConfigHTTP
+from inspect_ai.tool._mcp._config import (
+    is_mcp_server_config_http_dict,
+    mcp_server_config_for_log,
+    redacted_mcp_server_names,
+)
 from inspect_ai.tool._tool_info import REDACTED
 
 
@@ -538,3 +560,290 @@ def test_dataset_location_given_as_a_path_is_recorded(tmp_path: Path) -> None:
     )[0]
     assert log.status == "success"
     assert log.eval.dataset.location == "data/d.jsonl"
+
+
+_MCP_SECRET = "MCP-SECRET"
+
+
+def _mcp_servers() -> list[MCPServerConfigHTTP]:
+    return [
+        MCPServerConfigHTTP(
+            name="with_header",
+            type="http",
+            url="https://mcp.example.com/mcp",
+            headers={"Authorization": f"Bearer {_MCP_SECRET}", "X-Team": "evals"},
+        ),
+        MCPServerConfigHTTP(
+            name="with_query",
+            type="http",
+            url=f"https://mcp.example.com/mcp?api_key={_MCP_SECRET}&region=eu",
+        ),
+    ]
+
+
+_mcp_servers_seen: list[MCPServerConfigHTTP] = []
+
+
+@solver
+def _with_mcp_servers(mcp_servers: list[MCPServerConfigHTTP]) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        _mcp_servers_seen.extend(mcp_servers)
+        return state
+
+    return solve
+
+
+@agent
+def _agent_with_mcp_servers(mcp_servers: list[MCPServerConfigHTTP]) -> Agent:
+    async def execute(state: AgentState) -> AgentState:
+        _mcp_servers_seen.extend(mcp_servers)
+        return state
+
+    return execute
+
+
+@pytest.mark.parametrize("as_agent", [False, True])
+def test_mcp_server_credentials_are_not_written_to_logs(
+    tmp_path: Path, as_agent: bool
+) -> None:
+    _mcp_servers_seen.clear()
+    solver_ = (
+        _agent_with_mcp_servers(mcp_servers=_mcp_servers())
+        if as_agent
+        else _with_mcp_servers(mcp_servers=_mcp_servers())
+    )
+    log = eval(
+        Task(dataset=[Sample(input="Hello", target="Hello")], solver=solver_),
+        log_dir=str(tmp_path),
+        model="mockllm/model",
+    )[0]
+    assert log.status == "success"
+    # the solver still gets the real credentials
+    assert _mcp_servers_seen == _mcp_servers()
+    assert _MCP_SECRET not in written_text(tmp_path)
+    step = read_eval_log(log.location).plan.steps[0]
+    for params in (step.params, step.params_passed):
+        with_header, with_query = params["mcp_servers"]
+        assert with_header["headers"] == {"Authorization": REDACTED, "X-Team": REDACTED}
+        assert with_header["url"] == "https://mcp.example.com/mcp"
+        assert with_query["headers"] is None
+        assert with_query["url"] == (
+            f"https://mcp.example.com/mcp?api_key={REDACTED}&region=eu"
+        )
+
+
+def test_mcp_server_config_in_solver_spec_is_not_written_to_logs(
+    tmp_path: Path,
+) -> None:
+    args = {"mcp_servers": _mcp_servers()}
+    log = eval(
+        Task(dataset=[Sample(input="Hello", target="Hello")]),
+        solver=SolverSpec("_with_mcp_servers", args=args, args_passed=args),
+        log_dir=str(tmp_path),
+        model="mockllm/model",
+    )[0]
+    assert log.status == "success"
+    assert _MCP_SECRET not in written_text(tmp_path)
+    recorded = read_eval_log(log.location).eval.solver_args
+    assert recorded is not None
+    assert recorded["mcp_servers"][0]["headers"]["Authorization"] == REDACTED
+
+
+def test_mcp_server_config_recorded_as_a_dict_is_not_written_to_logs(
+    tmp_path: Path,
+) -> None:
+    # a config given in the form a log records it, e.g. from another log
+    args = {"mcp_servers": [server.model_dump() for server in _mcp_servers()]}
+    log = eval(
+        Task(dataset=[Sample(input="Hello", target="Hello")]),
+        solver=SolverSpec("_with_mcp_servers", args=args, args_passed=args),
+        log_dir=str(tmp_path),
+        model="mockllm/model",
+    )[0]
+    assert log.status == "success"
+    assert _MCP_SECRET not in written_text(tmp_path)
+
+
+def test_mcp_server_config_from_an_older_log_is_identified_as_one_written_now() -> None:
+    # a log written before MCP server credentials were redacted recorded them
+    # as given: its task args hash, and its config reads, as one recorded now
+    older = [server.model_dump() for server in _mcp_servers()]
+    now = [mcp_server_config_for_log(server).model_dump() for server in _mcp_servers()]
+    assert redact_model_dicts(older) == now
+    assert task_args_hash({"servers": older}) == task_args_hash({"servers": now})
+    # redacting twice gives the same result
+    assert redact_model_dicts(now) == now
+    # a dict that is not an MCP server config is left as it is
+    other = {"type": "http", "url": f"https://x.example/?token={_MCP_SECRET}"}
+    assert redact_model_dicts(other) == other
+
+
+def test_mcp_server_header_values_are_all_redacted() -> None:
+    # every header value is recorded as the marker, so configs that differ only
+    # in a header value are recorded, and identified, as the same config
+    blue, red = (
+        MCPServerConfigHTTP(
+            name="s", type="http", url="https://mcp.example.com", headers={"X-Team": t}
+        )
+        for t in ("blue", "red")
+    )
+    assert mcp_server_config_for_log(blue) == mcp_server_config_for_log(red)
+    assert task_args_hash({"s": blue}) == task_args_hash({"s": red})
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # an HTTP request description, not an MCP server config (no `tools`)
+        {
+            "type": "http",
+            "name": "weather",
+            "url": "https://example.invalid/weather",
+            "headers": {"Accept": "application/json"},
+        },
+        # extra keys
+        {
+            "type": "http",
+            "name": "s",
+            "tools": "all",
+            "url": "https://example.invalid/",
+            "headers": {"Accept": "application/json"},
+            "timeout": 30,
+        },
+        # values of other types
+        {
+            "type": "http",
+            "name": "s",
+            "tools": {"x": 1},
+            "url": "https://example.invalid/",
+            "headers": None,
+        },
+        {
+            "type": "http",
+            "name": "s",
+            "tools": "all",
+            "url": "https://example.invalid/",
+            "headers": {"Retries": 3},
+        },
+    ],
+)
+def test_dict_that_is_not_an_mcp_server_config_is_recorded_as_given(
+    value: dict[str, Any],
+) -> None:
+    assert not is_mcp_server_config_http_dict(value)
+    assert registry_value({"arg": value}) == {"arg": value}
+    assert redact_model_dicts(value) == value
+    assert redacted_mcp_server_names(value) == []
+
+
+class _TimedServer(MCPServerConfigHTTP):
+    timeout: int = 30
+
+
+def test_mcp_server_config_subclass_is_recorded_as_given() -> None:
+    # only the config class itself is redacted: a subclass has fields a log
+    # can't tell apart from another dict's, so it is recorded (and retried) as
+    # it always was
+    server = _TimedServer(
+        name="s",
+        type="http",
+        url="https://mcp.example.com",
+        headers={"Authorization": f"Bearer {_MCP_SECRET}"},
+    )
+    assert registry_value(server) is server
+    assert redact_model_dicts(server) is server
+    assert redacted_mcp_server_names(server.model_dump()) == []
+
+
+@scorer(metrics=[accuracy()])
+def _scored_with_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=1)
+
+    return score
+
+
+@pytest.mark.parametrize("credential", ["header", "url", "none"])
+def test_scorers_with_redacted_mcp_servers_are_not_rebuilt_from_a_log(
+    tmp_path: Path, credential: str
+) -> None:
+    server = MCPServerConfigHTTP(
+        name="vault",
+        type="http",
+        url=f"https://mcp.example.com/mcp?api_key={_MCP_SECRET}"
+        if credential == "url"
+        else "https://mcp.example.com/mcp",
+        headers={"Authorization": f"Bearer {_MCP_SECRET}"}
+        if credential == "header"
+        else None,
+    )
+    log = eval(
+        Task(
+            dataset=[Sample(input="Hello", target="Hello")],
+            scorer=_scored_with_mcp_servers([server]),
+        ),
+        log_dir=str(tmp_path),
+        model="mockllm/model",
+    )[0]
+    assert log.status == "success"
+    assert _MCP_SECRET not in written_text(tmp_path)
+    log = read_eval_log(log.location)
+    if credential == "none":
+        assert len(resolve_scorers(log, None, None)) == 1
+    else:
+        # the scorer would be rebuilt with the redaction marker as its credential
+        with pytest.raises(PrerequisiteError) as ex:
+            resolve_scorers(log, None, None)
+        assert "(vault)" in str(ex.value.message)
+
+
+@metric
+def _metric_with_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Metric:
+    def compute(scores: list[SampleScore]) -> float:
+        return 1.0
+
+    return compute
+
+
+@pytest.mark.parametrize(
+    "type,name",
+    [("metric", "_metric_with_mcp_servers"), ("solver", "_with_mcp_servers")],
+)
+def test_objects_with_redacted_mcp_servers_are_not_restored(
+    type: Any, name: str
+) -> None:
+    # every object restored from a log's recorded arguments (solvers, scorers,
+    # metrics, approvers, reviewers) goes through create_registry_object()
+    arg = "servers" if type == "metric" else "mcp_servers"
+    redacted = [mcp_server_config_for_log(s).model_dump() for s in _mcp_servers()]
+    with pytest.raises(PrerequisiteError) as ex:
+        create_registry_object(type, name, {arg: redacted})
+    assert "(with_header, with_query)" in str(ex.value.message)
+    # a config without credentials is restored
+    plain = MCPServerConfigHTTP(
+        name="plain", type="http", url="https://mcp.example.com"
+    )
+    assert create_registry_object(type, name, {arg: [plain.model_dump()]}) is not None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://mcp.example.com/?label=<redacted>",
+        "https://mcp.example.com/?label=%3Credacted%3E",
+        "https://mcp.example.com/#label=<redacted>",
+    ],
+)
+def test_mcp_server_url_marker_outside_credentials_is_restored(url: str) -> None:
+    # redact_url() leaves a parameter that isn't a credential as it is, so the
+    # marker there is the user's own value, not a credential a log removed
+    server = MCPServerConfigHTTP(name="labelled", type="http", url=url)
+    assert mcp_server_config_for_log(server).url == url
+    assert redacted_mcp_server_names([server]) == []
+    restored = create_registry_object(
+        "metric", "_metric_with_mcp_servers", {"servers": [server.model_dump()]}
+    )
+    assert restored is not None
+    # a credential parameter with the marker is still refused
+    redacted = server.model_copy(update={"url": f"{url}&token=%3Credacted%3E"})
+    assert redacted_mcp_server_names([redacted]) == ["labelled"]
