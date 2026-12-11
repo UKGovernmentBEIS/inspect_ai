@@ -1218,28 +1218,31 @@ def _score_answer_worker(
                 policy: _parse_first(candidates, policy)
                 for policy in _target_policies(parsed_targets) or [None]
             }
+            answer = next(iter(answers.values()))
+            correct = any(
+                _expression_equivalent(
+                    target_value, answers[target_value.policy], sympy
+                )
+                for target_value in parsed_targets
+            )
+            # If the primary answer was opaque text that didn't match (a prose
+            # wrapper such as "42 because ..."), fall back to an expression-valued
+            # candidate — the bare last line / last number — that the text masked.
+            if not correct and answer.expression is None:
+                fallback = _matching_expression_candidate(
+                    candidates, parsed_targets, sympy
+                )
+                if fallback is not None:
+                    correct = True
+                    answer = fallback
+            return _WorkerScore(
+                "correct" if correct else "incorrect",
+                answer.source[:_MAX_CANDIDATE_CHARS],
+            )
         except _MathLimitError as ex:
             return _WorkerScore("answer_limit", None, str(ex))
         except _MathParseError as ex:
             return _WorkerScore("answer_parse_error", None, str(ex))
-
-        answer = next(iter(answers.values()))
-        correct = any(
-            _expression_equivalent(target_value, answers[target_value.policy], sympy)
-            for target_value in parsed_targets
-        )
-        # If the primary answer was opaque text that didn't match (a prose
-        # wrapper such as "42 because ..."), fall back to an expression-valued
-        # candidate — the bare last line / last number — that the text masked.
-        if not correct and answer.expression is None:
-            fallback = _matching_expression_candidate(candidates, parsed_targets, sympy)
-            if fallback is not None:
-                correct = True
-                answer = fallback
-        return _WorkerScore(
-            "correct" if correct else "incorrect",
-            answer.source[:_MAX_CANDIDATE_CHARS],
-        )
     finally:
         clear_cache()
 
