@@ -21,6 +21,7 @@ import pytest
 from _pytest.outcomes import OutcomeException, Skipped, XFailed
 
 from inspect_ai import Task, eval, task
+from inspect_ai._cli.util import parse_sandbox
 from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai._util.entrypoints import clear_entry_points_state, ensure_entry_points
 from inspect_ai.dataset import Sample
@@ -29,7 +30,7 @@ from inspect_ai.model import ChatMessage, ModelName, ModelOutput
 from inspect_ai.scorer import match
 from inspect_ai.solver import Generate, TaskState, generate, solver
 from inspect_ai.tool import ToolError
-from inspect_ai.util import collect
+from inspect_ai.util import SandboxEnvironmentSpec, collect
 from inspect_ai.util._concurrency import (
     AdaptiveConcurrency,
     AdaptiveConcurrencyController,
@@ -563,6 +564,29 @@ def skip_if_no_docker(func):
     func._needs_flaky_retry = True
     return pytest.mark.skipif(
         not is_docker_installed(), reason="Test doesn't work without Docker installed."
+    )(func)
+
+
+LIVE_SANDBOX_ENV = "INSPECT_TEST_LIVE_SANDBOX"
+
+
+def live_sandbox() -> SandboxEnvironmentSpec | None:
+    """Sandbox override for a test in which a live model's tool calls run in a sandbox.
+
+    Pass it to `eval(sandbox=...)`. Returns `None`, which leaves the task's own
+    sandbox in place, unless `INSPECT_TEST_LIVE_SANDBOX` is set. It takes the
+    same form as `--sandbox` (e.g. `k8s` or `k8s:values.yaml`), for contributors
+    who can't run model-generated commands in a local Docker container.
+    """
+    return parse_sandbox(os.environ.get(LIVE_SANDBOX_ENV) or None)
+
+
+def skip_if_no_live_sandbox(func):
+    """Skip without Docker, unless `INSPECT_TEST_LIVE_SANDBOX` names another sandbox."""
+    func._needs_flaky_retry = True
+    return pytest.mark.skipif(
+        not os.environ.get(LIVE_SANDBOX_ENV) and not is_docker_installed(),
+        reason=f"Test needs Docker installed or {LIVE_SANDBOX_ENV} set.",
     )(func)
 
 
