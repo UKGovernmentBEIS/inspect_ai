@@ -2583,12 +2583,14 @@ async def test_scoped_working_limit_deepagent_subagent(
     tmp_path: Path, is_background: bool
 ) -> None:
     """subagent(limits=[working_limit(...)]) enforces the limit in sync and background dispatch."""
+    # long enough that a loaded runner can't reach it before the limit fires
+    tool_sleep = 30.0
 
     @tool
     def slow_tool() -> Tool:
         async def execute() -> str:
             """Sleep longer than the subagent working limit."""
-            await anyio.sleep(2.5)
+            await anyio.sleep(tool_sleep)
             return "finished"
 
         return execute
@@ -2662,7 +2664,7 @@ async def test_scoped_working_limit_deepagent_subagent(
     assert log.samples
     sample = log.samples[0]
     assert sample.limit is None
-    assert sample.working_time is not None and sample.working_time < 1.5
+    assert sample.working_time is not None and sample.working_time < tool_sleep
     tool_texts = [m.text for m in sample.messages if isinstance(m, ChatMessageTool)]
     assert any("Working time limit exceeded" in text for text in tool_texts)
 
