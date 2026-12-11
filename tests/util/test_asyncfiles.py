@@ -2192,7 +2192,10 @@ async def test_get_file_expands_home_in_destination(
 ) -> None:
     home = tmp_path / "home"
     home.mkdir()
+    # Windows expands ~ from USERPROFILE, POSIX from HOME
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert os.path.expanduser("~") == str(home)
     src = tmp_path / "src.bin"
     src.write_bytes(b"payload")
 
