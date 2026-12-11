@@ -1568,6 +1568,24 @@ class _Node:
             )
 
 
+def _after_event(
+    error: LimitExceededError, value: float, limit: float
+) -> LimitExceededError:
+    """`error` with the usage and budget read after its `SampleLimitEvent`.
+
+    A synchronous transcript subscriber can change a node's budget or usage
+    while the event is delivered; the raised error reports the values read
+    afterwards, with the message built before.
+    """
+    return LimitExceededError(
+        error.type,
+        value=value,
+        limit=limit,
+        message=error.message,
+        source=error.source,
+    )
+
+
 class _TokenLimit(Limit, _Node):
     def __init__(self, limit: int | None, type: str = "all") -> None:
         from inspect_ai.model._model_output import ModelUsage
@@ -1648,6 +1666,23 @@ class _TokenLimit(Limit, _Node):
 
         if self.limit is None:
             return
+        error = self._reached(raise_for_equal)
+        if error is not None:
+            transcript()._event(
+                SampleLimitEvent(type="token", limit=self.limit, message=error.message)
+            )
+            raise _after_event(error, value=error.value, limit=self.limit)
+
+    def _reached(self, raise_for_equal: bool = False) -> LimitExceededError | None:
+        """The error `_check_self()` would raise now, or `None`.
+
+        Logs no event and returns a reached limit rather than raising it. A
+        metering failure of a formula type propagates here, as it does from
+        `_check_self()`: for example, the `ValueError` of a division by zero
+        or a non-finite result.
+        """
+        if self.limit is None:
+            return None
         total = self._metering.value(self._usage)
         if total > self.limit or (raise_for_equal and total == self.limit):
             status = "reached" if total == self.limit else "exceeded"
@@ -1659,12 +1694,10 @@ class _TokenLimit(Limit, _Node):
                 message = f"Output token limit {status}. value: {total:,}; limit: {self.limit:,}"
             else:
                 message = f"Token limit {status} ({self._type}). value: {total:,}; limit: {self.limit:,}"
-            transcript()._event(
-                SampleLimitEvent(type="token", limit=self.limit, message=message)
-            )
-            raise LimitExceededError(
+            return LimitExceededError(
                 "token", value=total, limit=self.limit, message=message, source=self
             )
+        return None
 
 
 class _TurnLimit(Limit, _Node):
@@ -1735,21 +1768,33 @@ class _TurnLimit(Limit, _Node):
 
         if self.limit is None:
             return
+        error = self._reached(raise_for_equal)
+        if error is not None:
+            transcript()._event(
+                SampleLimitEvent(type="turn", limit=self.limit, message=error.message)
+            )
+            raise _after_event(error, value=self._turns, limit=self.limit)
+
+    def _reached(self, raise_for_equal: bool = False) -> LimitExceededError | None:
+        """The error `_check_self()` would raise now, or `None`.
+
+        Logs no event and raises nothing.
+        """
+        if self.limit is None:
+            return None
         if self._turns > self.limit or (raise_for_equal and self._turns == self.limit):
             status = "reached" if self._turns == self.limit else "exceeded"
             message = (
                 f"Turn limit {status}. value: {self._turns:,}; limit: {self.limit:,}"
             )
-            transcript()._event(
-                SampleLimitEvent(type="turn", limit=self.limit, message=message)
-            )
-            raise LimitExceededError(
+            return LimitExceededError(
                 "turn",
                 value=self._turns,
                 limit=self.limit,
                 message=message,
                 source=self,
             )
+        return None
 
 
 class _CostLimit(Limit, _Node):
@@ -1820,19 +1865,31 @@ class _CostLimit(Limit, _Node):
 
         if self.limit is None:
             return
+        error = self._reached(raise_for_equal)
+        if error is not None:
+            transcript()._event(
+                SampleLimitEvent(type="cost", limit=self.limit, message=error.message)
+            )
+            raise _after_event(error, value=self._cost, limit=self.limit)
+
+    def _reached(self, raise_for_equal: bool = False) -> LimitExceededError | None:
+        """The error `_check_self()` would raise now, or `None`.
+
+        Logs no event and raises nothing.
+        """
+        if self.limit is None:
+            return None
         if self._cost > self.limit or (raise_for_equal and self._cost == self.limit):
             status = "reached" if self._cost == self.limit else "exceeded"
             message = f"Cost limit {status}. value: ${self._cost:,.4f}; limit: ${self.limit:,.4f}"
-            transcript()._event(
-                SampleLimitEvent(type="cost", limit=self.limit, message=message)
-            )
-            raise LimitExceededError(
+            return LimitExceededError(
                 "cost",
                 value=self._cost,
                 limit=self.limit,
                 message=message,
                 source=self,
             )
+        return None
 
 
 class _MessageLimit(Limit, _Node):
