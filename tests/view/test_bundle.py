@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_helpers.utils import skip_if_trio
+from test_helpers.utils import skip_if_trio, symlink_or_skip
 
 from inspect_ai import Task, eval
 from inspect_ai._util.error import PrerequisiteError
@@ -466,3 +466,43 @@ def test_shipped_viewer_csp_matches_its_index_html() -> None:
     charset = bundled.find(b"<meta charset")
     assert charset != -1
     assert bundled.index(b">", charset) < 1024
+
+
+@pytest.mark.parametrize("referent_exists", [True, False])
+@pytest.mark.parametrize(
+    "name",
+    ["index.html", "robots.txt", "listing.json", CSP_FILENAME, "assets/index.js"],
+)
+def test_embed_replaces_a_linked_viewer_file(
+    tmp_path: Path, name: str, referent_exists: bool
+) -> None:
+    log_dir = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    referent = outside / "referent"
+    if referent_exists:
+        referent.write_text("original")
+    (log_dir / name).parent.mkdir(parents=True)
+    symlink_or_skip((log_dir / name), referent)
+
+    embed_log_dir(str(log_dir))
+
+    assert not (log_dir / name).is_symlink() and (log_dir / name).is_file()
+    if referent_exists:
+        assert referent.read_text() == "original"
+    assert [path.name for path in outside.iterdir()] == (
+        ["referent"] if referent_exists else []
+    )
+    assert not list(log_dir.rglob(".inspect_tmp_*"))
+
+
+def test_embed_writes_through_a_linked_log_dir(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    log_dir = tmp_path / "logs"
+    symlink_or_skip(log_dir, real, directory=True)
+
+    embed_log_dir(str(log_dir))
+
+    assert log_dir.is_symlink()
+    assert (real / "index.html").is_file() and (real / "assets" / "index.js").is_file()

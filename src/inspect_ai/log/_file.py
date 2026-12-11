@@ -4,6 +4,7 @@ import inspect
 import os
 import posixpath
 import re
+import time
 from collections.abc import Iterable
 from functools import partial
 from logging import getLogger
@@ -32,6 +33,7 @@ from pydantic import (
 from inspect_ai._util._async import current_async_backend, run_coroutine, tg_collect
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem, get_async_filesystem
+from inspect_ai._util.atomic_write import atomic_write_bytes
 from inspect_ai._util.azure import AzureAuthError, is_azure_listing_auth_error
 from inspect_ai._util.constants import ALL_LOG_FORMATS, EVAL_LOG_FORMAT
 from inspect_ai._util.dateutil import UtcDatetimeStr
@@ -62,6 +64,9 @@ from ._recorders.recorder import SampleRecordKey
 from ._shard_listing import filter_merged_shards, merged_logs_to_check
 
 logger = getLogger(__name__)
+
+# times to try the write of a log directory file: once, except on Windows
+_WRITE_ATTEMPTS = 5 if os.name == "nt" else 1
 
 
 class EvalLogInfo(BaseModel):
@@ -563,6 +568,45 @@ async def write_eval_log_async(
     return WriteEvalLogResult(etag=etag)
 
 
+def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) -> None:
+    """Write a file that Inspect keeps at a fixed name in a log directory.
+
+    A local file is written beside `path` and renamed over it, so a symbolic
+    link at `path` is replaced by the file and never written through. The
+    data is not read from `path`, so the file that replaces a link gets the
+    mode of any new file. Other filesystems, and `fs_options` that compress
+    the file or expand its name, write as `file()` does.
+
+    Windows refuses the rename while another handle has the file open (a
+    viewer reading it), which a write in place did not, so the write is
+    tried again for a short time there.
+    """
+    fs = filesystem(path, fs_options)
+    if (
+        not fs.is_local()
+        or fs_options.get("compression") is not None
+        or fs_options.get("expand")
+    ):
+        with file(path, "wb", fs_options=fs_options) as f:
+            f.write(data)
+        return
+
+    for attempt in range(_WRITE_ATTEMPTS):
+        try:
+            atomic_write_bytes(
+                str(fs.fs._strip_protocol(path)),
+                data,
+                fsync=False,
+                make_parents=fs_options.get("auto_mkdir", True),
+                data_from_target=False,
+            )
+            return
+        except PermissionError:
+            if attempt == _WRITE_ATTEMPTS - 1:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
 def write_log_dir_manifest(
     log_dir: str,
     *,
@@ -600,9 +644,7 @@ def write_log_dir_manifest(
     output_dir = output_dir or log_dir
     fs = filesystem(output_dir)
     manifest = f"{output_dir}{fs.sep}{filename}"
-    manifest_json = to_json_safe(manifest_logs)
-    with file(manifest, mode="wb", fs_options=fs_options) as f:
-        f.write(manifest_json)
+    write_log_dir_file(manifest, to_json_safe(manifest_logs), fs_options)
 
 
 def read_eval_log(
@@ -1542,9 +1584,7 @@ def write_log_listing(
     output_dir = output_dir or log_dir
     fs = filesystem(output_dir)
     manifest = f"{output_dir}{fs.sep}{filename}"
-    manifest_json = to_json_safe(file_overviews)
-    with file(manifest, mode="wb", fs_options=fs_options) as f:
-        f.write(manifest_json)
+    write_log_dir_file(manifest, to_json_safe(file_overviews), fs_options)
 
 
 def to_overview(header: EvalLog) -> LogOverview:

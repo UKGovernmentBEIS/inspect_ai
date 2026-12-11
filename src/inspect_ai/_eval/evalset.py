@@ -98,6 +98,7 @@ from inspect_ai.log._file import (
     ReadEvalLogsProgress,
     list_eval_logs,
     read_eval_log_headers,
+    write_log_dir_file,
     write_log_dir_manifest,
     write_log_listing,
 )
@@ -1643,8 +1644,7 @@ def eval_set_id_for_log_dir(log_dir: str, eval_set_id: str | None = None) -> str
 
     if not eval_set_id:
         eval_set_id = uuid()
-    with file(eval_set_id_file, "w") as f:
-        f.write(eval_set_id)
+    write_log_dir_file(eval_set_id_file, eval_set_id.encode())
     return eval_set_id
 
 
@@ -2858,9 +2858,7 @@ def write_eval_set_info(
 
     # form target path and write
     manifest = f"{log_dir}{fs.sep}eval-set.json"
-    eval_set_json = to_json_safe(eval_set_info)
-    with file(manifest, mode="wb", fs_options=fs_options) as f:
-        f.write(eval_set_json)
+    write_log_dir_file(manifest, to_json_safe(eval_set_info), fs_options)
 
 
 def read_eval_set_info(log_dir: str, fs_options: dict[str, Any] = {}) -> EvalSet | None:

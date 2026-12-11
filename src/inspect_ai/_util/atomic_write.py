@@ -29,7 +29,8 @@ Known trade-offs (accepted):
   cleaned up; this module raises the error as-is, and the log recorders
   handle it by skipping intermediate snapshot flushes (with a warning —
   the next flush retries naturally) while final writes still fail the
-  task.
+  task. Writes of the other log directory files try again for a short
+  time (``write_log_dir_file``).
 
 Scope: local filesystem only. Remote stores (S3, Azure, GCS) already
 provide atomic uploads at the provider level (S3 ``PutObject``, Azure
@@ -51,9 +52,10 @@ on the text path too.
 
 import os
 import secrets
+import stat
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Iterator, cast
+from typing import BinaryIO, Iterator, NamedTuple, cast
 
 from inspect_ai._util.file import filesystem
 
@@ -95,6 +97,74 @@ def _create_local_tempfile(target_dir: str, mode: int = 0o666) -> tuple[int, str
     raise OSError(f"Could not create unique temp file in {target_dir!r}")
 
 
+class _Replaced(NamedTuple):
+    """What the entry a write replaces passes on to the new file."""
+
+    create_mode: int
+    """Mode to create the temp file with; the kernel applies the umask to it."""
+
+    own: os.stat_result | None
+    """The entry, when it is the current user's file alone."""
+
+
+def _replaced(target: str, data_from_target: bool) -> _Replaced:
+    """Permissions the entry at ``target`` passes on to the file replacing it.
+
+    The temp file is created no wider than the new file may be, so the data
+    is never readable more widely than that, and whoever made the entry can
+    narrow the umask default for the new file but not widen it:
+
+    - A regular file limits the mode to its own. When it is the current
+      user's alone (their file, with no other hard link) its whole mode and
+      its group are then restored (:func:`_keep_own_permissions`); the temp
+      file is for its owner only until then, as its group may be another one.
+    - A symbolic link gives a file for its owner only when the data may have
+      been read through it (``data_from_target``), since the linked file can
+      be private by its directory whatever its mode. Otherwise it passes
+      nothing on. The link is looked for by name when the write starts, so
+      one removed or replaced after the data was read is not detected.
+    - Any other entry, and none, passes nothing on.
+
+    Windows has no file owner to compare and only a read-only bit, so nothing
+    is passed on there.
+    """
+    nothing = _Replaced(create_mode=0o666, own=None)
+    if not hasattr(os, "geteuid"):
+        return nothing
+    try:
+        entry = os.lstat(target)
+    except FileNotFoundError:
+        return nothing
+    if stat.S_ISLNK(entry.st_mode):
+        return _Replaced(create_mode=0o600, own=None) if data_from_target else nothing
+    if not stat.S_ISREG(entry.st_mode):
+        return nothing
+    if entry.st_uid == os.geteuid() and entry.st_nlink == 1:
+        return _Replaced(create_mode=entry.st_mode & 0o600, own=entry)
+    return _Replaced(create_mode=entry.st_mode & 0o666, own=None)
+
+
+def _keep_own_permissions(fd: int, own: os.stat_result) -> None:
+    """Give the open temp file the whole mode, and the group, of ``own``.
+
+    The temp file was created with the owner bits of that mode, limited by
+    the umask, and no others. The permissions are set on the open file, not
+    by name: the name could by now be a link. When this user may not give
+    the file the group of ``own``, it gets no group bits, since they would
+    apply to another group, and for others only the bits that group had,
+    since its members are now among them.
+    """
+    created = os.fstat(fd)
+    keep = own.st_mode & 0o777
+    if own.st_gid != created.st_gid:
+        try:
+            os.fchown(fd, -1, own.st_gid)
+        except OSError:
+            keep &= ~0o077 | ((keep >> 3) & 0o007)
+    if keep != created.st_mode & 0o777:
+        os.fchmod(fd, keep)
+
+
 @contextmanager
 def atomic_write(
     target_path: str,
@@ -102,6 +172,7 @@ def atomic_write(
     *,
     mode: int | None = None,
     make_parents: bool = True,
+    data_from_target: bool = True,
 ) -> Iterator[BinaryIO]:
     """Context manager for atomic local-file writes with durability guarantees.
 
@@ -118,9 +189,14 @@ def atomic_write(
             remote writes.
         fsync: Whether to ``fsync()`` the temp file before renaming.
         mode: Permission bits to create the file with (capped by the umask),
-            in place of the umask default or an existing target's mode.
+            in place of the umask default and of anything the entry at the
+            target would pass on.
         make_parents: Whether to create missing parent directories. When
             ``False``, a missing parent raises ``FileNotFoundError``.
+        data_from_target: Whether the data may have been read from
+            ``target_path``, as when a log is read and written back. Pass
+            ``False`` for content made without reading it; a symbolic link
+            at ``target_path`` then passes nothing on to the new file.
 
     Yields:
         A binary file handle (opened ``"wb"``). Writes go to the temporary
@@ -148,9 +224,11 @@ def atomic_write(
           Windows (``MoveFileEx`` with ``MOVEFILE_REPLACE_EXISTING``) —
           and, on POSIX, the parent directory is ``fsync``'d so the rename
           itself is crash-durable.
-        - If ``target_path`` is a symlink, it is resolved so the write
-          goes through to the referent (matching ``open(path, "wb")``),
-          rather than replacing the link with a regular file.
+        - A symbolic link at ``target_path`` is replaced by the file and
+          never written through, so the write stays in the directory
+          ``target_path`` names. That file is for its owner only unless
+          ``mode`` is given or ``data_from_target`` is ``False``
+          (:func:`_replaced`). A link at a parent directory is followed.
         - On any exception (including ``KeyboardInterrupt``), the temp file
           is unlinked and the exception re-raised; the target is untouched.
           (CPython delivers ``KeyboardInterrupt`` to the main thread only,
@@ -166,57 +244,43 @@ def atomic_write(
             "Use AsyncFilesystem.write_file_streaming for remote stores."
         )
 
-    # Resolve a symlinked target so we write through to the referent and
-    # os.replace() updates the real file, rather than replacing the link
-    # with a regular file. The old `open(path, "wb")` path followed
-    # symlinks; preserve that. The temp file is then created in the
-    # *resolved* target's directory, keeping it on the same filesystem so
-    # the rename stays atomic.
-    target = (
-        os.path.realpath(target_path) if os.path.islink(target_path) else target_path
-    )
-    target_dir = str(Path(target).parent)
+    # The target is never resolved: os.replace() swaps the directory entry,
+    # so a link at the target is replaced and not written through. The temp
+    # file is created in the target's directory, on the same filesystem, so
+    # the rename is atomic.
+    target_dir = str(Path(target_path).parent)
 
     # Match fsspec's LocalFileSystem.open behaviour: auto-create missing
     # parent directories.
     if make_parents:
         os.makedirs(target_dir, exist_ok=True)
 
-    # Capture the existing target's mode before we create the temp file,
-    # so we can restore it after the rename. For new targets the temp
-    # file's OS-applied umask default is already correct and no chmod
-    # is needed (matches what `open(..., "wb")` would have produced via
-    # the previous fsspec local path). On Windows os.chmod only honours
-    # the read-only bit, so this is harmless cross-platform.
-    target_mode_existing: int | None = None
-    if mode is None:
-        try:
-            target_mode_existing = os.stat(target).st_mode & 0o777
-        except FileNotFoundError:
-            pass
-
-    # Create the temp file with mode=0o666 (or ``mode``) so the kernel
-    # applies the current process umask atomically at creation — no thread-unsafe
-    # `os.umask(0); os.umask(prev)` mutation.
-    fd, temp_path = _create_local_tempfile(target_dir, 0o666 if mode is None else mode)
+    # The temp file is created with the mode it is allowed (or ``mode``), so
+    # it is never wider than that, and the kernel applies the current process
+    # umask atomically at creation — no thread-unsafe
+    # `os.umask(0); os.umask(prev)` mutation. For new targets the result is
+    # what `open(..., "wb")` would have produced via the previous fsspec
+    # local path.
+    replaced = (
+        _replaced(target_path, data_from_target)
+        if mode is None
+        else _Replaced(create_mode=mode, own=None)
+    )
+    fd, temp_path = _create_local_tempfile(target_dir, replaced.create_mode)
 
     try:
         with os.fdopen(fd, "wb") as tmp_file:
+            if replaced.own is not None:
+                _keep_own_permissions(fd, replaced.own)
+
             yield cast(BinaryIO, tmp_file)
 
             if fsync:
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
 
-        # Restore the prior mode for existing targets (the OS-applied
-        # umask default would otherwise overwrite the file's previous
-        # permissions). Doing this before os.replace() means the final
-        # inode carries the right mode atomically.
-        if target_mode_existing is not None:
-            os.chmod(temp_path, target_mode_existing)
-
         # Atomic rename: POSIX rename() / Windows MoveFileEx.
-        os.replace(temp_path, target)
+        os.replace(temp_path, target_path)
 
         # Durability: fsync the parent directory so the rename survives a
         # crash/power-loss right after os.replace (POSIX allows the new
@@ -249,6 +313,7 @@ def atomic_write_bytes(
     *,
     mode: int | None = None,
     make_parents: bool = True,
+    data_from_target: bool = True,
 ) -> None:
     """Atomically write bytes to a local file.
 
@@ -262,6 +327,7 @@ def atomic_write_bytes(
         fsync: Whether to ``fsync()`` before renaming.
         mode: As for :func:`atomic_write`.
         make_parents: As for :func:`atomic_write`.
+        data_from_target: As for :func:`atomic_write`.
 
     Raises:
         ValueError: If ``target_path`` does not resolve to a local
@@ -273,6 +339,10 @@ def atomic_write_bytes(
         ```
     """
     with atomic_write(
-        target_path, fsync=fsync, mode=mode, make_parents=make_parents
+        target_path,
+        fsync=fsync,
+        mode=mode,
+        make_parents=make_parents,
+        data_from_target=data_from_target,
     ) as f:
         f.write(data)

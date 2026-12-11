@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import pytest
 from pydantic import JsonValue
 from test_helpers.chunked_corpus import CORPUS_SMALL_CHUNK_SIZE, ChunkedCorpus
+from test_helpers.utils import symlink_or_skip
 
 from inspect_ai import Task
 from inspect_ai import eval as inspect_eval
@@ -161,6 +162,29 @@ _CONVERTERS: dict[str, Callable[[str, str], None]] = {
     "convert": lambda path, output_dir: convert_eval_logs(path, "json", output_dir),
     "chunked": convert_eval_logs_to_chunked,
 }
+
+
+@pytest.mark.parametrize("converter", list(_CONVERTERS))
+def test_convert_file_replaces_a_link_at_the_output(
+    tmp_path: pathlib.Path, converter: str
+):
+    input_file = (
+        _TESTS_DIR
+        / "test_list_logs/2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    extension = "json" if converter == "convert" else "eval"
+    link = output_dir / f"{input_file.stem}.{extension}"
+    symlink_or_skip(link, outside / "referent")
+
+    _CONVERTERS[converter](str(input_file), str(output_dir))
+
+    assert not link.is_symlink() and link.is_file()
+    assert list(outside.iterdir()) == []
+    assert not list(output_dir.glob(".inspect_tmp_*"))
 
 
 def _nested_log_dir(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
