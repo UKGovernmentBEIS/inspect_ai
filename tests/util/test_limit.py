@@ -720,6 +720,39 @@ def test_check_self_raises_the_budget_a_subscriber_sets_during_its_event(
     assert exc_info.value.message == probe.message
 
 
+@pytest.mark.parametrize("cleared", ["token", "cost", "turn"])
+def test_check_fails_when_a_subscriber_clears_a_budget_during_its_event(
+    cleared: str,
+) -> None:
+    transcript = Transcript()
+    init_transcript(transcript)
+    with (
+        token_limit(5) as tokens,
+        cost_limit(1.0) as cost,
+        turn_limit(1) as turns,
+    ):
+        nodes = {"token": tokens, "cost": cost, "turn": turns}
+
+        def clear(event: object) -> None:
+            node = nodes[cleared]
+            assert isinstance(node, (_TokenLimit, _CostLimit, _TurnLimit))
+            if isinstance(event, SampleLimitEvent) and event.type == cleared:
+                node.limit = None
+
+        transcript._subscribe(clear)
+        record_model_usage(ModelUsage(total_tokens=10))
+        record_model_cost(2.0)
+        record_turn()
+        record_turn()
+        with pytest.raises(TypeError):
+            check_limits()
+
+    # the check stops at the cleared limit: later kinds log no event
+    events = [e.type for e in transcript.events if isinstance(e, SampleLimitEvent)]
+    kinds = list(nodes)
+    assert events == kinds[: kinds.index(cleared) + 1]
+
+
 def test_reached_raises_a_formula_evaluation_error_without_an_event() -> None:
     transcript = Transcript()
     init_transcript(transcript)

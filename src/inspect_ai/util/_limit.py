@@ -1569,19 +1569,18 @@ class _Node:
 
 
 def _after_event(
-    error: LimitExceededError, value: float, limit: float | None
+    error: LimitExceededError, value: float, limit: float
 ) -> LimitExceededError:
     """`error` with the usage and budget read after its `SampleLimitEvent`.
 
     A synchronous transcript subscriber can change a node's budget or usage
     while the event is delivered; the raised error reports the values read
-    afterwards, with the message built before. A budget cleared to `None`
-    keeps the one checked.
+    afterwards, with the message built before.
     """
     return LimitExceededError(
         error.type,
         value=value,
-        limit=error.limit if limit is None else limit,
+        limit=limit,
         message=error.message,
         source=error.source,
     )
@@ -1665,6 +1664,8 @@ class _TokenLimit(Limit, _Node):
         from inspect_ai.event._sample_limit import SampleLimitEvent
         from inspect_ai.log._transcript import transcript
 
+        if self.limit is None:
+            return
         error = self._reached(raise_for_equal)
         if error is not None:
             transcript()._event(
@@ -1676,8 +1677,9 @@ class _TokenLimit(Limit, _Node):
         """The error `_check_self()` would raise now, or `None`.
 
         Logs no event and returns a reached limit rather than raising it. A
-        formula type that fails to evaluate (division by zero, a non-finite
-        result) raises its `ValueError` here, as it does from `_check_self()`.
+        metering failure of a formula type propagates here, as it does from
+        `_check_self()`: for example, the `ValueError` of a division by zero
+        or a non-finite result.
         """
         if self.limit is None:
             return None
@@ -1764,6 +1766,8 @@ class _TurnLimit(Limit, _Node):
         from inspect_ai.event._sample_limit import SampleLimitEvent
         from inspect_ai.log._transcript import transcript
 
+        if self.limit is None:
+            return
         error = self._reached(raise_for_equal)
         if error is not None:
             transcript()._event(
@@ -1859,6 +1863,8 @@ class _CostLimit(Limit, _Node):
         from inspect_ai.event._sample_limit import SampleLimitEvent
         from inspect_ai.log._transcript import transcript
 
+        if self.limit is None:
+            return
         error = self._reached(raise_for_equal)
         if error is not None:
             transcript()._event(

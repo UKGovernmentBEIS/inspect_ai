@@ -641,17 +641,19 @@ A runtime that subclasses the private node classes must keep its
 `_check_self()` overrides' signature in step with the base class's, since the
 combined and pre-dispatch checks call them, and must decide ownership over every member of `limits`,
 not by `source` alone, which names only the primary limit. A runtime can ask a
-token, cost or turn node for the base class's limit decision on its current
-usage, without raising it or logging an event, through its
-`_reached(raise_for_equal)`: it returns the `LimitExceededError` that the base
-`_check_self(raise_for_equal)` would raise (same comparison, type, value,
-limit, message and source), or `None`. An override of `_check_self()` may
-apply more policy, which `_reached()` does not report. A token formula that
-fails to evaluate raises its `ValueError` from `_reached()`, as from
-`_check_self()`. The base `_check_self()` logs the `SampleLimitEvent` for the
-error and raises it, with the value and limit read after the event is
-delivered, so a transcript subscriber that changes the node then is reflected
-in the raised error.
+token, cost or turn node for a snapshot of the base class's limit decision on
+its current usage and budget, without raising it or logging an event, through
+its `_reached(raise_for_equal)`: it returns the `LimitExceededError` the base
+`_check_self(raise_for_equal)` would build at that moment (same comparison,
+type, value, limit, message and source), or `None`. An override of
+`_check_self()` may apply more policy, which `_reached()` does not report. A
+token formula's metering failure propagates from `_reached()` as from
+`_check_self()`, for example the `ValueError` of a division by zero or a
+non-finite result. The base `_check_self()` logs the `SampleLimitEvent` for
+that error and then raises it with the limit read again after the event is
+delivered, and for cost and turn the value too; the token value and the
+message stay as the snapshot measured them. A transcript subscriber that
+changes the node during delivery is therefore reflected in those fields.
 
 The sample's time limit (a cancel scope) and working limit (a sample-wide
 cancellation) are outside these guarantees: they end the sample by
