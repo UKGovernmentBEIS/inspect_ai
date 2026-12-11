@@ -1,6 +1,6 @@
 import os
 from logging import getLogger
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import anyio
 from openai import (
@@ -450,7 +450,9 @@ class OpenAIAPI(ModelAPI):
         # Call the input_tokens endpoint with reasoning settings
         response = await self.client.responses.input_tokens.count(
             model=self.api_model_name(),
-            input=padded_items,
+            # openai>=3.67 types `input` as a narrower item union that does
+            # not exist in earlier versions.
+            input=cast(Any, padded_items),
             reasoning=self._get_reasoning_params_for_config(config),
         )
 
