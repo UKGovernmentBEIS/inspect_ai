@@ -1182,15 +1182,19 @@ async def test_live_responses_default_round_trip(
         pytest.skip("the model returned no reasoning on the first turn")
 
 
+# generally available, unlike gpt-6-astra, so the key gate is enough; a lookup
+# by name fails collection if the deployment is renamed or removed
+LIVE_WEB_SEARCH = {p.name: p for p in LIVE_OPENAI}["gpt-5.5"]
+
+
 @skip_if_no_openai_package
 @skip_if_no_litellm_proxy
 @pytest.mark.parametrize(
     "provider",
     [
-        pytest.param(p, id=p.name, marks=_live_marks(p))
-        for p in LIVE_OPENAI
-        # generally available, unlike gpt-6-astra, so the key gate is enough
-        if p.name == "gpt-5.5"
+        pytest.param(
+            LIVE_WEB_SEARCH, id=LIVE_WEB_SEARCH.name, marks=_live_marks(LIVE_WEB_SEARCH)
+        )
     ],
 )
 async def test_live_responses_default_web_search(
