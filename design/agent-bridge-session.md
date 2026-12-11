@@ -315,37 +315,29 @@ tamper-evident store entry raises the store's `PrerequisiteError` (see
 
 ### Example: a minimal file-based transport
 
-This sketch illustrates the API; it is not a transport this design builds
-(the restricted file-based transport stays in
-[Not this design](#not-this-design)). It assumes a small process in the
-sandbox that the agent's client uses as its base URL. That process
-publishes each request atomically as `requests/<id>.json`, holding
-`{"api", "body", "headers"}`: it writes a temporary name the poller
-ignores, then renames it, as the example does for responses, so the
-poller never reads, refuses and deletes a half-written request. It then
-waits for `responses/<id>.json` and relays its status and body.
+This sketch illustrates the API: it is not hardened, it is not a transport
+this design builds (the restricted file-based transport stays in
+[Not this design](#not-this-design)), and it is not copied into the user
+docs. It assumes a small process in the sandbox that the agent's client
+uses as its base URL and that passes each request, as
+`{"api", "body", "headers"}`, through a file queue. The queue I/O is left
+as two placeholders, `receive_requests()` and `send_response()`, whose
+docstrings say what a real transport must guarantee.
 
 - The task group is opened inside the session block, so every handler
   task is cancelled and joined before the session closes (see
   [Where handlers run](#where-handlers-run)).
 - Each request is its own task, so requests run concurrently.
 - The transport does its own format checks (one API, no streaming, a
-  non-empty model, header shape), and treats file names from the sandbox
-  as untrusted.
+  non-empty model, header shape).
 - Handler calls are not wrapped in `try`/`except`: a handler raises only
   `RuntimeError` for misuse and cancellation, and both should propagate
   (see [Raised to the transport](#raised-to-the-transport)).
 - `_refuse` builds the transport's own refusal; every other response is
   relayed as the session returned it.
-- Every queue command runs with `concurrency=False`, and files are read
-  and written through `exec()` rather than `read_file()` and
-  `write_file()` (which some providers run as throttled commands), so the
-  queue keeps working while agent launchers hold the sandbox's subprocess
-  slots waiting for responses, as the sandbox service does today.
 
 ```python
 import json
-import re
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
@@ -358,11 +350,16 @@ from inspect_ai.agent import (
     AgentState,
     agent_bridge_session,
 )
-from inspect_ai.util import SandboxEnvironment, sandbox
 
-REQUESTS = "/var/bridge/requests"
-RESPONSES = "/var/bridge/responses"
-NAME = re.compile(r"^[A-Za-z0-9-]{1,64}\.json$")
+
+def receive_requests() -> AsyncIterator[tuple[str, str]]:
+    """Yield (id, raw text) for whole requests only; queue I/O never waits on the agent's subprocess slots."""
+    ...
+
+
+async def send_response(id: str, status: int, body: dict[str, Any]) -> None:
+    """Write the reply for `id` atomically; queue I/O never waits on the agent's subprocess slots."""
+    ...
 
 
 @asynccontextmanager
@@ -381,32 +378,14 @@ async def file_agent_bridge(
                 tg.cancel_scope.cancel()
 
 
-async def _run(sbx: SandboxEnvironment, cmd: list[str], input: str | None = None) -> str:
-    # Bypass the subprocess limit: launchers hold slots while they wait on us.
-    result = await sbx.exec(cmd, input=input, concurrency=False)
-    return result.stdout
-
-
 async def _poll(session: AgentBridgeSession, tg: TaskGroup) -> None:
-    sbx = sandbox()
-    while True:
-        for name in (await _run(sbx, ["ls", "-1", REQUESTS])).split():
-            if not NAME.match(name):  # file names come from the sandbox: untrusted
-                continue
-            path = f"{REQUESTS}/{name}"
-            raw = await _run(sbx, ["sh", "-c", 'cat "$1" && rm -f "$1"', "sh", path])
-            tg.start_soon(_handle, session, sbx, name, raw)
-        await anyio.sleep(0.1)
+    async for id, raw in receive_requests():
+        tg.start_soon(_handle, session, id, raw)
 
 
-async def _handle(
-    session: AgentBridgeSession, sbx: SandboxEnvironment, name: str, raw: str
-) -> None:
+async def _handle(session: AgentBridgeSession, id: str, raw: str) -> None:
     response = await _dispatch(session, raw)
-    reply = json.dumps({"status": response.status, "body": response.body})
-    # write a temporary name, then rename: the shim never sees a partial file
-    tmp, final = f"{RESPONSES}/.{name}.tmp", f"{RESPONSES}/{name}"
-    await _run(sbx, ["sh", "-c", 'cat > "$1" && mv "$1" "$2"', "sh", tmp, final], reply)
+    await send_response(id, response.status, response.body)
 
 
 async def _dispatch(session: AgentBridgeSession, raw: str) -> AgentBridgeResponse:
@@ -952,8 +931,9 @@ No new job or secret.
    changes.
 2. **Docs.** A "Custom transports" section in `docs/agent-bridge.qmd`
    (handler contract, what the transport owns, task ownership, the limit
-   rule, preserving the session's error and shielding cleanup, the
-   example), the reference pages, the refused
+   rule, preserving the session's error and shielding cleanup, and the
+   short usage snippet from [Public API](#public-api), not the example
+   transport sketch), the reference pages, the refused
    `agent_bridge_session()` in the Supported Setups table and prose of
    `docs/tamper-evident-logs.qmd`, the session as a second host-side entry
    point in `design/agent-bridge-trust-model.md`, and every authored working-time
