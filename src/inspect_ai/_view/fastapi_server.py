@@ -977,6 +977,12 @@ def view_server(
         if not fs.exists(log_dir):
             fs.mkdir(log_dir, True)
         log_dir = fs.info(log_dir).name
+        if fs.is_local():
+            # OnlyDirAccessPolicy refuses every path containing "..", so a
+            # dir given as e.g. "../logs" has to be resolved up front
+            local_path = fs.fs._strip_protocol(log_dir)
+            if ".." in local_path.split("/"):
+                log_dir = fs.path_as_uri(os.path.realpath(local_path))
 
     app = standalone_view_app(
         log_dir=log_dir,

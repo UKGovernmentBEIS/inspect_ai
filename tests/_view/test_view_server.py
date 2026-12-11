@@ -3834,3 +3834,38 @@ def test_view_server_startup_direct(
     log_dir = _view_server_preflight(f"{target.url}/{fname}", monkeypatch)
     assert log_dir == f"{target.url}/{fname}"
     assert target.requests
+
+
+def test_view_server_serves_log_dir_given_with_parent_segments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    # _view_server_preflight() replaces standalone_view_app until teardown
+    standalone_view_app = fastapi_server.standalone_view_app
+    logs = tmp_path / "logs"
+    work = tmp_path / "work"
+    logs.mkdir()
+    work.mkdir()
+    log_file = write_eval_log(logs, "run.eval")
+    monkeypatch.chdir(work)
+
+    # as in `inspect view --log-dir ../logs`
+    log_dir = _view_server_preflight("../logs", monkeypatch)
+    fs = inspect_ai._util.file.filesystem(log_file)
+    assert log_dir == fs.path_as_uri(os.path.realpath(logs))
+
+    app = standalone_view_app(
+        log_dir=log_dir,
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7575),
+    )
+    with fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575") as client:
+        listed_dir = client.get("/api/log-dir")
+        listed_files = client.get("/api/log-files")
+        names = [f["name"] for f in listed_files.json()["files"]]
+        size = client.get(f"/api/log-size/{urllib.parse.quote(names[0], safe='')}")
+
+    assert listed_dir.status_code == 200
+    assert listed_files.status_code == 200
+    assert names == [f"{log_dir}/run.eval"]
+    assert size.status_code == 200
