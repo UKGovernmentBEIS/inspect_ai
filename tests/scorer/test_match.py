@@ -4,6 +4,7 @@ import pytest
 from test_helpers.utils import simple_task_state
 
 from inspect_ai.scorer import CORRECT, INCORRECT, Target, match
+from inspect_ai.scorer._common import match_str
 
 
 @pytest.mark.anyio
@@ -614,3 +615,79 @@ async def test_numeric_match_digit_run_outside_float_range():
     result = await scorer(state, Target(["10" + "0" * 309]))
     assert result is not None
     assert result.text == INCORRECT
+
+
+# match(numeric=True) compares exact integers exactly, whatever their spelling (#6537)
+def _numeric_match(
+    value: str,
+    target: str,
+    location: Literal["begin", "end", "any", "exact"] = "end",
+) -> bool:
+    return match_str(
+        value,
+        target,
+        location=location,
+        ignore_case=True,
+        ignore_punctuation=True,
+        numeric=True,
+    )[1]
+
+
+@pytest.mark.parametrize(
+    "answer", ["187503", "187503.0", "1.87503e5", "187,503", "１８７５０３"]
+)
+def test_exact_spellings_match(answer: str) -> None:
+    assert _numeric_match(f"ANSWER: {answer}", "187503")
+
+
+@pytest.mark.parametrize("answer", ["187503", "187503.0", "1.87503e5", "１８７５０３"])
+def test_exact_spellings_differ(answer: str) -> None:
+    assert not _numeric_match(f"ANSWER: {answer}", "187500")
+
+
+def test_adjacent_integers_above_2_53() -> None:
+    assert not _numeric_match(f"ANSWER: {2**53 + 1}", str(2**53))
+    assert _numeric_match(f"ANSWER: {2**53 + 1}", str(2**53 + 1))
+
+
+def test_fullwidth_separator_uses_approximate_fallback() -> None:
+    # "．" needs the Unicode fallback: approximate, so it keeps the .5g comparison
+    assert _numeric_match("ANSWER: １８７５０３．０", "187503")
+    assert _numeric_match(
+        "ANSWER: １８７５０３．０", "187500"
+    )  # documented limit: fallback parses stay approximate
+
+
+def test_non_integers_keep_float_formatting() -> None:
+    assert _numeric_match("ANSWER: 1.20", "1.2")
+    assert _numeric_match("ANSWER: 1.2", "1.20")
+    assert _numeric_match("ANSWER: 0.1", "0.10")
+    assert not _numeric_match("ANSWER: 1.3", "1.2")
+
+
+def test_integer_vs_non_integer() -> None:
+    assert _numeric_match("ANSWER: 12.0", "12")
+    assert not _numeric_match("ANSWER: 12.5", "12")
+
+
+def test_non_finite_still_rejected() -> None:
+    # float() gives inf for 1e999, so it is not a number: the answer falls back to the 7 before it
+    assert _numeric_match("7 then 1e999", "7")
+    assert not _numeric_match("ANSWER: 1e999", str(10**999))
+
+
+def test_other_locations() -> None:
+    assert _numeric_match("the total was 187503 dollars", "187503", location="any")
+    assert not _numeric_match("the total was 187503 dollars", "187500", location="any")
+    assert _numeric_match("187503 is the answer", "187503", location="begin")
+    assert not _numeric_match("187503 is the answer", "187500", location="begin")
+    assert _numeric_match("187503", "187503", location="exact")
+    assert not _numeric_match("187503", "187500", location="exact")
+    assert not _numeric_match("(42)", "42", location="exact")
+
+
+def test_unchanged_small_cases() -> None:
+    assert _numeric_match("ANSWER: 18", "18")
+    assert not _numeric_match("ANSWER: 25", "5")
+    assert _numeric_match("ANSWER: 12000", "12000")
+    assert not _numeric_match("ANSWER: 12001", "12000")
