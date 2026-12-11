@@ -318,9 +318,12 @@ tamper-evident store entry raises the store's `PrerequisiteError` (see
 This sketch illustrates the API; it is not a transport this design builds
 (the restricted file-based transport stays in
 [Not this design](#not-this-design)). It assumes a small process in the
-sandbox that the agent's client uses as its base URL. That process writes
-each request to `requests/<id>.json` as `{"api", "body", "headers"}`,
-waits for `responses/<id>.json`, and relays its status and body.
+sandbox that the agent's client uses as its base URL. That process
+publishes each request atomically as `requests/<id>.json`, holding
+`{"api", "body", "headers"}`: it writes a temporary name the poller
+ignores, then renames it, as the example does for responses, so the
+poller never reads, refuses and deletes a half-written request. It then
+waits for `responses/<id>.json` and relays its status and body.
 
 - The task group is opened inside the session block, so every handler
   task is cancelled and joined before the session closes (see
@@ -512,19 +515,17 @@ Approval policies are those of the awaiting task's context, replaced during
 each approval by `approval=` when given, as for the sandbox bridge, whose
 service task holds the context taken when the bridge was entered.
 
-Sandbox commands the block body runs (the agent's launcher, say) are not
-known work, as for the sandbox bridge: the session yields inside
-`untracked_sandbox_execs()`. Request processing preserves native
-working-time accounting and every active suspension: generations and the
-sandbox commands a request or response filter runs are known work, as in
-the sandbox bridge, whose service task starts before the block body
-enters `untracked_sandbox_execs()`; approvers and sentinel monitors run
-inside `suspend_limits()` as they do natively, so their work is not
-charged; and a suspension already active in the awaiting task stays in
-force (see [Limits](#limits)). This holds although a transport's handler
-tasks start inside the block: only the untracked flag the block body set
-is not inherited, using the existing working-time helpers in
-`ai/_util/working.py`.
+Working-time tracking during a handler call follows the awaiting task's
+context, as approval policies, limit suspension and spans do. The session
+yields inside `untracked_sandbox_execs()`, as the sandbox bridge does, so
+sandbox commands the block body runs (the agent's launcher, say) are not
+known work, and neither are sandbox commands a request or response filter
+runs in a handler task started inside the block (see
+[Compatibility and migration](#compatibility-and-migration) for the
+cost). Generations are still known work, because they do not read that
+flag. Approvers and sentinel monitors run inside `suspend_limits()` as
+they do natively, and a suspension already active in the awaiting task
+stays in force (see [Limits](#limits)).
 
 ### Cancellation
 
@@ -833,6 +834,12 @@ No migration required.
 - New public names in `inspect_ai.agent`: `agent_bridge_session`,
   `AgentBridgeSession`, `AgentBridgeResponse`. Additive.
 - `agent_bridge()` (in-process) is unchanged.
+- Working time: a sandbox command that a request or response filter runs
+  in a handler task is untracked, where the sandbox bridge counts it as
+  known work. While a known wait is open in another task of the same
+  sample, that command's time counts as waiting instead of working, so a
+  working limit can fire slightly later than under the sandbox bridge;
+  with no wait open, the time counts as working either way.
 - Logs and checkpoints: no format change. The session records the same
   `ModelEvent`s and `ApprovalEvent`s the sandbox bridge records for model
   requests, and tracks the same checkpoint keys (`bridge_messages`,
