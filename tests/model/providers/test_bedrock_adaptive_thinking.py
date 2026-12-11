@@ -279,6 +279,7 @@ def test_gpt_reasoning_effort_unset_sends_nothing() -> None:
         "us.openai.gpt-6.1-sol",
         "us.openai.gpt-6.2-astra",
         "global.openai.gpt-6.2-sol",
+        "us.openai.gpt-6.3-astra",
     ],
 )
 def test_gpt_that_always_reasons_ignores_none_with_warning(
