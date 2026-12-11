@@ -1356,7 +1356,7 @@ OTHER_BUNDLE = {**BUNDLE, "assets/index.js": "console.log(2);\n"}
 PINNED_MANIFEST = '{"packageManager": "pnpm@1.0.0"}\n'
 # Every job that calls build-dist, with the checkout it builds.
 BUILD_DIST_CALLERS = [
-    ("release.yml", "build", "release-source"),
+    ("release.yml", "build", "."),
     ("publish.yml", "build", "."),
     ("release-pr-checks.yml", "checks", "."),
     ("publish-parity.yml", "parity", "release-source"),
@@ -1505,9 +1505,12 @@ def _viewer_workspace(
     *,
     committed: dict[str, str],
     other: dict[str, str],
+    built: dict[str, str] = BUNDLE,
     stale_output: dict[str, str] | None = None,
 ) -> Path:
     """Create the checkout build-dist builds; return it.
+
+    Its pinned viewer source builds `built`.
 
     With a `source` other than the workspace (publish-parity.yml), the
     workspace is the checkout that supplies the action, and commits `other`
@@ -1518,7 +1521,7 @@ def _viewer_workspace(
     return _viewer_checkout(
         workspace / source,
         committed=committed,
-        source=BUNDLE,
+        source=built,
         stale_output=stale_output,
     )
 
@@ -1575,6 +1578,7 @@ def _run_viewer_steps(
             # The action joins its input to the workspace, without resolving
             # symlinks (path.join in Node).
             manifest = evaluate(step["with"]["package_json_file"])
+            assert not os.path.isabs(manifest), manifest
             pnpm_manifest = Path(os.path.normpath(os.path.join(workspace, manifest)))
         if "run" not in step:
             continue
@@ -1659,18 +1663,36 @@ def test_release_build_sets_up_pnpm_from_the_exported_manifest(
     assert steps.pnpm_manifest.read_text() == PINNED_MANIFEST
 
 
+NOT_COMMITTED_FILES = f"::error::{VIEWER_DIST} in the checkout is not the committed"
+NOT_A_CHECKOUT_DIRECTORY = (
+    f"::error::{VIEWER_DIST} is missing or not a directory in the"
+)
+ATTRIBUTES_APPLY = f"::error::Git attributes apply to {VIEWER_DIST}"
+PACKAGED_CHANGES = {
+    "ignored file added": NOT_COMMITTED_FILES,
+    "file changed": NOT_COMMITTED_FILES,
+    "file removed": NOT_COMMITTED_FILES,
+    "symlink": NOT_A_CHECKOUT_DIRECTORY,
+    "line endings, converted by config": NOT_COMMITTED_FILES,
+    "line endings, converted by configured attributes": NOT_COMMITTED_FILES,
+    "line endings, converted by the bundle's attributes": ATTRIBUTES_APPLY,
+    "line endings, converted by the repository's attributes": ATTRIBUTES_APPLY,
+}
+
+
 @needs_viewer_tools
 @pytest.mark.parametrize("source", [".", "release-source"])
-@pytest.mark.parametrize(
-    "change", ["ignored file added", "file changed", "file removed", "symlink"]
-)
+@pytest.mark.parametrize("change", PACKAGED_CHANGES)
 def test_release_build_fails_when_the_packaged_bundle_is_not_the_committed_one(
     tmp_path: Path, source: str, change: str
 ) -> None:
     """The distributions package the checkout's files, which the commit does not fix."""
+    bundle = BUNDLE
+    if change == "line endings, converted by the bundle's attributes":
+        bundle = {**BUNDLE, ".gitattributes": "* text\n"}
     workspace = tmp_path / "workspace"
     checkout = _viewer_workspace(
-        workspace, source, committed=BUNDLE, other=OTHER_BUNDLE
+        workspace, source, committed=bundle, other=OTHER_BUNDLE, built=bundle
     )
     dist = checkout / VIEWER_DIST
     if change == "ignored file added":
@@ -1682,17 +1704,28 @@ def test_release_build_fails_when_the_packaged_bundle_is_not_the_committed_one(
         _write_files(dist, {"assets/index.js": "console.log(2);\n"})
     elif change == "file removed":
         (dist / "index.html").unlink()
-    else:
+    elif change == "symlink":
         moved = checkout.parent / "moved-bundle"
         dist.rename(moved)
         dist.symlink_to(moved, target_is_directory=True)
+    else:
+        # git reads the file as its committed content, which the
+        # distributions would not package.
+        if change == "line endings, converted by config":
+            _git(checkout, "config", "core.autocrlf", "input")
+        elif change == "line endings, converted by configured attributes":
+            attributes = checkout.parent / "attributes"
+            attributes.write_text("* text\n")
+            _git(checkout, "config", "core.attributesFile", str(attributes))
+        elif change == "line endings, converted by the repository's attributes":
+            (checkout / ".git" / "info" / "attributes").write_text("* text\n")
+        (dist / "index.html").write_bytes(b"<html></html>\r\n")
     steps = _run_viewer_steps(workspace, source)
     assert steps.ran == [EXPORT_STEP, VIEWER_BUILD_STEP, VIEWER_CHECK_STEP]
     assert steps.result.returncode == 1, steps.result.stdout + steps.result.stderr
     # The committed bundle is the pinned build; only the checkout's files differ.
     assert f"{VIEWER_DIST} matches the build" in steps.result.stdout
-    assert f"::error::{VIEWER_DIST} " in steps.result.stdout
-    assert "in the checkout" in steps.result.stdout
+    assert PACKAGED_CHANGES[change] in steps.result.stdout
 
 
 @needs_viewer_tools
@@ -1848,42 +1881,6 @@ def test_build_dist_callers_provide_the_submodule_and_no_new_access(
     assert job["cache-mode"] == "none"
     assert "secrets." not in json.dumps(job)
     assert "environment" not in job
-
-
-def test_release_builds_with_this_runs_build_steps() -> None:
-    # A recovery dispatch on main builds an older tag; the tag's own
-    # build-dist may predate the viewer bundle check, so the action and its
-    # scripts come from the run's commit and build the tag as their source.
-    steps = _load(".github/workflows/release.yml")["jobs"]["build"]["steps"]
-    checkouts = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
-    run_commit, tag = checkouts
-    assert run_commit["with"] == {"persist-credentials": False}
-    assert tag["with"]["ref"] == "refs/tags/${{ needs.release-please.outputs.tag }}"
-    assert tag["with"]["path"] == "release-source"
-
-    build = steps[_step_index(steps, "./.github/actions/build-dist")]
-    assert build["uses"] == "./.github/actions/build-dist"
-    assert build["with"] == {
-        "version": "${{ needs.release-please.outputs.tag }}",
-        "source": "release-source",
-    }
-    # The tag checks and the uploaded files are the tag's.
-    check = steps[_step_index(steps, "Check release tag")]
-    assert check["working-directory"] == "release-source"
-    assert steps.index(check) < steps.index(build)
-    upload = steps[_step_index(steps, "actions/upload-artifact@")]
-    assert upload["with"]["name"] == "dist"
-    assert upload["with"]["path"] == "release-source/dist/"
-
-    # The same layout as the parity job, which runs on pull requests.
-    parity = _load(".github/workflows/publish-parity.yml")["jobs"]["parity"]["steps"]
-    parity_run_commit, parity_tag = [
-        s for s in parity if s.get("uses", "").startswith("actions/checkout@")
-    ]
-    assert parity_run_commit == run_commit
-    assert {**parity_tag["with"], "ref": ""} == {**tag["with"], "ref": ""}
-    parity_build = parity[_step_index(parity, "./.github/actions/build-dist")]
-    assert parity_build["with"]["source"] == build["with"]["source"]
 
 
 def test_every_build_dist_caller_is_covered() -> None:

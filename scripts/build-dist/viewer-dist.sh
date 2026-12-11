@@ -55,15 +55,17 @@ export_source() {
   echo "Exported ts-mono $pinned to $dest"
 }
 
-# Prints the id of the git tree holding a directory's files as they are on
-# disk, ignored files included. The index is a temporary one, and git reads
-# the directory as its own work tree, so the checkout's index, .gitignore and
-# .gitattributes do not apply.
+# Prints the id of the git tree holding a directory's files, ignored files
+# included. The index is a temporary one, and git reads the directory as its
+# own work tree, so the checkout's index, .gitignore and .gitattributes do not
+# apply. Further arguments are options for the git command that reads the
+# files.
 tree_of() {
   local dir="$1" git_dir index
+  shift
   git_dir="$(git rev-parse --absolute-git-dir)"
   index="$(mktemp -d "$TEMP_ROOT/viewer-dist-index.XXXXXX")/index"
-  GIT_INDEX_FILE="$index" git --git-dir="$git_dir" --work-tree="$dir" -C "$dir" add --all --force .
+  GIT_INDEX_FILE="$index" git "$@" --git-dir="$git_dir" --work-tree="$dir" -C "$dir" add --all --force .
   GIT_INDEX_FILE="$index" git --git-dir="$git_dir" write-tree
 }
 
@@ -111,15 +113,28 @@ check_dist() {
 # The distributions package the bundle's files from the checkout, not from
 # the commit, so the directory must hold exactly the committed files. An
 # added file would ship even if it is ignored (a source map, for example),
-# and so would content changed since, or by, the checkout.
+# and so would content changed since, or by, the checkout. The files are
+# packaged byte for byte, so they are hashed without git's line-ending
+# conversion: the configured one is turned off, and attributes, which select
+# conversions per path, must not apply to the bundle.
 check_packaged() {
-  local committed present
+  local committed present attributes info
   committed="$(committed_tree)" || fail "$NOT_COMMITTED"
   if [ ! -d "$DIST" ] || [ -L "$DIST" ]
   then
     fail "$DIST is missing or not a directory in the checkout."
   fi
-  present="$(tree_of "$PWD/$DIST")"
+  attributes="$(find "$DIST" -name .gitattributes)"
+  info="$(git rev-parse --git-path info/attributes)"
+  if [ -e "$info" ]
+  then
+    attributes="$info $attributes"
+  fi
+  if [ -n "$attributes" ]
+  then
+    fail "Git attributes apply to $DIST, so its files cannot be compared byte for byte: $attributes"
+  fi
+  present="$(tree_of "$PWD/$DIST" -c core.autocrlf=false -c core.attributesFile=/dev/null)"
   if [ "$present" != "$committed" ]
   then
     git --no-pager diff --stat "$committed" "$present"
