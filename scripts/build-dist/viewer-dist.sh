@@ -6,6 +6,7 @@
 #
 #   viewer-dist.sh export <dir>   write the pinned ts-mono commit's files to <dir>
 #   viewer-dist.sh check <build>  compare a viewer build with the committed bundle
+#   viewer-dist.sh packaged       compare the checkout's bundle files with the committed bundle
 set -euo pipefail
 
 DIST=src/inspect_ai/_view/dist
@@ -54,31 +55,43 @@ export_source() {
   echo "Exported ts-mono $pinned to $dest"
 }
 
+# Prints the id of the git tree holding a directory's files as they are on
+# disk, ignored files included. The index is a temporary one, and git reads
+# the directory as its own work tree, so the checkout's index, .gitignore and
+# .gitattributes do not apply.
+tree_of() {
+  local dir="$1" git_dir index
+  git_dir="$(git rev-parse --absolute-git-dir)"
+  index="$(mktemp -d "$TEMP_ROOT/viewer-dist-index.XXXXXX")/index"
+  GIT_INDEX_FILE="$index" git --git-dir="$git_dir" --work-tree="$dir" -C "$dir" add --all --force .
+  GIT_INDEX_FILE="$index" git --git-dir="$git_dir" write-tree
+}
+
+# Prints the id of the committed bundle's tree; fails if the commit has no
+# such directory.
+committed_tree() {
+  local entry
+  entry="$(git ls-tree HEAD "$DIST")"
+  [ "${entry%% *}" = 040000 ] && git rev-parse "HEAD:$DIST"
+}
+
+NOT_COMMITTED="$DIST is missing or not a directory in the commit."
+
 # Compares the build output with the committed bundle as git trees, not
 # through the working tree: the build's copy into the bundle can be skipped,
 # and the working tree follows .gitignore and .gitattributes, which a pull
 # request controls. A tree hash covers paths, contents, modes, symlinks and
 # submodules. Source maps are built but not committed.
 check_dist() {
-  local build="$1" git_dir built entry committed
+  local build="$1" built committed
   if [ ! -d "$build" ]
   then
     fail "Viewer build output $build not found."
   fi
   build="$(cd "$build" && pwd)"
   find "$build" -type f -name '*.map' -delete
-  git_dir="$(git rev-parse --absolute-git-dir)"
-  GIT_INDEX_FILE="$(mktemp -d "$TEMP_ROOT/viewer-dist-index.XXXXXX")/index"
-  export GIT_INDEX_FILE
-  git --git-dir="$git_dir" --work-tree="$build" -C "$build" add --all --force .
-  built="$(git --git-dir="$git_dir" write-tree)"
-  unset GIT_INDEX_FILE
-  entry="$(git ls-tree HEAD "$DIST")"
-  if [ "${entry%% *}" != 040000 ]
-  then
-    fail "$DIST is missing or not a directory in the commit."
-  fi
-  committed="$(git rev-parse "HEAD:$DIST")"
+  built="$(tree_of "$build")"
+  committed="$(committed_tree)" || fail "$NOT_COMMITTED"
   if [ "$built" != "$committed" ]
   then
     git --no-pager diff --stat "$committed" "$built"
@@ -95,20 +108,45 @@ check_dist() {
   echo "$DIST matches the build of the pinned ts-mono source ($committed)."
 }
 
-if [ "$#" -ne 2 ]
-then
-  fail "Usage: viewer-dist.sh export <dir> | check <build>"
-fi
+# The distributions package the bundle's files from the checkout, not from
+# the commit, so the directory must hold exactly the committed files. An
+# added file would ship even if it is ignored (a source map, for example),
+# and so would content changed since, or by, the checkout.
+check_packaged() {
+  local committed present
+  committed="$(committed_tree)" || fail "$NOT_COMMITTED"
+  if [ ! -d "$DIST" ] || [ -L "$DIST" ]
+  then
+    fail "$DIST is missing or not a directory in the checkout."
+  fi
+  present="$(tree_of "$PWD/$DIST")"
+  if [ "$present" != "$committed" ]
+  then
+    git --no-pager diff --stat "$committed" "$present"
+    fail "$DIST in the checkout is not the committed bundle; the distributions would package the files above."
+  fi
+  echo "$DIST in the checkout is the committed bundle ($committed)."
+}
+
+usage() {
+  fail "Usage: viewer-dist.sh export <dir> | check <build> | packaged"
+}
+
+case "${1:-}" in
+  export | check) [ "$#" -eq 2 ] || usage ;;
+  packaged) [ "$#" -eq 1 ] || usage ;;
+  *) usage ;;
+esac
 
 # Paths given on the command line are relative to the caller's directory.
-case "$2" in
+case "${2:-}" in
   /*) path="$2" ;;
-  *) path="$PWD/$2" ;;
+  *) path="$PWD/${2:-}" ;;
 esac
 cd "$(git rev-parse --show-toplevel)"
 
 case "$1" in
   export) export_source "$path" ;;
   check) check_dist "$path" ;;
-  *) fail "Unknown command '$1'. Usage: viewer-dist.sh export <dir> | check <build>" ;;
+  packaged) check_packaged ;;
 esac

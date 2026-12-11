@@ -144,7 +144,10 @@ repository (`ghcr.io/UKGovernmentBEIS/...`, which Docker rejects as
 uppercase); that is how the 0.3.279 publish failed.
 `release.yml`'s publish job runs `publish-dist` from the run's own commit
 (a second checkout into `.ci/`), not from the tag, so a recovery dispatch on
-`main` publishes an older tag with the current publish steps.
+`main` publishes an older tag with the current publish steps. Its build job
+does the same with `build-dist`: the run's commit is checked out at the
+workspace root and the tag into `release-source/`, which the action builds as
+its `source`, the layout `publish-parity.yml` uses.
 
 Both registries build in a job without `id-token`, so the dependencies and
 build tools never run where they could publish. The PyPI `build` job checks
@@ -174,6 +177,13 @@ the build. Every job that builds the distributions runs the check: `build` in
 `release.yml` and `publish.yml`, `release-pr-checks.yml` on the release PR
 head, and `publish-parity.yml` on the tag it rebuilds.
 
+The distributions package the bundle's files from the checkout, not from the
+commit. So the check also fails unless the checkout's `dist` directory holds
+exactly the committed files (`viewer-dist.sh packaged`): an added file, even
+an ignored one such as a source map, or changed content stops the build. The
+sandbox tools are downloaded and digest-gated after the viewer steps, so they
+are packaged right after they are verified.
+
 The comparison is the one `dist-validation` (`log_viewer.yml`) makes on pull
 requests and pushes to `main`; both call `scripts/build-dist/viewer-dist.sh
 check`. It hashes the build output, without source maps, as a git tree and
@@ -181,7 +191,9 @@ compares it with the `dist` tree in the commit. `dist-validation` builds in
 the submodule. `build-dist` builds a copy of the pinned commit's files outside
 the checkout (`viewer-dist.sh export`), because a build in the submodule
 replaces `dist` with its output, source maps included, and the distributions
-are packaged from that checkout. These jobs restore no cache and set
+are packaged from that checkout. It reads pnpm's version from that copy,
+removes any build output the pinned commit holds, and fails if the build
+selects no package. These jobs restore no cache and set
 `cache-mode: none`, so the viewer's dependencies come from ts-mono's lockfile
 and the npm registry, which a release build therefore needs.
 
@@ -189,9 +201,10 @@ The release PR's checks show a mismatch before the merge. A tag whose bundle
 does not match cannot be built by `release.yml` or `publish.yml`: merge a PR
 that rebuilds `dist` and release the next version. A dispatched
 `publish-parity.yml` run for an older version fails the same way if that tag's
-bundle does not match its pin. `release.yml` and `publish.yml` build with the
-`build-dist` at the tag, so a recovery or break-glass build of a tag older
-than the check does not run it.
+bundle does not match its pin, and so does a recovery dispatch of
+`release.yml`, which builds the tag with the run's own `build-dist`.
+`publish.yml` runs on the tag, with the workflow and `build-dist` at the tag,
+so a break-glass build of a tag older than the check does not run it.
 
 ## Sandbox tools S3 publishing
 
@@ -389,7 +402,9 @@ Re-running the Release workflow is safe at any point.
 - **Dispatch `publish.yml`** on the tag, typing the tag to confirm; this may
   publish a tag that is not on `main`. It runs the workflow and actions as
   they are at the tag, so it cannot publish a tag whose publish steps are
-  broken (such as 0.3.279); use the recovery dispatch of `release.yml`. Dispatch `npm-publish.yml` on the tag
+  broken (such as 0.3.279), and it runs the [viewer bundle
+  check](#viewer-bundle-check) only for a tag that has it; use the recovery
+  dispatch of `release.yml`. Dispatch `npm-publish.yml` on the tag
   with dry-run unchecked.
 
 None of these deploy the docs; the next release's deploy includes their
