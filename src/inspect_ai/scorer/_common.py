@@ -105,9 +105,8 @@ def match_str(
         if location == "exact":
             # exact stays actually exact: no punctuation trimming, so
             # "(42)" does not match a target of "42" under exact
-            return normalize_number(v, trim_punctuation=False), _numbers_equal(
-                v, t, trim_punctuation=False
-            )
+            answer = normalize_number(v, trim_punctuation=False)
+            return answer, _numbers_equal(v, t, trim_punctuation=False)
         if location == "end":
             words.reverse()
         number = next((word for word in words if _is_number(word)), None)
@@ -198,7 +197,9 @@ def _exact_integer(s: str, *, trim_punctuation: bool = True) -> int | None:
     Returns None for non-integers, for values float() rejects or makes
     non-finite (so "1e999" stays rejected), and for anything only the
     Unicode fallback accepts: a fallback parse goes through float, so an
-    integral result there is still approximate.
+    integral result there is still approximate. The finite-float check also
+    bounds the int() conversion (at most ~309 digits), so an answer like
+    "1e999999999" cannot stall scoring.
     """
     s_cleaned = _clean_numeric_word(s) if trim_punctuation else s
     try:
@@ -226,15 +227,6 @@ def _numbers_equal(value: str, target: str, *, trim_punctuation: bool = True) ->
 
 def _is_number(s: str) -> bool:
     return _parse_number(s) is not None
-
-
-def first_number_normalized(words: list[str]) -> str:
-    number = next((word for word in words if _is_number(word)), None)
-    return normalize_number(number) if number is not None else ""
-
-
-def all_numbers_normalized(words: list[str]) -> list[str]:
-    return [normalize_number(word) for word in words if _is_number(word)]
 
 
 def normalize_number(

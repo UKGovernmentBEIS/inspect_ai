@@ -640,7 +640,9 @@ def test_exact_spellings_match(answer: str) -> None:
     assert _numeric_match(f"ANSWER: {answer}", "187503")
 
 
-@pytest.mark.parametrize("answer", ["187503", "187503.0", "1.87503e5", "１８７５０３"])
+@pytest.mark.parametrize(
+    "answer", ["187503", "187503.0", "1.87503e5", "187,503", "１８７５０３"]
+)
 def test_exact_spellings_differ(answer: str) -> None:
     assert not _numeric_match(f"ANSWER: {answer}", "187500")
 
@@ -655,7 +657,7 @@ def test_fullwidth_separator_uses_approximate_fallback() -> None:
     assert _numeric_match("ANSWER: １８７５０３．０", "187503")
     assert _numeric_match(
         "ANSWER: １８７５０３．０", "187500"
-    )  # documented limit: fallback parses stay approximate
+    )  # documented limit: fallback parses stay approximate (a later fix may flip this)
 
 
 def test_non_integers_keep_float_formatting() -> None:
@@ -691,3 +693,31 @@ def test_unchanged_small_cases() -> None:
     assert not _numeric_match("ANSWER: 25", "5")
     assert _numeric_match("ANSWER: 12000", "12000")
     assert not _numeric_match("ANSWER: 12001", "12000")
+
+
+def test_negative_integers_and_zero() -> None:
+    assert not _numeric_match("ANSWER: -187503", "-187500")
+    assert _numeric_match("ANSWER: -187503", "-187503")
+    # decided by value: -0 equals 0
+    assert _numeric_match("ANSWER: -0", "0")
+
+
+def test_any_location_skips_an_earlier_near_miss() -> None:
+    assert _numeric_match("187500 or 187503", "187503", location="any")
+
+
+def test_huge_exponent_does_not_stall_exact_location() -> None:
+    # the finite-float check runs before Decimal/int; without it this takes minutes
+    assert not _numeric_match("1e999999999", "5", location="exact")
+    assert _numeric_match("0e999999999", "0", location="exact")
+
+
+@pytest.mark.anyio
+async def test_numeric_near_miss_scores_incorrect_with_unchanged_answer() -> None:
+    scorer = match(numeric=True)
+    state = simple_task_state(model_output="ANSWER: 187503")
+    result = await scorer(state, Target(["187500"]))
+
+    assert result is not None
+    assert result.text == INCORRECT
+    assert result.answer == "1.875e+05"
