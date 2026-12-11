@@ -827,6 +827,13 @@ CAPITALS = ["Berlin", "Madrid", "Paris", "Rome"]
         ("ANSWER: `A` or `B`", set()),
         ("ANSWER: *A* or *B*", set()),
         ("ANSWER: 'a' or 'b' are both wrong", set()),
+        # a wrapped letter reads like the bare letter, never better
+        ("ANSWER: (C) Berlin", set()),
+        ("ANSWER: (A) or B", set()),
+        ("ANSWER: [A] is wrong", set()),
+        ("ANSWER: **A** *B*", set()),
+        ("ANSWER: $A *B*", set()),
+        ("ANSWER: (C]", set()),
         # a wrapped letter later in the line is left alone, as on main
         ("ANSWER: B (I)", {"Madrid"}),
         # "_answer_" inside an identifier is not a decorated label
@@ -879,6 +886,9 @@ async def test_answer_decoration_parsing_is_linear(answer: str) -> None:
         ("ANSWER: (B) and (C)", {"Madrid", "Paris"}),
         ("ANSWER: `B` `C`", {"Madrid", "Paris"}),
         ("ANSWER: 'B' and 'C'", {"Madrid", "Paris"}),
+        ("ANSWER: (B) C D", {"Madrid", "Paris", "Rome"}),
+        ("ANSWER: **B** *C*", {"Madrid", "Paris"}),
+        ("ANSWER: $B, *C*", {"Madrid", "Paris"}),
     ],
 )
 @pytest.mark.anyio

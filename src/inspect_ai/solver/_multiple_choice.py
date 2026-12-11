@@ -98,6 +98,7 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
         r"\1",
         state.output.completion,
     )
+    completion = _strip_answer_decoration(completion)
     completion = re.sub(
         r"\*\*\s*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\*\*", r"\1", completion
     )
@@ -106,7 +107,6 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
         r"\1\2\3",
         completion,
     )
-    completion = _strip_answer_decoration(completion)
 
     # First check whether the string strictly ends with the expected answer
     # In this case, we're looking for a single line which contains the expected
@@ -175,12 +175,8 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
             answers = {single_tokens[0]}
             return answers
 
-        # A letter followed by its own option text ("ANSWER: D chromatin
-        # remodeling") names that option; any other trailing text does not, so
-        # "ANSWER: I don't know" never reads as I.
-        # The rest of the answer line is read in full, not the regex capture,
-        # which stops at punctuation ("ANSWER: A non-linear" must not read as A).
-        # An uppercase letter is required, so "ANSWER: a lot" stays prose.
+        # An uppercase letter followed by exactly its option's text names that
+        # option. The whole answer line is compared, since the capture stops at "-".
         answer_line = completion[last_match.start(1) :].partition("\n")[0]
         letter_and_text = re.fullmatch(r"[ \t]*+([A-Z])[ \t]++(\S.*)", answer_line)
         if letter_and_text and letter_and_text.group(1) in allowed_options:
@@ -195,31 +191,32 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
 # Markdown emphasis or a code span closed around the label ("**ANSWER:** C",
 # "*Answer*: C", "**Final Answer:** C"); the colon may sit inside or outside.
 _DECORATED_LABEL = re.compile(
-    r"(?im)(?<![\w*_\x60])(\*\*|__|\*|_|\x60)[ \t]*+((?:final[ \t]+)?answer)"
+    r"(?i)(?<![\w*_\x60])(\*\*|__|\*|_|\x60)[ \t]*+((?:final[ \t]+)?answer)"
     r"[ \t]*+(:?)[ \t]*+\1[ \t]*+(:?)"
 )
-# A single label inside closed emphasis, code, bracket or quote marks ("`C`",
-# "*C*", "(C)", "[C]", "'C'", "\"C\"").
-_WRAPPED_LABEL = re.compile(
-    r"(?<![\w*_\x60'\"])(?:(\*\*|__|\*|_|\x60|'|\")([A-Za-z\d])\1|[(\[]([A-Za-z\d])([)\]]))"
-    r"(?![\w*_\x60'\"])"
-)
-_ANSWER_LINE = re.compile(r"(?im)(answer[ \t]*+:[ \t]*+)([^\n]*)")
 # A wrapper opened right after the label and closed at the end of that line
-# ("ANSWER: **C) Paris**"), with no other wrapper inside. Unclosed wrappers are
-# left alone.
+# ("ANSWER: **C) Paris**"), with no other wrapper inside.
 _LINE_WRAPPED_AFTER_LABEL = re.compile(
     r"(?im)(answer[ \t]*+:[ \t]*+)(\*\*|__|\*|_|\x60)(?=[A-Za-z\d])([^\n*_\x60]*?)\2"
     r"([ \t]*+\.?[ \t]*+)$"
 )
-# The "$" the default templates use in "ANSWER: $LETTER", copied literally.
-_DOLLAR_AFTER_LABEL = re.compile(r"(?im)(answer[ \t]*+:[ \t]*+)\x24(?=[A-Za-z\d]\b)")
+# A single label in a closed pair of emphasis, code, quote or bracket marks
+# ("*C*", "`C`", "'C'", "(C)", "[C]"), or after the "$" that the default
+# templates' "ANSWER: $LETTER" invites models to copy ("$C").
+_WRAPPED_LABEL = re.compile(
+    r"(?<![\w*_\x60'\"\x24])"
+    r"(?:(\*\*|__|\*|_|\x60|'|\")(?P<a>[A-Za-z\d])\1|\((?P<b>[A-Za-z\d])\)"
+    r"|\[(?P<c>[A-Za-z\d])\]|\x24(?P<d>[A-Za-z\d]))"
+    r"(?![\w*_\x60'\"])"
+)
+_ANSWER_LINE = re.compile(r"(?i)(answer[ \t]*+:[ \t]*+)([^\n]*)")
 
 
 def _strip_answer_decoration(completion: str) -> str:
-    """Remove markdown, code, bracket and quote marks around the answer.
+    """Remove markdown, code, quote and bracket marks around the answer.
 
-    Only closed pairs are removed, so "ANSWER: **A" keeps its current result.
+    A decorated answer then reads like its undecorated form, never better. Only
+    closed pairs are removed, so "ANSWER: **A" keeps its current result.
     """
 
     def label(m: re.Match[str]) -> str:
@@ -227,28 +224,22 @@ def _strip_answer_decoration(completion: str) -> str:
 
     completion = _DECORATED_LABEL.sub(label, completion)
     completion = _LINE_WRAPPED_AFTER_LABEL.sub(r"\1\3\4", completion)
-    completion = _ANSWER_LINE.sub(_unwrap_answer_labels, completion)
-    return _DOLLAR_AFTER_LABEL.sub(r"\1", completion)
+    return _ANSWER_LINE.sub(_unwrap_answer_labels, completion)
 
 
 def _unwrap_answer_labels(line: re.Match[str]) -> str:
-    """Unwrap a label that opens the answer ("ANSWER: (C) Paris" -> "C) Paris").
+    """Unwrap every wrapped label on an answer line that opens with one.
 
-    When the answer names several wrapped labels ("(A) or (B)", "*C*, *D*"),
-    every one is unwrapped, so the answer reads like its undecorated form
-    ("A or B", "C, D") rather than as its first label. A wrapped label later in
-    the line ("ANSWER: B (I)") is left alone.
+    "(A) or (B)" reads as "A or B" and "*C*, *D*" as "C, D", like their
+    undecorated forms. A line that does not open with a wrapped label
+    ("ANSWER: B (I)") is left alone.
     """
     prefix, rest = line.group(1), line.group(2)
-    wrapped = list(_WRAPPED_LABEL.finditer(rest))
-    if not wrapped or wrapped[0].start() != 0:
+    if not _WRAPPED_LABEL.match(rest):
         return line.group(0)
-    if len(wrapped) > 1:
-        return prefix + _WRAPPED_LABEL.sub(lambda m: m.group(2) or m.group(3), rest)
-    first = wrapped[0]
-    # a closing bracket stays, as in the undecorated "ANSWER: C) Paris"
-    unwrapped = first.group(2) or first.group(3) + first.group(4)
-    return prefix + unwrapped + rest[first.end() :]
+    return prefix + _WRAPPED_LABEL.sub(
+        lambda m: m["a"] or m["b"] or m["c"] or m["d"], rest
+    )
 
 
 def _same_option_text(text: str, option: str) -> bool:
