@@ -1253,6 +1253,34 @@ def test_csv_explicit_utf8_preserves_bom(tmp_path: Path) -> None:
     assert dataset[0].target == "résumé"
 
 
+def test_file_dataset_csv_bom_input_first(tmp_path: Path) -> None:
+    # A BOM (as written by Excel's "CSV UTF-8") must not break the
+    # dispatcher the way it was fixed for csv_dataset().
+    csv_file = tmp_path / "input_first.csv"
+    body = "input,target\nwhat is 2+2,4\ncapital of France,Paris\n"
+    csv_file.write_bytes(body.encode("utf-8-sig"))
+
+    dataset = file_dataset(str(csv_file))
+
+    assert len(dataset) == 2
+    assert dataset[0].input == "what is 2+2"
+    assert dataset[0].target == "4"
+    assert dataset[1].input == "capital of France"
+    assert dataset[1].target == "Paris"
+
+
+def test_file_dataset_csv_bom_id_first(tmp_path: Path) -> None:
+    # With the id column first, a BOM must not silently strip the id
+    # header (which previously left every sample's id as None).
+    csv_file = tmp_path / "id_first.csv"
+    body = "id,input,target\ns1,what is 2+2,4\ns2,capital of France,Paris\n"
+    csv_file.write_bytes(body.encode("utf-8-sig"))
+
+    dataset = file_dataset(str(csv_file))
+
+    assert [sample.id for sample in dataset] == ["s1", "s2"]
+
+
 def write_ragged_csv(tmp_path: Path, body: str) -> str:
     path = tmp_path / "data.csv"
     path.write_text(body, newline="")
