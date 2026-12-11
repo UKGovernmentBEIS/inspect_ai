@@ -4,21 +4,30 @@ from string import ascii_uppercase
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+)
 
 from inspect_ai._eval.task import Task
 from inspect_ai._eval.task.epochs import Epochs
 from inspect_ai._eval.task.util import split_spec
 from inspect_ai._util.content import ContentImage, ContentText
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
+from inspect_ai._util.registry import DisallowedRegistryArg, create_registry_object
 from inspect_ai._util.version import verify_required_version
 from inspect_ai.dataset import Dataset, FieldSpec, Sample, hf_dataset
 from inspect_ai.dataset._dataset import DatasetRecord
 from inspect_ai.dataset._sources.util import check_sample_input_media
 from inspect_ai.dataset._util import read_description
 from inspect_ai.model import ChatMessageUser
-from inspect_ai.scorer._scorer import Scorer, ScorerSpec
-from inspect_ai.solver._solver import Solver, SolverSpec
+from inspect_ai.scorer._scorer import Scorer
+from inspect_ai.solver._solver import Solver
+from inspect_ai.util._resource import literal_resources
 
 if TYPE_CHECKING:
     from inspect_ai.model import ChatMessage
@@ -54,6 +63,59 @@ class HFScorer(BaseModel):
     args: dict[str, Any] = Field(default_factory=dict)
 
 
+HF_SOLVER_ARGS: dict[str, dict[str, Any]] = {
+    "prompt_template": {"template": str},
+    "system_message": {"template": str},
+    "user_message": {"template": str},
+    "chain_of_thought": {"template": str},
+    "use_tools": {},
+    "generate": {
+        "max_tokens": int,
+        "temperature": float,
+        "top_p": float,
+        "top_k": int,
+        "seed": int,
+        "stop_seqs": list[str],
+        "frequency_penalty": float,
+        "presence_penalty": float,
+    },
+    "self_critique": {"critique_template": str, "completion_template": str},
+    "multiple_choice": {
+        "template": str,
+        "cot": bool,
+        "multiple_correct": bool,
+        "max_tokens": int,
+    },
+}
+"""Arguments an `eval.yaml` may pass to each solver, with their types."""
+
+_MODEL_GRADED_ARGS: dict[str, Any] = {
+    "template": str,
+    "instructions": str,
+    "grade_pattern": str,
+    "include_history": bool,
+    "partial_credit": bool,
+}
+
+HF_SCORER_ARGS: dict[str, dict[str, Any]] = {
+    "includes": {"ignore_case": bool},
+    "match": {
+        "location": Literal["begin", "end", "any", "exact"],
+        "ignore_case": bool,
+        "numeric": bool,
+    },
+    "pattern": {"pattern": str, "ignore_case": bool, "match_all": bool},
+    "answer": {"pattern": Literal["letter", "word", "line"]},
+    "exact": {},
+    "f1": {"stop_words": list[str]},
+    "model_graded_qa": _MODEL_GRADED_ARGS,
+    "model_graded_fact": _MODEL_GRADED_ARGS,
+    "choice": {},
+    "math": {},
+}
+"""Arguments an `eval.yaml` may pass to each scorer, with their types."""
+
+
 @dataclass
 class HFFieldSpec(FieldSpec):
     choices: str | list[str] | None = field(default=None)  # type: ignore[assignment]
@@ -82,26 +144,104 @@ class HFTask(BaseModel):
     scorers: list[HFScorer] = Field(min_length=1)
 
 
+MAX_EVAL_YAML_BYTES = 1024 * 1024
+"""Largest `eval.yaml` that will be read."""
+
+
+class _NoAliasLoader(yaml.SafeLoader):
+    """Safe YAML loader that refuses aliases (`*name`)."""
+
+    def compose_node(self, parent: yaml.Node | None, index: int) -> yaml.Node | None:
+        if self.check_event(yaml.AliasEvent):
+            raise PrerequisiteError("YAML aliases are not supported in eval.yaml.")
+        return super().compose_node(parent, index)
+
+
 def _load_eval_yaml(path: Path) -> dict[str, Any]:
     """Read a Hub-delivered eval.yaml as UTF-8.
 
     YAML is UTF-8 by spec, but ``open`` defaults to the locale encoding,
     which crashes or silently corrupts non-ASCII task configs on Windows
     (cp1252) and under the C locale (#5597).
+
+    Files larger than `MAX_EVAL_YAML_BYTES` and YAML aliases are refused.
     """
+    with open(path, "rb") as f:
+        content = f.read(MAX_EVAL_YAML_BYTES + 1)
+    if len(content) > MAX_EVAL_YAML_BYTES:
+        raise PrerequisiteError(
+            f"eval.yaml file at {path} is larger than the "
+            f"{MAX_EVAL_YAML_BYTES} byte limit."
+        )
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return cast(dict[str, Any], yaml.safe_load(f))
+        text = content.decode("utf-8")
     except UnicodeDecodeError as ex:
         raise PrerequisiteError(
             f"eval.yaml file at {path} is not valid UTF-8: {ex}"
         ) from ex
+    return cast(dict[str, Any], yaml.load(text, Loader=_NoAliasLoader))
+
+
+def _hf_spec_args(
+    task_name: str,
+    kind: Literal["solver", "scorer"],
+    name: str,
+    args: dict[str, Any],
+    schema: dict[str, Any],
+) -> None:
+    """Check `eval.yaml` arguments for a solver or scorer against its schema.
+
+    Raises:
+        PrerequisiteError: An argument is not in the schema or its value
+            does not have the schema's type.
+    """
+    for arg, value in args.items():
+        context = f"Task '{task_name}' {kind} '{name}' argument '{arg}'"
+        if arg not in schema:
+            supported = ", ".join(f"'{a}'" for a in schema) or "none"
+            advice = (
+                " The grader model is set by the eval (for example "
+                "`--model-role grader=<model>`), not by eval.yaml."
+                if arg == "model" and name.startswith("model_graded")
+                else ""
+            )
+            raise PrerequisiteError(
+                f"{context} is not supported in eval.yaml "
+                f"(supported arguments: {supported}).{advice}"
+            )
+        try:
+            TypeAdapter(schema[arg]).validate_python(value, strict=True)
+        except ValidationError as ex:
+            raise PrerequisiteError(
+                f"{context} is not a valid value: {ex.errors()[0]['msg']}."
+            ) from None
+
+
+def _hf_create(
+    task_name: str,
+    kind: Literal["solver", "scorer"],
+    name: str,
+    args: dict[str, Any],
+) -> object:
+    """Create a built-in solver or scorer from `eval.yaml` arguments.
+
+    No model or registry object is built from the arguments, and template
+    arguments are used as literal text, never read as a file or URL.
+    """
+    schema = (HF_SOLVER_ARGS if kind == "solver" else HF_SCORER_ARGS)[name]
+    _hf_spec_args(task_name, kind, name, args, schema)
+    try:
+        with literal_resources():
+            return create_registry_object(kind, name, args, allowed_types=frozenset())
+    except DisallowedRegistryArg as ex:
+        raise PrerequisiteError(
+            f"Task '{task_name}' {kind} '{name}' argument '{'.'.join(ex.path)}': "
+            f"{ex.kind} cannot be created from eval.yaml."
+        ) from None
 
 
 def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
     """Build a Task from a full config definition (solvers, scorers, dataset, etc.)."""
-    from inspect_ai._eval.loader import scorer_from_spec, solver_from_spec
-
     try:
         from huggingface_hub import errors as hf_errors
         from huggingface_hub import hf_hub_download
@@ -158,6 +298,11 @@ def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
         if name is not None and hf_task.id != name:
             continue
 
+        # use id disambiguator if more than 1 task
+        name_for_task = (
+            f"{task_name}/{hf_task.id}" if len(task_configs) > 1 else task_name
+        )
+
         # create dataset
         dataset = _hf_task_dataset(repo_id, revision, hf_task)
 
@@ -165,33 +310,19 @@ def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
         if hf_task.shuffle_choices:
             dataset.shuffle_choices()
 
-        # Build solvers
-        solvers: list[Solver] = []
-        for solver in hf_task.solvers:
-            solvers.append(
-                solver_from_spec(
-                    SolverSpec(
-                        solver=solver.name, args=solver.args, args_passed=solver.args
-                    )
-                )
-            )
+        # Build solvers and scorers
+        solvers = [
+            cast(Solver, _hf_create(name_for_task, "solver", s.name, s.args))
+            for s in hf_task.solvers
+        ]
+        scorers = [
+            cast(Scorer, _hf_create(name_for_task, "scorer", s.name, s.args))
+            for s in hf_task.scorers
+        ]
 
-        # Build scorers
-        scorers: list[Scorer] = []
-        for scorer in hf_task.scorers:
-            scorers.append(
-                scorer_from_spec(
-                    ScorerSpec(
-                        scorer=scorer.name,
-                    ),
-                    task_path=None,
-                    **scorer.args,
-                )
-            )
-
-        # Build and return task (use id disambiguator if more than 1 task)
+        # Build and return task
         task = Task(
-            name=f"{task_name}/{hf_task.id}" if len(task_configs) > 1 else task_name,
+            name=name_for_task,
             dataset=dataset,
             solver=solvers,
             scorer=scorers,
