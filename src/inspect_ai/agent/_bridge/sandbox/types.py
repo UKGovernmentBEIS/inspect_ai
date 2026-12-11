@@ -96,6 +96,7 @@ class SandboxAgentBridge(AgentBridge):
         self.port = port
         self.mcp_server_configs = mcp_server_configs or []
         self.bridged_tools = {}
+        self.bridged_tools_instructions = {}
         self.served_tools = {}
         self.proposal_exempt_servers = proposal_exempt_servers or set()
         self.forward_client_headers = resolve_forward_client_headers(
@@ -132,6 +133,9 @@ class SandboxAgentBridge(AgentBridge):
     bridged_tools: dict[str, dict[str, Tool]]
     """Registry of bridged tools by server name, then tool name."""
 
+    bridged_tools_instructions: dict[str, str]
+    """Optional MCP initialize instructions by bridged server name."""
+
     served_tools: dict[BridgedToolId, ToolInfo]
     """What `list_tools` serves the scaffold for each bridged tool.
 
@@ -157,10 +161,16 @@ class SandboxAgentBridge(AgentBridge):
     """Host tools run only against a grant minted here from a response."""
 
     def register_bridged_tools(
-        self, server: str, tools: dict[str, Tool], require_proposal: bool = True
+        self,
+        server: str,
+        tools: dict[str, Tool],
+        require_proposal: bool = True,
+        instructions: str | None = None,
     ) -> None:
         """Register `tools` (by name) as bridged server `server`."""
         self.bridged_tools[server] = tools
+        if instructions is not None:
+            self.bridged_tools_instructions[server] = instructions
         for info in get_tools_info(list(tools.values())):
             self.served_tools[BridgedToolId(server=server, tool=info.name)] = info
         if not require_proposal:

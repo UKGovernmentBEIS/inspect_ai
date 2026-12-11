@@ -1613,3 +1613,145 @@ def test_mcp_server_sandbox_nodejs():
         Task(solver=[run_mcp_server()], sandbox=("docker", dockerfile.as_posix()))
     )[0]
     assert log.status == "success"
+
+
+@skip_if_no_mcp_package
+async def test_mcp_server_instructions_exposed():
+    plain_server = _test_server()
+    assert await plain_server.instructions() is None
+
+    instructions_text = "Always call echo before answering."
+    server = mcp_server_stdio(
+        name="demo",
+        command=sys.executable,
+        args=[MCP_TEST_SERVER, "--instructions", instructions_text],
+    )
+    assert await server.instructions() == instructions_text
+
+    async with mcp_connection(server):
+        assert await server.instructions() == instructions_text
+        filtered = cast(MCPToolSourceLocal, mcp_tools(server, tools=["echo"]))
+        assert await filtered.instructions() == instructions_text
+
+
+@skip_if_no_mcp_package
+def test_mcp_server_instructions_reach_react_model():
+    from inspect_ai.event._model import ModelEvent
+    from inspect_ai.model import ChatMessageSystem
+
+    instructions_text = "Always call echo before answering."
+    server = mcp_server_stdio(
+        name="demo",
+        command=sys.executable,
+        args=[MCP_TEST_SERVER, "--instructions", instructions_text],
+    )
+    log = eval(
+        Task(
+            dataset=[Sample(input="Say hello.")],
+            solver=react(tools=[server]),
+            message_limit=4,
+        ),
+        model="mockllm/model",
+    )[0]
+    assert log.status == "success"
+    assert log.samples is not None
+    model_events = [e for e in log.samples[0].events if isinstance(e, ModelEvent)]
+    assert model_events
+    system_msgs = [m for m in model_events[0].input if isinstance(m, ChatMessageSystem)]
+    assert system_msgs
+    system_text = system_msgs[0].text
+    if system_text.startswith("attachment://"):
+        system_text = log.samples[0].attachments[
+            system_text.removeprefix("attachment://")
+        ]
+    assert instructions_text in system_text
+    assert "demo" in system_text
+
+    # Also verify with prompt=None (no pre-existing system message) and submit=False
+    log_no_prompt = eval(
+        Task(
+            dataset=[Sample(input="Say hello.")],
+            solver=react(prompt=None, tools=[mcp_tools(server)], submit=False),
+        ),
+        model="mockllm/model",
+    )[0]
+    assert log_no_prompt.status == "success"
+    assert log_no_prompt.samples is not None
+    model_events = [
+        e for e in log_no_prompt.samples[0].events if isinstance(e, ModelEvent)
+    ]
+    assert model_events
+    system_msgs = [m for m in model_events[0].input if isinstance(m, ChatMessageSystem)]
+    assert system_msgs
+    system_text = system_msgs[0].text
+    if system_text.startswith("attachment://"):
+        system_text = log_no_prompt.samples[0].attachments[
+            system_text.removeprefix("attachment://")
+        ]
+    assert instructions_text in system_text
+
+
+@skip_if_no_mcp_package
+def test_mcp_server_http_instructions():
+    import time
+
+    from inspect_ai.event._model import ModelEvent
+    from inspect_ai.model import ChatMessageSystem
+    from inspect_ai.tool import mcp_server_http
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    instructions_text = "Always call ping before answering."
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            MCP_TEST_SERVER,
+            "--transport",
+            "streamable-http",
+            "--port",
+            str(port),
+            "--instructions",
+            instructions_text,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        # Wait for HTTP server to accept connections
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise TimeoutError(f"MCP HTTP test server did not start on port {port}")
+
+        server = mcp_server_http(name="demo", url=f"http://127.0.0.1:{port}/mcp")
+        log = eval(
+            Task(
+                dataset=[Sample(input="Say hello.")],
+                solver=react(tools=[server], submit=False),
+            ),
+            model="mockllm/model",
+        )[0]
+        assert log.status == "success"
+        assert log.samples is not None
+        model_events = [e for e in log.samples[0].events if isinstance(e, ModelEvent)]
+        assert model_events
+        system_msgs = [
+            m for m in model_events[0].input if isinstance(m, ChatMessageSystem)
+        ]
+        assert system_msgs
+        system_text = system_msgs[0].text
+        if system_text.startswith("attachment://"):
+            system_text = log.samples[0].attachments[
+                system_text.removeprefix("attachment://")
+            ]
+        assert instructions_text in system_text
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)

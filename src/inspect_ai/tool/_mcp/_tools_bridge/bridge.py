@@ -67,3 +67,10 @@ class BridgedToolsSpec:
     calls the model proposed (for Codex code mode, the `exec` call carrying the
     script), never the host tool call made from inside it.
     """
+
+    instructions: str | None = None
+    """Optional MCP server instructions returned in the initialize result.
+
+    If not specified, any instructions carried by MCP tools in `tools` are
+    forwarded automatically.
+    """
