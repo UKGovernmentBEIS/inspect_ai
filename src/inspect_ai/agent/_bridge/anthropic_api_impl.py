@@ -4,7 +4,7 @@ import base64
 import io
 from logging import getLogger
 from os import PathLike
-from typing import IO, Any, Literal, cast
+from typing import IO, Any, Literal, NamedTuple, cast
 
 from anthropic.types import (
     BrowserStateBlockParam,
@@ -30,7 +30,14 @@ from anthropic.types.beta import (
 )
 from shortuuid import uuid
 
-from inspect_ai._util.content import Content, ContentDocument, ContentImage, ContentText
+from inspect_ai._util.constants import NO_CONTENT
+from inspect_ai._util.content import (
+    Content,
+    ContentDocument,
+    ContentImage,
+    ContentReasoning,
+    ContentText,
+)
 from inspect_ai._util.images import as_data_uri
 from inspect_ai.model._chat_message import (
     ChatMessage,
@@ -57,6 +64,7 @@ from inspect_ai.model._providers.anthropic import (
     ToolParamDef,
     advisor_tool_info,
     anthropic_extra_body_fields,
+    assistant_internal,
     assistant_message_blocks,
     content_and_tool_calls_from_assistant_content_blocks,
     is_advisor_tool,
@@ -67,6 +75,10 @@ from inspect_ai.model._providers.anthropic import (
     is_tool_param,
     is_web_fetch_tool,
     is_web_search_tool,
+)
+from inspect_ai.model._reasoning import (
+    ReasoningCapsule,
+    split_content_with_reasoning,
 )
 from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
 from inspect_ai.tool._tool import Tool
@@ -221,7 +233,9 @@ async def inspect_anthropic_api_request_impl(
     message_class = BetaMessage if beta else Message
     message = message_class.model_construct(
         id=output.message.id or uuid(),
-        content=await assistant_message_blocks(output.message, beta=beta),
+        content=await assistant_message_blocks(
+            output.message, beta=beta, reasoning_as_think_tag=True
+        ),
         model=output.model,
         role="assistant",
         stop_reason=anthropic_stop_reason(output.stop_reason),
@@ -587,8 +601,18 @@ async def messages_from_anthropic_input(
                     param_content, tools_info
                 )
             )
+            restored = restore_bridged_assistant_content(assistant_content)
+            # the parser recorded each tool call's position against the
+            # unrestored content; move it past any items a split block added
+            positions = assistant_internal().client_tool_call_positions
+            for tool_call in tool_calls or []:
+                if tool_call.id in positions:
+                    positions[tool_call.id] = restored.starts[positions[tool_call.id]]
             messages.append(
-                ChatMessageAssistant(content=assistant_content, tool_calls=tool_calls)
+                ChatMessageAssistant(
+                    content=restored.content,
+                    tool_calls=tool_calls,
+                )
             )
 
             # record tool names for creating ChatMessageTool
@@ -665,6 +689,65 @@ async def messages_from_anthropic_input(
             raise RuntimeError(f"Unexpected message role: {param['role']}")
 
     return messages
+
+
+class RestoredContent(NamedTuple):
+    content: list[Content]
+    """The restored content."""
+    starts: list[int]
+    """For each index `i` of the input (and its length), the index in
+    `content` where input item `i` starts."""
+
+
+def restore_bridged_assistant_content(content: list[Content]) -> RestoredContent:
+    """Undo the text forms the bridge gives assistant content in its responses.
+
+    `message_block_params` sends reasoning that it can't send as an Anthropic
+    thinking block (no signature and no summary, e.g. `reasoning_content` from
+    an OpenAI-compatible server) as a `<think>` tag (`reasoning_to_think_tag`),
+    and empty text as `NO_CONTENT`. Clients echo both back as text blocks, so
+    restore them here: each `<think>` tag becomes a `ContentReasoning` with its
+    `internal`, `signature` and `redacted` fields, the text around a tag
+    becomes separate `ContentText`, and a text block that is exactly
+    `NO_CONTENT` becomes empty text. Other text is unchanged.
+
+    Also returns where each input item starts in the restored list, so
+    positions recorded against the input (`client_tool_call_positions`) can
+    be moved past the items a split block adds.
+
+    This mirrors `content_from_smuggled_reasoning` in `model._openai`, which
+    can't be imported here because `openai` isn't installed with the
+    Anthropic provider.
+    """
+    restored: list[Content] = []
+    starts: list[int] = []
+    for item in content:
+        starts.append(len(restored))
+        if not isinstance(item, ContentText):
+            restored.append(item)
+            continue
+        if item.text == NO_CONTENT:
+            restored.append(item.model_copy(update={"text": ""}))
+            continue
+        segments = split_content_with_reasoning(item.text)
+        if not any(isinstance(segment, ReasoningCapsule) for segment in segments):
+            restored.append(item)
+            continue
+        for segment in segments:
+            if isinstance(segment, ReasoningCapsule):
+                restored.append(
+                    ContentReasoning(
+                        reasoning=segment.reasoning,
+                        signature=segment.signature,
+                        redacted=segment.redacted,
+                        summary=segment.summary,
+                        internal=segment.internal,
+                    )
+                )
+            elif segment:
+                restored.append(ContentText(text=segment))
+    starts.append(len(restored))
+    return RestoredContent(content=restored, starts=starts)
 
 
 def content_block_to_contents(
