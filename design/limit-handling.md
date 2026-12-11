@@ -653,7 +653,9 @@ non-finite result. The base `_check_self()` logs the `SampleLimitEvent` for
 that error and then raises it with the limit read again after the event is
 delivered, and for cost and turn the value too; the token value and the
 message stay as the snapshot measured them. A transcript subscriber that
-changes the node during delivery is therefore reflected in those fields.
+changes the node during delivery is therefore reflected in those fields. If a
+subscriber clears the budget during delivery, the check fails with
+`TypeError` before visiting later nodes.
 
 The sample's time limit (a cancel scope) and working limit (a sample-wide
 cancellation) are outside these guarantees: they end the sample by
