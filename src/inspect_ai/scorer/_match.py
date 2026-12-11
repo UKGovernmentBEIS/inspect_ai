@@ -22,7 +22,8 @@ def match(
        numeric: Is this a numeric match? When True, currency symbols
           (`$`, `€`, `£`), thousands separators (`,`), and formatting
           markers (`*`, `_`) are stripped before numbers are normalized
-          and compared. The percent sign is not stripped: `60%` is
+          and compared. Integers are compared exactly; other numbers
+          to 5 significant digits. The percent sign is not stripped: `60%` is
           ambiguous (it could mean `60` or `0.6`), so an answer of `60%`
           will not match a numeric target of `60`. To accept a
           percentage-formatted answer, pass both forms as targets, e.g.
