@@ -1,6 +1,6 @@
 import threading
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from functools import partial
 from typing import Any
@@ -65,30 +65,8 @@ class TransformerLensAPI(ModelAPI):
         tool_choice: ToolChoice,
         config: GenerateConfig,
     ) -> ModelOutput:
-        # convert input to a list of strings
-        input_str = message_content_to_string(input)
-
-        torch_state = _capture_torch_state()
-
-        await _acquire_bridge_lock(self._generate_lock)
-        # whoever takes the handoff lock first releases the bridge lock: the
-        # worker thread once generate() returns, or this task if the thread
-        # never started
-        handoff = threading.Lock()
-        try:
-            input_and_response = await anyio.to_thread.run_sync(
-                partial(self._generate_sync, input_str, torch_state, handoff)
-            )
-        except BaseException:
-            if handoff.acquire(blocking=False):
-                self._generate_lock.release()
-            raise
-        assert isinstance(input_and_response, str), (
-            "List[str] and Tensor are not supported yet"
-        )
-
-        # crop off the input
-        response = input_and_response[len(input_str) :]
+        messages = message_content_to_list(input)
+        response = await self._generate_in_thread(messages)
 
         choice = ChatCompletionChoice(
             message=ChatMessageAssistant(
@@ -100,9 +78,31 @@ class TransformerLensAPI(ModelAPI):
 
         return ModelOutput(model=self.model_name, choices=[choice])
 
+    async def _generate_in_thread(self, messages: list[dict[str, str]]) -> Any:
+        torch_state = _capture_torch_state()
+
+        await _acquire_bridge_lock(self._generate_lock)
+        # whoever takes the handoff lock first releases the bridge lock: the
+        # worker thread once generate() returns, or this task if the thread
+        # never started
+        handoff = threading.Lock()
+        try:
+            return await anyio.to_thread.run_sync(
+                partial(
+                    self._generate_sync,
+                    messages,
+                    torch_state,
+                    handoff,
+                )
+            )
+        except BaseException:
+            if handoff.acquire(blocking=False):
+                self._generate_lock.release()
+            raise
+
     def _generate_sync(
         self,
-        input_str: str,
+        messages: list[dict[str, str]],
         torch_state: Callable[[], AbstractContextManager[None]],
         handoff: threading.Lock,
     ) -> Any:
@@ -114,9 +114,77 @@ class TransformerLensAPI(ModelAPI):
         # the bridge returns, even if the awaiting task was cancelled first
         try:
             with torch_state():
-                return self.model.generate(input=input_str, **self.tl_generate_args)
+                return self._generate_response(messages)
         finally:
             self._generate_lock.release()
+
+    def _generate_response(self, messages: list[dict[str, str]]) -> str:
+        """Generate a completion; call only while holding the bridge lock.
+
+        All bridge and tokenizer use, including chat template rendering and
+        decoding, happens here so that it runs under the lock.
+        """
+        tokenizer = getattr(self.model, "tokenizer", None)
+        if tokenizer is not None and getattr(tokenizer, "chat_template", None):
+            # Direct tokenization preserves the tokenizer's control-token handling.
+            input_tokens = tokenizer.apply_chat_template(
+                messages,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_tensors="pt",
+                return_dict=False,
+            )
+            # Templates handle special tokens unless the caller requests a BOS.
+            generation_args = {
+                "prepend_bos": False,
+                **self.tl_generate_args,
+                "return_type": "tokens",
+            }
+            # The template produces a single unpadded prompt. With tensor input,
+            # padding_side can make generate treat a genuine BOS token as padding.
+            generation_args.pop("padding_side", None)
+            model_config = getattr(
+                getattr(self.model, "original_model", None), "config", None
+            )
+            is_encoder_decoder = getattr(model_config, "is_encoder_decoder", False)
+            prepend_bos = generation_args["prepend_bos"]
+            if not is_encoder_decoder and (
+                prepend_bos
+                or (prepend_bos is None and self.model.cfg.default_prepend_bos)
+            ):
+                bos_token_id = tokenizer.bos_token_id
+                if bos_token_id is not None and (
+                    input_tokens.shape[-1] == 0
+                    or input_tokens[0, 0].item() != bos_token_id
+                ):
+                    tokens_with_bos = input_tokens.new_full(
+                        (1, input_tokens.shape[-1] + 1), bos_token_id
+                    )
+                    tokens_with_bos[:, 1:] = input_tokens
+                    input_tokens = tokens_with_bos
+
+            output_tokens = self.model.generate(input=input_tokens, **generation_args)
+            # The native HF generation path can return a structured result.
+            if isinstance(output_tokens, Mapping) and "sequences" in output_tokens:
+                output_tokens = output_tokens["sequences"]
+            # Only decoder-only models include the prompt in the output tokens.
+            completion_start = 0 if is_encoder_decoder else input_tokens.shape[-1]
+            response: str = tokenizer.decode(
+                output_tokens[0, completion_start:],
+                skip_special_tokens=True,
+            )
+            return response
+        else:
+            input_str = "".join(
+                f"{message['role']}: {message['content']}\n" for message in messages
+            )
+            input_and_response = self.model.generate(
+                input=input_str, **self.tl_generate_args
+            )
+            assert isinstance(input_and_response, str), (
+                "List[str] and Tensor are not supported yet"
+            )
+            return input_and_response[len(input_str) :]
 
 
 # TransformerBridge makes no thread-safety guarantees, so generate() calls on
@@ -195,12 +263,9 @@ def _capture_torch_state() -> Callable[[], AbstractContextManager[None]]:
     return apply
 
 
-def message_content_to_string(messages: list[ChatMessage]) -> str:
-    """Convert list of content in `ChatMessageAssistant`, `ChatMessageUser` or `ChatMessageSystem` to a string.
-
-    Modified from the HuggingFace provider.
-    """
-    out = ""
+def message_content_to_list(messages: list[ChatMessage]) -> list[dict[str, str]]:
+    """Convert chat messages to text-only role and content dictionaries."""
+    result = []
     for message in emulate_reasoning_history(messages):
         if isinstance(message.content, list):
             is_multimodal = any(
@@ -213,7 +278,6 @@ def message_content_to_string(messages: list[ChatMessage]) -> str:
                 raise NotImplementedError(
                     "TransformerLens provider does not support multimodal content, please provide text inputs only."
                 )
-            message.content = message.text
-        out += f"{message.role}: {message.content}\n"
+        result.append({"role": message.role, "content": message.text})
 
-    return out
+    return result

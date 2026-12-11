@@ -5,6 +5,10 @@ src/inspect_ai/_view/dist matches the build output. These tests run the
 check step's script against a temporary repository whose committed dist and
 build output each case changes. The build is not run, so the working-tree
 dist stays as committed, as it does when the build skips its copy.
+
+The step calls scripts/build-dist/viewer-dist.sh, which the release build
+(.github/actions/check-viewer-dist) also calls; tests/test_release_workflow.py
+covers that use.
 """
 
 import os
@@ -17,9 +21,10 @@ from collections.abc import Callable
 import pytest
 import yaml
 
-WORKFLOW = (
-    pathlib.Path(__file__).parents[1] / ".github" / "workflows" / "log_viewer.yml"
-)
+REPO_ROOT = pathlib.Path(__file__).parents[1]
+WORKFLOW = REPO_ROOT / ".github" / "workflows" / "log_viewer.yml"
+# The script the check step runs, by its path in the checkout.
+SCRIPT = pathlib.Path("scripts/build-dist/viewer-dist.sh")
 DIST = pathlib.Path("src/inspect_ai/_view/dist")
 BUILD = pathlib.Path("src/inspect_ai/_view/ts-mono/apps/inspect/dist")
 NOT_A_TREE = "src/inspect_ai/_view/dist is missing or not a directory in the commit"
@@ -62,6 +67,8 @@ class Repo:
             "RUNNER_TEMP": str(self.runner_temp),
         }
         self.git("init", "-q", str(self.root), cwd=tmp_path)
+        (self.root / SCRIPT).parent.mkdir(parents=True)
+        shutil.copy(REPO_ROOT / SCRIPT, self.root / SCRIPT)
         for directory in (DIST, BUILD):
             for name, content in FILES.items():
                 self.write(directory / name, content)
@@ -167,6 +174,32 @@ def test_check_fails_when_dist_differs_from_build(
     result = repo.run_check()
 
     assert result.returncode != 0, result.stdout + result.stderr
+
+
+def test_check_reads_the_committed_dist_not_the_working_tree(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo = Repo(tmp_path)
+    edit_committed(repo)
+    repo.commit_dist()
+    # An uncommitted copy of the build does not make the commit match.
+    repo.write(DIST / "assets" / "index.js", FILES["assets/index.js"])
+
+    result = repo.run_check()
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "is out of sync" in result.stdout
+
+
+def test_check_fails_without_a_build(tmp_path: pathlib.Path) -> None:
+    repo = Repo(tmp_path)
+    repo.commit_dist()
+    shutil.rmtree(repo.root / BUILD)
+
+    result = repo.run_check()
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "Viewer build output" in result.stdout
 
 
 def test_check_passes_when_git_excludes_match_built_files(
