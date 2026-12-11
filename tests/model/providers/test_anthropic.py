@@ -522,15 +522,24 @@ def test_anthropic_opus_5_5_reasoning_effort_is_adaptive(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("config", "effort"),
+    ("config", "model_extra_body", "effort"),
     [
-        (GenerateConfig(max_tokens=64), None),
-        (GenerateConfig(max_tokens=64, effort="low"), "low"),
-        (GenerateConfig(max_tokens=64, reasoning_effort="medium"), "medium"),
+        (GenerateConfig(max_tokens=64), None, None),
+        (GenerateConfig(max_tokens=64, effort="low"), None, "low"),
+        (GenerateConfig(max_tokens=64, reasoning_effort="medium"), None, "medium"),
+        # an `extra_body` model arg's `output_config` wins for the keys it
+        # sets, without dropping the schema; its other keys pass through
+        (
+            GenerateConfig(max_tokens=64, effort="low"),
+            {"output_config": {"effort": "high"}, "x_custom": 1},
+            "high",
+        ),
     ],
 )
 async def test_anthropic_response_schema_sent_as_output_config_format(
-    config: GenerateConfig, effort: str | None
+    config: GenerateConfig,
+    model_extra_body: dict[str, Any] | None,
+    effort: str | None,
 ) -> None:
     """A response_schema is sent as `output_config.format`, keeping any effort.
 
@@ -548,7 +557,10 @@ async def test_anthropic_response_schema_sent_as_output_config_format(
         red: int
         green: int
 
-    api = AnthropicAPI(model_name="claude-opus-4-6", api_key="test-key")
+    model_args: dict[str, Any] = (
+        {"extra_body": model_extra_body} if model_extra_body else {}
+    )
+    api = AnthropicAPI(model_name="claude-opus-4-6", api_key="test-key", **model_args)
     sent: list[dict[str, Any]] = []
 
     async def fake_perform(
@@ -578,7 +590,11 @@ async def test_anthropic_response_schema_sent_as_output_config_format(
     schema = output_config["format"]["schema"]
     assert set(schema["properties"]) == {"red", "green"}
     assert schema["additionalProperties"] is False
-    assert "output_format" not in request.get("extra_body", {})
+    extra_body = request.get("extra_body", {})
+    assert "output_format" not in extra_body
+    assert "output_config" not in extra_body
+    if model_extra_body:
+        assert extra_body["x_custom"] == 1
 
 
 def test_anthropic_opus_5_5_rejects_reasoning_tokens() -> None:

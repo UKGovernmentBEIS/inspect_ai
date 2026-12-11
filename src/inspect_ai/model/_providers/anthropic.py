@@ -1142,7 +1142,9 @@ class AnthropicAPI(ModelAPI):
 
                 # extra_body
                 if len(extra_body) > 0 or self.extra_body is not None:
-                    request[EXTRA_BODY] = extra_body | (self.extra_body or {})
+                    request[EXTRA_BODY] = extra_body | _merge_output_config(
+                        request, self.extra_body or {}
+                    )
 
                 # cache diagnostics: thread the previous response id forward. The
                 # SDK only exposes `diagnostics` on client.beta.messages.create,
@@ -6476,3 +6478,24 @@ def is_image_type(media_type: str) -> bool:
 
 def anthropic_extra_body_fields() -> list[str]:
     return ["metadata", "service_tier"]
+
+
+def _merge_output_config(
+    request: dict[str, Any], model_extra_body: dict[str, Any]
+) -> dict[str, Any]:
+    """Fold an `extra_body` model arg's `output_config` into the request's.
+
+    The SDK merges `extra_body` over the request body one key deep, so an
+    `output_config` there would replace the request's whole `output_config`,
+    dropping its `format` (the `response_schema`) as well as its `effort`.
+    Merge the two one level deep instead, with the model arg winning for the
+    keys it sets, and return the rest of `model_extra_body`.
+    """
+    extra_output_config = model_extra_body.get("output_config")
+    request_output_config = request.get("output_config")
+    if not isinstance(extra_output_config, dict) or not isinstance(
+        request_output_config, dict
+    ):
+        return model_extra_body
+    request["output_config"] = {**request_output_config, **extra_output_config}
+    return {k: v for k, v in model_extra_body.items() if k != "output_config"}

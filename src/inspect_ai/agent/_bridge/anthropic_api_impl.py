@@ -312,9 +312,9 @@ def generate_config_from_anthropic(json_data: dict[str, Any]) -> GenerateConfig:
             config.effort = effort
 
         # `output_config.format` is Anthropic's native structured-output request.
-        # The provider already sends `config.response_schema` as the
-        # `output_format` extra_body field under the structured-outputs beta, so
-        # the schema only needs mapping onto it -- the same mapping the OpenAI
+        # The provider already sends `config.response_schema` as
+        # `output_config.format` under the structured-outputs beta, so the
+        # schema only needs mapping onto it -- the same mapping the OpenAI
         # (`response_format`/`text.format`) and Google (`responseJsonSchema`)
         # paths already do. Without it a client asking for JSON silently gets
         # prose, which fails a JSON-field extractor as "no candidate" rather
