@@ -20,6 +20,7 @@ import os
 import shutil
 import stat
 from functools import partial
+from pathlib import Path, PurePosixPath
 
 import anyio.to_thread
 
@@ -144,3 +145,21 @@ async def ensure_context_dir(sample_root: str, *, private: bool) -> str:
     p = context_dir(sample_root)
     await anyio.to_thread.run_sync(partial(ensure_dir, local_path(p), private=private))
     return p
+
+
+async def ensure_storage_dir(sample_root: str, storage_subpath: str) -> None:
+    """Create a snapshot strategy's storage dir under ``sample_root``.
+
+    Each component of ``storage_subpath`` is created if absent, and a link
+    at any of them raises ``UnsafePathError``, so files the strategy copies
+    out of the sandbox land under ``sample_root``. Links above
+    ``sample_root`` are not checked.
+    """
+
+    def ensure() -> None:
+        path = Path(local_path(sample_root))
+        for part in PurePosixPath(storage_subpath).parts:
+            path = path / part
+            ensure_dir(path)
+
+    await anyio.to_thread.run_sync(ensure)

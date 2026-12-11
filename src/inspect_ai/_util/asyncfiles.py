@@ -1557,9 +1557,9 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         `local` is replaced rather than written through; an async fsspec
         filesystem (``gs://``, ``az://``, ...) downloads on fsspec's own
         event loop without blocking the caller's. `local` may be a plain
-        path or a ``file://`` URI.
+        path (``~`` is expanded) or a ``file://`` URI.
         """
-        local = local_path(local)
+        local = os.path.expanduser(local_path(local))
         if is_s3_filename(remote):
             bucket, key = s3_bucket_and_key(remote)
             with _map_missing_s3_object(remote):

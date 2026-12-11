@@ -2187,6 +2187,26 @@ async def test_get_file_to_file_uri(tmp_path: Path) -> None:
     assert sorted(p.name for p in tmp_path.iterdir()) == ["dst.bin"]
 
 
+async def test_get_file_expands_home_in_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"payload")
+
+    async with AsyncFilesystem() as fs:
+        await fs.get_file(str(src), "~/dst.bin")
+        assert (home / "dst.bin").read_bytes() == b"payload"
+
+        with pytest.raises(FileNotFoundError):
+            await fs.get_file(str(tmp_path / "missing.bin"), "~/dst.bin")
+
+    assert (home / "dst.bin").read_bytes() == b"payload"
+    assert os.listdir(home) == ["dst.bin"]
+
+
 async def test_get_and_copy_file_accept_long_destination_names(
     tmp_path: Path,
 ) -> None:

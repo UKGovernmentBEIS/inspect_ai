@@ -89,6 +89,7 @@ from ._layout.staging_dir import (
     clear_sample_staging_dir,
     ensure_context_dir,
     ensure_sample_staging_dir,
+    ensure_storage_dir,
     host_repo_dir,
     is_remote_destination,
 )
@@ -400,6 +401,7 @@ async def hydrate(
         storage_subpath = strategy_storage_subpath(
             strategy_config_name(strategy_config), name
         )
+        await ensure_storage_dir(sample_root, storage_subpath)
         sandbox_sessions[name] = SandboxSnapshotSession(
             strategy=create_strategy(strategy_config),
             context=SnapshotContext(

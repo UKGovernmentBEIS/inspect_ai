@@ -19,7 +19,13 @@ from inspect_ai.util._checkpoint._layout.staging_dir import (
     context_dir,
     ensure_context_dir,
     ensure_sample_staging_dir,
+    ensure_storage_dir,
     sample_staging_dir,
+)
+from inspect_ai.util._checkpoint._snapshot.registry import (
+    STRATEGY_ARCHIVE,
+    STRATEGY_RESTIC,
+    strategy_storage_subpath,
 )
 
 
@@ -147,6 +153,33 @@ async def test_ensure_context_dir_mode_checked_only_when_private(
     assert await ensure_context_dir(str(tmp_path), private=False) == str(context)
     with pytest.raises(UnsafePathError, match="expected 0700"):
         await ensure_context_dir(str(tmp_path), private=True)
+
+
+@pytest.mark.parametrize("strategy", [STRATEGY_ARCHIVE, STRATEGY_RESTIC])
+async def test_ensure_storage_dir_creates_each_component(
+    tmp_path: Path, strategy: str
+) -> None:
+    subpath = strategy_storage_subpath(strategy, "web")
+    await ensure_storage_dir(str(tmp_path), subpath)
+    assert (tmp_path / subpath).is_dir()
+    await ensure_storage_dir(str(tmp_path), subpath)
+
+
+@pytest.mark.parametrize("strategy", [STRATEGY_ARCHIVE, STRATEGY_RESTIC])
+async def test_ensure_storage_dir_refuses_link_at_any_component(
+    tmp_path: Path, outside: Path, strategy: str
+) -> None:
+    """A link already at e.g. ``sandboxes`` is refused, not created through."""
+    subpath = strategy_storage_subpath(strategy, "web")
+    parts = Path(subpath).parts
+    for depth in range(1, len(parts) + 1):
+        root = tmp_path / f"root{depth}"
+        link = root.joinpath(*parts[:depth])
+        link.parent.mkdir(parents=True, exist_ok=True)
+        _symlink(link, outside)
+        with pytest.raises(UnsafePathError, match="it is a link"):
+            await ensure_storage_dir(str(root), subpath)
+        assert sorted(p.name for p in outside.iterdir()) == ["kept"]
 
 
 async def test_clear_removes_sample_dir(cache_dir: Path) -> None:
