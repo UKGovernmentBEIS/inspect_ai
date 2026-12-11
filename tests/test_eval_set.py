@@ -295,7 +295,14 @@ def test_latest_completed_task_eval_logs() -> None:
         shutil.rmtree(clean_dir, ignore_errors=True)
 
 
-def _sweep_log(path: Path, eval_id: str, mtime: float, status: str, run_id: str) -> Log:
+def _sweep_log(
+    path: Path,
+    eval_id: str,
+    mtime: float,
+    status: str,
+    run_id: str,
+    created: str = "2026-01-01T00:00:00+00:00",
+) -> Log:
     """A `Log` carrying only the fields the retry-cleanup sweep consults."""
     from types import SimpleNamespace
 
@@ -313,7 +320,9 @@ def _sweep_log(path: Path, eval_id: str, mtime: float, status: str, run_id: str)
             EvalLog,
             SimpleNamespace(
                 status=status,
-                eval=SimpleNamespace(task_id="tid", eval_id=eval_id, run_id=run_id),
+                eval=SimpleNamespace(
+                    task_id="tid", eval_id=eval_id, run_id=run_id, created=created
+                ),
             ),
         ),
         task_identifier="tid",
@@ -457,6 +466,93 @@ def test_retry_cleanup_keeps_owned_started_log_while_its_buffer_is_in_use(
         logs=logs, cleanup_older=True, owned_run_ids={"mine"}
     )
     assert not older.exists() and not buffer.db_path.exists()
+
+
+@pytest.mark.parametrize("retry_listed_first", [False, True])
+def test_retry_cleanup_keeps_the_retry_log_when_modification_times_tie(
+    tmp_path: Path, retry_listed_first: bool
+) -> None:
+    """A retry's log is its task's newest when its mtime equals its prior log's.
+
+    S3 lists modification times in whole seconds, so a retry that finishes in
+    the second its failed attempt's log was last written ties with it. The
+    sweep keeps the retry's log, the one with the later `eval.created`,
+    wherever the listing puts it (S3 lists by name, the failed attempt's log
+    first).
+    """
+    failed = tmp_path / "failed.eval"
+    retry = tmp_path / "retry.eval"
+    for log in (failed, retry):
+        log.touch()
+    logs = [
+        _sweep_log(
+            failed,
+            "a1",
+            mtime=1000.0,
+            status="error",
+            run_id="pass-1",
+            created="2026-01-01T00:00:00+00:00",
+        ),
+        _sweep_log(
+            retry,
+            "a2",
+            mtime=1000.0,
+            status="success",
+            run_id="pass-2",
+            created="2026-01-01T00:00:01+00:00",
+        ),
+    ]
+    if retry_listed_first:
+        logs.reverse()
+
+    latest = latest_completed_task_eval_logs(logs=logs, cleanup_older=True)
+
+    assert [log.header.eval.eval_id for log in latest] == ["a2"]
+    assert not failed.exists() and retry.exists()
+
+
+@pytest.mark.parametrize("success_listed_first", [True, False])
+def test_retry_cleanup_keeps_a_successful_log_over_a_tied_failed_log_created_later(
+    tmp_path: Path, success_listed_first: bool
+) -> None:
+    """A successful log is its task's newest over a tied failed log created later.
+
+    `eval.created` need not follow attempt order: a run of quick failed
+    retries is dated ahead of a later successful retry of the log they
+    started from, and hosts' clocks differ. When such a failed log has the
+    successful log's mtime, the sweep keeps the successful one, wherever the
+    listing puts it (S3 lists by name, the earlier-created successful log
+    first).
+    """
+    success = tmp_path / "success.eval"
+    failed = tmp_path / "failed.eval"
+    for log in (success, failed):
+        log.touch()
+    logs = [
+        _sweep_log(
+            success,
+            "a1",
+            mtime=1000.0,
+            status="success",
+            run_id="pass-1",
+            created="2026-01-01T00:00:01+00:00",
+        ),
+        _sweep_log(
+            failed,
+            "a2",
+            mtime=1000.0,
+            status="error",
+            run_id="pass-2",
+            created="2026-01-01T00:00:02+00:00",
+        ),
+    ]
+    if not success_listed_first:
+        logs.reverse()
+
+    latest = latest_completed_task_eval_logs(logs=logs, cleanup_older=True)
+
+    assert [log.header.eval.eval_id for log in latest] == ["a1"]
+    assert success.exists() and not failed.exists()
 
 
 def test_validate_eval_set_prerequisites_ok() -> None:
