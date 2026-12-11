@@ -2,9 +2,7 @@ import errno
 import hashlib
 import os
 import re
-import secrets
 import stat
-import sys
 import tempfile
 import weakref
 from collections.abc import Iterable, Iterator
@@ -23,6 +21,7 @@ from inspect_ai._display.core.display import TaskDisplayMetric
 from inspect_ai._util.constants import DEFAULT_LOG_SHARED, EVAL_LOG_FORMAT
 from inspect_ai._util.file import FileSystem, basename, dirname, filesystem, open_file
 from inspect_ai._util.json import to_json_safe, to_json_str_safe
+from inspect_ai._util.nofollow import open_dir, same_entry, write_via_temp
 from inspect_ai._util.zipfile import zipfile_compress_kwargs
 from inspect_ai.log._file import read_eval_log_async
 
@@ -821,35 +820,18 @@ def _buffer_parent(path: Path, *, create: bool = False) -> Iterator[int]:
     log_dir = path.parent.parent
     if create:
         log_dir.mkdir(parents=True, exist_ok=True)
-    root = _open_dir(log_dir)
+    root = open_dir(log_dir)
     try:
         if create:
             with suppress(FileExistsError):
                 os.mkdir(".buffer", dir_fd=root)
-        parent = _open_dir(".buffer", parent=root)
+        parent = open_dir(".buffer", parent=root)
         try:
             yield parent
         finally:
             os.close(parent)
     finally:
         os.close(root)
-
-
-def _open_dir(name: str | Path, *, parent: int | None = None) -> int:
-    flags = os.O_DIRECTORY | (os.O_NOFOLLOW if parent is not None else 0)
-    # Darwin's fcntl.h defines O_SEARCH as O_EXEC | O_DIRECTORY.
-    search = getattr(
-        os,
-        "O_SEARCH",
-        getattr(os, "O_PATH", 0x40000000 if sys.platform == "darwin" else 0),
-    )
-    if search:
-        try:
-            return os.open(name, flags | search, dir_fd=parent)
-        except OSError as ex:
-            if ex.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
-                raise
-    return os.open(name, flags | os.O_RDONLY, dir_fd=parent)
 
 
 class _PosixBufferDirectory:
@@ -859,7 +841,7 @@ class _PosixBufferDirectory:
             if create:
                 with suppress(FileExistsError):
                     os.mkdir(path.name, dir_fd=parent)
-            self.fd = _open_dir(path.name, parent=parent)
+            self.fd = open_dir(path.name, parent=parent)
         # close() on a database preserves recovery files for later cleanup. A
         # retained writer therefore owns its directory until cleanup or collection.
         weakref.finalize(self, os.close, self.fd)
@@ -877,9 +859,7 @@ class _PosixBufferDirectory:
         )
 
     def _matches(self, parent: int) -> bool:
-        pinned = os.fstat(self.fd)
-        current = os.stat(self.path.name, dir_fd=parent, follow_symlinks=False)
-        return os.path.samestat(current, pinned)
+        return same_entry(parent, self.path.name, self.fd)
 
     def read_manifest(self) -> Manifest | None:
         def opener(name: str, flags: int) -> int:
@@ -909,16 +889,7 @@ class _PosixBufferDirectory:
             entry = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
             if stat.S_ISREG(entry.st_mode) and entry.st_uid == os.geteuid():
                 mode &= entry.st_mode
-        temp = f".inspect-{secrets.token_hex(16)}.tmp"
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode, dir_fd=self.fd)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(data)
-            os.replace(temp, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
-        except BaseException:
-            with suppress(FileNotFoundError):
-                os.unlink(temp, dir_fd=self.fd)
-            raise
+        write_via_temp(self.fd, name, data, mode)
 
     def cleanup(self) -> None:
         self.verify()
