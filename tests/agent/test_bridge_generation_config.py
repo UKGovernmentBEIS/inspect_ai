@@ -1516,6 +1516,27 @@ def test_google_invalid_tool_config_rejected(tool_config: Any, field: str):
             },
             "auto",
         ),
+        # Issue repro: ANY with one allowed name forces that function.
+        # Repeated names, several names, and AUTO/NONE stay on the request path.
+        (
+            {
+                "functionCallingConfig": {
+                    "mode": "ANY",
+                    "allowedFunctionNames": ["get_weather"],
+                }
+            },
+            ToolFunction(name="get_weather"),
+        ),
+        # Dedupe is ANY-only. VALIDATED still counts the raw list.
+        (
+            {
+                "functionCallingConfig": {
+                    "mode": "VALIDATED",
+                    "allowedFunctionNames": ["grep", "grep"],
+                }
+            },
+            "auto",
+        ),
     ],
 )
 def test_google_valid_tool_config(tool_config: Any, expected: Any):
@@ -1563,6 +1584,253 @@ async def test_google_mistyped_tool_config_rejected_on_request_path():
             bridge=bridge,
         )
 
+    assert provider_error_payload(ex.value)["status"] == 400
+    assert called == [], "request must be rejected before the model is called"
+
+
+_GOOGLE_FUNCTIONS = ("get_weather", "get_time", "get_location")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("mode", "allowed", "expected_choice", "expected_tools"),
+    [
+        ("ANY", ["get_weather"], ToolFunction(name="get_weather"), ["get_weather"]),
+        (
+            "ANY",
+            ["get_weather", "get_weather"],
+            ToolFunction(name="get_weather"),
+            ["get_weather"],
+        ),
+        (
+            "ANY",
+            ["get_time", "get_weather"],
+            "any",
+            ["get_weather", "get_time"],
+        ),
+        ("ANY", [], "any", list(_GOOGLE_FUNCTIONS)),
+        ("AUTO", ["get_weather"], "auto", list(_GOOGLE_FUNCTIONS)),
+        ("NONE", ["get_weather"], "none", []),
+    ],
+)
+async def test_google_any_allowed_function_names(
+    mode: str,
+    allowed: list[str],
+    expected_choice: ToolChoice,
+    expected_tools: list[str],
+) -> None:
+    """ANY with allowedFunctionNames restricts which tools the model receives.
+
+    One distinct name forces that function, including a name repeated in the
+    list. Several names keep ``"any"`` and drop every other declared tool
+    (declaration order). An empty list, AUTO, and NONE do not apply the
+    allow-list.
+    """
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge.google_api_impl import (
+        inspect_google_api_request_impl,
+    )
+    from inspect_ai.agent._bridge.types import AgentBridge
+    from inspect_ai.model._chat_message import ChatMessageUser
+    from inspect_ai.model._model import get_model
+    from inspect_ai.model._model_output import ModelOutput
+
+    seen: list[tuple[Any, list[str]]] = []
+
+    def _capture(
+        input: Any, tools: list[Any], tool_choice: Any, config: Any
+    ) -> ModelOutput:
+        seen.append((tool_choice, [tool.name for tool in tools]))
+        return ModelOutput.from_content(model="mockllm/model", content="ok")
+
+    model = get_model("mockllm/model", custom_outputs=_capture)
+    bridge = AgentBridge(
+        state=AgentState(messages=[ChatMessageUser(content="hi")]),
+        model=str(model),
+    )
+    bridge.model_aliases = {"gemini-3-pro": model}
+
+    await inspect_google_api_request_impl(
+        json_data={
+            "model": "gemini-3-pro",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": name,
+                            "description": name,
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"value": {"type": "string"}},
+                            },
+                        }
+                        for name in _GOOGLE_FUNCTIONS
+                    ]
+                }
+            ],
+            "toolConfig": {
+                "functionCallingConfig": {
+                    "mode": mode,
+                    "allowedFunctionNames": allowed,
+                }
+            },
+        },
+        web_search_providers=None,
+        code_execution_providers=None,
+        bridge=bridge,
+    )
+
+    assert seen == [(expected_choice, expected_tools)]
+
+
+@pytest.mark.anyio
+async def test_google_any_allow_list_drops_builtin_with_same_name() -> None:
+    """ANY keeps the declared function, not a built-in of the same name.
+
+    googleSearch is a `web_search` tool. A function declaration also named
+    `web_search` must be the only tool the model receives.
+    """
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge.google_api_impl import (
+        inspect_google_api_request_impl,
+    )
+    from inspect_ai.agent._bridge.types import AgentBridge
+    from inspect_ai.model._chat_message import ChatMessageUser
+    from inspect_ai.model._model import get_model
+    from inspect_ai.model._model_output import ModelOutput
+    from inspect_ai.tool._tool_info import internal_tool_type
+
+    seen: list[tuple[Any, list[Any]]] = []
+
+    def _capture(
+        input: Any, tools: list[Any], tool_choice: Any, config: Any
+    ) -> ModelOutput:
+        seen.append((tool_choice, tools))
+        return ModelOutput.from_content(model="mockllm/model", content="ok")
+
+    model = get_model("mockllm/model", custom_outputs=_capture)
+    bridge = AgentBridge(
+        state=AgentState(messages=[ChatMessageUser(content="hi")]),
+        model=str(model),
+    )
+    bridge.model_aliases = {"gemini-3-pro": model}
+
+    await inspect_google_api_request_impl(
+        json_data={
+            "model": "gemini-3-pro",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "web_search",
+                            "description": "declared function",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"value": {"type": "string"}},
+                            },
+                        }
+                    ]
+                },
+                {"googleSearch": {}},
+            ],
+            "toolConfig": {
+                "functionCallingConfig": {
+                    "mode": "ANY",
+                    "allowedFunctionNames": ["web_search"],
+                }
+            },
+        },
+        web_search_providers={},
+        code_execution_providers=None,
+        bridge=bridge,
+    )
+
+    assert len(seen) == 1
+    tool_choice, tools = seen[0]
+    assert tool_choice == ToolFunction(name="web_search")
+    assert [tool.name for tool in tools] == ["web_search"]
+    assert tools[0].description == "declared function"
+    assert internal_tool_type(tools[0]) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("allowed", "missing"),
+    [
+        (["typo"], ["typo"]),
+        (["get_weather", "typo"], ["typo"]),
+        (["typo", "nope"], ["typo", "nope"]),
+    ],
+)
+async def test_google_any_undeclared_allowed_function_names_rejected(
+    allowed: list[str], missing: list[str]
+) -> None:
+    """ANY allow-list names must be function declarations, or the request is 400.
+
+    Checked before tools are narrowed and before a missing forced tool falls
+    back to "auto", so one typo cannot leave the other tools callable.
+    """
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge.google_api_impl import (
+        inspect_google_api_request_impl,
+    )
+    from inspect_ai.agent._bridge.types import AgentBridge
+    from inspect_ai.model._chat_message import ChatMessageUser
+    from inspect_ai.model._model import get_model
+    from inspect_ai.model._model_output import ModelOutput
+
+    called: list[Any] = []
+
+    def _never(input: Any, tools: Any, tool_choice: Any, config: Any) -> ModelOutput:
+        called.append(tool_choice)
+        return ModelOutput.from_content(model="mockllm/model", content="unreachable")
+
+    model = get_model("mockllm/model", custom_outputs=_never)
+    bridge = AgentBridge(
+        state=AgentState(messages=[ChatMessageUser(content="hi")]),
+        model=str(model),
+    )
+    bridge.model_aliases = {"gemini-3-pro": model}
+
+    with pytest.raises(BridgePolicyError) as ex:
+        await inspect_google_api_request_impl(
+            json_data={
+                "model": "gemini-3-pro",
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "tools": [
+                    {
+                        "functionDeclarations": [
+                            {
+                                "name": name,
+                                "description": name,
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"value": {"type": "string"}},
+                                },
+                            }
+                            for name in _GOOGLE_FUNCTIONS
+                        ]
+                    }
+                ],
+                "toolConfig": {
+                    "functionCallingConfig": {
+                        "mode": "ANY",
+                        "allowedFunctionNames": allowed,
+                    }
+                },
+            },
+            web_search_providers=None,
+            code_execution_providers=None,
+            bridge=bridge,
+        )
+
+    message = str(ex.value)
+    noun = "function" if len(missing) == 1 else "functions"
+    quoted = ", ".join(repr(name) for name in missing)
+    assert "(toolConfig.functionCallingConfig.allowedFunctionNames:" in message
+    assert f"undeclared {noun} {quoted}" in message
     assert provider_error_payload(ex.value)["status"] == 400
     assert called == [], "request must be rejected before the model is called"
 

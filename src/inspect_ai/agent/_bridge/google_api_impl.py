@@ -105,7 +105,7 @@ async def inspect_google_api_request_impl(
         "systemInstruction", json_data.get("system_instruction")
     )
     google_tools: list[dict[str, Any]] | None = json_data.get("tools")
-    # client-controlled; validated by tool_choice_from_google_tool_config below
+    # client-controlled; validated by _google_tool_config below
     tool_config: Any = json_data.get("toolConfig", json_data.get("tool_config"))
     # client-controlled; validated by generate_config_from_google below
     generation_config: Any = json_data.get(
@@ -130,8 +130,11 @@ async def inspect_google_api_request_impl(
     )
 
     # translate tool choice
+    resolved_tool_config = _google_tool_config(tool_config)
+    _require_allowed_functions_declared(resolved_tool_config.allowed_names, tools)
+    tools = _tools_for_allowed_names(tools, resolved_tool_config.allowed_names)
     tool_choice = relax_tool_choice_for_withheld(
-        tool_choice_from_google_tool_config(tool_config), tools
+        resolved_tool_config.tool_choice, tools
     )
 
     # translate messages
@@ -409,15 +412,33 @@ def tools_from_google_tools(
     return tools
 
 
+class _GoogleToolConfig(NamedTuple):
+    """Tool choice from a Google `toolConfig`, and names to keep.
+
+    `allowed_names` is the deduped allow-list when mode is ANY and that list
+    is non-empty. The request rejects a name that is not a function
+    declaration, then keeps only those declarations. One name is a
+    `ToolFunction`; several stay ``"any"``. `None` leaves the declared tools
+    unchanged.
+    """
+
+    tool_choice: ToolChoice | None
+    allowed_names: list[str] | None
+
+
 def tool_choice_from_google_tool_config(
     tool_config: Any,
 ) -> ToolChoice | None:
+    return _google_tool_config(tool_config).tool_choice
+
+
+def _google_tool_config(tool_config: Any) -> _GoogleToolConfig:
     # `Any` rather than `dict[str, Any] | None`: the value is client-controlled
     # JSON, so each container is guarded before it is dereferenced for a
     # mistyped value to 400 rather than escape as a raw `AttributeError`.
     tool_config = client_request_object(tool_config, "toolConfig")
     if not tool_config:
-        return None
+        return _GoogleToolConfig(None, None)
 
     function_calling_config = (
         client_request_object(
@@ -446,15 +467,75 @@ def tool_choice_from_google_tool_config(
 
     match mode:
         case "AUTO":
-            return "auto"
+            return _GoogleToolConfig("auto", None)
         case "ANY":
-            return "any"
+            # Dedupe before the one-vs-several choice so a repeated name still
+            # forces that function. The request rejects any name that was not
+            # declared, then drops the other tools.
+            deduped = _unique_in_order(allowed_names)
+            if len(deduped) == 1:
+                return _GoogleToolConfig(ToolFunction(name=deduped[0]), deduped)
+            if len(deduped) > 1:
+                return _GoogleToolConfig("any", deduped)
+            return _GoogleToolConfig("any", None)
         case "NONE":
-            return "none"
+            return _GoogleToolConfig("none", None)
         case _:
             if len(allowed_names) == 1:
-                return ToolFunction(name=allowed_names[0])
-            return "auto"
+                return _GoogleToolConfig(ToolFunction(name=allowed_names[0]), None)
+            return _GoogleToolConfig("auto", None)
+
+
+def _unique_in_order(names: list[str]) -> list[str]:
+    seen: set[str] = set()
+    unique: list[str] = []
+    for name in names:
+        if name in seen:
+            continue
+        seen.add(name)
+        unique.append(name)
+    return unique
+
+
+def _require_allowed_functions_declared(
+    allowed_names: list[str] | None, tools: list[ToolInfo | Tool]
+) -> None:
+    """Reject an ANY allow-list name that is not a function declaration.
+
+    Mode ANY is the only mode that sets `allowed_names`. This runs before
+    those names narrow the tools and before a missing `ToolFunction` falls
+    back to ``"auto"``, so an undeclared name is a 400.
+    """
+    if not allowed_names:
+        return
+    declared = {tool.name for tool in tools if isinstance(tool, ToolInfo)}
+    missing = [name for name in allowed_names if name not in declared]
+    if not missing:
+        return
+    noun = "function" if len(missing) == 1 else "functions"
+    quoted = ", ".join(repr(name) for name in missing)
+    raise BridgePolicyError(
+        "invalid request field in bridged request "
+        "(toolConfig.functionCallingConfig.allowedFunctionNames: "
+        f"undeclared {noun} {quoted})"
+    )
+
+
+def _tools_for_allowed_names(
+    tools: list[ToolInfo | Tool], allowed_names: list[str] | None
+) -> list[ToolInfo | Tool]:
+    """Keep function declarations named in `allowed_names`.
+
+    `None` leaves `tools` unchanged. A non-empty ANY allow-list keeps only
+    matching `ToolInfo` declarations. Built-in `Tool` objects are dropped even
+    when their name matches a declaration (googleSearch is also `web_search`).
+    """
+    if allowed_names is None:
+        return tools
+    allowed = set(allowed_names)
+    return [
+        tool for tool in tools if isinstance(tool, ToolInfo) and tool.name in allowed
+    ]
 
 
 def messages_from_google_contents(
