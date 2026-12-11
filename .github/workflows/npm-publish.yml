@@ -63,7 +63,8 @@ jobs:
           node-version: "22.x"
           package-manager-cache: false
 
-      # The publish job's npm, so a dry-run applies the same publish checks.
+      # The publish job's npm, so a dry run applies npm's own publish checks.
+      # A dry run skips the publish job and its package and version checks.
       - name: Upgrade npm
         run: |
           npm install --prefix "$RUNNER_TEMP/npm-upgrade" --no-audit --no-fund --ignore-scripts npm@11.21.0
@@ -159,7 +160,10 @@ jobs:
           path: npm-package/
 
       # The build job chose the name and version; publish only the release
-      # being run (or, for a prerelease, a beta version).
+      # being run (or, for a prerelease, a beta version). The tarball is read
+      # with npm's own tar parser, so the check sees the members and manifest
+      # npm publishes: one file per plain path under package/, and one
+      # package.json.
       - name: Check the package
         id: package
         env:
@@ -171,7 +175,62 @@ jobs:
           # Absolute: npm reads a bare `dir/file.tgz` as a GitHub shorthand.
           TARBALLS=("$PWD"/npm-package/*.tgz)
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
-          MANIFEST=$(tar -xOzf "${TARBALLS[0]}" package/package.json)
+          NPM_DIR=$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")
+          MANIFEST=$(node - "$NPM_DIR" "${TARBALLS[0]}" <<'JS'
+          const [npmDir, tarball] = process.argv.slice(2);
+          const tar = require(`${npmDir}/node_modules/tar`);
+          const refuse = (message) => {
+            console.log(message);
+            process.exit(1);
+          };
+          const seen = new Set();
+          let manifest;
+          tar
+            .t({
+              file: tarball,
+              strict: true,
+              onentry: (entry) => {
+                const member = JSON.stringify(entry.path);
+                const parts = entry.path.split("/");
+                const plain = parts.every(
+                  (p) => /^[A-Za-z0-9._@+-]+$/.test(p) && p !== "." && p !== "..",
+                );
+                if (parts[0] !== "package" || parts.length < 2 || !plain) {
+                  refuse(`Package member ${member} is not a plain path under package/`);
+                }
+                if (entry.type !== "File") {
+                  refuse(`Package member ${member} is a ${entry.type}, not a file`);
+                }
+                if (seen.has(entry.path)) {
+                  refuse(`Package member ${member} appears more than once`);
+                }
+                seen.add(entry.path);
+                if (parts.at(-1) === ".gitignore") {
+                  refuse(`Package member ${member} is a .gitignore, which npm renames`);
+                }
+                if (entry.path === "package/package.json") {
+                  const chunks = [];
+                  entry.on("data", (chunk) => chunks.push(chunk));
+                  entry.on("end", () => (manifest = Buffer.concat(chunks).toString()));
+                } else if (parts.at(-1) === "package.json") {
+                  refuse(`Package member ${member} is a second package.json`);
+                }
+              },
+            })
+            .then(
+              () => {
+                if (manifest === undefined) refuse("Package has no package/package.json");
+                process.stdout.write(manifest);
+              },
+              (error) => refuse(`Cannot read the package tarball: ${error.message}`),
+            );
+          JS
+          ) || fail "$MANIFEST"
+          # The publish step sets the registry and dist-tag itself.
+          for FIELD in publishConfig tag; do
+            [ "$(jq --arg field "$FIELD" 'has($field)' <<< "$MANIFEST")" = false ] ||
+              fail "Package manifest sets $FIELD"
+          done
           NAME=$(jq -r .name <<< "$MANIFEST")
           VERSION=$(jq -r .version <<< "$MANIFEST")
           [ "$NAME" = "@meridianlabs/log-viewer" ] || fail "Unexpected package name '$NAME'"
@@ -188,7 +247,9 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # npm never accepts a version twice, so a retried release skips the
-      # publish once the version exists.
+      # publish once the version exists. Publishing passes --tag latest, which
+      # turns off npm's refusal to give latest to a version below the highest
+      # release, so this step refuses that itself.
       - name: Check npm for this version
         id: npm-version
         if: ${{ !inputs.prerelease }}
@@ -199,10 +260,20 @@ jobs:
           if [ -n "$(npm view "$NAME@$VERSION" version 2>/dev/null)" ]; then
             echo "::notice::$NAME@$VERSION is already on npm; not publishing it again"
             echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            HIGHEST=$(npm view "$NAME" versions --json |
+              jq -r '[.] | flatten | .[] | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' |
+              sort -V | tail -n 1)
+            if [ -n "$HIGHEST" ] && [ "$(printf '%s\n' "$HIGHEST" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+              echo "::error::npm has $NAME@$HIGHEST, which is higher than $VERSION; publishing $VERSION would move the latest tag back"
+              exit 1
+            fi
           fi
 
+      # The registry and dist-tag are set here, never taken from the manifest.
       - name: Publish to NPM
         if: ${{ steps.npm-version.outputs.published != 'true' }}
         env:
           TARBALL: ${{ steps.package.outputs.tarball }}
-        run: npm publish "$TARBALL" --ignore-scripts --access public ${{ inputs.prerelease && '--tag beta' || '' }}
+          DIST_TAG: ${{ inputs.prerelease && 'beta' || 'latest' }}
+        run: npm publish "$TARBALL" --ignore-scripts --access public --tag "$DIST_TAG" --registry https://registry.npmjs.org/

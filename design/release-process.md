@@ -158,6 +158,15 @@ workspace, runs the viewer's checks and `prepublishOnly`, and uploads the
 packed tarball. Each publish job only checks the downloaded files against the
 release tag and uploads them; neither builds anything or installs the
 project's dependencies. A tarball publish runs no npm lifecycle scripts.
+The npm publish job reads the tarball with npm's own tar parser, so its check
+sees what npm publishes. It refuses any member that is not a regular file at a
+plain path under `package/` (no absolute path, `.` or `..` component, or empty
+component), a duplicate member, a second `package.json` and a `.gitignore`
+(which npm renames), and a manifest with a `publishConfig` or a top-level
+`tag`. It passes `--tag` (`latest`, or `beta` for a prerelease) and
+`--registry` itself, so neither comes from the manifest. Because `--tag latest`
+turns off npm's own refusal, the job refuses a release below the highest
+release on npm, which would move `latest` back.
 
 Trusted publishers: PyPI matches the workflow file that runs the publishing
 job, so `release.yml` and `publish.yml` each need a PyPI publisher. npm matches
@@ -419,7 +428,8 @@ Re-running the Release workflow is safe at any point.
   (`compare_archives`, which ignores only the sdist's recorded checkout
   branch and the wheel's build tool: the `Generator` line in WHEEL and
   WHEEL's hash and size in RECORD). A same-named file with different contents fails the job, since
-  PyPI never replaces a file. npm skips a version it already has.
+  PyPI never replaces a file. npm skips a version it already has, and
+  refuses a missing release below its highest one.
 - **A queued Release run can be replaced by a newer push**, so the run that
   creates a release may be on a later commit than the release PR merge. If
   that run fails after creating the release, *Re-run all jobs* cannot find
