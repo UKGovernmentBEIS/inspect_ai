@@ -3117,7 +3117,7 @@ async def test_get_file_replaces_read_only_local_file(
         await fs.get_file("s3://test-bucket/get/config", str(target))
 
     assert target.read_bytes() == b"new"
-    assert not list(tmp_path.glob("*.part"))
+    assert os.listdir(tmp_path) == ["config"]
 
 
 async def test_copy_file_s3_to_s3(mock_s3: None) -> None:

@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable
 from unittest.mock import patch
 
 import anyio
@@ -41,7 +41,7 @@ from test_helpers.local_shell_sandbox import (
     sandbox_path,
 )
 
-from inspect_ai._util.nofollow import UnsafePathError
+from inspect_ai._util.nofollow import Directory, UnsafePathError
 from inspect_ai.util._checkpoint._copy import copy_in, copy_out, copy_out_partial_path
 from inspect_ai.util._checkpoint._layout.schemas import Checkpoint, SnapshotDetails
 from inspect_ai.util._checkpoint._restore_scope import (
@@ -1719,6 +1719,26 @@ async def test_copy_out_replaces_link_at_file_name(tmp_path: Path, at: str) -> N
     assert not dest.is_symlink()
     assert dest.read_bytes() == payload
     assert not os.path.lexists(copy_out_partial_path(dest))
+
+
+async def test_copy_out_failed_create_keeps_existing_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A partial created by someone else after the stale one is removed is kept."""
+    dest = tmp_path / "host" / "blob.out"
+    partial = copy_out_partial_path(dest)
+    original = Directory.create_file
+
+    def racing_create(self: Directory, name: str, mode: int = 0o666) -> BinaryIO:
+        partial.write_bytes(b"other")
+        return original(self, name, mode)
+
+    monkeypatch.setattr(Directory, "create_file", racing_create)
+    with pytest.raises(FileExistsError):
+        await _copy_payload(tmp_path, dest)
+
+    assert partial.read_bytes() == b"other"
+    assert not dest.exists()
 
 
 async def test_copy_out_relative_destination(

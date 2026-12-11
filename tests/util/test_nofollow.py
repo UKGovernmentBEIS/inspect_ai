@@ -181,6 +181,20 @@ def test_write_file_temp_names_are_unpredictable(
     assert (work / "a").read_bytes() == b"2"
 
 
+def test_write_file_failed_create_keeps_existing_entry(
+    handles: str, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A temp name that is already taken is left alone, not cleaned up."""
+    taken = nofollow.temp_name()
+    (work / taken).write_bytes(b"other")
+    monkeypatch.setattr(nofollow, "temp_name", lambda: taken)
+    with Directory(work) as directory:
+        with pytest.raises(FileExistsError):
+            directory.write_file("a", b"1")
+    assert (work / taken).read_bytes() == b"other"
+    assert not (work / "a").exists()
+
+
 def test_replace_replaces_link_at_destination(
     handles: str, work: Path, outside: Path
 ) -> None:

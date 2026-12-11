@@ -270,8 +270,9 @@ class Directory:
             write_via_temp(self._fd, name, data, mode)
             return
         temp = temp_name()
+        stream = self.create_file(temp, mode)
         try:
-            with self.create_file(temp, mode) as stream:
+            with stream:
                 stream.write(data)
             self.replace(temp, name)
         except BaseException:

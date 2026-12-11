@@ -128,10 +128,11 @@ async def copy_out(
     dest.parent.mkdir(parents=True, exist_ok=True)
     partial = copy_out_partial_path(dest).name
     with Directory(dest.parent) as directory:
+        with suppress(FileNotFoundError):
+            directory.unlink(partial)
+        out = directory.create_file(partial)
         try:
-            with suppress(FileNotFoundError):
-                directory.unlink(partial)
-            with directory.create_file(partial) as out:
+            with out:
                 index = 0
                 copied = 0
                 while copied < size:
