@@ -771,8 +771,13 @@ async def test_separator_followed_by_explanation_keeps_answer(
         ("ANSWER: A/B, C", {"choice 1", "choice 2", "choice 3"}),
         ("ANSWER: A & B or D.", {"choice 1", "choice 2", "choice 4"}),
         ("ANSWER: A/B/C, and D", {"choice 1", "choice 2", "choice 3", "choice 4"}),
+        ("ANSWER: A/B, and C", {"choice 1", "choice 2", "choice 3"}),
+        ("ANSWER: A/B, or C.", {"choice 1", "choice 2", "choice 3"}),
+        ("ANSWER: A/B, and C, and D", {"choice 1", "choice 2", "choice 3", "choice 4"}),
         # words after the list are an explanation
         ("ANSWER: A/B, because both hold", {"choice 1", "choice 2"}),
+        ("ANSWER: A/B, and that is final", {"choice 1", "choice 2"}),
+        ("ANSWER: A/B, or so", {"choice 1", "choice 2"}),
     ],
 )
 @pytest.mark.anyio
@@ -798,6 +803,11 @@ async def test_multiple_correct_reads_the_complete_separated_list(
         "ANSWER: A/B/C/E",
         "ANSWER: A/B, E",
         "ANSWER: B / A and C are wrong",
+        "ANSWER: A/B, and C is also possible",
+        "ANSWER: A/B, or C is also possible",
+        "ANSWER: A/B,and C is also possible",
+        "ANSWER: A/B, AND C is also possible",
+        "ANSWER: A/B, and C, and D is wrong",
         # a list is not one answer
         "ANSWER: A/B/C, D",
         "ANSWER: A/B/C and D",
@@ -816,6 +826,33 @@ async def test_partially_read_list_gets_no_credit(answer: str, multiple_correct:
     result = await choice()(new_state, Target(["A", "B"]))
     assert result is not None
     assert result.value == INCORRECT
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        # a label in the list is followed by more text: no choice is marked,
+        # not the labels read before it (`B / A and C are wrong` read B before)
+        "ANSWER: B / A and C are wrong",
+        "ANSWER: A/B, C is wrong",
+        "ANSWER: A/B, and C is also possible",
+        "ANSWER: A/B, or C is also possible",
+        "ANSWER: A/B, and C, and D is wrong",
+    ],
+)
+@pytest.mark.parametrize("multiple_correct", [False, True])
+@pytest.mark.anyio
+async def test_list_followed_by_more_text_marks_no_choice(
+    answer: str, multiple_correct: bool
+):
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice(multiple_correct=multiple_correct)
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3", "choice 4"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    assert choices_marked_correct(new_state.choices) == set()
 
 
 @pytest.mark.parametrize(

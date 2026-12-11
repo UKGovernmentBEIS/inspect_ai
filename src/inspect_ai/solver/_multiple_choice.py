@@ -189,7 +189,9 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
 # Possessive `[ \t]*+` so a long run of spaces is scanned once.
 _ANSWER_END = r"[.!?,)`]?[*_]*[.!?,)`]?[ \t]*(?:\r?\n|$)"
 _STRONG_SEPARATOR = r"[/&;+|]"
-_ANY_SEPARATOR = r"(?:[/&;+|]|,(?:[ \t]*+(?i:or|and)\b)?|(?i:or|and)\b)"
+# Atomic, so `, and` / `, or` is one separator: in `A/B, and C is also
+# possible`, `_LIST_END` must not fall back to `,` and read `and C ...` as words.
+_ANY_SEPARATOR = r"(?>[/&;+|]|,(?:[ \t]*+(?i:or|and)\b)?|(?i:or|and)\b)"
 # The first label must follow `/`, `&`, `;`, `+` or `|`. Once a list has
 # started, `,`, `and` and `or` also separate labels (`A/B/C, D`, `A/B and C`).
 _FIRST_SEPARATED_LABEL = re.compile(
@@ -221,13 +223,13 @@ def _separated_choice_labels(
     end of line), so explanations such as `B; a reasonable guess` or
     `B; A is a distractor` are not read as labels, and in `B / 42` or `C / x`
     (with four choices) the first letter stands. Once a list has started,
-    `,`, `and` and `or` also separate labels, so `A/B/C, D` and `A/B/C and D`
-    are read in full.
+    `,`, `and`, `or`, `, and` and `, or` also separate labels, so `A/B/C, D`,
+    `A/B/C and D` and `A/B, and C` are read in full.
 
     Returns `None`, so that no choice is marked, when the list cannot be read
     in full: it names a label that is not a choice (`A/B/E` with four
     choices), or a label in it is followed by more text (`A/B/C, D is
-    wrong`). Also returns `None` for `N/A`, which is not an answer. Returns an
+    wrong`, `A/B, and C is also possible`). Also returns `None` for `N/A`, which is not an answer. Returns an
     empty list when no other label follows. Repeats of the extracted answer
     (`B/b`) are dropped.
     """
