@@ -20,6 +20,7 @@ from inspect_ai.model._providers._claude import (
     Off,
     OptInThinking,
     Thinking,
+    ThinkingBinding,
     ThinkingSupport,
     Unset,
     default_max_tokens,
@@ -155,12 +156,12 @@ _ALWAYS = AdaptiveOnly(off=None)
         ("claude-4-opus", OptInThinking(), "high", 32_000),
         ("claude-4.5-sonnet", OptInThinking(), "high", 64_000),
         ("claude-sonnet-4.6", OptInThinking(adaptive=True), "max", 128_000),
-        # a 4.x minor or alias not listed keeps the newest 4.x capabilities
-        ("claude-sonnet-4-9", _OFF, "xhigh+max", 128_000),
+        # a 4.x minor or alias not listed is taken for the newest listed 4.x
+        # of its line: Opus 4.8, Sonnet 4.6, Haiku 4.5
         ("claude-opus-4-10", _OFF, "xhigh+max", 128_000),
         ("claude-opus-4-latest", _OFF, "xhigh+max", 128_000),
-        ("claude-sonnet-4@latest", _OFF, "xhigh+max", 128_000),
-        # ... but the newest Haiku 4.x is Haiku 4.5
+        ("claude-sonnet-4-9", OptInThinking(adaptive=True), "max", 128_000),
+        ("claude-sonnet-4@latest", OptInThinking(adaptive=True), "max", 128_000),
         ("claude-haiku-4-latest", OptInThinking(), "high", 64_000),
         ("claude-sonnet-5", _OFF, "xhigh+max", 128_000),
         (
@@ -381,6 +382,10 @@ def test_claude_capabilities_sampling_params(name: str, sampling_params: bool) -
     "name,expected",
     [
         ("claude-opus-6", UNRECOGNIZED_CLAUDE),
+        # a Claude 4 name that follows no listed release: a line Claude 4
+        # doesn't have, and a version before the line's first
+        ("claude-saga-4-6", UNRECOGNIZED_CLAUDE),
+        ("claude-haiku-4", UNRECOGNIZED_CLAUDE),
         ("claude-metis", UNRECOGNIZED_CLAUDE),
         ("claude-mythos-preview", UNRECOGNIZED_CLAUDE),
         ("claude-v2", UNRECOGNIZED_CLAUDE),
@@ -407,12 +412,54 @@ def test_names_that_are_no_release_get_a_fallback_row(
         ("claude-opus-4x", "claude-opus-4-latest"),
         ("anthropic.claude-sonnet-4x-v1:0", "claude-sonnet-4-latest"),
         ("Claude-Opus-4x", "claude-opus-4-latest"),
-        ("claude-haiku-4x", "claude-haiku-4-5"),
+        ("claude-haiku-4x", "claude-haiku-4-latest"),
     ],
 )
 def test_a_release_name_gets_its_row(name: str, same_as: str) -> None:
     caps = named_claude_capabilities(name)
-    assert caps is named_claude_capabilities(same_as)
+    assert caps == named_claude_capabilities(same_as)
+    assert caps not in (UNRECOGNIZED_CLAUDE, NOT_CLAUDE)
+
+
+@pytest.mark.parametrize(
+    "name,follows",
+    [
+        ("claude-fable-5-3", "claude-fable-5-2"),
+        ("claude-opus-5-6", "claude-opus-5-5"),
+        # between two listed releases: the earlier one
+        ("claude-opus-5-1", "claude-opus-5"),
+        ("claude-opus-4-9", "claude-opus-4-8"),
+        ("claude-opus-4-latest", "claude-opus-4-8"),
+        # by line, not by version: no Sonnet 4.7 or Haiku 4.6 is listed
+        ("claude-sonnet-4-7", "claude-sonnet-4-6"),
+        ("claude-sonnet-4-latest", "claude-sonnet-4-6"),
+        ("claude-haiku-4-6", "claude-haiku-4-5"),
+    ],
+)
+def test_an_unlisted_name_gets_the_row_of_the_release_it_follows(
+    name: str, follows: str
+) -> None:
+    listed = named_claude_capabilities(follows)
+    assert not listed.unknown_release
+    assert named_claude_capabilities(name) == replace(listed, unknown_release=True)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "claude-saga-5",
+        "claude-saga-5-3",
+        # the first Haiku 5 listed is 5.5
+        "claude-haiku-5",
+        "claude-haiku-5-4",
+    ],
+)
+def test_a_claude_5_name_that_follows_no_release_gets_the_claude_5_fallback(
+    name: str,
+) -> None:
+    caps = named_claude_capabilities(name)
+    assert caps is named_claude_capabilities("claude-saga-5")
+    assert caps.unknown_release and caps.binding == ThinkingBinding()
     assert caps not in (UNRECOGNIZED_CLAUDE, NOT_CLAUDE)
 
 
@@ -541,6 +588,9 @@ def test_capabilities_agree_with_model_database(name: str, reasoning: bool) -> N
     caps = named_claude_capabilities(name)
     if reasoning:
         assert not isinstance(caps.thinking, NoThinking)
+    # the table lists every Claude 3, 4 and 5 release the database registers
+    if parse_claude_model(name) is not None:
+        assert not caps.unknown_release
 
 
 def _bedrock(model_name: str) -> BedrockAPI:

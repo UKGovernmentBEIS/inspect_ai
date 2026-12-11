@@ -6,7 +6,7 @@ stated once. Everything here is a pure function of the model name and the
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, NamedTuple, TypeAlias, assert_never
 
 from .._generate_config import GenerateConfig
@@ -310,16 +310,8 @@ class ClaudeCapabilities:
     """
 
     unknown_release: bool = False
-    """Whether the provider treats the model as a new release it knows nothing of.
+    """Whether the name is one `_RELEASES` doesn't list."""
 
-    Set for a 4.x minor this table doesn't list and for a name that is no
-    Claude 3, 4 or 5 release. A Claude 5 line this table doesn't list is a
-    known generation and is not marked.
-    """
-
-
-# Each row is written out in full, so it can be read without another row. A
-# field a row leaves out has the default `ClaudeCapabilities` gives it.
 
 _COMPUTER_2025_01 = ComputerUse("computer_20250124")
 _COMPUTER_2025_11 = ComputerUse("computer_20251124")
@@ -327,309 +319,349 @@ _TOOLSET_ACCEPTED = ComputerUse("computer_20251124", toolset="accepted")
 _TOOLSET_DEFAULT = ComputerUse("computer_20251124", toolset="default")
 _TOOLSET_ONLY = ComputerUse("computer_20251124", toolset="only")
 
-# Claude 3. The ceiling of 3.0 and 3.5 is above their real output limits (4k
-# and 8k) and is reached only through the 64k floor for `xhigh`/`max` effort.
-_CLAUDE_3_0 = ClaudeCapabilities(
-    NoThinking(),
-    max_output_tokens=64_000,
-    computer=_COMPUTER_2025_01,
-    max_tokens=4096,
-    text_editor="text_editor_20250124",
-)
-# native computer use is not enabled for 3.5
-_CLAUDE_3_5 = ClaudeCapabilities(
-    NoThinking(),
-    max_output_tokens=64_000,
-    computer=ComputerUse(tool=None),
-    max_tokens=4096,
-    text_editor="text_editor_20241022",
-)
-# 3.7 Sonnet reaches 128k with the output-128k beta, which thinking requests send
-_CLAUDE_3_7 = ClaudeCapabilities(
-    OptInThinking(),
-    max_output_tokens=128_000,
-    computer=_COMPUTER_2025_01,
-    interleaved_thinking=False,
-    text_editor="text_editor_20250124",
-    web_search=True,
-    code_execution=True,
-)
+# One row for each release, in the order they were released. Each row is
+# written out in full, so it can be read without another row. A field a row
+# leaves out has the default `ClaudeCapabilities` gives it. The Claude 3 rows
+# are keyed by version, because a Claude 3 name is not read for its line.
+_RELEASES: dict[ClaudeModel, ClaudeCapabilities] = {
+    # Claude 3. The ceiling of 3.0 and 3.5 is above their real output
+    # limits (4k and 8k) and is reached only through the 64k floor for
+    # `xhigh`/`max` effort.
+    ClaudeModel(None, 3, 0): ClaudeCapabilities(
+        NoThinking(),
+        max_output_tokens=64_000,
+        computer=_COMPUTER_2025_01,
+        max_tokens=4096,
+        text_editor="text_editor_20250124",
+    ),
+    # native computer use is not enabled for 3.5
+    ClaudeModel(None, 3, 5): ClaudeCapabilities(
+        NoThinking(),
+        max_output_tokens=64_000,
+        computer=ComputerUse(tool=None),
+        max_tokens=4096,
+        text_editor="text_editor_20241022",
+    ),
+    # 3.7 Sonnet reaches 128k with the output-128k beta, which thinking
+    # requests send
+    ClaudeModel(None, 3, 7): ClaudeCapabilities(
+        OptInThinking(),
+        max_output_tokens=128_000,
+        computer=_COMPUTER_2025_01,
+        interleaved_thinking=False,
+        text_editor="text_editor_20250124",
+        web_search=True,
+        code_execution=True,
+    ),
+    # Claude 4.0 to 4.5: thinking on request, with a token budget. Opus 4
+    # and 4.1 stop at 32k output tokens.
+    ClaudeModel("opus", 4, 0): ClaudeCapabilities(
+        OptInThinking(),
+        max_output_tokens=32_000,
+        computer=_COMPUTER_2025_01,
+        web_search=True,
+        code_execution=True,
+        memory=True,
+    ),
+    ClaudeModel("sonnet", 4, 0): ClaudeCapabilities(
+        OptInThinking(),
+        max_output_tokens=64_000,
+        computer=_COMPUTER_2025_01,
+        web_search=True,
+        code_execution=True,
+        memory=True,
+    ),
+    ClaudeModel("opus", 4, 1): ClaudeCapabilities(
+        OptInThinking(),
+        max_output_tokens=32_000,
+        computer=_COMPUTER_2025_01,
+        web_search=True,
+        code_execution=True,
+        memory=True,
+    ),
+    ClaudeModel("sonnet", 4, 5): ClaudeCapabilities(
+        OptInThinking(),
+        max_output_tokens=64_000,
+        computer=_COMPUTER_2025_01,
+        web_search=True,
+        code_execution=True,
+        memory=True,
+    ),
+    ClaudeModel("haiku", 4, 5): ClaudeCapabilities(
+        OptInThinking(),
+        max_output_tokens=64_000,
+        computer=_COMPUTER_2025_01,
+        web_search=True,
+        code_execution=True,
+        memory=True,
+    ),
+    # Opus 4.5 was the first to take the `computer_20251124` tool
+    ClaudeModel("opus", 4, 5): ClaudeCapabilities(
+        OptInThinking(),
+        max_output_tokens=64_000,
+        computer=_COMPUTER_2025_11,
+        web_search=True,
+        code_execution=True,
+        memory=True,
+    ),
+    # 4.6 added adaptive thinking and the `max` effort, and still accepts
+    # a budget. It also brought the 128k output limit, the 1M context
+    # window and web search with dynamic filtering.
+    ClaudeModel("opus", 4, 6): ClaudeCapabilities(
+        OptInThinking(adaptive=True),
+        max_output_tokens=128_000,
+        computer=_COMPUTER_2025_11,
+        top_efforts=frozenset({"max"}),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+    ),
+    ClaudeModel("sonnet", 4, 6): ClaudeCapabilities(
+        OptInThinking(adaptive=True),
+        max_output_tokens=128_000,
+        computer=_COMPUTER_2025_11,
+        top_efforts=frozenset({"max"}),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+    ),
+    # 4.7 removed `budget_tokens`, leaving adaptive thinking, and the
+    # sampling parameters. It added the `xhigh` effort.
+    ClaudeModel("opus", 4, 7): ClaudeCapabilities(
+        AdaptiveOnly(off=Off("disabled")),
+        max_output_tokens=128_000,
+        computer=_COMPUTER_2025_11,
+        top_efforts=frozenset({"xhigh", "max"}),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        sampling_params=False,
+    ),
+    # 4.8 added the computer toolset and mid-conversation system messages
+    ClaudeModel("opus", 4, 8): ClaudeCapabilities(
+        AdaptiveOnly(off=Off("disabled")),
+        max_output_tokens=128_000,
+        computer=_TOOLSET_ACCEPTED,
+        top_efforts=frozenset({"xhigh", "max"}),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        mid_conversation_system=True,
+        sampling_params=False,
+    ),
+    # Claude 5. Fable, Mythos and Opus 5.5 always think and reject
+    # `disabled` with a 400. Claude 5 added server-side fallback; Sonnet 5
+    # and Haiku 5.5 don't offer it. Each release permits its own targets:
+    # Opus 4.8 for Fable, Opus 5 and Opus 5.5, and Sonnet 5 for Sonnet
+    # 5.5, which rejects Opus 4.8. No target is assumed for Mythos, which
+    # is unverified. The toolset is GA for Fable and Mythos, so they use
+    # it where it is offered.
+    ClaudeModel("fable", 5, 0): ClaudeCapabilities(
+        AdaptiveOnly(off=None),
+        max_output_tokens=128_000,
+        computer=_TOOLSET_DEFAULT,
+        top_efforts=frozenset({"xhigh", "max"}),
+        fallback=Fallback("claude-opus-4-8"),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        mid_conversation_system=True,
+        sampling_params=False,
+    ),
+    ClaudeModel("mythos", 5, 0): ClaudeCapabilities(
+        AdaptiveOnly(off=None),
+        max_output_tokens=128_000,
+        computer=_TOOLSET_DEFAULT,
+        top_efforts=frozenset({"xhigh", "max"}),
+        fallback=Fallback(),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        mid_conversation_system=True,
+        sampling_params=False,
+    ),
+    ClaudeModel("sonnet", 5, 0): ClaudeCapabilities(
+        AdaptiveOnly(off=Off("disabled")),
+        max_output_tokens=128_000,
+        computer=_TOOLSET_ACCEPTED,
+        top_efforts=frozenset({"xhigh", "max"}),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        mid_conversation_system=True,
+        sampling_params=False,
+    ),
+    # Opus 5, Sonnet 5.5 and Haiku 5.5 return a 400 for turned-off
+    # thinking with an effort above `high` (Opus 4.8 and Sonnet 5 accept
+    # the combination)
+    ClaudeModel("opus", 5, 0): ClaudeCapabilities(
+        AdaptiveOnly(off=Off("disabled", "high")),
+        max_output_tokens=128_000,
+        computer=_TOOLSET_ACCEPTED,
+        top_efforts=frozenset({"xhigh", "max"}),
+        fallback=Fallback("claude-opus-4-8"),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        mid_conversation_system=True,
+        sampling_params=False,
+    ),
+    # Fable 5.1 and Mythos 5.2 bind thinking blocks. Mythos 5.1 doesn't,
+    # and is opted in with them. From 5.1, both lines reject a forced tool
+    # choice.
+    ClaudeModel("fable", 5, 1): ClaudeCapabilities(
+        AdaptiveOnly(off=None),
+        max_output_tokens=128_000,
+        computer=_TOOLSET_DEFAULT,
+        top_efforts=frozenset({"xhigh", "max"}),
+        fallback=Fallback("claude-opus-4-8"),
+        binding=ThinkingBinding(on_bedrock=True),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        mid_conversation_system=True,
+        forced_tool_choice=False,
+        sampling_params=False,
+    ),
+    ClaudeModel("mythos", 5, 1): ClaudeCapabilities(
+        AdaptiveOnly(off=None),
+        max_output_tokens=128_000,
+        computer=_TOOLSET_DEFAULT,
+        top_efforts=frozenset({"xhigh", "max"}),
+        fallback=Fallback(),
+        binding=ThinkingBinding(on_bedrock=True),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        mid_conversation_system=True,
+        forced_tool_choice=False,
+        sampling_params=False,
+    ),
+    # The 5.5 releases reject `computer_20251124` on the Claude API and
+    # Vertex, and bind thinking blocks. Opus 5.5 and Sonnet 5.5 reject a
+    # forced tool choice; Haiku 5.5 takes one.
+    ClaudeModel("opus", 5, 5): ClaudeCapabilities(
+        AdaptiveOnly(off=None),
+        max_output_tokens=128_000,
+        computer=_TOOLSET_ONLY,
+        top_efforts=frozenset({"xhigh", "max"}),
+        fallback=Fallback("claude-opus-4-8"),
+        binding=ThinkingBinding(on_bedrock=True),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        mid_conversation_system=True,
+        forced_tool_choice=False,
+        sampling_params=False,
+    ),
+    # Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
+    # thinking) as its lowest setting
+    ClaudeModel("sonnet", 5, 5): ClaudeCapabilities(
+        AdaptiveOnly(off=Off("between_tools", "high")),
+        max_output_tokens=128_000,
+        computer=_TOOLSET_ONLY,
+        top_efforts=frozenset({"xhigh", "max"}),
+        fallback=Fallback("claude-sonnet-5"),
+        binding=ThinkingBinding(on_bedrock=True),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        mid_conversation_system=True,
+        forced_tool_choice=False,
+        sampling_params=False,
+    ),
+    ClaudeModel("haiku", 5, 5): ClaudeCapabilities(
+        AdaptiveOnly(off=Off("disabled", "high")),
+        max_output_tokens=128_000,
+        computer=_TOOLSET_ONLY,
+        top_efforts=frozenset({"xhigh", "max"}),
+        binding=ThinkingBinding(on_bedrock=True),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        mid_conversation_system=True,
+        sampling_params=False,
+    ),
+    # Fable 5.2 rejects `computer_20251124` everywhere but Bedrock, so
+    # Foundry offers it the toolset. Mythos 5.2 is documented alike but
+    # keeps the Mythos 5.1 handling until that is verified live.
+    ClaudeModel("fable", 5, 2): ClaudeCapabilities(
+        AdaptiveOnly(off=None),
+        max_output_tokens=128_000,
+        computer=ComputerUse(
+            "computer_20251124", toolset="only", toolset_on_foundry=True
+        ),
+        top_efforts=frozenset({"xhigh", "max"}),
+        fallback=Fallback("claude-opus-4-8"),
+        binding=ThinkingBinding(on_bedrock=True),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        mid_conversation_system=True,
+        forced_tool_choice=False,
+        sampling_params=False,
+    ),
+    ClaudeModel("mythos", 5, 2): ClaudeCapabilities(
+        AdaptiveOnly(off=None),
+        max_output_tokens=128_000,
+        computer=_TOOLSET_DEFAULT,
+        top_efforts=frozenset({"xhigh", "max"}),
+        fallback=Fallback(),
+        binding=ThinkingBinding(on_bedrock=True),
+        context_1m=True,
+        web_search=True,
+        web_search_filtering=True,
+        code_execution=True,
+        memory=True,
+        memory_on_bedrock=True,
+        mid_conversation_system=True,
+        forced_tool_choice=False,
+        sampling_params=False,
+    ),
+}
 
-# Claude 4.0 to 4.5: thinking on request, with a token budget
-_CLAUDE_4 = ClaudeCapabilities(
-    OptInThinking(),
-    max_output_tokens=64_000,
-    computer=_COMPUTER_2025_01,
-    web_search=True,
-    code_execution=True,
-    memory=True,
-)
-# Opus 4 and 4.1 stop at 32k output tokens
-_OPUS_4 = ClaudeCapabilities(
-    OptInThinking(),
-    max_output_tokens=32_000,
-    computer=_COMPUTER_2025_01,
-    web_search=True,
-    code_execution=True,
-    memory=True,
-)
-# Opus 4.5 was the first to take the `computer_20251124` tool
-_OPUS_4_5 = ClaudeCapabilities(
-    OptInThinking(),
-    max_output_tokens=64_000,
-    computer=_COMPUTER_2025_11,
-    web_search=True,
-    code_execution=True,
-    memory=True,
-)
-# 4.6 added adaptive thinking and the `max` effort, and still accepts a budget.
-# It also brought the 128k output limit, the 1M context window and web search
-# with dynamic filtering.
-_CLAUDE_4_6 = ClaudeCapabilities(
-    OptInThinking(adaptive=True),
-    max_output_tokens=128_000,
-    computer=_COMPUTER_2025_11,
-    top_efforts=frozenset({"max"}),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-)
-# 4.7 removed `budget_tokens`, leaving adaptive thinking, and the sampling
-# parameters. It added the `xhigh` effort
-_CLAUDE_4_7 = ClaudeCapabilities(
-    AdaptiveOnly(off=Off("disabled")),
-    max_output_tokens=128_000,
-    computer=_COMPUTER_2025_11,
-    top_efforts=frozenset({"xhigh", "max"}),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    sampling_params=False,
-)
-# 4.8 added the computer toolset and mid-conversation system messages
-_CLAUDE_4_8 = ClaudeCapabilities(
-    AdaptiveOnly(off=Off("disabled")),
-    max_output_tokens=128_000,
-    computer=_TOOLSET_ACCEPTED,
-    top_efforts=frozenset({"xhigh", "max"}),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    mid_conversation_system=True,
-    sampling_params=False,
-)
-# a 4.x minor this table doesn't list is taken for 4.8, and is assumed to bind
-# thinking blocks, as the newest releases do
-_CLAUDE_4_UNLISTED = ClaudeCapabilities(
-    AdaptiveOnly(off=Off("disabled")),
-    max_output_tokens=128_000,
-    computer=_TOOLSET_ACCEPTED,
-    top_efforts=frozenset({"xhigh", "max"}),
-    binding=ThinkingBinding(),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    mid_conversation_system=True,
-    sampling_params=False,
-    unknown_release=True,
-)
-
-# Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
-# a 400. A Claude 5 name with no row of its own is assumed to do the same.
-# Claude 5 added server-side fallback; Sonnet 5 and Haiku 5.5 don't offer it.
-# Each release permits its own targets: Opus 4.8 for Fable, Opus 5 and Opus
-# 5.5, and Sonnet 5 for Sonnet 5.5, which rejects Opus 4.8. No target is
-# assumed for Mythos, which is unverified, or for a Claude 5 line this table
-# doesn't list.
-# The toolset is GA for Fable and Mythos, so they use it where it is offered.
-
-# Opus 5, Sonnet 5.5 and Haiku 5.5 return a 400 for turned-off thinking with an
-# effort above `high` (Opus 4.8 and Sonnet 5 accept the combination)
-_OPUS_5 = ClaudeCapabilities(
-    AdaptiveOnly(off=Off("disabled", "high")),
-    max_output_tokens=128_000,
-    computer=_TOOLSET_ACCEPTED,
-    top_efforts=frozenset({"xhigh", "max"}),
-    fallback=Fallback("claude-opus-4-8"),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    mid_conversation_system=True,
-    sampling_params=False,
-)
-# the 5.5 releases reject `computer_20251124` on the Claude API and Vertex,
-# and bind thinking blocks. Opus 5.5 and Sonnet 5.5 reject a forced tool
-# choice; Haiku 5.5 takes one.
-_OPUS_5_5 = ClaudeCapabilities(
-    AdaptiveOnly(off=None),
-    max_output_tokens=128_000,
-    computer=_TOOLSET_ONLY,
-    top_efforts=frozenset({"xhigh", "max"}),
-    fallback=Fallback("claude-opus-4-8"),
-    binding=ThinkingBinding(on_bedrock=True),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    mid_conversation_system=True,
-    forced_tool_choice=False,
-    sampling_params=False,
-)
-_SONNET_5 = ClaudeCapabilities(
-    AdaptiveOnly(off=Off("disabled")),
-    max_output_tokens=128_000,
-    computer=_TOOLSET_ACCEPTED,
-    top_efforts=frozenset({"xhigh", "max"}),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    mid_conversation_system=True,
-    sampling_params=False,
-)
-# Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
-# thinking) as its lowest setting
-_SONNET_5_5 = ClaudeCapabilities(
-    AdaptiveOnly(off=Off("between_tools", "high")),
-    max_output_tokens=128_000,
-    computer=_TOOLSET_ONLY,
-    top_efforts=frozenset({"xhigh", "max"}),
-    fallback=Fallback("claude-sonnet-5"),
-    binding=ThinkingBinding(on_bedrock=True),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    mid_conversation_system=True,
-    forced_tool_choice=False,
-    sampling_params=False,
-)
-_HAIKU_5_5 = ClaudeCapabilities(
-    AdaptiveOnly(off=Off("disabled", "high")),
-    max_output_tokens=128_000,
-    computer=_TOOLSET_ONLY,
-    top_efforts=frozenset({"xhigh", "max"}),
-    binding=ThinkingBinding(on_bedrock=True),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    mid_conversation_system=True,
-    sampling_params=False,
-)
-_FABLE_5 = ClaudeCapabilities(
-    AdaptiveOnly(off=None),
-    max_output_tokens=128_000,
-    computer=_TOOLSET_DEFAULT,
-    top_efforts=frozenset({"xhigh", "max"}),
-    fallback=Fallback("claude-opus-4-8"),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    mid_conversation_system=True,
-    sampling_params=False,
-)
-# Fable 5.1 and Mythos 5.2 bind thinking blocks. Mythos 5.1 doesn't, and is
-# opted in with them. From 5.1, both lines reject a forced tool choice.
-_FABLE_5_1 = ClaudeCapabilities(
-    AdaptiveOnly(off=None),
-    max_output_tokens=128_000,
-    computer=_TOOLSET_DEFAULT,
-    top_efforts=frozenset({"xhigh", "max"}),
-    fallback=Fallback("claude-opus-4-8"),
-    binding=ThinkingBinding(on_bedrock=True),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    mid_conversation_system=True,
-    forced_tool_choice=False,
-    sampling_params=False,
-)
-# Fable 5.2 rejects `computer_20251124` everywhere but Bedrock, so Foundry
-# offers it the toolset. Mythos 5.2 is documented alike but keeps the Mythos
-# 5.1 handling until that is verified live.
-_FABLE_5_2 = ClaudeCapabilities(
-    AdaptiveOnly(off=None),
-    max_output_tokens=128_000,
-    computer=ComputerUse("computer_20251124", toolset="only", toolset_on_foundry=True),
-    top_efforts=frozenset({"xhigh", "max"}),
-    fallback=Fallback("claude-opus-4-8"),
-    binding=ThinkingBinding(on_bedrock=True),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    mid_conversation_system=True,
-    forced_tool_choice=False,
-    sampling_params=False,
-)
-# Mythos 5, and a Haiku 5 before 5.5: no fallback target
-_CLAUDE_5_NO_TARGET = ClaudeCapabilities(
-    AdaptiveOnly(off=None),
-    max_output_tokens=128_000,
-    computer=_TOOLSET_DEFAULT,
-    top_efforts=frozenset({"xhigh", "max"}),
-    fallback=Fallback(),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    mid_conversation_system=True,
-    sampling_params=False,
-)
-_MYTHOS_5_1 = ClaudeCapabilities(
-    AdaptiveOnly(off=None),
-    max_output_tokens=128_000,
-    computer=_TOOLSET_DEFAULT,
-    top_efforts=frozenset({"xhigh", "max"}),
-    fallback=Fallback(),
-    binding=ThinkingBinding(on_bedrock=True),
-    context_1m=True,
-    web_search=True,
-    web_search_filtering=True,
-    code_execution=True,
-    memory=True,
-    memory_on_bedrock=True,
-    mid_conversation_system=True,
-    forced_tool_choice=False,
-    sampling_params=False,
-)
-# a Claude 5 line this table doesn't list is assumed to bind thinking blocks,
-# and to take a forced tool choice. Bedrock is not assumed to offer it the
-# binding beta.
 _CLAUDE_5_UNLISTED = ClaudeCapabilities(
     AdaptiveOnly(off=None),
     max_output_tokens=128_000,
@@ -645,7 +677,15 @@ _CLAUDE_5_UNLISTED = ClaudeCapabilities(
     memory_on_bedrock=True,
     mid_conversation_system=True,
     sampling_params=False,
+    unknown_release=True,
 )
+"""What a provider assumes of a Claude 5 name that follows no listed release.
+
+A new line (`claude-saga-5`) is one. It is the Mythos 5 row (always thinking,
+the toolset by default, no fallback target, a forced tool choice) and is also
+assumed to bind thinking blocks. Bedrock is not assumed to offer it the
+binding beta.
+"""
 
 UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     AdaptiveOnly(off=Off("disabled")),
@@ -660,14 +700,15 @@ UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     mid_conversation_system=True,
     unknown_release=True,
 )
-"""What a provider assumes of a name that is no Claude 3, 4 or 5 release.
+"""What a provider assumes of any other Claude name that follows no listed release.
 
-It is no release's row. The model is assumed to think adaptively, as every
-release since 4.7 does, and to accept each option such a model can be sent:
-`disabled`, the top efforts, fallbacks and the computer toolset. A new model
-therefore works before this table lists it, and the API rejects what the
-model doesn't support. It is also assumed to bind thinking blocks. Of the
-server tools it is offered web search, and not code execution or memory.
+A new major (`claude-opus-6`) is one. It is no release's row. The model is
+assumed to think adaptively, as every release since 4.7 does, and to accept
+each option such a model can be sent: `disabled`, the top efforts, fallbacks
+and the computer toolset. A new model therefore works before this table lists
+it, and the API rejects what the model doesn't support. It is also assumed to
+bind thinking blocks. Of the server tools it is offered web search, and not
+code execution or memory.
 """
 
 NOT_CLAUDE = ClaudeCapabilities(
@@ -695,64 +736,44 @@ _CLAUDE_NAME = re.compile(r"claude-[a-z]")
 def named_claude_capabilities(name: str) -> ClaudeCapabilities:
     """What the model `name` supports, whatever the name is.
 
-    The first matching case wins. A 4.x minor that isn't listed is treated as
-    the newest 4.x that also binds thinking blocks, and a later point release
-    of a Claude 5 line keeps the capabilities of the last one listed for it.
+    A release `_RELEASES` lists gets its row. Any other name is marked
+    `unknown_release` and gets a row by what it follows:
 
-    A name that is no Claude 3, 4 or 5 release gets `UNRECOGNIZED_CLAUDE`, so
-    new models work without a package update, and a name with no
-    `claude-<letter>` in it gets `NOT_CLAUDE`.
+    - A listed release of its line and major: that release's row.
+      `claude-fable-5-3` is taken for Fable 5.2.
+    - No listed release, in Claude 5: `_CLAUDE_5_UNLISTED`.
+    - Neither: `UNRECOGNIZED_CLAUDE`, so new models work without a package
+      update, or `NOT_CLAUDE` for a name with no `claude-<letter>` in it.
     """
-    match parse_claude_model(name):
-        case ClaudeModel(line=None, major=3, minor=0):
-            return _CLAUDE_3_0
-        case ClaudeModel(line=None, major=3, minor=5):
-            return _CLAUDE_3_5
-        case ClaudeModel(line=None, major=3, minor=7):
-            return _CLAUDE_3_7
-        case ClaudeModel(line="opus", major=4, minor=0 | 1):
-            return _OPUS_4
-        case ClaudeModel(line="opus", major=4, minor=5):
-            return _OPUS_4_5
-        case ClaudeModel(major=4, minor=0 | 1 | 5):
-            return _CLAUDE_4
-        # `claude-haiku-4-latest`: no Haiku 4.x follows Haiku 4.5
-        case ClaudeModel(line="haiku", major=4, minor=None):
-            return _CLAUDE_4
-        case ClaudeModel(major=4, minor=6):
-            return _CLAUDE_4_6
-        case ClaudeModel(major=4, minor=7):
-            return _CLAUDE_4_7
-        case ClaudeModel(major=4, minor=8):
-            return _CLAUDE_4_8
-        case ClaudeModel(major=4):
-            return _CLAUDE_4_UNLISTED
-        case ClaudeModel(line="opus", major=5, minor=minor) if (minor or 0) >= 5:
-            return _OPUS_5_5
-        case ClaudeModel(line="opus", major=5):
-            return _OPUS_5
-        case ClaudeModel(line="sonnet", major=5, minor=minor) if (minor or 0) >= 5:
-            return _SONNET_5_5
-        case ClaudeModel(line="sonnet", major=5):
-            return _SONNET_5
-        case ClaudeModel(line="haiku", major=5, minor=minor) if (minor or 0) >= 5:
-            return _HAIKU_5_5
-        case ClaudeModel(line="fable", major=5, minor=minor) if (minor or 0) >= 2:
-            return _FABLE_5_2
-        case ClaudeModel(line="fable", major=5, minor=minor) if (minor or 0) >= 1:
-            return _FABLE_5_1
-        case ClaudeModel(line="fable", major=5):
-            return _FABLE_5
-        case ClaudeModel(line="mythos", major=5, minor=minor) if (minor or 0) >= 1:
-            return _MYTHOS_5_1
-        case ClaudeModel(line="mythos" | "haiku", major=5):
-            return _CLAUDE_5_NO_TARGET
-        case ClaudeModel(major=5):
+    model = parse_claude_model(name)
+    if model is not None:
+        if model in _RELEASES:
+            return _RELEASES[model]
+        followed = _followed_release(model)
+        if followed is not None:
+            return replace(followed, unknown_release=True)
+        if model.major == 5:
             return _CLAUDE_5_UNLISTED
-        case _:
-            if _CLAUDE_NAME.search(standard_claude_name(name)):
-                return UNRECOGNIZED_CLAUDE
-            return NOT_CLAUDE
+    if _CLAUDE_NAME.search(standard_claude_name(name)):
+        return UNRECOGNIZED_CLAUDE
+    return NOT_CLAUDE
+
+
+def _followed_release(model: ClaudeModel) -> ClaudeCapabilities | None:
+    """The row of the release an unlisted `model` follows, if it follows one.
+
+    That is the newest listed release of its line and major that is no later
+    than it: Opus 4.8 for `claude-opus-4-9` and for `claude-opus-4-latest`,
+    and Sonnet 4.6 for `claude-sonnet-4-7`. `claude-haiku-5` follows none,
+    because the first Haiku 5 listed is 5.5.
+    """
+    line = {
+        release.minor or 0: row
+        for release, row in _RELEASES.items()
+        if (release.line, release.major) == (model.line, model.major)
+    }
+    earlier = [minor for minor in line if model.minor is None or minor <= model.minor]
+    return line[max(earlier)] if earlier else None
 
 
 # --- models the rows don't tell apart ---------------------------------------

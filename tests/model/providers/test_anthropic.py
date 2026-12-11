@@ -2674,9 +2674,8 @@ def test_anthropic_max_tokens_caps(model_name: str, expected_cap: int) -> None:
         "claude-fable-5-1",
         "claude-mythos-5-1",
         "claude-fable-5-2",
-        # forward-compat variants: tier-named, new codename
+        # the base release, written with its minor
         "claude-opus-5-0",
-        "claude-saga-5",
     ],
 )
 def test_anthropic_claude_5_is_known_frontier(model_name: str) -> None:
@@ -3132,14 +3131,12 @@ def test_anthropic_fable_5_1_binding_applies_without_thinking_blocks() -> None:
         "claude-saga-5-2",
         "claude-saga",
         "claude-opus-6",
-        "claude-opus-4-9",
-        "claude-sonnet-4-9",
-        # a Claude 4 name whose version can't be read
-        "claude-opus-4x",
+        # the first Haiku 5 listed is 5.5
+        "claude-haiku-5",
     ],
 )
 def test_anthropic_thinking_block_binding_unrecognised_model(model_name: str) -> None:
-    """Names newer than any known release get the opt-in on the first-party API."""
+    """A name that follows no listed release gets the opt-in on the first-party API."""
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     request = _request_with_thinking_history()
     betas: list[str] = []
@@ -3158,8 +3155,10 @@ def test_anthropic_thinking_block_binding_unrecognised_model(model_name: str) ->
         "claude-opus-5",
         "claude-sonnet-5",
         "claude-opus-5-1",
-        "claude-haiku-5",
         "claude-opus-4-8",
+        # unlisted names taken for Opus 4.8 and Sonnet 4.6
+        "claude-opus-4-9",
+        "claude-opus-4x",
         "claude-sonnet-4-8",
         "claude-sonnet-4",
         "claude-opus-4",
@@ -3169,7 +3168,7 @@ def test_anthropic_thinking_block_binding_unrecognised_model(model_name: str) ->
     ],
 )
 def test_anthropic_no_binding_on_non_binding_model(model_name: str) -> None:
-    """Known non-binding Claude models and non-Claude names get no opt-in."""
+    """Non-binding Claude models, names taken for one and non-Claude names get no opt-in."""
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     request = _request_with_thinking_history()
     betas: list[str] = []
@@ -4096,8 +4095,6 @@ async def _check_forced_tool_choice_with_reasoning(model_str: str) -> None:
         ("claude-opus-4-7", {"effort": "high"}, 32000),
         # opus-4-0 has no xhigh: the 64k floor applies, capped at its 32k limit
         ("claude-opus-4-0", {"effort": "xhigh"}, 32000),
-        # sonnet-4-7 (non-opus) with xhigh effort → 128k
-        ("claude-sonnet-4-7", {"effort": "xhigh"}, 128000),
     ],
 )
 def test_anthropic_max_tokens_xhigh_max_effort(

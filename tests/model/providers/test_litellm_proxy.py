@@ -3705,11 +3705,11 @@ def test_claude_max_tokens(config: GenerateConfig, max_tokens: int) -> None:
         # Sonnet 4.6 runs xhigh as high
         ("claude-sonnet-4-6", "xhigh", 48000),
         ("claude-sonnet-4-6", "max", 128000),
-        # an unlisted Claude 5 line is still Claude 5
-        ("claude-saga-5", "max", 128000),
-        # names that say nothing of the release, or an unlisted 4.x
+        # names that say nothing of the release, or that the table doesn't list
         ("claude-prod", "max", 64000),
         ("claude-opus-4-latest", "max", 64000),
+        ("claude-saga-5", "max", 64000),
+        ("claude-opus-5-6", "max", 64000),
         ("claude-prod", "high", 48000),
     ],
 )

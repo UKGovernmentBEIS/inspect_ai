@@ -144,7 +144,6 @@ def test_computer_use_mode_by_model_and_platform(
         "claude-opus-5",
         "claude-sonnet-5",
         "claude-opus-4-8",
-        "claude-sonnet-4-8",
         "vertex/claude-sonnet-5",
         # a name that is no known release is assumed to support the toolset
         "claude-saga-6",

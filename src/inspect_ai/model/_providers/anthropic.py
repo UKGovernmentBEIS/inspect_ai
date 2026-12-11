@@ -1966,12 +1966,9 @@ class AnthropicAPI(ModelAPI):
             and model.major == 5
             and _get_model_info_direct(self.canonical_name()) is None
         ):
-            # A Claude 5 variant not yet registered in the model-info database
-            # (e.g. a tier-named claude-*-5 or a new codename): assume the 1M
-            # Claude 5 frontier rather than missing the lookup. Registered
-            # Claude 5 models (Opus/Sonnet/Fable/Mythos and their point
-            # releases, which fuzzy-match their base entry) fall through to the
-            # database below.
+            # A Claude 5 release under a name the model-info database doesn't
+            # register: assume the 1M Claude 5 frontier rather than missing
+            # the lookup. Registered names fall through to the database below.
             return FRONTIER_MODELS["anthropic"]  # 1MM
         else:
             # the model database lists names as the Claude API writes them

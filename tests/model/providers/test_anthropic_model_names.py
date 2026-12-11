@@ -268,14 +268,28 @@ def test_claude_4_6_opus(model_name: str) -> None:
         "claude-mythos-5-1",
         "claude-fable-5-2",
         "claude-mythos-5-2",
-        # Tier-named / codename variants (forward-compat)
+        # The base release, with its minor or a date
         "claude-opus-5-0",
         "claude-sonnet-5-20260101",
-        "claude-saga-5",
     ],
 )
 def test_claude_5(model_name: str) -> None:
     _check_release(model_name, 5)
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        # A later point release, a new codename, a version before the line's first
+        "claude-opus-5-6",
+        "claude-saga-5",
+        "claude-haiku-5",
+    ],
+)
+def test_unlisted_claude_5(model_name: str) -> None:
+    model = parse_claude_model(model_name)
+    assert model is not None and model.major == 5
+    _check_unknown_release(model_name)
 
 
 # ── Future major versions (newer than Claude 5) ──────────────────────────────
@@ -359,8 +373,8 @@ def test_claude_4_8_opus(model_name: str) -> None:
 
 
 # ── Claude 4.7 hypothetical non-opus variants ────────────────────────────────
-# Sonnet/Haiku 4.7 haven't shipped, but the parser reads them as 4.7
-# (not "latest"), so the routing for any future 4.7 variant is correct.
+# Sonnet/Haiku 4.7 haven't shipped. The parser reads them as 4.7 (not
+# "latest"), and no release is listed for them.
 
 
 @pytest.mark.parametrize(
@@ -371,7 +385,9 @@ def test_claude_4_8_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_7_non_opus(model_name: str) -> None:
-    _check_release(model_name, 4, 7)
+    model = parse_claude_model(model_name)
+    assert model is not None and (model.major, model.minor) == (4, 7)
+    _check_unknown_release(model_name)
 
 
 @pytest.mark.parametrize(

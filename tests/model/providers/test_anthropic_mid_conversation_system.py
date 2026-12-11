@@ -394,15 +394,16 @@ def test_supports_mid_conv_off_for_bedrock_and_vertex_4_8() -> None:
     assert vertex_api.supports_mid_conversation_system() is False
     assert api_4_7.supports_mid_conversation_system() is False
     assert api_4_8.supports_mid_conversation_system() is True
-    # a release the provider doesn't list is assumed to take them
-    for unlisted in (
-        "claude-saga-6",
-        "claude-sonnet-4-9",
-        "claude-opus-4-9",
-        "some-other-model",
+    # a name that follows no listed release is assumed to take them, and one
+    # that follows a release does what the release does
+    for unlisted, expected in (
+        ("claude-saga-6", True),
+        ("some-other-model", True),
+        ("claude-opus-4-9", True),
+        ("claude-sonnet-4-9", False),
     ):
         api = AnthropicAPI(model_name=unlisted, api_key="test-key")
-        assert api.supports_mid_conversation_system() is True
+        assert api.supports_mid_conversation_system() is expected
     # every Claude 5 release takes them, Sonnet 5 included
     api = AnthropicAPI(model_name="claude-sonnet-5", api_key="test-key")
     assert api.supports_mid_conversation_system() is True
