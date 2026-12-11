@@ -57,7 +57,9 @@ _MATH_WORKERS = 1
 _BOX_START = re.compile(
     r"(?:\\(?:beginboxed|boxed|fbox)|(?<![A-Za-z\\])(?:boxed|fbox|oxed))\s*\{"
 )
-_ANSWER_MARKER = re.compile(r"(?i)(?:final\s+answer|answer|result)\s*(?:is\b|[:=])\s*")
+_ANSWER_MARKER = re.compile(
+    r"(?i)(?:final\s+answer|answer|result)\s*(?:is\b\s*[:=]?|[:=])\s*"
+)
 _NUMBER = re.compile(
     r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
     r"(?:[eE][-+]?\d+)?\s*%?"
@@ -315,6 +317,37 @@ def _strip_delimiters(text: str) -> str:
     return text.rstrip(" \t\r\n.,;:")
 
 
+# A run of emphasis marks at the start of an answer-marker suffix.
+_LEADING_EMPHASIS = re.compile(r"\A[*_]+")
+
+
+def _strip_marker_emphasis(text: str) -> str:
+    """Strip unmatched markdown emphasis at the edges of an answer-marker suffix.
+
+    The marker can sit inside the emphasis (``**Answer: 42**``) or the
+    emphasis can close after it (``**Answer:** 42``), so the suffix carries
+    only one side of the pair, which `_strip_delimiters` leaves in place.
+    A run is dropped only if the suffix has no matching run on the other
+    side, so a pair inside the answer (``12 *units*``, ``**42**``) is kept.
+    Sentence punctuation after the emphasis (``**Answer: 42**.``) is
+    removed first so it does not hide the closing run.
+    """
+    text = text.strip().rstrip(" \t.,;:")
+    # The trailing run, found without a regex so that a long run of marks
+    # mid-line stays linear. A mark after a backslash or "^" is part of the
+    # answer ("5\*", "A^*").
+    run_start = len(text.rstrip("*_"))
+    if run_start < len(text) and text[run_start - 1 : run_start] in ("\\", "^"):
+        run_start += 1
+    trailing = text[run_start:]
+    if trailing and trailing not in text[:run_start]:
+        text = text[:run_start].rstrip(" \t.,;:")
+    leading = _LEADING_EMPHASIS.match(text)
+    if leading is not None and leading.group(0) not in text[leading.end() :]:
+        text = text[leading.end() :].lstrip()
+    return text
+
+
 def _append_candidate(candidates: list[str], candidate: str | None) -> None:
     if candidate is None:
         return
@@ -338,7 +371,10 @@ def _answer_candidates(text: str) -> list[str]:
         last_marker = match
     if last_marker is not None:
         suffix = text[last_marker.end() :]
-        _append_candidate(candidates, suffix.splitlines()[0] if suffix else None)
+        _append_candidate(
+            candidates,
+            _strip_marker_emphasis(suffix.splitlines()[0]) if suffix else None,
+        )
 
     if _is_short_composite_answer(text):
         _append_candidate(candidates, text)
@@ -1228,14 +1264,22 @@ def _score_answer_worker(
             _expression_equivalent(target_value, answers[target_value.policy], sympy)
             for target_value in parsed_targets
         )
-        # If the primary answer was opaque text that didn't match (a prose
-        # wrapper such as "42 because ..."), fall back to an expression-valued
-        # candidate — the bare last line / last number — that the text masked.
-        if not correct and answer.expression is None:
-            fallback = _matching_expression_candidate(candidates, parsed_targets, sympy)
-            if fallback is not None:
-                correct = True
-                answer = fallback
+        try:
+            # If the primary answer was opaque text that didn't match (a prose
+            # wrapper such as "42 because ..."), fall back to an expression-valued
+            # candidate — the bare last line / last number — that the text masked.
+            if not correct and answer.expression is None:
+                fallback = _matching_expression_candidate(
+                    candidates, parsed_targets, sympy
+                )
+                if fallback is not None:
+                    correct = True
+                    answer = fallback
+        except _MathLimitError as ex:
+            return _WorkerScore("answer_limit", None, str(ex))
+        except _MathParseError as ex:
+            # an unsafe fallback candidate aborts, as it does for the primary
+            return _WorkerScore("answer_parse_error", None, str(ex))
         return _WorkerScore(
             "correct" if correct else "incorrect",
             answer.source[:_MAX_CANDIDATE_CHARS],

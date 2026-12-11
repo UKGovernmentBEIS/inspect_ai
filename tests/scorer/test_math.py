@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from typing import Any
 
@@ -789,6 +790,138 @@ def test_prose_fallback_does_not_manufacture_false_matches() -> None:
     # The fallback only fires for a target that genuinely equals an extracted
     # candidate; an incidental number in prose must not count as correct.
     assert _score_answer("The perimeter is 7", ("42",)).status == "incorrect"
+
+
+_MARKER_WORK = (
+    "The base is 6 and the height is 7, so the triangle's area is "
+    "$\\frac{1}{2} \\cdot 6 \\cdot 7 = 21$. Doubling gives the rectangle.\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("**Answer: 42**", "42"),
+        ("**ANSWER: -3**", "-3"),
+        ("__Answer: 42__", "42"),
+        ("**Answer:** 42", "42"),
+        ("**Answer: 42.**", "42"),
+        ("**Answer: 42**.", "42"),
+        ("Answer: **42**.", "42"),
+        (_MARKER_WORK + "**Answer: 42**.", "42"),
+        (_MARKER_WORK + "Answer: **42**.", "42"),
+        (_MARKER_WORK + "**Answer: 7/2**", "7/2"),
+        (_MARKER_WORK + "**Answer: 2\\sqrt{3}**", "2\\sqrt{3}"),
+        (_MARKER_WORK + "**Answer: (1, 2)**", "(1,2)"),
+        ("The answer is: 7/2", "7/2"),
+        (_MARKER_WORK + "The final answer is: 2\\sqrt{3}", "2\\sqrt{3}"),
+    ],
+)
+def test_bold_or_colon_answer_marker_is_extracted(answer: str, target: str) -> None:
+    assert _score_answer(answer, (target,)).status == "correct"
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "**Answer: 42**",
+        "**Answer: 42**.",
+        "Answer: **42**.",
+        "The answer is: 42",
+    ],
+)
+def test_bold_or_colon_answer_marker_is_not_bypassed_by_earlier_work(
+    marker: str,
+) -> None:
+    # The stated answer is 42; the 21 in the working must not be scored.
+    result = _score_answer(_MARKER_WORK + marker, ("21",))
+    assert result.status == "incorrect"
+    assert result.answer is not None and "42" in result.answer
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("Answer: 12 *units*", "12"),
+        ("Answer: 12 *(rounded)*", "12"),
+        ("**Answer:** 42 *(approx)*", "42"),
+    ],
+)
+def test_emphasized_note_after_marker_answer_is_unchanged(
+    answer: str, target: str
+) -> None:
+    # Guards against splitting an emphasis pair; these score via the number fallback.
+    assert _score_answer(answer, (target,)).status == "correct"
+
+
+@pytest.mark.xfail(
+    strict=True, reason="an emphasized note after the answer is not stripped"
+)
+def test_emphasized_note_after_wrong_answer_is_incorrect() -> None:
+    result = _score_answer(_MARKER_WORK + "Answer: 42 *units*", ("21",))
+    assert result.status == "incorrect"
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("**Answer:** 5 apples", "5"),
+        ("**Answer:** 7 cm", "7"),
+        ("**Answer:** 42 students", "42"),
+        ("**Answer:** 3 hours", "3"),
+    ],
+)
+def test_bold_answer_with_known_unit_scores_the_number(
+    answer: str, target: str
+) -> None:
+    assert _score_answer(answer, (target,)).status == "correct"
+
+
+@pytest.mark.parametrize("answer", ["Answer: 18 eggs", "Answer: 12 dollars"])
+def test_bold_answer_with_other_words_scores_like_the_plain_answer(answer: str) -> None:
+    # "18 eggs" parses as a product of symbols, like "2 abcd", so the bold form
+    # now scores the same as the plain one instead of reaching the last number.
+    target = answer.split()[1]
+    bold = answer.replace("Answer:", "**Answer:**")
+    assert (
+        _score_answer(bold, (target,)).status == _score_answer(answer, (target,)).status
+    )
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("**Answer:** 18 eggs", "21"),
+        ("Answer: 2x", "2"),
+        ("Answer: 2 x", "2"),
+        ("Answer: 2 x + 3", "2"),
+        ("Answer: 2 xy", "2"),
+        ("Answer: 2 x y", "2"),
+        ("Answer: 2 xyz", "2"),
+        ("Answer: 2 abc", "2"),
+        ("Answer: 2 abcd", "2"),
+        ("**Answer:** 2 xy", "2"),
+        ("\\boxed{2 xy}", "2"),
+        ("The area is $\\boxed{2 xy}$.", "2"),
+        ("Answer: \\boxed{18 eggs}", "18"),
+    ],
+)
+def test_symbolic_product_answer_is_not_a_loose_match(answer: str, target: str) -> None:
+    assert _score_answer(answer, (target,)).status == "incorrect"
+
+
+def test_unsafe_fallback_candidate_is_a_parse_error() -> None:
+    # "and" makes the marker candidate unsafe; the fallback must report that
+    # instead of raising out of the worker.
+    result = _score_answer("__Answer: 3 hours and 20 minutes__", ("3",))
+    assert result.status == "answer_parse_error"
+
+
+@pytest.mark.parametrize("mark", ["*", "_"])
+def test_long_emphasis_run_inside_marker_line_is_fast(mark: str) -> None:
+    start = time.perf_counter()
+    math_module._answer_candidates("Answer: " + mark * 200_000 + " cm")
+    assert time.perf_counter() - start < 1.0
 
 
 def test_text_answer_is_not_overridden_by_subexpression() -> None:
