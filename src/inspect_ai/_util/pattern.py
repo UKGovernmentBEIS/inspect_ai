@@ -14,7 +14,21 @@
 # `ANSWER: a ` still takes around 25s. Making that linear needs a different
 # shape (scan for the last case-insensitive `ANSWER\s*:` and match anchored
 # from there), not a different regex.
-ANSWER_PATTERN_LETTER = r"(?is)ANSWER\s*:\s*([A-Za-z])(?:[^\w]|\n|$)(?!.*ANSWER\s*:)"
+#
+# LETTER does not match an answer that names several letters (`A/B`, `A & B`,
+# `A, B`, `A and B`, `A or B`), so a hedged answer is not read as its first
+# letter. The second letter counts only when the answer ends after it, so
+# `A, because ...` and `A / Paris` still read as `A`. Repeating the same
+# letter (`B/b`) is not a hedge. With no choice list, a single-letter word at
+# the end (`B; I.`) also counts as a letter, and `N/A` is not matched. Its
+# `[ \t]*+` runs are possessive so a long run of spaces is scanned once.
+_LETTER_SEPARATOR = r"(?:[/&;+|]|,(?:[ \t]*+(?:or|and)\b)?|(?:or|and)\b)"
+ANSWER_PATTERN_LETTER = (
+    r"(?is)ANSWER\s*:\s*([A-Za-z])"
+    rf"(?![ \t]*+{_LETTER_SEPARATOR}[ \t]*+(?!\1)[A-Za-z]"
+    rf"(?=[ \t]*+(?:{_LETTER_SEPARATOR}|[.!?,)`]?[*_]*[.!?,)`]?[ \t]*(?:\r?\n|$))))"
+    r"(?:[^\w]|\n|$)(?!.*ANSWER\s*:)"
+)
 ANSWER_PATTERN_WORD = (
     r"(?is)ANSWER\s*:\s*(\S+?)(?=[.,;:!?]?\s*(?:\n|$))(?!.*ANSWER\s*:)"
 )
