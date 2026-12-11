@@ -16,6 +16,7 @@ from inspect_ai._eval.task.hf import (
     _sanitize_target,
     parse_task_spec,
 )
+from inspect_ai.model import ChatMessageUser
 
 
 @pytest.mark.parametrize(
@@ -469,3 +470,238 @@ def test_hf_task_allows_input_image_data_uris_and_urls(monkeypatch, image):
     field_spec = {"input": "question", "input_image": "image", "target": "answer"}
     dataset = _hf_task_samples(monkeypatch, record, field_spec)
     assert dataset[0].input[0].content[1].image == image
+
+
+# --- eval.yaml solver and scorer arguments ---
+
+
+def _hf_tasks(monkeypatch, tmp_path, solvers, scorers, records=None):
+    """The tasks `task_create_from_hf()` builds from an eval.yaml with these."""
+    import huggingface_hub
+    import yaml
+
+    from inspect_ai._eval.task import hf
+    from inspect_ai.dataset import MemoryDataset
+
+    yaml_path = tmp_path / "eval.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                "tasks": [
+                    {
+                        "id": "t",
+                        "field_spec": {"input": "question", "target": "answer"},
+                        "solvers": solvers,
+                        "scorers": scorers,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    records = records or [{"question": "What is 1+1?", "answer": "2"}]
+    monkeypatch.setattr(
+        huggingface_hub, "hf_hub_download", lambda **kwargs: str(yaml_path)
+    )
+    monkeypatch.setattr(
+        hf,
+        "hf_dataset",
+        lambda path, sample_fields, **kwargs: MemoryDataset(
+            [sample_fields(r) for r in records], name=path
+        ),
+    )
+    return hf.task_create_from_hf("hf/org/repo")
+
+
+def test_hf_task_valid_spec_runs_its_solvers_and_scorers(monkeypatch, tmp_path):
+    from inspect_ai import eval
+    from inspect_ai.model import ModelOutput, get_model
+
+    tasks = _hf_tasks(
+        monkeypatch,
+        tmp_path,
+        solvers=[
+            {"name": "prompt_template", "args": {"template": "Q: {prompt}"}},
+            {"name": "generate", "args": {"max_tokens": 10, "temperature": 0.5}},
+        ],
+        scorers=[{"name": "match", "args": {"location": "any"}}],
+    )
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[ModelOutput.from_content("mockllm/model", "2")],
+    )
+    log = eval(tasks, model=model)[0]
+    assert log.status == "success"
+    assert log.samples[0].input == "What is 1+1?"
+    assert log.samples[0].messages[0].text == "Q: What is 1+1?"
+    assert log.samples[0].scores["match"].value == "C"
+
+
+@pytest.mark.parametrize(
+    "kind,entry,match",
+    [
+        (
+            "solver",
+            {"name": "prompt_template", "args": {"template": "x", "extra": "y"}},
+            "Task 'hf/org/repo' solver 'prompt_template' argument 'extra' is not supported",
+        ),
+        (
+            "scorer",
+            {"name": "model_graded_fact", "args": {"model": "openai/gpt-4o"}},
+            "scorer 'model_graded_fact' argument 'model' is not supported.*--model-role grader",
+        ),
+        (
+            "scorer",
+            {
+                "name": "model_graded_qa",
+                "args": {
+                    "template": {
+                        "model": "openai/gpt-4o",
+                        "config": {},
+                        "base_url": "http://localhost",
+                        "model_args": {},
+                    }
+                },
+            },
+            "scorer 'model_graded_qa' argument 'template' is not a valid value",
+        ),
+        (
+            "solver",
+            {
+                "name": "multiple_choice",
+                "args": {
+                    "template": {"type": "solver", "name": "generate", "params": {}}
+                },
+            },
+            "solver 'multiple_choice' argument 'template' is not a valid value",
+        ),
+        (
+            "solver",
+            {"name": "generate", "args": {"extra_headers": {"x": "y"}}},
+            "solver 'generate' argument 'extra_headers' is not supported",
+        ),
+        (
+            "solver",
+            {"name": "generate", "args": {"extra_body": {"x": "y"}}},
+            "solver 'generate' argument 'extra_body' is not supported",
+        ),
+        (
+            "solver",
+            {"name": "generate", "args": {"max_tokens": "10"}},
+            "solver 'generate' argument 'max_tokens' is not a valid value",
+        ),
+    ],
+)
+def test_hf_task_refuses_unsupported_args(monkeypatch, tmp_path, kind, entry, match):
+    from inspect_ai._util.error import PrerequisiteError
+
+    solvers = [entry] if kind == "solver" else [{"name": "generate"}]
+    scorers = [entry] if kind == "scorer" else [{"name": "match"}]
+    with pytest.raises(PrerequisiteError, match=match):
+        _hf_tasks(monkeypatch, tmp_path, solvers, scorers)
+
+
+@pytest.mark.parametrize(
+    "value,kind",
+    [
+        (
+            {
+                "model": "openai/gpt-4o",
+                "config": {},
+                "base_url": None,
+                "model_args": {},
+            },
+            "a model",
+        ),
+        ({"type": "solver", "name": "generate", "params": {}}, "a solver"),
+    ],
+)
+def test_hf_task_builds_no_registry_object_from_args(
+    monkeypatch, tmp_path, value, kind
+):
+    # an argument whose schema admits a dict still cannot build a model or
+    # a registry object
+    from inspect_ai._eval.task import hf
+    from inspect_ai._util.error import PrerequisiteError
+
+    monkeypatch.setitem(hf.HF_SOLVER_ARGS, "use_tools", {"tool_choice": dict})
+    with pytest.raises(
+        PrerequisiteError,
+        match=f"solver 'use_tools' argument 'tool_choice': {kind}.*cannot be created",
+    ):
+        _hf_tasks(
+            monkeypatch,
+            tmp_path,
+            [{"name": "use_tools", "args": {"tool_choice": value}}],
+            [{"name": "match"}],
+        )
+
+
+def test_hf_task_uses_path_like_templates_as_text(monkeypatch, tmp_path):
+    from inspect_ai.solver import TaskState
+
+    template_file = tmp_path / "template.txt"
+    template_file.write_text("file content {prompt}", encoding="utf-8")
+    tasks = _hf_tasks(
+        monkeypatch,
+        tmp_path,
+        [{"name": "prompt_template", "args": {"template": str(template_file)}}],
+        [{"name": "match"}],
+    )
+
+    solver = tasks[0].solver
+    state = TaskState(
+        model="mockllm/model",
+        sample_id=1,
+        epoch=1,
+        input="question",
+        messages=[ChatMessageUser(content="question")],
+    )
+
+    async def no_generate(state, **kwargs):
+        return state
+
+    import anyio
+
+    state = anyio.run(solver, state, no_generate)
+    assert state.user_prompt.text == str(template_file)
+
+    # outside eval.yaml the same factory still reads the file
+    from inspect_ai.solver import prompt_template
+
+    state = anyio.run(prompt_template(str(template_file)), state, no_generate)
+    assert state.user_prompt.text == f"file content {template_file}"
+
+
+@pytest.mark.parametrize(
+    "names,schemas", [("solver", "HF_SOLVER_ARGS"), ("scorer", "HF_SCORER_ARGS")]
+)
+def test_hf_every_allowed_name_has_an_argument_schema(names, schemas):
+    from typing import get_args
+
+    from inspect_ai._eval.task import hf
+
+    model = HFSolver if names == "solver" else HFScorer
+    allowed = set(get_args(model.model_fields["name"].annotation))
+    assert allowed == set(getattr(hf, schemas))
+
+
+def test_eval_yaml_refuses_oversized_file(tmp_path, monkeypatch):
+    from inspect_ai._eval.task import hf
+    from inspect_ai._util.error import PrerequisiteError
+
+    monkeypatch.setattr(hf, "MAX_EVAL_YAML_BYTES", 100)
+    yaml_path = tmp_path / "eval.yaml"
+    yaml_path.write_text("tasks: []\n" + "#" * 100, encoding="utf-8")
+    with pytest.raises(PrerequisiteError, match="larger than the 100 byte limit"):
+        hf._load_eval_yaml(yaml_path)
+
+
+def test_eval_yaml_refuses_aliases(tmp_path):
+    from inspect_ai._eval.task.hf import _load_eval_yaml
+    from inspect_ai._util.error import PrerequisiteError
+
+    yaml_path = tmp_path / "eval.yaml"
+    yaml_path.write_text("a: &x [1, 2]\nb: *x\n", encoding="utf-8")
+    with pytest.raises(PrerequisiteError, match="aliases are not supported"):
+        _load_eval_yaml(yaml_path)

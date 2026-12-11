@@ -443,12 +443,21 @@ A log with no `task_file` whose task name starts with `hf/` is retried by
 downloading `eval.yaml` from the Hugging Face dataset repo the name selects.
 That file chooses the dataset (loaded with `trust=False`, so no dataset script
 runs) and the arguments of the solvers and scorers it names. The names are
-`Literal` allowlists of built-in solvers and scorers, validated before either
-loader sees them, but the loaders still pass them through `parse_spec_str()`,
-so a path in the working directory named exactly like an allowlisted solver or
-scorer shadows it; the repo chooses only the name. The arguments are not
-restricted, so a model dict among them builds a model with a base URL the repo
-chooses.
+`Literal` allowlists of built-in solvers and scorers, created from the
+registry by name (never parsed as a path). Each name has an argument schema
+(`HF_SOLVER_ARGS`, `HF_SCORER_ARGS` in `_eval/task/hf.py`): the argument
+names it accepts, each a plain value (string, number, boolean or list of
+strings), checked with Pydantic strict validation. An unknown name or a value
+of the wrong type is refused with a `PrerequisiteError` naming the task, the
+solver or scorer and the argument. The schemas leave out `model` (a
+model-graded scorer uses the eval's grader role or model) and every
+`generate` setting that changes where or with what headers a request is sent;
+`generate` takes only sampling settings. The checked arguments are created
+with `create_registry_object(..., allowed_types=frozenset())`, so a model or
+registry dict cannot be built even if a schema admitted a dict, and inside
+`literal_resources()`, so `resource()` returns template arguments as literal
+text instead of reading a file or URL they name. The file is read only up to
+1 MiB, and YAML aliases are refused (decision: Ransom, 2026-12-11).
 
 ### What the docs say
 
