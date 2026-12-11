@@ -140,6 +140,49 @@ async def test_model_output_over_length_limit_is_incorrect() -> None:
 
 
 @pytest.mark.parametrize(
+    ("completion", "expected_status"),
+    [
+        pytest.param(
+            "We analyse the domain of the function.\n"
+            "Final answer: every point where the function is continuous\n"
+            "the set is open (0, 1)",
+            "answer_parse_error",
+            id="code_shaped_open_interval",
+        ),
+        pytest.param(
+            "To find the determinant we expand along the first row.\n"
+            "Final answer: the matrix is singular, so no inverse exists\n"
+            "\\det A = 0",
+            "answer_limit",
+            id="eager_det_operation",
+        ),
+        pytest.param(
+            "The answer is: a repeating decimal that never terminates\n0." + "3" * 300,
+            "answer_limit",
+            id="oversized_numeric_literal",
+        ),
+        pytest.param(
+            "Final answer: every point where the function is continuous\n"
+            "the set is open (0, 1)\n42",
+            "answer_parse_error",
+            id="unsafe_aborts_before_later_match",
+        ),
+    ],
+)
+async def test_fallback_rejected_candidate_is_incorrect(
+    completion: str, expected_status: str
+) -> None:
+    scorer = math()
+    state = simple_task_state(model_output=completion)
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    assert result.value == INCORRECT
+    assert result.reason == "invalid_response_format"
+    assert result.metadata == {"math_scorer_status": expected_status}
+
+
+@pytest.mark.parametrize(
     "output",
     [
         pytest.param("", id="empty_completion"),
@@ -924,6 +967,56 @@ def test_over_length_output_is_scored_in_eval(
     assert log.results is not None
     assert log.results.completed_samples == 2
     assert log.results.scores[0].metrics["accuracy"].value == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("fail_on_error", [True, False])
+def test_fallback_rejected_candidate_is_scored_in_eval(
+    tmp_path: Path, fail_on_error: bool
+) -> None:
+    completions = {
+        "ok1": r"\boxed{42}",
+        "ok2": r"\boxed{42}",
+        "ok3": r"\boxed{42}",
+        "fallback_unsafe": (
+            "We analyse the domain of the function.\n"
+            "Final answer: every point where the function is continuous\n"
+            "the set is open (0, 1)"
+        ),
+    }
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=lambda input, *_: ModelOutput.from_content(
+            "mockllm/model", completions[input[-1].text]
+        ),
+    )
+    log = eval(
+        Task(
+            dataset=[Sample(input=key, target="42") for key in completions],
+            solver=generate(),
+            scorer=math(),
+        ),
+        model=model,
+        display="none",
+        log_dir=str(tmp_path),
+        fail_on_error=fail_on_error,
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert all(sample.error is None for sample in log.samples)
+    scores = {
+        str(sample.input): sample.scores["math"]
+        for sample in log.samples
+        if sample.scores
+    }
+    assert scores["fallback_unsafe"].value == INCORRECT
+    assert scores["fallback_unsafe"].reason == "invalid_response_format"
+    assert scores["fallback_unsafe"].metadata == {
+        "math_scorer_status": "answer_parse_error"
+    }
+    assert log.results is not None
+    assert log.results.completed_samples == 4
+    assert log.results.scores[0].metrics["accuracy"].value == pytest.approx(0.75)
 
 
 def test_long_output_extraction_is_bounded() -> None:

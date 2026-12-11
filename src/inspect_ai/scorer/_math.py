@@ -1210,19 +1210,13 @@ def _score_answer_worker(
     from sympy.core.cache import clear_cache  # type: ignore[import-untyped]
 
     try:
-        try:
-            candidates = _answer_candidates(completion)
-            # Parse the answer under each target's own symbol policy (at most
-            # one parse per distinct policy) so the pair shares assumptions.
-            answers = {
-                policy: _parse_first(candidates, policy)
-                for policy in _target_policies(parsed_targets) or [None]
-            }
-        except _MathLimitError as ex:
-            return _WorkerScore("answer_limit", None, str(ex))
-        except _MathParseError as ex:
-            return _WorkerScore("answer_parse_error", None, str(ex))
-
+        candidates = _answer_candidates(completion)
+        # Parse the answer under each target's own symbol policy (at most
+        # one parse per distinct policy) so the pair shares assumptions.
+        answers = {
+            policy: _parse_first(candidates, policy)
+            for policy in _target_policies(parsed_targets) or [None]
+        }
         answer = next(iter(answers.values()))
         correct = any(
             _expression_equivalent(target_value, answers[target_value.policy], sympy)
@@ -1240,6 +1234,10 @@ def _score_answer_worker(
             "correct" if correct else "incorrect",
             answer.source[:_MAX_CANDIDATE_CHARS],
         )
+    except _MathLimitError as ex:
+        return _WorkerScore("answer_limit", None, str(ex))
+    except _MathParseError as ex:
+        return _WorkerScore("answer_parse_error", None, str(ex))
     finally:
         clear_cache()
 
