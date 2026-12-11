@@ -1,12 +1,13 @@
 import math
 import re
+import string
 from typing import Callable, Literal
 
 from inspect_ai._util.text import (
     strip_numeric_punctuation,
     strip_punctuation,
 )
-from inspect_ai.scorer._unicode import unicode_number_to_float
+from inspect_ai.scorer._unicode import _MINUS_CHARS, unicode_number_to_float
 from inspect_ai.solver._task_state import TaskState
 
 from ._metric import CORRECT, INCORRECT, Score
@@ -86,15 +87,14 @@ def match_str(
     if ignore_case:
         v = v.casefold()
         t = t.casefold()
-    if numeric:
-        t = strip_numeric_punctuation(t)
-    if numeric and _is_number(t):
+    numeric_target = strip_numeric_punctuation(t) if numeric else t
+    if numeric and _is_number(numeric_target):
         # the target is a number: extract the relevant number(s) from the
         # value, normalize both, and compare for numeric equality. we do
         # NOT fall through to the text comparison below because e.g.
         # "25".endswith("5") is True but 25 != 5.
         v = strip_numeric_punctuation(v)
-        t = normalize_number(t)
+        t = normalize_number(numeric_target)
         words = re.split(r"\s+", v)
         if location == "begin":
             v = first_number_normalized(words)
@@ -114,8 +114,12 @@ def match_str(
         answer = v
         return answer, v == t
     elif ignore_punctuation:
-        v = strip_punctuation(v)
-        t = strip_punctuation(t)
+        if numeric:
+            v = _strip_punctuation_keep_sign(v)
+            t = _strip_punctuation_keep_sign(t)
+        else:
+            v = strip_punctuation(v)
+            t = strip_punctuation(t)
 
     if numeric and t:
         return answer, _match_text_at_number_boundary(v, t, location)
@@ -150,10 +154,19 @@ def _match_text_at_number_boundary(
     A target such as "60%" is compared as text, but a plain suffix, prefix or
     substring test would accept "160%" (or "5%" in "25"), so the match may not
     continue a digit run or decimal on the side where the target has a digit.
+    A minus sign that opens a number is part of it, so "-5%" and "5%" do not
+    match each other.
     """
     if location == "exact":
         return value == target
-    before = r"(?<!\d)(?<!\d[.,])" if target[0].isdigit() else ""
+    before = ""
+    if re.match(r"^-\.?\d", target):
+        # a minus right after an ASCII letter, digit, "%" or "°" is a hyphen
+        # ("GPT-5", "40-5%"); text without spaces such as CJK keeps the sign
+        before = r"(?<![A-Za-z\d%°])"
+    elif re.match(r"^\.?\d", target):
+        # any other minus right before the digits makes the number negative
+        before = r"(?<!\d)(?<!\d,)(?<!\.)(?<!^-)(?<![^A-Za-z\d%°]-)"
     after = r"(?![.,]?\d)" if target[-1].isdigit() else ""
     pattern = before + re.escape(target) + after
     if location == "begin":
@@ -162,6 +175,26 @@ def _match_text_at_number_boundary(
         return re.search(pattern + r"\Z", value) is not None
     else:
         return re.search(pattern, value) is not None
+
+
+_MINUS_TO_ASCII = str.maketrans(dict.fromkeys(_MINUS_CHARS - {"-"}, "-"))
+
+
+def _strip_punctuation_keep_sign(s: str) -> str:
+    """Trim enclosing punctuation without splitting a signed or decimal number."""
+    s = s.translate(_MINUS_TO_ASCII)
+    # Strip currency prefixes and thousands separators only within amounts.
+    # Deleting arbitrary punctuation would turn "2*3 meters" into "23 meters".
+    s = re.sub(r"(?<=-)(?:\*\*?|__?)(?=(?:\\?[$£€])?\.?\d)", "", s)
+    s = re.sub(r"(?<!\d)\\?[$£€](?=\.?\d)", "", s)
+    s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
+    stripped = strip_punctuation(s)
+    if stripped[:1].isdigit():
+        leading = s[: len(s) - len(s.lstrip(string.whitespace + string.punctuation))]
+        prefix = re.search(r"-?\.\Z|-\Z", leading)
+        if prefix:
+            return prefix.group() + stripped
+    return stripped
 
 
 def _clean_numeric_word(s: str) -> str:
