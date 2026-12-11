@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.3.298](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.297...0.3.298) (2026-12-11)
+
+
+### Features
+
+* **eval-set:** external runners can use eval_set's completion verdicts ([#6460](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6460)) ([631cf46](https://github.com/UKGovernmentBEIS/inspect_ai/commit/631cf4659349481f32461847f4453c05b3d6f831))
+* **eval-set:** keep an explicit ACP transport in selection mode ([#6462](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6462)) ([935d18c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/935d18cb5d9685d85147f8be2e03532880051c8f))
+* **openai:** support GPT-6.3 Astra ([#7331](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7331)) ([41bccc8](https://github.com/UKGovernmentBEIS/inspect_ai/commit/41bccc80779ba2d7c9ad32d93f3a02277439989f))
+
+
+### Bug Fixes
+
+* a Claude release Inspect doesn't list yet takes `reasoning_effort` on Bedrock, as on the anthropic provider ([#7300](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7300)) ([1bd9d17](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1bd9d17ec40cc4fccc79234c59e7023914c6cb68))
+* **anthropic:** report `model_length`, not `unknown`, when a response stops at the context window ([#7288](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7288)) ([593bf3c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/593bf3c862213291b4837ab83c5864d54c00160e))
+* **bedrock:** Nova prompts over the context window stop with model_length instead of failing the sample ([#7307](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7307)) ([7c13d26](https://github.com/UKGovernmentBEIS/inspect_ai/commit/7c13d261098a6e13254e0558b15d09fee7f1259f))
+* **bedrock:** retry a stream that is cut off or ends early ([#7309](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7309)) ([cc950fc](https://github.com/UKGovernmentBEIS/inspect_ai/commit/cc950fcdec4c1c0de1070ad45fcb9fbb3309c952))
+* **groq:** price cached prompt tokens at the cache rate and record reasoning tokens ([#7323](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7323)) ([9e2ee5f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/9e2ee5fe7c71560a2aa466558878d10f51534b59))
+* in-place streamed log convert no longer replaces the input with a partial log ([#7171](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7171)) ([f77060b](https://github.com/UKGovernmentBEIS/inspect_ai/commit/f77060bd1c9bfc3f504bab083e482dd04e383dd8))
+* **litellm-proxy:** send `xhigh` to Grok for a `max` reasoning effort, as the grok provider does ([#7285](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7285)) ([0d05dbe](https://github.com/UKGovernmentBEIS/inspect_ai/commit/0d05dbe266499082a23936fd4fb934d9a28503a2))
+* log listing and dataframes respect log directory changes after import ([#7278](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7278)) ([91fd2f8](https://github.com/UKGovernmentBEIS/inspect_ai/commit/91fd2f8b21ed99d63f54105a70b1f8987c44ee3c))
+* messages_from_openai() and the Chat Completions agent bridge now read 'file' (PDF) content parts ([#7214](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7214)) ([fee06b7](https://github.com/UKGovernmentBEIS/inspect_ai/commit/fee06b75faaf7874bbd2f79e602b57f9ac4959ed))
+* on_model_usage hook always reporting 0 HTTP retries ([#5255](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5255)) ([21fb9bf](https://github.com/UKGovernmentBEIS/inspect_ai/commit/21fb9bfcd8cbcf7686c14062983bd8e846c166b7))
+* **transformer_lens:** apply tokenizer chat templates ([#7049](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7049)) ([5b05d6d](https://github.com/UKGovernmentBEIS/inspect_ai/commit/5b05d6d5eded8dae55de2e7e2775713f8f3b64ab))
+* vllm evals no longer fail every sample with AttributeError '_client_requests' ([#7280](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7280)) ([3a53272](https://github.com/UKGovernmentBEIS/inspect_ai/commit/3a532726956c68ad3099dffba0722092b87a6bca))
+* warn when a sentinel sidecar bypasses the model output cache ([#7284](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7284)) ([58b31da](https://github.com/UKGovernmentBEIS/inspect_ai/commit/58b31da32653c0d28306f13d0e61ff42b3145c2c))
+
 ## [0.3.297](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.296...0.3.297) (2026-12-09)
 
 
