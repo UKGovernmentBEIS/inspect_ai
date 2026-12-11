@@ -651,6 +651,44 @@ async def test_bridge_echo_splits_think_tag_from_surrounding_text() -> None:
     ]
 
 
+async def test_bridge_echo_split_think_tag_keeps_tool_call_replay_order() -> None:
+    """A tool call after a split `<think>` block replays after the split items."""
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    [message] = await messages_from_anthropic_input(
+        [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "before\n<think>\nr\n</think>\nafter"},
+                    {
+                        "type": "tool_use",
+                        "id": "call_1",
+                        "name": "bash",
+                        "input": {"cmd": "ls"},
+                    },
+                    {"type": "text", "text": "done"},
+                ],
+            }
+        ],
+        tools=[],
+    )
+    assert isinstance(message, ChatMessageAssistant)
+
+    replay = await assistant_message_block_params(message)
+    assert [block.get("text", block["type"]) for block in replay] == [
+        "before",
+        "<think>r</think>",
+        "after",
+        "tool_use",
+        "done",
+    ]
+
+
 async def test_bridge_echo_restores_only_an_exact_no_content_block() -> None:
     """A `NO_CONTENT` block before a tool call becomes empty text; other text stays."""
     from inspect_ai._util.content import ContentText

@@ -4,7 +4,7 @@ import base64
 import io
 from logging import getLogger
 from os import PathLike
-from typing import IO, Any, Literal, cast
+from typing import IO, Any, Literal, NamedTuple, cast
 
 from anthropic.types import (
     BrowserStateBlockParam,
@@ -64,6 +64,7 @@ from inspect_ai.model._providers.anthropic import (
     ToolParamDef,
     advisor_tool_info,
     anthropic_extra_body_fields,
+    assistant_internal,
     assistant_message_blocks,
     content_and_tool_calls_from_assistant_content_blocks,
     is_advisor_tool,
@@ -600,9 +601,16 @@ async def messages_from_anthropic_input(
                     param_content, tools_info
                 )
             )
+            restored = restore_bridged_assistant_content(assistant_content)
+            # the parser recorded each tool call's position against the
+            # unrestored content; move it past any items a split block added
+            positions = assistant_internal().client_tool_call_positions
+            for tool_call in tool_calls or []:
+                if tool_call.id in positions:
+                    positions[tool_call.id] = restored.starts[positions[tool_call.id]]
             messages.append(
                 ChatMessageAssistant(
-                    content=restore_bridged_assistant_content(assistant_content),
+                    content=restored.content,
                     tool_calls=tool_calls,
                 )
             )
@@ -683,7 +691,15 @@ async def messages_from_anthropic_input(
     return messages
 
 
-def restore_bridged_assistant_content(content: list[Content]) -> list[Content]:
+class RestoredContent(NamedTuple):
+    content: list[Content]
+    """The restored content."""
+    starts: list[int]
+    """For each index `i` of the input (and its length), the index in
+    `content` where input item `i` starts."""
+
+
+def restore_bridged_assistant_content(content: list[Content]) -> RestoredContent:
     """Undo the text forms the bridge gives assistant content in its responses.
 
     `message_block_params` sends reasoning that it can't send as an Anthropic
@@ -695,12 +711,18 @@ def restore_bridged_assistant_content(content: list[Content]) -> list[Content]:
     becomes separate `ContentText`, and a text block that is exactly
     `NO_CONTENT` becomes empty text. Other text is unchanged.
 
+    Also returns where each input item starts in the restored list, so
+    positions recorded against the input (`client_tool_call_positions`) can
+    be moved past the items a split block adds.
+
     This mirrors `content_from_smuggled_reasoning` in `model._openai`, which
     can't be imported here because `openai` isn't installed with the
     Anthropic provider.
     """
     restored: list[Content] = []
+    starts: list[int] = []
     for item in content:
+        starts.append(len(restored))
         if not isinstance(item, ContentText):
             restored.append(item)
             continue
@@ -724,7 +746,8 @@ def restore_bridged_assistant_content(content: list[Content]) -> list[Content]:
                 )
             elif segment:
                 restored.append(ContentText(text=segment))
-    return restored
+    starts.append(len(restored))
+    return RestoredContent(content=restored, starts=starts)
 
 
 def content_block_to_contents(
