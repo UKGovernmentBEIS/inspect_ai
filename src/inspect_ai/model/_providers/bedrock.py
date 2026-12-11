@@ -1008,8 +1008,9 @@ class BedrockAPI(ModelAPI):
     def _output_config_format(self, config: GenerateConfig) -> dict[str, Any] | None:
         """Build `output_config.format` from `config.response_schema`.
 
-        Claude on Bedrock honours `output_config.format`, the Converse-API
-        analogue of the native Anthropic provider's `output_format`. Other
+        Claude on Bedrock honours `output_config.format`, the same field the
+        native Anthropic provider sends, here inside the Converse API's
+        `additionalModelRequestFields`. Other
         Bedrock models don't support it, so None is returned for them (and for
         a config carrying no schema) and the caller warns rather than silently
         dropping the user's schema.
