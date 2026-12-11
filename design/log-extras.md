@@ -37,10 +37,6 @@ during a run, and a registry for third-party formats, are out of scope.
   pandas, duckdb, matplotlib and others, so Inspect cannot depend on it. Harbor
   also requires Python 3.12+. Inspect emits schema-conformant JSON itself.
 
-EEE is not stored in the log header: it can be computed from the log, so a
-stored copy would duplicate data that can drift, and would tie the header to
-EEE's schema version.
-
 ## Converting logs
 
 ```bash
@@ -74,19 +70,16 @@ Rules for the `eee` and `atif` targets:
   converts `error` and `cancelled` logs: each trajectory stands alone. The
   writers raise on other logs; a directory conversion skips them with a
   warning naming each file.
-- **Empty and early-stopped logs.** A log with no samples (`log_samples=False`,
-  an empty dataset) gives an EEE aggregate only and no ATIF files. Samples
-  that early stopping did not run are not in the log, so they get no rows or
-  trajectories.
+- **Early-stopped logs.** Samples that early stopping did not run are not in
+  the log, so they get no rows or trajectories.
 - **Memory.** An `.eval` log is read one sample at a time: the EEE samples file
   is written and hashed as rows are produced. A `.json` log is read whole.
   The converter iterates the samples stored in the log, not `dataset.sample_ids`.
-- **Paths.** Output goes only under `--output-dir`, a local path or any fsspec
-  URL. EEE writes every log into that one datastore root (see [Layout](#layout)).
+- **Paths.** Output goes only under `--output-dir`, a local path or an fsspec
+  URL that Inspect can write. EEE writes every log into that one datastore root (see [Layout](#layout)).
   For ATIF, a directory conversion places each log's output with
   `contained_log_destination()`, so logs in subdirectories keep their relative
-  paths and no output leaves the output directory; two logs with one stem in
-  a directory raise.
+  paths and no log's destination leaves the output directory.
 - **Failures.** In a directory conversion the first log that fails raises,
   as `convert_eval_logs()` does today. A failed log's output may be
   incomplete or partly written.
@@ -122,8 +115,8 @@ class EEEOptions(BaseModel):
     """Write instance-level rows (`<uuid>_samples.jsonl`)."""
 
     model_developer: str | None = None
-    """Developer of the evaluated model (e.g. "Anthropic"). Used only when the
-    lookup for direct providers gives none (see Model identity)."""
+    """Developer of the evaluated model (e.g. "Anthropic"), for a flat name under
+    a hosting or local provider (see Model identity)."""
 
 
 class EEEFiles(NamedTuple):
@@ -142,8 +135,7 @@ def write_eee(
 
 CLI: `--eee-organization` and `--eee-relationship` (both required with
 `--to eee`), `--eee-model-developer` and `--eee-no-instances`. In a directory
-conversion, `--eee-model-developer` is the fallback for each log whose lookup
-gives no developer.
+conversion, `--eee-model-developer` applies to each log with no developer.
 
 ### Provenance
 
@@ -156,13 +148,12 @@ and their relationship to the model developer. They come only from
 
 `model_info.id` is the model name without the provider prefix and any service
 segment after it (`azure`, `bedrock`, `vertex`, the `openai-api/<service>`
-segment, Fireworks' `accounts/<x>/models/`) when what remains has a `/`
+segment, Fireworks' `accounts/<x>/models/` or `accounts/<x>/routers/`) when what remains has a `/`
 (`together/meta-llama/Llama-3.3-70B` gives `meta-llama/Llama-3.3-70B`), else
 the lowercased developer and that name (`openai/azure/gpt-4o` gives
 `openai/gpt-4o`). `model_info.developer` is, for a provider that is the
-model's developer (`openai`, `anthropic`, `google` and similar), the
-`organization` from a model database lookup that does not instantiate the
-provider; else `model_developer`; else it is unset. A flat name with no
+model's developer (`openai`, `anthropic`, `google` and similar), taken from a
+fixed provider-to-developer table; else `model_developer`; else it is unset. A flat name with no
 developer (for example `ollama/llama3:8b`) raises and asks for `--eee-model-developer`. The
 datastore directory comes from `model_info.id` by EEE's own path rule
 (`datastore_path_components`), which flattens extra `/` and replaces `:`.
@@ -173,9 +164,11 @@ datastore directory comes from `model_info.id` by EEE's own path rule
 
 ```
 eee-out/
-  data/<task>/<developer>/<model>/<uuid>.json
-  data/<task>/<developer>/<model>/<uuid>_samples.jsonl
+  data/<collection>/<developer>/<model>/<uuid>.json
+  data/<collection>/<developer>/<model>/<uuid>_samples.jsonl
 ```
+
+`<collection>` is open (see [EvalEval open questions](#evaleval-eee), 1).
 
 This is the only layout that gives a schema-valid aggregate with instance
 rows: EEE requires `detailed_evaluation_results.file_path` to match
@@ -258,7 +251,7 @@ field is dropped (see [Lost](#lost)); `extra` holds only join keys and status.
 atif-out/
   2026-12-10T10-00-00+00-00_swe_AbC123/
     <sample uuid>.json
-    images/<sample uuid>/<sha256>.png
+    images/<sha256>.png
 ```
 
 One directory per log, named from the log stem, with one file per sample and
@@ -295,16 +288,16 @@ the viewer does). A utility call that neither detects becomes an agent step.
 | `ModelEvent` in an agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `reasoning_effort`, `tool_calls`, `model_name`, `metrics` |
 | `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd` |
 | Tool call ids | The id the agent received: `ModelEvent.agent_tool_call_ids` where the bridge set it, else the model's |
-| `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. A result joins its call by the call id on the proposing turn, by `agent_span_id` for `as_tool()`, and by the enclosing tool span for a handoff; an ambiguous match gives no result |
+| `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. A result joins its call by `ToolEvent.call_message_id`, else (older logs) by the call id on the proposing turn, by `agent_span_id` for `as_tool()`, and by the enclosing tool span for a handoff; an ambiguous match gives no result |
 | A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input; none if no later call has it |
 | `ModelEvent.tools` | `agent.tool_definitions` (OpenAI function schema), by tool name; the last definition of a name wins |
-| An agent span a tool started (`as_tool()`, `handoff()`; the timeline replaces its `ToolEvent`) | A `subagent_trajectories` entry; the call's result is the span's `agent_result`, with `subagent_trajectory_ref` |
+| An agent span a tool started (`as_tool()`, `handoff()`) | A `subagent_trajectories` entry; the call's result is its `ToolEvent` result (for a handoff, the transfer acknowledgment), with `subagent_trajectory_ref` from the span; an old nested `ToolEvent` gives the span's `agent_result` |
 | An agent span no tool started | A `subagent_trajectories` entry, referenced from an `agent` step with `llm_call_count: 0` |
 | `CompactionEvent` in the agent span | A `system` step (below) |
 | Scores, sample id, epoch, eval id, error, limit | Root `extra` (ATIF has no score field). NaN and infinite values are written as `null` |
 | Sample uuid | `session_id` and root `trajectory_id` (one sample and epoch is one agent run) |
 | Span id, span name | `trajectory_id` and `agent.name` of a subagent |
-| `eval.solver`, else the last `log.plan` step's solver, else `inspect_ai` | Root `agent.name`; `agent.version` is Inspect's version |
+| `eval.solver`, else the last `log.plan` step's solver other than `finish` (as `eval_plan_agent_name()`), else `inspect_ai` | Root `agent.name`; `agent.version` is Inspect's version |
 
 A compaction that succeeded gives a `system` step whose `message` names the
 strategy, with ATIF's `extra.context_management`: `type: "compaction"` for a
@@ -365,9 +358,9 @@ whether readable text is the full reasoning or a provider's summary
 - A sample without events falls back to `sample.messages`, losing per-call
   metrics and timestamps; the trajectory's `notes` field says so.
 
-Known limits (EEE and ATIF): symlinks under the output directory are not checked for containment,
-replacing two files on a remote store is not atomic, and the finish hook can
-stand in as the root `agent.name` through the last-plan-step fallback.
+Known limits (EEE and ATIF): paths below a log's destination, and symlinks
+under the output directory, are not checked for containment, and replacing
+two files on a remote store is not atomic.
 
 ## Schema versions
 
@@ -385,13 +378,8 @@ read the files with the upstream packages.
   checks each output with EEE's own validator (`every_eval_ever validate`,
   which runs schema and semantic checks) in a Python 3.12 job with a pinned
   `every-eval-ever` version; Inspect itself does not depend on it.
-- EEE 0.4.0, as #374 proposes it (open, unmerged): adds a traces file of ATIF
-  rows, one per rollout (an Inspect epoch), at
-  `flat/objects/<aa>/<bb>/<run_uuid>_traces.jsonl.zst`; renames the samples
-  file `<uuid>_items.jsonl.zst` and removes `messages` and
-  `answer_attribution[].turn_idx` from its rows, adding `rollout_id` and
-  `step_id`; drops `evaluation.is_correct`; and adds a `run_uuid`. This
-  design targets 0.3.0. Whether and how Inspect writes 0.4.0 is undecided.
+- EEE 0.4.0 (#374, unmerged) adds ATIF traces and changes the samples file;
+  this design targets 0.3.0 (see [EvalEval open questions](#evaleval-eee), 2).
 - ATIF: Inspect writes one pinned version (`ATIF-v1.8` today), vendored from
   Harbor's pydantic models (`src/harbor/models/trajectories/`). Moving to a
   new version is an Inspect change made after reading the RFC changelog for
@@ -451,9 +439,8 @@ read the files with the upstream packages.
      no stale pair is left behind. But the value is not random: converting
      one log with different options (another organization) gives the same
      name, and two people converting the same shared log submit files with
-     the same name to the datastore. An aggregate-only reconversion beside an
-     old samples file fails validation, and a failed overwrite can leave a
-     mixed pair.
+     the same name to the datastore. An aggregate-only overwrite refuses while
+     the old samples file exists, and a failed overwrite can leave a mixed pair.
    - Generate a random UUID4 for each conversion. Each conversion gets its
      own files and never collides, but converting again leaves the earlier
      pair beside the new one, `--overwrite` has nothing to replace, and
