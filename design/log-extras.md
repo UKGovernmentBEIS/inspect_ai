@@ -7,7 +7,7 @@ Inspect converts a completed eval log to two other formats:
 - `eee`: [Every Eval Ever](https://github.com/evaleval/every_eval_ever) (EEE),
   the EvalEval coalition's shared schema for evaluation results, published to
   HuggingFace.
-- `atif`: the [Agent Trajectory Interchange Format](https://github.com/laude-institute/harbor/blob/main/rfcs/0001-trajectory-format.md)
+- `atif`: the [Agent Trajectory Interchange Format](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md)
   (ATIF, from Harbor), one agent trajectory per sample and epoch. ATIF adds
   what EEE's 0.3.0 instance rows don't carry: per-call metrics, tool
   definitions and subagents. EEE's open PR
@@ -69,21 +69,23 @@ Rules for the `eee` and `atif` targets:
 - **Options.** `resolve_attachments` and `stream` do not apply: attachments
   are always resolved in full, and samples are converted one at a time.
   Setting either raises.
-- **Status.** EEE converts only logs with `status == "success"`, since its
-  aggregate needs the log's results. ATIF also converts `error` and
-  `cancelled` logs: each trajectory stands alone. The writers raise on other
-  logs; a directory conversion skips them with a warning naming each file.
+- **Status.** EEE converts only a `success` log that has `results` and is not
+  `invalidated`, since its aggregate needs the log's valid results. ATIF also
+  converts `error` and `cancelled` logs: each trajectory stands alone. The
+  writers raise on other logs; a directory conversion skips them with a
+  warning naming each file.
 - **Empty and early-stopped logs.** A log with no samples (`log_samples=False`,
   an empty dataset) gives an EEE aggregate only and no ATIF files. Samples
   that early stopping did not run are not in the log, so they get no rows or
   trajectories.
 - **Memory.** An `.eval` log is read one sample at a time: the EEE samples file
-  is written and hashed as rows are produced. The aggregate needs the header,
-  and the rows `log.reductions`, each read once. A `.json` log is read whole.
-- **Paths.** Output goes only under `--output-dir`. A directory conversion
-  places each log's output with `contained_log_destination()`, so logs in
-  subdirectories keep their relative paths and no output leaves the output
-  directory.
+  is written and hashed as rows are produced. A `.json` log is read whole.
+- **Paths.** Output goes only under `--output-dir`, a local path or any fsspec
+  URL. EEE writes every log into that one datastore root (see [Layout](#layout)).
+  For ATIF, a directory conversion places each log's output with
+  `contained_log_destination()`, so logs in subdirectories keep their relative
+  paths and no output leaves the output directory; two logs with one stem in
+  a directory raise.
 - **Failures.** In a directory conversion the first log that fails raises,
   as `convert_eval_logs()` does today. A failed log's output may be
   incomplete or partly written.
@@ -94,13 +96,13 @@ Rules for the `eee` and `atif` targets:
   then fails validation until the log is converted again.
 - **Staleness.** An output is a snapshot of the log when it was converted:
   after `inspect log exclude`, re-scoring or other edits, convert again with
-  `--overwrite`. ATIF files of samples that left the log, and EEE files under
-  an earlier uuid (see [EvalEval open questions](#evaleval-eee)), stay until
-  the user removes them.
+  `--overwrite`. ATIF files of samples that left the log, EEE files under an
+  earlier uuid (see [EvalEval open questions](#evaleval-eee)), and a samples
+  file the new aggregate no longer references stay until the user removes them.
 
 ## The `eee` target
 
-Module: `inspect_ai.log.eee`.
+Exported from `inspect_ai.log`.
 
 ```python
 EEEEvaluatorRelationship = Literal[
@@ -119,8 +121,8 @@ class EEEOptions(BaseModel):
     """Write instance-level rows (`<uuid>_samples.jsonl`)."""
 
     model_developer: str | None = None
-    """Developer of the evaluated model (e.g. "Anthropic"). By default from
-    `get_model_info()`."""
+    """Developer of the evaluated model (e.g. "Anthropic"). By default looked
+    up for direct providers (see Model identity)."""
 
 
 class EEEFiles(NamedTuple):
@@ -150,15 +152,17 @@ and their relationship to the model developer. They come only from
 
 ### Model identity
 
-`model_info.developer` is `model_developer`, else the `organization` that
-`get_model_info()` returns for the log's model. When neither is set (for
-example `ollama/llama3:8b`), conversion raises and asks for
-`--eee-model-developer`. `model_info.id` is the model name after the provider
-prefix when that has a `/` (`together/meta-llama/Llama-3.3-70B` gives
-`meta-llama/Llama-3.3-70B`), else the lowercased developer and that name
-(`openai/gpt-4o` gives `openai/gpt-4o`). The datastore directory comes from
-`model_info.id` by EEE's own path rule (`datastore_path_components`), which
-flattens extra `/` and replaces `:`.
+`model_info.id` is the model name without the provider prefix and any service
+segment after it (`azure`, `bedrock`, `vertex`) when what remains has a `/`
+(`together/meta-llama/Llama-3.3-70B` gives `meta-llama/Llama-3.3-70B`), else
+the lowercased developer and that name (`openai/azure/gpt-4o` gives
+`openai/gpt-4o`). `model_info.developer` is `model_developer`; else, for a
+provider that is the model's developer (`openai`, `anthropic`, `google` and
+similar), the `organization` from a model database lookup that does not
+instantiate the provider; else it is unset. A flat name with no developer (for
+example `ollama/llama3:8b`) raises and asks for `--eee-model-developer`. The
+datastore directory comes from `model_info.id` by EEE's own path rule
+(`datastore_path_components`), which flattens extra `/` and replaces `:`.
 
 ### Layout
 
@@ -181,9 +185,9 @@ checksum and row count. An output with a samples file and no aggregate is an
 incomplete conversion.
 
 EEE rejects a samples file with no rows. A log that gives no rows (no
-samples, no usable scores, `instances=False`, or a multi-epoch log with no
-reductions) gets the aggregate only: no samples file and no
-`detailed_evaluation_results`, with a warning unless `instances=False`.
+samples, no usable scores or `instances=False`) gets the aggregate only: no
+samples file and no `detailed_evaluation_results`, with a warning unless
+`instances=False`.
 
 ### Field mapping
 
@@ -194,7 +198,7 @@ warning.
 
 | EEE | From Inspect |
 |---|---|
-| `evaluation_id` | `<task>/<model id with / replaced by _>/<eval created, Unix seconds>`, as EEE's converter builds it |
+| `evaluation_id` | `<task>/<model id with / replaced by _>/<eval_id>`; `<task>` is the task name without its package prefix (`inspect_evals/gpqa` gives `gpqa`) |
 | `retrieved_timestamp` | Conversion time, Unix seconds, as a string |
 | `evaluation_timestamp` | Eval `created` |
 | `source_metadata` | `EEEOptions`; `source_type: "evaluation_run"` |
@@ -203,15 +207,15 @@ warning.
 | `evaluation_results[]` | One per metric of each entry in `results.scores`, except the uncertainty metrics below. `evaluation_name` is the task name. `evaluation_result_id` is `<scorer>[/<key>][/<reducer>]/<metric>`: `<key>` is the entry name when it differs from the scorer (a dict-valued score), `<reducer>` is set when the entry has one. Duplicate ids raise |
 | `score_details.uncertainty` | `stderr` (method `analytic`), else `bootstrap_stderr` (method `bootstrap`), as `standard_error`, and `std` as `standard_deviation`, of the entry's `accuracy` or `mean` result. An entry with neither gives them as their own results |
 | `evaluation_results[].source_data` | `source_type: "other"`; `dataset_name` is `eval.dataset.name`, else the task name; the dataset location in `additional_details` |
-| `metric_config.lower_is_better` | Required by EEE. Inspect metrics have no direction; the built-in point metrics (`accuracy`, `mean`) are higher-is-better. How other metrics get a direction is open (see [EvalEval open questions](#evaleval-eee)) |
-| Instance row | One per sample and evaluation result, carrying that result's `evaluation_result_id` and `evaluation_name`. In a one-epoch log, the value is the sample's own score for the entry's scorer. With more than one epoch, it is the value in the `log.reductions` entry with the same scorer and reducer; a result with no such entry gets no rows. For a dict value, the row takes the entry's key |
-| `evaluation.score` | The value as a float: `C`/`I`/`P`/`N`, a bool, a number, or a numeric string. Other values (lists, NaN, other strings) give no row |
-| `evaluation.is_correct` | `true` when the value is `C`, `True`, or a number equal to 1 in an entry with an `accuracy` metric; else `false`. EEE's own interim rule also gives `false` for non-binary scores |
+| `metric_config` | `metric_name` is the Inspect metric name. `lower_is_better` is required by EEE. Inspect metrics have no direction; the built-in point metrics (`accuracy`, `mean`) are higher-is-better. How other metrics get a direction is open (see [EvalEval open questions](#evaleval-eee)) |
+| Instance row | One per sample, epoch and evaluation result: that epoch's own score for the entry's scorer, its transcript, and `metadata.epoch`. For a dict value, the row takes the entry's key. Each row carries `schema_version`, the aggregate's `evaluation_id` and `model_info.id` (as `model_id`), the result's `evaluation_result_id` and `evaluation_name`, and the sample id as a string. Rows do not average to the aggregate for a reducer other than mean |
+| `evaluation.score` | The value as a float: `C`/`I`/`P`/`N`, a bool, a number, or a numeric string. Other values (dicts with no entry key, lists, NaN, other strings) give no row |
+| `evaluation.is_correct` | `true` only for `C`, `True`, or the number 1 in an entry whose values are all 0 or 1; else `false`, as EEE's converter does |
 | `interaction_type` | `agentic` when the sample has tool calls, `multi_turn` with more than one assistant message, else `single_turn` |
 | `input` | `raw` is the sample input as text; `reference` is the target as a list; `choices` from the sample |
-| `output`, `messages` | `single_turn`: `output.raw` is the completion and `output.reasoning_trace` its readable reasoning; `messages` is null. Otherwise `messages`, each with its `reasoning_trace`, and `output` is null. Reasoning text is chosen as for ATIF (see [Reasoning](#reasoning)). With more than one epoch, the transcript is from the first epoch whose score is not excluded, and `metadata.transcript_epoch` names it; it may not be the epoch the reduced value came from |
-| `answer_attribution` | One entry when `Score.answer` is set and the transcript shows it: `source: "output.raw"` and `turn_idx` 0 for `single_turn`; else `source: "messages[<i>].content"` and `turn_idx` `<i>` for the last assistant message whose text contains the answer. `extraction_method` is the scorer name, `is_terminal: true`. Else `[]`. Always `[]` with more than one epoch |
-| `metadata` | Sample metadata |
+| `output`, `messages` | `single_turn`: `output.raw` is `[completion]` and `output.reasoning_trace` `[readable reasoning]`; `messages` is null. Otherwise `messages`, each with its `turn_idx` and `reasoning_trace`, and `output` is null. Reasoning text is chosen as for ATIF (see [Reasoning](#reasoning)) |
+| `answer_attribution` | One entry when `Score.answer` is set and the transcript shows it: `source: "output.raw"` and `turn_idx` 0 for `single_turn`; else `source: "messages[<i>].content"` and `turn_idx` `<i>` for the last assistant message whose text contains the answer. `extracted_value` is `Score.answer`, `extraction_method` the scorer name, `is_terminal: true`. Else `[]` |
+| `metadata` | Sample metadata and `epoch` |
 | `error` | The sample's error message, for an errored sample that has a score |
 
 Lost:
@@ -219,8 +223,6 @@ Lost:
 - Rows for scores that are not numeric or not finite, and for errored samples
   with no score. The count goes in
   `detailed_evaluation_results.additional_details["skipped_rows"]`.
-- Rows for results with no reduced value (above).
-- Per-epoch scores, and transcripts of other epochs.
 - HuggingFace and URL dataset links as EEE source types (`source_type` is
   always `other`; the location is in `additional_details`).
 - Generation config, sandbox, tools, token usage and timing (EEE fields left
@@ -230,7 +232,7 @@ Lost:
 
 ## The `atif` target
 
-Module: `inspect_ai.log.atif`.
+Exported from `inspect_ai.log`.
 
 ```python
 def write_atif(
@@ -251,7 +253,7 @@ field is dropped (see [Lost](#lost)); `extra` holds only join keys and status.
 atif-out/
   2026-12-10T10-00-00+00-00_swe_AbC123/
     <sample uuid>.json
-    images/<sample uuid>_step_7.png
+    images/<sample uuid>/<sha256>.png
 ```
 
 One directory per log, named from the log stem, with one file per sample and
@@ -263,10 +265,11 @@ sample that gives no step (ATIF requires at least one) gets no file, with a
 warning. The sample id and epoch are in the trajectory's root `extra`.
 
 This follows ATIF's convention of a trajectory file with `images/` beside it.
-Images held inline in the log are written there. An image URL with a JPEG,
-PNG, GIF or WebP extension is referenced by its URL. Other media references
-(local paths, removed-data placeholders) are dropped: the converter never
-reads a path or fetches a URL (see [media authority](media-authority.md)).
+Images held inline in the log are written there, named by content hash. An
+image URL with a JPEG, PNG, GIF or WebP extension is referenced by its URL.
+Other media references (local paths, removed-data placeholders) are dropped:
+the converter never reads a path or fetches a URL (see
+[media authority](media-authority.md)).
 Subagent trajectories are embedded in `subagent_trajectories`. A single JSONL
 file was considered; it departs from ATIF's convention and would have to drop
 or inline images.
@@ -283,17 +286,16 @@ the viewer does). A utility call that neither detects becomes an agent step.
 
 | Inspect | ATIF |
 |---|---|
-| System message, sample input | `source: "system"` / `"user"` steps |
+| A system or user message, the first time its id is in a call's input | `source: "system"` / `"user"` step |
 | `ModelEvent` in an agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `reasoning_effort`, `tool_calls`, `model_name`, `metrics` |
 | `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd` |
 | Tool call ids | The id the agent received: `ModelEvent.agent_tool_call_ids` where the bridge set it, else the model's |
-| `ToolEvent` results | `observation.results[]` on the step that issued the calls, matched by `source_call_id` |
+| `ToolEvent` results | `observation.results[]` on the step that issued the calls, matched by `source_call_id` to the first result after the call |
 | A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input; none if no later call has it |
 | `ModelEvent.tools` | `agent.tool_definitions` (OpenAI function schema), by tool name; the last definition of a name wins |
-| An agent span a tool started (`as_tool()`, `handoff()`) | A `subagent_trajectories` entry; the tool's result carries `subagent_trajectory_ref` |
+| An agent span a tool started (`as_tool()`, `handoff()`; the timeline replaces its `ToolEvent`) | A `subagent_trajectories` entry; the call's result is the span's `agent_result`, with `subagent_trajectory_ref` |
 | An agent span no tool started | A `subagent_trajectories` entry, referenced from an `agent` step with `llm_call_count: 0` |
 | `CompactionEvent` in the agent span | A `system` step (below) |
-| User messages added mid-run | `user` steps, found by diffing successive `ModelEvent` inputs |
 | Scores, sample id, epoch, eval id, error, limit | Root `extra` (ATIF has no score field). NaN and infinite values are written as `null` |
 | Sample uuid | `session_id` and root `trajectory_id` (one sample and epoch is one agent run) |
 | Span id, span name | `trajectory_id` and `agent.name` of a subagent |
@@ -303,15 +305,12 @@ A compaction that succeeded gives a `system` step whose `message` names the
 strategy, with ATIF's `extra.context_management`: `type: "compaction"` for a
 summary, `type: "pruning"` for an edit or trim. When a later call exists, a
 summary gets `boundary: "replace"` and an observation with that call's input,
-one result per message; an edit or trim gets `boundary: "truncate"`. Diffing
-restarts from that input, so no earlier step is repeated and
-`is_copied_context` is not used. With no later call, the step has no
-`boundary`. A failed compaction gives no step. When a call's input does not
-extend the previous call's input and no compaction explains it, the same kind
-of `replace` step is written with `type: "rewrite"`.
+one result per message with its role in `extra.role`, and those messages give
+no other step; an edit or trim gets `boundary: "truncate"`. With no later
+call, the step has no `boundary`. A failed compaction gives no step.
 
 ATIF is model- and provider-neutral in shape: model names are free-form,
-messages are a string or `text` / `image` parts, and `prompt_tokens`
+messages are a string or `text` / `image` / `audio` parts, and `prompt_tokens`
 always includes cached tokens. It leans on two conventions: tool definitions
 use OpenAI's function-calling schema, and tool-call arguments must be a JSON
 object (raw-string custom tools are wrapped as `{"input": "..."}`).
@@ -349,10 +348,14 @@ whether readable text is the full reasoning or a provider's summary
   budgets.
 - Logprobs.
 - Reasoning signatures and encrypted reasoning.
-- Audio, video, server-side tool use (`ContentToolUse`), documents and PDFs
-  (`ContentDocument`), citations and provider data blocks (`ContentData`).
+- Audio (ATIF 1.8 accepts it; not mapped yet), video, server-side tool use
+  (`ContentToolUse`), documents and PDFs (`ContentDocument`), citations and
+  provider data blocks (`ContentData`).
 - Images other than JPEG, PNG, GIF and WebP, which ATIF does not accept, and
   images held only as a local path or a placeholder.
+- An input rewrite that no compaction explains (later steps do not show it),
+  and, in logs before Inspect 0.3.290, where a message can change id between
+  calls, steps repeated for those messages.
 - A sample without events falls back to `sample.messages`, losing per-call
   metrics and timestamps; the trajectory's `notes` field says so.
 
@@ -395,8 +398,7 @@ read the files with the upstream packages.
 |---|---|
 | `inspect log convert --to eee\|atif`, `--eee-organization`, `--eee-relationship`, `--eee-model-developer`, `--eee-no-instances` | CLI |
 | `convert_eval_logs(to=...)` | `inspect_ai.log` |
-| `EEEOptions`, `EEEFiles`, `write_eee` | `inspect_ai.log.eee` |
-| `write_atif` | `inspect_ai.log.atif` |
+| `EEEOptions`, `EEEFiles`, `write_eee`, `write_atif` | `inspect_ai.log` |
 
 ## Build order
 
@@ -409,14 +411,10 @@ read the files with the upstream packages.
 
 1. **Converter ownership.** Does EEE move its converter into Inspect and
    deprecate its copy, or keep it for logs from older Inspect versions?
-2. **Evaluation identity.** EEE's `evaluation_id` ends in the eval's start
-   time, so two evals of one task and model started in the same second share
-   an id. Should it include the Inspect `eval_id` so conversions, retries and
-   eval sets join cleanly?
-3. **0.4.0.** Whether #374 lands as proposed, whether Inspect then writes
+2. **0.4.0.** Whether #374 lands as proposed, whether Inspect then writes
    0.4.0, 0.3.0 or both, and whether the datastore still accepts 0.3.0
    records after it moves to 0.4.0.
-4. **Metric direction.** EEE requires `metric_config.lower_is_better` for
+3. **Metric direction.** EEE requires `metric_config.lower_is_better` for
    every result, and Inspect knows the direction only for its built-in
    metrics. Options:
    - Default to higher-is-better, with an `EEEOptions.lower_is_better` list of
@@ -433,9 +431,9 @@ read the files with the upstream packages.
      direction.
    - Ask EEE to accept a missing direction. Nothing is guessed, but it waits
      on an EEE schema change.
-5. **`is_correct`.** Whether EEE settles its interim `is_correct` rule (0.4.0,
+4. **`is_correct`.** Whether EEE settles its interim `is_correct` rule (0.4.0,
    as proposed, drops the field).
-6. **EEE file uuid.** The aggregate and samples files are named by a
+5. **EEE file uuid.** The aggregate and samples files are named by a
    UUID4-shaped `<uuid>`. Options:
    - Derive it from the log's `eval_id`. Converting the same log again
      overwrites the same files, so `--overwrite` works as it does for ATIF and
@@ -447,11 +445,11 @@ read the files with the upstream packages.
      own files and never collides, but converting again leaves the earlier
      pair beside the new one, `--overwrite` has nothing to replace, and
      resubmitting puts duplicate records in the datastore.
-7. **Reconversion.** EEE's duplicate check ignores `evaluation_id` and
+6. **Reconversion.** EEE's duplicate check ignores `evaluation_id` and
    `retrieved_timestamp`, so it flags a second conversion of one log only when
    every other field matches. How should a corrected conversion replace an
    earlier record in the datastore?
-8. **Publication.** Rows carry sample inputs, targets and metadata, and
+7. **Publication.** Rows carry sample inputs, targets and metadata, and
    `additional_details` can hold local paths (the dataset location). Should
    conversion offer to leave these out before a public submission?
 
