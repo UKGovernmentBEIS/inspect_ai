@@ -79,9 +79,10 @@ warning naming each file.
 Output goes only under `--output-dir`. A file that exists raises unless
 `--overwrite` is given. An output is a snapshot of the log when it was
 converted: after `inspect log exclude`, re-scoring or other edits, convert
-again with `--overwrite`. Each output records the source log's `eval_id`, and
+again with `--overwrite`. Each output records the source log's `eval_id`. ATIF
 output paths depend only on the log (below), so converting the same log again
-replaces the same files.
+replaces the same files. Whether EEE paths do depends on how the EEE file
+uuid is chosen, which is open (see [EvalEval open questions](#evaleval-eee)).
 
 ## The `eee` target
 
@@ -114,9 +115,6 @@ class EEEOptions(BaseModel):
     """Developer of the evaluated model (e.g. "anthropic"). By default
     derived from the model name; required when the provider prefix is not the
     developer (e.g. `openrouter/...`, `bedrock/...`)."""
-
-    lower_is_better: Sequence[str] = ()
-    """Metric names (`<scorer>/<metric>`) where lower is better."""
 
 
 class EEELog(NamedTuple):
@@ -166,8 +164,8 @@ eee-out/
 
 This is the only layout that gives a schema-valid aggregate with instance
 rows: EEE requires `detailed_evaluation_results.file_path` to match
-`data/<a>/<b>/<c>/<uuid4>_samples.jsonl`. `<uuid>` is a UUID4-shaped value
-derived from the log's `eval_id`, so reconversion gives the same path.
+`data/<a>/<b>/<c>/<uuid4>_samples.jsonl`. `<uuid>` must be UUID4-shaped; how
+it is chosen is open (see [EvalEval open questions](#evaleval-eee)).
 `output_dir` is the root of a datastore checkout, ready to submit as a PR.
 
 The samples file is written first, then the aggregate with its path, sha256
@@ -187,7 +185,7 @@ checksum and row count to stay valid (see Later).
 | `eval_library` | `inspect_ai` and its version from the log; `eval_id` in `additional_details` |
 | `model_info` | Model name and `model_developer` |
 | `evaluation_results[]` | One per scorer and metric in `results.scores`, id `<scorer>/<metric>`. `stderr` and `bootstrap_stderr` go in `uncertainty.standard_error`, and `std` in `uncertainty.standard_deviation`, of the scorer's other metrics, not their own entries |
-| `metric_config.lower_is_better` | `true` only for metrics named in `EEEOptions.lower_is_better`. Inspect metrics have no direction; the built-in point metrics (`accuracy`, `mean`) are higher-is-better |
+| `metric_config.lower_is_better` | Required by EEE. Inspect metrics have no direction; the built-in point metrics (`accuracy`, `mean`) are higher-is-better. How other metrics get a direction is open (see [EvalEval open questions](#evaleval-eee)) |
 | Instance row | One per sample and scorer. EEE 0.3.0 has no epoch field, so the row holds the reduced score from `log.reductions`, which is what the aggregate metrics were computed from. Per-epoch values go in `metadata["epoch_scores"]` |
 | `evaluation.score` | `value_to_float()` of the score value (`C`/`I`/`P`/`N`, bool, number, numeric string). A dict value gives one row per key, named `<scorer>/<key>` |
 | `evaluation.is_correct` | `true` only when the value is `C`, `True` or exactly 1 from a scorer whose values are all 0 or 1. Continuous scores are always `false` |
@@ -480,10 +478,37 @@ other Inspect extensions.
    cleanly?
 3. **0.4.0.** Whether #374 lands as proposed, which decides whether ATIF ships
    inside EEE output, beside it, or both.
-4. **Metric direction and `is_correct`.** Whether EEE settles its interim
-   `is_correct` rule and accepts a missing direction, which would replace the
-   `lower_is_better` option.
-5. **Publishing.** A later `inspect log publish eee` that opens the datastore
+4. **Metric direction.** EEE requires `metric_config.lower_is_better` for
+   every result, and Inspect knows the direction only for its built-in
+   metrics. Options:
+   - Default to higher-is-better, with an `EEEOptions.lower_is_better` list of
+     `<scorer>/<metric>` names. Evals with only higher-is-better metrics need
+     no option, but an unlisted lower-is-better metric (an error rate, a
+     loss) is recorded with the wrong direction and nothing reports it.
+   - Require a direction for each metric Inspect doesn't know, and raise
+     naming the metrics that lack one. No direction is guessed, as with
+     provenance, but every custom metric needs an option before conversion
+     succeeds.
+   - Let an Inspect metric declare its direction, with one of the above as
+     the fallback. The direction comes from the metric's author, but this
+     changes Inspect's metric API, and logs written before it carry no
+     direction.
+   - Ask EEE to accept a missing direction. Nothing is guessed, but it waits
+     on an EEE schema change.
+5. **`is_correct`.** Whether EEE settles its interim `is_correct` rule.
+6. **EEE file uuid.** The aggregate and samples files are named by a
+   UUID4-shaped `<uuid>`. Options:
+   - Derive it from the log's `eval_id`. Converting the same log again
+     overwrites the same files, so `--overwrite` works as it does for ATIF and
+     no stale pair is left behind. But the value is not random: converting
+     one log with different options (another `source`) gives the same name,
+     and two people converting the same shared log submit files with the
+     same name to the datastore.
+   - Generate a random UUID4 for each conversion. Each conversion gets its
+     own files and never collides, but converting again leaves the earlier
+     pair beside the new one, `--overwrite` has nothing to replace, and
+     resubmitting puts duplicate records in the datastore.
+7. **Publishing.** A later `inspect log publish eee` that opens the datastore
    PR on HuggingFace. Explicit and opt-in only; out of scope here.
 
 ### Harbor (ATIF)
