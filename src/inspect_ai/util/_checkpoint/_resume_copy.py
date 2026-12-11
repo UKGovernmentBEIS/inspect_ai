@@ -166,7 +166,12 @@ async def _dir_names(base: str) -> list[str]:
     return names
 
 
-async def copy_payload_files(source_dir: str, destination_dir: str) -> list[str]:
+async def copy_payload_files(
+    source_dir: str,
+    destination_dir: str,
+    *,
+    include: Callable[[str], bool] | None = None,
+) -> list[str]:
     """Copy one sample dir's checkpoint payload to another sample dir.
 
     Either side may be local or remote. Copies every file under the
@@ -175,6 +180,8 @@ async def copy_payload_files(source_dir: str, destination_dir: str) -> list[str]
     file would serialize the startup path that gates the whole retry.
     Also used by ``hydrate`` to pull a remote destination's payload into
     its local staging dir. A missing or empty source copies nothing.
+    ``include``, when given, keeps only the source-relative paths it
+    accepts.
 
     Returns the list of paths written, relative to ``destination_dir``.
     ``file://`` URIs are resolved to plain paths first, for the reason
@@ -183,6 +190,8 @@ async def copy_payload_files(source_dir: str, destination_dir: str) -> list[str]
     source_dir = local_path(source_dir)
     destination_dir = local_path(destination_dir)
     rels = await _list_payload(source_dir)
+    if include is not None:
+        rels = [rel for rel in rels if include(rel)]
     await _copy_payload_data(source_dir, destination_dir, rels)
     return rels
 

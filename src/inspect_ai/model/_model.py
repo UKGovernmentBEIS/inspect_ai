@@ -45,6 +45,7 @@ from tenacity import (
 from tenacity.wait import WaitBaseT
 
 from inspect_ai._sentinel._context import is_agent_generate
+from inspect_ai._sentinel._scope import current_origin, solving
 from inspect_ai._sentinel._sidecar._act import (
     act_on_judgment,
     end_if_terminated,
@@ -1230,6 +1231,8 @@ class Model:
         Returns:
            ModelOutput
         """
+        _check_checkpoint_source_restored()
+
         # if we have a TaskState then update the epoch. without this, it's possible
         # we'd cache the same response for every single epoch
         from inspect_ai.solver._task_state import sample_state
@@ -1777,6 +1780,8 @@ class Model:
         Raises:
             NotImplementedError: For providers without native compaction support.
         """
+        _check_checkpoint_source_restored()
+
         _validate_model_input_media(input)
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
@@ -3681,6 +3686,30 @@ def _media_user_message(
 ) -> ChatMessageUser:
     message = ChatMessageUser(content=content, tool_call_id=tool_call_ids)
     return _with_derived_id("media", source_ids, message)
+
+
+def _check_checkpoint_source_restored() -> None:
+    """Refuse a sourced sample's model call in the solve until its agent has restored.
+
+    A sample given a checkpoint source must not run from the start, and an
+    agent that never enters ``checkpointer()`` would otherwise run (and pay
+    for) the whole task before the end-of-run check fails it. Scorers, and
+    anything outside the solve, are not refused.
+    """
+    from inspect_ai.log._samples import sample_active
+
+    active = sample_active()
+    if (
+        active is not None
+        and active.checkpoint_sourced
+        and not active.checkpointer.was_entered
+        and solving()
+        and current_origin() != "scorer"
+    ):
+        raise RuntimeError(
+            "sample was given a checkpoint source but its agent did not restore "
+            "from it: a model was called before the agent entered checkpointer()"
+        )
 
 
 def _configured_system_message(content: str) -> ChatMessageSystem:

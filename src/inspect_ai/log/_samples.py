@@ -157,6 +157,7 @@ class ActiveSample:
         transcript: Transcript,
         sandboxes: dict[str, SandboxConnection],
         checkpointer: CheckpointerSetup,
+        checkpoint_sourced: bool = False,
         eval_id: str,
         eval_set_id: str | None = None,
         run_id: str | None = None,
@@ -221,6 +222,9 @@ class ActiveSample:
         # Empty when the sample has no sandbox.
         self.sandbox_environments: dict[str, "SandboxEnvironment"] = {}
         self.checkpointer = checkpointer
+        # Started from a checkpoint source: its model calls in the solve are
+        # refused until its agent has entered `checkpointer()` (and restored).
+        self.checkpoint_sourced = checkpoint_sourced
         self.eval_set_id = eval_set_id
         self.run_id = run_id
         self.eval_id = eval_id
@@ -553,6 +557,7 @@ async def active_sample(
     eval_id: str,
     checkpoint: ResolvedCheckpointConfig | None = None,
     resume_checkpoint: ResumeCheckpoint | None = None,
+    checkpoint_sourced: bool = False,
     eval_set_id: str | None = None,
     run_id: str | None = None,
     agent_name: str | None = None,
@@ -584,6 +589,7 @@ async def active_sample(
             epoch=epoch,
             resume_checkpoint=resume_checkpoint,
         ),
+        checkpoint_sourced=checkpoint_sourced,
         eval_set_id=eval_set_id,
         run_id=run_id,
         eval_id=eval_id,

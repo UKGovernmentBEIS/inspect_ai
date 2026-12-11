@@ -91,7 +91,10 @@ from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._checkpoint._layout import (
     eval_checkpoints_dir_from_config,
 )
-from inspect_ai.util._checkpoint.config import merge_checkpoint_configs
+from inspect_ai.util._checkpoint.config import (
+    checkpoint_source_from_config,
+    merge_checkpoint_configs,
+)
 from inspect_ai.util._display import display_type
 from inspect_ai.util._sandbox.environment import (
     SandboxEnvironmentConfigType,
@@ -207,9 +210,24 @@ async def eval_run(
         for resolved_task in resolved_tasks:
             # add sample ids to dataset if they aren't there (start at 1 not 0)
             task = resolved_task.task
+            if checkpoint_source_from_config(
+                resolved_task.checkpoint, eval_checkpoint
+            ) is not None and any(sample.id is None for sample in task.dataset):
+                raise PrerequisiteError(
+                    "A checkpoint source names its sample by id, but some samples "
+                    f"in task '{task.name}' have no id. Ids assigned by position "
+                    "follow the dataset's order, which shuffling changes; give the "
+                    "samples explicit ids."
+                )
             for id, sample in enumerate(task.dataset):
                 if sample.id is None:
                     sample.id = id + 1
+                if getattr(sample.checkpoint, "source", None) is not None:
+                    raise PrerequisiteError(
+                        f"Sample {sample.id!r} of task '{task.name}' sets a "
+                        "checkpoint source in its own checkpoint config. A source "
+                        "can only be set at the task or eval layer."
+                    )
 
             # Ensure sample ids are unique
             ensure_unique_ids(task.dataset)

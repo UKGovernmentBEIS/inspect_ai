@@ -2064,6 +2064,8 @@ async def test_resume_over_limit_is_a_scoring_resume_that_ends_on_the_limit(
         "event": "resume",
         "attempt": "resume_for_scoring",
         "report": None,
+        "origin": "retry",
+        "source": None,
     }
     on_resume.assert_awaited_once_with(ANY, "resume_for_scoring")
     setup.close()
