@@ -27,6 +27,7 @@ from inspect_ai._util.appdirs import inspect_cache_dir
 from inspect_ai._util.atomic_write import atomic_write_bytes
 from inspect_ai._util.constants import DESERIALIZING
 from inspect_ai._util.logger import warn_once
+from inspect_ai._util.platform import is_windows
 from inspect_ai._util.trace import trace_message
 from inspect_ai.tool import ToolChoice, ToolInfo
 
@@ -69,6 +70,23 @@ def _is_safe_model_name(model: str) -> bool:
         segment == "" or segment.strip(". ") != ""
         for segment in re.split(r"[/\\]", model)
     )
+
+
+# characters Windows does not allow in a file name, and `%` itself so that an
+# escaped name cannot be mistaken for a name that already contains the escape
+_WINDOWS_UNSAFE_CHARS = re.compile(r'[%<>:"|?*\x00-\x1f]')
+
+
+def _model_directory(model: str) -> str:
+    """The directory for `model`, relative to the cache directory.
+
+    On Windows, characters that are not allowed in a file name (e.g. the `:`
+    in `ollama/llama3.1:8b`) are percent-encoded, as is `%`. Elsewhere the
+    name is used as is, so existing cache directories keep their names.
+    """
+    if not is_windows():
+        return model
+    return _WINDOWS_UNSAFE_CHARS.sub(lambda m: f"%{ord(m.group()):02X}", model)
 
 
 def _cache_entry_path(entry: "CacheEntry") -> Path | None:
@@ -670,7 +688,7 @@ def cache_path(model: str = "") -> Path:
           created in that case.
     """
     generate_cache = _cache_root()
-    path = generate_cache / model if model else generate_cache
+    path = generate_cache / _model_directory(model) if model else generate_cache
     if model and (
         not _is_safe_model_name(model) or not _path_is_in_cache(path, generate_cache)
     ):

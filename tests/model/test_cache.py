@@ -28,6 +28,7 @@ from inspect_ai._util import appdirs
 from inspect_ai._util import logger as inspect_logger
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.content import ContentReasoning, ContentText
+from inspect_ai._util.platform import is_windows
 from inspect_ai.dataset import Sample
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.log import EvalSample, read_eval_log
@@ -51,6 +52,7 @@ from inspect_ai.model._cache import (
     _CACHE_KEY_NEUTRALIZED_FIELDS,
     CacheEntry,
     _cache_key_config,
+    _model_directory,
     cache_clear,
     cache_fetch,
     cache_list_expired,
@@ -968,7 +970,9 @@ def test_cache_layout_unchanged_for_normal_model_names(cache_root: Path):
     entry = _entry("hf/org/Model-1.5:8b")
     output = ModelOutput.from_content(model="m", content="Hi")
     assert cache_store(entry=entry, output=output) is True
-    assert (cache_root / "hf" / "org" / "Model-1.5:8b" / f"{entry.key}.jsonl").is_file()
+    # (Windows does not allow `:` in a file name, so there it is escaped)
+    model_dir = "Model-1.5%3A8b" if is_windows() else "Model-1.5:8b"
+    assert (cache_root / "hf" / "org" / model_dir / f"{entry.key}.jsonl").is_file()
     fetched = cache_fetch(entry)
     assert fetched is not None and fetched.completion == "Hi"
 
@@ -984,6 +988,47 @@ def test_cache_layout_unchanged_for_normal_model_names(cache_root: Path):
     assert cache_clear("openai/gpt-4") is True
     assert not (cache_root / "openai" / "gpt-4").exists()
     assert inspect_logger._warned == []
+
+
+def test_cache_escapes_characters_windows_does_not_allow(
+    cache_root: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(cache_module, "is_windows", lambda: True)
+    model = "ollama/llama3.1:8b"
+    model_dir = cache_root / "ollama" / "llama3.1%3A8b"
+
+    entry = _entry(model)
+    output = ModelOutput.from_content(model="m", content="Hi")
+    assert cache_store(entry=entry, output=output) is True
+    assert (model_dir / f"{entry.key}.jsonl").is_file()
+    fetched = cache_fetch(entry)
+    assert fetched is not None and fetched.completion == "Hi"
+    not_allowed = set('<>:"|?*') | {chr(code) for code in range(1, 32)}
+    assert not any(not_allowed & set(path.name) for path in cache_root.rglob("*"))
+
+    # clear, list and prune find the escaped directory by model name
+    expired = model_dir / f"{_KEY}.jsonl"
+    _plant(expired, "old", expiry=_PAST)
+    assert cache_list_expired([model]) == [expired]
+    cache_prune([expired])
+    assert not expired.exists()
+    assert cache_clear(model) is True
+    assert not model_dir.exists()
+    assert inspect_logger._warned == []
+
+
+def test_cache_windows_escape_keeps_model_directories_apart(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(cache_module, "is_windows", lambda: True)
+    assert _model_directory('a/b<>:"|?*\x01') == "a/b%3C%3E%3A%22%7C%3F%2A%01"
+    # `%` is escaped too, so a name that already looks escaped stays distinct
+    assert _model_directory("a/b:c") == "a/b%3Ac"
+    assert _model_directory("a/b%3Ac") == "a/b%253Ac"
+    assert _model_directory("openai/gpt-4") == "openai/gpt-4"
+
+    monkeypatch.setattr(cache_module, "is_windows", lambda: False)
+    assert _model_directory("a/b:c%") == "a/b:c%"
 
 
 def test_cache_refusals_create_nothing(absent_cache_root: Path, tmp_path: Path):
