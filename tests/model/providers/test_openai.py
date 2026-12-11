@@ -2041,11 +2041,40 @@ async def test_openai_gpt_6_2_sol_reasoning_removed_warns() -> None:
     await _gpt_6_2_reasoning_removed_warns("gpt-6.2-sol")
 
 
+# -- GPT-6.3 Astra (live) --
+#
+# Always reasons like GPT-6.2 Astra, and drops replayed reasoning the same way.
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.3-astra")
+async def test_openai_gpt_6_3_astra_generate() -> None:
+    await _gpt_6_generate("gpt-6.3-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.3-astra")
+async def test_openai_gpt_6_3_astra_low_effort_with_temperature() -> None:
+    await _gpt_6_low_effort_with_temperature("gpt-6.3-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.3-astra")
+async def test_openai_gpt_6_3_astra_max_reasoning_effort() -> None:
+    await _gpt_6_max_effort("gpt-6.3-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.3-astra")
+async def test_openai_gpt_6_3_astra_reasoning_removed_warns() -> None:
+    await _gpt_6_2_reasoning_removed_warns("gpt-6.3-astra")
+
+
 async def _gpt_6_2_reasoning_removed_warns(model_name: str) -> None:
     """Editing a message before replayed reasoning makes the API remove it, and we warn.
 
     Turn 1 produces a reasoning item; turn 2 replays it after an edited user
-    message, which GPT-6.2 reports as a prefix_mismatch removal.
+    message, which GPT-6.2 and later report as a prefix_mismatch removal.
     """
     from unittest.mock import patch
 
