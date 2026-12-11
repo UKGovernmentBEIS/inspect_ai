@@ -7,8 +7,8 @@ build output each case changes. The build is not run, so the working-tree
 dist stays as committed, as it does when the build skips its copy.
 
 The step calls scripts/build-dist/viewer-dist.sh, which the release build
-(.github/actions/build-dist) also calls; tests/test_release_workflow.py covers
-that use.
+(.github/actions/check-viewer-dist) also calls; tests/test_release_workflow.py
+covers that use.
 """
 
 import os

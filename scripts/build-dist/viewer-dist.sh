@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Checks that the committed viewer bundle (src/inspect_ai/_view/dist), which
 # the wheel ships, is a build of the pinned ts-mono submodule. Run inside the
-# checkout being checked. Shared by .github/actions/build-dist and the
-# dist-validation job in .github/workflows/log_viewer.yml.
+# checkout being checked. Shared by .github/actions/check-viewer-dist,
+# .github/actions/build-dist and the dist-validation job in
+# .github/workflows/log_viewer.yml.
 #
-#   viewer-dist.sh export <dir>   write the pinned ts-mono commit's files to <dir>
-#   viewer-dist.sh check <build>  compare a viewer build with the committed bundle
-#   viewer-dist.sh packaged       compare the checkout's bundle files with the committed bundle
+#   viewer-dist.sh export <dir>       write the pinned ts-mono commit's files to <dir>
+#   viewer-dist.sh check <build>      compare a viewer build with the committed bundle
+#   viewer-dist.sh packaged <commit>  fail unless the checkout is at <commit> and its
+#                                     bundle files are the committed bundle
 set -euo pipefail
 
 DIST=src/inspect_ai/_view/dist
@@ -117,8 +119,16 @@ check_dist() {
 # packaged byte for byte, so they are hashed without git's line-ending
 # conversion: the configured one is turned off, and attributes, which select
 # conversions per path, must not apply to the bundle.
+#
+# The comparison with the viewer build runs in another job, on a checkout of
+# its own, so this checkout must be at the commit that job reports.
 check_packaged() {
-  local committed present attributes info
+  local checked="$1" head committed present attributes info
+  head="$(git rev-parse HEAD)"
+  if [ "$checked" != "$head" ]
+  then
+    fail "The viewer bundle check covered ${checked:-no commit}, but this checkout is at $head."
+  fi
   committed="$(committed_tree)" || fail "$NOT_COMMITTED"
   if [ ! -d "$DIST" ] || [ -L "$DIST" ]
   then
@@ -144,24 +154,23 @@ check_packaged() {
 }
 
 usage() {
-  fail "Usage: viewer-dist.sh export <dir> | check <build> | packaged"
+  fail "Usage: viewer-dist.sh export <dir> | check <build> | packaged <commit>"
 }
 
 case "${1:-}" in
-  export | check) [ "$#" -eq 2 ] || usage ;;
-  packaged) [ "$#" -eq 1 ] || usage ;;
+  export | check | packaged) [ "$#" -eq 2 ] || usage ;;
   *) usage ;;
 esac
 
-# Paths given on the command line are relative to the caller's directory.
-case "${2:-}" in
+# A path given to export or check is relative to the caller's directory.
+case "$2" in
   /*) path="$2" ;;
-  *) path="$PWD/${2:-}" ;;
+  *) path="$PWD/$2" ;;
 esac
 cd "$(git rev-parse --show-toplevel)"
 
 case "$1" in
   export) export_source "$path" ;;
   check) check_dist "$path" ;;
-  packaged) check_packaged ;;
+  packaged) check_packaged "$2" ;;
 esac

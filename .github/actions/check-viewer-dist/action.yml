@@ -1,0 +1,70 @@
+name: Check the committed viewer bundle
+description: >-
+  Build the log viewer from the ts-mono commit that the tree in `source` pins
+  and fail unless the committed bundle (src/inspect_ai/_view/dist) is that
+  build. The build runs the viewer's npm dependencies, so call this from a job
+  of its own: the job that builds the distributions needs that job and passes
+  its `commit` output to build-dist, and nothing else moves between the two.
+  Runs this action's revision of scripts/build-dist/viewer-dist.sh against the
+  tree in `source`.
+
+inputs:
+  source:
+    description: Checkout to check, with submodules
+    required: false
+    default: "."
+
+outputs:
+  commit:
+    description: Commit of the checked tree, recorded before the viewer's dependencies are installed
+    value: ${{ steps.viewer.outputs.commit }}
+
+runs:
+  using: composite
+  steps:
+    # The viewer is built on a copy of the pinned source outside the checkout,
+    # with the runner's python3 and no cache: nothing here restores one, which
+    # a pull request could have written, and the calling jobs set
+    # cache-mode: none.
+    - name: Export pinned viewer source
+      id: viewer
+      shell: bash
+      working-directory: ${{ inputs.source }}
+      env:
+        VIEWER_SCRIPT: ${{ github.action_path }}/../../../scripts/build-dist/viewer-dist.sh
+      run: |
+        echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        dir="$(mktemp -d "$RUNNER_TEMP/viewer-source.XXXXXX")"
+        bash "$VIEWER_SCRIPT" export "$dir"
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+        manifest="$(python3 -c 'import os, sys; print(os.path.relpath(*sys.argv[1:]))' "$dir/package.json" "$GITHUB_WORKSPACE")"
+        echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+
+    # Reads pnpm's version from the exported manifest. The action resolves
+    # this path against the workspace, hence the relative path.
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      with:
+        package_json_file: ${{ steps.viewer.outputs.manifest }}
+
+    - name: Set up Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: "22.x"
+        package-manager-cache: false
+
+    - name: Build viewer from pinned source
+      shell: bash
+      working-directory: ${{ steps.viewer.outputs.dir }}
+      run: |
+        pnpm install --frozen-lockfile
+        # Only this build's output is compared.
+        rm -rf apps/inspect/dist
+        pnpm --filter @meridianlabs/log-viewer --fail-if-no-match build
+
+    - name: Check committed viewer bundle
+      shell: bash
+      working-directory: ${{ inputs.source }}
+      env:
+        VIEWER_SCRIPT: ${{ github.action_path }}/../../../scripts/build-dist/viewer-dist.sh
+        VIEWER_BUILD: ${{ steps.viewer.outputs.dir }}/apps/inspect/dist
+      run: bash "$VIEWER_SCRIPT" check "$VIEWER_BUILD"

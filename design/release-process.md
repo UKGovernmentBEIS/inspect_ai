@@ -31,8 +31,8 @@ and published to PyPI and npm by GitHub Actions with trusted publishing.
 3. **Checks.** `release-pr-checks.yml` fails the release PR if the version is
    not newer than PyPI's latest or is already tagged, if any sandbox-tools
    artifact pinned in `SHA256SUMS` is not on S3 with its digest, or if the PR
-   head fails the build gates (`build-dist`), which include the [viewer bundle
-   check](#viewer-bundle-check). `publish-parity.yml`, which
+   head fails the [viewer bundle check](#viewer-bundle-check) or the build
+   gates (`build-dist`). `publish-parity.yml`, which
    rebuilds PyPI's latest version and compares it with PyPI, runs on PRs that
    change the build or publish files, not on the release PR, whose only
    build-file change is `fallback_version`, which tagged builds don't read.
@@ -43,7 +43,8 @@ and published to PyPI and npm by GitHub Actions with trusted publishing.
    code-owner review required on `main`, one of them must approve it.
 5. **Release.** Merging tags `X.Y.Z` and creates the GitHub Release, whose
    notes are the version's changelog section. In the same `release.yml` run,
-   `build` builds and gates the distributions, and `publish-pypi` (environment
+   `viewer` checks the viewer bundle, `build` then builds and gates the
+   distributions, and `publish-pypi` (environment
    `pypi`) and `publish-npm` (environment `npm`, via `npm-publish.yml`) each
    wait for an environment reviewer's approval. Once `publish-pypi` succeeds,
    `announce` posts the release to Slack (see [Slack
@@ -144,14 +145,15 @@ repository (`ghcr.io/UKGovernmentBEIS/...`, which Docker rejects as
 uppercase); that is how the 0.3.279 publish failed.
 `release.yml`'s publish job runs `publish-dist` from the run's own commit
 (a second checkout into `.ci/`), not from the tag, so a recovery dispatch on
-`main` publishes an older tag with the current publish steps. Its build job
-runs `build-dist` from the tag, so the tag is built and verified with its own
-packaging rules.
+`main` publishes an older tag with the current publish steps. Its viewer and
+build jobs run `check-viewer-dist` and `build-dist` from the tag, so the tag
+is checked, built and verified with its own rules.
 
 Both registries build in a job without `id-token`, so the dependencies and
-build tools never run where they could publish. The PyPI `build` job checks
-the viewer bundle, then builds and uploads the sdist and wheel;
-`npm-publish.yml`'s `build` job installs the ts-mono
+build tools never run where they could publish. The PyPI `build` job builds
+and uploads the sdist and wheel, and runs no npm code: the viewer build that
+the [viewer bundle check](#viewer-bundle-check) needs runs in the `viewer`
+job. `npm-publish.yml`'s `build` job installs the ts-mono
 workspace, runs the viewer's checks and `prepublishOnly`, and uploads the
 packed tarball. Each publish job only checks the downloaded files against the
 release tag and uploads them; neither builds anything or installs the
@@ -168,43 +170,57 @@ environment must allow `main`, and the Pages source must be "GitHub Actions".
 ## Viewer bundle check
 
 The wheel ships the committed viewer bundle (`src/inspect_ai/_view/dist`); no
-release job rebuilds it. So `build-dist` builds the viewer from the ts-mono
-commit that the built tree pins and, before it builds the sdist and wheel,
-fails unless the committed bundle is that build. A `dist` that differs, is
-missing, or is not a directory in the commit (a symlink, for example) stops
-the build. Every job that builds the distributions runs the check: `build` in
-`release.yml` and `publish.yml`, `release-pr-checks.yml` on the release PR
-head, and `publish-parity.yml` on the tag it rebuilds.
+release job rebuilds it. So before the sdist and wheel are built, a `viewer`
+job builds the viewer from the ts-mono commit that the built tree pins and
+fails unless the committed bundle is that build
+(`.github/actions/check-viewer-dist`). A `dist` that differs, is missing, or
+is not a directory in the commit (a symlink, for example) fails the job. Every
+job that builds the distributions needs a `viewer` job: `build` in
+`release.yml` and `publish.yml`, `checks` in `release-pr-checks.yml` on the
+release PR head, and `parity` in `publish-parity.yml` on the tag it rebuilds.
+
+The viewer build runs the viewer's npm dependencies, so it has a job, and a
+runner, of its own: no npm code runs where the distributions are built. The
+`viewer` job has read-only contents permission, no secrets and no cache, and
+uploads nothing. The job that builds the distributions runs only if it
+succeeded, checks out the same ref itself, and takes one value from it: the
+`commit` output, which `check-viewer-dist` writes before it installs the
+viewer's dependencies. `build-dist` fails unless its checkout is at that
+commit (`viewer-dist.sh packaged <commit>`), so a tag that moved between the
+two checkouts stops the build. In `publish-parity.yml` a `version` job
+resolves the version for both jobs.
 
 The distributions package the bundle's files from the checkout, not from the
-commit. So the check also fails unless the checkout's `dist` directory holds
-exactly the committed files (`viewer-dist.sh packaged`): an added file, even
-an ignored one such as a source map, or changed content stops the build. That
-comparison reads the files without line-ending conversion and fails if git
-attributes apply to the bundle. The sandbox tools are downloaded and
-digest-gated after the viewer steps, so they are packaged right after they
-are verified.
+commit. So `build-dist` also fails unless the checkout's `dist` directory
+holds exactly the committed files: an added file, even an ignored one such as
+a source map, or changed content stops the build. That comparison reads the
+files without line-ending conversion and fails if git attributes apply to the
+bundle. The sandbox tools are downloaded and digest-gated directly before the
+build, so they are packaged right after they are verified.
 
 The comparison is the one `dist-validation` (`log_viewer.yml`) makes on pull
 requests and pushes to `main`; both call `scripts/build-dist/viewer-dist.sh
 check`. It hashes the build output, without source maps, as a git tree and
 compares it with the `dist` tree in the commit. `dist-validation` builds in
-the submodule. `build-dist` builds a copy of the pinned commit's files outside
-the checkout (`viewer-dist.sh export`), because a build in the submodule
-replaces `dist` with its output, source maps included, and the distributions
-are packaged from that checkout. It reads pnpm's version from that copy,
+the submodule. `check-viewer-dist` builds a copy of the pinned commit's files
+outside the checkout (`viewer-dist.sh export`), so the build does not depend
+on the submodule's working tree. It reads pnpm's version from that copy,
 removes any build output the pinned commit holds, and fails if the build
 selects no package. These jobs restore no cache and set
 `cache-mode: none`, so the viewer's dependencies come from ts-mono's lockfile
-and the npm registry, which a release build therefore needs.
+and the npm registry, which a release therefore needs.
 
 The release PR's checks show a mismatch before the merge. A tag whose bundle
 does not match cannot be built by `release.yml` or `publish.yml`: merge a PR
 that rebuilds `dist` and release the next version. A dispatched
 `publish-parity.yml` run for an older version fails the same way if that tag's
-bundle does not match its pin. `release.yml` and `publish.yml` build with the
-`build-dist` at the tag, so a recovery or break-glass build of a tag older
-than the check runs that tag's build steps, without the check.
+bundle does not match its pin. `release.yml` and `publish.yml` check and build
+with the `check-viewer-dist` and `build-dist` at the tag, so a recovery or
+break-glass build of a tag older than the check runs that tag's build steps,
+without the check: `release.yml`'s `viewer` job skips the check for a tag
+that has no `check-viewer-dist` and says so in a notice. A tag that has the
+check cannot be built without it, because its `build-dist` fails without the
+checked commit.
 
 ## Sandbox tools S3 publishing
 

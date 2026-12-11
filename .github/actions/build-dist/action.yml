@@ -1,11 +1,11 @@
 name: Build inspect_ai distributions
 description: >-
-  Check the committed viewer bundle against a build of the pinned ts-mono
-  submodule, download and digest-gate the sandbox tools, build the sdist and
-  wheel, and check their version and contents. Shared by the publish and
-  parity workflows so both build the same way. Runs this action's revision of
-  scripts/pypi-release.py and scripts/build-dist/viewer-dist.sh against the
-  tree in `source`.
+  Check that the checkout packages the committed viewer bundle, at the commit
+  the viewer bundle check covered, download and digest-gate the sandbox tools,
+  build the sdist and wheel, and check their version and contents. Shared by
+  the publish and parity workflows so both build the same way. Runs this
+  action's revision of scripts/pypi-release.py and
+  scripts/build-dist/viewer-dist.sh against the tree in `source`.
 
 inputs:
   version:
@@ -15,6 +15,11 @@ inputs:
     description: Checkout to build, with full history, tags and submodules
     required: false
     default: "."
+  viewer-commit:
+    description: >-
+      The `commit` output of check-viewer-dist, run on the same commit in a
+      job that the calling job needs
+    required: true
 
 runs:
   using: composite
@@ -41,59 +46,21 @@ runs:
         python -m pip install --require-hashes --only-binary :all: --no-deps -r "$REQUIREMENTS"
 
     # The wheel ships the committed viewer bundle (src/inspect_ai/_view/dist)
-    # without rebuilding it, so the steps below build the viewer from the
-    # pinned ts-mono commit and fail unless the committed bundle is that
-    # build. The build runs on a copy of the pinned source outside the
-    # checkout: built in the submodule, the viewer replaces the bundle the
-    # distributions package. Nothing here restores a cache, which a pull
-    # request could have written; the calling jobs also set cache-mode: none.
-    - name: Export pinned viewer source
-      id: viewer
+    # without rebuilding it. The check-viewer-dist action, in a job this one
+    # needs, compares the committed bundle with a build of the pinned ts-mono
+    # commit; that build runs npm code, so none of it runs here. This step
+    # fails unless that job checked this checkout's commit and the checkout's
+    # bundle directory, which the distributions package, holds exactly the
+    # committed files.
+    - name: Check viewer bundle files
       shell: bash
       working-directory: ${{ inputs.source }}
       env:
         VIEWER_SCRIPT: ${{ github.action_path }}/../../../scripts/build-dist/viewer-dist.sh
-      run: |
-        dir="$(mktemp -d "$RUNNER_TEMP/viewer-source.XXXXXX")"
-        bash "$VIEWER_SCRIPT" export "$dir"
-        echo "dir=$dir" >> "$GITHUB_OUTPUT"
-        manifest="$(python -c 'import os, sys; print(os.path.relpath(*sys.argv[1:]))' "$dir/package.json" "$GITHUB_WORKSPACE")"
-        echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+        VIEWER_COMMIT: ${{ inputs.viewer-commit }}
+      run: bash "$VIEWER_SCRIPT" packaged "$VIEWER_COMMIT"
 
-    # Reads pnpm's version from the exported manifest. The action resolves
-    # this path against the workspace, hence the relative path.
-    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      with:
-        package_json_file: ${{ steps.viewer.outputs.manifest }}
-
-    - name: Set up Node.js
-      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-      with:
-        node-version: "22.x"
-        package-manager-cache: false
-
-    - name: Build viewer from pinned source
-      shell: bash
-      working-directory: ${{ steps.viewer.outputs.dir }}
-      run: |
-        pnpm install --frozen-lockfile
-        # Only this build's output is compared.
-        rm -rf apps/inspect/dist
-        pnpm --filter @meridianlabs/log-viewer --fail-if-no-match build
-
-    # The second command checks the files the distributions package: the
-    # checkout's bundle directory must hold exactly the committed files.
-    - name: Check committed viewer bundle
-      shell: bash
-      working-directory: ${{ inputs.source }}
-      env:
-        VIEWER_SCRIPT: ${{ github.action_path }}/../../../scripts/build-dist/viewer-dist.sh
-        VIEWER_BUILD: ${{ steps.viewer.outputs.dir }}/apps/inspect/dist
-      run: |
-        bash "$VIEWER_SCRIPT" check "$VIEWER_BUILD"
-        bash "$VIEWER_SCRIPT" packaged
-
-    # After the viewer steps, so the binaries are packaged right after the
+    # Directly before the build, so the binaries are packaged right after the
     # digest gate verifies them.
     - name: Download and verify sandbox tools
       shell: bash

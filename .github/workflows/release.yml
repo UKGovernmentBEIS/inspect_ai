@@ -133,17 +133,51 @@ jobs:
           python3 .github/scripts/release_workflow.py --repo "$GITHUB_REPOSITORY" \
             check-latest-published --run-id "$GITHUB_RUN_ID"
 
+  # The wheel ships the committed viewer bundle, so this job builds the viewer
+  # from the pinned ts-mono commit and fails unless the bundle is that build.
+  # That build runs npm code, so it has a job of its own: the build job below
+  # takes only this job's result and the commit it checked.
+  viewer:
+    name: Check viewer bundle
+    needs: release-please
+    if: needs.release-please.outputs.tag != ''
+    runs-on: ubuntu-latest
+    # No cache: a pull request could have written one, and a restored package
+    # store could make the build emit the committed bundle.
+    cache-mode: none
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.release-please.outputs.tag }}
+          submodules: true
+          persist-credentials: false
+
+      # The tag's own check, as the build job runs the tag's own build-dist. A
+      # recovery run for a tag older than the check has neither: this step is
+      # skipped and that tag's build-dist asks for no checked commit. A
+      # build-dist that has the check fails without one.
+      - id: check
+        if: hashFiles('.github/actions/check-viewer-dist/action.yml') != ''
+        uses: ./.github/actions/check-viewer-dist
+
+      - name: Report a tag without the check
+        if: steps.check.conclusion == 'skipped'
+        env:
+          TAG: ${{ needs.release-please.outputs.tag }}
+        run: echo "::notice::Viewer bundle check skipped; release $TAG predates it."
+
   # The build and publish jobs match publish.yml's: the build holds no
   # id-token, and both use the shared build-dist and publish-dist actions.
   build:
     name: Build and verify
-    needs: release-please
+    needs: [release-please, viewer]
     if: needs.release-please.outputs.tag != ''
     runs-on: ubuntu-latest
-    # build-dist checks the committed viewer bundle against a build of the
-    # pinned source, so this job can neither restore a cache, which a pull
-    # request could have written, nor write one.
-    cache-mode: none
     timeout-minutes: 30
     permissions:
       contents: read
@@ -169,6 +203,7 @@ jobs:
       - uses: ./.github/actions/build-dist
         with:
           version: ${{ needs.release-please.outputs.tag }}
+          viewer-commit: ${{ needs.viewer.outputs.commit }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
