@@ -372,6 +372,7 @@ def _write_sample_streaming(
             write_json_field(stream, "uuid", summary.uuid, comma=True)
 
             # Not reconstructable from buffer -- emit nulls.
+            write_json_field(stream, "choice_state", None, comma=True)
             write_json_field(stream, "timelines", None, comma=True)
             write_json_field(stream, "invalidation", None, comma=True)
 

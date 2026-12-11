@@ -1,10 +1,83 @@
+from pathlib import Path
 from random import Random
+from typing import Literal
 
 import pytest
 from test_helpers.utils import simple_task_state
 
+from inspect_ai import Task, eval, score
 from inspect_ai._util.answer import answer_index
+from inspect_ai.dataset import Sample
+from inspect_ai.log import EvalLog, read_eval_log
+from inspect_ai.model import ModelOutput, get_model
 from inspect_ai.scorer import CORRECT, INCORRECT, NOANSWER, Target, choice
+from inspect_ai.solver import multiple_choice
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+@pytest.mark.parametrize(
+    ("response", "target", "multiple_correct", "shuffle", "value", "reason"),
+    [
+        pytest.param("ANSWER: B", "B", False, False, CORRECT, None, id="single"),
+        pytest.param("ANSWER: B, C", "A,B", True, True, CORRECT, None, id="shuffled"),
+        pytest.param(
+            "ANSWER: A, B",
+            "A,B",
+            False,
+            False,
+            INCORRECT,
+            "invalid_response_format",
+            id="invalid-single-answer",
+        ),
+        pytest.param("", "A", False, False, NOANSWER, "no_response", id="missing"),
+    ],
+)
+def test_choice_score_after_log_roundtrip(
+    tmp_path: Path,
+    log_format: Literal["eval", "json"],
+    response: str,
+    target: str,
+    multiple_correct: bool,
+    shuffle: bool,
+    value: str,
+    reason: str | None,
+) -> None:
+    def run(score_during_eval: bool) -> EvalLog:
+        model = get_model(
+            "mockllm/model",
+            custom_outputs=[ModelOutput.from_content("mockllm/model", response)],
+        )
+        task = Task(
+            dataset=[
+                Sample(
+                    input="Pick the correct choices",
+                    choices=["a", "b", "c"],
+                    target=target,
+                )
+            ],
+            solver=multiple_choice(
+                multiple_correct=multiple_correct,
+                shuffle=Random(4) if shuffle else False,
+            ),
+            scorer=choice(),
+        )
+        return eval(
+            task,
+            model=model,
+            score=score_during_eval,
+            log_dir=str(tmp_path),
+            log_format=log_format,
+        )[0]
+
+    immediate = run(True)
+    assert immediate.samples and immediate.samples[0].scores
+    expected = immediate.samples[0].scores["choice"]
+    assert expected.value == value
+    assert expected.reason == reason
+
+    deferred = score(read_eval_log(run(False).location), scorers=[choice()])
+    assert deferred.samples and deferred.samples[0].scores
+    assert deferred.samples[0].scores["choice"] == expected
 
 
 @pytest.mark.anyio

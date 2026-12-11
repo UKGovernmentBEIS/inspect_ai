@@ -104,7 +104,7 @@ from inspect_ai.scorer._reducer import (
     reducer_log_names,
 )
 from inspect_ai.scorer._scorer import ScorerSpec, as_scorer_spec, unique_scorer_name
-from inspect_ai.solver import TaskState
+from inspect_ai.solver import Choices, TaskState
 from inspect_ai.util._display import (
     DisplayType,
     display_type,
@@ -657,6 +657,8 @@ def task_state_from_sample(
         scores=dict(resolved_sample.scores or {}) if append_scores else {},
         sample_uuid=resolved_sample.uuid,
     )
+    if resolved_sample.choice_state is not None:
+        state.choices = Choices(deepcopy(resolved_sample.choice_state))
 
     # initialize active model, usage accumulators, and store
     init_task_context(model, model_roles)
