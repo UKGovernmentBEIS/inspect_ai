@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -299,10 +299,12 @@ class TaskState:
         return self._tools
 
     @tools.setter
-    def tools(self, tools: Sequence[Tool | ToolDef]) -> None:
-        self._tools.clear()
-        for tool in tools:
-            self._tools.append(tool if isinstance(tool, Tool) else tool.as_tool())
+    def tools(self, tools: Iterable[Tool | ToolDef]) -> None:
+        # Resolve before mutating in place: tools may be self._tools or a view over it.
+        resolved = [
+            tool if isinstance(tool, Tool) else tool.as_tool() for tool in tools
+        ]
+        self._tools[:] = resolved
 
     tool_choice: ToolChoice | None = None
     """Tool choice directive."""
