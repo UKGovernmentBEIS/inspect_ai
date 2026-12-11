@@ -640,7 +640,13 @@ inspect_swarm does for each member.
 A runtime that subclasses the private node classes must keep its
 `_check_self()` overrides' signature in step with the base class's, since the
 combined and pre-dispatch checks call them, and must decide ownership over every member of `limits`,
-not by `source` alone, which names only the primary limit.
+not by `source` alone, which names only the primary limit. A runtime can ask a
+token, cost or turn node for the error a check would raise, without raising it
+or logging an event, through its `_reached(raise_for_equal)`: it returns the
+`LimitExceededError` that `_check_self(raise_for_equal)` would raise for the
+node's current usage (same comparison, type, value, limit, message and
+source), or `None`. The base classes' `_check_self()` logs the
+`SampleLimitEvent` for that error and raises it.
 
 The sample's time limit (a cancel scope) and working limit (a sample-wide
 cancellation) are outside these guarantees: they end the sample by
