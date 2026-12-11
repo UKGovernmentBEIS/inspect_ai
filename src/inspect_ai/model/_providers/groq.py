@@ -551,12 +551,36 @@ class GroqAPI(ModelAPI):
 
 
 def _groq_model_usage(usage: CompletionUsage) -> ModelUsage:
-    """Convert Groq's usage to `ModelUsage`."""
+    """Convert Groq's usage to `ModelUsage`.
+
+    `prompt_tokens` includes cached tokens, so they are moved to
+    `input_tokens_cache_read`, as `model_usage_from_openai()` does.
+    """
+    cached_tokens = _groq_usage_detail(usage, "prompt_tokens_details", "cached_tokens")
+    reasoning_tokens = _groq_usage_detail(
+        usage, "completion_tokens_details", "reasoning_tokens"
+    )
     return ModelUsage(
-        input_tokens=usage.prompt_tokens,
+        input_tokens=usage.prompt_tokens - (cached_tokens or 0),
         output_tokens=usage.completion_tokens,
+        input_tokens_cache_read=cached_tokens,
+        reasoning_tokens=reasoning_tokens,
         total_tokens=usage.total_tokens,
     )
+
+
+def _groq_usage_detail(usage: CompletionUsage, details: str, field: str) -> int | None:
+    """Read a token count from a usage details object (`None` when absent).
+
+    groq 0.28.0 does not declare the details fields, so they are missing or
+    kept as plain dicts there.
+    """
+    value = getattr(usage, details, None)
+    if isinstance(value, dict):
+        count = value.get(field)
+    else:
+        count = getattr(value, field, None)
+    return count if isinstance(count, int) else None
 
 
 class _StreamProgress:
