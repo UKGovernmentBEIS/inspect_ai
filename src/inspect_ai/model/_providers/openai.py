@@ -23,6 +23,10 @@ from inspect_ai._util.http_defaults_httpx2 import default_client_kwargs
 from inspect_ai._util.logger import warn_once
 from inspect_ai.log._samples import set_active_model_event_call
 from inspect_ai.model._generate_config import has_image_output, normalized_batch_config
+from inspect_ai.model._providers._openai_timeout import (
+    openai_client_timeout,
+    openai_http_timeout,
+)
 from inspect_ai.model._providers.openai_completions import (
     generate_completions,
 )
@@ -238,8 +242,13 @@ class OpenAIAPI(ModelAPI):
         self.service_tier = service_tier
 
         # bump up default client timeout to 15 minutes for service_tier=="flex"
-        self.client_timeout = client_timeout or (
-            900.0 if self.service_tier == "flex" else None
+        resolved_timeout = openai_client_timeout(
+            client_timeout, model_args.pop("timeout", None)
+        )
+        self.client_timeout = (
+            resolved_timeout
+            if resolved_timeout is not None
+            else (900.0 if self.service_tier == "flex" else None)
         )
 
         # resolve the AWS region for Bedrock (also pop the aws_region model arg
@@ -282,7 +291,11 @@ class OpenAIAPI(ModelAPI):
 
         # extract http_client and api_version before storing model_args
         self.http_client = model_args.pop("http_client", None) or (
-            DefaultAsyncHttpxClient(**default_client_kwargs())
+            DefaultAsyncHttpxClient(
+                **default_client_kwargs(
+                    timeout=openai_http_timeout(self.client_timeout)
+                )
+            )
         )
         if self.is_azure():
             # resolve version
@@ -358,7 +371,11 @@ class OpenAIAPI(ModelAPI):
         super().initialize()
 
         if self.http_client.is_closed:
-            self.http_client = DefaultAsyncHttpxClient(**default_client_kwargs())
+            self.http_client = DefaultAsyncHttpxClient(
+                **default_client_kwargs(
+                    timeout=openai_http_timeout(self.client_timeout)
+                )
+            )
 
         self.client = self._create_client()
 

@@ -43,6 +43,7 @@ from inspect_ai._util.http_defaults import (
 )
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._providers._openai_timeout import DEFAULT_OPENAI_REQUEST_TIMEOUT
 from inspect_ai.model._providers.anthropic import (
     ANTHROPIC_GENERATE_TIMEOUT,
     AnthropicAPI,
@@ -1016,11 +1017,63 @@ async def test_default_connect_deadline_reaches_the_transport(
     )
 
 
+@pytest.mark.parametrize(
+    "api_factory",
+    [openai_api, openai_compatible_api],
+    ids=["openai", "openai-compatible"],
+)
+async def test_default_read_deadline_is_raised(api_factory: Any) -> None:
+    seen = await transport_timeout(api_factory())
+    assert seen["read"] == DEFAULT_OPENAI_REQUEST_TIMEOUT
+    assert seen["write"] == 600.0
+    assert seen["pool"] == 600.0
+
+
+@pytest.mark.parametrize(
+    "api_factory",
+    [openai_api, openai_compatible_api],
+    ids=["openai", "openai-compatible"],
+)
+async def test_request_timeout_env_wins(
+    api_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(REQUEST_TIMEOUT_ENV, "42")
+    assert (await transport_timeout(api_factory()))["read"] == 42.0
+
+
+@pytest.mark.parametrize(
+    "api_factory",
+    [openai_api, openai_compatible_api],
+    ids=["openai", "openai-compatible"],
+)
+async def test_timeout_model_arg_wins(api_factory: Any) -> None:
+    seen = await transport_timeout(api_factory(timeout=42.0))
+    assert seen["read"] == 42.0
+    assert seen["connect"] == DEFAULT_CONNECT_TIMEOUT
+
+
+@pytest.mark.parametrize(
+    "value", [0, -1, True, "not-a-number", float("nan"), float("inf")]
+)
+def test_invalid_timeout_model_arg_is_rejected(value: Any) -> None:
+    with pytest.raises(ValueError, match="positive number"):
+        openai_api(timeout=value)
+
+
 async def test_a_longer_connect_deadline_is_left_alone() -> None:
     # service_tier="flex" sets a 900s budget with no user flag; the floor only
     # ever raises, so a deployment that wants a long deadline keeps it.
-    assert (await transport_timeout(openai_api(service_tier="flex")))["connect"] == (
-        900.0
+    seen = await transport_timeout(openai_api(service_tier="flex"))
+    assert seen["read"] == 900.0
+    assert seen["connect"] == 900.0
+
+
+async def test_invalid_request_timeout_env_uses_openai_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(REQUEST_TIMEOUT_ENV, "not-a-number")
+    assert (await transport_timeout(openai_api()))["read"] == (
+        DEFAULT_OPENAI_REQUEST_TIMEOUT
     )
 
 

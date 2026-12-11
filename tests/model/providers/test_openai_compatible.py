@@ -33,6 +33,7 @@ from inspect_ai.model._openai import (
     openai_chat_completion_stream_final,
     openai_handle_stream_error,
 )
+from inspect_ai.model._providers._openai_timeout import DEFAULT_OPENAI_REQUEST_TIMEOUT
 from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
 from inspect_ai.model._providers.together import TogetherAIAPI
 from inspect_ai.model._stream import ModelStreamObserver, model_stream_observer
@@ -328,14 +329,16 @@ def test_client_timeout_sets_http_timeout() -> None:
     assert timeout.connect == 1800.0
 
 
-def test_client_timeout_default_uses_sdk_default() -> None:
+def test_default_timeout_raises_read_deadline() -> None:
     api = OpenAICompatibleAPI(
         model_name="openai-api/openai/gpt-5",
         api_key="test",
         base_url="https://example.com",
     )
-    # SDK default is 600s
-    assert api.http_client.timeout.read == 600.0
+    timeout = api.http_client.timeout
+    assert timeout.read == DEFAULT_OPENAI_REQUEST_TIMEOUT
+    assert timeout.write == 600.0
+    assert timeout.pool == 600.0
 
 
 @pytest.mark.anyio
