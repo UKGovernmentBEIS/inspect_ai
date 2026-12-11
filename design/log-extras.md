@@ -91,8 +91,8 @@ Rules for the `eee` and `atif` targets:
 - **Staleness.** An output is a snapshot of the log when it was converted:
   after `inspect log exclude`, re-scoring or other edits, convert again with
   `--overwrite`. ATIF files of samples that left the log, EEE files under an
-  earlier uuid (see [EvalEval open questions](#evaleval-eee)), and a samples
-  file the new aggregate no longer references stay until the user removes them.
+  earlier uuid (see [EvalEval open questions](#evaleval-eee)) stay until the
+  user removes them.
 
 ## The `eee` target
 
@@ -153,7 +153,7 @@ segment, Fireworks' `accounts/<x>/models/` or `accounts/<x>/routers/`) when what
 the lowercased developer and that name (`openai/azure/gpt-4o` gives
 `openai/gpt-4o`). `model_info.developer` is, for a provider that is the
 model's developer (`openai`, `anthropic`, `google` and similar), taken from a
-fixed provider-to-developer table; else `model_developer`; else it is unset. A flat name with no
+fixed provider-to-developer table; else, for a flat name, `model_developer`; else it is unset. A flat name with no
 developer (for example `ollama/llama3:8b`) raises and asks for `--eee-model-developer`. The
 datastore directory comes from `model_info.id` by EEE's own path rule
 (`datastore_path_components`), which flattens extra `/` and replaces `:`.
@@ -263,7 +263,8 @@ sample that gives no step (ATIF requires at least one) gets no file, with a
 warning. The sample id and epoch are in the trajectory's root `extra`.
 
 This follows ATIF's convention of a trajectory file with `images/` beside it.
-Images held inline in the log are written there, named by content hash. An
+Images held inline in the log are written there, named by content hash; an
+image file this conversion already wrote is not written again. An
 image URL with a JPEG, PNG, GIF or WebP extension is referenced by its URL.
 Other media references (local paths, removed-data placeholders) are dropped:
 the converter never reads a path or fetches a URL (see
@@ -288,7 +289,7 @@ the viewer does). A utility call that neither detects becomes an agent step.
 | `ModelEvent` in an agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `reasoning_effort`, `tool_calls`, `model_name`, `metrics` |
 | `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd` |
 | Tool call ids | The id the agent received: `ModelEvent.agent_tool_call_ids` where the bridge set it, else the model's |
-| `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. A result joins its call by `ToolEvent.call_message_id`, else (older logs) by the call id on the proposing turn, by `agent_span_id` for `as_tool()`, and by the enclosing tool span for a handoff; an ambiguous match gives no result |
+| `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. Parallel calls share a proposing message id, so a result joins its call by `ToolEvent.call_message_id` and the call id together, else (older logs, no `call_message_id`) by the call id alone on the proposing turn where that match is unambiguous, by `agent_span_id` for `as_tool()`, and by the enclosing tool span for a handoff; an ambiguous match gives no result |
 | A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input; none if no later call has it |
 | `ModelEvent.tools` | `agent.tool_definitions` (OpenAI function schema), by tool name; the last definition of a name wins |
 | An agent span a tool started (`as_tool()`, `handoff()`) | A `subagent_trajectories` entry; the call's result is its `ToolEvent` result (for a handoff, the transfer acknowledgment), with `subagent_trajectory_ref` from the span; an old nested `ToolEvent` gives the span's `agent_result` |
