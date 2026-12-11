@@ -66,6 +66,64 @@ class TransformerLensAPI(ModelAPI):
         config: GenerateConfig,
     ) -> ModelOutput:
         messages = message_content_to_list(input)
+        response = await self._generate_in_thread(messages)
+
+        choice = ChatCompletionChoice(
+            message=ChatMessageAssistant(
+                content=response,
+                model=self.model_name,
+                source="generate",
+            ),
+        )
+
+        return ModelOutput(model=self.model_name, choices=[choice])
+
+    async def _generate_in_thread(self, messages: list[dict[str, str]]) -> Any:
+        torch_state = _capture_torch_state()
+
+        await _acquire_bridge_lock(self._generate_lock)
+        # whoever takes the handoff lock first releases the bridge lock: the
+        # worker thread once generate() returns, or this task if the thread
+        # never started
+        handoff = threading.Lock()
+        try:
+            return await anyio.to_thread.run_sync(
+                partial(
+                    self._generate_sync,
+                    messages,
+                    torch_state,
+                    handoff,
+                )
+            )
+        except BaseException:
+            if handoff.acquire(blocking=False):
+                self._generate_lock.release()
+            raise
+
+    def _generate_sync(
+        self,
+        messages: list[dict[str, str]],
+        torch_state: Callable[[], AbstractContextManager[None]],
+        handoff: threading.Lock,
+    ) -> Any:
+        if not handoff.acquire(blocking=False):
+            # the caller was cancelled before this thread started and has
+            # already released the bridge, so skip a generation nobody awaits
+            return None
+        # the worker thread releases the bridge lock, so it stays held until
+        # the bridge returns, even if the awaiting task was cancelled first
+        try:
+            with torch_state():
+                return self._generate_response(messages)
+        finally:
+            self._generate_lock.release()
+
+    def _generate_response(self, messages: list[dict[str, str]]) -> str:
+        """Generate a completion; call only while holding the bridge lock.
+
+        All bridge and tokenizer use, including chat template rendering and
+        decoding, happens here so that it runs under the lock.
+        """
         tokenizer = getattr(self.model, "tokenizer", None)
         if tokenizer is not None and getattr(tokenizer, "chat_template", None):
             # Direct tokenization preserves the tokenizer's control-token handling.
@@ -105,83 +163,28 @@ class TransformerLensAPI(ModelAPI):
                     tokens_with_bos[:, 1:] = input_tokens
                     input_tokens = tokens_with_bos
 
-            output_tokens = await self._generate_in_thread(
-                input_tokens, generation_args
-            )
+            output_tokens = self.model.generate(input=input_tokens, **generation_args)
             # The native HF generation path can return a structured result.
             if isinstance(output_tokens, Mapping) and "sequences" in output_tokens:
                 output_tokens = output_tokens["sequences"]
             # Only decoder-only models include the prompt in the output tokens.
             completion_start = 0 if is_encoder_decoder else input_tokens.shape[-1]
-            response = tokenizer.decode(
+            response: str = tokenizer.decode(
                 output_tokens[0, completion_start:],
                 skip_special_tokens=True,
             )
+            return response
         else:
             input_str = "".join(
                 f"{message['role']}: {message['content']}\n" for message in messages
             )
-            input_and_response = await self._generate_in_thread(
-                input_str, self.tl_generate_args
+            input_and_response = self.model.generate(
+                input=input_str, **self.tl_generate_args
             )
             assert isinstance(input_and_response, str), (
                 "List[str] and Tensor are not supported yet"
             )
-            response = input_and_response[len(input_str) :]
-
-        choice = ChatCompletionChoice(
-            message=ChatMessageAssistant(
-                content=response,
-                model=self.model_name,
-                source="generate",
-            ),
-        )
-
-        return ModelOutput(model=self.model_name, choices=[choice])
-
-    async def _generate_in_thread(
-        self, generate_input: Any, generate_args: dict[str, Any]
-    ) -> Any:
-        torch_state = _capture_torch_state()
-
-        await _acquire_bridge_lock(self._generate_lock)
-        # whoever takes the handoff lock first releases the bridge lock: the
-        # worker thread once generate() returns, or this task if the thread
-        # never started
-        handoff = threading.Lock()
-        try:
-            return await anyio.to_thread.run_sync(
-                partial(
-                    self._generate_sync,
-                    generate_input,
-                    generate_args,
-                    torch_state,
-                    handoff,
-                )
-            )
-        except BaseException:
-            if handoff.acquire(blocking=False):
-                self._generate_lock.release()
-            raise
-
-    def _generate_sync(
-        self,
-        generate_input: Any,
-        generate_args: dict[str, Any],
-        torch_state: Callable[[], AbstractContextManager[None]],
-        handoff: threading.Lock,
-    ) -> Any:
-        if not handoff.acquire(blocking=False):
-            # the caller was cancelled before this thread started and has
-            # already released the bridge, so skip a generation nobody awaits
-            return None
-        # the worker thread releases the bridge lock, so it stays held until
-        # the bridge returns, even if the awaiting task was cancelled first
-        try:
-            with torch_state():
-                return self.model.generate(input=generate_input, **generate_args)
-        finally:
-            self._generate_lock.release()
+            return input_and_response[len(input_str) :]
 
 
 # TransformerBridge makes no thread-safety guarantees, so generate() calls on

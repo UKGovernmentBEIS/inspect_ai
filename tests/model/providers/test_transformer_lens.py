@@ -689,6 +689,50 @@ async def test_transformer_lens_chat_template(
     assert response.completion == "Hi"
 
 
+@pytest.mark.anyio
+async def test_transformer_lens_chat_template_uses_tokenizer_under_bridge_lock(
+    fake_transformer_lens: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tokenizer belongs to the bridge, so template use must hold its lock."""
+    fake_transformer_lens("4.0.0")
+    bridge = FakeTransformerBridge()
+    model = get_model(
+        "transformer_lens/test-model",
+        memoize=False,
+        tl_model=bridge,
+        tl_generate_args={},
+    )
+    lock = sys.modules[PROVIDER_MODULE]._bridge_lock(bridge)
+    lock_held: dict[str, bool] = {}
+
+    def record(name: str, result: Any) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            lock_held[name] = lock.locked()
+            return result
+
+        return call
+
+    input_tokens = MagicMock(shape=(1, 8))
+    tokenizer = Mock(
+        chat_template="model chat template",
+        apply_chat_template=Mock(
+            side_effect=record("apply_chat_template", input_tokens)
+        ),
+        decode=Mock(side_effect=record("decode", "Hi")),
+    )
+    monkeypatch.setattr(bridge, "tokenizer", tokenizer, raising=False)
+    monkeypatch.setattr(
+        bridge, "generate", Mock(side_effect=record("generate", MagicMock()))
+    )
+
+    response = await model.generate(input=[ChatMessageUser(content="Hello")])
+
+    assert response.completion == "Hi"
+    assert lock_held == {"apply_chat_template": True, "generate": True, "decode": True}
+    assert not lock.locked()
+
+
 def test_fake_transformer_lens_does_not_leak() -> None:
     """Runs after the fake-based tests; the provider module must not stay bound to the fake."""
     import inspect_ai.model._providers as providers_pkg
