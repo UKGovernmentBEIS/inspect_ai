@@ -11,6 +11,7 @@ They also check the build/publish split: only the publish job holds the
 publishing id-token, and it runs nothing from the repository.
 """
 
+import gzip
 import io
 import json
 import os
@@ -166,10 +167,36 @@ def test_build_runs_prepublish_before_packing() -> None:
     assert "--ignore-scripts" in runs[pack]
 
 
-class PackageCheck(NamedTuple):
+class StepRun(NamedTuple):
     returncode: int
     stdout: str
     outputs: dict[str, str]
+
+
+def run_publish_step(
+    tmp_path: pathlib.Path, step_id: str, env: dict[str, str]
+) -> StepRun:
+    """Run a publish job step's script in ``tmp_path`` with ``env`` added."""
+    output = tmp_path / "github_output"
+    output.touch()
+    script = next(s for s in job_steps("publish") if s.get("id") == step_id)["run"]
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env={**os.environ, **env, "GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        text=True,
+    )
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    return StepRun(result.returncode, result.stdout, outputs)
+
+
+def tar_member(name: str, data: bytes = b"{}") -> bytes:
+    """One ustar regular-file member: header and padded data."""
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    padding = b"\0" * (-len(data) % tarfile.BLOCKSIZE)
+    return info.tobuf(format=tarfile.USTAR_FORMAT) + data + padding
 
 
 def run_package_check(
@@ -180,49 +207,46 @@ def run_package_check(
     name: str = "@meridianlabs/log-viewer",
     tarballs: int = 1,
     manifest: dict[str, Any] | None = None,
-    members: tuple[str, ...] = (),
+    members: tuple[str | tarfile.TarInfo, ...] = (),
     with_manifest: bool = True,
-) -> PackageCheck:
+    archive: bytes | None = None,
+) -> StepRun:
     """Run the publish job's "Check the package" script on packed tarballs.
 
     ``manifest`` adds fields to ``package/package.json``; ``members`` adds
-    archive members with those exact names.
+    archive members (file members for names). ``archive`` replaces the
+    tarball's uncompressed content.
     """
-    contents = [(member, b"{}") for member in members]
+    contents: list[tuple[tarfile.TarInfo, bytes]] = []
     if with_manifest:
         fields = {"name": name, "version": version, **(manifest or {})}
-        contents.insert(0, ("package/package.json", json.dumps(fields).encode()))
+        contents.append(
+            (tarfile.TarInfo("package/package.json"), json.dumps(fields).encode())
+        )
+    for member in members:
+        if isinstance(member, str):
+            contents.append((tarfile.TarInfo(member), b"{}"))
+        else:
+            contents.append((member, b""))
     (tmp_path / "npm-package").mkdir()
     for i in range(tarballs):
-        with tarfile.open(tmp_path / "npm-package" / f"pkg{i}.tgz", "w:gz") as tar:
-            for member, data in contents:
-                info = tarfile.TarInfo(member)
+        path = tmp_path / "npm-package" / f"pkg{i}.tgz"
+        if archive is not None:
+            path.write_bytes(gzip.compress(archive))
+            continue
+        with tarfile.open(path, "w:gz") as tar:
+            for info, data in contents:
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
-    output = tmp_path / "github_output"
-    output.touch()
-
-    script = next(s for s in job_steps("publish") if s.get("id") == "package")["run"]
-    result = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
-        cwd=tmp_path,
-        env={
-            **os.environ,
-            "TAG": tag,
-            "PRERELEASE": prerelease,
-            "GITHUB_OUTPUT": str(output),
-        },
-        capture_output=True,
-        text=True,
-    )
-    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    return PackageCheck(result.returncode, result.stdout, outputs)
+    return run_publish_step(tmp_path, "package", {"TAG": tag, "PRERELEASE": prerelease})
 
 
-_no_package_check = sys.platform == "win32" or shutil.which("jq") is None
+_no_jq = sys.platform == "win32" or shutil.which("jq") is None
+_no_package_check = _no_jq or any(shutil.which(t) is None for t in ("node", "npm"))
+_needs = "needs a POSIX shell, jq, node and npm"
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.skipif(_no_package_check, reason=_needs)
 def test_package_check_hands_npm_an_absolute_tarball_path(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -233,7 +257,7 @@ def test_package_check_hands_npm_an_absolute_tarball_path(
     assert check.outputs["version"] == "0.3.285"
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.skipif(_no_package_check, reason=_needs)
 @pytest.mark.parametrize(
     "version,tag,prerelease,ok",
     [
@@ -250,7 +274,7 @@ def test_package_check_publishes_only_the_release_version(
     assert (check.returncode == 0) is ok, check.stdout
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.skipif(_no_package_check, reason=_needs)
 @pytest.mark.parametrize(
     "name,tarballs,error",
     [
@@ -270,29 +294,62 @@ def test_package_check_rejects_anything_but_one_log_viewer_tarball(
     assert check.outputs == {}
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+def _symlink(name: str) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.SYMTYPE
+    info.linkname = "index.js"
+    return info
+
+
+@pytest.mark.skipif(_no_package_check, reason=_needs)
 @pytest.mark.parametrize(
     "members,error",
     [
-        (("package.json",), "Package member 'package.json' is not under package/"),
+        (
+            ("package.json",),
+            'Package member "package.json" is not a plain path under package/',
+        ),
+        (
+            ("other/index.js",),
+            'Package member "other/index.js" is not a plain path under package/',
+        ),
+        (
+            ("/package/x.js",),
+            'Package member "/package/x.js" is not a plain path under package/',
+        ),
+        (
+            ("package/../x.js",),
+            'Package member "package/../x.js" is not a plain path under package/',
+        ),
+        # npm extracts these to package/package.json.
+        (
+            ("package/./package.json",),
+            'Package member "package/./package.json" is not a plain path under package/',
+        ),
+        (
+            ("package//package.json",),
+            'Package member "package//package.json" is not a plain path under package/',
+        ),
         (
             ("package/lib/package.json",),
-            "Package member 'package/lib/package.json' is a second package.json",
+            'Package member "package/lib/package.json" is a second package.json',
         ),
         (
             ("package/package.json",),
-            "Package members appear more than once: package/package.json",
+            'Package member "package/package.json" appears more than once',
         ),
-        (("other/index.js",), "Package member 'other/index.js' is not under package/"),
-        (("/package/x.js",), "Package member '/package/x.js' has an absolute path"),
         (
-            ("package/../x.js",),
-            "Package member 'package/../x.js' has a '..' path component",
+            (_symlink("package/link.js"),),
+            'Package member "package/link.js" is a SymbolicLink, not a file',
+        ),
+        (
+            ("package/.gitignore",),
+            'Package member "package/.gitignore" is a .gitignore, which npm renames',
         ),
     ],
 )
 def test_package_check_refuses_members_npm_would_not_pack(
-    tmp_path: pathlib.Path, members: tuple[str, ...], error: str
+    tmp_path: pathlib.Path, members: tuple[str | tarfile.TarInfo, ...], error: str
 ) -> None:
     check = run_package_check(tmp_path, "0.3.285", "0.3.285", members=members)
     assert check.returncode != 0
@@ -300,7 +357,35 @@ def test_package_check_refuses_members_npm_would_not_pack(
     assert check.outputs == {}
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.skipif(_no_package_check, reason=_needs)
+def test_package_check_reads_past_a_lone_zero_block(tmp_path: pathlib.Path) -> None:
+    # GNU tar and Python's tarfile stop at one zero block; npm's tar parser
+    # needs two, so it reads the member after it.
+    manifest = {"name": "@meridianlabs/log-viewer", "version": "0.3.285"}
+    archive = (
+        tar_member("package/package.json", json.dumps(manifest).encode())
+        + b"\0" * tarfile.BLOCKSIZE
+        + tar_member("package/package.json", b"{}")
+        + b"\0" * (2 * tarfile.BLOCKSIZE)
+    )
+    check = run_package_check(tmp_path, "0.3.285", "0.3.285", archive=archive)
+    assert check.returncode != 0
+    assert (
+        '::error::Package member "package/package.json" appears more than once'
+        in check.stdout
+    )
+    assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason=_needs)
+def test_package_check_refuses_an_unreadable_tarball(tmp_path: pathlib.Path) -> None:
+    check = run_package_check(tmp_path, "0.3.285", "0.3.285", archive=b"not a tar")
+    assert check.returncode != 0
+    assert "::error::Cannot read the package tarball" in check.stdout
+    assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason=_needs)
 def test_package_check_requires_the_manifest(tmp_path: pathlib.Path) -> None:
     check = run_package_check(
         tmp_path,
@@ -314,25 +399,28 @@ def test_package_check_requires_the_manifest(tmp_path: pathlib.Path) -> None:
     assert check.outputs == {}
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.skipif(_no_package_check, reason=_needs)
 @pytest.mark.parametrize(
-    "publish_config",
+    "manifest,field",
     [
-        {"registry": "https://registry.example.com/"},
-        {"tag": "next"},
-        {"access": "public"},
+        (
+            {"publishConfig": {"registry": "https://registry.example.com/"}},
+            "publishConfig",
+        ),
+        ({"publishConfig": {"tag": "next"}}, "publishConfig"),
+        ({"publishConfig": {"access": "public"}}, "publishConfig"),
+        # npm publishes under a top-level tag in place of --tag.
+        ({"tag": "next"}, "tag"),
     ],
 )
-def test_package_check_refuses_a_publish_config(
-    tmp_path: pathlib.Path, publish_config: dict[str, str]
+def test_package_check_refuses_manifest_publish_settings(
+    tmp_path: pathlib.Path, manifest: dict[str, Any], field: str
 ) -> None:
-    # No manifest in the repository sets publishConfig; the publish step
-    # chooses the registry and dist-tag.
-    check = run_package_check(
-        tmp_path, "0.3.285", "0.3.285", manifest={"publishConfig": publish_config}
-    )
+    # No manifest in the repository sets these; the publish step chooses the
+    # registry and dist-tag.
+    check = run_package_check(tmp_path, "0.3.285", "0.3.285", manifest=manifest)
     assert check.returncode != 0
-    assert "::error::Package manifest has a publishConfig" in check.stdout
+    assert f"::error::Package manifest sets {field}" in check.stdout
     assert check.outputs == {}
 
 
@@ -346,3 +434,67 @@ def test_publish_sets_the_dist_tag_and_registry() -> None:
     assert (
         publish["env"]["DIST_TAG"] == "${{ inputs.prerelease && 'beta' || 'latest' }}"
     )
+
+
+def run_version_check(
+    tmp_path: pathlib.Path, version: str, published: str, versions: str
+) -> StepRun:
+    """Run "Check npm for this version" against a stub npm.
+
+    The stub prints ``published`` for ``npm view NAME@VERSION version`` and
+    ``versions`` for ``npm view NAME versions --json``.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    npm = bin_dir / "npm"
+    npm.write_text(
+        '#!/bin/sh\nif [ "$3" = versions ]; then printf %s "$STUB_VERSIONS"; '
+        'else printf %s "$STUB_PUBLISHED"; fi\n'
+    )
+    npm.chmod(0o755)
+    return run_publish_step(
+        tmp_path,
+        "npm-version",
+        {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "NAME": "@meridianlabs/log-viewer",
+            "VERSION": version,
+            "STUB_PUBLISHED": published,
+            "STUB_VERSIONS": versions,
+        },
+    )
+
+
+@pytest.mark.skipif(_no_jq, reason="needs a POSIX shell and jq")
+@pytest.mark.parametrize(
+    "version,published,versions,outputs",
+    [
+        # a retried release
+        ("0.3.297", "0.3.297", '["0.3.296", "0.3.297"]', {"published": "true"}),
+        ("0.3.298", "", '["0.3.297", "0.3.299-beta.1"]', {}),
+        ("0.3.10", "", '["0.3.8", "0.3.9"]', {}),
+        # npm prints a string for a single version
+        ("0.3.298", "", '"0.3.297"', {}),
+    ],
+)
+def test_version_check_allows_a_new_highest_release(
+    tmp_path: pathlib.Path,
+    version: str,
+    published: str,
+    versions: str,
+    outputs: dict[str, str],
+) -> None:
+    check = run_version_check(tmp_path, version, published, versions)
+    assert check.returncode == 0, check.stdout
+    assert check.outputs == outputs
+
+
+@pytest.mark.skipif(_no_jq, reason="needs a POSIX shell and jq")
+def test_version_check_refuses_to_move_latest_back(tmp_path: pathlib.Path) -> None:
+    check = run_version_check(tmp_path, "0.3.296", "", '["0.3.295", "0.3.297"]')
+    assert check.returncode != 0
+    assert (
+        "::error::npm has @meridianlabs/log-viewer@0.3.297, which is higher than "
+        "0.3.296; publishing 0.3.296 would move the latest tag back" in check.stdout
+    )
+    assert check.outputs == {}
