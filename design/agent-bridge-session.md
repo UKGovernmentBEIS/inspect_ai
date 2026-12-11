@@ -313,6 +313,134 @@ and recording follow that phase's existing handling, as for
 tamper-evident store entry raises the store's `PrerequisiteError` (see
 [Compatibility and migration](#compatibility-and-migration)).
 
+### Example: a minimal file-based transport
+
+This sketch illustrates the API; it is not a transport this design builds
+(the restricted file-based transport stays in
+[Not this design](#not-this-design)). It assumes a small process in the
+sandbox that the agent's client uses as its base URL. That process writes
+each request to `requests/<id>.json` as `{"api", "body", "headers"}`,
+waits for `responses/<id>.json`, and relays its status and body.
+
+- The task group is opened inside the session block, so every handler
+  task is cancelled and joined before the session closes (see
+  [Where handlers run](#where-handlers-run)).
+- Each request is its own task, so requests run concurrently.
+- The transport does its own format checks (one API, no streaming, a
+  non-empty model, header shape), and treats file names from the sandbox
+  as untrusted.
+- Handler calls are not wrapped in `try`/`except`: a handler raises only
+  `RuntimeError` for misuse and cancellation, and both should propagate
+  (see [Raised to the transport](#raised-to-the-transport)).
+- `_refuse` builds the transport's own refusal; every other response is
+  relayed as the session returned it.
+
+```python
+import json
+import re
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
+
+import anyio
+from anyio.abc import TaskGroup
+
+from inspect_ai.agent import (
+    AgentBridgeResponse,
+    AgentBridgeSession,
+    AgentState,
+    agent_bridge_session,
+)
+from inspect_ai.util import SandboxEnvironment, sandbox
+
+REQUESTS = "/var/bridge/requests"
+RESPONSES = "/var/bridge/responses"
+NAME = re.compile(r"^[A-Za-z0-9-]{1,64}\.json$")
+
+
+@asynccontextmanager
+async def file_agent_bridge(
+    state: AgentState | None = None, **session_options: Any
+) -> AsyncIterator[AgentBridgeSession]:
+    """The transport's own context manager, shaped like sandbox_agent_bridge()."""
+    async with agent_bridge_session(state, **session_options) as session:
+        # The task group is opened inside the session block, so every
+        # handler task is cancelled and joined before the session closes.
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_poll, session, tg)
+            try:
+                yield session
+            finally:
+                tg.cancel_scope.cancel()
+
+
+async def _poll(session: AgentBridgeSession, tg: TaskGroup) -> None:
+    sbx = sandbox()
+    while True:
+        listing = await sbx.exec(["ls", "-1", REQUESTS])
+        for name in listing.stdout.split():
+            if not NAME.match(name):  # file names come from the sandbox: untrusted
+                continue
+            raw = await sbx.read_file(f"{REQUESTS}/{name}")
+            await sbx.exec(["rm", "-f", f"{REQUESTS}/{name}"])
+            tg.start_soon(_handle, session, sbx, name, raw)
+        await anyio.sleep(0.1)
+
+
+async def _handle(
+    session: AgentBridgeSession, sbx: SandboxEnvironment, name: str, raw: str
+) -> None:
+    response = await _dispatch(session, raw)
+    tmp = f"{RESPONSES}/.{name}.tmp"
+    await sbx.write_file(
+        tmp, json.dumps({"status": response.status, "body": response.body})
+    )
+    # the process in the sandbox never sees a partial file
+    await sbx.exec(["mv", tmp, f"{RESPONSES}/{name}"])
+
+
+async def _dispatch(session: AgentBridgeSession, raw: str) -> AgentBridgeResponse:
+    # Format checks are the transport's job; this one accepts one API, no streaming.
+    try:
+        request = json.loads(raw)
+        api, body = request["api"], request["body"]
+        headers = request.get("headers")
+    except (ValueError, KeyError, TypeError):
+        return _refuse("malformed request file")
+    if api != "chat_completions":
+        return _refuse(f"unsupported API: {api!r}")
+    if not isinstance(body, dict) or body.get("stream"):
+        return _refuse("expected a non-streaming request body")
+    if not isinstance(body.get("model"), str) or not body["model"].strip():
+        return _refuse("model is required")
+    if headers is not None and not (
+        isinstance(headers, dict) and all(isinstance(v, str) for v in headers.values())
+    ):
+        return _refuse("headers must map names to strings")
+
+    # Not wrapped in try/except: a handler raises only RuntimeError for
+    # misuse and cancellation, and both should propagate.
+    return await session.chat_completions(body, headers)
+
+
+def _refuse(message: str) -> AgentBridgeResponse:
+    return AgentBridgeResponse(
+        400, {"error": {"message": message, "type": "invalid_request_error"}}
+    )
+```
+
+Eval authors use it as they use `sandbox_agent_bridge()`:
+
+```python
+@agent
+def my_agent() -> Agent:
+    async def execute(state: AgentState) -> AgentState:
+        async with file_agent_bridge(state, model="inspect") as bridge:
+            await sandbox().exec(["my-agent", "--base-url", "http://localhost:8765/v1"])
+        return bridge.state
+
+    return execute
+```
+
 ### Responses
 
 Each handler returns one `AgentBridgeResponse` for every request it
@@ -839,8 +967,25 @@ None.
   those across two layers can swallow a late termination.
 - A `transport=` parameter on `sandbox_agent_bridge()` and a public
   transport protocol.
-- A host-side helper that turns a complete response into SSE events, which
-  would let transports stream without copying the proxy's synthesis.
+- Stream handling: a public helper that turns a complete
+  `AgentBridgeResponse` into its API's server-sent events, taken from the
+  proxy's conversion, including Google's `:streamGenerateContent` path. It
+  matters because the agent clients a generic transport would serve (Claude
+  Code, Codex, the Gemini CLI) stream by default, so without it each such
+  transport rewrites the proxy's per-API event synthesis or refuses those
+  clients.
+- An optional path-routing helper: a public function that maps a client's
+  HTTP request path to the session method that serves it
+  (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and Google's
+  `/v1beta/models/<model>:generateContent` with the model taken from the
+  path), so a transport serving any of the four APIs can relay requests
+  without its own routing table. It is not the session's own entry point:
+  a single path-keyed `handle()` replacing the four methods would make a
+  transport serve every API unless it filters paths, where the four methods
+  are closed by default and a minimal transport's security argument relies
+  on that, and it would put HTTP path conventions (base-URL prefixes, query
+  strings) into a session that takes parsed bodies. As an optional helper
+  beside the four methods it is additive.
 - Moving the proxy's `parallel_tool_calls=False` Codex workaround into the
   session; it stays with the proxy because it is about streaming.
 - A restricted file-based transport, as the issue's author plans to build.
