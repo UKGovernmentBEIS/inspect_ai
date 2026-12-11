@@ -26,6 +26,8 @@ from inspect_ai.agent._channel.observer import (
     null_execution_observer,
 )
 from inspect_ai.agent._channel.ref import AgentRef
+from inspect_ai.event import InfoEvent
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
@@ -33,6 +35,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageUser,
 )
 from inspect_ai.tool._tool_call import ToolCall
+from inspect_ai.util._checkpoint.checkpointer_noop import _NoopCheckpointer
 
 # ---------------------------------------------------------------------------
 # Ambient accessor / inert default
@@ -885,6 +888,7 @@ async def test_cancelled_gate_unwinds_channel(monkeypatch: pytest.MonkeyPatch) -
 
     class FakeSample:
         acp_transport = FakeTransport()
+        checkpointer = _NoopCheckpointer()
 
     monkeypatch.setattr("inspect_ai.log._samples.sample_active", lambda: FakeSample())
 
@@ -1001,3 +1005,35 @@ def test_null_observer_is_singleton_noop() -> None:
     me = ModelEvent.__new__(ModelEvent)
     with obs.track_model_event(me):
         pass
+
+
+async def test_resume_message_is_posted_to_the_first_channel_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    messages = ["Try another approach."]
+
+    class FakeCheckpointer:
+        def take_resume_message(self) -> str | None:
+            return messages.pop() if messages else None
+
+    class FakeSample:
+        acp_transport = None
+        checkpointer = FakeCheckpointer()
+
+    monkeypatch.setattr("inspect_ai.log._samples.sample_active", lambda: FakeSample())
+    init_transcript(Transcript())
+
+    async with agent_channel() as first:
+        posted = first._drain()
+    async with agent_channel() as second:
+        assert second._drain() == []
+
+    [item] = posted
+    assert isinstance(item, UserMessage)
+    assert item.message.text == "Try another approach."
+    assert item.message.source == "operator"
+    assert [
+        e.data
+        for e in transcript().events
+        if isinstance(e, InfoEvent) and e.source == "checkpoint"
+    ] == [{"event": "resume_message_posted"}]

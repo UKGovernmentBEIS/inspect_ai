@@ -94,6 +94,78 @@ Each attempt deletes only its own checkpoint directory, and only after it succee
 
 A retry reuses a logged sample that completed without error and is not invalidated when it requests the same sample id and epoch. Samples without stable ids, such as samples a `SampleSource` adds without an id, run from the start on any retry, because their ids are attempt-local.
 
+### Branching
+
+A checkpoint is also a place to branch an eval from. A branch runs one sample again as a new eval that starts at a checkpoint the sample committed, rather than at the beginning, and continues from there. It can continue with a different model, or with a user message added at the branch point:
+
+``` bash
+inspect eval ctf.py --checkpoint=turn:1         # checkpoint each turn
+inspect eval-branch logs/<log-file-name>.eval   # list its checkpoints
+inspect eval-branch logs/<log-file-name>.eval \
+    --sample-id web-1 --checkpoint-id 6 \
+    --model openai/gpt-6-luna \
+    --message "Try a different approach." \
+    --checkpoint=turn:1                         # so the branch can be branched
+```
+
+Listing a log's checkpoints shows, for each one, the tool calls that came just before it, which is usually enough to find the turn to branch from:
+
+``` text
+│ Sample │ Epoch │ Checkpoint │ Time     │ After                                     │
+│ web-1  │ 1     │ 5          │ 14:02:11 │ bash: pytest tests/test_login.py          │
+│ web-1  │ 1     │ 6          │ 14:02:30 │ bash: git apply /tmp/fix.patch && pytest… │
+```
+
+In the log viewer, checkpoint events are hidden by default; enable them in the transcript's event filter to see each checkpoint where it was taken.
+
+![A transcript with checkpoint events shown: checkpoint 16, the agent's next turn (which changes a monitor's policy file), and checkpoint 17, which lists that file among the sandbox files it captured. Checkpoint 16 is the place to branch from to re-run that turn.](images/checkpoint-branch-point.png){.border .lightbox}
+
+Branching several times from the same checkpoint shows how often a continuation recurs from that state, which a single transcript cannot show.
+
+Or from Python:
+
+``` python
+from inspect_ai import eval_branch
+
+log = eval_branch(
+    "logs/<log-file-name>.eval",
+    sample_id="web-1",
+    checkpoint_id=6,
+    model="openai/gpt-6-luna",
+    message="Try a different approach.",
+)
+```
+
+![A branch's transcript: the history restored from the checkpoint is grouped under "checkpoint restore 1" in the outline, followed by the message added at the branch point and the agent's new turns.](images/checkpoint-branch-transcript.png){.border .lightbox}
+
+The sample is restored to the checkpoint as described above for recovery, and then the agent runs. The eval that was branched from is not modified, so it can be branched any number of times, and a branch can itself be branched. A branch's log records the checkpoint it came from in `eval.branch`.
+
+Some things to keep in mind when branching:
+
+-   A sample can be branched from any checkpoint it committed while its agent was running, whatever the sample's outcome. The checkpoint taken when the agent completes is not one of them, as nothing is left to run.
+
+-   The checkpoints are the ones the [trigger](#triggers) recorded. `TurnInterval(every=1)` records one for each turn, at the cost of a snapshot per turn:
+
+    -   With the default restic strategy, each checkpoint takes about 3 seconds however little changed (most of it is restic opening its repository several times), and stores only what changed.
+    -   With `ArchiveSnapshots`, each checkpoint takes time and space in proportion to the captured files: under a second for a few small files, 15 to 20 seconds for 256 MB.
+    -   A branch copies the whole checkpoint folder of the sample it branches from, and starts a fresh sandbox.
+
+    These figures come from one machine with Docker and a local checkpoint folder; see the [design note](https://github.com/UKGovernmentBEIS/inspect_ai/blob/main/design/checkpoint-branching.md) for the measurements. A coarser trigger trades restore points for speed.
+
+-   Retain the checkpoints of an eval you intend to branch (`retention="retain"`).
+
+-   The task, solver and eval configuration are those the log records. A log does not record the checkpoint configuration: if the eval was given one (rather than the task declaring it), give the branch the same one.
+
+-   A branch inherits the sample's limits, and its usage up to the checkpoint.
+
+-   The message is delivered to the agent as an operator message, so it reaches agents that follow the [intervention](intervention.qmd) pattern (as the built-in `react()` and `deepagent()` do): it is posted to the first agent channel opened after the agent restores its conversation, and the transcript records an info event when it is. An agent that opens no channel does not receive it, and a warning is logged.
+
+-   A different model is given the conversation the earlier model produced. Providers differ in what they accept of another model's reasoning; `reasoning_history` controls what is replayed.
+
+-   A branch's log cannot be written to the log directory of an eval set.
+
+-   Checkpoints restore files, not processes: services in the sandbox start again from their entry points, as they do on [recovery](#recovery).
+
 ### Triggers
 
 Checkpoints are recorded according to the configured `trigger`. All triggers fire at the next turn boundary after the trigger condition is reached. Agents are never interrupted mid-turn, and in-flight tool calls are never paused to checkpoint.
