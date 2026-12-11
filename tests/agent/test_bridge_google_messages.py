@@ -809,6 +809,62 @@ def test_google_bridge_keeps_openrouter_reasoning_after_sdk_serialization() -> N
     ) == reasoning_to_openrouter_reasoning_details(original)
 
 
+@pytest.mark.parametrize("history", ["wire", "sdk", "capsule-only"])
+@pytest.mark.parametrize("with_provider_details", [True, False])
+def test_google_bridge_round_trips_dotted_openrouter_signature(
+    history: str, with_provider_details: bool
+) -> None:
+    route = (
+        base64.urlsafe_b64encode(
+            b'{"endpoint_slug":"google/gemini-3-flash-preview|google-vertex/global"}'
+        )
+        .decode()
+        .rstrip("=")
+    )
+    signature = f"+//++g==.{route}"
+    details = [
+        {
+            "type": "reasoning.encrypted",
+            "data": signature,
+            "format": "google-gemini-v1",
+        }
+    ]
+    original = (
+        openrouter_reasoning_details_to_reasoning(details)
+        if with_provider_details
+        else ContentReasoning(reasoning=signature, redacted=True)
+    )
+    model = "openrouter/google/gemini-3-flash-preview"
+    output = ModelOutput.for_tool_call(model, "read_file", {"path": "a"})
+    output.message.content = [original]
+
+    response = gemini_response_from_output(output, model)
+    parts = response["candidates"][0]["content"]["parts"]
+    sdk_response = types.GenerateContentResponse.model_validate(response)
+    [sdk_candidate] = sdk_response.candidates or []
+    assert sdk_candidate.content is not None
+    [sdk_call] = [p for p in sdk_candidate.content.parts or [] if p.function_call]
+    assert sdk_call.thought_signature == signature.encode()
+    [wire_call] = [p for p in parts if "functionCall" in p]
+    assert base64.b64decode(wire_call["thoughtSignature"], validate=True) == (
+        signature.encode()
+    )
+
+    if history == "sdk":
+        parts = sdk_candidate.content.model_dump(mode="json", exclude_none=True)[
+            "parts"
+        ]
+    elif history == "capsule-only":
+        wire_call.pop("thoughtSignature")
+    reasoning = _reasoning(_assistant_from_parts(parts))
+
+    assert reasoning == original
+    if with_provider_details:
+        assert reasoning_to_openrouter_reasoning_details(reasoning) == {
+            "reasoning_details": details
+        }
+
+
 @pytest.mark.parametrize(
     "clear_before_typing",
     [None, False, True],

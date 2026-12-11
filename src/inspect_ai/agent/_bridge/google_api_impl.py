@@ -827,6 +827,14 @@ def _decode_base64(value: str | bytes) -> bytes | None:
         return None
 
 
+def _is_openrouter_gemini_signature(reasoning: str) -> bool:
+    """Recognize a Gemini signature followed by OpenRouter's routing data."""
+    gemini, _, routing = reasoning.partition(".")
+    return bool(
+        gemini and routing and _decode_base64(gemini) and _decode_base64(routing)
+    )
+
+
 def _canonical_thought_signature(signature: str | bytes) -> str:
     """Return standard base64 for a Google thought signature.
 
@@ -840,13 +848,19 @@ def _canonical_thought_signature(signature: str | bytes) -> str:
     return signature if decoded is None else base64.b64encode(decoded).decode()
 
 
-# Google signatures are redacted reasoning with no provider signature and are
-# canonicalized. Other capsules (readable reasoning, other providers' tokens) keep
-# their own spelling and match verbatim or by decoded bytes, since the SDK
-# re-encodes thoughtSignature as URL-safe base64.
 def _capsule_signature_reasoning(
     signature: str | bytes, capsule: ReasoningCapsule
 ) -> str | None:
+    """Match an echoed signature to the reasoning sent in the text capsule.
+
+    OpenRouter's dotted value is carried as base64 of the full string. Match
+    its decoded bytes to the capsule so native Gemini bytes stay opaque.
+    The SDK can echo any of these signatures in URL-safe base64.
+    """
+    if capsule.redacted and _is_openrouter_gemini_signature(capsule.reasoning):
+        if _decode_base64(signature) == capsule.reasoning.encode():
+            return capsule.reasoning
+
     if capsule.redacted and capsule.signature is None:
         canonical = _canonical_thought_signature(signature)
         if _canonical_thought_signature(capsule.reasoning) == canonical:
@@ -1023,7 +1037,12 @@ def gemini_response_from_output(output: ModelOutput, model_name: str) -> dict[st
             fc_part: dict[str, Any] = {"functionCall": function_call}
 
             if idx == 0 and working_reasoning_block is not None:
-                fc_part["thoughtSignature"] = working_reasoning_block.reasoning
+                reasoning = working_reasoning_block.reasoning
+                fc_part["thoughtSignature"] = (
+                    base64.b64encode(reasoning.encode()).decode()
+                    if _is_openrouter_gemini_signature(reasoning)
+                    else reasoning
+                )
 
             parts.append(fc_part)
 
