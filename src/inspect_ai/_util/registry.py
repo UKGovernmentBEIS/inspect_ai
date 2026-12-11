@@ -736,6 +736,25 @@ def registry_version() -> int:
     return _registry_version
 
 
+ArgDecoder = Callable[[dict[str, Any]], Any]
+
+_ARG_DECODERS: dict[str, ArgDecoder] = {}
+
+
+def register_arg_decoder(arg_type: str, decoder: ArgDecoder) -> None:
+    """Register the decoder for argument dicts tagged with `arg_type`.
+
+    A value can record its own construction arguments through `_repr_params_`
+    instead of being a registry object; its decoder rebuilds it from those
+    arguments. Decoders receive the raw params (they are not resolved against
+    `allowed_types` first) and must construct from plain values only, because
+    they also run for untrusted logs.
+    """
+    if arg_type in _REGISTRY_TYPE_VALUES:
+        raise ValueError(f"'{arg_type}' is a registry type, not a decoder type")
+    _ARG_DECODERS[arg_type] = decoder
+
+
 class RegistryDict(TypedDict):
     type: RegistryType
     name: str
@@ -804,7 +823,13 @@ def registry_arg(
             raises `DisallowedRegistryArg`. Applies at every depth.
     """
     if isinstance(arg, dict):
-        if is_registry_dict(arg):
+        # a value that recorded its own construction arguments (see
+        # `_repr_params_`) is rebuilt by its registered decoder
+        arg_type = arg.get("type")
+        decoder = _ARG_DECODERS.get(arg_type) if isinstance(arg_type, str) else None
+        if decoder is not None and isinstance(arg.get("params"), dict):
+            return decoder(arg["params"])
+        elif is_registry_dict(arg):
             if allowed_types is not None and arg["type"] not in allowed_types:
                 raise DisallowedRegistryArg(f"a {arg['type']} ('{arg['name']}')")
             with _disallowed_arg_path("params"):

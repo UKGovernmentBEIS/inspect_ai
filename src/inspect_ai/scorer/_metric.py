@@ -35,6 +35,7 @@ from inspect_ai._util.registry import (
     RegistryInfo,
     create_registry_object,
     is_registry_object,
+    register_arg_decoder,
     registry_add,
     registry_info,
     registry_name,
@@ -406,6 +407,12 @@ class SampleScore(BaseModel):
 ValueToFloat = Callable[[Value], float]
 """Function used by metrics to translate from a Score value to a float value."""
 
+VALUE_TO_FLOAT_ARG = "value_to_float"
+"""`type` of the dict that records a `value_to_float()` converter in a log."""
+
+VALUE_TO_FLOAT_ARG_KEYS = ("correct", "incorrect", "partial", "noanswer")
+"""Keyword names that `value_to_float()` records and its decoder reads."""
+
 
 def value_to_float(
     correct: Value = CORRECT,
@@ -472,7 +479,29 @@ def value_to_float(
         logger.warning(f"Unable to convert value to float: {value}")
         return 0.0
 
+    # recorded in logs as its arguments (not its name) so a log can rebuild it
+    params = dict(
+        correct=correct, incorrect=incorrect, partial=partial, noanswer=noanswer
+    )
+    setattr(
+        to_float,
+        "_repr_params_",
+        lambda: {"type": VALUE_TO_FLOAT_ARG, "params": params},
+    )
     return to_float
+
+
+def _value_to_float_from_args(params: dict[str, Any]) -> ValueToFloat:
+    """Rebuild a converter recorded by `value_to_float()` from its arguments.
+
+    Only the recorded keys are read, so an untrusted log cannot pass anything
+    else to the constructor.
+    """
+    recorded = {key: params[key] for key in VALUE_TO_FLOAT_ARG_KEYS if key in params}
+    return value_to_float(**recorded)
+
+
+register_arg_decoder(VALUE_TO_FLOAT_ARG, _value_to_float_from_args)
 
 
 @runtime_checkable

@@ -9,11 +9,13 @@ import pytest
 from inspect_ai import Epochs, Task, eval_async, task
 from inspect_ai._eval.score import score_async
 from inspect_ai._util.constants import get_deserializing_context
+from inspect_ai._util.registry import DisallowedRegistryArg, registry_arg
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.event._score_edit import ScoreEditEvent
 from inspect_ai.log import (
     EvalLog,
     exclude_samples,
+    read_eval_log_async,
     read_eval_log_sample_async,
     write_eval_log_async,
 )
@@ -25,6 +27,7 @@ from inspect_ai.scorer import (
     Score,
     Target,
     accuracy,
+    aggregate,
     exact,
     grouped,
     includes,
@@ -32,8 +35,14 @@ from inspect_ai.scorer import (
     mean,
     scorer,
     stderr,
+    value_to_float,
 )
-from inspect_ai.scorer._metric import ScoreEdit, score_is_excluded
+from inspect_ai.scorer._metric import (
+    VALUE_TO_FLOAT_ARG_KEYS,
+    ScoreEdit,
+    as_metric_spec,
+    score_is_excluded,
+)
 from inspect_ai.scorer._scorer import Scorer
 from inspect_ai.solver import Generate, TaskState, solver
 from inspect_ai.solver._solver import Solver
@@ -1646,3 +1655,118 @@ async def test_exclude_samples_refusals_leave_log_unchanged():
     missing_reducer = log.model_copy(deep=True)
     missing_reducer.eval.config.epochs_reducer = ["no_such_reducer"]
     refused(missing_reducer, "no_such_reducer.*import")
+
+
+@scorer(metrics=[accuracy(to_float=value_to_float(correct="pass", incorrect="fail"))])
+def pass_fail_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        return Score(value=state.metadata["value"], explanation="original")
+
+    return score
+
+
+@scorer(metrics=[aggregate("verdict", mean(), to_float=value_to_float(correct="pass"))])
+def pass_fail_key_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        return Score(value={"verdict": state.metadata["value"]})
+
+    return score
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("trust_log", [False, True])
+@pytest.mark.parametrize("scorer_fn", [pass_fail_scorer, pass_fail_key_scorer])
+async def test_value_to_float_metric_option_survives_recompute(
+    scorer_fn: Any, trust_log: bool, tmp_path: Path
+):
+    values = {"a": "pass", "b": "fail", "c": "pass", "d": "pass"}
+    log = (
+        await eval_async(
+            Task(
+                dataset=MemoryDataset(
+                    [
+                        Sample(id=i, input="", metadata={"value": v})
+                        for i, v in values.items()
+                    ]
+                ),
+                scorer=scorer_fn(),
+                epochs=Epochs(1, []),  # no reducer converting the values first
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    def metric_value(log: EvalLog) -> float:
+        assert log.results
+        return next(iter(log.results.scores[0].metrics.values())).value
+
+    assert metric_value(log) == 0.75
+    log_file = tmp_path / "log.eval"
+    await write_eval_log_async(log, str(log_file))
+    log = await read_eval_log_async(str(log_file))
+    recompute_metrics(log, trust_log=trust_log)
+    assert metric_value(log) == 0.75
+    assert log.eval.scorers
+    edit_score(log, "a", log.eval.scorers[0].name, ScoreEdit(explanation="checked"))
+    assert metric_value(log) == 0.75
+    exclude_samples(log, ["b"], _provenance())
+    assert metric_value(log) == 1.0
+
+
+def test_value_to_float_metric_option_recorded_with_arguments():
+    spec = as_metric_spec(accuracy(to_float=value_to_float(correct="pass")))
+    assert spec.args["to_float"] == {
+        "type": "value_to_float",
+        "params": {
+            "correct": "pass",
+            "incorrect": "I",
+            "partial": "P",
+            "noanswer": "N",
+        },
+    }
+
+
+def test_value_to_float_decoder_reads_only_recorded_arguments():
+    converter = registry_arg(
+        {"type": "value_to_float", "params": {"correct": "pass", "extra": object()}}
+    )
+
+    assert callable(converter)
+    assert converter("pass") == 1.0
+
+
+def test_value_to_float_decoder_runs_under_untrusted_allowed_types():
+    """The decoder is reached for an untrusted log, whose options may build only metrics."""
+    converter = registry_arg(
+        {"type": "value_to_float", "params": {"correct": "pass"}},
+        allowed_types=frozenset({"metric"}),
+    )
+
+    assert converter("pass") == 1.0
+
+
+def test_value_to_float_decoder_does_not_exempt_its_siblings():
+    """A registry dict next to a converter is still checked against allowed_types."""
+    with pytest.raises(DisallowedRegistryArg):
+        registry_arg(
+            {
+                "to_float": {"type": "value_to_float", "params": {"correct": "pass"}},
+                "nested": {"type": "solver", "name": "solver", "params": {}},
+            },
+            allowed_types=frozenset({"metric"}),
+        )
+
+
+def test_value_to_float_decoder_leaves_other_shapes_alone():
+    """Only a str type with dict params is decoded."""
+    assert registry_arg({"type": 1}) == {"type": 1}
+    assert registry_arg({"type": "value_to_float", "params": []}) == {
+        "type": "value_to_float",
+        "params": [],
+    }
+
+
+def test_value_to_float_arg_keys_match_recorded_params():
+    spec = as_metric_spec(accuracy(to_float=value_to_float()))
+    assert set(spec.args["to_float"]["params"]) == set(VALUE_TO_FLOAT_ARG_KEYS)
