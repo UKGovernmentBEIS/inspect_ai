@@ -2,144 +2,66 @@
 
 Status: proposal (user-facing shape only; implementation details TBD)
 
-Log extras are additional formats Inspect writes from a completed eval log,
-alongside the primary `.eval` / `.json` log. Two extras are built in:
+Log extras are other formats Inspect writes from a completed eval log. Two are
+built in:
 
 - `eee`: [Every Eval Ever](https://github.com/evaleval/every_eval_ever) (EEE),
   the EvalEval coalition's shared schema for evaluation results, published to
   HuggingFace.
 - `atif`: the [Agent Trajectory Interchange Format](https://github.com/laude-institute/harbor/blob/main/rfcs/0001-trajectory-format.md)
-  (ATIF, from Harbor), one full agent trajectory per sample and epoch. EvalEval
-  plans to adopt ATIF for trajectories, which EEE's instance-level rows don't
-  cover.
+  (ATIF, from Harbor), one agent trajectory per sample and epoch. ATIF adds
+  what EEE's 0.3.0 instance rows don't carry: per-call metrics, tool
+  definitions, subagents and reasoning. EEE's open PR
+  [evaleval/every_eval_ever#374](https://github.com/evaleval/every_eval_ever/pull/374)
+  proposes ATIF as the trace format for EEE 0.4.0 (unmerged as of 2026-12-11).
 
 The primary log stays the record of truth. Extras are derived from it, are
-usually lossy, and are never read back by Inspect (retry, resume and the viewer
-use only the primary log).
+lossy, and are never read back by Inspect (retry, resume and the viewer use
+only the primary log).
+
+## Scope
+
+The first step is after-the-fact conversion only: `eval_log_to_eee()`,
+`write_eee()`, `sample_to_atif()`, `write_atif()`, `inspect log convert --to
+eee|atif` and `convert_eval_logs(to=...)`. A completed log goes in; files go
+to an output directory the user names. Nothing changes in `eval()`, the log
+schema or the files beside logs.
+
+Writing extras during a run, and a registry for third-party extras, are under
+[Later](#later-run-time-extras-and-the-registry). They add persisted log
+fields, files beside every log and a third-party contract, which are hard to
+change once shipped, and several questions about them are open.
 
 ## Why
 
-- EEE adoption: users can produce EEE records as part of a normal run instead
-  of finding and running a separate converter.
+- EEE adoption: users can produce EEE records from Inspect itself instead of
+  finding and running a separate converter.
 - Correctness: the converter currently lives in the EEE repo and infers Inspect
   internals (sandbox, tools, model name, retries) from the log. Owning it in
   Inspect keeps it in step with log changes.
 - Dependencies: the `every-eval-ever` package requires Python 3.12+ and pulls in
   pandas, duckdb, matplotlib and others, so Inspect cannot depend on it. Harbor
   also requires Python 3.12+. Inspect emits schema-conformant JSON itself.
-- Generality: one mechanism covers EEE, ATIF and third-party formats.
 
 EEE is not stored in the log header: it can be computed from the log, so a
 stored copy would duplicate data that can drift, and would tie the header to
 EEE's schema version.
 
-## Using log extras
-
-### Python
-
-```python
-from inspect_ai import eval
-from inspect_ai.log.eee import EEESource, eee
-
-eval(
-    "gpqa.py",
-    model="openai/gpt-5",
-    log_extras=eee(
-        source=EEESource(
-            organization_name="Acme Labs",
-            evaluator_relationship="third_party",
-        )
-    ),
-)
-```
-
-Extras can also be named by string, using default arguments:
-
-```python
-eval("gpqa.py", log_extras="eee")
-eval("swe.py", log_extras=["eee", "atif", "mypackage/summary"])
-```
-
-The same argument is available on `eval()`, `eval_async()`, `eval_set()`,
-`eval_retry()` and `eval_retry_async()`:
-
-```python
-log_extras: str | LogExtra | Sequence[str | LogExtra] | None = None
-```
-
-### CLI
-
-```bash
-inspect eval gpqa.py --model openai/gpt-5 \
-  --log-extra eee \
-  -L eee.organization_name="Acme Labs" \
-  -L eee.evaluator_relationship=third_party
-```
-
-| Option | Env var | Description |
-|---|---|---|
-| `--log-extra NAME` | `INSPECT_EVAL_LOG_EXTRA` | Log extra to write. Repeatable. |
-| `-L NAME.ARG=VALUE` | `INSPECT_EVAL_LOG_EXTRA_ARGS` | Argument for a log extra. Repeatable. Namespaced by extra name so several extras can be configured at once. |
-| `--log-extra-config FILE` | `INSPECT_EVAL_LOG_EXTRA_CONFIG` | YAML or JSON file of arguments, keyed by extra name. |
-
-`-L` follows the existing `-M` / `-S` / `-T` pattern. Env vars let a team set
-provenance once (e.g. in `.env`) rather than on every command.
-
-## Output files
-
-Extras are written next to the primary log, named from the log's file stem:
-
-```
-logs/
-  2026-11-30T10-00-00+00-00_gpqa_AbC123.eval
-  2026-11-30T10-00-00+00-00_gpqa_AbC123.eee.json
-  2026-11-30T10-00-00+00-00_gpqa_AbC123.eee_samples.jsonl
-```
-
-An extra that writes many files (ATIF) uses one directory per log,
-`<log stem>.<extra name>/`.
-
-Inspect excludes extras' files from log listings (`list_eval_logs()`, the
-viewer, `inspect log list`). Without that, `*.eee.json` matches the `.json`
-log filename rule in `is_log_file()`. `.jsonl` files and files inside a
-`<log stem>.<extra name>/` directory don't match it. See open questions for the
-compatibility concern with older Inspect versions.
-
-## When extras are written
-
-- Per task, after the primary log is finalized (including on error or
-  cancellation, if a log was written).
-- Extras receive the log header and a lazy sample iterator, so the same extra
-  works in `eval()`, `eval_set()` (where the task-end log is header-only) and
-  `inspect log convert`.
-- The configured extras (name and arguments) are stored in the log's
-  `EvalConfig`, so `eval_retry()` and `eval_set()` resume write them again
-  without being told. Passing `log_extras` to `eval_retry()` overrides the
-  stored value.
-- Failure: an extra that fails does not fail the eval. Inspect shows a warning
-  in the task display and logs the error. The extra can be regenerated later
-  with `inspect log convert`.
-
-## Converting existing logs
-
-Any registered extra is a valid `--to` target for `inspect log convert`:
+## Converting logs
 
 ```bash
 inspect log convert logs/ --to eee --output-dir eee-out \
-  -L eee.organization_name="Acme Labs" \
-  -L eee.evaluator_relationship=third_party
+  --eee-organization "Acme Labs" --eee-relationship third_party
+
+inspect log convert logs/ --to atif --output-dir atif-out
 ```
 
-For EEE, `-L eee.layout=datastore` writes the EEE datastore layout
-(`dataset/developer/model/<uuid>.json` plus `<uuid>_samples.jsonl`), ready to
-submit as a PR to the EEE datastore.
-
-`convert_eval_logs()` gains the same targets:
+`convert_eval_logs()` gains the same targets. A string uses default options:
 
 ```python
 def convert_eval_logs(
     path: str,
-    to: Literal["eval", "json"] | str | LogExtra,
+    to: Literal["eval", "json", "eee", "atif"] | EEEOptions | ATIFOptions,
     output_dir: str,
     overwrite: bool = False,
     resolve_attachments: bool | Literal["full", "core"] = False,
@@ -147,40 +69,23 @@ def convert_eval_logs(
 ) -> None: ...
 ```
 
-## The `eee` extra
+Samples are read one at a time from `.eval` logs. A `.json` log is read and
+held whole, so converting a large `.json` log needs memory for all of it.
+
+Only logs with `status == "success"` are converted. The conversion functions
+raise on other logs; a directory conversion skips them with a
+warning naming each file.
+
+Output goes only under `--output-dir`. A file that exists raises unless
+`--overwrite` is given. An output is a snapshot of the log when it was
+converted: after `inspect log exclude`, re-scoring or other edits, convert
+again with `--overwrite`. Each output records the source log's `eval_id`, and
+output paths depend only on the log (below), so converting the same log again
+replaces the same files.
+
+## The `eee` target
 
 Module: `inspect_ai.log.eee`.
-
-### Descriptor
-
-```python
-@log_extra(name="eee")
-def eee(
-    source: EEESource | None = None,
-    instances: bool = True,
-    model_developer: str | None = None,
-    layout: Literal["flat", "datastore"] = "flat",
-) -> LogExtra:
-    """Every Eval Ever records for each task.
-
-    Args:
-        source: Provenance of the evaluation. If None, read from the eval
-            metadata key `eee_source`; raises if neither is present.
-        instances: Write instance-level records (one JSONL row per sample,
-            epoch and scorer result) in addition to the aggregate record.
-        model_developer: Developer of the evaluated model (e.g. "anthropic").
-            By default derived from the model name; required when the provider
-            prefix is not the developer (e.g. `openrouter/...`, `bedrock/...`)
-            and Inspect cannot resolve it.
-        layout: "flat" names files from the log stem; "datastore" uses the EEE
-            datastore layout. Runtime writes use "flat".
-    """
-```
-
-### Provenance
-
-EEE requires two facts that are not in an Inspect log: who ran the evaluation,
-and their relationship to the model developer.
 
 ```python
 EEEEvaluatorRelationship = Literal[
@@ -195,39 +100,34 @@ class EEESource(BaseModel):
     evaluator_relationship: EEEEvaluatorRelationship
     organization_url: str | None = None
     organization_logo_url: str | None = None
-```
 
-Resolution order: the `source` argument, then the eval metadata key
-`eee_source`. If neither is set, the extra fails with an error naming both.
-There is no default: EEE's current converter falls back to `"unknown"` /
-`"third_party"`, which records a relationship nobody stated.
 
-### Conversion functions
+class EEEOptions(BaseModel):
+    source: EEESource | None = None
+    """Provenance. If None, read from the eval metadata key `eee_source`;
+    conversion raises if neither is present."""
 
-For users who want the records without writing files, or who post-process them:
+    instances: bool = True
+    """Write instance-level rows (`<uuid>_samples.jsonl`)."""
 
-```python
+    model_developer: str | None = None
+    """Developer of the evaluated model (e.g. "anthropic"). By default
+    derived from the model name; required when the provider prefix is not the
+    developer (e.g. `openrouter/...`, `bedrock/...`)."""
+
+    lower_is_better: Sequence[str] = ()
+    """Metric names (`<scorer>/<metric>`) where lower is better."""
+
+
 class EEELog(NamedTuple):
     schema_version: str
-    """EEE schema version this output conforms to."""
-
-    aggregate: EEEEvaluationLog
-    """Aggregate record (eval.schema.json). `detailed_evaluation_results` is
-    unset, because it holds the path and checksum of the instance file;
-    `write_eee()` fills it."""
-
-    instances: list[EEEInstanceLevelLog] | None
-    """Instance-level records (instance_level_eval.schema.json). None if
-    `instances=False` or the log was read without samples."""
+    aggregate: dict[str, Any]
+    """Aggregate record (eval.schema.json), without
+    `detailed_evaluation_results`, which `write_eee()` fills."""
+    instances: list[dict[str, Any]] | None
 
 
-def eval_log_to_eee(
-    log: EvalLog,
-    source: EEESource | None = None,
-    *,
-    instances: bool = True,
-    model_developer: str | None = None,
-) -> EEELog:
+def eval_log_to_eee(log: EvalLog, options: EEEOptions | None = None) -> EEELog:
     """Convert an Inspect log to Every Eval Ever records in memory."""
 
 
@@ -239,159 +139,70 @@ class EEEFiles(NamedTuple):
 def write_eee(
     log: EvalLog | str,
     output_dir: str,
-    source: EEESource | None = None,
-    *,
-    instances: bool = True,
-    model_developer: str | None = None,
-    layout: Literal["flat", "datastore"] = "flat",
+    options: EEEOptions | None = None,
     overwrite: bool = False,
 ) -> EEEFiles:
-    """Write Every Eval Ever files for a log.
-
-    When `log` is a path, samples are streamed from the file rather than loaded
-    at once.
-    """
+    """Write Every Eval Ever files for a log, in the EEE datastore layout."""
 ```
 
-The `eee` extra is a thin wrapper over the same code:
+### Provenance
 
-```python
-@log_extra(name="eee")
-def eee(source: EEESource | None = None, instances: bool = True, ...) -> LogExtra:
-    async def write(ctx: LogExtraContext) -> None:
-        resolved = resolve_source(source, ctx.header)  # raises if missing
-        if instances:
-            async with ctx.open("_samples.jsonl") as f:  # hashes as it writes
-                async for sample in ctx.samples():
-                    ...
-        async with ctx.open(".json") as f:
-            ...  # aggregate from ctx.header, with samples checksum and row count
+EEE requires two facts that are not in an Inspect log: who ran the evaluation,
+and their relationship to the model developer. They come from
+`EEEOptions.source`, then the eval metadata key `eee_source`. If neither is
+set, conversion fails with an error naming both. There is no default: EEE's
+current converter falls back to `"unknown"` / `"third_party"`, which records a
+relationship nobody stated.
 
-    return write
+### Layout
+
+`write_eee()` writes the EEE datastore layout under `output_dir`:
+
+```
+eee-out/
+  data/<task>/<developer>/<model>/<uuid>.json
+  data/<task>/<developer>/<model>/<uuid>_samples.jsonl
 ```
 
-`EEEEvaluationLog` and `EEEInstanceLevelLog` are pydantic models generated from
-EEE's JSON schema and vendored in Inspect at a pinned schema version. CI
-validates Inspect's output against the vendored JSON schema.
+This is the only layout that gives a schema-valid aggregate with instance
+rows: EEE requires `detailed_evaluation_results.file_path` to match
+`data/<a>/<b>/<c>/<uuid4>_samples.jsonl`. `<uuid>` is a UUID4-shaped value
+derived from the log's `eval_id`, so reconversion gives the same path.
+`output_dir` is the root of a datastore checkout, ready to submit as a PR.
 
-## Writing a log extra
+The samples file is written first, then the aggregate with its path, sha256
+checksum and row count. An output with a samples file and no aggregate is an
+incomplete conversion.
 
-Log extras follow the same factory pattern as scorers and solvers: a decorated
-factory takes the user's arguments and returns an async function that does the
-work. Third-party packages register extras like other Inspect extensions, so
-`"mypackage/atif"` resolves through the package's entry point.
+A layout named from the log stem, as run-time extras would need beside a log,
+cannot set `detailed_evaluation_results`. Its aggregate would omit the link,
+checksum and row count to stay valid (see Later).
 
-```python
-from inspect_ai.log import LogExtra, LogExtraContext, log_extra
+### Field mapping
 
+| EEE | From Inspect |
+|---|---|
+| `evaluation_id` | `<task>/<model>/<eval created>`, EEE's convention |
+| `source_metadata` | `EEESource`; `source_type: "evaluation_run"` |
+| `eval_library` | `inspect_ai` and its version from the log; `eval_id` in `additional_details` |
+| `model_info` | Model name and `model_developer` |
+| `evaluation_results[]` | One per scorer and metric in `results.scores`, id `<scorer>/<metric>`. `stderr` and `bootstrap_stderr` go in `uncertainty.standard_error`, and `std` in `uncertainty.standard_deviation`, of the scorer's other metrics, not their own entries |
+| `metric_config.lower_is_better` | `true` only for metrics named in `EEEOptions.lower_is_better`. Inspect metrics have no direction; the built-in point metrics (`accuracy`, `mean`) are higher-is-better |
+| Instance row | One per sample and scorer. EEE 0.3.0 has no epoch field, so the row holds the reduced score from `log.reductions`, which is what the aggregate metrics were computed from. Per-epoch values go in `metadata["epoch_scores"]` |
+| `evaluation.score` | `value_to_float()` of the score value (`C`/`I`/`P`/`N`, bool, number, numeric string). A dict value gives one row per key, named `<scorer>/<key>` |
+| `evaluation.is_correct` | `true` only when the value is `C`, `True` or exactly 1 from a scorer whose values are all 0 or 1. Continuous scores are always `false` |
+| `evaluation_result_id` | The scorer's first metric |
+| `interaction_type`, `input`, `output`, `messages` | From the first epoch's sample. `agentic` when the sample has tool calls, `multi_turn` with more than one assistant message, else `single_turn` |
+| `error` | The sample's error message |
 
-@log_extra
-def summary(include_scores: bool = True) -> LogExtra:
-    async def write(ctx: LogExtraContext) -> None:
-        async with ctx.open(".md") as f:
-            await f.write(f"# {ctx.header.eval.task}\n\n")
-            async for sample in ctx.samples():
-                await f.write(f"- {sample.id}: {sample.output.completion[:80]}\n")
+Lost or omitted:
 
-    return write
-```
-
-This writes `<log stem>.summary.md` next to the log.
-
-### Types
-
-```python
-LogExtra = Callable[[LogExtraContext], Awaitable[None]]
-"""Writes one extra's files for one task's log."""
-
-
-class LogExtraContext(ABC):
-    """Everything a log extra needs to generate its files for one log."""
-
-    header: EvalLog
-    """Log header. Samples are not loaded (`header.samples` is None); use
-    `samples()`."""
-
-    location: str
-    """Location of the primary log file."""
-
-    @abstractmethod
-    def samples(self) -> AsyncIterator[EvalSample]:
-        """All samples (every epoch), in log order (sample id, then epoch).
-
-        Lazy: nothing is read until iteration starts, and samples are loaded
-        one at a time. Served from memory when the run still holds them,
-        otherwise streamed from `location`. Each call starts a new iteration
-        and reads the samples again.
-        """
-
-    @abstractmethod
-    async def sample_summaries(self) -> list[EvalSampleSummary]:
-        """Sample summaries, without reading full samples."""
-
-    @abstractmethod
-    def path(self, suffix: str) -> str:
-        """Output path for `suffix`: `<dir>/<log stem>.<extra name><suffix>`.
-
-        `<dir>` is the primary log's directory at runtime, or `--output-dir`
-        for `inspect log convert`. e.g. suffix ".json" ->
-        "logs/2026-..._gpqa_AbC123.eee.json". A suffix may contain "/" to
-        write into a per-log directory: "/1_epoch_1.json" ->
-        "logs/2026-..._gpqa_AbC123.atif/1_epoch_1.json".
-        """
-
-    @overload
-    def open(
-        self, suffix: str, binary: Literal[False] = False
-    ) -> AsyncContextManager[AsyncTextWriter]: ...
-    @overload
-    def open(
-        self, suffix: str, binary: Literal[True]
-    ) -> AsyncContextManager[AsyncBinaryWriter]: ...
-    @abstractmethod
-    def open(self, suffix: str, binary: bool = False) -> AsyncContextManager[Any]:
-        """Open `path(suffix)` for writing (binary for images and audio).
-
-        Supports local paths, file:// URIs and s3://. Raises if the file exists
-        and overwriting is off (e.g. `inspect log convert` without
-        `--overwrite`).
-        """
-
-
-@overload
-def log_extra(func: Callable[P, LogExtra]) -> Callable[P, LogExtra]: ...
-@overload
-def log_extra(
-    *, name: str | None = None
-) -> Callable[[Callable[P, LogExtra]], Callable[P, LogExtra]]: ...
-def log_extra(...):
-    """Register a log extra factory.
-
-    The registered name defaults to the function name. Factory arguments are
-    recorded in the registry, which is how `log_extras` is stored in the log
-    for retry and resume.
-    """
-```
-
-### Design notes
-
-- **One context argument.** Fields can be added to `LogExtraContext` later
-  (e.g. a `warn()` that reaches the task display) without breaking existing
-  extras. Hooks follow the same pattern with one data object per event.
-- **Lazy samples.** An extra that only needs the header reads no sample data.
-  Extras get one code path whether samples are in memory (`eval()`) or on disk
-  (`eval_set()`, `inspect log convert`), and large logs don't have to fit in
-  memory.
-- **Inspect owns output paths.** Extras write only through `path()` / `open()`,
-  so every file follows the `<log stem>.<extra name>...` convention that log
-  listings rely on, and remote storage and overwrite policy are handled in one
-  place.
-- **Registration is required.** A plain undecorated function can't be passed
-  to `log_extras`, because Inspect could not record it in the log for retry.
-- **Why `open()` rather than returning content.** An extra that returned
-  `{suffix: content}` couldn't express ordering between its files. EEE needs
-  it: the aggregate record includes the checksum and row count of the samples
-  file, so the samples file must be fully written first.
+- Score values that are lists or non-numeric strings, and errored samples with
+  no score: no row. The count goes in
+  `detailed_evaluation_results.additional_details["skipped_rows"]`.
+- Transcripts of epochs after the first.
+- Score explanations and metadata, events, store, and sample metadata that is
+  not a flat JSON object.
 
 ## The `atif` extra
 
@@ -532,62 +343,150 @@ Rules:
    `metrics.extra["reasoning_tokens"]`; `completion_tokens` already includes
    them.
 
-## Public API summary
+## Schema versions
+
+The EEE and ATIF schema models are vendored in Inspect and private: they are
+not exported from `inspect_ai.log.eee` or `inspect_ai.log.atif`, and the
+conversion functions return JSON-ready dicts. Upstream versions change in ways
+Inspect doesn't control (ATIF 1.7 broke 1.6 by making `trajectory_id`, not
+`session_id`, the subagent reference key; EEE 0.3.0's `is_correct` rule is
+marked interim in EEE's own converter), and private models keep those changes
+out of Inspect's API. Callers who want typed records validate the output with
+the upstream packages.
+
+- EEE: Inspect writes one pinned schema version (0.3.0 today), set in
+  `schema_version`. CI validates output against the vendored JSON schema.
+  Moving to a new EEE release is an Inspect change that updates the vendored
+  schema and the mapping. EEE 0.4.0, if released as proposed in #374, removes
+  `messages` from instance rows and adds a `<uuid>_traces.jsonl` of ATIF
+  trajectories; `write_eee()` would then write traces using the ATIF mapping
+  above.
+- ATIF: Inspect writes one pinned version (`ATIF-v1.8` today), vendored from
+  Harbor's pydantic models (`src/harbor/models/trajectories/`). Moving to a
+  new version is an Inspect change made after reading the RFC changelog for
+  breaking changes.
+
+## Public API
 
 | Name | Module |
 |---|---|
-| `log_extras` argument | `eval`, `eval_async`, `eval_set`, `eval_retry`, `eval_retry_async` |
-| `--log-extra`, `-L`, `--log-extra-config` | `inspect eval`, `inspect eval-set`, `inspect eval-retry` |
-| `inspect log convert --to <extra>` | CLI |
-| `LogExtra`, `LogExtraContext`, `log_extra` | `inspect_ai.log` |
-| `eee`, `EEESource`, `EEELog`, `EEEFiles`, `eval_log_to_eee`, `write_eee`, `EEEEvaluationLog`, `EEEInstanceLevelLog` | `inspect_ai.log.eee` |
-| `atif`, `ATIFTrajectory`, `sample_to_atif`, `write_atif` | `inspect_ai.log.atif` |
+| `inspect log convert --to eee\|atif`, `--eee-organization`, `--eee-relationship`, `--eee-model-developer` | CLI |
+| `convert_eval_logs(to=...)` | `inspect_ai.log` |
+| `EEESource`, `EEEOptions`, `EEELog`, `EEEFiles`, `eval_log_to_eee`, `write_eee` | `inspect_ai.log.eee` |
+| `ATIFOptions`, `sample_to_atif`, `write_atif` | `inspect_ai.log.atif` |
 
 ## Build order
 
-1. EEE conversion (`eval_log_to_eee`, `write_eee`) with schema validation in
-   CI. No runtime changes.
-2. `LogExtraContext`, `@log_extra`, the registry, and
-   `inspect log convert --to <extra>`.
-3. `log_extras` on `eval()` / `eval_set()` / `eval_retry()`, CLI flags, storage
-   in `EvalConfig`, listing exclusion.
-4. The `atif` extra, once EvalEval confirms ATIF for trajectories.
+1. EEE conversion (`eval_log_to_eee`, `write_eee`) and `--to eee`, with schema
+   validation in CI.
+2. ATIF conversion (`sample_to_atif`, `write_atif`) and `--to atif`.
+3. Later, if wanted after 1 and 2 are in use: run-time extras and the
+   registry, once the open questions below are settled.
+
+## Later: run-time extras and the registry
+
+Not part of the first step. This keeps the earlier design so it can be
+evaluated; the open questions after it must be settled before it is built.
+
+### Shape
+
+`log_extras` on `eval()`, `eval_async()`, `eval_set()`, `eval_retry()` and
+`eval_retry_async()` writes extras per task after the primary log is finalized:
+
+```python
+eval("gpqa.py", log_extras=eee(source=EEESource(...)))
+eval("swe.py", log_extras=["eee", "atif", "mypackage/summary"])
+
+log_extras: str | LogExtra | Sequence[str | LogExtra] | None = None
+```
+
+CLI: `--log-extra NAME` (`INSPECT_EVAL_LOG_EXTRA`), `-L NAME.ARG=VALUE`
+(`INSPECT_EVAL_LOG_EXTRA_ARGS`) and `--log-extra-config FILE`
+(`INSPECT_EVAL_LOG_EXTRA_CONFIG`) on `inspect eval`, `eval-set` and
+`eval-retry`. The configured extras are stored in `EvalConfig` so retry and
+resume write them again. A failing extra warns and does not fail the eval.
+
+Extras are written beside the log as `<log stem>.<extra name><suffix>`, or in
+a `<log stem>.<extra name>/` directory. An extra is a registered factory that
+returns an async function of a `LogExtraContext`:
+
+```python
+LogExtra = Callable[[LogExtraContext], Awaitable[None]]
+
+
+@log_extra
+def summary(include_scores: bool = True) -> LogExtra:
+    async def write(ctx: LogExtraContext) -> None:
+        async with ctx.open(".md") as f:
+            await f.write(f"# {ctx.header.eval.task}\n\n")
+            async for sample in ctx.samples():
+                await f.write(f"- {sample.id}: {sample.output.completion[:80]}\n")
+
+    return write
+```
+
+`LogExtraContext` has `header` (no samples), `location`, a lazy `samples()`
+iterator, `sample_summaries()`, `path(suffix)` and `open(suffix, binary)`.
+Extras write only through `path()` / `open()`, so Inspect controls names,
+remote storage and overwrite policy. `open()` rather than returning content
+lets an extra order its writes (EEE writes samples before the aggregate that
+holds their checksum). Third-party extras register through entry points like
+other Inspect extensions.
+
+### Open questions
+
+1. **EEE layout beside a log.** The datastore layout cannot be written
+   through `path()`, which always returns `<dir>/<log stem>.<name><suffix>`,
+   and a stem-named aggregate cannot carry `detailed_evaluation_results`.
+   Decide whether run-time EEE omits the link or `path()` allows another
+   layout.
+2. **Listing exclusion.** `*.eee.json` matches the `.json` rule in
+   `is_log_file()`. Exclusion must cover `list_eval_logs()`, the view server,
+   the shard walk and the `logs.json` manifest without loading every extra's
+   entry point. Older Inspect versions and tools that copied `is_log_file()`
+   would still list these files; prefix naming (`eee_<stem>.json`) avoids the
+   rule.
+3. **Sharding.** In `<name>.shards/<k>/`, a `<stem>.eee.json` is listed as a
+   stray JSON log (`src/inspect_ai/log/_shards/_walk.py`), and
+   `inspect log merge-shards` then raises `ShardSetError`. Decide whether
+   extras are written per shard, after the merge, or not for sharded runs.
+4. **Resume and retry cleanup.** `eval_set()` resume skips a finished task,
+   so a crash between log and extra leaves the extra missing. Retry cleanup
+   deletes older logs but not their extras. Decide how an extra is repaired
+   and deleted.
+5. **Staleness.** `inspect log exclude`, re-scoring and other log edits leave
+   extras written beside the log out of date. Decide whether edits rewrite,
+   delete or mark them.
+6. **Persisted arguments.** Registry params store a pydantic argument as a
+   dict (`src/inspect_ai/_util/registry.py`), so `eee(source=EEESource(...))`
+   does not come back as an `EEESource` on retry. Extra arguments must be
+   JSON-only, or retry must rebuild them. Storing `log_extras` in
+   `EvalConfig` is a log schema change, including ts-mono's generated types.
+7. **CLI.** Click splits a `multiple=True` env var on whitespace, so
+   `INSPECT_EVAL_LOG_EXTRA_ARGS='eee.organization_name="Acme Labs"'` gives two
+   arguments. Decide whether `-L` and its env var are worth adding, or
+   provenance comes only from a config file and eval metadata.
+8. **Hooks.** Task-end hooks already run at the same point and log failures
+   as warnings. Say why extras need their own mechanism rather than a hook.
+9. **Failures.** Multi-file writes are not atomic; specify behavior on
+   cancellation, a failing writer, `log_samples=False`, and whether a failure
+   is recorded in the log (a public log schema change).
 
 ## Open questions
-
-### Inspect
-
-1. **Older readers.** Older Inspect versions (and tools that copied
-   `is_log_file()`) would list `*.eee.json` as logs. Check whether they skip an
-   unreadable `.json` file or error. If they error, consider prefix naming
-   (`eee_<stem>.json`), which no Inspect version matches.
-2. **Listing exclusion.** `LogExtraContext.path()` guarantees the
-   `<log stem>.<extra name>...` naming, but listings still need to recognize
-   those files without loading every extra's entry point (e.g. treat a `.json`
-   file as an extra when its name is a sibling log's stem plus `.<name>`).
-3. **Streaming `.json` logs.** `.eval` files support per-sample reads. Check
-   whether `.json` logs can stream samples; if not, `samples()` on a `.json`
-   log costs a full read when iteration starts.
-4. **Recording failures.** Whether a failed extra is recorded in the log
-   (a public log schema change) or only reported as a warning.
-5. **CLI config.** Whether `-L` is worth adding, or provenance comes only from
-   eval metadata and env vars.
 
 ### EvalEval (EEE)
 
 1. **Converter ownership.** Does EEE move its converter into Inspect and
    deprecate its copy, or keep it for logs from older Inspect versions?
-2. **Schema versioning.** How often EEE's schema changes and whether it is
-   backward compatible. Decides whether Inspect pins one version or supports
-   several.
-3. **Evaluation identity.** EEE's `evaluation_id` is `dataset/model/timestamp`.
+2. **Evaluation identity.** EEE's `evaluation_id` is `dataset/model/timestamp`.
    Should it include the Inspect `eval_id` so retries and eval sets join
    cleanly?
-4. **Instance content.** Do instance rows carry full message lists, or only
-   input, output and score, leaving full trajectories to ATIF?
-5. **Linking rows to trajectories.** EEE's instance schema has no field that
-   references an ATIF file.
-6. **Publishing.** A later `inspect log publish eee` that opens the datastore
+3. **0.4.0.** Whether #374 lands as proposed, which decides whether ATIF ships
+   inside EEE output, beside it, or both.
+4. **Metric direction and `is_correct`.** Whether EEE settles its interim
+   `is_correct` rule and accepts a missing direction, which would replace the
+   `lower_is_better` option.
+5. **Publishing.** A later `inspect log publish eee` that opens the datastore
    PR on HuggingFace. Explicit and opt-in only; out of scope here.
 
 ### Harbor (ATIF)
