@@ -553,3 +553,190 @@ async def test_user_and_tool_result_multiple_internal_blocks(tool_result: bool) 
         ContentText(text="first", internal={"a": 1}),
         ContentText(text="second", internal={"b": 2}),
     ]
+
+
+# --- refusal stop_details propagation ----------------------------------------
+
+
+async def _run_anthropic_request_impl(
+    monkeypatch: pytest.MonkeyPatch,
+    output: Any,
+    *,
+    beta: bool = False,
+) -> Any:
+    import inspect_ai.agent._bridge.anthropic_api_impl as impl
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge.types import AgentBridge
+
+    async def fake_generate(
+        bridge: Any, model: Any, messages: Any, *args: Any, **kwargs: Any
+    ) -> tuple[Any, None]:
+        return output, None
+
+    monkeypatch.setattr(impl, "bridge_generate", fake_generate)
+    bridge = AgentBridge(state=AgentState(messages=[]), allow_client_model_names=True)
+    return await impl.inspect_anthropic_api_request_impl(
+        {
+            "model": "mockllm/model",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+        headers=None,
+        web_search=None,
+        code_execution=None,
+        bridge=bridge,
+        beta=beta,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("beta", [False, True], ids=["messages", "beta_messages"])
+@pytest.mark.parametrize(
+    "explanation",
+    [None, "Cannot assist with this request."],
+    ids=["category_only", "category_and_explanation"],
+)
+async def test_request_impl_refusal_preserves_stop_details(
+    monkeypatch: pytest.MonkeyPatch,
+    beta: bool,
+    explanation: str | None,
+) -> None:
+    from anthropic.types import RefusalStopDetails
+    from anthropic.types.beta import BetaRefusalStopDetails
+
+    from inspect_ai.model import ModelOutput, StopDetails
+
+    output = ModelOutput.from_content(
+        "claude-opus-5",
+        "",
+        stop_reason="content_filter",
+        stop_details=StopDetails(
+            type="refusal", category="cyber", explanation=explanation
+        ),
+    )
+
+    message = await _run_anthropic_request_impl(monkeypatch, output, beta=beta)
+
+    assert message.stop_reason == "refusal"
+    assert message.stop_details is not None
+    expected_cls = BetaRefusalStopDetails if beta else RefusalStopDetails
+    assert isinstance(message.stop_details, expected_cls)
+    assert message.stop_details.type == "refusal"
+    assert message.stop_details.category == "cyber"
+    assert message.stop_details.explanation == explanation
+
+    dumped = message.model_dump(mode="json", warnings=False)
+    assert dumped["stop_details"]["type"] == "refusal"
+    assert dumped["stop_details"]["category"] == "cyber"
+    assert dumped["stop_details"]["explanation"] == explanation
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("beta", [False, True], ids=["messages", "beta_messages"])
+async def test_request_impl_stop_details_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+    beta: bool,
+) -> None:
+    from inspect_ai.model import ModelOutput, StopCategory, StopDetails
+
+    # Normal stop leaves stop_details None.
+    normal = await _run_anthropic_request_impl(
+        monkeypatch,
+        ModelOutput.from_content("claude-opus-5", "ok", stop_reason="stop"),
+        beta=beta,
+    )
+    assert normal.stop_reason == "end_turn"
+    assert normal.stop_details is None
+
+    # Refusal without stop_details stays None rather than fabricating empty details.
+    bare_refusal = await _run_anthropic_request_impl(
+        monkeypatch,
+        ModelOutput.from_content("claude-opus-5", "", stop_reason="content_filter"),
+        beta=beta,
+    )
+    assert bare_refusal.stop_reason == "refusal"
+    assert bare_refusal.stop_details is None
+
+    # Empty StopDetails() with no type/category/explanation stays None.
+    empty_details = await _run_anthropic_request_impl(
+        monkeypatch,
+        ModelOutput.from_content(
+            "claude-opus-5",
+            "",
+            stop_reason="content_filter",
+            stop_details=StopDetails(),
+        ),
+        beta=beta,
+    )
+    assert empty_details.stop_details is None
+
+    # Non-refusal stop_reason does not emit RefusalStopDetails.
+    non_refusal = await _run_anthropic_request_impl(
+        monkeypatch,
+        ModelOutput.from_content(
+            "claude-opus-5",
+            "I cannot help.",
+            stop_reason="stop",
+            stop_details=StopDetails(type="refusal", explanation="I cannot help."),
+        ),
+        beta=beta,
+    )
+    assert non_refusal.stop_reason == "end_turn"
+    assert non_refusal.stop_details is None
+
+    # Falls back to categories[0] when scalar category is unset.
+    from_list = await _run_anthropic_request_impl(
+        monkeypatch,
+        ModelOutput.from_content(
+            "claude-opus-5",
+            "",
+            stop_reason="content_filter",
+            stop_details=StopDetails(categories=[StopCategory(category="bio")]),
+        ),
+        beta=beta,
+    )
+    assert from_list.stop_details is not None
+    assert from_list.stop_details.type == "refusal"
+    assert from_list.stop_details.category == "bio"
+
+    # Anthropic clients can strictly validate refusals from other providers.
+    cross_provider = await _run_anthropic_request_impl(
+        monkeypatch,
+        ModelOutput.from_content(
+            "gemini-2.5-pro",
+            "",
+            stop_reason="content_filter",
+            stop_details=StopDetails(
+                type="SAFETY",
+                category="HARM_CATEGORY_DANGEROUS_CONTENT",
+                explanation="Content filtered: HARM_CATEGORY_DANGEROUS_CONTENT (HIGH)",
+            ),
+        ),
+        beta=beta,
+    )
+    validated = type(cross_provider).model_validate_json(
+        cross_provider.model_dump_json(warnings=False), strict=True
+    )
+    assert validated.stop_details is not None
+    assert validated.stop_details.type == "refusal"
+    assert validated.stop_details.category is None
+    assert (
+        validated.stop_details.explanation
+        == "Content filtered: HARM_CATEGORY_DANGEROUS_CONTENT (HIGH)"
+    )
+
+    # Explanation-only refusal preserves explanation with category=None.
+    explanation_only = await _run_anthropic_request_impl(
+        monkeypatch,
+        ModelOutput.from_content(
+            "claude-opus-5",
+            "",
+            stop_reason="content_filter",
+            stop_details=StopDetails(type="refusal", explanation="Policy refusal."),
+        ),
+        beta=beta,
+    )
+    assert explanation_only.stop_details is not None
+    assert explanation_only.stop_details.type == "refusal"
+    assert explanation_only.stop_details.category is None
+    assert explanation_only.stop_details.explanation == "Policy refusal."
