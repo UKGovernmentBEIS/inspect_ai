@@ -2041,6 +2041,30 @@ async def test_openai_gpt_6_2_sol_reasoning_removed_warns() -> None:
     await _gpt_6_2_reasoning_removed_warns("gpt-6.2-sol")
 
 
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.3-astra")
+async def test_openai_gpt_6_3_astra_generate() -> None:
+    await _gpt_6_generate("gpt-6.3-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.3-astra")
+async def test_openai_gpt_6_3_astra_low_effort_with_temperature() -> None:
+    await _gpt_6_low_effort_with_temperature("gpt-6.3-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.3-astra")
+async def test_openai_gpt_6_3_astra_max_reasoning_effort() -> None:
+    await _gpt_6_max_effort("gpt-6.3-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.3-astra")
+async def test_openai_gpt_6_3_astra_reasoning_removed_warns() -> None:
+    await _gpt_6_2_reasoning_removed_warns("gpt-6.3-astra")
+
+
 async def _gpt_6_2_reasoning_removed_warns(model_name: str) -> None:
     """Editing a message before replayed reasoning makes the API remove it, and we warn.
 

@@ -142,6 +142,18 @@ class TestGetModelInfo:
         assert info.knowledge_cutoff_date == knowledge_cutoff
         assert info.release_date == date(2026, 11, 17)
 
+    def test_gpt_6_3_astra_model_info(self):
+        info = get_model_info("openai/gpt-6.3-astra")
+        assert info is not None
+        assert info.model == "GPT-6.3 Astra"
+        assert info.context_length == 1050000
+        assert info.output_tokens == 128000
+        assert info.input_tokens == 922000
+        assert info.reasoning is True
+        assert info.reasoning_effort_default == "medium"
+        assert info.knowledge_cutoff_date == date(2026, 5, 18)
+        assert info.release_date == date(2026, 12, 11)
+
     def test_known_kimi_model(self):
         """Test lookup of a known Moonshot AI Kimi model."""
         info = get_model_info("moonshotai/kimi-k3")

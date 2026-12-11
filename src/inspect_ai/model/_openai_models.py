@@ -11,6 +11,9 @@ from typing import Literal
 # (a future `gpt-10` would need this widened)
 _GPT_VERSION_RE = re.compile(r"gpt-(\d)(?!\d)(?:\.(\d+))?")
 
+# every GPT-6.x Astra so far (6, 6.2, 6.3) always reasons
+_GPT_6_ASTRA_RE = re.compile(r"gpt-6(?:\.\d+)?-astra")
+
 
 def openai_gpt_version(model_name: str) -> tuple[int, int] | None:
     """(major, minor) of the `gpt-N[.M]` token in a model name, or None.
@@ -47,8 +50,8 @@ def always_reasons_model(model_name: str) -> bool:
 
     The API rejects `none` and, since reasoning is always on, rejects sampling
     params (`temperature`, `top_p`, logprobs) outright: o-series, gpt-5.0,
-    GPT-6 Astra, GPT-6.1 Sol, GPT-6.2 Astra, and GPT-6.2 Sol. GPT-6 Sol, GPT-6
-    Luna, and GPT-6.1 Terra accept `none` like gpt-5.1+ (see
+    GPT-6.x Astra, GPT-6.1 Sol, and GPT-6.2 Sol. GPT-6 Sol, GPT-6 Luna, and
+    GPT-6.1 Terra accept `none` like gpt-5.1+ (see
     https://developers.openai.com/api/docs/guides/latest-model). The GPT-6
     checks are substring matches so hosting prefixes and Azure deployment names
     resolve. Codenames don't match, so they keep the gpt-5.x sampling-param
@@ -58,9 +61,8 @@ def always_reasons_model(model_name: str) -> bool:
     return (
         is_o_series_model(model_name)
         or (is_gpt_5_model(model_name) and not is_gpt_5_plus_model(model_name))
-        or "gpt-6-astra" in name
+        or _GPT_6_ASTRA_RE.search(name) is not None
         or "gpt-6.1-sol" in name
-        or "gpt-6.2-astra" in name
         or "gpt-6.2-sol" in name
     )
 

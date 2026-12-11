@@ -714,6 +714,7 @@ def _responses_params_for(model_name, config):
         ("gpt-6.1-terra", "max"),
         ("gpt-6.2-astra", "max"),
         ("gpt-6.2-sol", "max"),
+        ("gpt-6.3-astra", "max"),
     ],
 )
 def test_openai_responses_max_effort_by_model(model_name, expected):
@@ -897,6 +898,7 @@ def test_openai_responses_explicit_none_effort_keeps_sampling_params():
         ("gpt-6.1-terra", True, True),
         ("gpt-6.2-astra", True, True),
         ("gpt-6.2-sol", True, True),
+        ("gpt-6.3-astra", True, True),
         ("gpt-5.6-chat", False, False),  # -chat variants don't reason
         ("gpt-4o", False, False),
         ("o3", False, False),
@@ -1208,6 +1210,7 @@ def _assert_sampling_params_sent(params):
         "gpt-6.1-terra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
+        "gpt-6.3-astra",
         "gpt-6",
     ],
 )
@@ -1285,6 +1288,9 @@ def test_openai_responses_always_reasoning_models_drop_sampling_params(
         "gpt-6.2-sol",
         "openai.gpt-6.2-sol",
         "my-gpt-6.2-sol-deployment",
+        "gpt-6.3-astra",
+        "openai.gpt-6.3-astra",
+        "my-gpt-6.3-astra-deployment",
     ],
 )
 @pytest.mark.parametrize("effort", [None, "none", "low", "max"])
@@ -1311,6 +1317,7 @@ def test_openai_responses_always_reasoning_gpt_6_drops_sampling_params_regardles
         "gpt-6.1-terra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
+        "gpt-6.3-astra",
     ],
 )
 def test_openai_compatible_model_info_gpt_6_is_gpt_5_plus(model_name):
@@ -1344,6 +1351,9 @@ def test_openai_compatible_model_info_gpt_6_is_gpt_5_plus(model_name):
         ("gpt-6.2-sol", True),
         ("openai.gpt-6.2-sol", True),
         ("my-gpt-6.2-sol-deployment", True),
+        ("gpt-6.3-astra", True),
+        ("openai.gpt-6.3-astra", True),  # bedrock api_model_name prefix
+        ("my-gpt-6.3-astra-deployment", True),  # azure deployment name
         ("gpt-6", False),
         ("gpt-5.6-sol", False),
         ("gpt-5.5", False),
