@@ -333,9 +333,10 @@ async def my_agent(state):
             state.messages,
         )
 
-        # scoring-phase resume: agent already finished in
-        # the prior attempt — tracked state is restored
-        # above, return so scoring can re-run.
+        # scoring resume: the agent finished in the prior
+        # attempt, or the restored usage is already over a
+        # limit. Tracked state is restored above; return
+        # so the sample can be scored.
         if cp.attempt == "resume_for_scoring":
             return state
 
