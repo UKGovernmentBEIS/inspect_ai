@@ -1186,7 +1186,12 @@ async def test_live_responses_default_round_trip(
 @skip_if_no_litellm_proxy
 @pytest.mark.parametrize(
     "provider",
-    [pytest.param(p, id=p.name, marks=_live_marks(p)) for p in LIVE_OPENAI[:1]],
+    [
+        pytest.param(p, id=p.name, marks=_live_marks(p))
+        for p in LIVE_OPENAI
+        # generally available, unlike gpt-6-astra, so the key gate is enough
+        if p.name == "gpt-5.5"
+    ],
 )
 async def test_live_responses_default_web_search(
     live_proxy: LiteLLMProxy, provider: LiveProvider

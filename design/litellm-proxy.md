@@ -234,7 +234,7 @@ in the right place, in upstream request N+1:
 
 The tests run offline against fake upstreams and live against real providers:
 Claude Sonnet 4.5, Sonnet 5, Opus 5.5 and Fable 5.1, Gemini 3.1 Pro, 3.5 Flash,
-3 Flash and 2.5 Flash, GPT-6 Astra and GPT-5.5, Bedrock Claude
+3 Flash and 2.5 Flash, GPT-6 Astra, GPT-5.5 and gpt-5-mini, Bedrock Claude
 Sonnet 4.5, Kimi K2.6, Together gpt-oss-120b and DeepSeek V4.1, and Grok 4.7
 (see "Grok"). Bedrock
 Claude Sonnet 5 is untested: the test AWS account has no access to it. They
