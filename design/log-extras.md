@@ -204,53 +204,25 @@ Lost or omitted:
 - Score explanations and metadata, events, store, and sample metadata that is
   not a flat JSON object.
 
-## The `atif` extra
+## The `atif` target
 
-Module: `inspect_ai.log.atif`. Writes one ATIF trajectory per sample and epoch,
-built from the sample's events. `ATIFTrajectory` is vendored from Harbor's
-pydantic models (`src/harbor/models/trajectories/`) and pinned to an ATIF
-version (currently v1.8). Harbor has no Inspect converter today.
-
-### Output files
-
-```
-logs/
-  2026-12-10T10-00-00+00-00_swe_AbC123.eval
-  2026-12-10T10-00-00+00-00_swe_AbC123.atif/
-    django-1234_epoch_1.json
-    django-1234_epoch_2.json
-    images/django-1234_epoch_1_step_7.png
-```
-
-This follows ATIF's convention of a trajectory file with `images/` (and
-`audio/`) beside it. A single `<stem>.atif.jsonl` with one trajectory per line
-was considered; it departs from ATIF's file-per-trajectory convention and would
-have to drop or inline images.
-
-### API
+Module: `inspect_ai.log.atif`.
 
 ```python
-@log_extra(name="atif")
-def atif(
-    images: Literal["files", "omit"] = "files",
-    subagents: Literal["embed", "files"] = "embed",
-    reasoning_blobs: bool = False,
-) -> LogExtra:
-    """ATIF trajectory per sample and epoch, in `<log stem>.atif/`.
+class ATIFOptions(BaseModel):
+    images: Literal["files", "omit"] = "files"
+    """Write images and audio as files beside the trajectories, or omit them."""
 
-    Args:
-        images: Write images and audio as files beside the trajectories, or
-            omit them.
-        subagents: Embed subagent trajectories in `subagent_trajectories`, or
-            write each as its own file referenced by `trajectory_path`.
-        reasoning_blobs: Include reasoning signatures and encrypted reasoning
-            in `step.extra["reasoning"]` (see Reasoning).
-    """
+    subagents: Literal["embed", "files"] = "embed"
+    """Embed subagent trajectories in `subagent_trajectories`, or write each
+    as its own file referenced by `trajectory_path`."""
+
+    reasoning_blobs: bool = False
+    """Add reasoning signatures and encrypted reasoning to
+    `step.extra["reasoning"]` (see Reasoning)."""
 
 
-def sample_to_atif(
-    sample: EvalSample, header: EvalLog | None = None
-) -> ATIFTrajectory:
+def sample_to_atif(sample: EvalSample, header: EvalLog | None = None) -> dict[str, Any]:
     """Convert one sample to an ATIF trajectory in memory.
 
     Media is left as references; `write_atif()` writes the files.
@@ -260,37 +232,66 @@ def sample_to_atif(
 def write_atif(
     log: EvalLog | str,
     output_dir: str,
-    *,
-    images: Literal["files", "omit"] = "files",
-    subagents: Literal["embed", "files"] = "embed",
-    reasoning_blobs: bool = False,
+    options: ATIFOptions | None = None,
     overwrite: bool = False,
 ) -> list[str]:
     """Write ATIF files for a log. Returns the paths written."""
 ```
 
+ATIF is a lossy analysis export: it suits analysis, viewing, SFT and RL
+datasets. It cannot replay a conversation to a provider. The converter puts
+what it can't map into `extra` rather than dropping it, except where listed
+below.
+
+### Output files
+
+```
+atif-out/
+  2026-12-10T10-00-00+00-00_swe_AbC123/
+    <sample uuid>.json
+    images/<sample uuid>_step_7.png
+```
+
+One directory per log, named from the log stem, with one file per sample and
+epoch. Files are named by sample uuid, not sample id: ids can contain `/` or
+other characters unsafe in paths, and a timestamp-shaped id could produce a
+name that matches Inspect's log file rule. The sample id and epoch are in the
+trajectory's root `extra`.
+
+This follows ATIF's convention of a trajectory file with `images/` (and
+`audio/`) beside it. A single JSONL file was considered; it departs from that
+convention and would have to drop or inline images.
+
 ### Mapping from Inspect
 
-Each `ModelEvent` becomes one agent step, which matches ATIF's
-one-LLM-call-per-step convention.
+The mapping is defined over `timeline_build(sample.events)`, not raw
+`ModelEvent`s. The timeline already separates the agent's own model calls from
+scorer calls (model-graded scorers), utility calls (summaries, compaction) and
+replayed branches, none of which are agent steps.
 
 | Inspect | ATIF |
 |---|---|
 | System message, sample input | `source: "system"` / `"user"` steps |
-| `ModelEvent` | `source: "agent"` step: `message`, `reasoning_content`, `tool_calls`, `model_name`, `metrics` |
+| `ModelEvent` in the root agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `tool_calls`, `model_name`, `metrics` |
 | `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `cost_usd`; cache-write tokens in `metrics.extra` |
-| `ModelOutput` logprobs | `metrics.logprobs` |
+| `ModelOutput` logprobs | `metrics.logprobs` (the float per token only) |
 | `ToolEvent` results | `observation.results[]` on the step that issued the calls, matched by `source_call_id` |
 | `ModelEvent.tools` | `agent.tool_definitions` (OpenAI function schema) |
-| Agent spans (`handoff()`, `as_tool()`) | `subagent_trajectories`, linked by `subagent_trajectory_ref` on the tool result |
-| Compaction events | `context_management` system step; retained messages marked `is_copied_context` |
+| Nested agent spans (`handoff()`, `as_tool()`) | `subagent_trajectories`, linked by `subagent_trajectory_ref` on the tool result |
+| Compaction events in the agent span | `context_management` system step; retained messages marked `is_copied_context` |
 | User messages added mid-run | `user` steps, found by diffing successive `ModelEvent` inputs |
-| Scores, sample id, epoch, task | Root `extra` (ATIF has no score field) |
-| Eval id, sample uuid | `session_id`, `trajectory_id` |
+| Scores, sample id, epoch, task, eval id | Root `extra` (ATIF has no score field) |
+| Sample uuid | `session_id` and root `trajectory_id` (one sample and epoch is one agent run) |
+| Span id | `trajectory_id` of a subagent |
 
-Sandbox, scoring, state, store and info events are dropped. A sample without
-events falls back to `sample.messages`, losing per-call metrics and timestamps;
-the trajectory's `notes` field says so.
+Lost:
+
+- Scoring, utility spans and branches (the count of each goes in root
+  `extra`); sandbox, state, store and info events.
+- Logprob tokens and top alternatives: ATIF's `logprobs` is a list of floats.
+- Images other than JPEG, PNG, GIF and WebP, which ATIF does not accept.
+- A sample without events falls back to `sample.messages`, losing per-call
+  metrics and timestamps; the trajectory's `notes` field says so.
 
 ### Provider independence
 
@@ -304,44 +305,40 @@ It is neutral by simplifying, so some Inspect content has no place in it:
 
 | Inspect | ATIF |
 |---|---|
-| Reasoning signatures, redacted or encrypted reasoning | Plain-string `reasoning_content` only (see Reasoning) |
+| Reasoning summaries, signatures, redacted or encrypted reasoning | `step.extra["reasoning"]` (see Reasoning) |
 | Server-side tool use (`ContentToolUse`) | No equivalent; `extra` or a synthetic tool call |
 | Documents and PDFs (`ContentDocument`), video | Not supported |
 | Citations, provider data blocks (`ContentData`) | Not supported |
-
-ATIF suits analysis, viewing, SFT and RL datasets; it cannot replay a
-conversation to a provider exactly. The converter puts what it can't map into
-`extra` rather than dropping it.
 
 ### Reasoning
 
 Inspect keeps each thinking block as an ordered `ContentReasoning` part
 (`reasoning`, `summary`, `signature`, `redacted`). ATIF gives a step one string,
-`reasoning_content`, plus `reasoning_effort`, and has no reasoning content
-part.
+`reasoning_content`, plus `reasoning_effort`, and cannot tell raw reasoning
+from a summary. SFT and RL users need that distinction, so:
 
-| Case | Inspect holds | `reasoning_content` | Lost unless kept in `extra` |
-|---|---|---|---|
-| Readable thinking (Claude, DeepSeek-R1, Qwen, Gemini) | `reasoning` text, often a `signature` | The text | Signature |
-| Summarized (OpenAI o-series, GPT-5) | `redacted=True`, encrypted `reasoning`, readable `summary` | The summary, never the blob | Blob; that it is a summary |
-| Fully redacted (Anthropic `redacted_thinking`) | `redacted=True`, blob, no summary | Unset | That reasoning happened |
-| Several blocks interleaved with tool calls | Ordered blocks | All blocks joined | Boundaries and positions |
-
-Rules:
-
-1. `reasoning_content` holds readable text only: `reasoning` if not redacted,
-   else `summary`, else unset. Blocks are joined with a blank line. Encrypted
-   data never goes here.
+1. `reasoning_content` holds raw readable reasoning only: the `reasoning` text
+   of blocks that are not redacted, joined with a blank line. A summary or
+   encrypted data never goes here.
 2. `step.extra["reasoning"]` is always written, one entry per block:
-   `{"kind": "raw" | "summary" | "redacted", "index": 0, "has_signature": true}`.
-   `index` is the block's position among the message's content parts.
+   `{"kind": "raw" | "summary" | "redacted", "index": 0, "summary": "...",
+   "has_signature": true}`. `index` is the block's position among the
+   message's content parts; `summary` is set when the block has one.
 3. `reasoning_blobs=True` adds `signature` and the encrypted `reasoning` to
-   each entry, for exact provider replay.
+   each entry. This keeps the data, but does not make the trajectory
+   replayable.
 4. `reasoning_effort` comes from the `ModelEvent`'s generate config. A token
    budget goes in `step.extra["reasoning_budget"]`, not the float field (which
    ATIF defines as a score). Reasoning tokens go in
    `metrics.extra["reasoning_tokens"]`; `completion_tokens` already includes
    them.
+
+| Case | `reasoning_content` | `extra["reasoning"]` kind |
+|---|---|---|
+| Readable thinking (Claude, DeepSeek-R1, Qwen, Gemini) | The text | `raw` |
+| Summarized (OpenAI o-series, GPT-5) | Unset | `summary`, with the summary |
+| Fully redacted (Anthropic `redacted_thinking`) | Unset | `redacted` |
+| Several blocks interleaved with tool calls | Raw blocks joined | One entry per block, with `index` |
 
 ## Schema versions
 
@@ -491,12 +488,9 @@ other Inspect extensions.
 
 ### Harbor (ATIF)
 
-1. **Summary vs raw reasoning.** ATIF can't tell full reasoning from a summary,
-   which matters for SFT and RL data. Propose `reasoning_kind: "raw" |
-   "summary"` on the step.
-2. **Interleaved reasoning.** Propose a `reasoning` content-part type so block
+1. **Interleaved reasoning.** Propose a `reasoning` content-part type so block
    order survives.
-3. **Agent identity.** Whether `agent.name` / `agent.version` should be the
+2. **Agent identity.** Whether `agent.name` / `agent.version` should be the
    Inspect solver or agent name with the Inspect version, or user-supplied.
-4. **Handoffs.** `as_tool()` subagents embed cleanly; confirm how handoffs that
+3. **Handoffs.** `as_tool()` subagents embed cleanly; confirm how handoffs that
    return control mid-conversation should be represented.
