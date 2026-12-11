@@ -337,6 +337,11 @@ waits for `responses/<id>.json` and relays its status and body.
   (see [Raised to the transport](#raised-to-the-transport)).
 - `_refuse` builds the transport's own refusal; every other response is
   relayed as the session returned it.
+- Every queue command runs with `concurrency=False`, and files are read
+  and written through `exec()` rather than `read_file()` and
+  `write_file()` (which some providers run as throttled commands), so the
+  queue keeps working while agent launchers hold the sandbox's subprocess
+  slots waiting for responses, as the sandbox service does today.
 
 ```python
 import json
@@ -376,15 +381,20 @@ async def file_agent_bridge(
                 tg.cancel_scope.cancel()
 
 
+async def _run(sbx: SandboxEnvironment, cmd: list[str], input: str | None = None) -> str:
+    # Bypass the subprocess limit: launchers hold slots while they wait on us.
+    result = await sbx.exec(cmd, input=input, concurrency=False)
+    return result.stdout
+
+
 async def _poll(session: AgentBridgeSession, tg: TaskGroup) -> None:
     sbx = sandbox()
     while True:
-        listing = await sbx.exec(["ls", "-1", REQUESTS])
-        for name in listing.stdout.split():
+        for name in (await _run(sbx, ["ls", "-1", REQUESTS])).split():
             if not NAME.match(name):  # file names come from the sandbox: untrusted
                 continue
-            raw = await sbx.read_file(f"{REQUESTS}/{name}")
-            await sbx.exec(["rm", "-f", f"{REQUESTS}/{name}"])
+            path = f"{REQUESTS}/{name}"
+            raw = await _run(sbx, ["sh", "-c", 'cat "$1" && rm -f "$1"', "sh", path])
             tg.start_soon(_handle, session, sbx, name, raw)
         await anyio.sleep(0.1)
 
@@ -393,12 +403,10 @@ async def _handle(
     session: AgentBridgeSession, sbx: SandboxEnvironment, name: str, raw: str
 ) -> None:
     response = await _dispatch(session, raw)
-    tmp = f"{RESPONSES}/.{name}.tmp"
-    await sbx.write_file(
-        tmp, json.dumps({"status": response.status, "body": response.body})
-    )
-    # the process in the sandbox never sees a partial file
-    await sbx.exec(["mv", tmp, f"{RESPONSES}/{name}"])
+    reply = json.dumps({"status": response.status, "body": response.body})
+    # write a temporary name, then rename: the shim never sees a partial file
+    tmp, final = f"{RESPONSES}/.{name}.tmp", f"{RESPONSES}/{name}"
+    await _run(sbx, ["sh", "-c", 'cat > "$1" && mv "$1" "$2"', "sh", tmp, final], reply)
 
 
 async def _dispatch(session: AgentBridgeSession, raw: str) -> AgentBridgeResponse:
