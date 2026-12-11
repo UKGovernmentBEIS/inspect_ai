@@ -1,5 +1,6 @@
+import copy
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 from anthropic.types import ThinkingBlockParam
@@ -27,6 +28,9 @@ from inspect_ai.model._providers.anthropic import AnthropicAPI, message_block_pa
 from inspect_ai.tool import WebSearchProviders
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_util import tool_to_tool_info
+
+if TYPE_CHECKING:
+    from inspect_ai.model import GenerateFilter
 
 
 @pytest.mark.anyio
@@ -553,3 +557,454 @@ async def test_user_and_tool_result_multiple_internal_blocks(tool_result: bool) 
         ContentText(text="first", internal={"a": 1}),
         ContentText(text="second", internal={"b": 2}),
     ]
+
+
+# --- client tool input_schema reaches the Anthropic provider as declared ------
+
+# keywords JSONSchema doesn't model: oneOf, const, minItems (issue #6962)
+CLIENT_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["sources"],
+    "properties": {
+        "sources": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "required": ["kind", "url"],
+                        "properties": {
+                            "kind": {"type": "string", "const": "url"},
+                            "url": {"type": "string"},
+                        },
+                    }
+                ]
+            },
+        },
+        "mode": {"type": "string", "enum": ["fast", "slow"]},
+    },
+}
+
+
+def _sse_text_reply(model: str) -> str:
+    import json
+
+    usage = {"input_tokens": 1, "output_tokens": 1}
+    events: list[dict[str, Any]] = [
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [],
+                "stop_reason": None,
+                "usage": usage,
+            },
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": "ok"},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": usage,
+        },
+        {"type": "message_stop"},
+    ]
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+
+
+async def _bridged_wire_tools(
+    filter: "GenerateFilter | None" = None,
+) -> list[dict[str, Any]]:
+    """Send a bridged request declaring `CLIENT_TOOL_SCHEMA` and return the wire tools."""
+    import json
+
+    import httpx2
+
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge.anthropic_api_impl import (
+        inspect_anthropic_api_request_impl,
+    )
+    from inspect_ai.agent._bridge.types import AgentBridge
+    from inspect_ai.model import get_model
+
+    model_name = "claude-sonnet-4-5"
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=_sse_text_reply(model_name),
+        )
+
+    model = get_model(
+        f"anthropic/{model_name}",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        memoize=False,
+    )
+    bridge = AgentBridge(
+        state=AgentState(messages=[ChatMessageUser(content="hi")]),
+        filter=filter,
+        model=str(model),
+    )
+    bridge.model_aliases = {model_name: model}
+    await inspect_anthropic_api_request_impl(
+        json_data={
+            "model": model_name,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {
+                    "name": "fetch",
+                    "description": "d",
+                    "input_schema": CLIENT_TOOL_SCHEMA,
+                }
+            ],
+        },
+        headers=None,
+        web_search=None,
+        code_execution=None,
+        bridge=bridge,
+    )
+
+    assert len(requests) == 1
+    return cast(list[dict[str, Any]], requests[0]["tools"])
+
+
+def _as_sent(schema: dict[str, Any]) -> dict[str, Any]:
+    """A client schema as Inspect sends it.
+
+    `ToolParams` defaults `additionalProperties` to false, as it does for every
+    tool, so a schema that leaves it out is sent with it set.
+    """
+    return {**schema, "additionalProperties": schema.get("additionalProperties", False)}
+
+
+async def test_bridge_sends_client_tool_input_schema_as_declared() -> None:
+    """A bridged client tool's schema reaches the Anthropic API with every keyword."""
+    [tool] = await _bridged_wire_tools()
+    assert tool["name"] == "fetch"
+    assert tool["input_schema"] == _as_sent(CLIENT_TOOL_SCHEMA)
+
+
+async def test_bridge_filter_parameter_edit_keeps_client_tool_input_schema() -> None:
+    """A bridge filter's parameter edit is sent with the keywords Inspect doesn't model."""
+    from inspect_ai.model import GenerateInput, Model
+    from inspect_ai.model._chat_message import ChatMessage
+    from inspect_ai.model._generate_config import GenerateConfig
+    from inspect_ai.model._model_output import ModelOutput
+    from inspect_ai.tool._tool_choice import ToolChoice
+
+    async def narrow_mode(
+        model: Model,
+        messages: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput | GenerateInput | None:
+        [tool] = tools
+        parameters = tool.parameters.model_copy(deep=True)
+        parameters.properties["mode"].enum = ["fast"]
+        return GenerateInput(
+            messages,
+            [tool.model_copy(update={"parameters": parameters})],
+            tool_choice,
+            config,
+        )
+
+    [tool] = await _bridged_wire_tools(filter=narrow_mode)
+    expected = copy.deepcopy(CLIENT_TOOL_SCHEMA)
+    expected["properties"]["mode"]["enum"] = ["fast"]
+    assert tool["input_schema"] == _as_sent(expected)
+
+
+def test_tool_params_send_unmodelled_schema_keywords() -> None:
+    """The Anthropic provider sends schema keywords `JSONSchema` doesn't model."""
+    from inspect_ai.model._generate_config import GenerateConfig
+
+    [bridged] = tools_from_anthropic_tools(
+        [{"name": "fetch", "description": "d", "input_schema": CLIENT_TOOL_SCHEMA}],
+        None,
+        None,
+        None,
+        False,
+    )
+    assert isinstance(bridged, ToolInfo)
+    assert bridged.options is None
+    api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
+    [param] = api.tool_params_for_tool_info(bridged, GenerateConfig())
+    assert cast(Any, param)["input_schema"] == _as_sent(CLIENT_TOOL_SCHEMA)
+
+
+def test_tool_params_send_client_null_const() -> None:
+    """A client keyword set to null, such as `const: null`, reaches the wire."""
+    from inspect_ai.model._generate_config import GenerateConfig
+
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"a": {"const": None}},
+        "required": ["a"],
+    }
+    [bridged] = tools_from_anthropic_tools(
+        [{"name": "pick", "description": "d", "input_schema": schema}],
+        None,
+        None,
+        None,
+        False,
+    )
+    assert isinstance(bridged, ToolInfo)
+    api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
+    [param] = api.tool_params_for_tool_info(bridged, GenerateConfig())
+    assert cast(Any, param)["input_schema"] == _as_sent(schema)
+
+
+def test_bridged_tool_sends_only_modelled_keywords_to_openai() -> None:
+    """A bridged Anthropic tool routed to OpenAI gets only modelled keywords."""
+    from inspect_ai.model._openai import openai_chat_tool_param
+
+    [bridged] = tools_from_anthropic_tools(
+        [{"name": "fetch", "description": "d", "input_schema": CLIENT_TOOL_SCHEMA}],
+        None,
+        None,
+        None,
+        False,
+    )
+    assert isinstance(bridged, ToolInfo)
+    param = cast(Any, openai_chat_tool_param(bridged))
+    assert param["function"]["parameters"] == {
+        "type": "object",
+        "required": ["sources"],
+        "properties": {
+            "sources": {"type": "array", "items": {}},
+            "mode": {"type": "string", "enum": ["fast", "slow"]},
+        },
+        "additionalProperties": False,
+    }
+
+
+def test_bridged_tool_round_trips_through_log_json() -> None:
+    """A bridged tool reads back from the log JSON with the same parameters.
+
+    Replay rebuilds tools from the log, so a field that serializes differently
+    from how it was set would make the replayed request differ from the live one.
+    """
+    [bridged] = tools_from_anthropic_tools(
+        [{"name": "fetch", "description": "d", "input_schema": CLIENT_TOOL_SCHEMA}],
+        None,
+        None,
+        None,
+        False,
+    )
+    assert isinstance(bridged, ToolInfo)
+    again = ToolInfo.model_validate_json(bridged.model_dump_json(exclude_none=True))
+    assert again.model_dump() == bridged.model_dump()
+
+
+def test_tool_params_for_pydantic_arg_tool_send_only_modelled_keywords() -> None:
+    """A Python tool with pydantic args sends the schema Inspect generates.
+
+    Pydantic's own keywords (`title`, `minItems`, a `discriminator` pointing
+    into inlined `$defs`) are not added to the Anthropic `input_schema`.
+    """
+    from typing import Literal, Union
+
+    from pydantic import BaseModel, Field
+
+    from inspect_ai.model._generate_config import GenerateConfig
+    from inspect_ai.tool import tool
+
+    class Cat(BaseModel):
+        kind: Literal["cat"] = "cat"
+
+    class Dog(BaseModel):
+        kind: Literal["dog"] = "dog"
+
+    class Args(BaseModel):
+        pet: Union[Cat, Dog] = Field(discriminator="kind")
+        tags: list[str] = Field(min_length=1)
+
+    @tool
+    def adopt():
+        async def execute(args: Args) -> str:
+            """Adopt a pet.
+
+            Args:
+                args: Who to adopt.
+            """
+            return "ok"
+
+        return execute
+
+    api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
+    [param] = api.tool_params_for_tool_info(
+        tool_to_tool_info(adopt()), GenerateConfig()
+    )
+    assert cast(Any, param)["input_schema"] == {
+        "type": "object",
+        "properties": {
+            "args": {
+                "type": "object",
+                "description": "Who to adopt.",
+                "properties": {
+                    "pet": {},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["pet", "tags"],
+                "additionalProperties": False,
+            }
+        },
+        "required": ["args"],
+        "additionalProperties": False,
+    }
+
+
+# keywords set to null, at every place a schema can nest: a JSONSchema field
+# (`items`, `anyOf`, `properties`, `additionalProperties`), an extra keyword
+# (`$defs`, `oneOf`) and the top-level ToolParams
+NULL_KEYWORD_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "$comment": None,
+    "$defs": {"nothing": {"const": None, "default": None}},
+    "required": ["pick"],
+    "properties": {
+        "pick": {"const": None},
+        "maybe": {"type": ["string", "null"], "enum": ["a", None], "default": None},
+        "list": {"type": "array", "items": {"const": None, "examples": [None]}},
+        "any": {"anyOf": [{"const": None}, {"type": "string", "const": "x"}]},
+        "one": {"oneOf": [{"const": None}, {"$ref": "#/$defs/nothing"}]},
+        "map": {
+            "type": "object",
+            "properties": {"inner": {"const": None}},
+            "additionalProperties": {"const": None},
+        },
+    },
+    "additionalProperties": False,
+}
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_bridged_tool_null_keywords_round_trip_through_eval_log(
+    tmp_path: Path, log_format: Literal["eval", "json"]
+) -> None:
+    """A tool declaration rebuilt from a saved log matches the live one.
+
+    Runs a real eval whose agent declares a tool through the Anthropic bridge,
+    then reads the log back. Keywords set to null (`const: null`) must survive,
+    or the declaration rebuilt from the log differs from the one the model got.
+    """
+    import json
+
+    from anthropic import AsyncAnthropic
+
+    from inspect_ai import Task, eval
+    from inspect_ai.agent import Agent, AgentState, agent, agent_bridge
+    from inspect_ai.dataset import Sample
+    from inspect_ai.event._model import ModelEvent
+    from inspect_ai.log import read_eval_log
+    from inspect_ai.model import GenerateInput, Model
+    from inspect_ai.model._chat_message import ChatMessage
+    from inspect_ai.model._generate_config import GenerateConfig
+    from inspect_ai.model._model_output import ModelOutput
+    from inspect_ai.tool._tool_choice import ToolChoice
+    from inspect_ai.util._json import json_schema_dump
+
+    live: list[ToolInfo] = []
+
+    async def capture(
+        model: Model,
+        messages: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput | GenerateInput | None:
+        live.extend(tool.model_copy(deep=True) for tool in tools)
+        return None
+
+    @agent
+    def declares_tool() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            async with agent_bridge(state, filter=capture) as bridge:
+                async with AsyncAnthropic(api_key="unused") as client:
+                    await client.messages.create(
+                        model="inspect",
+                        max_tokens=64,
+                        messages=[{"role": "user", "content": "hi"}],
+                        tools=[
+                            {
+                                "name": "pick",
+                                "description": "d",
+                                "input_schema": NULL_KEYWORD_TOOL_SCHEMA,
+                            }
+                        ],
+                    )
+            return bridge.state
+
+        return execute
+
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")], solver=declares_tool()),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        log_format=log_format,
+    )
+    assert log.status == "success", log.error
+    [live_tool] = live
+    # the live declaration carries every null keyword the client wrote
+    wire = json_schema_dump(live_tool.parameters, include_extra=True)
+    assert wire == NULL_KEYWORD_TOOL_SCHEMA | {
+        "properties": NULL_KEYWORD_TOOL_SCHEMA["properties"]
+        | {"maybe": {"type": ["string", "null"], "enum": ["a", None]}}
+    }
+
+    saved = read_eval_log(log.location)
+    assert saved.samples
+    events = [e for e in saved.samples[0].events if isinstance(e, ModelEvent)]
+    assert events
+    for event in events:
+        [saved_tool] = event.tools
+        assert saved_tool == live_tool
+        assert json_schema_dump(saved_tool.parameters, include_extra=True) == wire
+
+    if log_format == "eval":
+        # the chunked layout the viewer reads writes events with its own dump
+        import zipfile
+
+        from inspect_ai.log._recorders.chunked import convert_eval_logs_to_chunked
+
+        convert_eval_logs_to_chunked(log.location, str(tmp_path / "chunked"))
+        [chunked] = (tmp_path / "chunked").glob("*.eval")
+        with zipfile.ZipFile(chunked) as zf:
+            chunked_events = [
+                item
+                for name in zf.namelist()
+                if "/events/" in name and name.endswith(".json")
+                for item in json.loads(zf.read(name))
+                if isinstance(item, dict) and item.get("event") == "model"
+            ]
+        assert len(chunked_events) == len(events)
+        for chunked_event in chunked_events:
+            [chunked_tool] = chunked_event["tools"]
+            assert ToolInfo.model_validate(chunked_tool) == live_tool
+
+    # the events dataframe reads the same JSON
+    from inspect_ai.analysis import EventInfo, ModelEventColumns, events_df
+
+    df = events_df(
+        log.location,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+    )
+    [tools_json] = df["model_event_tools"].dropna().unique()
+    [df_tool] = json.loads(tools_json)
+    assert df_tool["parameters"]["properties"]["pick"] == {"const": None}
+    assert df_tool["parameters"]["$comment"] is None
