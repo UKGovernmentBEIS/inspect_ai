@@ -1,9 +1,8 @@
-# Log Extras
+# Converting Logs to EEE and ATIF
 
 Status: proposal (user-facing shape only; implementation details TBD)
 
-Log extras are other formats Inspect writes from a completed eval log. Two are
-built in:
+Inspect converts a completed eval log to two other formats:
 
 - `eee`: [Every Eval Ever](https://github.com/evaleval/every_eval_ever) (EEE),
   the EvalEval coalition's shared schema for evaluation results, published to
@@ -11,26 +10,21 @@ built in:
 - `atif`: the [Agent Trajectory Interchange Format](https://github.com/laude-institute/harbor/blob/main/rfcs/0001-trajectory-format.md)
   (ATIF, from Harbor), one agent trajectory per sample and epoch. ATIF adds
   what EEE's 0.3.0 instance rows don't carry: per-call metrics, tool
-  definitions, subagents and reasoning. EEE's open PR
+  definitions and subagents. EEE's open PR
   [evaleval/every_eval_ever#374](https://github.com/evaleval/every_eval_ever/pull/374)
   proposes ATIF as the trace format for EEE 0.4.0 (unmerged as of 2026-12-11).
 
-The primary log stays the record of truth. Extras are derived from it, are
-lossy, and are never read back by Inspect (retry, resume and the viewer use
-only the primary log).
+The primary log stays the record of truth. Converted files are derived from
+it, are lossy, and are never read back by Inspect (retry, resume and the
+viewer use only the primary log).
 
 ## Scope
 
-The first step is after-the-fact conversion only: `eval_log_to_eee()`,
-`write_eee()`, `sample_to_atif()`, `write_atif()`, `inspect log convert --to
-eee|atif` and `convert_eval_logs(to=...)`. A completed log goes in; files go
-to an output directory the user names. Nothing changes in `eval()`, the log
-schema or the files beside logs.
-
-Writing extras during a run, and a registry for third-party extras, are under
-[Later](#later-run-time-extras-and-the-registry). They add persisted log
-fields, files beside every log and a third-party contract, which are hard to
-change once shipped, and several questions about them are open.
+Conversion is after the fact only: `write_eee()`, `write_atif()`, `inspect
+log convert --to eee|atif` and `convert_eval_logs(to=...)`. A completed log
+goes in; files go to an output directory the user names. Nothing changes in
+`eval()`, the log schema or the files beside logs. Writing these formats
+during a run, and a registry for third-party formats, are out of scope.
 
 ## Why
 
@@ -56,12 +50,13 @@ inspect log convert logs/ --to eee --output-dir eee-out \
 inspect log convert logs/ --to atif --output-dir atif-out
 ```
 
-`convert_eval_logs()` gains the same targets. A string uses default options:
+`convert_eval_logs()` gains the same targets. EEE needs provenance, so its
+target is an `EEEOptions`:
 
 ```python
 def convert_eval_logs(
     path: str,
-    to: Literal["eval", "json", "eee", "atif"] | EEEOptions | ATIFOptions,
+    to: Literal["eval", "json", "atif"] | EEEOptions,
     output_dir: str,
     overwrite: bool = False,
     resolve_attachments: bool | Literal["full", "core"] = False,
@@ -69,20 +64,34 @@ def convert_eval_logs(
 ) -> None: ...
 ```
 
-Samples are read one at a time from `.eval` logs. A `.json` log is read and
-held whole, so converting a large `.json` log needs memory for all of it.
+For EEE and ATIF, `resolve_attachments` and `stream` do not apply: attachments
+are always resolved, and samples are converted one at a time.
 
-Only logs with `status == "success"` are converted. The conversion functions
-raise on other logs; a directory conversion skips them with a
-warning naming each file.
+Rules for every conversion:
 
-Output goes only under `--output-dir`. A file that exists raises unless
-`--overwrite` is given. An output is a snapshot of the log when it was
-converted: after `inspect log exclude`, re-scoring or other edits, convert
-again with `--overwrite`. Each output records the source log's `eval_id`. ATIF
-output paths depend only on the log (below), so converting the same log again
-replaces the same files. Whether EEE paths do depends on how the EEE file
-uuid is chosen, which is open (see [EvalEval open questions](#evaleval-eee)).
+- **Status.** Only logs with `status == "success"` are converted. `write_eee()`
+  and `write_atif()` raise on other logs; a directory conversion skips them
+  with a warning naming each file.
+- **Empty and early-stopped logs.** A log with no samples (`log_samples=False`,
+  an empty dataset) gives an EEE aggregate without instance rows and no ATIF
+  files. Samples that early stopping did not run are not in the log, so they
+  get no rows or trajectories.
+- **Memory.** An `.eval` log is read one sample at a time: the EEE samples file
+  is written and hashed as rows are produced, and the aggregate needs only the
+  header. A `.json` log is read whole.
+- **Failures.** In a directory conversion, a log that fails to convert does
+  not stop the others. The call raises at the end, naming each failed log and
+  its error. A failed log's output may be incomplete.
+- **Overwrite.** Output goes only under `--output-dir`. A file that exists
+  raises unless `--overwrite` is given. Two logs that map to the same output
+  path raise before any file is written. With `--overwrite`, a log's ATIF
+  directory is replaced whole, so no trajectory of a sample that left the log
+  remains.
+- **Staleness.** An output is a snapshot of the log when it was converted:
+  after `inspect log exclude`, re-scoring or other edits, convert again with
+  `--overwrite`. ATIF paths depend only on the log, so converting again
+  replaces the same files. Whether EEE paths do depends on how the EEE file
+  uuid is chosen, which is open (see [EvalEval open questions](#evaleval-eee)).
 
 ## The `eee` target
 
@@ -104,9 +113,8 @@ class EEESource(BaseModel):
 
 
 class EEEOptions(BaseModel):
-    source: EEESource | None = None
-    """Provenance. If None, read from the eval metadata key `eee_source`;
-    conversion raises if neither is present."""
+    source: EEESource
+    """Provenance. Required."""
 
     instances: bool = True
     """Write instance-level rows (`<uuid>_samples.jsonl`)."""
@@ -117,18 +125,6 @@ class EEEOptions(BaseModel):
     developer (e.g. `openrouter/...`, `bedrock/...`)."""
 
 
-class EEELog(NamedTuple):
-    schema_version: str
-    aggregate: dict[str, Any]
-    """Aggregate record (eval.schema.json), without
-    `detailed_evaluation_results`, which `write_eee()` fills."""
-    instances: list[dict[str, Any]] | None
-
-
-def eval_log_to_eee(log: EvalLog, options: EEEOptions | None = None) -> EEELog:
-    """Convert an Inspect log to Every Eval Ever records in memory."""
-
-
 class EEEFiles(NamedTuple):
     aggregate: str
     instances: str | None
@@ -137,7 +133,7 @@ class EEEFiles(NamedTuple):
 def write_eee(
     log: EvalLog | str,
     output_dir: str,
-    options: EEEOptions | None = None,
+    options: EEEOptions,
     overwrite: bool = False,
 ) -> EEEFiles:
     """Write Every Eval Ever files for a log, in the EEE datastore layout."""
@@ -146,11 +142,11 @@ def write_eee(
 ### Provenance
 
 EEE requires two facts that are not in an Inspect log: who ran the evaluation,
-and their relationship to the model developer. They come from
-`EEEOptions.source`, then the eval metadata key `eee_source`. If neither is
-set, conversion fails with an error naming both. There is no default: EEE's
-current converter falls back to `"unknown"` / `"third_party"`, which records a
-relationship nobody stated.
+and their relationship to the model developer. They come only from
+`EEEOptions.source` (CLI: `--eee-organization` and `--eee-relationship`, both
+required with `--to eee`). There is no default: EEE's current converter falls
+back to `"unknown"` / `"third_party"`, which records a relationship nobody
+stated.
 
 ### Layout
 
@@ -172,74 +168,57 @@ The samples file is written first, then the aggregate with its path, sha256
 checksum and row count. An output with a samples file and no aggregate is an
 incomplete conversion.
 
-A layout named from the log stem, as run-time extras would need beside a log,
-cannot set `detailed_evaluation_results`. Its aggregate would omit the link,
-checksum and row count to stay valid (see Later).
-
 ### Field mapping
+
+Every `metadata` and `additional_details` value in EEE is a string. Inspect
+values that are not strings are JSON-encoded.
 
 | EEE | From Inspect |
 |---|---|
-| `evaluation_id` | `<task>/<model>/<eval created>`, EEE's convention |
+| `evaluation_id` | `<task>/<model id>/<retrieved_timestamp>`, the form EEE's schema asks for |
+| `retrieved_timestamp` | Conversion time, Unix seconds |
+| `evaluation_timestamp` | Eval `created` |
 | `source_metadata` | `EEESource`; `source_type: "evaluation_run"` |
 | `eval_library` | `inspect_ai` and its version from the log; `eval_id` in `additional_details` |
-| `model_info` | Model name and `model_developer` |
-| `evaluation_results[]` | One per scorer and metric in `results.scores`, id `<scorer>/<metric>`. `stderr` and `bootstrap_stderr` go in `uncertainty.standard_error`, and `std` in `uncertainty.standard_deviation`, of the scorer's other metrics, not their own entries |
+| `model_info` | `name` is the Inspect model name, `id` is `<developer>/<model>`, `developer` is `model_developer`; `additional_details` empty |
+| `evaluation_results[]` | One per metric of each entry in `results.scores`. Inspect writes one entry per scorer and reducer. `evaluation_result_id` is `<score name>/<metric>`, or `<score name>/<reducer>/<metric>` when the entry has a reducer, so `max` and `mean` of one scorer are separate results. `stderr` and `bootstrap_stderr` go in `uncertainty.standard_error`, and `std` in `uncertainty.standard_deviation`, of the other metrics in the same entry, not their own results |
+| `evaluation_results[].source_data` | `source_type: "other"`; `dataset_name` is `eval.dataset.name`, else the task name; the dataset location in `additional_details` |
 | `metric_config.lower_is_better` | Required by EEE. Inspect metrics have no direction; the built-in point metrics (`accuracy`, `mean`) are higher-is-better. How other metrics get a direction is open (see [EvalEval open questions](#evaleval-eee)) |
-| Instance row | One per sample and scorer. EEE 0.3.0 has no epoch field, so the row holds the reduced score from `log.reductions`, which is what the aggregate metrics were computed from. Per-epoch values go in `metadata["epoch_scores"]` |
+| Instance row | One per sample and entry in `log.reductions` (one per scorer and reducer). It holds that entry's reduced value and the `evaluation_result_id` of the entry's first metric. EEE 0.3.0 has no epoch field. Per-epoch values are in each epoch's ATIF trajectory, joined by sample id. A log with more than one epoch and epoch reduction disabled has no reduced values: conversion raises unless `instances=False` |
 | `evaluation.score` | `value_to_float()` of the score value (`C`/`I`/`P`/`N`, bool, number, numeric string). A dict value gives one row per key, named `<scorer>/<key>` |
-| `evaluation.is_correct` | `true` only when the value is `C`, `True` or exactly 1 from a scorer whose values are all 0 or 1. Continuous scores are always `false` |
-| `evaluation_result_id` | The scorer's first metric |
-| `interaction_type`, `input`, `output`, `messages` | From the first epoch's sample. `agentic` when the sample has tool calls, `multi_turn` with more than one assistant message, else `single_turn` |
+| `evaluation.is_correct` | `score == 1` |
+| `answer_attribution` | One entry when `Score.answer` is set: `extracted_value` is the answer, `source: "output.raw"`, `extraction_method` is the scorer name, `turn_idx` is the last assistant message (0 for `single_turn`), `is_terminal: true`. Else `[]` |
+| `interaction_type`, `input`, `output`, `messages` | From the first epoch's sample, which may not be the epoch the reduced value came from. `agentic` when the sample has tool calls, `multi_turn` with more than one assistant message, else `single_turn` |
+| `messages[].reasoning_trace` | The readable reasoning text, as for ATIF's `reasoning_content` (see [Reasoning](#reasoning)) |
+| `metadata` | Sample metadata |
 | `error` | The sample's error message |
 
-Lost or omitted:
+Lost:
 
-- Score values that are lists or non-numeric strings, and errored samples with
-  no score: no row. The count goes in
+- Score values that are lists, NaN or non-numeric strings, and errored samples
+  with no score: no row. The count goes in
   `detailed_evaluation_results.additional_details["skipped_rows"]`.
-- Transcripts of epochs after the first.
-- Score explanations and metadata, events, store, and sample metadata that is
-  not a flat JSON object.
+- Instance rows for metric results computed over unreduced scores.
+- Per-epoch scores, and transcripts of epochs after the first.
+- Images and other media in messages (EEE message content is a string).
+- Score explanations and metadata, events and store.
 
 ## The `atif` target
 
 Module: `inspect_ai.log.atif`.
 
 ```python
-class ATIFOptions(BaseModel):
-    images: Literal["files", "omit"] = "files"
-    """Write images and audio as files beside the trajectories, or omit them."""
-
-    subagents: Literal["embed", "files"] = "embed"
-    """Embed subagent trajectories in `subagent_trajectories`, or write each
-    as its own file referenced by `trajectory_path`."""
-
-    reasoning_blobs: bool = False
-    """Add reasoning signatures and encrypted reasoning to
-    `step.extra["reasoning"]` (see Reasoning)."""
-
-
-def sample_to_atif(sample: EvalSample, header: EvalLog | None = None) -> dict[str, Any]:
-    """Convert one sample to an ATIF trajectory in memory.
-
-    Media is left as references; `write_atif()` writes the files.
-    """
-
-
 def write_atif(
     log: EvalLog | str,
     output_dir: str,
-    options: ATIFOptions | None = None,
     overwrite: bool = False,
 ) -> list[str]:
     """Write ATIF files for a log. Returns the paths written."""
 ```
 
 ATIF is a lossy analysis export: it suits analysis, viewing, SFT and RL
-datasets. It cannot replay a conversation to a provider. The converter puts
-what it can't map into `extra` rather than dropping it, except where listed
-below.
+datasets. It cannot replay a conversation to a provider. Data that has no ATIF
+field is dropped (see [Lost](#lost)); `extra` holds only join keys.
 
 ### Output files
 
@@ -257,41 +236,44 @@ name that matches Inspect's log file rule. The sample id and epoch are in the
 trajectory's root `extra`.
 
 This follows ATIF's convention of a trajectory file with `images/` (and
-`audio/`) beside it. A single JSONL file was considered; it departs from that
-convention and would have to drop or inline images.
+`audio/`) beside it. Images and audio stored in the log are written there;
+media given by URL is referenced by its URL. Subagent trajectories are
+embedded in `subagent_trajectories`. A single JSONL file was considered; it
+departs from ATIF's convention and would have to drop or inline images.
 
 ### Mapping from Inspect
 
 The mapping is defined over `timeline_build(sample.events)`, not raw
-`ModelEvent`s. The timeline already separates the agent's own model calls from
-scorer calls (model-graded scorers), utility calls (summaries, compaction) and
-replayed branches, none of which are agent steps.
+`ModelEvent`s. The timeline separates the agent's own model calls from scorer
+calls (model-graded scorers), utility calls with a foreign prompt (summaries,
+compaction) and replayed branches. None of those give steps. The timeline
+keeps a bridged call that its agent marked as utility (`ModelEvent.utility`)
+as an agent turn; the converter drops those too. A utility call that neither
+detects becomes an agent step.
 
 | Inspect | ATIF |
 |---|---|
 | System message, sample input | `source: "system"` / `"user"` steps |
-| `ModelEvent` in the root agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `tool_calls`, `model_name`, `metrics` |
-| `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `cost_usd`; cache-write tokens in `metrics.extra` |
-| `ModelOutput` logprobs | `metrics.logprobs` (the float per token only) |
+| `ModelEvent` in the root agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `reasoning_effort`, `tool_calls`, `model_name`, `metrics` |
+| `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd` |
+| `ModelOutput` logprobs | `metrics.logprobs`: the first choice's float per token |
 | `ToolEvent` results | `observation.results[]` on the step that issued the calls, matched by `source_call_id` |
-| `ModelEvent.tools` | `agent.tool_definitions` (OpenAI function schema) |
+| A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in a later call's input; none if no later call has it |
+| `ModelEvent.tools` | `agent.tool_definitions` (OpenAI function schema), the union over calls by tool name |
 | Nested agent spans (`handoff()`, `as_tool()`) | `subagent_trajectories`, linked by `subagent_trajectory_ref` on the tool result |
-| Compaction events in the agent span | `context_management` system step; retained messages marked `is_copied_context` |
+| `CompactionEvent` in the agent span | A `system` step (below) |
 | User messages added mid-run | `user` steps, found by diffing successive `ModelEvent` inputs |
-| Scores, sample id, epoch, task, eval id | Root `extra` (ATIF has no score field) |
+| Scores, sample id, epoch, eval id | Root `extra` (ATIF has no score field) |
 | Sample uuid | `session_id` and root `trajectory_id` (one sample and epoch is one agent run) |
 | Span id | `trajectory_id` of a subagent |
+| `eval.solver`, Inspect version | `agent.name` (`inspect_ai` if no solver is recorded), `agent.version` |
 
-Lost:
-
-- Scoring, utility spans and branches (the count of each goes in root
-  `extra`); sandbox, state, store and info events.
-- Logprob tokens and top alternatives: ATIF's `logprobs` is a list of floats.
-- Images other than JPEG, PNG, GIF and WebP, which ATIF does not accept.
-- A sample without events falls back to `sample.messages`, losing per-call
-  metrics and timestamps; the trajectory's `notes` field says so.
-
-### Provider independence
+A compaction that succeeded gives a `system` step with ATIF's
+`extra.context_management`: `type: "compaction"` and `boundary: "replace"` for
+a summary, `type: "pruning"` and `boundary: "truncate"` for an edit or trim.
+For a summary, the step's observation holds the next call's input. Diffing
+restarts from that input, so no earlier step is repeated and
+`is_copied_context` is not used. A failed compaction gives no step.
 
 ATIF is model- and provider-neutral in shape: model names are free-form,
 messages are a string or `text` / `image` / `audio` parts, and `prompt_tokens`
@@ -299,63 +281,65 @@ always includes cached tokens. It leans on two conventions: tool definitions
 use OpenAI's function-calling schema, and tool-call arguments must be a JSON
 object (raw-string custom tools are wrapped as `{"input": "..."}`).
 
-It is neutral by simplifying, so some Inspect content has no place in it:
-
-| Inspect | ATIF |
-|---|---|
-| Reasoning summaries, signatures, redacted or encrypted reasoning | `step.extra["reasoning"]` (see Reasoning) |
-| Server-side tool use (`ContentToolUse`) | No equivalent; `extra` or a synthetic tool call |
-| Documents and PDFs (`ContentDocument`), video | Not supported |
-| Citations, provider data blocks (`ContentData`) | Not supported |
-
 ### Reasoning
 
-Inspect keeps each thinking block as an ordered `ContentReasoning` part
-(`reasoning`, `summary`, `signature`, `redacted`). ATIF gives a step one string,
-`reasoning_content`, plus `reasoning_effort`, and cannot tell raw reasoning
-from a summary. SFT and RL users need that distinction, so:
+Inspect keeps each thinking block as a `ContentReasoning` part. Where its
+readable text is depends on the provider:
 
-1. `reasoning_content` holds raw readable reasoning only: the `reasoning` text
-   of blocks that are not redacted, joined with a blank line. A summary or
-   encrypted data never goes here.
-2. `step.extra["reasoning"]` is always written, one entry per block:
-   `{"kind": "raw" | "summary" | "redacted", "index": 0, "summary": "...",
-   "has_signature": true}`. `index` is the block's position among the
-   message's content parts; `summary` is set when the block has one.
-3. `reasoning_blobs=True` adds `signature` and the encrypted `reasoning` to
-   each entry. This keeps the data, but does not make the trajectory
-   replayable.
-4. `reasoning_effort` comes from the `ModelEvent`'s generate config. A token
-   budget goes in `step.extra["reasoning_budget"]`, not the float field (which
-   ATIF defines as a score). Reasoning tokens go in
-   `metrics.extra["reasoning_tokens"]`; `completion_tokens` already includes
-   them.
+| Provider | `reasoning` | `summary` | `redacted` |
+|---|---|---|---|
+| Unencrypted thinking (DeepSeek-R1, Qwen, unsigned Gemini) | Readable text | Unset | `False` |
+| Anthropic thinking, signed Gemini thinking | Signature | Readable text | `True` |
+| OpenAI reasoning | Encrypted or empty | Readable summary, if any | `True` if encrypted |
+| Anthropic `redacted_thinking` | Encrypted | Unset | `True` |
 
-| Case | `reasoning_content` | `extra["reasoning"]` kind |
-|---|---|---|
-| Readable thinking (Claude, DeepSeek-R1, Qwen, Gemini) | The text | `raw` |
-| Summarized (OpenAI o-series, GPT-5) | Unset | `summary`, with the summary |
-| Fully redacted (Anthropic `redacted_thinking`) | Unset | `redacted` |
-| Several blocks interleaved with tool calls | Raw blocks joined | One entry per block, with `index` |
+`reasoning_content` is one string per step: for each block in order, its
+`reasoning` if it is not redacted and not empty, else its `summary` if set,
+joined with a blank line. A block with no readable text adds nothing, and a step with none
+has no `reasoning_content`. Signatures and encrypted reasoning are not
+written. Inspect does not record whether readable text is the full reasoning
+or a provider's summary (Anthropic returns summarized thinking for current
+models), so `reasoning_content` does not either.
+
+`reasoning_effort` comes from the `ModelEvent`'s generate config.
+
+### Lost
+
+- Scorer calls, utility calls and replayed branches; sandbox, state, store and
+  info events.
+- Cache-write tokens and reasoning tokens as separate counts; reasoning token
+  budgets.
+- Logprob tokens, top alternatives, and logprobs of choices after the first.
+- Reasoning signatures and encrypted reasoning.
+- Server-side tool use (`ContentToolUse`), documents and PDFs
+  (`ContentDocument`), video, citations and provider data blocks
+  (`ContentData`).
+- Images other than JPEG, PNG, GIF and WebP, which ATIF does not accept.
+- A sample without events falls back to `sample.messages`, losing per-call
+  metrics and timestamps; the trajectory's `notes` field says so.
 
 ## Schema versions
 
-The EEE and ATIF schema models are vendored in Inspect and private: they are
-not exported from `inspect_ai.log.eee` or `inspect_ai.log.atif`, and the
-conversion functions return JSON-ready dicts. Upstream versions change in ways
-Inspect doesn't control (ATIF 1.7 broke 1.6 by making `trajectory_id`, not
-`session_id`, the subagent reference key; EEE 0.3.0's `is_correct` rule is
-marked interim in EEE's own converter), and private models keep those changes
-out of Inspect's API. Callers who want typed records validate the output with
-the upstream packages.
+The EEE and ATIF schema models are vendored in Inspect and private, as are the
+in-memory conversion functions: only the writers above are exported. Upstream
+versions change in ways Inspect doesn't control (ATIF 1.7 broke 1.6 by making
+`trajectory_id`, not `session_id`, the subagent reference key; EEE 0.3.0's
+`is_correct` rule is marked interim in EEE's own converter), and private
+models keep those changes out of Inspect's API. Callers who want typed records
+read the files with the upstream packages.
 
-- EEE: Inspect writes one pinned schema version (0.3.0 today), set in
-  `schema_version`. CI validates output against the vendored JSON schema.
-  Moving to a new EEE release is an Inspect change that updates the vendored
-  schema and the mapping. EEE 0.4.0, if released as proposed in #374, removes
-  `messages` from instance rows and adds a `<uuid>_traces.jsonl` of ATIF
-  trajectories; `write_eee()` would then write traces using the ATIF mapping
-  above.
+- EEE: Inspect writes one pinned schema version (0.3.0), set in
+  `schema_version`. Moving to a new EEE release is an Inspect change that
+  updates the vendored schema and the mapping. CI converts fixture logs and
+  checks each output with EEE's own validator (`every_eval_ever validate`,
+  which runs schema and semantic checks) in a Python 3.12 job with
+  `every-eval-ever` installed; Inspect itself does not depend on it.
+- EEE 0.4.0, as #374 proposes it (open, unmerged): adds a
+  `<uuid>_traces.jsonl` of ATIF rows, one per rollout (an Inspect epoch);
+  removes `messages` and `answer_attribution[].turn_idx` from samples rows and
+  adds `rollout_id` and `step_id`; drops `evaluation.is_correct`; and changes
+  publication (a `run_uuid`, a `flat/objects` layout, zstd compression). This
+  design targets 0.3.0. Whether and how Inspect writes 0.4.0 is undecided.
 - ATIF: Inspect writes one pinned version (`ATIF-v1.8` today), vendored from
   Harbor's pydantic models (`src/harbor/models/trajectories/`). Moving to a
   new version is an Inspect change made after reading the RFC changelog for
@@ -367,105 +351,13 @@ the upstream packages.
 |---|---|
 | `inspect log convert --to eee\|atif`, `--eee-organization`, `--eee-relationship`, `--eee-model-developer` | CLI |
 | `convert_eval_logs(to=...)` | `inspect_ai.log` |
-| `EEESource`, `EEEOptions`, `EEELog`, `EEEFiles`, `eval_log_to_eee`, `write_eee` | `inspect_ai.log.eee` |
-| `ATIFOptions`, `sample_to_atif`, `write_atif` | `inspect_ai.log.atif` |
+| `EEESource`, `EEEOptions`, `EEEFiles`, `write_eee` | `inspect_ai.log.eee` |
+| `write_atif` | `inspect_ai.log.atif` |
 
 ## Build order
 
-1. EEE conversion (`eval_log_to_eee`, `write_eee`) and `--to eee`, with schema
-   validation in CI.
-2. ATIF conversion (`sample_to_atif`, `write_atif`) and `--to atif`.
-3. Later, if wanted after 1 and 2 are in use: run-time extras and the
-   registry, once the open questions below are settled.
-
-## Later: run-time extras and the registry
-
-Not part of the first step. This keeps the earlier design so it can be
-evaluated; the open questions after it must be settled before it is built.
-
-### Shape
-
-`log_extras` on `eval()`, `eval_async()`, `eval_set()`, `eval_retry()` and
-`eval_retry_async()` writes extras per task after the primary log is finalized:
-
-```python
-eval("gpqa.py", log_extras=eee(source=EEESource(...)))
-eval("swe.py", log_extras=["eee", "atif", "mypackage/summary"])
-
-log_extras: str | LogExtra | Sequence[str | LogExtra] | None = None
-```
-
-CLI: `--log-extra NAME` (`INSPECT_EVAL_LOG_EXTRA`), `-L NAME.ARG=VALUE`
-(`INSPECT_EVAL_LOG_EXTRA_ARGS`) and `--log-extra-config FILE`
-(`INSPECT_EVAL_LOG_EXTRA_CONFIG`) on `inspect eval`, `eval-set` and
-`eval-retry`. The configured extras are stored in `EvalConfig` so retry and
-resume write them again. A failing extra warns and does not fail the eval.
-
-Extras are written beside the log as `<log stem>.<extra name><suffix>`, or in
-a `<log stem>.<extra name>/` directory. An extra is a registered factory that
-returns an async function of a `LogExtraContext`:
-
-```python
-LogExtra = Callable[[LogExtraContext], Awaitable[None]]
-
-
-@log_extra
-def summary(include_scores: bool = True) -> LogExtra:
-    async def write(ctx: LogExtraContext) -> None:
-        async with ctx.open(".md") as f:
-            await f.write(f"# {ctx.header.eval.task}\n\n")
-            async for sample in ctx.samples():
-                await f.write(f"- {sample.id}: {sample.output.completion[:80]}\n")
-
-    return write
-```
-
-`LogExtraContext` has `header` (no samples), `location`, a lazy `samples()`
-iterator, `sample_summaries()`, `path(suffix)` and `open(suffix, binary)`.
-Extras write only through `path()` / `open()`, so Inspect controls names,
-remote storage and overwrite policy. `open()` rather than returning content
-lets an extra order its writes (EEE writes samples before the aggregate that
-holds their checksum). Third-party extras register through entry points like
-other Inspect extensions.
-
-### Open questions
-
-1. **EEE layout beside a log.** The datastore layout cannot be written
-   through `path()`, which always returns `<dir>/<log stem>.<name><suffix>`,
-   and a stem-named aggregate cannot carry `detailed_evaluation_results`.
-   Decide whether run-time EEE omits the link or `path()` allows another
-   layout.
-2. **Listing exclusion.** `*.eee.json` matches the `.json` rule in
-   `is_log_file()`. Exclusion must cover `list_eval_logs()`, the view server,
-   the shard walk and the `logs.json` manifest without loading every extra's
-   entry point. Older Inspect versions and tools that copied `is_log_file()`
-   would still list these files; prefix naming (`eee_<stem>.json`) avoids the
-   rule.
-3. **Sharding.** In `<name>.shards/<k>/`, a `<stem>.eee.json` is listed as a
-   stray JSON log (`src/inspect_ai/log/_shards/_walk.py`), and
-   `inspect log merge-shards` then raises `ShardSetError`. Decide whether
-   extras are written per shard, after the merge, or not for sharded runs.
-4. **Resume and retry cleanup.** `eval_set()` resume skips a finished task,
-   so a crash between log and extra leaves the extra missing. Retry cleanup
-   deletes older logs but not their extras. Decide how an extra is repaired
-   and deleted.
-5. **Staleness.** `inspect log exclude`, re-scoring and other log edits leave
-   extras written beside the log out of date. Decide whether edits rewrite,
-   delete or mark them.
-6. **Persisted arguments.** Registry params store a pydantic argument as a
-   dict (`src/inspect_ai/_util/registry.py`), so `eee(source=EEESource(...))`
-   does not come back as an `EEESource` on retry. Extra arguments must be
-   JSON-only, or retry must rebuild them. Storing `log_extras` in
-   `EvalConfig` is a log schema change, including ts-mono's generated types.
-7. **CLI.** Click splits a `multiple=True` env var on whitespace, so
-   `INSPECT_EVAL_LOG_EXTRA_ARGS='eee.organization_name="Acme Labs"'` gives two
-   arguments. Decide whether `-L` and its env var are worth adding, or
-   provenance comes only from a config file and eval metadata.
-8. **Hooks.** Task-end hooks already run at the same point and log failures
-   as warnings. Say why extras need their own mechanism rather than a hook.
-9. **Failures.** Multi-file writes are not atomic; specify behavior on
-   cancellation, a failing writer, `log_samples=False`, and whether a failure
-   is recorded in the log (a public log schema change).
+1. EEE conversion (`write_eee`) and `--to eee`, with EEE validation in CI.
+2. ATIF conversion (`write_atif`) and `--to atif`.
 
 ## Open questions
 
@@ -473,11 +365,11 @@ other Inspect extensions.
 
 1. **Converter ownership.** Does EEE move its converter into Inspect and
    deprecate its copy, or keep it for logs from older Inspect versions?
-2. **Evaluation identity.** EEE's `evaluation_id` is `dataset/model/timestamp`.
-   Should it include the Inspect `eval_id` so retries and eval sets join
-   cleanly?
-3. **0.4.0.** Whether #374 lands as proposed, which decides whether ATIF ships
-   inside EEE output, beside it, or both.
+2. **Evaluation identity.** EEE's `evaluation_id` ends in the retrieval time,
+   so each conversion of one log gets a new id. Should it include the Inspect
+   `eval_id` so conversions, retries and eval sets join cleanly?
+3. **0.4.0.** Whether #374 lands as proposed, and whether Inspect then writes
+   0.4.0, 0.3.0 or both.
 4. **Metric direction.** EEE requires `metric_config.lower_is_better` for
    every result, and Inspect knows the direction only for its built-in
    metrics. Options:
@@ -495,7 +387,8 @@ other Inspect extensions.
      direction.
    - Ask EEE to accept a missing direction. Nothing is guessed, but it waits
      on an EEE schema change.
-5. **`is_correct`.** Whether EEE settles its interim `is_correct` rule.
+5. **`is_correct`.** Whether EEE settles its interim `is_correct` rule (0.4.0,
+   as proposed, drops the field).
 6. **EEE file uuid.** The aggregate and samples files are named by a
    UUID4-shaped `<uuid>`. Options:
    - Derive it from the log's `eval_id`. Converting the same log again
@@ -515,7 +408,7 @@ other Inspect extensions.
 
 1. **Interleaved reasoning.** Propose a `reasoning` content-part type so block
    order survives.
-2. **Agent identity.** Whether `agent.name` / `agent.version` should be the
-   Inspect solver or agent name with the Inspect version, or user-supplied.
+2. **Agent identity.** Whether `agent.name` should also be settable by the
+   user, for agents the solver name does not identify (e.g. a bridged agent).
 3. **Handoffs.** `as_tool()` subagents embed cleanly; confirm how handoffs that
    return control mid-conversation should be represented.
