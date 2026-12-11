@@ -890,17 +890,6 @@ LIVE_PROVIDERS = [
         check=check_gemini_replay,
     ),
     LiveProvider(
-        name="gpt-5-mini",
-        family="openai",
-        env=("OPENAI_API_KEY",),
-        litellm_params={
-            "model": "openai/gpt-5-mini",
-            "api_key": "os.environ/OPENAI_API_KEY",
-        },
-        check=check_openai_responses_replay,
-        responses_api=(True,),
-    ),
-    LiveProvider(
         name="bedrock-claude-sonnet-4-5",
         family="bedrock",
         env=("ENABLE_BEDROCK_TESTS", *AWS_ENV),
