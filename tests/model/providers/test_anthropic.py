@@ -2496,6 +2496,150 @@ async def test_anthropic_batch_sends_each_header_set_separately() -> None:
     ]
 
 
+def _anthropic_batch_results_client(
+    base_url: str, results_url: str | None, results_requests: list[str]
+) -> AnthropicAPI:
+    """An API whose client serves one ended batch with `results_url`, and records each results request."""
+    import json
+
+    import httpx2
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if not request.url.path.endswith("/results"):
+            return httpx2.Response(
+                200,
+                json={
+                    "id": "msgbatch_1",
+                    "type": "message_batch",
+                    "processing_status": "ended",
+                    "request_counts": {
+                        "processing": 0,
+                        "succeeded": 1,
+                        "errored": 0,
+                        "canceled": 0,
+                        "expired": 0,
+                    },
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "expires_at": "2026-01-02T00:00:00Z",
+                    "ended_at": "2026-01-01T00:00:01Z",
+                    "archived_at": None,
+                    "cancel_initiated_at": None,
+                    "results_url": results_url,
+                },
+            )
+        results_requests.append(str(request.url))
+        line = {
+            "custom_id": "request_1",
+            "result": {
+                "type": "succeeded",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                },
+            },
+        }
+        return httpx2.Response(200, content=json.dumps(line) + "\n")
+
+    return AnthropicAPI(
+        "claude-sonnet-4-6",
+        api_key="proxy-key",
+        base_url=base_url,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    )
+
+
+async def _anthropic_batch_results(api: AnthropicAPI) -> dict[str, Any]:
+    """The results `AnthropicBatcher` fetches for the batch that `api`'s client serves."""
+    from inspect_ai.model._generate_config import BatchConfig
+    from inspect_ai.model._providers._anthropic_batch import AnthropicBatcher
+    from inspect_ai.model._providers.util.batch import Batch
+    from inspect_ai.model._retry import model_retry_config
+
+    batcher = AnthropicBatcher(
+        api.client,
+        BatchConfig(),
+        model_retry_config(
+            "test", 0, None, lambda e: False, lambda ex: None, lambda m, s: None
+        ),
+    )
+    try:
+        return await batcher._handle_batch_result(Batch("msgbatch_1", {}), True)
+    finally:
+        await api.aclose()
+
+
+_BATCH_RESULTS_PATH = "/v1/messages/batches/msgbatch_1/results"
+
+
+@pytest.mark.parametrize(
+    "base_url,results_url,expected_url",
+    [
+        pytest.param(
+            "https://proxy.example/anthropic",
+            f"https://api.anthropic.com{_BATCH_RESULTS_PATH}?page=1",
+            f"https://proxy.example/anthropic{_BATCH_RESULTS_PATH}?page=1",
+            id="anthropic-url-behind-proxy",
+        ),
+        pytest.param(
+            "https://proxy.example/anthropic",
+            f"https://proxy.example/anthropic{_BATCH_RESULTS_PATH}",
+            f"https://proxy.example/anthropic{_BATCH_RESULTS_PATH}",
+            id="proxy-url-behind-proxy",
+        ),
+        pytest.param(
+            "https://proxy.example/anthropic",
+            f"https://files.example{_BATCH_RESULTS_PATH}",
+            f"https://files.example{_BATCH_RESULTS_PATH}",
+            id="other-host-behind-proxy",
+        ),
+        pytest.param(
+            "https://api.anthropic.com",
+            f"https://api.anthropic.com{_BATCH_RESULTS_PATH}",
+            f"https://api.anthropic.com{_BATCH_RESULTS_PATH}",
+            id="anthropic-url-direct",
+        ),
+        pytest.param(
+            "https://api.anthropic.com",
+            f"https://files.example{_BATCH_RESULTS_PATH}",
+            f"https://files.example{_BATCH_RESULTS_PATH}",
+            id="other-host-direct",
+        ),
+    ],
+)
+async def test_anthropic_batch_results_requested_through_base_url(
+    base_url: str, results_url: str, expected_url: str
+) -> None:
+    """A results_url on Anthropic's host is requested through a base_url on another host; any other is requested as it is."""
+    results_requests: list[str] = []
+    api = _anthropic_batch_results_client(base_url, results_url, results_requests)
+
+    results = await _anthropic_batch_results(api)
+
+    assert list(results) == ["request_1"]
+    assert results_requests == [expected_url]
+
+
+async def test_anthropic_batch_results_without_results_url_raises() -> None:
+    """A batch with no results_url raises rather than requesting anything."""
+    from anthropic import AnthropicError
+
+    results_requests: list[str] = []
+    api = _anthropic_batch_results_client(
+        "https://proxy.example/anthropic", None, results_requests
+    )
+
+    with pytest.raises(AnthropicError, match="no results_url"):
+        await _anthropic_batch_results(api)
+
+    assert results_requests == []
+
+
 @pytest.fixture
 def _warn_once_messages() -> Any:
     # warn_once dedupes via a module-level list; clear it and yield it so the
