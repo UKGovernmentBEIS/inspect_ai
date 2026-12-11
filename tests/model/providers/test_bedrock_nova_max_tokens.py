@@ -662,9 +662,14 @@ def test_claude_read_timeout(
     [
         ("meta.llama3-1-405b-instruct-v1:0", 4096),
         ("us.meta.llama3-2-90b-instruct-v1:0", 4096),
+        # Bedrock accepts 8,192 for these three
+        ("meta.llama3-1-8b-instruct-v1:0", 8192),
+        ("meta.llama3-1-70b-instruct-v1:0", 8192),
+        ("us.meta.llama3-3-70b-instruct-v1:0", 8192),
         # the 8B and 70B Llama 3 models can output no more than 2,048 tokens
         ("meta.llama3-70b-instruct-v1:0", 2048),
         ("meta.llama3-8b-instruct-v1:0", 2048),
+        ("mistral.mistral-large-2402-v1:0", 8192),
         ("mistral.mistral-large-2407-v1:0", 8192),
         ("amazon.nova-lite-v1:0", 10_000),
         ("us.amazon.nova-2-lite-v1:0", 32_000),
@@ -684,6 +689,8 @@ def test_claude_read_timeout(
         ("mistral.mistral-small-2402-v1:0", None),
         ("us.deepseek.r1-v1:0", None),
         ("writer.palmyra-vision-7b", None),
+        # Mistral Large 3 accepts far more than the 2024 models' 8,192 tokens
+        ("mistral.mistral-large-3-675b-instruct", None),
     ],
 )
 def test_default_max_tokens_by_family(model_name: str, expected: int | None) -> None:

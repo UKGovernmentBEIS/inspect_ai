@@ -683,8 +683,9 @@ For other model families, the default `max_tokens` on the `bedrock` provider is:
 | OpenAI GPT-OSS | 64,000 |
 | Amazon Nova 2 | 32,000 (no limit with `reasoning_effort="high"`, which Nova requires) |
 | Other Amazon Nova models | 10,000 |
-| Llama 3 | 4,096 (2,048 for the 8B and 70B models) |
-| Llama 4, Mistral Large, Mistral 7B | 8,192 |
+| Llama 3.1 8B and 70B, Llama 3.3 70B | 8,192 |
+| Other Llama 3 models | 4,096 (2,048 for Llama 3 8B and 70B) |
+| Llama 4, Mistral Large 2402 and 2407, Mistral 7B | 8,192 |
 | Mixtral | 4,096 |
 | Writer Palmyra X4, X5 | 8,192 |
 | Any other family | no limit sent |
