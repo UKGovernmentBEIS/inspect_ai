@@ -2217,3 +2217,26 @@ async def test_openai_computer_tool_result_without_screenshot() -> None:
     )
     output = await model.generate([user, output.message, error], tools=tools)
     assert output.error is None
+
+
+async def test_openai_assistant_message_with_null_tool_calls() -> None:
+    """An assistant message with "tool_calls": null must be read as no tool calls.
+
+    The Chat Completions bridge emits tool_calls=None when a response contains
+    no tool calls, and the openai-python client appends the returned assistant
+    message verbatim before calling the API again. The null value must not be
+    iterated over (it previously raised TypeError: 'NoneType' object is not
+    iterable). A null value, an empty list and a missing key must all behave
+    the same way.
+    """
+    from inspect_ai.model._openai import messages_from_openai
+
+    for message in (
+        {"role": "assistant", "content": "hi", "tool_calls": None},
+        {"role": "assistant", "content": "hi", "tool_calls": []},
+        {"role": "assistant", "content": "hi"},
+    ):
+        chat_messages = await messages_from_openai([message])
+        assert len(chat_messages) == 1
+        assert isinstance(chat_messages[0], ChatMessageAssistant)
+        assert chat_messages[0].tool_calls is None

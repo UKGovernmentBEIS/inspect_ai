@@ -851,7 +851,12 @@ async def messages_from_openai(
                 content.insert(0, reasoning)
 
             # return message
-            if "tool_calls" in message:
+            # NOTE: a client may send back an assistant message with
+            # "tool_calls": null (the Chat Completions bridge emits None when
+            # there are no tool calls, and the openai-python client appends the
+            # returned message verbatim before calling the API again). Treat
+            # null, an empty list and a missing key alike.
+            if message.get("tool_calls"):
                 tool_calls: list[ToolCall] = []
                 for call in message["tool_calls"]:
                     # TODO: For now, we don't yet support "custom" tool calls
