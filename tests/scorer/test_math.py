@@ -186,6 +186,51 @@ async def test_parse_success_with_wrong_value_has_no_reason() -> None:
     assert result.answer == "5"
 
 
+@pytest.mark.parametrize(
+    ("output", "expected_status"),
+    [
+        pytest.param(
+            "We analyse the domain of the function.\n"
+            "Final answer: every point where the function is continuous\n"
+            "the set is open (0, 1)",
+            "answer_parse_error",
+            id="code_shaped_fallback",
+        ),
+        pytest.param(
+            "Final answer: every point where the function is continuous\n"
+            "the set is open (0, 1)\n"
+            "42",
+            "answer_parse_error",
+            id="code_shaped_fallback_before_matching_number",
+        ),
+        pytest.param(
+            "To find the determinant we expand along the first row.\n"
+            "Final answer: the matrix is singular, so no inverse exists\n"
+            r"\det A = 0",
+            "answer_limit",
+            id="eager_operation_fallback",
+        ),
+        pytest.param(
+            "The answer is: a repeating decimal that never terminates\n0." + "3" * 300,
+            "answer_limit",
+            id="oversized_literal_fallback",
+        ),
+    ],
+)
+async def test_fallback_over_limit_or_unsafe_candidate_records_invalid_response_format(
+    output: str, expected_status: str
+) -> None:
+    scorer = math()
+    state = simple_task_state(model_output=output)
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    assert result.value == INCORRECT
+    assert result.reason == "invalid_response_format"
+    assert result.metadata == {"math_scorer_status": expected_status}
+    assert result.answer == output
+
+
 def test_plain_and_latex_parsers_do_not_call_parse_expr(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
