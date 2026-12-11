@@ -3,13 +3,33 @@ from unittest.mock import patch
 
 import pytest
 
-from inspect_ai.scorer import Score, krippendorff_alpha, value_to_float
+from inspect_ai import Epochs, Task, eval
+from inspect_ai.dataset import Sample
+from inspect_ai.scorer import (
+    Score,
+    Scorer,
+    Target,
+    krippendorff_alpha,
+    mean,
+    multi_scorer,
+    scorer,
+    value_to_float,
+)
 from inspect_ai.scorer._metric import SampleScore
+from inspect_ai.scorer._metrics.krippendorff import KrippendorffLevel
+from inspect_ai.solver import TaskState
 
 
 def _nominal_warning_emitted(mock_logger) -> bool:
     return any(
         call.args and "nominal level applied to numeric data" in call.args[0]
+        for call in mock_logger.warning.call_args_list
+    )
+
+
+def _mixed_types_warning_emitted(mock_logger) -> bool:
+    return any(
+        call.args and "mix string and non-string ratings" in call.args[0]
         for call in mock_logger.warning.call_args_list
     )
 
@@ -156,6 +176,23 @@ def test_krippendorff_ordinal_text_without_to_float_raises():
         alpha(_sample_scores([["low", "low"], ["high", "high"]]))
 
 
+@pytest.mark.parametrize("level", ["ordinal", "interval"])
+@pytest.mark.parametrize(
+    "data",
+    [
+        [["C", "C"], ["I", "P"], ["P", "P"], ["N", "C"]],
+        [["1", "2"], ["4", "4"], ["5", "3.5"]],
+        [["yes", "no"], ["True", "true"], ["no", "false"]],
+    ],
+)
+def test_krippendorff_known_string_labels_use_value_to_float(
+    level: KrippendorffLevel, data: list[list[str]]
+):
+    expected = krippendorff_alpha(level=level, to_float=value_to_float())
+    actual = krippendorff_alpha(level=level)
+    assert actual(_sample_scores(data)) == expected(_sample_scores(data))
+
+
 # ---------------------------------------------------------------------------
 # footgun mitigations
 # ---------------------------------------------------------------------------
@@ -182,6 +219,221 @@ def test_krippendorff_nominal_on_strings_does_not_warn():
     assert not _nominal_warning_emitted(mock_logger)
 
 
+def test_krippendorff_nominal_compares_labels_exactly():
+    # 1 and "1" are different categories; 1, 1.0 and True are the same
+    alpha = krippendorff_alpha()
+    assert alpha(_sample_scores([[1, "1", 1.0], [0, 0, 0]])) == alpha(
+        _sample_scores([["a", "b", "a"], ["c", "c", "c"]])
+    )
+    assert alpha(_sample_scores([[1, True, 1.0], [0, 0, 0]])) == 1.0
+    assert alpha(_sample_scores([["Yes", "yes"], ["no", "no"]])) < 1.0
+
+
+@pytest.mark.parametrize(
+    "data", [[[1, "1", 1.0], [0, 0, 0]], [["C", True], ["I", "I"]]]
+)
+def test_krippendorff_nominal_on_mixed_types_warns(data):
+    alpha = krippendorff_alpha()
+    with patch("inspect_ai.scorer._metrics.krippendorff.logger") as mock_logger:
+        alpha(_sample_scores(data))
+    assert _mixed_types_warning_emitted(mock_logger)
+
+
+@pytest.mark.parametrize(
+    "data", [[["a", "b"], ["b", "b"]], [[1, True], [0, 0]], [["a", "a"], [1, 1]]]
+)
+def test_krippendorff_nominal_on_one_type_per_sample_does_not_warn(data):
+    alpha = krippendorff_alpha()
+    with patch("inspect_ai.scorer._metrics.krippendorff.logger") as mock_logger:
+        alpha(_sample_scores(data))
+    assert not _mixed_types_warning_emitted(mock_logger)
+
+
+@pytest.mark.parametrize("level", ["ordinal", "interval"])
+def test_krippendorff_lowercase_grades_without_to_float_raise(
+    level: KrippendorffLevel,
+):
+    # value_to_float() matches "C"/"I" exactly, so lowercase grades are unknown
+    with pytest.raises(ValueError, match="non-numeric rating 'c'"):
+        krippendorff_alpha(level=level)(_sample_scores([["c", "i"], ["i", "i"]]))
+
+
 def test_krippendorff_invalid_level_raises():
     with pytest.raises(ValueError, match="unsupported level"):
         krippendorff_alpha(level="ratio")
+
+
+# ---------------------------------------------------------------------------
+# multi_scorer(reducer="collect") panel in an eval
+# ---------------------------------------------------------------------------
+
+_PANEL_LABELS = {
+    1: ["safe", "safe", "safe"],
+    2: ["unsafe", "unsafe", "unsafe"],
+    3: ["safe", "unsafe", "safe"],
+    4: ["unsafe", "unsafe", "unsafe"],
+}
+
+
+@scorer(metrics=[])
+def _panel_judge(index: int, fail_sample: int | None = None) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        if state.sample_id == fail_sample and state.epoch == 2:
+            return Score.unscored(reason="scoring_failed")
+        return Score(value=_PANEL_LABELS[int(state.sample_id)][index])
+
+    return score
+
+
+@scorer(metrics=[krippendorff_alpha()])
+def _panel(fail_sample: int | None = None) -> Scorer:
+    return multi_scorer(
+        [_panel_judge(0), _panel_judge(1), _panel_judge(2, fail_sample)], "collect"
+    )
+
+
+def _panel_task(fail_sample: int | None = None) -> Task:
+    return Task(
+        dataset=[Sample(input="q", target="t", id=id) for id in _PANEL_LABELS],
+        scorer=_panel(fail_sample),
+    )
+
+
+def test_krippendorff_panel_keeps_string_labels():
+    log = eval(_panel_task(), model="mockllm/model", display="none")[0]
+    assert log.status == "success"
+    assert log.results is not None
+    # krippendorff 0.9.0 package, nominal, safe=0 and unsafe=1
+    actual = log.results.scores[0].metrics["krippendorff_alpha"].value
+    assert actual == pytest.approx(0.6857142857142857)
+
+
+@pytest.mark.parametrize("epochs", [2, Epochs(2, "mean")])
+def test_krippendorff_panel_with_epochs_and_unscored_judge(epochs: int | Epochs):
+    log = eval(
+        _panel_task(fail_sample=1),
+        epochs=epochs,
+        model="mockllm/model",
+        display="none",
+    )[0]
+    assert log.status == "success", log.error
+    assert log.results is not None
+    # each epoch is a unit; sample 1's second epoch has two ratings
+    # (krippendorff 0.9.0 package on those 8 units, the missing rating as nan)
+    actual = log.results.scores[0].metrics["krippendorff_alpha"].value
+    assert actual == pytest.approx(0.6507936507936508)
+
+
+_GRADES = {
+    1: ["C", "C", "P"],
+    2: ["I", "I", "I"],
+    3: ["C", "P", "I"],
+    4: ["P", "C", "C"],
+}
+
+
+@scorer(metrics=[])
+def _grade_judge(index: int) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=_GRADES[int(state.sample_id)][index])
+
+    return score
+
+
+@pytest.mark.parametrize("level", ["ordinal", "interval"])
+def test_krippendorff_panel_orders_grades_without_to_float(level: KrippendorffLevel):
+    # model_graded_qa() judges return C/P/I; read unreduced, they still need an order
+    task = Task(
+        dataset=[Sample(input="q", target="t", id=id) for id in _GRADES],
+        scorer=multi_scorer([_grade_judge(i) for i in range(3)], "collect"),
+        metrics=[krippendorff_alpha(level=level)],
+    )
+    log = eval(task, model="mockllm/model", display="none")[0]
+    assert log.status == "success", log.error
+    assert log.results is not None
+    expected = krippendorff_alpha(level=level, to_float=value_to_float())(
+        _sample_scores(_GRADES.values())
+    )
+    actual = log.results.scores[0].metrics["krippendorff_alpha"].value
+    assert actual == pytest.approx(expected)
+
+
+_ORDER_LABELS = ("I", "P", "C")
+_ORDER_UNSCORED = {(1, 0), (2, 2)}
+
+
+@scorer(metrics=[])
+def _order_judge(index: int) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        if (state.epoch, index) in _ORDER_UNSCORED:
+            return Score.unscored(reason="scoring_failed")
+        return Score(value=_ORDER_LABELS[index])
+
+    return score
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (0, 2, 1)])
+def test_krippendorff_panel_does_not_depend_on_judge_order(order: tuple[int, ...]):
+    task = Task(
+        dataset=[Sample(input="q", target="t")],
+        scorer=multi_scorer([_order_judge(i) for i in order], "collect"),
+        metrics=[krippendorff_alpha()],
+    )
+    log = eval(task, epochs=2, model="mockllm/model", display="none")[0]
+    assert log.status == "success", log.error
+    assert log.results is not None
+    # epoch 1 is rated by judges 1 and 2, epoch 2 by judges 0 and 1
+    expected = krippendorff_alpha()(_sample_scores([["P", "C"], ["I", "P"]]))
+    assert expected == pytest.approx(-0.2)
+    actual = log.results.scores[0].metrics["krippendorff_alpha"].value
+    assert actual == pytest.approx(expected)
+
+
+def _metric_value(log, name: str) -> float:
+    assert log.results is not None
+    entries = [s for s in log.results.scores if name in s.metrics]
+    assert len(entries) == 1
+    return entries[0].metrics[name].value
+
+
+def test_krippendorff_panel_with_reduced_metric_has_two_result_entries():
+    # krippendorff_alpha() reads unreduced scores and mean() reduced ones, so the
+    # results have one entry for each, even at epochs=1 (as frequency() + mean())
+    task = Task(
+        dataset=[Sample(input="q", target="t", id=id) for id in _GRADES],
+        scorer=multi_scorer([_grade_judge(i) for i in range(3)], "collect"),
+        metrics=[krippendorff_alpha(), mean()],
+    )
+    log = eval(task, model="mockllm/model", display="none")[0]
+    assert log.status == "success", log.error
+    assert log.results is not None
+    assert len(log.results.scores) == 2
+    by_reducer = {s.reducer: set(s.metrics) for s in log.results.scores}
+    assert by_reducer == {"mean": {"mean"}, None: {"krippendorff_alpha"}}
+    assert _metric_value(log, "krippendorff_alpha") == pytest.approx(
+        krippendorff_alpha()(_sample_scores(_GRADES.values()))
+    )
+
+
+@scorer(metrics=[])
+def _level_judge(index: int) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=["low", "high"][(int(state.sample_id) + index) % 2])
+
+    return score
+
+
+def test_krippendorff_panel_unknown_ordinal_labels_end_eval_with_error():
+    # without to_float, "low"/"high" have no order; on main epoch reduction
+    # mapped both to 0.0 and the eval succeeded
+    task = Task(
+        dataset=[Sample(input="q", target="t", id=id) for id in (1, 2, 3)],
+        scorer=multi_scorer([_level_judge(i) for i in range(2)], "collect"),
+        metrics=[krippendorff_alpha(level="ordinal")],
+    )
+    log = eval(task, model="mockllm/model", display="none")[0]
+    assert log.status == "error"
+    assert log.results is None
+    assert log.error is not None
+    assert "non-numeric rating" in log.error.message
+    assert "to_float" in log.error.message
