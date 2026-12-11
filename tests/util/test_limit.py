@@ -690,6 +690,49 @@ def test_reached_returns_none_without_a_limit(kind: str, raise_for_equal: bool) 
         assert node._reached(raise_for_equal) is None
 
 
+@pytest.mark.parametrize("kind", _REACHED_KINDS)
+def test_check_self_raises_the_budget_a_subscriber_sets_during_its_event(
+    kind: str,
+) -> None:
+    transcript = Transcript()
+    init_transcript(transcript)
+    with _reached_node(kind, "over") as node:
+        original = node.limit
+        retuned = 2.0 if isinstance(node, _CostLimit) else 10
+
+        def retune(event: object) -> None:
+            if not isinstance(event, SampleLimitEvent):
+                return
+            if isinstance(node, _CostLimit):
+                node.limit = 2.0
+            else:
+                node.limit = 10
+
+        transcript._subscribe(retune)
+        probe = node._reached()
+        assert probe is not None
+        with pytest.raises(LimitExceededError) as exc_info:
+            node._check_self()
+
+    events = [e for e in transcript.events if isinstance(e, SampleLimitEvent)]
+    assert [(e.limit, e.message) for e in events] == [(original, probe.message)]
+    assert exc_info.value.limit == retuned
+    assert exc_info.value.message == probe.message
+
+
+def test_reached_raises_a_formula_evaluation_error_without_an_event() -> None:
+    transcript = Transcript()
+    init_transcript(transcript)
+    with _TokenLimit(10, type="output / (input - input)") as node:
+        node.record(ModelUsage(input_tokens=5, output_tokens=5))
+        with pytest.raises(ValueError):
+            node._reached()
+        with pytest.raises(ValueError):
+            node._check_self()
+
+    assert _limit_events(transcript) == []
+
+
 def test_exit_check_raises_the_owners_exceeded_limits() -> None:
     with token_limit(5):
         record_model_usage(ModelUsage(total_tokens=10))

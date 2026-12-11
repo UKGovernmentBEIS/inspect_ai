@@ -641,12 +641,17 @@ A runtime that subclasses the private node classes must keep its
 `_check_self()` overrides' signature in step with the base class's, since the
 combined and pre-dispatch checks call them, and must decide ownership over every member of `limits`,
 not by `source` alone, which names only the primary limit. A runtime can ask a
-token, cost or turn node for the error a check would raise, without raising it
-or logging an event, through its `_reached(raise_for_equal)`: it returns the
-`LimitExceededError` that `_check_self(raise_for_equal)` would raise for the
-node's current usage (same comparison, type, value, limit, message and
-source), or `None`. The base classes' `_check_self()` logs the
-`SampleLimitEvent` for that error and raises it.
+token, cost or turn node for the base class's limit decision on its current
+usage, without raising it or logging an event, through its
+`_reached(raise_for_equal)`: it returns the `LimitExceededError` that the base
+`_check_self(raise_for_equal)` would raise (same comparison, type, value,
+limit, message and source), or `None`. An override of `_check_self()` may
+apply more policy, which `_reached()` does not report. A token formula that
+fails to evaluate raises its `ValueError` from `_reached()`, as from
+`_check_self()`. The base `_check_self()` logs the `SampleLimitEvent` for the
+error and raises it, with the value and limit read after the event is
+delivered, so a transcript subscriber that changes the node then is reflected
+in the raised error.
 
 The sample's time limit (a cancel scope) and working limit (a sample-wide
 cancellation) are outside these guarantees: they end the sample by
