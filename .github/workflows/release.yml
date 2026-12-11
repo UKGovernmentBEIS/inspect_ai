@@ -149,6 +149,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      tag-commit: ${{ steps.tag.outputs.commit }}
       commit: ${{ steps.check.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,6 +157,14 @@ jobs:
           ref: refs/tags/${{ needs.release-please.outputs.tag }}
           submodules: true
           persist-credentials: false
+
+      # Both jobs check the tag out by name. The build job builds only this
+      # commit, so a tag moved after this job read it is not built. Recorded
+      # here, before any step from the tag runs and whether or not the tag has
+      # the check.
+      - name: Record the tag's commit
+        id: tag
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       # The tag's own check, as the build job runs the tag's own build-dist. A
       # recovery run for a tag older than the check has neither: this step is
@@ -190,15 +199,22 @@ jobs:
           submodules: true
           persist-credentials: false
 
+      # The last check is made here, not left to the tag's build-dist: a tag
+      # moved to a commit from before the viewer check has a build-dist that
+      # does not compare commits.
       - name: Check release tag
         env:
           TAG: ${{ needs.release-please.outputs.tag }}
+          VIEWER_TAG_COMMIT: ${{ needs.viewer.outputs.tag-commit }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
           [[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
             fail "Tag '$TAG' is not a release version (X.Y.Z)"
           git merge-base --is-ancestor HEAD origin/main ||
             fail "Tag $TAG is not on main"
+          COMMIT=$(git rev-parse HEAD)
+          [ "$COMMIT" = "$VIEWER_TAG_COMMIT" ] ||
+            fail "Tag $TAG is at $COMMIT, but the viewer job read it at '$VIEWER_TAG_COMMIT'"
 
       - uses: ./.github/actions/build-dist
         with:

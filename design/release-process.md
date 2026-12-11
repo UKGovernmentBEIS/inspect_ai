@@ -185,10 +185,26 @@ runner, of its own: no npm code runs where the distributions are built. The
 uploads nothing. The job that builds the distributions runs only if it
 succeeded, checks out the same ref itself, and takes one value from it: the
 `commit` output, which `check-viewer-dist` writes before it installs the
-viewer's dependencies. `build-dist` fails unless its checkout is at that
-commit (`viewer-dist.sh packaged <commit>`), so a tag that moved between the
-two checkouts stops the build. In `publish-parity.yml` a `version` job
-resolves the version for both jobs.
+viewer's dependencies. The comparison names that commit, so a build that
+leaves the checkout at another commit is still compared with the one the job
+reports. `build-dist` fails unless its checkout is at that commit
+(`viewer-dist.sh packaged <commit>`), so a tag that moved between the two
+checkouts stops the build. In `publish-parity.yml` a `version` job resolves
+the version for both jobs.
+
+`release.yml` checks a tag out by name in both jobs, and builds with the
+`build-dist` at the tag, which at a commit from before the check does not
+compare commits. So its `viewer` job also records the commit it read the tag
+at, in a step of the workflow, and `build`'s `Check release tag` step fails
+unless its checkout is at that commit. `publish.yml` and
+`release-pr-checks.yml` need no such step: their checkouts are of the run's
+own commit, which `actions/checkout` pins, and their workflow and `build-dist`
+come from that commit too.
+
+The `viewer` job still relies on the viewer's locked dependencies for its own
+verdict: code that runs in the build can write to that job's checkout, scripts
+and runner. It cannot reach the checkout, scripts or files of the job that
+builds the distributions.
 
 The distributions package the bundle's files from the checkout, not from the
 commit. So `build-dist` also fails unless the checkout's `dist` directory

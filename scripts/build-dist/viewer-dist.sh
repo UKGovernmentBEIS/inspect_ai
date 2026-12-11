@@ -6,7 +6,9 @@
 # .github/workflows/log_viewer.yml.
 #
 #   viewer-dist.sh export <dir>       write the pinned ts-mono commit's files to <dir>
-#   viewer-dist.sh check <build>      compare a viewer build with the committed bundle
+#   viewer-dist.sh check <build> [<commit>]
+#                                     compare a viewer build with the bundle committed
+#                                     in <commit> (default: HEAD)
 #   viewer-dist.sh packaged <commit>  fail unless the checkout is at <commit> and its
 #                                     bundle files are the committed bundle
 set -euo pipefail
@@ -71,12 +73,12 @@ tree_of() {
   GIT_INDEX_FILE="$index" git --git-dir="$git_dir" write-tree
 }
 
-# Prints the id of the committed bundle's tree; fails if the commit has no
-# such directory.
+# Prints the id of the bundle's tree in a commit (default: HEAD); fails if
+# the commit has no such directory.
 committed_tree() {
-  local entry
-  entry="$(git ls-tree HEAD "$DIST")"
-  [ "${entry%% *}" = 040000 ] && git rev-parse "HEAD:$DIST"
+  local commit="${1:-HEAD}" entry
+  entry="$(git ls-tree "$commit" "$DIST")"
+  [ "${entry%% *}" = 040000 ] && git rev-parse "$commit:$DIST"
 }
 
 NOT_COMMITTED="$DIST is missing or not a directory in the commit."
@@ -86,8 +88,16 @@ NOT_COMMITTED="$DIST is missing or not a directory in the commit."
 # and the working tree follows .gitignore and .gitattributes, which a pull
 # request controls. A tree hash covers paths, contents, modes, symlinks and
 # submodules. Source maps are built but not committed.
+#
+# check-viewer-dist names the commit, which it recorded before the build ran,
+# so a build that leaves the checkout at another commit is still compared
+# with the commit the job reports.
 check_dist() {
-  local build="$1" built committed
+  local build="$1" commit="$2" built committed
+  if ! git rev-parse --verify --quiet "$commit^{commit}" > /dev/null
+  then
+    fail "'$commit' is not a commit in this checkout."
+  fi
   if [ ! -d "$build" ]
   then
     fail "Viewer build output $build not found."
@@ -95,7 +105,7 @@ check_dist() {
   build="$(cd "$build" && pwd)"
   find "$build" -type f -name '*.map' -delete
   built="$(tree_of "$build")"
-  committed="$(committed_tree)" || fail "$NOT_COMMITTED"
+  committed="$(committed_tree "$commit")" || fail "$NOT_COMMITTED"
   if [ "$built" != "$committed" ]
   then
     git --no-pager diff --stat "$committed" "$built"
@@ -154,11 +164,12 @@ check_packaged() {
 }
 
 usage() {
-  fail "Usage: viewer-dist.sh export <dir> | check <build> | packaged <commit>"
+  fail "Usage: viewer-dist.sh export <dir> | check <build> [<commit>] | packaged <commit>"
 }
 
 case "${1:-}" in
-  export | check | packaged) [ "$#" -eq 2 ] || usage ;;
+  export | packaged) [ "$#" -eq 2 ] || usage ;;
+  check) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || usage ;;
   *) usage ;;
 esac
 
@@ -171,6 +182,6 @@ cd "$(git rev-parse --show-toplevel)"
 
 case "$1" in
   export) export_source "$path" ;;
-  check) check_dist "$path" ;;
+  check) if [ "$#" -eq 3 ]; then check_dist "$path" "$3"; else check_dist "$path" HEAD; fi ;;
   packaged) check_packaged "$2" ;;
 esac

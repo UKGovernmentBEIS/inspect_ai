@@ -61,10 +61,13 @@ runs:
         rm -rf apps/inspect/dist
         pnpm --filter @meridianlabs/log-viewer --fail-if-no-match build
 
+    # Compared with the commit recorded before the build, the one this action
+    # reports, whatever the checkout's HEAD is by now.
     - name: Check committed viewer bundle
       shell: bash
       working-directory: ${{ inputs.source }}
       env:
         VIEWER_SCRIPT: ${{ github.action_path }}/../../../scripts/build-dist/viewer-dist.sh
         VIEWER_BUILD: ${{ steps.viewer.outputs.dir }}/apps/inspect/dist
-      run: bash "$VIEWER_SCRIPT" check "$VIEWER_BUILD"
+        VIEWER_COMMIT: ${{ steps.viewer.outputs.commit }}
+      run: bash "$VIEWER_SCRIPT" check "$VIEWER_BUILD" "$VIEWER_COMMIT"
