@@ -649,6 +649,54 @@ def test_evals_df_multiple_eval_logs():
     assert len(df) == 4
 
 
+def test_dataframes_resolve_eval_log_attachments(tmp_path: Path):
+    text = " ".join(["attachment content"] * 100)
+    log = eval(
+        Task(dataset=[Sample(input=text)]),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+
+    assert log.samples is not None
+    assert log.samples[0].attachments
+
+    path_content = messages_df(log.location, quiet=True)["content"].iloc[0]
+    object_content = messages_df(log, quiet=True)["content"].iloc[0]
+    assert object_content == path_content
+    assert "attachment://" not in object_content
+
+    path_input = events_df(
+        log.location,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+        quiet=True,
+    )["model_event_input"].iloc[0]
+    object_input = events_df(
+        log,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+        quiet=True,
+    )["model_event_input"].iloc[0]
+    assert object_input == path_input
+    assert "attachment://" not in object_input
+
+    path_call = events_df(
+        log.location,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+        quiet=True,
+    )["model_event_call"].iloc[0]
+    object_call = events_df(
+        log,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+        quiet=True,
+    )["model_event_call"].iloc[0]
+    assert object_call == path_call
+    assert "attachment://" not in object_call
+
+
 def test_messages_df_eval_log():
     log = read_eval_log(str(SECURITY_GUIDE_LOG))
     df = messages_df(log)
