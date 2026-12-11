@@ -11,6 +11,7 @@ turn says and reasons too (see `_turn_content`).
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 from typing import Literal, NamedTuple, cast
 
 from shortuuid import uuid as shortuuid
@@ -207,6 +208,35 @@ def person_answered(approval: Approval, offered: list[ApprovalDecision]) -> bool
     return approval.decision in offered and not approval_cancelled(approval)
 
 
+@dataclass
+class Notice:
+    """A line a question's view carries above its context, such as when the question expires."""
+
+    pending: str
+    """The line the question shows while it waits for an answer."""
+    closed: str | None = None
+    """The line the finished card shows in its place, set by whoever learns how the question ended before it does. None leaves the finished card without a line, as for a question a person answered."""
+
+
+def view_with_notice(view: ToolCallView, notice: str) -> ToolCallView:
+    """A view with a notice above the call's context.
+
+    The notice is in bold where the context is markdown or there is none. A plain text context stays plain text: the surfaces fill in the call's arguments after this, so it can't be put in a code block here.
+    """
+    context = view.context
+    if context is None:
+        context = ToolCallContent(format="markdown", content=f"**{notice}**")
+    elif context.format == "markdown":
+        context = context.model_copy(
+            update={"content": f"**{notice}**\n\n{context.content}"}
+        )
+    else:
+        context = context.model_copy(
+            update={"content": f"{notice}\n\n{context.content}"}
+        )
+    return view.model_copy(update={"context": context})
+
+
 async def ask_about_turn(
     approve: Approver,
     turn: ChatMessageAssistant | None,
@@ -214,6 +244,7 @@ async def ask_about_turn(
     offered: list[ApprovalDecision],
     conversation: list[ChatMessage],
     content_in_view: bool = False,
+    notice: Notice | None = None,
 ) -> Approval:
     """Ask a person about a model's whole turn, as one prompt.
 
@@ -227,9 +258,14 @@ async def ask_about_turn(
         conversation: The conversation to give the approval surface.
         content_in_view: Whether the view holds the turn's reasoning and
             text. See `turn_prompt`.
+        notice: A line for the question's view. See `_ask_with`.
     """
     return await _ask_with(
-        approve, turn_prompt(turn, escalations, content_in_view), offered, conversation
+        approve,
+        turn_prompt(turn, escalations, content_in_view),
+        offered,
+        conversation,
+        notice,
     )
 
 
@@ -243,6 +279,7 @@ async def ask_about_request(
     escalations: Sequence[tuple[str, str | None]],
     offered: list[ApprovalDecision],
     conversation: list[ChatMessage],
+    notice: Notice | None = None,
 ) -> Approval:
     """Ask a person about the request a model is about to be sent, as one prompt.
 
@@ -259,12 +296,14 @@ async def ask_about_request(
             gave one.
         offered: The choices the person may pick.
         conversation: The conversation to give the approval surface.
+        notice: A line for the question's view. See `_ask_with`.
     """
     return await _ask_with(
         approve,
         request_prompt(model, sent, shown, tools, tool_choice, escalations),
         offered,
         conversation,
+        notice,
     )
 
 
@@ -283,28 +322,37 @@ async def _ask_with(
     prompt: Prompt,
     offered: list[ApprovalDecision],
     conversation: list[ChatMessage],
+    notice: Notice | None = None,
 ) -> Approval:
     # deferred: the ACP shim imports `acp.schema`, which only matters once a
     # person is asked
     from inspect_ai.approval._human.acp import finish_approval_card
 
+    # a notice's `pending` line is shown while the question waits
+    view = prompt.view
+    if notice is not None:
+        view = view_with_notice(view, notice.pending)
     status: Literal["completed", "failed"] = "failed"
     try:
         if prompt.said is not None:
             approval = await approve_with_text_in_view(
-                approve, prompt.said, prompt.call, prompt.view, conversation
+                approve, prompt.said, prompt.call, view, conversation
             )
         else:
-            approval = await approve(
-                prompt.message, prompt.call, prompt.view, conversation
-            )
+            approval = await approve(prompt.message, prompt.call, view, conversation)
         if person_answered(approval, offered):
             status = "completed"
         return approval
     finally:
-        # no tool event completes the card the prompt opened; a prompt that
-        # ended without one of the choices failed
-        finish_approval_card(prompt.call, prompt.view, status)
+        # No tool event completes the card the prompt opened; a prompt that
+        # ended without one of the choices failed. A failed card carries the
+        # notice's `closed` line, read here as the question ends. A card a
+        # person answered carries none, even if the question closed as they
+        # answered: it no longer says when it expires.
+        finished = prompt.view
+        if status == "failed" and notice is not None and notice.closed is not None:
+            finished = view_with_notice(finished, notice.closed)
+        finish_approval_card(prompt.call, finished, status)
 
 
 def request_prompt(

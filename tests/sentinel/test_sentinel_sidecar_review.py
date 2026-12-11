@@ -18,6 +18,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, cast
 
 import anyio
@@ -37,7 +38,7 @@ from test_helpers.utils import skip_if_trio
 from inspect_ai import Task
 from inspect_ai import eval as inspect_eval
 from inspect_ai._control.pause import pause_process, process_paused, resume_process
-from inspect_ai._sentinel._person import held_call_view
+from inspect_ai._sentinel._person import held_call_view, view_with_notice
 from inspect_ai._sentinel._sidecar import _lookup as lookup_module
 from inspect_ai._sentinel._sidecar import _review as review_module
 from inspect_ai._sentinel._sidecar._act import refused_output
@@ -183,6 +184,8 @@ class ReviewingSidecar(StandInSidecar):
     The sidecar then rejects the call, and refuses the person's answer because
     the question has closed.
     """
+    closes_as: str = "timed_out"
+    """How a question that `closes_while_shown` closes: the `resolution` of its record."""
     closes_while_shown: bool = False
     """Whether each question times out at the sidecar while the person is still shown it.
 
@@ -624,8 +627,9 @@ class ReviewingSidecar(StandInSidecar):
                     "stage": paused.stage,
                     "call": "call_1",
                     "asked": ended - 60,
-                    "resolution": "timed_out",
+                    "resolution": self.closes_as,
                     "resolved": ended,
+                    **({"cause": "run_ended"} if self.closes_as == "cancelled" else {}),
                 }
             )
             self._rejected(paused, "No person answered in time.")
@@ -1319,18 +1323,35 @@ def test_an_expiry_notice_goes_above_the_calls_context(
     context: ToolCallContent | None, shown: ToolCallContent
 ) -> None:
     call = ToolCallContent(format="text", content="weather(city='Oslo')")
-    view = review_module._view_with_notice(
-        ToolCallView(context=context, call=call), "Expires."
-    )
+    view = view_with_notice(ToolCallView(context=context, call=call), "Expires.")
     assert view == ToolCallView(context=shown, call=call)
 
 
-def test_a_person_is_shown_when_a_sidecars_question_expires(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("offered", "closes", "notice"),
+    [
+        (
+            ["approve", "reject", "terminate"],
+            _EXPIRES,
+            "This question expired at 2030-01-01 00:00:00 UTC with no answer, so the answer was 'reject'.",
+        ),
+        (
+            ["approve", "terminate"],
+            _EXPIRES,
+            "This question expired at 2030-01-01 00:00:00 UTC with no answer, so the answer was 'terminate'.",
+        ),
+        # an expiry Inspect can't read: the finished card says nothing of it
+        (["approve", "reject"], "unknown", None),
+    ],
+)
+def test_a_question_that_expired_says_when_and_what_was_answered(
+    offered: list[ApprovalDecision], closes: float | str, notice: str | None
 ) -> None:
-    person = Person("approve")
-    person.install(monkeypatch)
-    stand_in = ReviewingSidecar(pauses=["tool_call"], turns=[_OSLO, Turn(text="Done.")])
+    assert review_module._expired_notice(offered, closes) == notice
+
+
+def _expiring(stand_in: "ReviewingSidecar") -> None:
+    # every question the sidecar lists says when it expires
     listed = stand_in._list_pending_questions
 
     def expiring(params: dict[str, Any]) -> dict[str, Any]:
@@ -1340,6 +1361,163 @@ def test_a_person_is_shown_when_a_sidecars_question_expires(
         return result
 
     stand_in.methods["list_pending_questions"] = expiring
+
+
+def _finished_cards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[ToolCallView, str]]:
+    # the view and the status each question's card was finished with
+    finished: list[tuple[ToolCallView, str]] = []
+
+    def finish(call: ToolCall, view: ToolCallView, status: str) -> None:
+        finished.append((view, status))
+
+    monkeypatch.setattr(acp_module, "finish_approval_card", finish)
+    return finished
+
+
+def _notice_on(view: ToolCallView) -> str | None:
+    # the first line of a view's context, where a notice goes, without its
+    # markdown, or None if the view has no context
+    if view.context is None:
+        return None
+    return view.context.content.split("\n\n")[0].strip("*")
+
+
+_PENDING = "This question expires at 2030-01-01 00:00:00 UTC. If nobody answers by then, the answer is 'terminate'."
+_EXPIRED = "This question expired at 2030-01-01 00:00:00 UTC with no answer, so the answer was 'terminate'."
+
+_ONE_PROMPT_STAGES = pytest.mark.parametrize(
+    ("stage", "turns"),
+    [("model_input", [Turn(text="Sunny.")]), ("model_output", [_OSLO, Turn()])],
+    ids=["a request", "a whole turn"],
+)
+
+
+@_ONE_PROMPT_STAGES
+def test_the_card_of_a_question_that_expired_says_so(
+    monkeypatch: pytest.MonkeyPatch, stage: str, turns: list[Turn]
+) -> None:
+    # nobody answers, and the sidecar closes the question as timed out
+    person = Person("approve", takes=math.inf)
+    person.install(monkeypatch)
+    finished = _finished_cards(monkeypatch)
+    stand_in = ReviewingSidecar(pauses=[stage], turns=turns, closes_while_shown=True)
+    _expiring(stand_in)
+
+    _run(stand_in)
+
+    # while it waited, the card said when it would expire
+    [(_, _, shown, _)] = person.asked
+    assert _notice_on(shown) == _PENDING
+    # the card that failed says that it expired, and what was answered
+    [(view, status)] = finished
+    assert status == "failed"
+    assert _notice_on(view) == _EXPIRED
+
+
+def test_the_card_of_a_question_closed_for_another_reason_says_nothing_of_its_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # nobody answers, and the sidecar stops the review, as when its run ends
+    person = Person("approve", takes=math.inf)
+    person.install(monkeypatch)
+    finished = _finished_cards(monkeypatch)
+    stand_in = ReviewingSidecar(
+        pauses=["model_output"],
+        turns=[_OSLO, Turn()],
+        closes_while_shown=True,
+        closes_as="cancelled",
+    )
+    _expiring(stand_in)
+
+    _run(stand_in)
+
+    [(view, status)] = finished
+    assert status == "failed"
+    assert _notice_on(view) not in (_PENDING, _EXPIRED)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("first", ["the answer", "the expiry"])
+async def test_a_card_answered_as_its_question_expires_doesnt_say_it_went_unanswered(
+    monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    # The person's answer and the sidecar's word that the question timed out
+    # arrive together, with nothing awaited between them. The answer stands,
+    # so the card is completed and can't also say nobody answered.
+    answered, expired = anyio.Event(), anyio.Event()
+
+    def approver(choices: list[ApprovalDecision]) -> Any:
+        async def approve(*_: object) -> Approval:
+            await answered.wait()
+            return Approval(decision="approve")
+
+        return approve
+
+    async def closes(*_: object) -> dict[str, Any]:
+        await expired.wait()
+        return {"id": "q1", "resolution": "timed_out"}
+
+    monkeypatch.setattr(review_module, "human_approver", approver)
+    monkeypatch.setattr(review_module, "_wait_until_question_closes", closes)
+    finished = _finished_cards(monkeypatch)
+    received = cast(ReceivedCall, SimpleNamespace(history=[]))
+    question = {
+        "id": "q1",
+        "request_id": "r1",
+        "stage": "model_output",
+        "choices": ["approve", "terminate"],
+        "closes": _EXPIRES,
+        "turn": {"role": "assistant", "content": "Adding."},
+    }
+    decisions: list[Any] = []
+
+    async def ask() -> None:
+        decisions.append(
+            await review_module._get_decision_while_open(received, question)
+        )
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(ask)
+        await anyio.wait_all_tasks_blocked()
+        for event in (
+            (answered, expired) if first == "the answer" else (expired, answered)
+        ):
+            event.set()
+
+    assert decisions == [("approve", None)]
+    [(view, status)] = finished
+    assert status == "completed"
+    assert _notice_on(view) not in (_PENDING, _EXPIRED)
+
+
+@_ONE_PROMPT_STAGES
+def test_the_card_of_a_question_a_person_answered_no_longer_says_when_it_expires(
+    monkeypatch: pytest.MonkeyPatch, stage: str, turns: list[Turn]
+) -> None:
+    person = Person("approve")
+    person.install(monkeypatch)
+    finished = _finished_cards(monkeypatch)
+    stand_in = ReviewingSidecar(pauses=[stage], turns=turns)
+    _expiring(stand_in)
+
+    _run(stand_in)
+
+    [(_, _, shown, _)] = person.asked
+    assert _notice_on(shown) == _PENDING
+    [(view, status)] = finished
+    assert status == "completed"
+    assert _notice_on(view) not in (_PENDING, _EXPIRED)
+
+
+def test_a_person_is_shown_when_a_sidecars_question_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    person = Person("approve")
+    person.install(monkeypatch)
+    stand_in = ReviewingSidecar(pauses=["tool_call"], turns=[_OSLO, Turn(text="Done.")])
+    _expiring(stand_in)
     _sample(_run(stand_in))
 
     [(_, _, view, _)] = person.asked

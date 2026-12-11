@@ -35,20 +35,20 @@ from pydantic import BaseModel, TypeAdapter
 from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai._util.http import status_code_of
-from inspect_ai.approval._approval import Approval, ApprovalDecision
-from inspect_ai.approval._approver import Approver
+from inspect_ai.approval._approval import ApprovalDecision
 from inspect_ai.approval._human.approver import human_approver
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
 )
-from inspect_ai.tool._tool_call import ToolCall, ToolCallContent, ToolCallView
+from inspect_ai.tool._tool_call import ToolCall, ToolCallView
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.util._limit import LimitExceededError, UnmeteredCallError
 
 from .._person import (
     HUMAN_CHOICES,
+    Notice,
     approve_with_text_in_view,
     ask_about_request,
     ask_about_turn,
@@ -56,6 +56,7 @@ from .._person import (
     escalation_lines,
     held_call_view,
     human_view,
+    view_with_notice,
 )
 from ._endpoint import (
     QUESTION_ANSWERED,
@@ -835,27 +836,37 @@ async def _get_decision_while_open(
     # only its own wait for the person, and each approval surface does with
     # that what it does when a sample is cancelled.
     decision: tuple[str, str | None] | None = None
+    offered = _offered(question)
+    closes = question.get("closes")
+    notice = _expiry_notice(offered, closes)
+    shown = Notice(notice) if notice is not None else None
     # an error from asking the person leaves as itself, not in a group
     async with unwrap_exception_group(), anyio.create_task_group() as tasks:
 
         async def stop_asking_once_closed() -> None:
-            await _wait_until_question_closes(
+            record = await _wait_until_question_closes(
                 received, question["request_id"], question["id"]
             )
+            if shown is not None and record.get("resolution") == "timed_out":
+                # set before the wait for the person is cancelled, which is
+                # when the question's card is finished
+                shown.closed = _expired_notice(offered, closes)
             tasks.cancel_scope.cancel()
 
         tasks.start_soon(stop_asking_once_closed)
-        decision = await _get_decision(received, question)
+        decision = await _get_decision(received, question, offered, shown)
         tasks.cancel_scope.cancel()
     return decision
 
 
 async def _wait_until_question_closes(
     received: ReceivedCall, request_id: str, id: str
-) -> None:
+) -> dict[str, Any]:
     # Returns once the sidecar says the question no longer waits for an
-    # answer. Each `request_result` names the question, so the sidecar holds
-    # its answer while the question is open, and Inspect asks again.
+    # answer, with the sidecar's record of the question, which says how its
+    # wait ended, or nothing if the sidecar gave none. Each `request_result`
+    # names the question, so the sidecar holds its answer while the question
+    # is open, and Inspect asks again.
     #
     # A check that fails is only tried again, however often it fails: it
     # never fails the sample or stops the person being asked. Without it the
@@ -884,7 +895,7 @@ async def _wait_until_question_closes(
             continue
         pause = OPEN_CHECK_RETRY_PAUSE
         if _has_question_closed(answer.result, id):
-            return
+            return _question_record(answer.result, id)
         # A sidecar that answered sooner didn't hold the answer. It is asked
         # again no sooner than one that does.
         await anyio.sleep(max(0.0, RESULT_WAIT - (time.monotonic() - asked)))
@@ -907,24 +918,41 @@ def _has_question_closed(result: dict[str, Any], id: str) -> bool:
     )
 
 
-async def _get_decision(
-    received: ReceivedCall, question: dict[str, Any]
-) -> tuple[str, str | None]:
-    # Returns the person's choice and their reason. If Inspect can't show
-    # the question, it answers with caution: `reject` if offered, otherwise
-    # `terminate`.
+def _question_record(result: dict[str, Any], id: str) -> dict[str, Any]:
+    # the sidecar's record of a question in a `request_result` answer, or
+    # nothing if the answer holds none
+    reviews = result.get("reviews")
+    for record in reviews if isinstance(reviews, list) else []:
+        if isinstance(record, dict) and record.get("id") == id:
+            return cast("dict[str, Any]", record)
+    return {}
+
+
+def _offered(question: dict[str, Any]) -> list[ApprovalDecision]:
+    # the choices of a question that Inspect can offer a person
     choices = question.get("choices")
-    offered: list[ApprovalDecision] = [
+    return [
         cast(ApprovalDecision, choice)
         for choice in (choices if isinstance(choices, list) else [])
         if choice in HUMAN_CHOICES
     ]
+
+
+async def _get_decision(
+    received: ReceivedCall,
+    question: dict[str, Any],
+    offered: list[ApprovalDecision],
+    notice: Notice | None,
+) -> tuple[str, str | None]:
+    # Returns the person's choice and their reason. If Inspect can't show
+    # the question, it answers with caution: `reject` if offered, otherwise
+    # `terminate`.
     if not offered:
         raise SentinelProxyError(
-            f"The sentinel sidecar at {received.sidecar.proxy_url} asked a person a question with no choice Inspect can offer: {choices}."
+            f"The sentinel sidecar at {received.sidecar.proxy_url} asked a person a question with no choice Inspect can offer: {question.get('choices')}."
         )
     try:
-        return await _show_question(question, offered, received.history)
+        return await _show_question(question, offered, received.history, notice)
     except Exception as ex:
         # Only the error's type is reported. Its text may contain the
         # question's contents: a validation error quotes the values it
@@ -1011,52 +1039,35 @@ def _expiry_notice(offered: list[ApprovalDecision], closes: object) -> str | Non
     )
 
 
-def _view_with_notice(view: ToolCallView, notice: str) -> ToolCallView:
-    # The notice goes above the call's context, in bold where the context is
-    # markdown or there is none. A plain text context stays plain text: the
-    # surfaces fill in the call's arguments after this, so it can't be put in
-    # a code block here.
-    context = view.context
-    if context is None:
-        context = ToolCallContent(format="markdown", content=f"**{notice}**")
-    elif context.format == "markdown":
-        context = context.model_copy(
-            update={"content": f"**{notice}**\n\n{context.content}"}
-        )
-    else:
-        context = context.model_copy(
-            update={"content": f"{notice}\n\n{context.content}"}
-        )
-    return view.model_copy(update={"context": context})
-
-
-def _question_approver(offered: list[ApprovalDecision], closes: object) -> Approver:
-    approve = human_approver(choices=offered)
-    notice = _expiry_notice(offered, closes)
-    if notice is None:
-        return approve
-
-    async def approve_with_notice(
-        message: str, call: ToolCall, view: ToolCallView, history: list[ChatMessage]
-    ) -> Approval:
-        return await approve(message, call, _view_with_notice(view, notice), history)
-
-    return approve_with_notice
+def _expired_notice(offered: list[ApprovalDecision], closes: object) -> str | None:
+    # What the finished card of a question says once it expired with no
+    # answer: when, and the cautious answer the sidecar gives then, as
+    # `_expiry_notice` said it would. None as for `_expiry_notice`.
+    if _expiry_notice(offered, closes) is None:
+        return None
+    expired = datetime.fromtimestamp(cast(float, closes), timezone.utc)
+    answer = "reject" if "reject" in offered else "terminate"
+    return (
+        f"This question expired at {expired:%Y-%m-%d %H:%M:%S} UTC with no answer, "
+        f"so the answer was '{answer}'."
+    )
 
 
 async def _show_question(
     question: dict[str, Any],
     offered: list[ApprovalDecision],
     history: list[ChatMessage],
+    notice: Notice | None = None,
 ) -> tuple[ApprovalDecision, str | None]:
     # Shows the question with Inspect's `human_approver`, the same way a
-    # sentinel inside the eval's own process asks one.
+    # sentinel inside the eval's own process asks one, with a notice above
+    # its context if it has one, such as when it expires.
     escalations = [
         (str(escalation.get("name")), escalation.get("explanation"))
         for escalation in question.get("escalations") or []
         if isinstance(escalation, dict)
     ]
-    approve = _question_approver(offered, question.get("closes"))
+    approve = human_approver(choices=offered)
     if question.get("stage") == _REQUEST_STAGE:
         request = _REQUEST.validate_python(question.get("request"))
         approval = await ask_about_request(
@@ -1070,6 +1081,7 @@ async def _show_question(
             offered,
             # Inspect's own copy of the conversation, as below
             history,
+            notice,
         )
         return chosen_decision(approval, offered)
     if question.get("stage") == _TURN_STAGE:
@@ -1084,8 +1096,16 @@ async def _show_question(
             # The sidecar holds the reply, so Inspect has streamed none of the
             # turn to the person.
             content_in_view=True,
+            notice=notice,
         )
         return chosen_decision(approval, offered)
+
+    # A question about a call or its result is shown on the call's own card,
+    # which the call's tool events finish, so its notice is only ever the
+    # pending one.
+    def noticed(view: ToolCallView) -> ToolCallView:
+        return view if notice is None else view_with_notice(view, notice.pending)
+
     call = _TOOL_CALL.validate_python(question.get("call"))
     view = ToolCallView.model_validate(question.get("view") or {})
     result = question.get("result")
@@ -1099,13 +1119,15 @@ async def _show_question(
             approve,
             said,
             call,
-            held_call_view(
-                view,
-                call,
-                escalated,
-                ChatMessageAssistant.model_validate(turn)
-                if turn is not None
-                else ChatMessageAssistant(content=said),
+            noticed(
+                held_call_view(
+                    view,
+                    call,
+                    escalated,
+                    ChatMessageAssistant.model_validate(turn)
+                    if turn is not None
+                    else ChatMessageAssistant(content=said),
+                )
             ),
             # Inspect's own copy of the conversation, as below
             history,
@@ -1114,10 +1136,12 @@ async def _show_question(
     approval = await approve(
         said,
         call,
-        human_view(
-            view,
-            escalated,
-            ChatMessageTool.model_validate(result) if result is not None else None,
+        noticed(
+            human_view(
+                view,
+                escalated,
+                ChatMessageTool.model_validate(result) if result is not None else None,
+            )
         ),
         # Inspect's own copy of the conversation, not the sidecar's. Each
         # rejected call in it is redacted, as the sidecar returned it.
