@@ -1541,7 +1541,7 @@ The `nnterp` provider works with Hugging Face models. For example:
 inspect eval arc.py --model nnterp/openai-community/gpt2
 ```
 
-The `nnterp` provider supports the following custom model args (other model args are forwarded to the constructor of the `StandardizedTransformer` class):
+The `nnterp` provider supports the following custom model args (other model args are forwarded to the constructor of the `StandardizedTransformer` class; `do_sample` is used for generation):
 
 | Model Arg | Description | Default |
 |--------------------|--------------------------|--------------------------|
@@ -1549,6 +1549,7 @@ The `nnterp` provider supports the following custom model args (other model args
 | `device_map` | Model device map. | "auto" |
 | `dtype` | Torch data type | float16 |
 | `hidden_states` | Provide hidden states in `ModelOutput.metadata` | False |
+| `do_sample` | Sample from the model distribution. Set to `False` for greedy decoding. | True |
 
 : {tbl-colwidths="\[30,45,25\]"}
 
@@ -1559,6 +1560,12 @@ inspect eval arc.py \
     --model nnterp/openai-community/gpt2 \
     -M device_map=0 \
     -M hidden_states=true
+```
+
+To run greedily (for example with `temperature=0`), set `do_sample=false`:
+
+``` bash
+inspect eval arc.py --model nnterp/openai-community/gpt2 -M do_sample=false
 ```
 
 Or from Python:
