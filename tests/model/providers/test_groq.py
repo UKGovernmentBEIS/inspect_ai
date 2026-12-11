@@ -28,6 +28,7 @@ from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._providers.groq import (
     GroqAPI,
     GroqStreamError,
+    _groq_model_usage,
     chat_tool_choice,
     groq_chat_message,
     groq_completion_from_stream,
@@ -543,6 +544,23 @@ _ZERO_USAGE_CHUNK = _groq_chunk(
     )
 )
 
+# cached and reasoning tokens, in the shape of the gpt-oss sample in #5529
+_DETAILED_USAGE_DICT: dict[str, Any] = dict(
+    prompt_tokens=4641,
+    completion_tokens=80,
+    total_tokens=4721,
+    prompt_tokens_details=dict(cached_tokens=4608),
+    completion_tokens_details=dict(reasoning_tokens=60),
+)
+_DETAILED_USAGE_CHUNK = _groq_chunk(dict(choices=[], usage=_DETAILED_USAGE_DICT))
+_DETAILED_USAGE = ModelUsage(
+    input_tokens=33,
+    output_tokens=80,
+    total_tokens=4721,
+    input_tokens_cache_read=4608,
+    reasoning_tokens=60,
+)
+
 _ANNOTATION_CHUNK = _groq_chunk(
     dict(
         choices=[
@@ -640,6 +658,8 @@ async def test_groq_stream_without_delta_annotations() -> None:
         ([_USAGE_CHUNK, _ZERO_USAGE_CHUNK], False, _USAGE),
         # output, then usage, then a chunk without usage: the usage is kept
         ([_PARTIAL_CHUNK, _USAGE_CHUNK, _ROLE_CHUNK], False, _USAGE),
+        # cached and reasoning tokens are carried into the converted output
+        ([_PARTIAL_CHUNK, _DETAILED_USAGE_CHUNK], False, _DETAILED_USAGE),
     ],
 )
 async def test_groq_mid_stream_converted_error_settles_output(
@@ -956,3 +976,97 @@ async def test_groq_tool_message_error(
     )
     assert param["role"] == "tool"
     assert param["content"] == expected
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        # cached tokens are moved out of input_tokens; reasoning is recorded
+        (_DETAILED_USAGE_DICT, _DETAILED_USAGE),
+        # explicit zeros stay zero
+        (
+            dict(
+                prompt_tokens=10,
+                completion_tokens=5,
+                total_tokens=15,
+                prompt_tokens_details=dict(cached_tokens=0),
+                completion_tokens_details=dict(reasoning_tokens=0),
+            ),
+            ModelUsage(
+                input_tokens=10,
+                output_tokens=5,
+                total_tokens=15,
+                input_tokens_cache_read=0,
+                reasoning_tokens=0,
+            ),
+        ),
+        # no details reported: unknown, not zero
+        (
+            dict(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            ModelUsage(input_tokens=10, output_tokens=5, total_tokens=15),
+        ),
+    ],
+)
+def test_groq_model_usage_cached_and_reasoning_tokens(
+    usage: dict[str, Any], expected: ModelUsage
+) -> None:
+    from groq.types.completion_usage import CompletionUsage
+
+    assert _groq_model_usage(CompletionUsage.model_validate(usage)) == expected
+
+    # groq 0.28.0 (the supported minimum) does not declare the details fields:
+    # they are missing, or kept as plain dicts when the API sends them
+    counts = {k: v for k, v in usage.items() if not k.endswith("_details")}
+    sdk_0_28 = CompletionUsage.model_validate(counts)
+    for field in ("prompt_tokens_details", "completion_tokens_details"):
+        del sdk_0_28.__dict__[field]
+    with pytest.raises(AttributeError):
+        _ = sdk_0_28.prompt_tokens_details
+    sdk_0_28.__dict__.update({k: v for k, v in usage.items() if k.endswith("_details")})
+    assert _groq_model_usage(sdk_0_28) == expected
+
+
+async def test_groq_output_records_cached_and_reasoning_tokens() -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from groq.types.chat import ChatCompletion, ChatCompletionMessage
+    from groq.types.chat.chat_completion import Choice
+    from groq.types.completion_usage import CompletionUsage
+
+    api = GroqAPI(model_name="openai/gpt-oss-120b", api_key="test-key")
+    completion = ChatCompletion(
+        id="groq-response",
+        object="chat.completion",
+        created=0,
+        model="openai/gpt-oss-120b",
+        choices=[
+            Choice(
+                index=0,
+                finish_reason="stop",
+                message=ChatCompletionMessage(role="assistant", content="hi"),
+            )
+        ],
+        usage=CompletionUsage.model_validate(_DETAILED_USAGE_DICT),
+    )
+
+    with patch.object(
+        api.client.chat.completions, "create", AsyncMock(return_value=completion)
+    ):
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(),
+        )
+
+    assert isinstance(output, ModelOutput)
+    assert output.usage == _DETAILED_USAGE
+
+
+async def test_groq_stream_keeps_cached_and_reasoning_tokens() -> None:
+    completion = await groq_completion_from_stream(
+        _chunk_iter([_PARTIAL_CHUNK, _DETAILED_USAGE_CHUNK])
+    )
+
+    assert completion.usage is not None
+    assert _groq_model_usage(completion.usage) == _DETAILED_USAGE

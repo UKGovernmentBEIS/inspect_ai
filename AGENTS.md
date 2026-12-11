@@ -230,13 +230,13 @@ All async test functions automatically run under both asyncio and trio backends 
   task) is owned by whichever component created it — cleanup belongs there,
   not in a caller or bridge that merely passes it through.
 
-## Gated tests (slow, api, flaky, trio)
+## Opt-in tests (slow, api, flaky, trio)
 
 Plain `pytest` skips the Docker-based slow tests, the live model-provider
 tests, flaky tests, and trio variants. PR CI runs only the slow tests under
 `tests/tools/` and a short list of other areas; it never runs the live
 provider tests, because they need API keys. So a PR that changes model
-providers, sandbox or tool code, agents, or async plumbing must run the gated
+providers, sandbox or tool code, agents, or async plumbing must run the opt-in
 tests that cover the change locally, and the PR description must report the
 run. The `slow-tests` skill (`.agents/skills/slow-tests/SKILL.md`) says which
 flags and directories go with which change and what each class needs.
@@ -261,7 +261,7 @@ providers and says what to add.
 Docker host for `<arch>`; CI uses `amd64`. The tests reuse the existing `-dev`
 binaries. Rebuild both after each change.
 
-A gated test that is not enabled shows as skipped, and pytest still exits
+An opt-in test that is not enabled shows as skipped, and pytest still exits
 successfully. `--runslow` alone does not run the live provider tests marked
 `api`; they also need `--runapi` and the provider's credentials. Check the
 skip summary at the end of the run to confirm the tests you meant to run
@@ -321,26 +321,26 @@ document. Keep limitations that affect existing users in this section.
 A bare "No" is insufficient when a public contract or persisted data changes.
 
 For code changes, run focused tests for the changed behavior and relevant
-neighboring paths, as well as `make check` and `make test`. Follow "Gated
+neighboring paths, as well as `make check` and `make test`. Follow "Opt-in
 tests" above and the `slow-tests` skill for applicable slow, live-provider,
 Docker, and Trio runs. Write `### Validation` as a short decision summary:
 lead with the evidence that proves the change or checks compatibility beyond
 routine CI, such as a before/after reproduction, another SDK version, or a
-live provider run. For non-gated local runs CI cannot show, give the command,
+live provider run. For other local runs CI cannot show, give the command,
 environment, and passed, failed, and skipped counts. Routine green CI is
 visible on the PR; omit it from the description. Report CI failures and local
 failures that differ from CI, with a brief cause and baseline comparison.
 Before opening any PR, run the tests that cover your change, including any
 opt-in suites (slow, API-key, Docker) that cover it. The PR description must
 state that you ran them, name them, and give their results. A PR without that
-statement is not ready for review. Keep exact gated commands and counts in
+statement is not ready for review. Keep exact opt-in commands and counts in
 `### Slow tests`; give only their conclusion in `### Validation`. Use a table
 only when its entries are short; put long commands in bullets or linked notes.
 Report results for the current PR head; when the branch changes, refresh
 results affected by the change rather than leaving historical runs to appear
 current. If an agent worked on the PR, fill in `### Agent review` as described
 above. Human-only PRs may omit that section. Keep the `### Slow tests` section
-for changes in gated-test areas, as described above.
+for changes in opt-in test areas, as described above.
 
 Title the PR with the user-facing outcome — the bug a user hit or the capability they gain — not the mechanism of the fix: "fix: eval hang when resuming with S3 logs", not "fix: add AsyncFilesystem to log recorder". A good test: would a user scanning titles recognize their problem or their feature request? PRs with no user-facing outcome (refactoring, dev tooling, docs) describe the change itself instead; their types (`refactor`, `ci`, `docs`, ...) are left out of the changelog, so the carve-out doesn't reach it.
 
