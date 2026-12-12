@@ -56,6 +56,31 @@ class SentinelRemoteModel(BaseModel):
     """The model the call went to."""
 
 
+class SentinelFetch(BaseModel):
+    """A call a sentinel monitor or protocol made through `Host.fetch` to an endpoint the operator named.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
+    endpoint: str
+    """The name the monitor asked for."""
+
+    method: str
+    """The method."""
+
+    status: int | None = Field(default=None)
+    """The status returned. `None` where `fetch` raised."""
+
+    error: str | None = Field(default=None)
+    """The `FetchError`'s `kind`, where `fetch` raised, or `cancelled` where the call was cancelled before it ended, as when a sibling decided `terminate`."""
+
+    attempts: int
+    """How many times the request was sent. 0 for an unknown endpoint or a method not allowed."""
+
+    time: float
+    """How long the call took, in seconds, with its retries and waits."""
+
+
 class SentinelRemoteHumanReview(BaseModel):
     """A question a remote sentinel's `human()` asked a person about a step, and how it ended.
 
@@ -252,6 +277,14 @@ class SentinelEvent(BaseEvent):
 
     remote: SentinelRemote | None = Field(default=None)
     """Where the report came from, when a sentinel running outside the eval made it; `None` when the sentinel ran inside Inspect.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
+    fetches: list[SentinelFetch] | None = Field(default=None)
+    """The calls the function made through `Host.fetch`, on the first event of the function's run; a later event of the same run carries none, so no call is counted twice. A `cancelled` or `bypassed` event carries the calls of all the instance's functions. For a remote sentinel's report, the calls its record carried.
+
+    `None` where none were made, and in logs written before this field.
 
     Experimental: not yet a stable API; may change without notice.
     """

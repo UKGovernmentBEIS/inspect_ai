@@ -120,6 +120,33 @@ class SentinelConfig(RootModel[SentinelLayer]):
     """
 
 
+class SentinelEndpointConfig(BaseModel):
+    """An endpoint a sentinel's monitors may call through `Host.fetch`, as the eval log records it.
+
+    A header's value is never recorded, only its name.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
+    url: str
+    """The address every call to this name goes to, as the operator wrote it, with `${NAME}` not replaced."""
+
+    methods: list[str]
+    """The methods a monitor may use."""
+
+    timeout: float
+    """The longest a call may take, in seconds, with every retry and wait included."""
+
+    max_retries: int
+    """How many times a failed call is sent again."""
+
+    idempotent: bool
+    """Whether a call to this endpoint is safe to send twice, whatever its method."""
+
+    headers: list[str]
+    """The names of the headers the host adds to every call."""
+
+
 SentinelEntry.model_rebuild()
 
 SentinelRoot: TypeAlias = "Protocol"
