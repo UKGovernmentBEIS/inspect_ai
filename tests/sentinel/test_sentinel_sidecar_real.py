@@ -149,3 +149,23 @@ def test_the_sidecar_refuses_a_call_changed_after_inspect_signed_it(
     assert "x-inspect-context mac" in error
     assert "The request was not judged" in error
     assert found["seen"] == []
+
+
+def test_a_fetch_in_the_sidecar_is_recorded_on_the_evals_event(
+    ran: dict[str, Any],
+) -> None:
+    [case] = [case for case in CASES if case.fetch]
+    found = _came_of(ran, case)
+    assert found["status"] == "success", _why(ran, found)
+
+    # The protocol, the sidecar's root, made one call at each step it
+    # decided, and the call is on the event of that step's record.
+    events = found["fetches"]
+    assert events, "the eval recorded no sentinel event"
+    for event in events:
+        assert event["path"] == ""
+        [fetched] = event["fetches"]
+        assert fetched["endpoint"] == "classifier"
+        assert fetched["status"] == 200
+        assert fetched["attempts"] == 1
+    assert len(found["fetch_seen"]) == len(events)

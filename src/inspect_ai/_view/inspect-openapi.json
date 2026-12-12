@@ -5651,6 +5651,20 @@
             ],
             "title": "Scorers"
           },
+          "sentinel_endpoints": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/SentinelEndpointConfig"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sentinel Endpoints"
+          },
           "shards": {
             "anyOf": [
               {
@@ -10692,6 +10706,51 @@
         ],
         "title": "SentinelConfig"
       },
+      "SentinelEndpointConfig": {
+        "description": "An endpoint a sentinel's monitors may call through `Host.fetch`, as the eval log records it.\n\nA header's value is never recorded, only its name.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "headers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Headers",
+            "type": "array"
+          },
+          "idempotent": {
+            "title": "Idempotent",
+            "type": "boolean"
+          },
+          "max_retries": {
+            "title": "Max Retries",
+            "type": "integer"
+          },
+          "methods": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Methods",
+            "type": "array"
+          },
+          "timeout": {
+            "title": "Timeout",
+            "type": "number"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "methods",
+          "timeout",
+          "max_retries",
+          "idempotent",
+          "headers"
+        ],
+        "title": "SentinelEndpointConfig",
+        "type": "object"
+      },
       "SentinelEntry": {
         "additionalProperties": {
           "$ref": "#/components/schemas/SentinelConfig"
@@ -10933,6 +10992,20 @@
             "title": "Factory",
             "type": "string"
           },
+          "fetches": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SentinelFetch"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fetches"
+          },
           "function": {
             "anyOf": [
               {
@@ -11147,6 +11220,57 @@
           "references"
         ],
         "title": "SentinelEvent",
+        "type": "object"
+      },
+      "SentinelFetch": {
+        "description": "A call a sentinel monitor or protocol made through `Host.fetch` to an endpoint the operator named.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "attempts": {
+            "title": "Attempts",
+            "type": "integer"
+          },
+          "endpoint": {
+            "title": "Endpoint",
+            "type": "string"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "time": {
+            "title": "Time",
+            "type": "number"
+          }
+        },
+        "required": [
+          "endpoint",
+          "method",
+          "attempts",
+          "time"
+        ],
+        "title": "SentinelFetch",
         "type": "object"
       },
       "SentinelHumanReviewCounts": {
