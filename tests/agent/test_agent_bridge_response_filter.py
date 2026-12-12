@@ -3202,6 +3202,7 @@ async def test_response_filter_regeneration_of_a_request_with_agent_headers(
                 config = request.merge(
                     GenerateConfig(
                         system_message="Be careful.",
+                        max_transient_retries=0,
                         parallel_tool_calls=False,
                         logprobs=True,
                         reasoning_summary="auto",

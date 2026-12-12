@@ -759,17 +759,21 @@ def test_eval_retry_preserves_token_limit_type():
     assert log.eval.config.token_limit_type == "output"
 
 
+@pytest.mark.parametrize("limit", ["max_retries", "max_transient_retries"])
 def test_eval_retry_honors_zero_max_retries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
 ) -> None:
     original = eval(
         tasks=hello_world(),
         model="mockllm/model",
         max_retries=2,
+        max_transient_retries=1,
         log_dir=str(tmp_path),
         display="none",
     )[0]
+    original = read_eval_log(original.location)
     assert original.plan.config.max_retries == 2
+    assert original.plan.config.max_transient_retries == 1
     original = invalidate_samples(
         original,
         sample_uuids="all",
@@ -788,13 +792,17 @@ def test_eval_retry_honors_zero_max_retries(
 
     retried = eval_retry(
         original,
-        max_retries=0,
+        max_retries=0 if limit == "max_retries" else None,
+        max_transient_retries=0 if limit == "max_transient_retries" else None,
         log_dir=str(tmp_path),
         display="none",
     )[0]
 
     assert retried.status == "error"
-    assert retried.plan.config.max_retries == 0
+    assert retried.plan.config.max_retries == (0 if limit == "max_retries" else 2)
+    assert retried.plan.config.max_transient_retries == (
+        0 if limit == "max_transient_retries" else 1
+    )
     assert attempts == 1
 
 

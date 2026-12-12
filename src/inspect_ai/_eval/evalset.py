@@ -2487,6 +2487,7 @@ def validate_eval_set_prerequisites(
 # test_generate_config_fields_classified — it will fail until you classify it.
 GENERATE_CONFIG_FIELDS_TO_EXCLUDE = {
     "max_retries",
+    "max_transient_retries",
     "timeout",
     "attempt_timeout",
     "stream_idle_timeout",

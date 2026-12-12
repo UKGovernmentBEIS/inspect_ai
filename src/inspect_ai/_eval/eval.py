@@ -1406,6 +1406,7 @@ def eval_retry(
     model_args: dict[str, Any] | str = dict(),
     model_roles: ModelRoles | None = None,
     tamper_evident_store: str | None = None,
+    max_transient_retries: int | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1488,6 +1489,8 @@ def eval_retry(
             config raises `PrerequisiteError`.
         max_retries:
             Maximum number of times to retry request.
+        max_transient_retries:
+            Maximum retries per request for transient failures, excluding rate limits.
         timeout:
             Request timeout (in seconds)
         attempt_timeout:
@@ -1578,6 +1581,7 @@ def eval_retry(
             ctl_server=ctl_server,
             scanner=scanner,
             max_retries=max_retries,
+            max_transient_retries=max_transient_retries,
             timeout=timeout,
             attempt_timeout=attempt_timeout,
             stream_idle_timeout=stream_idle_timeout,
@@ -1752,6 +1756,7 @@ async def eval_retry_async(
     model_args: dict[str, Any] | str = dict(),
     model_roles: ModelRoles | None = None,
     tamper_evident_store: str | None = None,
+    max_transient_retries: int | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1823,6 +1828,7 @@ async def eval_retry_async(
             contract as `eval_set`: matching scanner config attaches, divergent
             config raises `PrerequisiteError`.
         max_retries: Maximum number of times to retry request.
+        max_transient_retries: Maximum retries per request for transient failures, excluding rate limits.
         timeout: Request timeout (in seconds)
         attempt_timeout: Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries).
         stream_idle_timeout: Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries).
@@ -2129,6 +2135,8 @@ async def eval_retry_async(
         config.max_retries = (
             max_retries if max_retries is not None else config.max_retries
         )
+        if max_transient_retries is not None:
+            config.max_transient_retries = max_transient_retries
         config.timeout = timeout or config.timeout
         config.attempt_timeout = attempt_timeout or config.attempt_timeout
         config.stream_idle_timeout = stream_idle_timeout or config.stream_idle_timeout
