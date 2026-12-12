@@ -105,6 +105,7 @@ There are two sandbox environments built in to Inspect and six available as exte
 | `vagrant` | [inspect_vagrant_sandbox](https://github.com/jasongwartz/inspect_vagrant_sandbox) | No | [Vagrant](https://github.com/jasongwartz/inspect_vagrant_sandbox) virtual machines on any Vagrant-supported hypervisor. |
 | `openshell` | [inspect-openshell-sandbox](https://pypi.org/project/inspect-openshell-sandbox/) | Yes | [NVIDIA OpenShell](https://github.com/32bitsret/inspect-openshell-sandbox) sandboxes with Landlock filesystem and network policies. |
 | `local` | Built-in | No | Local file system (no sandbox). |
+| `runseal` | inspect-runseal | No | Local sandbox where every command returns a verifiable AER-1 receipt. |
 
 Choose a sandbox for the risk the evaluation carries. The [AISI Engineering Playbook](https://engineering-playbook.aisi.org.uk/isolate.html) calls Docker Compose "a good fit for standard low-risk evaluations where the model isn't actively trying to escape its environment". For higher-risk evaluations, such as those of [adversarial models](agent-bridge.qmd#adversarial-models), use a provider with stronger isolation, for example Kubernetes with gVisor or a VM-based provider. Inspect does not determine which provider is sufficient for a given evaluation. You are responsible for assessing the risk and choosing the isolation and other safeguards the evaluation needs.
 
