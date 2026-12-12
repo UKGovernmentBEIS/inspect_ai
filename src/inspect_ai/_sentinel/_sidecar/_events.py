@@ -184,9 +184,10 @@ def _times(record: dict[str, Any]) -> dict[str, Any]:
 
 def _fetches(record: dict[str, Any]) -> dict[str, Any]:
     # the calls the record's function made through `Host.fetch`; an entry
-    # that isn't a `SentinelFetch` fails the event's validation
+    # that isn't a `SentinelFetch`, or a value that isn't a list, fails the
+    # event's validation
     fetches = record.get("fetches")
-    return {"fetches": fetches} if isinstance(fetches, list) and fetches else {}
+    return {"fetches": fetches} if fetches else {}
 
 
 def _typed_review(record: dict[str, Any]) -> dict[str, Any]:

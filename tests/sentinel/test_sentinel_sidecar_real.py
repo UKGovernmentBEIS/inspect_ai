@@ -169,3 +169,6 @@ def test_a_fetch_in_the_sidecar_is_recorded_on_the_evals_event(
         assert fetched["status"] == 200
         assert fetched["attempts"] == 1
     assert len(found["fetch_seen"]) == len(events)
+    for request in found["fetch_seen"]:
+        assert request["method"] == "POST"
+        assert json.loads(request["body"]) == {"t": 1}

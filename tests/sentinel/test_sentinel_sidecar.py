@@ -5934,6 +5934,45 @@ def test_a_trimmed_judgment_has_no_fetches() -> None:
     assert event.fetches is None
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("models", [{"role": "monitor"}], "remote.models.0.model"),
+        ("fetches", "classifier", "fetches\n"),
+        ("fetches", [{"endpoint": "classifier"}], "fetches.0.method"),
+    ],
+    ids=["a model entry without its model", "fetches not a list", "not a fetch"],
+)
+def test_a_malformed_fetches_fails_the_sample_as_a_malformed_models_entry_does(
+    field: str, value: Any, error: str
+) -> None:
+    judgment = _fetching_judgment(trimmed=False)
+    [step] = judgment["steps"]
+    if field == "models":
+        step["models"] = value
+    else:
+        step["recorded"][0]["fetches"] = value
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(calls=[("call_2", "weather", {"city": "Oslo"})], judgment=judgment),
+            Turn(),
+        ]
+    )
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.status == "error"
+    assert log.samples is not None
+    sample_error = log.samples[0].error
+    assert sample_error is not None
+    assert "validation error" in sample_error.message
+    assert "for SentinelEvent\n" + error in sample_error.message
+
+
 def _review_ids(events: list[SentinelEvent]) -> list[list[str] | None]:
     return [
         None

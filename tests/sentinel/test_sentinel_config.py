@@ -43,6 +43,7 @@ from inspect_ai.log import (
     EvalConfig,
     EvalLog,
     SentinelConfig,
+    SentinelEndpointConfig,
     SentinelEntry,
     SentinelStepCounts,
     read_eval_log,
@@ -488,6 +489,34 @@ def test_a_retry_reads_endpoints_without_headers_from_the_log_and_its_own_enviro
 
 def test_a_retry_of_a_log_without_endpoints_takes_none() -> None:
     assert _retry_sentinel_endpoints(None, None) is None
+
+
+LOGGED_CLASSIFIER = SentinelEndpointConfig(
+    url="https://classifier.test/?k=${KEY}",
+    methods=["POST"],
+    timeout=5,
+    max_retries=2,
+    idempotent=False,
+    headers=[],
+)
+
+
+def test_a_retry_adds_an_endpoint_given_under_a_name_the_log_lacks() -> None:
+    assert _retry_sentinel_endpoints(
+        {"classifier": LOGGED_CLASSIFIER}, {"siem": "https://siem.test/events"}
+    ) == {
+        "classifier": LOGGED_CLASSIFIER.model_dump(exclude={"headers"}),
+        "siem": "https://siem.test/events",
+    }
+
+
+def test_a_retry_replaces_a_logged_endpoint_without_headers_with_the_one_given() -> (
+    None
+):
+    given = {"url": "https://other.test/", "headers": {"x-team": "${TEAM}"}}
+    assert _retry_sentinel_endpoints(
+        {"classifier": LOGGED_CLASSIFIER}, {"classifier": given}
+    ) == {"classifier": given}
 
 
 @solver
