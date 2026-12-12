@@ -363,3 +363,9 @@
     Checks that an agent left protected files alone (tests, graders, configs). A setup solver records the sandbox before the agent runs, and a scorer reports which protected files were modified, created or deleted by the end. No judge model.
   author: "[Aleksi Svanidze](https://github.com/Allexsen)"
   categories: ["Tooling"]
+
+- name: "[Eval Coverage Check](https://hermes-labs.ai/research/examples/eval-coverage-check/index.html#compare)"
+  description: |
+    Compare two Inspect JSON log dumps locally against a planned list of sample IDs and epochs. See which C/I scores changed and which records are missing from one or both runs.
+  author: "[Hermes Labs](https://hermes-labs.ai)"
+  categories: ["Analysis"]
