@@ -5846,6 +5846,94 @@ def test_the_sidecars_reports_are_written_as_sentinel_events(trimmed: bool) -> N
         assert _review_ids(events) == [None, ["q_1"]]
 
 
+def _fetching_judgment(*, trimmed: bool) -> dict[str, Any]:
+    step: dict[str, Any] = {
+        "stage": "tool_call",
+        "call": "call_1",
+        "decision": {"action": "reject", "message": "Tokyo is not allowed."},
+        "reviews": ["q_1"],
+        "recorded": [
+            {
+                **_RECORDED[0],
+                "fetches": [
+                    {
+                        "endpoint": "classifier",
+                        "method": "POST",
+                        "status": 200,
+                        "attempts": 1,
+                        "time": 0.25,
+                    },
+                    {
+                        "endpoint": "siem",
+                        "method": "POST",
+                        "error": "cancelled",
+                        "attempts": 1,
+                        "time": 5.0,
+                    },
+                ],
+            },
+            {**_RECORDED[1], "path": ""},
+        ],
+    }
+    judgment: dict[str, Any] = {
+        "outcome": "proceed",
+        "steps": [step],
+        "proposed": {
+            "message": _turn_json(("call_1", "Tokyo"), ("call_2", "Oslo")),
+            "results": {"call_1": "Tokyo is not allowed."},
+        },
+    }
+    if trimmed:
+        judgment["trimmed"] = True
+    return judgment
+
+
+def _fetching_events(*, trimmed: bool) -> list[SentinelEvent]:
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                calls=[("call_2", "weather", {"city": "Oslo"})],
+                judgment=_fetching_judgment(trimmed=trimmed),
+            ),
+            Turn(),
+        ]
+    )
+    return _sentinel_events(_run_agent(stand_in))
+
+
+def test_a_sidecars_fetches_are_written_on_the_event_of_their_record() -> None:
+    observed, decided = _fetching_events(trimmed=False)
+
+    assert observed.fetches is not None
+    assert [f.model_dump() for f in observed.fetches] == [
+        {
+            "endpoint": "classifier",
+            "method": "POST",
+            "status": 200,
+            "error": None,
+            "attempts": 1,
+            "time": 0.25,
+        },
+        {
+            "endpoint": "siem",
+            "method": "POST",
+            "status": None,
+            "error": "cancelled",
+            "attempts": 1,
+            "time": 5.0,
+        },
+    ]
+    # a record that made no calls
+    assert decided.fetches is None
+
+
+def test_a_trimmed_judgment_has_no_fetches() -> None:
+    [event] = _fetching_events(trimmed=True)
+
+    assert event.kind == "decision"
+    assert event.fetches is None
+
+
 def _review_ids(events: list[SentinelEvent]) -> list[list[str] | None]:
     return [
         None

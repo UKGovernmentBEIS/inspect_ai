@@ -47,6 +47,7 @@ from inspect_ai.event._sentinel import (
     CoveredMessage,
     SentinelAction,
     SentinelEvent,
+    SentinelFetch,
     SentinelStatus,
     SentinelSuspicion,
 )
@@ -930,6 +931,28 @@ def _watching_channels() -> Iterator[None]:
         yield
 
 
+class _Fetched(TypingProtocol):
+    """A call the function made through `Host.fetch` (inspect_sentinel's `Fetched`)."""
+
+    @property
+    def endpoint(self) -> str: ...
+
+    @property
+    def method(self) -> str: ...
+
+    @property
+    def status(self) -> int | None: ...
+
+    @property
+    def error(self) -> str | None: ...
+
+    @property
+    def attempts(self) -> int: ...
+
+    @property
+    def time(self) -> float: ...
+
+
 class _Times(TypingProtocol):
     """When the function a record is about ran, as inspect_sentinel's runner measures it (its `FunctionTimes`)."""
 
@@ -942,6 +965,9 @@ class _Times(TypingProtocol):
     @property
     def working_time(self) -> float: ...
 
+    @property
+    def fetches(self) -> Sequence[_Fetched]: ...
+
 
 def _timing(times: _Times | None) -> dict[str, Any]:
     # an inspect_sentinel whose runner doesn't time the functions passes no
@@ -952,6 +978,18 @@ def _timing(times: _Times | None) -> dict[str, Any]:
         "timestamp": times.timestamp,
         "completed": times.completed,
         "working_time": times.working_time,
+        "fetches": [
+            SentinelFetch(
+                endpoint=fetched.endpoint,
+                method=fetched.method,
+                status=fetched.status,
+                error=fetched.error,
+                attempts=fetched.attempts,
+                time=fetched.time,
+            )
+            for fetched in times.fetches
+        ]
+        or None,
     }
 
 

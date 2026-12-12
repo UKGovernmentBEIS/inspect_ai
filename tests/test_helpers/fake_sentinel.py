@@ -150,6 +150,18 @@ Escalations: TypeAlias = tuple[Reported[Decision], ...]
 
 
 @dataclass(frozen=True)
+class Fetched:
+    """One call a function made through `Host.fetch`, as inspect_sentinel's runner passes it in a record's times."""
+
+    endpoint: str
+    method: str
+    status: int | None
+    error: str | None
+    attempts: int
+    time: float
+
+
+@dataclass(frozen=True)
 class Failed:
     name: str
     path: str
