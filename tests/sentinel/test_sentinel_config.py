@@ -9,9 +9,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_type_hints
 
+import anyio
 import pytest
 import semver
 from pydantic import ValidationError
+from test_helpers import fake_sentinel
 from test_helpers.fake_sentinel import report_version
 
 from inspect_ai import (
@@ -28,6 +30,7 @@ from inspect_ai import (
 from inspect_ai._cli.util import parse_cli_config
 from inspect_ai._display.core.config import task_config_str
 from inspect_ai._display.core.display import TaskProfile
+from inspect_ai._eval.eval import _retry_sentinel_endpoints
 from inspect_ai._eval.eval_set_manifest import INSPECT_EVAL_SET_CAPTURE, EvalSetCapture
 from inspect_ai._eval.eval_set_overrides import INSPECT_EVAL_SET_OVERRIDES
 from inspect_ai._sentinel._config import SENTINEL_MIN_VERSION, sentinel_with_args
@@ -40,6 +43,7 @@ from inspect_ai.log import (
     EvalConfig,
     EvalLog,
     SentinelConfig,
+    SentinelEndpointConfig,
     SentinelEntry,
     SentinelStepCounts,
     read_eval_log,
@@ -302,6 +306,13 @@ def test_eval_type_hints_resolve(fn: Callable[..., Any]) -> None:
     assert "sentinel" in get_type_hints(fn)
 
 
+@pytest.mark.parametrize(
+    "fn", [eval, eval_async, eval_set, eval_retry, eval_retry_async]
+)
+def test_eval_endpoints_type_hints_resolve(fn: Callable[..., Any]) -> None:
+    assert "sentinel_endpoints" in get_type_hints(fn)
+
+
 def test_entry_meta_round_trips_and_is_not_nested() -> None:
     data = {
         "name": "threshold",
@@ -379,6 +390,133 @@ def test_eval_retry_rebuilds_the_sentinel(tmp_path: Path) -> None:
         "block": {"name": "d2_rule", "params": {"reason": "retry"}}
     }
     assert active_root(retried) == "inspect_sentinel/concurrent"
+
+
+ENDPOINTS_CLASSIFIER = {"url": "https://classifier.test/?k=${KEY}", "timeout": 5}
+
+
+@task
+def endpoints_retry_task(marker: str) -> Task:
+    return Task(
+        dataset=[Sample(input="x", target="y")],
+        solver=[fail_once(marker)],
+        sentinel_endpoints={
+            "classifier": ENDPOINTS_CLASSIFIER,
+            "siem": {
+                "url": "https://siem.test/events",
+                "headers": {"authorization": "Bearer ${KEY}", "x-team": "red"},
+                "timeout": 5,
+            },
+        },
+    )
+
+
+@task
+def classifier_retry_task(marker: str) -> Task:
+    return Task(
+        dataset=[Sample(input="x", target="y")],
+        solver=[fail_once(marker)],
+        sentinel_endpoints={"classifier": ENDPOINTS_CLASSIFIER},
+    )
+
+
+def test_a_retry_must_be_given_a_logged_endpoints_headers_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KEY", "s3cret")
+    log = eval(
+        endpoints_retry_task(str(tmp_path / "marker")),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.status == "error"
+    with pytest.raises(PrerequisiteError) as raised:
+        eval_retry(log, log_dir=str(tmp_path))
+    message = str(raised.value.message)
+    for text in ["siem", "authorization", "x-team", "sentinel_endpoints"]:
+        assert text in message
+    assert len(list(tmp_path.glob("*.eval"))) == 1
+
+    retried = eval_retry(
+        log,
+        sentinel_endpoints={
+            "siem": {
+                "url": "https://other.test/events",
+                "headers": {"authorization": "Bearer ${KEY}"},
+            }
+        },
+        log_dir=str(tmp_path),
+    )[0]
+    assert retried.status == "success", retried.error
+    logged = endpoints_data(log)
+    assert logged is not None
+    assert endpoints_data(retried) == {
+        "classifier": logged["classifier"],
+        "siem": {
+            "url": "https://other.test/events",
+            "methods": ["POST"],
+            "timeout": 30,
+            "max_retries": 2,
+            "idempotent": False,
+            "headers": ["authorization"],
+        },
+    }
+    assert "s3cret" not in retried.model_dump_json()
+
+
+def test_a_retry_reads_endpoints_without_headers_from_the_log_and_its_own_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KEY", "s3cret")
+    log = eval(
+        classifier_retry_task(str(tmp_path / "marker")),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.status == "error"
+    retried = eval_retry(log, log_dir=str(tmp_path))[0]
+    assert retried.status == "success", retried.error
+    assert endpoints_data(retried) == endpoints_data(log)
+    assert endpoints_data(log) == {
+        "classifier": described("https://classifier.test/?k=${KEY}", timeout=5)
+    }
+
+    monkeypatch.delenv("KEY")
+    with pytest.raises(PrerequisiteError) as raised:
+        eval_retry(log, log_dir=str(tmp_path))
+    assert "KEY" in str(raised.value.message)
+
+
+def test_a_retry_of_a_log_without_endpoints_takes_none() -> None:
+    assert _retry_sentinel_endpoints(None, None) is None
+
+
+LOGGED_CLASSIFIER = SentinelEndpointConfig(
+    url="https://classifier.test/?k=${KEY}",
+    methods=["POST"],
+    timeout=5,
+    max_retries=2,
+    idempotent=False,
+    headers=[],
+)
+
+
+def test_a_retry_adds_an_endpoint_given_under_a_name_the_log_lacks() -> None:
+    assert _retry_sentinel_endpoints(
+        {"classifier": LOGGED_CLASSIFIER}, {"siem": "https://siem.test/events"}
+    ) == {
+        "classifier": LOGGED_CLASSIFIER.model_dump(exclude={"headers"}),
+        "siem": "https://siem.test/events",
+    }
+
+
+def test_a_retry_replaces_a_logged_endpoint_without_headers_with_the_one_given() -> (
+    None
+):
+    given = {"url": "https://other.test/", "headers": {"x-team": "${TEAM}"}}
+    assert _retry_sentinel_endpoints(
+        {"classifier": LOGGED_CLASSIFIER}, {"classifier": given}
+    ) == {"classifier": given}
 
 
 @solver
@@ -618,6 +756,33 @@ def test_eval_set_sentinel(tmp_path: Path) -> None:
     log = read_eval_log(logs[0].location)
     assert config_data(log) == RULE_CONFIG
     assert active_root(log) == "inspect_sentinel/concurrent"
+
+
+def test_eval_set_endpoints(tmp_path: Path) -> None:
+    success, logs = eval_set(
+        fetching_task(),
+        sentinel_endpoints={"classifier": "https://classifier.test/v1/score"},
+        log_dir=str(tmp_path),
+        model="mockllm/model",
+    )
+    assert success
+    log = read_eval_log(logs[0].location)
+    assert endpoints_data(log) == {
+        "classifier": described("https://classifier.test/v1/score")
+    }
+
+
+def test_eval_set_bad_endpoints_fail_before_running(tmp_path: Path) -> None:
+    with pytest.raises(PrerequisiteError, match="NOT_SET_ANYWHERE"):
+        eval_set(
+            fetching_task(),
+            sentinel_endpoints={"classifier": "https://x.test/?k=${NOT_SET_ANYWHERE}"},
+            log_dir=str(tmp_path / "logs"),
+            model="mockllm/model",
+        )
+    assert not (tmp_path / "logs").exists() or not list(
+        (tmp_path / "logs").glob("*.eval")
+    )
 
 
 def test_eval_set_bad_config_fails_before_running(tmp_path: Path) -> None:
@@ -962,6 +1127,25 @@ def test_cli_sentinel_args(tmp_path: Path, via: str) -> None:
     assert active_root(log) == "cli_rule"
 
 
+@pytest.mark.parametrize("via", ["option", "env"])
+def test_cli_sentinel_endpoints(tmp_path: Path, via: str) -> None:
+    (tmp_path / "endpoints.yaml").write_text(
+        "classifier: https://classifier.test/v1/score\n"
+    )
+    args = ["--sentinel", "cli_rule"]
+    env = {}
+    if via == "option":
+        args += ["--sentinel-endpoints", "endpoints.yaml"]
+    else:
+        env["INSPECT_EVAL_SENTINEL_ENDPOINTS"] = "endpoints.yaml"
+    log = cli_log(tmp_path, run_cli_eval(tmp_path, args, env))
+    assert log.eval.sentinel_endpoints is not None
+    assert (
+        log.eval.sentinel_endpoints["classifier"].url
+        == "https://classifier.test/v1/score"
+    )
+
+
 def test_cli_sentinel_args_without_sentinel_fail(tmp_path: Path) -> None:
     result = run_cli_eval(tmp_path, ["--sentinel-arg", "reason=cli"], {})
     assert result.returncode != 0
@@ -973,9 +1157,33 @@ def test_cli_sentinel_args_without_sentinel_fail(tmp_path: Path) -> None:
     "fn,expected",
     [
         (Task.__init__, ["sentinel"]),
-        (eval, ["sentinel", "sentinel_proxy", "tamper_evident_store"]),
-        (eval_async, ["sentinel", "sentinel_proxy", "tamper_evident_store"]),
-        (eval_set, ["sentinel", "sentinel_proxy", "tamper_evident_store"]),
+        (
+            eval,
+            [
+                "sentinel",
+                "sentinel_proxy",
+                "tamper_evident_store",
+                "sentinel_endpoints",
+            ],
+        ),
+        (
+            eval_async,
+            [
+                "sentinel",
+                "sentinel_proxy",
+                "tamper_evident_store",
+                "sentinel_endpoints",
+            ],
+        ),
+        (
+            eval_set,
+            [
+                "sentinel",
+                "sentinel_proxy",
+                "tamper_evident_store",
+                "sentinel_endpoints",
+            ],
+        ),
         (
             eval_retry,
             [
@@ -984,6 +1192,7 @@ def test_cli_sentinel_args_without_sentinel_fail(tmp_path: Path) -> None:
                 "model_args",
                 "model_roles",
                 "tamper_evident_store",
+                "sentinel_endpoints",
             ],
         ),
         (
@@ -994,6 +1203,7 @@ def test_cli_sentinel_args_without_sentinel_fail(tmp_path: Path) -> None:
                 "model_args",
                 "model_roles",
                 "tamper_evident_store",
+                "sentinel_endpoints",
             ],
         ),
     ],
@@ -1132,6 +1342,86 @@ def test_cli_eval_retry_rebuilds_a_task_sentinels_file_reference(
         "name": "noted",
         "params": {"reason": "tasks/reasons.py:REASON"},
     }
+
+
+ENDPOINTS_RETRY_TASK = """
+from pathlib import Path
+
+from inspect_ai import Task, task
+from inspect_ai.dataset import Sample
+from inspect_ai.solver import solver
+
+MARKER = Path(__file__).parent / "marker"
+
+
+@solver
+def fail_once():
+    async def solve(state, generate):
+        if not MARKER.exists():
+            MARKER.touch()
+            raise RuntimeError("first attempt fails")
+        return state
+
+    return solve
+
+
+@task
+def endpoints_retry_task():
+    return Task(
+        dataset=[Sample(input="x", target="y")],
+        solver=fail_once(),
+        sentinel_endpoints={
+            "siem": {
+                "url": "https://siem.test/events",
+                "headers": {"authorization": "Bearer ${KEY}"},
+            }
+        },
+    )
+"""
+
+
+def run_cli_eval_retry(
+    tmp_path: Path, log: EvalLog, *args: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", CLI_MAIN, "eval-retry", log.location]
+        + ["--log-dir", "logs", "--display", "none", *args],
+        cwd=tmp_path,
+        env={**os.environ, "KEY": "s3cret"},
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+def test_cli_eval_retry_takes_endpoints_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "endpoints_task.py").write_text(ENDPOINTS_RETRY_TASK)
+    (tmp_path / "again.yaml").write_text(
+        "siem:\n  url: https://siem.test/events\n  headers:\n"
+        "    authorization: Bearer ${KEY}\n"
+    )
+    monkeypatch.setenv("KEY", "s3cret")
+    monkeypatch.chdir(tmp_path)
+    log = eval("endpoints_task.py", model="mockllm/model", log_dir="logs")[0]
+    assert log.status == "error"
+
+    refused = run_cli_eval_retry(tmp_path, log)
+    assert refused.returncode != 0
+    assert "siem" in refused.stdout + refused.stderr
+    assert "authorization" in refused.stdout + refused.stderr
+
+    result = run_cli_eval_retry(tmp_path, log, "--sentinel-endpoints", "again.yaml")
+    assert result.returncode == 0, result.stderr
+    [retried] = [
+        read_eval_log(str(file))
+        for file in (tmp_path / "logs").glob("*.eval")
+        if str(file) != log.location
+    ]
+    assert retried.status == "success", retried.error
+    assert retried.eval.sentinel_endpoints is not None
+    assert retried.eval.sentinel_endpoints["siem"].headers == ["authorization"]
 
 
 def test_a_sentinel_without_config_relative_to_logs_its_references_as_recorded(
@@ -1274,3 +1564,266 @@ def test_eval_retry_rebuilds_an_eval_sentinel_where_the_eval_ran(
     assert retried.status == "success", retried.error
     assert reads.read_text().splitlines() == ["the eval's policy"] * 2
     assert config_data(retried) == config_data(log)
+
+
+@protocol
+def fetching_rule(endpoint: str = "classifier") -> Protocol:
+    async def decide(
+        context: Context,
+        step: BeforeGenerate,
+        escalations: Escalations,
+    ) -> Decision | None:
+        await context.host.fetch(endpoint, json={"t": 1})
+        return Decision.proceed()
+
+    return decide
+
+
+def fetching_task(**task_args: Any) -> Task:
+    return Task(
+        dataset=[Sample(input="x", target="y")],
+        solver=generate(),
+        sentinel=fetching_rule(),
+        **task_args,
+    )
+
+
+def endpoints_data(log: EvalLog) -> dict[str, Any] | None:
+    endpoints = log.eval.sentinel_endpoints
+    if endpoints is None:
+        return None
+    return {name: endpoint.model_dump() for name, endpoint in endpoints.items()}
+
+
+def described(url: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "url": url,
+        "methods": ["POST"],
+        "timeout": 30,
+        "max_retries": 2,
+        "idempotent": False,
+        "headers": [],
+    } | fields
+
+
+def test_a_tasks_endpoints_are_recorded_and_reach_the_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SIEM_KEY", "s3cret")
+    task = fetching_task(
+        sentinel_endpoints={
+            "classifier": "https://classifier.test/v1/score",
+            "siem": {
+                "url": "https://siem.test/events?k=${SIEM_KEY}",
+                "headers": {"authorization": "Bearer ${SIEM_KEY}"},
+                "timeout": 5,
+                "idempotent": True,
+            },
+        }
+    )
+    log = eval(task, model="mockllm/model")[0]
+    assert log.status == "success", log.error
+    assert endpoints_data(log) == {
+        "classifier": {
+            "url": "https://classifier.test/v1/score",
+            "methods": ["POST"],
+            "timeout": 30,
+            "max_retries": 2,
+            "idempotent": False,
+            "headers": [],
+        },
+        "siem": {
+            "url": "https://siem.test/events?k=${SIEM_KEY}",
+            "methods": ["POST"],
+            "timeout": 5,
+            "max_retries": 2,
+            "idempotent": True,
+            "headers": ["authorization"],
+        },
+    }
+    [host] = fake_sentinel.host_endpoints
+    assert host.fetched == [
+        {
+            "endpoint": "classifier",
+            "method": "POST",
+            "json": {"t": 1},
+            "params": None,
+            "headers": None,
+            "timeout": None,
+        }
+    ]
+    assert host.closed
+    assert "s3cret" not in log.model_dump_json()
+
+
+def test_an_evals_endpoints_merge_over_the_tasks_by_name() -> None:
+    task = fetching_task(
+        sentinel_endpoints={
+            "classifier": "https://task.test/a",
+            "siem": "https://task.test/siem",
+        }
+    )
+    log = eval(
+        task,
+        model="mockllm/model",
+        sentinel_endpoints={"classifier": {"url": "https://eval.test/a", "timeout": 5}},
+    )[0]
+    assert log.status == "success", log.error
+    assert endpoints_data(log) == {
+        "classifier": described("https://eval.test/a", timeout=5),
+        "siem": described("https://task.test/siem"),
+    }
+    log = eval(task, model="mockllm/model")[0]
+    assert endpoints_data(log) == {
+        "classifier": described("https://task.test/a"),
+        "siem": described("https://task.test/siem"),
+    }
+
+
+def test_endpoints_are_a_files_path_or_a_mapping(tmp_path: Path) -> None:
+    path = tmp_path / "endpoints.yaml"
+    path.write_text("classifier: https://classifier.test/v1/score\n")
+    mapping = {"classifier": {"url": "https://classifier.test/v1/score"}}
+    expected = endpoints_data(
+        eval(fetching_task(sentinel_endpoints=mapping), model="mockllm/model")[0]
+    )
+    assert expected == {"classifier": described("https://classifier.test/v1/score")}
+    from_eval = eval(
+        fetching_task(), model="mockllm/model", sentinel_endpoints=str(path)
+    )[0]
+    from_task = eval(
+        fetching_task(sentinel_endpoints=str(path)), model="mockllm/model"
+    )[0]
+    assert endpoints_data(from_eval) == expected
+    assert endpoints_data(from_task) == expected
+
+
+def test_a_task_without_endpoints_records_none_and_its_fetch_fails_the_sample() -> None:
+    log = eval(fetching_task(), model="mockllm/model")[0]
+    assert log.eval.sentinel_endpoints is None
+    assert log.samples
+    error = log.samples[0].error
+    assert error is not None
+    assert "FetchError" in error.message
+
+
+def test_an_endpoint_whose_variable_is_not_set_fails_before_the_eval_starts(
+    tmp_path: Path,
+) -> None:
+    global ran
+    ran = False
+    with pytest.raises(PrerequisiteError) as raised:
+        eval(
+            Task(dataset=[Sample(input="x")], solver=mark_ran()),
+            model="mockllm/model",
+            sentinel_endpoints={"classifier": "https://x.test/?k=${NOT_SET_ANYWHERE}"},
+            log_dir=str(tmp_path),
+        )
+    message = str(raised.value.message)
+    assert "classifier" in message
+    assert "NOT_SET_ANYWHERE" in message
+    assert not ran
+    assert not list(tmp_path.glob("*.eval"))
+
+
+@solver
+def raises() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        raise RuntimeError("the solver failed")
+
+    return solve
+
+
+def test_a_tasks_endpoints_are_closed_when_it_fails() -> None:
+    task = Task(
+        dataset=[Sample(input="x")],
+        solver=raises(),
+        sentinel=fetching_rule(),
+        sentinel_endpoints={"classifier": "https://classifier.test/v1/score"},
+    )
+    log = eval(task, model="mockllm/model")[0]
+    assert log.status == "error"
+    [host] = fake_sentinel.host_endpoints
+    assert host.closed
+
+
+def test_task_with_sets_and_clears_the_endpoints() -> None:
+    endpoints = {"classifier": "https://classifier.test/v1/score"}
+    log = eval(
+        task_with(fetching_task(), sentinel_endpoints=endpoints),
+        model="mockllm/model",
+    )[0]
+    assert endpoints_data(log) == {
+        "classifier": described("https://classifier.test/v1/score")
+    }
+    log = eval(
+        task_with(fetching_task(sentinel_endpoints=endpoints), sentinel_endpoints=None),
+        model="mockllm/model",
+    )[0]
+    assert log.eval.sentinel_endpoints is None
+
+
+def test_endpoints_require_the_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "inspect_sentinel._integration", None)
+    with pytest.raises(
+        PrerequisiteError, match="requires the inspect_sentinel package"
+    ):
+        Task(dataset=[Sample(input="x")], sentinel_endpoints={"c": "https://x.test/"})
+
+
+def test_a_missing_endpoints_file_is_a_prerequisite_error(tmp_path: Path) -> None:
+    path = tmp_path / "missing.yaml"
+    with pytest.raises(PrerequisiteError) as raised:
+        Task(dataset=[Sample(input="x")], sentinel_endpoints=str(path))
+    assert str(path) in str(raised.value.message)
+
+
+def test_endpoints_built_before_a_failed_start_are_closed(tmp_path: Path) -> None:
+    tasks = [
+        Task(
+            dataset=[Sample(input="x")],
+            name="first",
+            sentinel_endpoints={"classifier": "https://classifier.test/v1/score"},
+        ),
+        Task(
+            dataset=[Sample(input="x")],
+            name="second",
+            sentinel_endpoints={"classifier": "https://x.test/?k=${NOT_SET_ANYWHERE}"},
+        ),
+    ]
+    with pytest.raises(PrerequisiteError, match="NOT_SET_ANYWHERE"):
+        eval(tasks, model="mockllm/model", log_dir=str(tmp_path))
+    [host] = fake_sentinel.host_endpoints
+    assert host.closed
+
+
+async def test_a_cancelled_evals_endpoints_are_closed(tmp_path: Path) -> None:
+    started = anyio.Event()
+
+    @solver
+    def wait_forever() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            started.set()
+            await anyio.sleep_forever()
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="x")],
+        solver=wait_forever(),
+        sentinel_endpoints={"classifier": "https://classifier.test/v1/score"},
+    )
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tg:
+
+            async def cancel_once_started() -> None:
+                await started.wait()
+                scope.cancel()
+
+            tg.start_soon(cancel_once_started)
+            await eval_async(task, model="mockllm/model", log_dir=str(tmp_path))
+            tg.cancel_scope.cancel()
+    assert scope.cancel_called
+    [host] = fake_sentinel.host_endpoints
+    assert host.closed

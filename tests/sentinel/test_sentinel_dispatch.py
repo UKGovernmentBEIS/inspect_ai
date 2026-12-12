@@ -135,6 +135,7 @@ if TYPE_CHECKING:
         monitor,
         protocol,
     )
+    from inspect_sentinel._times import Fetched
 
     # input_budget and count_tokens are not yet on inspect_sentinel's Host
     # protocol (a later PR adds them there); cast the in-process host to call them
@@ -149,6 +150,7 @@ else:
         Decision,
         Escalations,
         Failed,
+        Fetched,
         Monitor,
         MonitorGroup,
         Observation,
@@ -4608,24 +4610,11 @@ class RunnerTimes(NamedTuple):
     timestamp: datetime
     completed: datetime
     working_time: float
+    fetches: tuple[Fetched, ...] = ()
 
 
-@pytest.mark.parametrize(
-    ("kind", "timed"),
-    [
-        ("record", True),
-        ("observation", True),
-        ("failed", True),
-        ("cancelled", True),
-        ("bypassed", True),
-        ("superseded", True),
-        # as an inspect_sentinel whose runner doesn't time the functions calls it
-        ("record", False),
-    ],
-)
-def test_an_event_has_the_times_the_runner_passes_with_its_record(
-    kind: str, timed: bool
-) -> None:
+def _record_with(kind: str, passed: dict[str, Any]) -> SentinelEvent:
+    """Record a report of `kind` with the keyword arguments the runner passes, and return its event."""
     from inspect_ai._sentinel._dispatch import _host_context, _Recorder
 
     init_transcript(Transcript())
@@ -4643,9 +4632,6 @@ def test_an_event_has_the_times_the_runner_passes_with_its_record(
     # what makes the runner pass the times
     assert recorder.takes_times
     context = replace(_host_context(recorder).context, path="p")
-    started = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    times = RunnerTimes(started, started + timedelta(seconds=5), 2.0)
-    passed: dict[str, Any] = {"times": times} if timed else {}
     decision = Reported(name="n", path="p", function="f", report=Decision.reject("no"))
     if kind == "record":
         recorder.record(context, "factory", step, decision, **passed)
@@ -4665,12 +4651,77 @@ def test_an_event_has_the_times_the_runner_passes_with_its_record(
         recorder.superseded(context, "factory", step, decision, **passed)
 
     [event] = [e for e in transcript().events if isinstance(e, SentinelEvent)]
+    return event
+
+
+@pytest.mark.parametrize(
+    ("kind", "timed"),
+    [
+        ("record", True),
+        ("observation", True),
+        ("failed", True),
+        ("cancelled", True),
+        ("bypassed", True),
+        ("superseded", True),
+        # as an inspect_sentinel whose runner doesn't time the functions calls it
+        ("record", False),
+    ],
+)
+def test_an_event_has_the_times_the_runner_passes_with_its_record(
+    kind: str, timed: bool
+) -> None:
+    started = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    times = RunnerTimes(started, started + timedelta(seconds=5), 2.0)
+    event = _record_with(kind, {"times": times} if timed else {})
+
     if timed:
         # the wait for a person the runner left out is not put back
-        assert (event.timestamp, event.completed, event.working_time) == times
+        assert (event.timestamp, event.completed, event.working_time) == times[:3]
     else:
         assert event.completed is None
         assert event.working_time is None
+        assert event.fetches is None
+
+
+FETCHED = (
+    Fetched("classifier", "POST", 200, None, 2, 0.25),
+    Fetched("siem", "POST", None, "timeout", 1, 5.0),
+)
+
+
+@pytest.mark.parametrize(
+    "kind", ["record", "observation", "failed", "cancelled", "bypassed", "superseded"]
+)
+@pytest.mark.parametrize("fetched", [FETCHED, ()], ids=["two calls", "no calls"])
+def test_an_event_has_the_fetches_the_runner_passes_with_its_record(
+    kind: str, fetched: tuple[Fetched, ...]
+) -> None:
+    started = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    times = RunnerTimes(started, started + timedelta(seconds=5), 2.0, fetched)
+    event = _record_with(kind, {"times": times})
+
+    if fetched:
+        assert event.fetches is not None
+        assert [f.model_dump() for f in event.fetches] == [
+            {
+                "endpoint": "classifier",
+                "method": "POST",
+                "status": 200,
+                "error": None,
+                "attempts": 2,
+                "time": 0.25,
+            },
+            {
+                "endpoint": "siem",
+                "method": "POST",
+                "status": None,
+                "error": "timeout",
+                "attempts": 1,
+                "time": 5.0,
+            },
+        ]
+    else:
+        assert event.fetches is None
 
 
 @pytest.mark.parametrize(("action", "kept"), [("reject", 0), ("terminate", 1)])

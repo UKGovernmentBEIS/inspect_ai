@@ -30,7 +30,7 @@ SentinelStage: TypeAlias = Literal[
 """Point in the agent loop a sentinel step belongs to."""
 
 SentinelStatus: TypeAlias = Literal[
-    "reported", "cancelled", "bypassed", "superseded", "error", "unjudged"
+    "reported", "cancelled", "bypassed", "superseded", "error", "unjudged", "abstained"
 ]
 """What happened to a sentinel report. `SentinelEvent.status` also takes other strings, so that a status added later reads as recording no report."""
 
@@ -54,6 +54,31 @@ class SentinelRemoteModel(BaseModel):
 
     model: str
     """The model the call went to."""
+
+
+class SentinelFetch(BaseModel):
+    """A call a sentinel monitor or protocol made through `Host.fetch` to an endpoint the operator named.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
+    endpoint: str
+    """The name the monitor asked for."""
+
+    method: str
+    """The method."""
+
+    status: int | None = Field(default=None)
+    """The status returned. `None` where `fetch` raised."""
+
+    error: str | None = Field(default=None)
+    """The `FetchError`'s `kind`, where `fetch` raised, or `cancelled` where the call was cancelled before it ended, as when a sibling decided `terminate`."""
+
+    attempts: int
+    """How many times the request was sent. 0 for an unknown endpoint or a method not allowed."""
+
+    time: float
+    """How long the call took, in seconds, with its retries and waits."""
 
 
 class SentinelRemoteHumanReview(BaseModel):
@@ -153,7 +178,7 @@ class SentinelEvent(BaseEvent):
     """Instance path (e.g. "attempt/internet_attempt")."""
 
     function: str | None = Field(default=None)
-    """Name of the function that produced the report, or that raised for an `error` event, which tells apart the functions of an instance whose factory returned several; for the root's `error` event, the root's function, whichever layer below it raised. `None` for `cancelled`, `bypassed` and `unjudged` events. Empty for a remote sentinel's report of a step it sent without its records, as a trimmed one is (see `SentinelRemote.trimmed`)."""
+    """Name of the function that produced the report, or that raised for an `error` event, which tells apart the functions of an instance whose factory returned several; for the root's `error` event, the root's function, whichever layer below it raised. `None` for `cancelled`, `bypassed`, `unjudged` and `abstained` events. Empty for a remote sentinel's report of a step it sent without its records, as a trimmed one is (see `SentinelRemote.trimmed`)."""
 
     step_id: str
     """The step examined: at the generate stages (`model_input`, `model_output`) the generate's id, the `uuid` of its first `ModelEvent`, shared by both stages and by the generate's retried attempts; at the tool stages the tool call id."""
@@ -206,7 +231,7 @@ class SentinelEvent(BaseEvent):
     """The report family: `observation` from a monitor, `decision` from a protocol. An `error` event is an `observation`, the root's included."""
 
     status: SentinelStatus | str
-    """What happened to the report: `reported` carries it; `cancelled` and `bypassed` record no report; `unjudged`, at the empty path, records that the step's judging didn't finish, and why, in `reason`; `superseded` carries a decision that did not take effect; `error` records a monitor function that raised instead of reporting, or, at the empty path, that the step's sentinel raised (a protocol failed, or a limit or termination passed through it), so the step's `human()` decisions do not reach later steps. Any other status records no report, as `cancelled` does: a status a later Inspect adds reads that way."""
+    """What happened to the report: `reported` carries it; `cancelled` and `bypassed` record no report; `unjudged`, at the empty path, records that the step's judging didn't finish, and why, in `reason`; `abstained` records no report: a function of the instance at `path` returned nothing after making the calls in `fetches`, and it names no function, so that an Inspect from before this status reads the event as it reads any status it does not know; `superseded` carries a decision that did not take effect; `error` records a monitor function that raised instead of reporting, or, at the empty path, that the step's sentinel raised (a protocol failed, or a limit or termination passed through it), so the step's `human()` decisions do not reach later steps. Any other status records no report, as `cancelled` does: a status a later Inspect adds reads that way."""
 
     suspicion: SentinelSuspicion | None = Field(default=None)
     """How suspicious the step is: one score, or scores for several dimensions."""
@@ -227,7 +252,7 @@ class SentinelEvent(BaseEvent):
     """Explanation for the report, recorded in the log only (the agent never sees it)."""
 
     references: list[Reference] = Field(default_factory=list)
-    """Messages and events the report cites, which link cites such as `[M22]` in `explanation`. Empty for `cancelled`, `bypassed`, `unjudged` and `error` events."""
+    """Messages and events the report cites, which link cites such as `[M22]` in `explanation`. Empty for `cancelled`, `bypassed`, `unjudged`, `abstained` and `error` events."""
 
     error: str | None = Field(default=None)
     """The exception a monitor function raised, or the root raised for the root's `error` event, as its type and message."""
@@ -252,6 +277,14 @@ class SentinelEvent(BaseEvent):
 
     remote: SentinelRemote | None = Field(default=None)
     """Where the report came from, when a sentinel running outside the eval made it; `None` when the sentinel ran inside Inspect.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
+    fetches: list[SentinelFetch] | None = Field(default=None)
+    """The calls the function made through `Host.fetch`, on the first event of the function's run; a later event of the same run carries none, so no call is counted twice. A `cancelled` or `bypassed` event carries the calls of all the instance's functions. An `abstained` event carries the calls of a function that returned nothing after making them; a function that returned nothing without making a call has no event. For a remote sentinel's report, the calls its record carried.
+
+    `None` where none were made, and in logs written before this field.
 
     Experimental: not yet a stable API; may change without notice.
     """
@@ -303,7 +336,7 @@ class SentinelEvent(BaseEvent):
             ]
             if self.references:
                 unexpected.append("references")
-            if self.status == "unjudged":
+            if self.status in ("unjudged", "abstained"):
                 if self.explanation is not None:
                     unexpected.append("explanation")
                 if self.audit:

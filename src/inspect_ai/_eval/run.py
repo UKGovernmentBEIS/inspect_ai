@@ -6,11 +6,13 @@ from contextvars import Context, copy_context
 from copy import copy, deepcopy
 from dataclasses import replace
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncIterator,
     Awaitable,
     Callable,
     Iterable,
+    Mapping,
     NamedTuple,
     Sequence,
     Set,
@@ -56,8 +58,11 @@ from inspect_ai._eval.task.scan import Scanners
 from inspect_ai._sentinel._config import (
     SentinelProxy,
     Sentinels,
+    merge_sentinel_endpoints,
     resolve_sentinel_root,
     sentinel_config,
+    sentinel_endpoints_config,
+    sentinel_host_endpoints,
 )
 from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai._util.error import PrerequisiteError, exception_message
@@ -134,6 +139,9 @@ from .task.task import Task
 from .task.task_source import TaskSource
 from .task.util import resolve_task_sample_ids, task_run_dir
 
+if TYPE_CHECKING:
+    from inspect_sentinel._integration import HostEndpoints
+
 log = logging.getLogger(__name__)
 
 
@@ -152,6 +160,7 @@ async def eval_run(
     review: list[ReviewPolicy] | None = None,
     sentinel: Sentinels | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    sentinel_endpoints: Mapping[str, Any] | None = None,
     tamper_evident_store: str | None = None,
     solver: Solver | SolverSpec | None = None,
     scanner: "Scanners | None" = None,
@@ -192,6 +201,9 @@ async def eval_run(
         eval_config.sandbox_cleanup is not False,
         launch_dir=eval_wd,
     )
+
+    # every task's endpoints, which this run made and so closes
+    host_endpoints: list["HostEndpoints"] = []
 
     def configure_task(
         resolved_tasks: list[ResolvedTask], task_names: list[str]
@@ -408,6 +420,18 @@ async def eval_run(
                     else None
                 )
 
+                # sentinel endpoints (the eval's merged over the task's)
+                task_endpoints = merge_sentinel_endpoints(
+                    task.sentinel_endpoints, sentinel_endpoints
+                )
+                endpoints = (
+                    sentinel_host_endpoints(task_endpoints)
+                    if task_endpoints is not None
+                    else None
+                )
+                if endpoints is not None:
+                    host_endpoints.append(endpoints)
+
                 # merge eval-level and task-level tags
                 merged_tags = list(set(tags or []) | set(task.tags or [])) or None
 
@@ -444,6 +468,9 @@ async def eval_run(
                     header_only=header_only,
                     dynamic_dataset=task.sample_source is not None,
                     tamper_evident_store=tamper_evident_store,
+                    sentinel_endpoints=sentinel_endpoints_config(endpoints)
+                    if endpoints is not None
+                    else None,
                     prior_created=resolved_task.sample_source.prior_created
                     if resolved_task.sample_source is not None
                     else None,
@@ -486,6 +513,7 @@ async def eval_run(
                         config=task_eval_config,
                         sentinel=sentinel_root,
                         sentinel_proxy=sentinel_proxy,
+                        sentinel_endpoints=endpoints,
                         solver=eval_solver,
                         scanner=scanner,
                         scan_id=scan_id,
@@ -548,6 +576,17 @@ async def eval_run(
             log.warning(
                 f"Error occurred shutting down sandbox environments: {exception_message(ex)}"
             )
+
+        # close the tasks' sentinel endpoints, shielded so that a cancelled
+        # run still closes every pool
+        with anyio.CancelScope(shield=True):
+            for endpoints in host_endpoints:
+                try:
+                    await endpoints.aclose()
+                except Exception as ex:
+                    log.warning(
+                        f"Error closing sentinel endpoints: {exception_message(ex)}"
+                    )
 
         # clean up cached S3 sessions to prevent "Unclosed connector" warnings
         try:

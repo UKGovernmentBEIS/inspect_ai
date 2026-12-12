@@ -49,8 +49,12 @@ from inspect_ai._display.core.active import active_display as active_task_displa
 from inspect_ai._display.core.active import display as task_display
 from inspect_ai._eval.task.scan import Scanners, scan_context
 from inspect_ai._sentinel._config import (
+    SentinelEndpointConfig,
+    SentinelEndpoints,
     SentinelProxy,
     SentinelSpec,
+    merge_sentinel_endpoints,
+    resolve_sentinel_endpoints,
     resolve_sentinel_spec,
     sentinel_config,
 )
@@ -207,6 +211,7 @@ def eval(
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
     tamper_evident_store: str | None = None,
+    sentinel_endpoints: SentinelEndpoints | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model.
@@ -359,6 +364,8 @@ def eval(
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
+        sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+            A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. Merged over the task's endpoints by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
         **kwargs: Model generation options.
 
     Returns:
@@ -438,6 +445,7 @@ def eval(
                 eval_set_tasks=eval_set_tasks,
                 scan_id=scan_id,
                 task_retry_attempts=task_retry_attempts,
+                sentinel_endpoints=sentinel_endpoints,
                 **kwargs,
             )
 
@@ -524,6 +532,7 @@ async def eval_async(
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
     tamper_evident_store: str | None = None,
+    sentinel_endpoints: SentinelEndpoints | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model (async).
@@ -643,6 +652,8 @@ async def eval_async(
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
+        sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+            A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. Merged over the task's endpoints by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
         **kwargs: Model generation options.
 
     Returns:
@@ -735,6 +746,7 @@ async def eval_async(
                 eval_set_tasks=eval_set_tasks,
                 scan_id=scan_id,
                 task_retry_attempts=task_retry_attempts,
+                sentinel_endpoints=sentinel_endpoints,
                 **kwargs,
             )
         finally:
@@ -819,6 +831,7 @@ async def _eval_async_inner(
     eval_set_tasks: list[str] | None = None,
     scan_id: str | None = None,
     task_retry_attempts: int | None = None,
+    sentinel_endpoints: SentinelEndpoints | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     from inspect_ai.hooks._hooks import emit_run_end, emit_run_start
@@ -905,6 +918,11 @@ async def _eval_async_inner(
         )
         eval_sentinel = (
             resolve_sentinel_spec(sentinel) if sentinel is not None else None
+        )
+        eval_sentinel_endpoints = (
+            resolve_sentinel_endpoints(sentinel_endpoints)
+            if sentinel_endpoints is not None
+            else None
         )
 
         # warn and return empty string if we resolved no tasks
@@ -1204,6 +1222,7 @@ async def _eval_async_inner(
                         review=review,
                         sentinel=eval_sentinel,
                         sentinel_proxy=sentinel_proxy,
+                        sentinel_endpoints=eval_sentinel_endpoints,
                         tamper_evident_store=tamper_evident_store,
                         solver=solver,
                         scanner=scanner,
@@ -1406,6 +1425,7 @@ def eval_retry(
     model_args: dict[str, Any] | str = dict(),
     model_roles: ModelRoles | None = None,
     tamper_evident_store: str | None = None,
+    sentinel_endpoints: SentinelEndpoints | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1537,6 +1557,8 @@ def eval_retry(
             redacted in the role of the same name. Nothing else about a role
             is changed. Not supported for a role with more than one model.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
+        sentinel_endpoints: Sentinel endpoints, as `eval()` takes them, whose headers give the values the log has redacted (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+            An endpoint replaces the logged one of the same name whole, and one the log lacks is added. A logged endpoint with headers must be given again. Otherwise the logged endpoints are used, with each `${NAME}` read from the retry's environment.
 
     Returns:
         List of EvalLog (one for each task)
@@ -1592,6 +1614,7 @@ def eval_retry(
             extra_headers=extra_headers,
             model_args=model_args,
             model_roles=model_roles,
+            sentinel_endpoints=sentinel_endpoints,
         )
 
     result = task_display().run_task_app(with_async_fs(run_task_app))
@@ -1691,6 +1714,40 @@ def _fill_model_roles(
     return filled
 
 
+def _retry_sentinel_endpoints(
+    logged: dict[str, SentinelEndpointConfig] | None, supplied: SentinelEndpoints | None
+) -> dict[str, Any] | None:
+    """The sentinel endpoints a retry runs with: the log's, with those in `supplied` in place of the logged one of the same name.
+
+    The log keeps the names of an endpoint's headers but not their values, so
+    a logged endpoint with headers must be in `supplied`, or the retry would
+    call it without them. Each logged `${NAME}` is left to be read from the
+    retry's environment.
+    """
+    if not logged and supplied is None:
+        return None
+    given = resolve_sentinel_endpoints(supplied) if supplied is not None else {}
+    missing = [
+        f"'{name}' ({', '.join(endpoint.headers)})"
+        for name, endpoint in (logged or {}).items()
+        if endpoint.headers and name not in given
+    ]
+    if missing:
+        raise PrerequisiteError(
+            f"The log records sentinel endpoints with headers, whose values it "
+            f"does not keep: {', '.join(missing)}. Give each of these endpoints "
+            "again, with its headers, in `sentinel_endpoints` "
+            "(`--sentinel-endpoints`)."
+        )
+    return merge_sentinel_endpoints(
+        {
+            name: endpoint.model_dump(exclude={"headers"})
+            for name, endpoint in (logged or {}).items()
+        },
+        given,
+    )
+
+
 def _check_merged_log_retry(eval_log: EvalLog) -> None:
     """Refuse a retry of a merged shard log whose selection a retry cannot express.
 
@@ -1752,6 +1809,7 @@ async def eval_retry_async(
     model_args: dict[str, Any] | str = dict(),
     model_roles: ModelRoles | None = None,
     tamper_evident_store: str | None = None,
+    sentinel_endpoints: SentinelEndpoints | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1856,6 +1914,8 @@ async def eval_retry_async(
             redacted in the role of the same name. Nothing else about a role
             is changed. Not supported for a role with more than one model.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
+        sentinel_endpoints: Sentinel endpoints, as `eval()` takes them, whose headers give the values the log has redacted (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+            An endpoint replaces the logged one of the same name whole, and one the log lacks is added. A logged endpoint with headers must be given again. Otherwise the logged endpoints are used, with each `${NAME}` read from the retry's environment.
 
     Returns:
         List of EvalLog (one for each task)
@@ -2026,6 +2086,9 @@ async def eval_retry_async(
         approval = eval_log.eval.config.approval
         review = eval_log.eval.config.review
         sentinel = eval_log.eval.config.sentinel
+        retry_sentinel_endpoints = _retry_sentinel_endpoints(
+            eval_log.eval.sentinel_endpoints, sentinel_endpoints
+        )
         retry_sentinel_proxy = (
             sentinel_proxy
             if sentinel_proxy is not None
@@ -2183,6 +2246,7 @@ async def eval_retry_async(
                 sentinel=sentinel,
                 sentinel_proxy=retry_sentinel_proxy,
                 tamper_evident_store=tamper_evident_store,
+                sentinel_endpoints=retry_sentinel_endpoints,
                 notification=notification,
                 log_level=log_level,
                 log_level_transcript=log_level_transcript,

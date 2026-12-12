@@ -70,9 +70,12 @@ from inspect_ai._eval.task.scan import (
     verify_selection_scan_dir,
 )
 from inspect_ai._sentinel._config import (
+    SentinelEndpoints,
     SentinelProxy,
     SentinelSpec,
+    resolve_sentinel_endpoints,
     resolve_sentinel_spec,
+    sentinel_host_endpoints,
 )
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.azure import call_with_azure_auth_fallback
@@ -208,10 +211,16 @@ def _applied(value: _T, override: "_T | None") -> _T:
     return value if override is None else override
 
 
-def _validate_sentinel(sentinel: SentinelSpec | None) -> None:
+def _validate_sentinel(
+    sentinel: SentinelSpec | None, sentinel_endpoints: SentinelEndpoints | None
+) -> None:
     # after task resolution, so names registered by task files resolve
     if sentinel is not None:
         resolve_sentinel_spec(sentinel)
+    # built and discarded, so an endpoint that can't be called fails before
+    # the set starts (its connections are made at the first call)
+    if sentinel_endpoints is not None:
+        sentinel_host_endpoints(resolve_sentinel_endpoints(sentinel_endpoints))
 
 
 def _refuse_shard_companions(log_files: list[EvalLogInfo]) -> None:
@@ -405,6 +414,7 @@ def eval_set(
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
     tamper_evident_store: str | None = None,
+    sentinel_endpoints: SentinelEndpoints | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> tuple[bool, list[EvalLog]]:
     r"""Evaluate a set of tasks.
@@ -584,6 +594,8 @@ def eval_set(
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
+        sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+            A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. Merged over the task's endpoints by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
         **kwargs: Model generation options.
 
     Returns:
@@ -696,6 +708,7 @@ def eval_set(
             sentinel=sentinel,
             sentinel_proxy=sentinel_proxy,
             tamper_evident_store=tamper_evident_store,
+            sentinel_endpoints=sentinel_endpoints,
             notification=notification,
             log_level=log_level,
             log_level_transcript=log_level_transcript,
@@ -961,7 +974,7 @@ def eval_set(
             raise PrerequisiteError(
                 "Error: No inspect tasks were found at the specified paths."
             )
-        _validate_sentinel(sentinel)
+        _validate_sentinel(sentinel, sentinel_endpoints)
         # the definition's scanner configuration, serialized so a runner can
         # own the scan directory's lifecycle without executing the definition
         # (workers scan record-only in selection mode).
@@ -1053,7 +1066,7 @@ def eval_set(
                 raise PrerequisiteError(
                     "Error: No inspect tasks were found at the specified paths."
                 )
-            _validate_sentinel(sentinel)
+            _validate_sentinel(sentinel, sentinel_endpoints)
             return resolved
 
         selection_args = EvalSetArgsInTaskIdentifier(
@@ -1238,7 +1251,7 @@ def eval_set(
             raise PrerequisiteError(
                 "Error: No inspect tasks were found at the specified paths."
             )
-        _validate_sentinel(sentinel)
+        _validate_sentinel(sentinel, sentinel_endpoints)
 
         # list all logs currently in the log directory (update manifest if there are some)
         nonlocal first_listing

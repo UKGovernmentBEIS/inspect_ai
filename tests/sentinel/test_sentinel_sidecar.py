@@ -5846,6 +5846,133 @@ def test_the_sidecars_reports_are_written_as_sentinel_events(trimmed: bool) -> N
         assert _review_ids(events) == [None, ["q_1"]]
 
 
+def _fetching_judgment(*, trimmed: bool) -> dict[str, Any]:
+    step: dict[str, Any] = {
+        "stage": "tool_call",
+        "call": "call_1",
+        "decision": {"action": "reject", "message": "Tokyo is not allowed."},
+        "reviews": ["q_1"],
+        "recorded": [
+            {
+                **_RECORDED[0],
+                "fetches": [
+                    {
+                        "endpoint": "classifier",
+                        "method": "POST",
+                        "status": 200,
+                        "attempts": 1,
+                        "time": 0.25,
+                    },
+                    {
+                        "endpoint": "siem",
+                        "method": "POST",
+                        "error": "cancelled",
+                        "attempts": 1,
+                        "time": 5.0,
+                    },
+                ],
+            },
+            {**_RECORDED[1], "path": ""},
+        ],
+    }
+    judgment: dict[str, Any] = {
+        "outcome": "proceed",
+        "steps": [step],
+        "proposed": {
+            "message": _turn_json(("call_1", "Tokyo"), ("call_2", "Oslo")),
+            "results": {"call_1": "Tokyo is not allowed."},
+        },
+    }
+    if trimmed:
+        judgment["trimmed"] = True
+    return judgment
+
+
+def _fetching_events(*, trimmed: bool) -> list[SentinelEvent]:
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                calls=[("call_2", "weather", {"city": "Oslo"})],
+                judgment=_fetching_judgment(trimmed=trimmed),
+            ),
+            Turn(),
+        ]
+    )
+    return _sentinel_events(_run_agent(stand_in))
+
+
+def test_a_sidecars_fetches_are_written_on_the_event_of_their_record() -> None:
+    observed, decided = _fetching_events(trimmed=False)
+
+    assert observed.fetches is not None
+    assert [f.model_dump() for f in observed.fetches] == [
+        {
+            "endpoint": "classifier",
+            "method": "POST",
+            "status": 200,
+            "error": None,
+            "attempts": 1,
+            "time": 0.25,
+        },
+        {
+            "endpoint": "siem",
+            "method": "POST",
+            "status": None,
+            "error": "cancelled",
+            "attempts": 1,
+            "time": 5.0,
+        },
+    ]
+    # a record that made no calls
+    assert decided.fetches is None
+
+
+def test_a_trimmed_judgment_has_no_fetches() -> None:
+    [event] = _fetching_events(trimmed=True)
+
+    assert event.kind == "decision"
+    assert event.fetches is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("models", [{"role": "monitor"}], "remote.models.0.model"),
+        ("fetches", "classifier", "fetches\n"),
+        ("fetches", [{"endpoint": "classifier"}], "fetches.0.method"),
+    ],
+    ids=["a model entry without its model", "fetches not a list", "not a fetch"],
+)
+def test_a_malformed_fetches_fails_the_sample_as_a_malformed_models_entry_does(
+    field: str, value: Any, error: str
+) -> None:
+    judgment = _fetching_judgment(trimmed=False)
+    [step] = judgment["steps"]
+    if field == "models":
+        step["models"] = value
+    else:
+        step["recorded"][0]["fetches"] = value
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(calls=[("call_2", "weather", {"city": "Oslo"})], judgment=judgment),
+            Turn(),
+        ]
+    )
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.status == "error"
+    assert log.samples is not None
+    sample_error = log.samples[0].error
+    assert sample_error is not None
+    assert "validation error" in sample_error.message
+    assert "for SentinelEvent\n" + error in sample_error.message
+
+
 def _review_ids(events: list[SentinelEvent]) -> list[list[str] | None]:
     return [
         None

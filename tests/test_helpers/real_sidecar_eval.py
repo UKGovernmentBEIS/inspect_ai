@@ -9,7 +9,10 @@ import json
 import sys
 import traceback
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, NamedTuple
+
+from test_helpers.http_endpoint import local_endpoint
 
 MODELS = {
     "anthropic": ("anthropic/claude-haiku-4-5", "http://proxy.test"),
@@ -28,6 +31,8 @@ class Case(NamedTuple):
     sample_id: int | str = 7
     change: str | None = None
     """What the proxy changes in the model request's headers before the sidecar is handed them, after Inspect signed them: `request id` or `epoch`."""
+    fetch: bool = False
+    """Whether the sidecar's protocol calls the `classifier` endpoint, which the sidecar's host names, before it lets each step go on."""
 
 
 CASES = [
@@ -47,6 +52,8 @@ CASES = [
     # the check is the sidecar's own, so it is shown to refuse as well as take
     Case("another request id", change="request id"),
     Case("another epoch", change="epoch"),
+    # a call the sidecar's sentinel makes is recorded on the eval's events
+    Case("a fetch in the sidecar", fetch=True),
 ]
 
 Headers = dict[str, str]
@@ -164,6 +171,15 @@ _ROUTES: dict[str, tuple[str, Callable[[dict[str, Any]], tuple[bytes, str]]]] = 
 
 def _run(case: Case, log_dir: str) -> dict[str, Any]:
     """Run a case's sample through a sidecar of its own, and give what came of it."""
+    with local_endpoint() if case.fetch else nullcontext() as server:
+        found = _run_with(case, log_dir, server.url if server is not None else None)
+    if server is not None:
+        found["fetch_seen"] = list(server.seen)
+    return found
+
+
+def _run_with(case: Case, log_dir: str, endpoint: str | None) -> dict[str, Any]:
+    """Run a case's sample through a sidecar of its own, whose host names `endpoint` as `classifier` where one is given."""
     # imported here, so that importing this module imports nothing of the
     # sidecar
     import httpx2
@@ -175,7 +191,14 @@ def _run(case: Case, log_dir: str) -> dict[str, Any]:
         Step,
         protocol,
     )
-    from inspect_sentinel.sidecar import Handler, Refuse, Replace, Reply, Request
+    from inspect_sentinel.sidecar import (
+        Handler,
+        Refuse,
+        Replace,
+        Reply,
+        Request,
+        SidecarHost,
+    )
     from inspect_sentinel.sidecar._eval_endpoint import eval_routes
     from starlette.applications import Starlette
     from starlette.requests import Request as HttpRequest
@@ -184,6 +207,7 @@ def _run(case: Case, log_dir: str) -> dict[str, Any]:
 
     from inspect_ai import Task, eval
     from inspect_ai.dataset import Sample
+    from inspect_ai.event import SentinelEvent
     from inspect_ai.model import get_model
     from inspect_ai.solver import generate
 
@@ -210,11 +234,20 @@ def _run(case: Case, log_dir: str) -> dict[str, Any]:
                 if named is not None
                 else {}
             )
+            if endpoint is not None:
+                await context.host.fetch("classifier", json={"t": 1})
             return Decision.proceed()
 
         return decide
 
-    handler = Handler(notes_each_sample())
+    handler = Handler(
+        notes_each_sample(),
+        host=(
+            SidecarHost(endpoints={"classifier": endpoint})
+            if endpoint is not None
+            else None
+        ),
+    )
     ids = iter(range(1_000))
 
     def refusal(status: int, message: str) -> Response:
@@ -309,6 +342,18 @@ def _run(case: Case, log_dir: str) -> dict[str, Any]:
         ),
         "seen": seen,
         "proxy_errors": proxy_errors,
+        "fetches": [
+            {
+                "path": event.path,
+                "fetches": (
+                    [fetched.model_dump() for fetched in event.fetches]
+                    if event.fetches is not None
+                    else None
+                ),
+            }
+            for event in (sample.events if sample is not None else [])
+            if isinstance(event, SentinelEvent)
+        ],
     }
 
 

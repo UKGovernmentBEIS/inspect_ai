@@ -1,4 +1,11 @@
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -22,6 +29,7 @@ from inspect_sentinel import (
     Escalations,
     EvalContext,
     Failed,
+    HostResponse,
     HumanAnswer,
     HumanDecision,
     Observation,
@@ -32,6 +40,7 @@ from inspect_sentinel import (
 )
 from inspect_sentinel._integration import (
     HostContext,
+    HostEndpoints,
     kept_human_decision,
     run_sentinel,
     supersedes,
@@ -47,6 +56,7 @@ from inspect_ai.event._sentinel import (
     CoveredMessage,
     SentinelAction,
     SentinelEvent,
+    SentinelFetch,
     SentinelStatus,
     SentinelSuspicion,
 )
@@ -93,6 +103,7 @@ from ._config import SENTINEL_MIN_VERSION, SentinelRoot
 from ._context import (
     SentinelFailure,
     active_sentinel,
+    active_sentinel_endpoints,
     active_task_description,
     active_task_metadata,
     fail_sample,
@@ -548,7 +559,7 @@ _bridged: "WeakKeyDictionary[Transcript, BridgedReviews]" = WeakKeyDictionary()
 
 def _host_context(recorder: "_Recorder") -> HostContext:
     return HostContext(
-        host=_HostNative(_eval_context()),
+        host=_HostNative(_eval_context(), active_sentinel_endpoints()),
         recorder=recorder,
         store=store(),
     )
@@ -724,8 +735,11 @@ def tool_turn(messages: Sequence[ChatMessage]) -> Iterator[None]:
 
 
 class _HostNative:
-    def __init__(self, eval: EvalContext | None) -> None:
+    def __init__(
+        self, eval: EvalContext | None, endpoints: HostEndpoints | None = None
+    ) -> None:
         self.eval = eval
+        self._endpoints = endpoints
 
     def _resolve(self, model: str | None, role: str | None) -> Model:
         """Resolve the model a host call names, the way `generate` does.
@@ -798,6 +812,28 @@ class _HostNative:
         config: GenerateConfig | None = None,
     ) -> int:
         return await self._resolve(model, role).count_tokens(input, config)
+
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        # a task without endpoints fetches from none, so the call fails as
+        # `unknown_endpoint`
+        endpoints = self._endpoints if self._endpoints is not None else HostEndpoints()
+        return await endpoints.fetch(
+            endpoint,
+            method=method,
+            json=json,
+            params=params,
+            headers=headers,
+            timeout=timeout,
+        )
 
     async def ask_human(
         self,
@@ -930,6 +966,28 @@ def _watching_channels() -> Iterator[None]:
         yield
 
 
+class _Fetched(TypingProtocol):
+    """A call the function made through `Host.fetch` (inspect_sentinel's `Fetched`)."""
+
+    @property
+    def endpoint(self) -> str: ...
+
+    @property
+    def method(self) -> str: ...
+
+    @property
+    def status(self) -> int | None: ...
+
+    @property
+    def error(self) -> str | None: ...
+
+    @property
+    def attempts(self) -> int: ...
+
+    @property
+    def time(self) -> float: ...
+
+
 class _Times(TypingProtocol):
     """When the function a record is about ran, as inspect_sentinel's runner measures it (its `FunctionTimes`)."""
 
@@ -942,6 +1000,9 @@ class _Times(TypingProtocol):
     @property
     def working_time(self) -> float: ...
 
+    @property
+    def fetches(self) -> Sequence[_Fetched]: ...
+
 
 def _timing(times: _Times | None) -> dict[str, Any]:
     # an inspect_sentinel whose runner doesn't time the functions passes no
@@ -952,6 +1013,18 @@ def _timing(times: _Times | None) -> dict[str, Any]:
         "timestamp": times.timestamp,
         "completed": times.completed,
         "working_time": times.working_time,
+        "fetches": [
+            SentinelFetch(
+                endpoint=fetched.endpoint,
+                method=fetched.method,
+                status=fetched.status,
+                error=fetched.error,
+                attempts=fetched.attempts,
+                time=fetched.time,
+            )
+            for fetched in times.fetches
+        ]
+        or None,
     }
 
 
@@ -1089,6 +1162,24 @@ class _Recorder:
         times: "_Times | None" = None,
     ) -> None:
         self._emit(context, factory, step, "decision", "bypassed", times=times)
+
+    def abstained(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: "_Times | None" = None,
+    ) -> None:
+        # inspect_sentinel's runner calls this (its `AbstainedRecorder`) for a
+        # function that returned None after calling `Host.fetch`, so the calls
+        # are recorded with it. The event names no function: an Inspect from
+        # before this status refuses a function on a status it does not know
+        self._emit(
+            context, factory, step, _factory_kind(factory), "abstained", times=times
+        )
 
     def superseded(
         self,
