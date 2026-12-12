@@ -816,6 +816,9 @@ def _extract_user_parts(
     return None, tool_messages
 
 
+_ENCODED_THOUGHT_SIGNATURE_PREFIX = b"\x00inspect-thought-signature:"
+
+
 def _decode_base64(value: str | bytes) -> bytes | None:
     if isinstance(value, bytes):
         return value
@@ -824,6 +827,44 @@ def _decode_base64(value: str | bytes) -> bytes | None:
             value + "=" * (-len(value) % 4), altchars=b"-_", validate=True
         )
     except ValueError:
+        return None
+
+
+def _encode_thought_signature(signature: str) -> str:
+    """Encode a thought signature as standard base64 for Gemini responses.
+
+    Google signatures are already canonical standard base64 and pass through
+    unchanged. Non-base64 or non-standard signatures (such as OpenRouter's
+    `<gemini_base64>.<routing_base64url>` encrypted reasoning data, or URL-safe
+    tokens) are prefixed and base64-encoded so Gemini clients can parse
+    `thoughtSignature` as bytes and `_unwrap_thought_signature` can recover the
+    original string.
+    """
+    try:
+        decoded = base64.b64decode(signature, validate=True)
+    except ValueError:
+        decoded = None
+    if (
+        decoded is not None
+        and not decoded.startswith(_ENCODED_THOUGHT_SIGNATURE_PREFIX)
+        and base64.b64encode(decoded).decode("ascii") == signature
+    ):
+        return signature
+    payload = _ENCODED_THOUGHT_SIGNATURE_PREFIX + signature.encode("utf-8")
+    return base64.b64encode(payload).decode("ascii")
+
+
+def _unwrap_thought_signature(signature: str | bytes) -> str | None:
+    """Return the original string if `signature` was wrapped by `_encode_thought_signature`."""
+    decoded = _decode_base64(signature)
+    if decoded is None or not decoded.startswith(_ENCODED_THOUGHT_SIGNATURE_PREFIX):
+        return None
+    raw = decoded[len(_ENCODED_THOUGHT_SIGNATURE_PREFIX) :]
+    if not raw:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
         return None
 
 
@@ -908,18 +949,34 @@ def _extract_model_parts(
             func_name = func_call.get("name", "")
             args = func_call.get("args", {})
 
-            thought_sig = part.get("thoughtSignature", part.get("thought_signature"))
+            raw_thought_sig = part.get(
+                "thoughtSignature", part.get("thought_signature")
+            )
+            unwrapped_sig = (
+                _unwrap_thought_signature(raw_thought_sig) if raw_thought_sig else None
+            )
+            thought_sig = (
+                unwrapped_sig if unwrapped_sig is not None else raw_thought_sig
+            )
 
             if not thought_sig and not first_fc_signature_captured:
                 if embedded_capsule:
                     thought_sig = embedded_capsule.reasoning
 
             if thought_sig and not first_fc_signature_captured:
-                capsule_reasoning = (
-                    _capsule_signature_reasoning(thought_sig, embedded_capsule)
-                    if embedded_capsule
-                    else None
-                )
+                if unwrapped_sig is not None:
+                    capsule_reasoning = (
+                        embedded_capsule.reasoning
+                        if embedded_capsule
+                        and embedded_capsule.reasoning == unwrapped_sig
+                        else None
+                    )
+                else:
+                    capsule_reasoning = (
+                        _capsule_signature_reasoning(thought_sig, embedded_capsule)
+                        if embedded_capsule
+                        else None
+                    )
                 if embedded_capsule and capsule_reasoning is not None:
                     content_parts.append(
                         ContentReasoning(
@@ -932,7 +989,11 @@ def _extract_model_parts(
                 else:
                     content_parts.append(
                         ContentReasoning(
-                            reasoning=_canonical_thought_signature(thought_sig),
+                            reasoning=(
+                                unwrapped_sig
+                                if unwrapped_sig is not None
+                                else _canonical_thought_signature(thought_sig)
+                            ),
                             redacted=True,
                         )
                     )
@@ -1023,7 +1084,9 @@ def gemini_response_from_output(output: ModelOutput, model_name: str) -> dict[st
             fc_part: dict[str, Any] = {"functionCall": function_call}
 
             if idx == 0 and working_reasoning_block is not None:
-                fc_part["thoughtSignature"] = working_reasoning_block.reasoning
+                fc_part["thoughtSignature"] = _encode_thought_signature(
+                    working_reasoning_block.reasoning
+                )
 
             parts.append(fc_part)
 
