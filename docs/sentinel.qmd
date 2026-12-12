@@ -134,7 +134,7 @@ LLM monitors get their model from the `monitor` [model role](models.qmd#model-ro
 
 A monitor can call an HTTP service, such as a classifier or a log collector, with `fetch` on the host it receives. The call goes only to an endpoint the operator has named and configured, so a monitor cannot reach an address you did not give it.
 
-Give the endpoints to `Task()`, or to `eval()` or `eval_set()`, beside `sentinel`. A value is the endpoint's URL, or a mapping of its fields. `eval()` takes the path of a YAML or JSON file too:
+Give the endpoints to `Task()`, or to `eval()` or `eval_set()`, beside `sentinel`. A value is the endpoint's URL, or a mapping of its fields. Wherever a mapping is accepted, the path of a YAML or JSON file is accepted instead:
 
 ``` python
 Task(..., sentinel=..., sentinel_endpoints={
@@ -169,7 +169,7 @@ Write every key as `${NAME}`, in the URL and in a header's value. Inspect replac
 
 The log records the endpoints in `eval.sentinel_endpoints`: each name with its URL as written, its methods, timeout, retries and `idempotent`, and the names of its headers. It records each call a monitor makes in `SentinelEvent.fetches`: the endpoint, method, status, error, number of attempts and time. It never records a header's value, or the body of a request or a response.
 
-`eval_retry()` and `inspect eval-retry` read the endpoints from the log and replace each `${NAME}` from the environment of the retry. The log holds no header values, so a retry must be given again the headers of any endpoint that had them: pass `sentinel_endpoints` to `eval_retry()`, or `--sentinel-endpoints` to `inspect eval-retry`. An endpoint you give replaces the logged endpoint of the same name, and an endpoint with a new name is added. A logged endpoint that had headers and is not given again fails the retry before it starts, with a message that names the endpoint and its headers. Endpoints on a task that the retry reloads do not take part.
+`eval_retry()` and `inspect eval-retry` read the endpoints from the log and replace each `${NAME}` from the environment of the retry. The log holds no header values, so a retry must be given again the headers of any endpoint that had them: pass `sentinel_endpoints` to `eval_retry()`, or `--sentinel-endpoints` to `inspect eval-retry`. An endpoint you give replaces the logged endpoint of the same name, and an endpoint with a new name is added. A logged endpoint that had headers and is not given again fails the retry before it starts, with a message that names the endpoint and its headers. An endpoint on the reloaded task is replaced whole by the logged or given endpoint of the same name, and takes part only under a name the log does not have, such as one added to the task's code since the first run.
 
 ## Asking a Person
 
