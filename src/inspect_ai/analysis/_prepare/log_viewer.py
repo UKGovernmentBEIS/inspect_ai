@@ -1,5 +1,6 @@
 import os
 from typing import Literal
+from urllib.parse import urlparse
 
 from inspect_ai._util.file import absolute_file_path
 from inspect_ai.analysis._prepare.operation import Operation
@@ -103,7 +104,29 @@ def log_viewer(
 
 def _normalize_file_path(file: str) -> str:
     file = os.path.expanduser(file)
+    # Normalize Windows separators to forward slashes for local paths so
+    # prefix matching works no matter which separator style the log path
+    # or the mapping key uses. Only Windows-style paths are normalized:
+    # on POSIX a backslash is a legal filename character, so converting
+    # it would collapse distinct paths (e.g. `logs\archive` and
+    # `logs/archive`) onto a single mapping key and select the wrong
+    # viewer URL. Remote URLs (e.g. s3://...) are left untouched; a
+    # single-letter scheme is a Windows drive letter (e.g. C:/...),
+    # not a URL scheme.
+    if len(urlparse(file).scheme) <= 1 and _is_windows_path(file):
+        file = file.replace("\\", "/")
     return absolute_file_path(file)
+
+
+def _is_windows_path(path: str) -> bool:
+    # On Windows the backslash is always a path separator. On other
+    # platforms only explicit Windows syntax counts: a drive letter
+    # (e.g. C:\...) or a UNC path (\\server\...).
+    if os.name == "nt":
+        return True
+    return path.startswith("\\\\") or (
+        len(path) >= 2 and path[0].isalpha() and path[1] == ":"
+    )
 
 
 def _normalize_log_dir(dir: str) -> str:
