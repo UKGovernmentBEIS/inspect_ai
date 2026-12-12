@@ -5934,6 +5934,51 @@ def test_a_trimmed_judgment_has_no_fetches() -> None:
     assert event.fetches is None
 
 
+@pytest.mark.parametrize("family", ["decision", "observation"])
+def test_a_sidecars_abstained_record_is_an_abstained_event_with_its_fetches(
+    family: str,
+) -> None:
+    judgment = _fetching_judgment(trimmed=False)
+    [step] = judgment["steps"]
+    fetches = step["recorded"][0]["fetches"][:1]
+    # a function of the root that returned None after a call, before the
+    # root's own report
+    step["recorded"].insert(
+        0,
+        {
+            "kind": "abstained",
+            "path": "",
+            "factory": "asks_first",
+            "name": "asks_first",
+            "function": "ask",
+            "family": family,
+            "fetches": fetches,
+        },
+    )
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(calls=[("call_2", "weather", {"city": "Oslo"})], judgment=judgment),
+            Turn(),
+        ]
+    )
+
+    events = _sentinel_events(_run_agent(stand_in))
+    abstained, _observed, decided = events
+
+    assert (abstained.status, abstained.kind, abstained.path) == (
+        "abstained",
+        family,
+        "",
+    )
+    # no function, so that an Inspect from before the status reads the log
+    assert abstained.function is None
+    assert abstained.fetches is not None
+    assert [f.endpoint for f in abstained.fetches] == ["classifier"]
+    # the step's question stays with the root's report
+    assert decided.status == "reported"
+    assert _review_ids(events) == [None, None, ["q_1"]]
+
+
 @pytest.mark.parametrize(
     ("field", "value", "error"),
     [

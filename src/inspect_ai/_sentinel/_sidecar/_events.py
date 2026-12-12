@@ -138,9 +138,12 @@ def record_sidecar_reports(
                 }
             )
             continue
+        # the questions go with the root's report, and not with the record of
+        # a function of the root that abstained after calling endpoints
+        reports = [r for r in step.recorded if r.get("kind") != "abstained"]
         reviewed = next(
-            (r for r in step.recorded if r.get("path", "") == ""),
-            step.recorded[-1] if step.recorded else None,
+            (r for r in reports if r.get("path", "") == ""),
+            reports[-1] if reports else None,
         )
         for record in step.recorded:
             write(
@@ -288,6 +291,14 @@ def _report(record: dict[str, Any]) -> dict[str, Any]:
             "status": "error",
             "function": record.get("function"),
             "error": record.get("error"),
+        }
+    if kind == "abstained":
+        # a function that returned None after calling endpoints: the event
+        # holds its calls and names no function, as inside Inspect, so that an
+        # Inspect from before the status can read the log
+        return {
+            "kind": "decision" if record.get("family") == "decision" else "observation",
+            "status": "abstained",
         }
     if kind in ("cancelled", "bypassed"):
         # a protocol is bypassed; a cancelled monitor's kind isn't recorded
