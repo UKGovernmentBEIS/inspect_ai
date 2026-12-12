@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING, Awaitable, Callable
 import anyio
 from tenacity import (
     RetryCallState,
-    retry_if_exception,
     wait_exponential_jitter,
 )
 from tenacity.retry import RetryBaseT
@@ -68,6 +67,7 @@ def model_retry_config(
         add_sample_wait, completed=False
     ),
     is_auth_failure: Callable[[Exception], bool] | None = None,
+    max_transient_retries: int | None = None,
 ) -> ModelRetryConfig:
     # `model_name` is the bare provider model name and is display-oriented
     # (trace retry lines, the ctl retry_wait activity view keep showing it);
@@ -77,7 +77,7 @@ def model_retry_config(
     # retries/backoff simply go unattributed in the registry.
     #
     # retry for transient http errors:
-    # - use config.max_retries and config.timeout if specified, otherwise retry forever
+    # - stop at the first applicable retry limit or timeout
     # - exponential backoff starting at 3 seconds (will wait 25 minutes
     #   on the 10th retry,then will wait no longer than 30 minutes on
     #   subsequent retries)
@@ -164,34 +164,25 @@ def model_retry_config(
 
         wait = default_wait
 
-    # tenacity's retry_if_exception expects a bool predicate; coerce
-    # RetryDecision returns to bool here so providers can pass their classifier
-    # directly without a wrapper at every callsite.
-    #
-    # When the predicate is a provider's `api.should_retry` (returning
-    # RetryDecision), this wrapper is the only place the decision is observed —
-    # provider-internal retry loops (batchers, etc.) bypass `Model.should_retry`,
-    # so without firing report_http_retry here, rate-limit retries inside those
-    # loops would never reach the adaptive controller.
-    #
-    # When the predicate is `Model.should_retry` (returning plain bool),
-    # `Model.should_retry` already calls `report_http_retry` itself based on
-    # the underlying RetryDecision — and returns bool, so this branch is a
-    # pure pass-through that doesn't double-report.
-    def _retry_predicate(ex: BaseException) -> bool:
-        from inspect_ai._util.retry import report_http_retry
+    def _retry_predicate(rs: RetryCallState) -> bool:
         from inspect_ai.model._model import RetryDecision
 
+        ex = rs.outcome.exception() if rs.outcome else None
+        if ex is None:
+            return False
         result = should_retry(ex)
+        if not result:
+            return False
         if isinstance(result, RetryDecision):
-            if result.retry:
-                report_http_retry(
-                    kind=result.kind,
-                    retry_after=result.retry_after,
-                    model=qualified_model_name,
-                )
-            return result.retry
-        return bool(result)
+            result._report(qualified_model_name)
+            if result.kind == "rate_limit":
+                return True
+        if max_transient_retries is not None:
+            # Batch operations share this config. Tenacity gives each call its
+            # own statistics, even for concurrent calls to the same function.
+            stats = rs.retry_object.statistics
+            stats["transient_failures"] = stats.get("transient_failures", 0) + 1
+        return True
 
     # The stop condition reads the live `inspect ctl config` overrides on
     # every post-attempt check (not just at decoration time) so a mid-flight
@@ -209,6 +200,12 @@ def model_retry_config(
         if (
             effective_max_retries is not None
             and retry_state.attempt_number > effective_max_retries
+        ):
+            return True
+        if (
+            max_transient_retries is not None
+            and retry_state.retry_object.statistics.get("transient_failures", 0)
+            > max_transient_retries
         ):
             return True
         if (
@@ -235,7 +232,7 @@ def model_retry_config(
 
     config: ModelRetryConfig = {
         "wait": wait,
-        "retry": retry_if_exception(_retry_predicate),
+        "retry": _retry_predicate,
         "before_sleep": on_before_sleep,
         "stop": stop,
     }
@@ -300,4 +297,5 @@ def batch_admin_retry_config(
         live_overrides=False,
         report_retry_wait=False,
         qualified_model_name=qualified_model_name,
+        max_transient_retries=config.max_transient_retries,
     )

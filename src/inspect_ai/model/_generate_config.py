@@ -83,6 +83,9 @@ class GenerateConfigArgs(TypedDict, total=False):
     max_retries: int | None
     """Maximum number of times to retry request, so e.g. 1 allows two attempts total (defaults to unlimited)."""
 
+    max_transient_retries: int | None
+    """Maximum retries per request for transient failures, excluding rate limits. The overall `max_retries` limit still applies."""
+
     timeout: int | None
     """Request timeout (in seconds)."""
 
@@ -208,6 +211,9 @@ class GenerateConfig(BaseModel):
 
     max_retries: int | None = Field(default=None)
     """Maximum number of times to retry request, so e.g. 1 allows two attempts total (defaults to unlimited)."""
+
+    max_transient_retries: int | None = Field(default=None, ge=0)
+    """Maximum retries per request for transient failures, excluding rate limits. The overall `max_retries` limit still applies."""
 
     timeout: int | None = Field(default=None)
     """Timeout (in seconds) for an entire request (including retries)."""

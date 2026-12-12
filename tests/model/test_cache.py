@@ -511,6 +511,12 @@ def test_cache_fetch_distinguishes_model_names_in_shared_directory(cache_root: P
     assert cache_fetch(upper) == output
 
 
+def test_cache_key_excludes_transient_retry_limit() -> None:
+    assert _key_for(GenerateConfig(max_transient_retries=0)) == _key_for(
+        GenerateConfig()
+    )
+
+
 def test_cache_key_excludes_stream_idle_timeout():
     # stream_idle_timeout doesn't affect model output, so toggling it (or
     # setting it at all — keys written before the field existed must still

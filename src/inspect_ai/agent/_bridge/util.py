@@ -791,6 +791,7 @@ _CLIENT_NEUTRAL_CONFIG_FIELDS = frozenset(
         "reasoning_history",
         # Inspect's own retries, timeouts and concurrency, never sent
         "max_retries",
+        "max_transient_retries",
         "timeout",
         "attempt_timeout",
         "stream_idle_timeout",

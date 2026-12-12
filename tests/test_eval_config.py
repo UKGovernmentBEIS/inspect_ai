@@ -374,6 +374,8 @@ def test_eval_generate_config_cli():
                 config_path("generate_config.yaml"),
                 "--temperature",
                 "0.9",
+                "--max-transient-retries",
+                "2",
                 "--log-dir",
                 log_dir,
                 "--model",
@@ -384,6 +386,7 @@ def test_eval_generate_config_cli():
         log = read_eval_log(list_eval_logs(log_dir)[0])
         # temperature should be overridden by explicit CLI option
         assert log.plan.config.temperature == 0.9
+        assert log.plan.config.max_transient_retries == 2
         # these should come from the config file
         assert log.plan.config.max_tokens == 512
         assert log.plan.config.seed == 42

@@ -145,6 +145,10 @@ ADAPTIVE_CONNECTIONS_HELP = (
 MAX_RETRIES_HELP = (
     "Maximum number of times to retry model API requests (defaults to unlimited)"
 )
+MAX_TRANSIENT_RETRIES_HELP = (
+    "Maximum retries per model request for transient failures, excluding rate limits. "
+    "The overall --max-retries limit still applies."
+)
 TIMEOUT_HELP = "Model API request timeout in seconds (defaults to no timeout)"
 ATTEMPT_TIMEOUT_HELP = "Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries)."
 STREAM_IDLE_TIMEOUT_HELP = "Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries). Setting it requests streaming; it has no effect on calls that do not stream."
@@ -634,6 +638,12 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         type=int,
         help=MAX_RETRIES_HELP,
         envvar="INSPECT_EVAL_MAX_RETRIES",
+    )
+    @click.option(
+        "--max-transient-retries",
+        type=click.IntRange(min=0),
+        help=MAX_TRANSIENT_RETRIES_HELP,
+        envvar="INSPECT_EVAL_MAX_TRANSIENT_RETRIES",
     )
     @click.option(
         "--timeout", type=int, help=TIMEOUT_HELP, envvar="INSPECT_EVAL_TIMEOUT"
@@ -1263,6 +1273,7 @@ def _eval_command_impl(
     sample_shuffle: int | None,
     generate_config: str | None,
     max_retries: int | None,
+    max_transient_retries: int | None,
     timeout: int | None,
     attempt_timeout: int | None,
     stream_idle_timeout: int | None,
@@ -1595,6 +1606,7 @@ def eval_set_command(
     sample_shuffle: int | None,
     generate_config: str | None,
     max_retries: int | None,
+    max_transient_retries: int | None,
     timeout: int | None,
     attempt_timeout: int | None,
     stream_idle_timeout: int | None,
@@ -2793,6 +2805,12 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
 @click.option(
     "--max-retries", type=int, help=MAX_RETRIES_HELP, envvar="INSPECT_EVAL_MAX_RETRIES"
 )
+@click.option(
+    "--max-transient-retries",
+    type=click.IntRange(min=0),
+    help=MAX_TRANSIENT_RETRIES_HELP,
+    envvar="INSPECT_EVAL_MAX_TRANSIENT_RETRIES",
+)
 @click.option("--timeout", type=int, help=TIMEOUT_HELP, envvar="INSPECT_EVAL_TIMEOUT")
 @click.option(
     "--attempt-timeout",
@@ -2915,6 +2933,7 @@ def eval_retry_command(
     max_connections: int | None,
     adaptive_connections: str | None,
     max_retries: int | None,
+    max_transient_retries: int | None,
     timeout: int | None,
     attempt_timeout: int | None,
     stream_idle_timeout: int | None,
@@ -3078,6 +3097,7 @@ def eval_retry_command(
                 ctl_server=ctl_server,
                 scanner=eval_scanner,
                 max_retries=max_retries,
+                max_transient_retries=max_transient_retries,
                 timeout=timeout,
                 attempt_timeout=attempt_timeout,
                 stream_idle_timeout=stream_idle_timeout,

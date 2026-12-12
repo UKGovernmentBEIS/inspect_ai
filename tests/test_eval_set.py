@@ -1861,6 +1861,7 @@ def test_task_identifier_with_model_roles_model_configs():
         ("max_connections", 48),
         ("adaptive_connections", False),
         ("max_retries", 20),
+        ("max_transient_retries", 2),
         ("timeout", 600),
         ("attempt_timeout", 60),
         ("batch", True),

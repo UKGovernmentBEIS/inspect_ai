@@ -333,6 +333,10 @@ class RetryDecision:
     def __bool__(self) -> bool:
         return self.retry
 
+    def _report(self, model: str | None) -> None:
+        if self.retry:
+            report_http_retry(kind=self.kind, retry_after=self.retry_after, model=model)
+
     @classmethod
     def no(cls) -> "RetryDecision":
         """Don't retry."""
@@ -1067,8 +1071,16 @@ class _RetryCredentialRefresh:
     def failed(self, ex: BaseException) -> bool:
         return ex is self._refresh_error
 
-    def should_retry(self, ex: BaseException) -> bool:
-        return not self.failed(ex) and self._model.should_retry(ex)
+    def should_retry(self, ex: BaseException) -> bool | RetryDecision:
+        if self.failed(ex):
+            return RetryDecision.no()
+        # A custom Model may override the public boolean retry policy.
+        if (
+            getattr(self._model.should_retry, "__func__", None)
+            is not Model.should_retry
+        ):
+            return self._model.should_retry(ex)
+        return self._model._retry_decision(ex)
 
     async def refresh(self) -> None:
         error, self._retry_error = self._retry_error, None
@@ -1618,6 +1630,7 @@ class Model:
         config = self._resolve_config(config)
         self._refuse_redacted_credentials(config)
 
+        retry_config = self._auxiliary_retry_config(config)
         attempts = ModelAttempts()
         retry_refresh = _RetryCredentialRefresh(self)
 
@@ -1630,8 +1643,8 @@ class Model:
         @retry(
             **model_retry_config(
                 self.api.model_name,
-                self.config.max_retries,
-                self.config.timeout,
+                retry_config.max_retries,
+                retry_config.timeout,
                 retry_refresh.should_retry,
                 retry_refresh.defer,
                 functools.partial(
@@ -1645,6 +1658,7 @@ class Model:
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
+                max_transient_retries=retry_config.max_transient_retries,
             )
         )
         async def _count_tokens_retried(
@@ -1827,14 +1841,15 @@ class Model:
             f"{model_name}_compact", 10, key, False
         )
         async with _held_connection_slot(compact_sem.semaphore) as slot:
+            retry_config = self._auxiliary_retry_config(config)
             attempts = ModelAttempts()
             retry_refresh = _RetryCredentialRefresh(self)
 
             @retry(
                 **model_retry_config(
                     self.api.model_name,
-                    self.config.max_retries,
-                    self.config.timeout,
+                    retry_config.max_retries,
+                    retry_config.timeout,
                     retry_refresh.should_retry,
                     retry_refresh.defer,
                     functools.partial(
@@ -1848,6 +1863,7 @@ class Model:
                     qualified_model_name=self.api.qualified_model_name,
                     attempts=attempts,
                     record_attempt_wait=retry_refresh.record_retry_wait,
+                    max_transient_retries=retry_config.max_transient_retries,
                 )
             )
             async def _compact(
@@ -2091,6 +2107,7 @@ class Model:
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
+                max_transient_retries=config.max_transient_retries,
             )
         )
         async def generate() -> tuple[ModelOutput, BaseModel]:
@@ -2606,20 +2623,22 @@ class Model:
         return model_output, event
 
     def should_retry(self, ex: BaseException) -> bool:
+        """Report a retryable failure and return whether to retry it."""
+        decision = self._retry_decision(ex)
+        decision._report(self.api.qualified_model_name)
+        return decision.retry
+
+    def _retry_decision(self, ex: BaseException) -> RetryDecision:
+        """Classify once so the retry loop can count and report the same decision."""
         # a call a cost limit cannot meter: refused before dispatch, or a
         # reply without usage
         if isinstance(ex, UnmeteredCallError):
-            return False
-        # `str(self)` requires registry info, which a hand-constructed
-        # ModelAPI (built outside get_model()) doesn't have — use the
-        # stamped qualified name, None when absent (retries then simply
-        # go unattributed in the throughput registry)
-        model = self.api.qualified_model_name
+            return RetryDecision.no()
         # a call through a sentinel sidecar that was stopped, as when the
         # sidecar can't take its sample's registration, fails on the error
         # that stopped it, which a retry would meet again
         if call_stopped():
-            return False
+            return RetryDecision.no()
         if isinstance(ex, Exception):
             # attempt/stream-idle timeouts are always retried (we rely on
             # `timeout` and/or `max_retries` for termination). Classified as
@@ -2628,15 +2647,13 @@ class Model:
             # controller doesn't scale down for what's essentially infra
             # noise (a stalled connection included).
             if isinstance(ex, (AttemptTimeoutError, StreamIdleTimeoutError)):
-                report_http_retry(model=model)
-                return True
+                return RetryDecision.transient()
 
             # a 200 stream that ended with zero chunks (see NoStreamDataError)
             # is retried for any provider: there is no error payload to
             # classify from, and a retry against a healthy server succeeds
             if isinstance(ex, NoStreamDataError):
-                report_http_retry(model=model)
-                return True
+                return RetryDecision.transient()
 
             # anyio asyncio-backend race: SocketStream.aclose() calls
             # transport.abort() after connection_lost already ran (nulling
@@ -2652,30 +2669,22 @@ class Model:
                 "'NoneType' object has no attribute 'call_soon'" in str(ex)
                 or (ex.name == "call_soon" and ex.obj is None)
             ):
-                report_http_retry(model=model)
-                return True
+                return RetryDecision.transient()
 
             # check standard should_retry() method — may return bool or RetryDecision
             decision = self.api.should_retry(ex)
             if isinstance(decision, RetryDecision):
                 if decision.retry:
-                    report_http_retry(
-                        kind=decision.kind,
-                        retry_after=decision.retry_after,
-                        model=model,
-                    )
-                    return True
+                    return decision
             elif decision:
                 # legacy bool-True path: provider didn't classify, treat as transient
-                report_http_retry(model=model)
-                return True
+                return RetryDecision.transient()
 
             from inspect_ai.hooks._hooks import has_api_key_override
 
             if has_api_key_override():
                 if self.api.is_auth_failure(ex):
-                    report_http_retry(model=model)
-                    return True
+                    return RetryDecision.transient()
 
             # see if the API implements legacy is_rate_limit() method
             is_rate_limit = getattr(self.api, "is_rate_limit", None)
@@ -2687,11 +2696,10 @@ class Model:
                 )
                 if cast(bool, is_rate_limit(ex)):
                     # legacy method's name says it all — treat as rate-limit
-                    report_http_retry(kind="rate_limit", model=model)
-                    return True
+                    return RetryDecision.rate_limit()
 
         # no retry
-        return False
+        return RetryDecision.no()
 
     async def before_retry(self, ex: BaseException) -> None:
         if isinstance(ex, Exception) and self.api.is_auth_failure(ex):
@@ -2793,6 +2801,14 @@ class Model:
             async with _held_connection_slot(static_sem.semaphore) as slot:
                 yield slot
 
+    def _auxiliary_retry_config(self, config: GenerateConfig) -> GenerateConfig:
+        """Select retry limits for token counting and native compaction.
+
+        Keep the model's limits unless the caller opts into separate limits.
+        In that case both limits and the timeout come from the same request.
+        """
+        return self.config if config.max_transient_retries is None else config
+
     def _resolve_config(self, config: GenerateConfig | None) -> GenerateConfig:
         # base config for this model
         base_config = self.config
@@ -2808,6 +2824,7 @@ class Model:
                 max_connections=active_config.max_connections,
                 adaptive_connections=active_config.adaptive_connections,
                 max_retries=active_config.max_retries,
+                max_transient_retries=active_config.max_transient_retries,
                 timeout=active_config.timeout,
                 cache=active_config.cache,
             )

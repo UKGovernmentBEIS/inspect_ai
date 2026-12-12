@@ -255,7 +255,7 @@ class EvalSetOverrides(BaseModel):
     generate_config: GenerateConfig | None = None
     """Model transport settings, overriding the definition's.
 
-    Restricted to the fields `task_identifier()` excludes from the generate config — `max_retries`, `timeout`, `attempt_timeout`, `max_connections`, `adaptive_connections`, `batch`, `cache`, and `cache_prompt`. Every other generate-config field is part of what the model is asked to do, so setting one here is refused by name rather than silently changing task identity.
+    Restricted to the fields `task_identifier()` excludes from the generate config — `max_retries`, `max_transient_retries`, `timeout`, `attempt_timeout`, `stream_idle_timeout`, `max_connections`, `adaptive_connections`, `batch`, `cache`, and `cache_prompt`. Every other generate-config field is part of what the model is asked to do, so setting one here is refused by name rather than silently changing task identity.
     """
 
     @field_validator("generate_config", mode="before")

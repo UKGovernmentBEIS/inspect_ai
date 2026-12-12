@@ -135,7 +135,17 @@ By default, Inspect will retry model API calls indefinitely (with exponential ba
 inspect eval --model openai/gpt-6-luna --max-retries 10
 ```
 
-Note that model interfaces themselves may have internal retry behavior (for example, the `openai` and `anthropic` packages both retry twice by default).
+If you want to wait out rate limits but stop sooner on repeated server errors or timeouts, set a second limit with `--max-transient-retries` (`max_transient_retries` in Python).
+
+``` bash
+inspect eval --model openai/gpt-6-luna --max-retries 10 --max-transient-retries 2
+```
+
+Each request can retry up to ten times in total, including at most two retries for transient failures. A rate limit (such as HTTP 429) counts only toward the total and does not reset the transient count. Set the transient limit to zero to fail on the first transient error. If you set only the transient limit, rate limits can still retry indefinitely.
+
+Inspect uses the provider's retry classification. Providers that return only `True` from `should_retry()` count every retry as transient. Model SDKs may also retry internally (for example, the `openai` and `anthropic` packages both retry twice by default).
+
+When you set a transient limit, token counting and native compaction use both retry limits and the timeout from the effective request configuration. Without it, those operations keep the limits and timeout set on the model.
 
 You can put a limit on the total time for retries using the `--timeout` option:
 

@@ -1,16 +1,145 @@
 import warnings
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
+import anyio
 import pytest
-from tenacity import RetryCallState, wait_exponential_jitter
+from tenacity import RetryCallState, RetryError, retry, wait_exponential_jitter
 from tenacity.wait import WaitBaseT
 
-from inspect_ai._util.retry import backoff_multiplier
+from inspect_ai._util.retry import backoff_multiplier, http_retries_count
+from inspect_ai.model import GenerateConfig, ModelOutput, RetryDecision, get_model
 from inspect_ai.model._generate_overrides import (
     reset_generate_config_overrides,
     set_generate_config_override,
 )
-from inspect_ai.model._retry import model_retry_config
+from inspect_ai.model._retry import batch_admin_retry_config, model_retry_config
+
+
+@pytest.mark.parametrize(
+    ("total", "transient", "errors", "succeeds"),
+    [
+        (1, None, [429, 429], False),
+        (4, 1, [429, 429, 500], True),
+        (4, 1, [500, 429, 500], False),
+        (4, 1, [500, 500], False),
+        (4, 1, [429] * 5, False),
+        (4, 0, [429, 429], True),
+        (0, 1, [429], False),
+        (None, 0, [500], False),
+    ],
+)
+async def test_model_retry_limits(
+    monkeypatch: pytest.MonkeyPatch,
+    total: int | None,
+    transient: int | None,
+    errors: list[int],
+    succeeds: bool,
+) -> None:
+    def classify(ex: Exception) -> RetryDecision:
+        return (
+            RetryDecision.rate_limit()
+            if ex.args[0] == 429
+            else RetryDecision.transient()
+        )
+
+    model = get_model("mockllm/model", memoize=False)
+    generate = AsyncMock(
+        side_effect=[
+            *(RuntimeError(code) for code in errors),
+            ModelOutput.from_content("mockllm/model", "ok"),
+        ]
+    )
+    monkeypatch.setattr(model.api, "generate", generate)
+    monkeypatch.setattr(model.api, "should_retry", classify)
+    config = GenerateConfig(max_retries=total, max_transient_retries=transient)
+    before = http_retries_count()
+    if succeeds:
+        assert (await model.generate("hello", config=config)).completion == "ok"
+    else:
+        with pytest.raises(RetryError) as exc:
+            await model.generate("hello", config=config)
+        assert exc.value.last_attempt.attempt_number == len(errors)
+    assert generate.await_count == len(errors) + int(succeeds)
+    assert http_retries_count() - before == len(errors)
+
+
+@pytest.mark.parametrize(
+    ("config", "decision"),
+    [
+        (GenerateConfig(max_transient_retries=0), True),
+        (
+            GenerateConfig(max_retries=0, max_transient_retries=1),
+            RetryDecision.rate_limit(),
+        ),
+        (GenerateConfig(timeout=0, max_transient_retries=1), RetryDecision.transient()),
+    ],
+)
+async def test_count_tokens_retry_limits(
+    monkeypatch: pytest.MonkeyPatch,
+    config: GenerateConfig,
+    decision: bool | RetryDecision,
+) -> None:
+    model = get_model("mockllm/model", memoize=False)
+    count = AsyncMock(side_effect=[RuntimeError("retryable"), 3])
+    monkeypatch.setattr(model.api, "count_tokens", count)
+    monkeypatch.setattr(model.api, "should_retry", lambda ex: decision)
+    with pytest.raises(RetryError):
+        await model.count_tokens("hello", config=config)
+    assert count.await_count == 1
+
+
+async def test_model_retry_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = get_model("mockllm/model", memoize=False)
+    generate = AsyncMock(side_effect=[RuntimeError("do not retry"), ModelOutput()])
+    monkeypatch.setattr(model.api, "generate", generate)
+    monkeypatch.setattr(model.api, "should_retry", lambda ex: True)
+    monkeypatch.setattr(model, "should_retry", lambda ex: False)
+    with pytest.raises(RuntimeError, match="do not retry"):
+        await model.generate("hello")
+    assert generate.await_count == 1
+
+
+async def test_batch_retry_limits_per_operation() -> None:
+    config = batch_admin_retry_config(
+        "m", GenerateConfig(max_retries=3, max_transient_retries=1), lambda ex: True
+    )
+
+    @retry(**config)
+    async def poll() -> None:
+        raise RuntimeError("transient")
+
+    for _ in range(2):
+        with pytest.raises(RetryError) as exc:
+            await poll()
+        assert exc.value.last_attempt.attempt_number == 2
+
+
+async def test_cancel_during_retry_releases_model_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = get_model("mockllm/model", memoize=False)
+    attempts = 0
+    config = GenerateConfig(max_connections=1, max_transient_retries=1)
+    with anyio.CancelScope() as scope:
+
+        async def generate(*args: object, **kwargs: object) -> ModelOutput:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient")
+            if attempts == 2:
+                scope.cancel()
+                await anyio.sleep_forever()
+            return ModelOutput.from_content("mockllm/model", "ok")
+
+        monkeypatch.setattr(model.api, "generate", generate)
+        monkeypatch.setattr(model.api, "should_retry", lambda ex: True)
+        await model.generate("hello", config=config)
+    assert scope.cancelled_caught
+    with anyio.fail_after(5):
+        assert (await model.generate("hello", config=config)).completion == "ok"
+    assert attempts == 3
 
 
 def _waits(wait: WaitBaseT, attempts: int) -> list[float]:

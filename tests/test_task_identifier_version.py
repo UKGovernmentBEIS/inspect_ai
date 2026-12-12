@@ -77,6 +77,7 @@ def _create_resolved_task_with_all_fields(
         config=GenerateConfig(
             temperature=0.5,
             max_connections=10,
+            max_transient_retries=1,
             stream_idle_timeout=30,
             extra_headers={"Authorization": "Bearer credential"}
             if credentials
