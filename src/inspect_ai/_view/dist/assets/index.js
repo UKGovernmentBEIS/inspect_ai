@@ -41862,14 +41862,22 @@ var SCROLL_RELEASE_KEYS = /* @__PURE__ */ new Set([
 * scroll the list back to the selection. Fold anything that should reveal
 * again (a new sort, say) into the key.
 */ function useRevealSelection(selectedKey, rows, keyOf, reveal) {
-	const $ = (0, import_compiler_runtime.c)(6);
+	const $ = (0, import_compiler_runtime.c)(7);
 	const keyOfRef = useLatestRef(keyOf);
 	const revealRef = useLatestRef(reveal);
 	const revealedKey = (0, import_react.useRef)(null);
 	let t0;
-	let t1;
-	if ($[0] !== keyOfRef || $[1] !== revealRef || $[2] !== rows || $[3] !== selectedKey) {
+	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
 		t0 = () => {
+			revealedKey.current = null;
+		};
+		$[0] = t0;
+	} else t0 = $[0];
+	useUnmount(t0);
+	let t1;
+	let t2;
+	if ($[1] !== keyOfRef || $[2] !== revealRef || $[3] !== rows || $[4] !== selectedKey) {
+		t1 = () => {
 			if (!selectedKey) {
 				revealedKey.current = null;
 				return;
@@ -41879,23 +41887,23 @@ var SCROLL_RELEASE_KEYS = /* @__PURE__ */ new Set([
 			revealedKey.current = index < 0 ? null : selectedKey;
 			if (index >= 0) revealRef.current(index);
 		};
-		t1 = [
+		t2 = [
 			selectedKey,
 			rows,
 			keyOfRef,
 			revealRef
 		];
-		$[0] = keyOfRef;
-		$[1] = revealRef;
-		$[2] = rows;
-		$[3] = selectedKey;
-		$[4] = t0;
+		$[1] = keyOfRef;
+		$[2] = revealRef;
+		$[3] = rows;
+		$[4] = selectedKey;
 		$[5] = t1;
+		$[6] = t2;
 	} else {
-		t0 = $[4];
 		t1 = $[5];
+		t2 = $[6];
 	}
-	(0, import_react.useEffect)(t0, t1);
+	(0, import_react.useEffect)(t1, t2);
 }
 // ../../packages/react/src/hooks/useAnimationFrameLoop.ts
 /**
@@ -44076,15 +44084,15 @@ var scrollable = (overflow) => overflow === "auto" || overflow === "scroll" || o
 	}
 	return scrollers;
 }
+var visibleTop = (el) => el.getBoundingClientRect().top + (parseFloat(getComputedStyle(el).scrollPaddingTop) || 0);
 /** The vertical band of the window through which a range can be seen: the
 *  overlap of its vertical scroll ancestors' boxes and the window. */ function viewBand(range) {
 	let top = 0;
 	let bottom = window.innerHeight;
 	for (const { el, y } of scrollAncestors(range.startContainer)) {
 		if (!y) continue;
-		const box = el.getBoundingClientRect();
-		top = Math.max(top, box.top);
-		bottom = Math.min(bottom, box.bottom);
+		top = Math.max(top, visibleTop(el));
+		bottom = Math.min(bottom, el.getBoundingClientRect().bottom);
 	}
 	return {
 		top,
@@ -44105,8 +44113,9 @@ function isRangeAboveView(range) {
 	for (const { el, x, y } of scrollAncestors(range.startContainer)) {
 		const rect = range.getBoundingClientRect();
 		const box = el.getBoundingClientRect();
+		const top = visibleTop(el);
 		const options = {};
-		if (y && (rect.top < box.top || rect.bottom > box.bottom)) options.top = el.scrollTop + rect.top - box.top - (box.height - rect.height) / 2;
+		if (y && (rect.top < top || rect.bottom > box.bottom)) options.top = el.scrollTop + rect.top - top - (box.bottom - top - rect.height) / 2;
 		if (x && (rect.left < box.left || rect.right > box.right)) options.left = el.scrollLeft + rect.left - box.left - (box.width - rect.width) / 2;
 		if (options.top !== void 0 || options.left !== void 0) el.scrollTo(options);
 	}
@@ -51466,7 +51475,7 @@ var FetchEngine = class {
 	* depth is read straight off the rows (no per-store probes). `rows` is
 	* the just-activated row list when the listing was persisted; a
 	* cache-only activation has no store to read depth from, so everything
-	* counts as missing (matching the db-less behavior before).
+	* counts as missing.
 	*/ missingAtDepth(full, rows, kind) {
 		if (rows === void 0) return full;
 		const byName = new Map(rows.map((row) => [row.name, row]));
@@ -57872,6 +57881,16 @@ var shownLog = (queryKey) => {
 var log$5 = createLogger("databaseInstance");
 var current$1 = null;
 var opening = null;
+var awaitedOpen = () => {
+	let announce = () => {};
+	return {
+		database: new Promise((resolve) => {
+			announce = resolve;
+		}),
+		announce
+	};
+};
+var opened = awaitedOpen();
 /**
 * Open the app database once and share the handle; concurrent callers
 * coalesce onto the in-flight open, and a failed open clears it so the next
@@ -57882,6 +57901,7 @@ var opening = null;
 	opening ??= (inMemory ? Promise.resolve(OpenDatabase.openInMemory()) : OpenDatabase.open()).then((db) => {
 		current$1 = db;
 		opening = null;
+		opened.announce(db);
 		const stops = [db.onLogRowsChanged(logRowsChanged), db.onSampleSummariesChanged(sampleRowsChanged)];
 		if (inMemory) stops.push(onLogLeftCache((logFile) => {
 			db.clearCacheForFile(logFile).catch((error) => {
@@ -57895,7 +57915,11 @@ var opening = null;
 	});
 	return opening;
 }
-/** The shared open handle, or null before the first successful open. */ var currentDatabase = () => current$1;
+/**
+* The session's database, once activation has opened it. Readers wait here
+* and never open one themselves: only activation knows where the session's
+* database lives. A failed open leaves them waiting for the retry.
+*/ var sessionDatabase = () => opened.database;
 // src/log_data/listingSync.ts
 /**
 * Directory discovery: list the log dir, diff it against the engine's known
@@ -57953,7 +57977,6 @@ var opening = null;
 	});
 };
 // src/log_data/samplesListing.ts
-var EMPTY_ROWS = [];
 /** The whole key family for a dir. */ var samplesListingDirKey = (logDir) => [...samplesListingKeyRoot, logDir];
 var samplesListingKey = (params) => [
 	...samplesListingDirKey(params.logDir),
@@ -57985,8 +58008,7 @@ var pageOf = (rows, params) => {
 	return params.limit === void 0 && start === 0 ? rows : rows.slice(start, params.limit === void 0 ? void 0 : start + params.limit);
 };
 var readSamplesListing = async (params) => {
-	const db = currentDatabase();
-	if (!db) return queryClient.getQueryData(samplesListingKey(params)) ?? EMPTY_ROWS;
+	const db = await sessionDatabase();
 	const records = await db.readSampleSummaries(params.scope);
 	const files = [...new Set(records.map((record) => record.file_path))];
 	const rows = await db.readLogRows(files);
@@ -58033,22 +58055,13 @@ var readSamplesListing = async (params) => {
 /**
 * Non-React snapshot of a file's settled summaries (no pending merge) — for
 * the running-sample tick/finalize decisions. `logFile` must be the listed
-* name. Reads the store; falls back to the observed file-scope cache entry
-* before the database has opened.
-*/ var readSettledSummaries = async (logDir, logFile) => {
-	const scope = { file: logFile };
-	const db = currentDatabase();
-	if (db) return (await db.readSampleSummaries(scope)).map((record) => record.summary);
-	return queryClient.getQueryData(samplesListingKey({
-		logDir,
-		scope
-	}))?.map((row) => row.summary) ?? [];
+* name.
+*/ var readSettledSummaries = async (logFile) => {
+	return (await (await sessionDatabase()).readSampleSummaries({ file: logFile })).map((record) => record.summary);
 };
 /** Whether one settled sample is complete, without materializing its file's
-*  full summary list when IndexedDB is available. */ var hasCompletedSettledSummary = async (logDir, logFile, id, epoch) => {
-	const db = currentDatabase();
-	if (db) return db.hasCompletedSampleSummary(logFile, id, epoch);
-	return (await readSettledSummaries(logDir, logFile)).some((summary) => sampleIdsEqual(summary.id, id) && summary.epoch === epoch && summary.completed !== false);
+*  full summary list. */ var hasCompletedSettledSummary = async (logFile, id, epoch) => {
+	return (await sessionDatabase()).hasCompletedSampleSummary(logFile, id, epoch);
 };
 /**
 * Push fresh rows into a file's observed default-page listing entry WITHOUT
@@ -58056,8 +58069,7 @@ var readSamplesListing = async (params) => {
 * log view's running→complete handoff atomic: the status flip (header push)
 * and the settled rows land in the same update, so a sample that existed
 * only in the pending buffer never vanishes while an invalidation refetch is
-* in flight. Before the database has opened this push is the only source of
-* settled rows.
+* in flight.
 *
 * `rows` replaces the entry outright — it must be every row for the file,
 * not a delta; use `mergeSampleSummaries` for partial/incremental updates.
@@ -58107,7 +58119,7 @@ var putLogs = (logDir, rows) => {
 	const current = currentLogs(logDir);
 	if (rows.length === current.length && rows.every((row, i) => row === current[i])) return;
 	queryClient.setQueryData(logsKey(logDir), rows);
-	if (logsListingDatabase(logDir) === null) logRowsChanged();
+	if (isCacheOnlyListingScope(logDir)) logRowsChanged();
 };
 var newRow = (handle) => ({
 	...handle,
@@ -58190,16 +58202,6 @@ var clearCache = (logDir) => {
 * listing sync detects the degrade, listing reads for the dir serve from
 * the react-query cache instead of the database.
 */ var isCacheOnlyListingScope = (logDir) => cacheOnlyScopes.has(scopePrefix(logDir));
-/**
-* Where listing queries for `logDir` read their rows — an explicit,
-* scope-level decision rather than a per-query fallback:
-*
-* - a database handle: the normal dir-mode path; IndexedDB holds the
-*   replicated rows and is the row source.
-* - null: the row list above is the row source. This serves the
-*   out-of-namespace degrade (listing persistence skipped — see
-*   `serveFromRowList`) and a list mounted before the database has opened.
-*/ var logsListingDatabase = (logDir) => isCacheOnlyListingScope(logDir) ? null : currentDatabase();
 var misnamedHandle = (logDir, handles) => {
 	const prefix = scopePrefix(logDir);
 	return handles.find((handle) => !handle.name.startsWith(prefix));
@@ -58219,7 +58221,6 @@ var resetRow = (row) => newRow({
 	mtime: row.mtime
 });
 var commitListing = async (db, logDir, { deleted, invalidated, listing }, misnamed) => {
-	if (!db) return null;
 	const scope = { prefix: logDir };
 	const fromRowList = misnamed !== void 0 || isCacheOnlyListingScope(logDir);
 	const commit = db.applyListing(scope, {
@@ -58265,7 +58266,7 @@ var commitListing = async (db, logDir, { deleted, invalidated, listing }, misnam
 };
 var writePreviews = async (db, logDir, previews) => {
 	mergePreviews(logDir, previews);
-	if (db) await db.writeLogPreviews(previews);
+	await db.writeLogPreviews(previews);
 };
 /**
 * Prepare each payload of a flush batch on its own, so a payload the
@@ -58298,30 +58299,20 @@ var writePreviews = async (db, logDir, previews) => {
 	const { prepared, failures } = prepareBatch(details);
 	await Promise.all(prepared.map(([name, file]) => pushFileSamples(logDir, name, toSamplesListingRows(name, file.header, file.summaries))));
 	mergePatches(logDir, Object.fromEntries(prepared.map(([name, file]) => [name, file.patch])));
-	if (db) await db.writeLogDetails(Object.fromEntries(prepared));
+	await db.writeLogDetails(Object.fromEntries(prepared));
 	return failures;
 };
 var clearAll = async (db, logDir) => {
 	clearCache(logDir);
-	if (db) await db.clearAllData();
-};
-var invalidateOnRowSeed = () => {
-	logRowsChanged();
-	sampleRowsChanged();
+	await db.clearAllData();
 };
 /**
 * The seam as a fetch-engine sink: the write surface bound to a directory and
 * its database. Built at the composition root so the engine stays
 * framework-free (it sees callbacks, not this react-query-backed module).
 */ var createLogsContentSink = (db, logDir) => ({
-	replaceRows: (rows) => {
-		setRows(logDir, rows);
-		invalidateOnRowSeed();
-	},
-	mergeRows: (patches) => {
-		mergeRows(logDir, patches);
-		invalidateOnRowSeed();
-	},
+	replaceRows: (rows) => setRows(logDir, rows),
+	mergeRows: (patches) => mergeRows(logDir, patches),
 	setListing: (handles) => setListing(logDir, handles),
 	mergePreviews: (previews) => mergePreviews(logDir, previews),
 	applyListing: (change) => applyListing(db, logDir, change),
@@ -58507,7 +58498,10 @@ var serializedSyncListing = async (logDir) => {
 */ var syncLogs = async (logDir) => {
 	if (getAppConfig().singleFileMode) return [];
 	await engineReady(logDir);
-	return serializedSyncListing(logDir);
+	const firstSync = !fetchEngine.synced();
+	const handles = await serializedSyncListing(logDir);
+	if (firstSync) logRowsChanged();
+	return handles;
 };
 // src/log_data/useFetchEngineStatus.ts
 /**
@@ -58744,15 +58738,10 @@ var useLogListing = (logDir) => {
 };
 // src/log_data/logsListingRead.ts
 var scanRows = async (logDir, prefix) => {
-	const db = logsListingDatabase(logDir);
-	if (db) {
-		const logs = await db.readLogs({ prefix });
-		if (logs === null) throw new Error(`Could not read the logs in ${prefix}`);
-		return logs;
-	}
 	if (isCacheOnlyListingScope(logDir)) return getLogRows(logDir);
-	const scope = scopePrefix(prefix);
-	return getLogRows(logDir).filter((row) => row.name.startsWith(scope));
+	const logs = await (await sessionDatabase()).readLogs({ prefix });
+	if (logs === null) throw new Error(`Could not read the logs in ${prefix}`);
+	return logs;
 };
 /**
 * Run a listing plan over `logDir`'s rows: scan the source, mark retried
@@ -58788,45 +58777,25 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 		total_count
 	};
 };
-/** Immediate subdirectories of `currentDir` with per-folder log counts. */ var deriveFolders = (rows, currentDir) => {
+var deriveFolders = (rows, currentDir) => {
 	const dirWithSlash = ensureTrailingSlash(currentDir);
-	const sortedNames = rows.map((row) => row.name).sort();
-	const lowerBound = (target) => {
-		let lo = 0;
-		let hi = sortedNames.length;
-		while (lo < hi) {
-			const mid = lo + hi >> 1;
-			const name = sortedNames[mid];
-			if (name !== void 0 && name < target) lo = mid + 1;
-			else hi = mid;
-		}
-		return lo;
-	};
-	const countWithPrefix = (prefix) => lowerBound(prefix + "￿") - lowerBound(prefix);
-	const folders = [];
-	const seen = /* @__PURE__ */ new Set();
-	for (const row of rows) {
-		const name = row.name;
+	const folders = /* @__PURE__ */ new Set();
+	for (const { name } of rows) {
 		if (isInDirectory(name, currentDir) || !name.startsWith(dirWithSlash)) continue;
 		const relativePath = directoryRelativeUrl(name, currentDir);
-		const dirName = decodeURIComponent(rootName(relativePath));
-		if (seen.has(dirName)) continue;
-		seen.add(dirName);
-		folders.push({
-			name: dirName,
-			itemCount: countWithPrefix(dirWithSlash + dirName + "/")
-		});
+		folders.add(decodeURIComponent(rootName(relativePath)));
 	}
-	return folders;
+	return [...folders];
 };
 /**
 * One scan of `logDir`'s rows producing the page-level aggregates: pending
 * anti-join input, progress/footer counts, retried presence, the sole-file
-* redirect target, and folder summaries. These are the derivations that
+* redirect target, and subfolder names. These are the derivations that
 * would otherwise force the full row list into memory beside the row query;
 * keeping them behind one read means pagination only changes this module.
 * Like `readLogsListing`, deliberately not gated on sync state.
 */ var readLogsOverview = async (logDir, view) => {
+	const synced = fetchEngine.synced();
 	const rows = computeLogsWithRetried(await scanRows(logDir, logDir));
 	const taskIds = /* @__PURE__ */ new Set();
 	let fileCount = 0;
@@ -58850,7 +58819,8 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 		startedCount,
 		retriedCount,
 		soleFileName,
-		folders: view.folderDir === void 0 ? [] : deriveFolders(rows, view.folderDir)
+		folders: view.folderDir === void 0 ? [] : deriveFolders(rows, view.folderDir),
+		synced
 	};
 };
 /**
@@ -58886,8 +58856,7 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 	let t2;
 	if ($[3] !== key) {
 		t2 = key === void 0 ? skipToken : async () => {
-			const db = currentDatabase();
-			return (db ? await db.readLogRow(key) : null) ?? null;
+			return await (await sessionDatabase()).readLogRow(key) ?? null;
 		};
 		$[3] = key;
 		$[4] = t2;
@@ -60907,7 +60876,7 @@ var mergeSampleSummaries = (logSamples, pendingSamples) => {
 /**
 * Non-React snapshot of {@link useSampleSummaries} (for the running-sample
 * query's tick decisions). Empty when there's no resolved dir.
-*/ var getSampleSummaries = async (logDir, logFile) => logDir === void 0 ? [] : mergeSampleSummaries(await readSettledSummaries(logDir, resolveLogKey(logDir, logFile)), getPendingSamples(logDir, logFile)?.samples ?? []);
+*/ var getSampleSummaries = async (logDir, logFile) => logDir === void 0 ? [] : mergeSampleSummaries(await readSettledSummaries(resolveLogKey(logDir, logFile)), getPendingSamples(logDir, logFile)?.samples ?? []);
 function _temp$110(row) {
 	return row.summary;
 }
@@ -60952,7 +60921,7 @@ var slotFor = (api, logDir, handle) => {
 	return slot;
 };
 /** The opened log's settled summaries report the sample completed (finalize
-*  input) — no pending merge, mirroring what the log file itself records. */ var hasCompletedLogSummary = (logDir, handle) => hasCompletedSettledSummary(logDir, resolveLogKey(logDir, handle.logFile), handle.id, handle.epoch);
+*  input) — no pending merge, mirroring what the log file itself records. */ var hasCompletedLogSummary = (logDir, handle) => hasCompletedSettledSummary(resolveLogKey(logDir, handle.logFile), handle.id, handle.epoch);
 var findLiveSummary = async (logDir, handle) => (await getSampleSummaries(logDir, handle.logFile)).find((summary) => sampleIdsEqual(summary.id, handle.id) && summary.epoch === handle.epoch);
 /**
 * Fetch the completed EvalSample for a stream that reported done and prime it
@@ -114359,7 +114328,6 @@ var buildLogListRow = (item) => {
 		score: log?.primary_metric?.value,
 		status: log?.status,
 		completedAt: log?.completed_at,
-		itemCount: item.type === "folder" ? item.itemCount : void 0,
 		log: item.type === "file" ? item.log : void 0,
 		path: item.type === "file" ? item.name : void 0,
 		totalSamples: details?.results?.total_samples,
@@ -114594,7 +114562,6 @@ function _temp2$34(item_0) {
 		item_0.url,
 		item_0.name,
 		item_0.displayIndex,
-		item_0.type === "folder" ? item_0.itemCount : void 0,
 		item_0.type === "pending-task" ? item_0.model : void 0
 	];
 }
@@ -114834,7 +114801,7 @@ var LogsPanel = (t0) => {
 	const overviewQuery = useLogsOverview(t9);
 	const overview = overviewQuery.data;
 	const busy = sync.busy;
-	const navbarLoading = sync.loading || overviewQuery.loading;
+	const navbarLoading = sync.loading;
 	let t10;
 	if ($[20] !== currentDir || $[21] !== logDir) {
 		t10 = directoryRelativeUrl(currentDir, logDir);
@@ -114854,11 +114821,10 @@ var LogsPanel = (t0) => {
 		let t13;
 		if ($[31] !== currentDirRelative || $[32] !== logDir) {
 			t13 = (folder) => ({
-				id: folder.name,
-				name: folder.name,
+				id: folder,
+				name: folder,
 				type: "folder",
-				url: logsUrl(join(folder.name, decodeURIComponent(currentDirRelative)), logDir),
-				itemCount: folder.itemCount
+				url: logsUrl(join(folder, decodeURIComponent(currentDirRelative)), logDir)
 			});
 			$[31] = currentDirRelative;
 			$[32] = logDir;
@@ -115202,9 +115168,10 @@ var LogsPanel = (t0) => {
 };
 /** The redirect target when the view holds exactly one item (folder, file,
 *  or pending task — the latter has no url, so no redirect). */ var soleItemRedirectUrl = (overview, logItems, itemView) => {
-	if ((overview?.fileCount ?? 0) + logItems.length !== 1) return void 0;
+	if (!overview?.synced) return void 0;
+	if (overview.fileCount + logItems.length !== 1) return void 0;
 	if (logItems.length === 1) return logItems[0]?.url;
-	return overview?.soleFileName !== void 0 ? fileLogIdentity(overview.soleFileName, itemView)?.url : void 0;
+	return overview.soleFileName !== void 0 ? fileLogIdentity(overview.soleFileName, itemView)?.url : void 0;
 };
 var appendPendingItems = (evalSet, tasksWithLogFiles, items) => {
 	const pendingTasks = new Array();
