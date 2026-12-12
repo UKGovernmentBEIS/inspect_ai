@@ -1163,6 +1163,29 @@ class _Recorder:
     ) -> None:
         self._emit(context, factory, step, "decision", "bypassed", times=times)
 
+    def abstained(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: "_Times | None" = None,
+    ) -> None:
+        # inspect_sentinel's runner calls this (its `AbstainedRecorder`) for a
+        # function that returned None after calling `Host.fetch`, so the calls
+        # are recorded with it
+        self._emit(
+            context,
+            factory,
+            step,
+            _factory_kind(factory),
+            "abstained",
+            function=function,
+            times=times,
+        )
+
     def superseded(
         self,
         context: Context,

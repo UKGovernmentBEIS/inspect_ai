@@ -142,3 +142,42 @@ def test_a_variable_that_is_not_set_fails_the_eval_at_its_start(
     assert "NOT_SET_ANYWHERE" in found["raised"]
     assert found["logs"] == []
     assert found["seen"] == []
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_monitor_that_returns_nothing_after_a_call_is_recorded_as_abstained(
+    ran: dict[str, Any], backend: str
+) -> None:
+    found = _came_of(ran, f"nothing after a call on {backend}")
+    assert found["raised"] is None, found["raised"]
+    assert found["status"] == "success", found["sample_error"]
+    assert len(found["seen"]) == 1
+
+    # one event for the monitor, with its call and no report
+    [event] = [e for e in found["events"] if e["path"] == "scores_by_classifier"]
+    assert event["status"] == "abstained"
+    assert event["kind"] == "observation"
+    assert event["function"] == "check"
+    assert event["suspicion"] is None
+    assert event["action"] is None
+    assert event["explanation"] is None
+    [fetched] = event["fetches"]
+    assert fetched["endpoint"] == "classifier"
+    assert fetched["status"] == 200
+    assert _with_fetches(found) == [event]
+
+    # the log reads back and replays
+    assert found["replayed"] is not None
+    assert "model_input" in found["replayed"]
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_monitor_that_returns_nothing_without_a_call_is_not_recorded(
+    ran: dict[str, Any], backend: str
+) -> None:
+    found = _came_of(ran, f"nothing on {backend}")
+    assert found["raised"] is None, found["raised"]
+    assert found["status"] == "success", found["sample_error"]
+    assert found["seen"] == []
+    assert [e for e in found["events"] if e["path"] == "scores_by_classifier"] == []
+    assert _with_fetches(found) == []

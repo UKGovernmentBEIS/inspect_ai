@@ -10,7 +10,7 @@ import os
 import sys
 import traceback
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from test_helpers.http_endpoint import local_endpoint
 
@@ -19,19 +19,28 @@ SECRET = "s3cret"
 
 
 class Case(NamedTuple):
-    """One eval whose sentinel's monitor calls the `classifier` endpoint."""
+    """One eval whose sentinel's monitor calls the `classifier` endpoint, or, with `returns` `"nothing"`, may not."""
 
     name: str
     endpoints: bool = True
     """Whether the eval is given the `classifier` endpoint."""
     variable: str = "FETCH_KEY"
     """The variable the endpoint's URL names."""
+    returns: Literal["score", "nothing after a call", "nothing"] = "score"
+    """What the monitor returns: the endpoint's score; None after calling the endpoint; or None without calling it."""
+    backend: Literal["asyncio", "trio"] = "asyncio"
+    """The async backend the eval runs on."""
 
 
 CASES = [
     Case("in the eval"),
     Case("an unknown endpoint", endpoints=False),
     Case("a variable not set", variable="NOT_SET_ANYWHERE"),
+    *(
+        Case(f"{returns} on {backend}", returns=returns, backend=backend)
+        for returns in ("nothing after a call", "nothing")
+        for backend in ("asyncio", "trio")
+    ),
 ]
 
 
@@ -49,16 +58,22 @@ def _run(case: Case, log_dir: Path) -> dict[str, Any]:
     )
 
     from inspect_ai import Task, eval
+    from inspect_ai._sentinel._integration import EvalInfo, steps_from_events
     from inspect_ai.dataset import Sample
     from inspect_ai.event import SentinelEvent
+    from inspect_ai.log import read_eval_log
     from inspect_ai.solver import generate
 
     @monitor
     def scores_by_classifier() -> Monitor:
-        """Score each model call with what the `classifier` endpoint answers."""
+        """Score each model call with what the `classifier` endpoint answers, or return nothing as the case says."""
 
-        async def check(context: Context, step: BeforeGenerate) -> Observation:
+        async def check(context: Context, step: BeforeGenerate) -> Observation | None:
+            if case.returns == "nothing":
+                return None
             response = await context.host.fetch("classifier", json={"t": 1})
+            if case.returns == "nothing after a call":
+                return None
             return Observation.score(response.json()["score"])
 
         return check
@@ -72,7 +87,9 @@ def _run(case: Case, log_dir: Path) -> dict[str, Any]:
         "secret_in_log": None,
         "raised": None,
         "logs": [],
+        "replayed": None,
     }
+    os.environ["INSPECT_ASYNC_BACKEND"] = case.backend
     with local_endpoint() as server:
         endpoints = (
             {
@@ -119,7 +136,11 @@ def _run(case: Case, log_dir: Path) -> dict[str, Any]:
                 {
                     "path": event.path,
                     "function": event.function,
+                    "kind": event.kind,
                     "status": event.status,
+                    "suspicion": event.suspicion,
+                    "action": event.action,
+                    "explanation": event.explanation,
                     "error": event.error,
                     "fetches": (
                         [fetched.model_dump() for fetched in event.fetches]
@@ -133,6 +154,20 @@ def _run(case: Case, log_dir: Path) -> dict[str, Any]:
             found["secret_in_log"] = SECRET in Path(log.location).read_text(
                 encoding="utf-8"
             )
+            # the log read back and replayed: the stages of the steps rebuilt
+            [read] = (
+                read_eval_log(log.location, resolve_attachments="full").samples or []
+            )
+            found["replayed"] = [
+                step.stage
+                for step in steps_from_events(
+                    read.messages,
+                    read.events,
+                    [],
+                    sample_uuid=read.uuid or "",
+                    eval_info=EvalInfo.from_eval(log.eval),
+                )
+            ]
         found["url"] = server.url
         found["seen"] = list(server.seen)
     found["logs"] = (

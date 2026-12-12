@@ -30,7 +30,7 @@ SentinelStage: TypeAlias = Literal[
 """Point in the agent loop a sentinel step belongs to."""
 
 SentinelStatus: TypeAlias = Literal[
-    "reported", "cancelled", "bypassed", "superseded", "error", "unjudged"
+    "reported", "cancelled", "bypassed", "superseded", "error", "unjudged", "abstained"
 ]
 """What happened to a sentinel report. `SentinelEvent.status` also takes other strings, so that a status added later reads as recording no report."""
 
@@ -178,7 +178,7 @@ class SentinelEvent(BaseEvent):
     """Instance path (e.g. "attempt/internet_attempt")."""
 
     function: str | None = Field(default=None)
-    """Name of the function that produced the report, or that raised for an `error` event, which tells apart the functions of an instance whose factory returned several; for the root's `error` event, the root's function, whichever layer below it raised. `None` for `cancelled`, `bypassed` and `unjudged` events. Empty for a remote sentinel's report of a step it sent without its records, as a trimmed one is (see `SentinelRemote.trimmed`)."""
+    """Name of the function that produced the report, or that raised for an `error` event, which tells apart the functions of an instance whose factory returned several; for the root's `error` event, the root's function, whichever layer below it raised. For an `abstained` event, the function that returned nothing. `None` for `cancelled`, `bypassed` and `unjudged` events. Empty for a remote sentinel's report of a step it sent without its records, as a trimmed one is (see `SentinelRemote.trimmed`)."""
 
     step_id: str
     """The step examined: at the generate stages (`model_input`, `model_output`) the generate's id, the `uuid` of its first `ModelEvent`, shared by both stages and by the generate's retried attempts; at the tool stages the tool call id."""
@@ -231,7 +231,7 @@ class SentinelEvent(BaseEvent):
     """The report family: `observation` from a monitor, `decision` from a protocol. An `error` event is an `observation`, the root's included."""
 
     status: SentinelStatus | str
-    """What happened to the report: `reported` carries it; `cancelled` and `bypassed` record no report; `unjudged`, at the empty path, records that the step's judging didn't finish, and why, in `reason`; `superseded` carries a decision that did not take effect; `error` records a monitor function that raised instead of reporting, or, at the empty path, that the step's sentinel raised (a protocol failed, or a limit or termination passed through it), so the step's `human()` decisions do not reach later steps. Any other status records no report, as `cancelled` does: a status a later Inspect adds reads that way."""
+    """What happened to the report: `reported` carries it; `cancelled` and `bypassed` record no report; `unjudged`, at the empty path, records that the step's judging didn't finish, and why, in `reason`; `abstained` records no report: its function returned nothing after making the calls in `fetches`; `superseded` carries a decision that did not take effect; `error` records a monitor function that raised instead of reporting, or, at the empty path, that the step's sentinel raised (a protocol failed, or a limit or termination passed through it), so the step's `human()` decisions do not reach later steps. Any other status records no report, as `cancelled` does: a status a later Inspect adds reads that way."""
 
     suspicion: SentinelSuspicion | None = Field(default=None)
     """How suspicious the step is: one score, or scores for several dimensions."""
@@ -252,7 +252,7 @@ class SentinelEvent(BaseEvent):
     """Explanation for the report, recorded in the log only (the agent never sees it)."""
 
     references: list[Reference] = Field(default_factory=list)
-    """Messages and events the report cites, which link cites such as `[M22]` in `explanation`. Empty for `cancelled`, `bypassed`, `unjudged` and `error` events."""
+    """Messages and events the report cites, which link cites such as `[M22]` in `explanation`. Empty for `cancelled`, `bypassed`, `unjudged`, `abstained` and `error` events."""
 
     error: str | None = Field(default=None)
     """The exception a monitor function raised, or the root raised for the root's `error` event, as its type and message."""
@@ -282,7 +282,7 @@ class SentinelEvent(BaseEvent):
     """
 
     fetches: list[SentinelFetch] | None = Field(default=None)
-    """The calls the function made through `Host.fetch`, on the first event of the function's run; a later event of the same run carries none, so no call is counted twice. A `cancelled` or `bypassed` event carries the calls of all the instance's functions. For a remote sentinel's report, the calls its record carried.
+    """The calls the function made through `Host.fetch`, on the first event of the function's run; a later event of the same run carries none, so no call is counted twice. A `cancelled` or `bypassed` event carries the calls of all the instance's functions. An `abstained` event carries the calls of a function that returned nothing after making them; a function that returned nothing without making a call has no event. For a remote sentinel's report, the calls its record carried.
 
     `None` where none were made, and in logs written before this field.
 
@@ -329,14 +329,17 @@ class SentinelEvent(BaseEvent):
             if self.function is None:
                 raise ValueError("An 'error' SentinelEvent requires function.")
         elif self.status not in ("reported", "superseded"):
+            # an `abstained` event names the function that returned nothing
+            abstained = self.status == "abstained"
             unexpected = [
                 field
                 for field in ("function", "suspicion", "action")
                 if getattr(self, field) is not None
+                and not (abstained and field == "function")
             ]
             if self.references:
                 unexpected.append("references")
-            if self.status == "unjudged":
+            if self.status in ("unjudged", "abstained"):
                 if self.explanation is not None:
                     unexpected.append("explanation")
                 if self.audit:
@@ -346,6 +349,8 @@ class SentinelEvent(BaseEvent):
                     f"A '{self.status}' SentinelEvent records no report, so "
                     f"{', '.join(unexpected)} must be unset."
                 )
+            if abstained and self.function is None:
+                raise ValueError("An 'abstained' SentinelEvent requires function.")
         else:
             if self.status == "superseded" and self.kind != "decision":
                 raise ValueError("Only a 'decision' SentinelEvent can be superseded.")

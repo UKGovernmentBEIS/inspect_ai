@@ -11142,7 +11142,8 @@
                   "bypassed",
                   "superseded",
                   "error",
-                  "unjudged"
+                  "unjudged",
+                  "abstained"
                 ],
                 "type": "string"
               },

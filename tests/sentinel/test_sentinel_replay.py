@@ -1708,6 +1708,64 @@ def test_a_person_s_answer_at_a_step_whose_root_status_is_not_a_finished_one_is_
     assert last.step.human_decisions == ()
 
 
+def test_a_person_s_answer_at_a_step_whose_root_abstained_is_published(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a root that returned None after calling an endpoint finished the step
+    # without deciding, so `abstained` is not a step whose judging didn't finish
+    Panel("approve").install(monkeypatch)
+    log = run_logged(
+        tool_loop(addition()),
+        agent_model(),
+        sentinel=[h_ask("tool_call", h_choices("tool_call"))],
+    )
+    sample = logged_sample(log)
+    [answered] = [
+        e
+        for e in sample.events
+        if isinstance(e, SentinelEvent) and e.factory == "inspect_sentinel/human"
+    ]
+    root = SentinelEvent.model_validate(
+        {
+            **answered.model_dump(
+                exclude={
+                    "uuid",
+                    "action",
+                    "explanation",
+                    "references",
+                    "modified",
+                    "call_digest",
+                    "result_digest",
+                    "covered_message",
+                }
+            ),
+            "path": "",
+            "status": "abstained",
+            "fetches": [
+                {
+                    "endpoint": "classifier",
+                    "method": "POST",
+                    "status": 200,
+                    "attempts": 1,
+                    "time": 0.1,
+                }
+            ],
+        }
+    )
+    at = sample.events.index(answered) + 1
+    events: list[Event] = [*sample.events[:at], root, *sample.events[at:]]
+
+    replay = steps_from_events(
+        sample.messages,
+        events,
+        [],
+        sample_uuid=sample.uuid or "",
+        eval_info=EvalInfo.from_eval(log.eval),
+    )
+    last = [step for step in replay if step.stage == "model_input"][-1]
+    assert [d.stage for d in last.step.human_decisions or []] == ["tool_call"]
+
+
 @pytest.mark.parametrize("stage", ["tool_call", "tool_result", "model_output"])
 def test_a_person_s_answer_before_a_sentinel_failure_the_scaffold_caught_is_not_published(
     stage: str, monkeypatch: pytest.MonkeyPatch
