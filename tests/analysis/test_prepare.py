@@ -1,6 +1,9 @@
 import os
+import sys
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from inspect_ai.analysis import (
     evals_df,
@@ -93,6 +96,9 @@ def test_prepare_log_viewer_windows_paths():
     assert out["log_viewer"].to_list() == ["https://logs.example.com/#/logs/run1.eval"]
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="backslash is a path separator on Windows"
+)
 def test_prepare_log_viewer_posix_backslash_paths():
     import pandas as pd
 
