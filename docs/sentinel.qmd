@@ -130,6 +130,47 @@ The `INSPECT_EVAL_SENTINEL` and `INSPECT_EVAL_SENTINEL_ARGS` environment variabl
 
 LLM monitors get their model from the `monitor` [model role](models.qmd#model-roles), so set it with `--model-role monitor=<model>` or `model_roles=`. The log records the sentinel that ran in `eval.config.sentinel`, and `eval_retry()` rebuilds it from that record. See [Configuration](https://meridianlabs-ai.github.io/inspect_sentinel/configuration.html) for the file format and how names are found.
 
+### Endpoints
+
+A monitor can call an HTTP service, such as a classifier or a log collector, with `fetch` on the host it receives. The call goes only to an endpoint the operator has named and configured, so a monitor cannot reach an address you did not give it.
+
+Give the endpoints to `Task()`, or to `eval()` or `eval_set()`, beside `sentinel`. A value is the endpoint's URL, or a mapping of its fields. `eval()` takes the path of a YAML or JSON file too:
+
+``` python
+Task(..., sentinel=..., sentinel_endpoints={
+    "classifier": "https://classifier.internal/v1/score",
+    "siem": {
+        "url": "https://siem.internal/events",
+        "headers": {"authorization": "Bearer ${SIEM_TOKEN}"},
+    },
+})
+
+eval(task, sentinel_endpoints="endpoints.yaml")
+```
+
+``` bash
+inspect eval task.py --sentinel sentinel.yaml --sentinel-endpoints endpoints.yaml
+```
+
+The `INSPECT_EVAL_SENTINEL_ENDPOINTS` environment variable sets the same option. The endpoints of `eval()` are merged with the task's by name, and an endpoint of `eval()` replaces the task's endpoint of the same name. A missing file is an error that names its path.
+
+An endpoint has these fields:
+
+| Field | Meaning | Default |
+|---|---|---|
+| `url` | The address every call to this endpoint goes to. | required |
+| `headers` | Headers added to every call. | none |
+| `methods` | The HTTP methods a monitor may use. | `[POST]` |
+| `timeout` | The longest a call may take, in seconds, with every retry included. | 30 |
+| `max_retries` | How many times a failed call is sent again. | 2 |
+| `idempotent` | Whether a call is safe to send twice whatever its method. | `false` |
+
+Write every key as `${NAME}`, in the URL and in a header's value. Inspect replaces it from the environment of the process that runs the eval, and the eval fails to start if the variable is not set. The log records a URL as you wrote it, so a key typed out in a URL is recorded as typed.
+
+The log records the endpoints in `eval.sentinel_endpoints`: each name with its URL as written, its methods, timeout, retries and `idempotent`, and the names of its headers. It records each call a monitor makes in `SentinelEvent.fetches`: the endpoint, method, status, error, number of attempts and time. It never records a header's value, or the body of a request or a response.
+
+`eval_retry()` and `inspect eval-retry` read the endpoints from the log and replace each `${NAME}` from the environment of the retry. The log holds no header values, so a retry must be given again the headers of any endpoint that had them: pass `sentinel_endpoints` to `eval_retry()`, or `--sentinel-endpoints` to `inspect eval-retry`. An endpoint you give replaces the logged endpoint of the same name, and an endpoint with a new name is added. A logged endpoint that had headers and is not given again fails the retry before it starts, with a message that names the endpoint and its headers. Endpoints on a task that the retry reloads do not take part.
+
 ## Asking a Person
 
 The `human()` protocol asks a person to decide about a step, through Inspect's human approval channels: an attached ACP client, the approval panel in the full-screen display, or the console. Usually a rule, or `threshold()` acting on a monitor's scores, settles the clear cases and escalates the rest, and `human()` after it in a `sequential()` is asked only about the escalated steps. See [Human Decisions](https://meridianlabs-ai.github.io/inspect_sentinel/human-decisions.html).

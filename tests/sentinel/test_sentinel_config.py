@@ -1098,6 +1098,25 @@ def test_cli_sentinel_args(tmp_path: Path, via: str) -> None:
     assert active_root(log) == "cli_rule"
 
 
+@pytest.mark.parametrize("via", ["option", "env"])
+def test_cli_sentinel_endpoints(tmp_path: Path, via: str) -> None:
+    (tmp_path / "endpoints.yaml").write_text(
+        "classifier: https://classifier.test/v1/score\n"
+    )
+    args = ["--sentinel", "cli_rule"]
+    env = {}
+    if via == "option":
+        args += ["--sentinel-endpoints", "endpoints.yaml"]
+    else:
+        env["INSPECT_EVAL_SENTINEL_ENDPOINTS"] = "endpoints.yaml"
+    log = cli_log(tmp_path, run_cli_eval(tmp_path, args, env))
+    assert log.eval.sentinel_endpoints is not None
+    assert (
+        log.eval.sentinel_endpoints["classifier"].url
+        == "https://classifier.test/v1/score"
+    )
+
+
 def test_cli_sentinel_args_without_sentinel_fail(tmp_path: Path) -> None:
     result = run_cli_eval(tmp_path, ["--sentinel-arg", "reason=cli"], {})
     assert result.returncode != 0
@@ -1294,6 +1313,86 @@ def test_cli_eval_retry_rebuilds_a_task_sentinels_file_reference(
         "name": "noted",
         "params": {"reason": "tasks/reasons.py:REASON"},
     }
+
+
+ENDPOINTS_RETRY_TASK = """
+from pathlib import Path
+
+from inspect_ai import Task, task
+from inspect_ai.dataset import Sample
+from inspect_ai.solver import solver
+
+MARKER = Path(__file__).parent / "marker"
+
+
+@solver
+def fail_once():
+    async def solve(state, generate):
+        if not MARKER.exists():
+            MARKER.touch()
+            raise RuntimeError("first attempt fails")
+        return state
+
+    return solve
+
+
+@task
+def endpoints_retry_task():
+    return Task(
+        dataset=[Sample(input="x", target="y")],
+        solver=fail_once(),
+        sentinel_endpoints={
+            "siem": {
+                "url": "https://siem.test/events",
+                "headers": {"authorization": "Bearer ${KEY}"},
+            }
+        },
+    )
+"""
+
+
+def run_cli_eval_retry(
+    tmp_path: Path, log: EvalLog, *args: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", CLI_MAIN, "eval-retry", log.location]
+        + ["--log-dir", "logs", "--display", "none", *args],
+        cwd=tmp_path,
+        env={**os.environ, "KEY": "s3cret"},
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+def test_cli_eval_retry_takes_endpoints_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "endpoints_task.py").write_text(ENDPOINTS_RETRY_TASK)
+    (tmp_path / "again.yaml").write_text(
+        "siem:\n  url: https://siem.test/events\n  headers:\n"
+        "    authorization: Bearer ${KEY}\n"
+    )
+    monkeypatch.setenv("KEY", "s3cret")
+    monkeypatch.chdir(tmp_path)
+    log = eval("endpoints_task.py", model="mockllm/model", log_dir="logs")[0]
+    assert log.status == "error"
+
+    refused = run_cli_eval_retry(tmp_path, log)
+    assert refused.returncode != 0
+    assert "siem" in refused.stdout + refused.stderr
+    assert "authorization" in refused.stdout + refused.stderr
+
+    result = run_cli_eval_retry(tmp_path, log, "--sentinel-endpoints", "again.yaml")
+    assert result.returncode == 0, result.stderr
+    [retried] = [
+        read_eval_log(str(file))
+        for file in (tmp_path / "logs").glob("*.eval")
+        if str(file) != log.location
+    ]
+    assert retried.status == "success", retried.error
+    assert retried.eval.sentinel_endpoints is not None
+    assert retried.eval.sentinel_endpoints["siem"].headers == ["authorization"]
 
 
 def test_a_sentinel_without_config_relative_to_logs_its_references_as_recorded(
