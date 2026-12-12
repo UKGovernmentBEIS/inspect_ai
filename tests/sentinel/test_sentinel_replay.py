@@ -1730,6 +1730,7 @@ def test_a_person_s_answer_at_a_step_whose_root_abstained_is_published(
             **answered.model_dump(
                 exclude={
                     "uuid",
+                    "function",
                     "action",
                     "explanation",
                     "references",

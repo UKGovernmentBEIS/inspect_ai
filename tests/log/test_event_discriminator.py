@@ -165,12 +165,16 @@ def _observation(**kwargs: Any) -> SentinelEvent:
         _observation(
             status="abstained",
             suspicion=None,
-            function="check",
+            function=None,
             explanation=None,
             fetches=[_FETCH],
         ),
         _sentinel_event(
-            status="abstained", action=None, explanation=None, fetches=[_FETCH]
+            status="abstained",
+            function=None,
+            action=None,
+            explanation=None,
+            fetches=[_FETCH],
         ),
     ],
 )
@@ -255,16 +259,16 @@ def test_sentinel_event_without_report_rejects_report_fields(
         (dict(references=_REFERENCES), "references"),
         (dict(explanation="why"), "explanation"),
         (dict(audit=True), "audit"),
-        (dict(function=None), "requires function"),
+        (dict(function="check"), "function"),
     ],
 )
-def test_sentinel_abstained_records_its_function_and_no_report(
+def test_sentinel_abstained_records_no_function_and_no_report(
     kind: str, overrides: dict[str, Any], match: str
 ) -> None:
     fields: dict[str, Any] = dict(
         kind=kind,
         status="abstained",
-        function="check",
+        function=None,
         action=None,
         explanation=None,
         fetches=[_FETCH],

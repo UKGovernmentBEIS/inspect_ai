@@ -157,7 +157,7 @@ def test_a_monitor_that_returns_nothing_after_a_call_is_recorded_as_abstained(
     [event] = [e for e in found["events"] if e["path"] == "scores_by_classifier"]
     assert event["status"] == "abstained"
     assert event["kind"] == "observation"
-    assert event["function"] == "check"
+    assert event["function"] is None
     assert event["suspicion"] is None
     assert event["action"] is None
     assert event["explanation"] is None

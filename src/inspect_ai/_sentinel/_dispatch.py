@@ -1175,15 +1175,10 @@ class _Recorder:
     ) -> None:
         # inspect_sentinel's runner calls this (its `AbstainedRecorder`) for a
         # function that returned None after calling `Host.fetch`, so the calls
-        # are recorded with it
+        # are recorded with it. The event names no function: an Inspect from
+        # before this status refuses a function on a status it does not know
         self._emit(
-            context,
-            factory,
-            step,
-            _factory_kind(factory),
-            "abstained",
-            function=function,
-            times=times,
+            context, factory, step, _factory_kind(factory), "abstained", times=times
         )
 
     def superseded(
