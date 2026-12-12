@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_type_hints
 
+import anyio
 import pytest
 import semver
 from pydantic import ValidationError
@@ -1501,3 +1502,61 @@ def test_endpoints_require_the_package(monkeypatch: pytest.MonkeyPatch) -> None:
         PrerequisiteError, match="requires the inspect_sentinel package"
     ):
         Task(dataset=[Sample(input="x")], sentinel_endpoints={"c": "https://x.test/"})
+
+
+def test_a_missing_endpoints_file_is_a_prerequisite_error(tmp_path: Path) -> None:
+    path = tmp_path / "missing.yaml"
+    with pytest.raises(PrerequisiteError) as raised:
+        Task(dataset=[Sample(input="x")], sentinel_endpoints=str(path))
+    assert str(path) in str(raised.value.message)
+
+
+def test_endpoints_built_before_a_failed_start_are_closed(tmp_path: Path) -> None:
+    tasks = [
+        Task(
+            dataset=[Sample(input="x")],
+            name="first",
+            sentinel_endpoints={"classifier": "https://classifier.test/v1/score"},
+        ),
+        Task(
+            dataset=[Sample(input="x")],
+            name="second",
+            sentinel_endpoints={"classifier": "https://x.test/?k=${NOT_SET_ANYWHERE}"},
+        ),
+    ]
+    with pytest.raises(PrerequisiteError, match="NOT_SET_ANYWHERE"):
+        eval(tasks, model="mockllm/model", log_dir=str(tmp_path))
+    [host] = fake_sentinel.host_endpoints
+    assert host.closed
+
+
+async def test_a_cancelled_evals_endpoints_are_closed(tmp_path: Path) -> None:
+    started = anyio.Event()
+
+    @solver
+    def wait_forever() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            started.set()
+            await anyio.sleep_forever()
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="x")],
+        solver=wait_forever(),
+        sentinel_endpoints={"classifier": "https://classifier.test/v1/score"},
+    )
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tg:
+
+            async def cancel_once_started() -> None:
+                await started.wait()
+                scope.cancel()
+
+            tg.start_soon(cancel_once_started)
+            await eval_async(task, model="mockllm/model", log_dir=str(tmp_path))
+            tg.cancel_scope.cancel()
+    assert scope.cancel_called
+    [host] = fake_sentinel.host_endpoints
+    assert host.closed

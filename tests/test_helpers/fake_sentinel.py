@@ -47,6 +47,7 @@ from typing import (
 import pytest
 import yaml
 from anyio import get_cancelled_exc_class
+from anyio.lowlevel import checkpoint
 
 from inspect_ai._sentinel._config import (
     SENTINEL_MIN_VERSION,
@@ -260,6 +261,9 @@ class HostEndpoints:
         return HostResponse(200, {}, '{"score": 0.9}')
 
     async def aclose(self) -> None:
+        # inspect_sentinel's awaits its pool's close, so a cancelled caller
+        # stops here unless shielded
+        await checkpoint()
         self.closed = True
 
 

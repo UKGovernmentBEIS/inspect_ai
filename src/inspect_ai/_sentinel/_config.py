@@ -311,6 +311,10 @@ def resolve_sentinel_endpoints(endpoints: SentinelEndpoints) -> dict[str, Any]:
     from inspect_sentinel._integration import read_endpoints
 
     if isinstance(endpoints, str):
+        if not exists(local_path(endpoints)):
+            raise PrerequisiteError(
+                f"The sentinel endpoints file '{endpoints}' does not exist."
+            )
         try:
             return dict(read_endpoints(endpoints))
         except ValueError as ex:

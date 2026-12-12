@@ -577,20 +577,22 @@ async def eval_run(
                 f"Error occurred shutting down sandbox environments: {exception_message(ex)}"
             )
 
+        # close the tasks' sentinel endpoints, shielded so that a cancelled
+        # run still closes every pool
+        with anyio.CancelScope(shield=True):
+            for endpoints in host_endpoints:
+                try:
+                    await endpoints.aclose()
+                except Exception as ex:
+                    log.warning(
+                        f"Error closing sentinel endpoints: {exception_message(ex)}"
+                    )
+
         # clean up cached S3 sessions to prevent "Unclosed connector" warnings
         try:
             await cleanup_s3_sessions()
         except Exception as ex:
             log.warning(f"Error cleaning up S3 sessions: {exception_message(ex)}")
-
-        # close the connections of the tasks' sentinel endpoints
-        for endpoints in host_endpoints:
-            try:
-                await endpoints.aclose()
-            except Exception as ex:
-                log.warning(
-                    f"Error closing sentinel endpoints: {exception_message(ex)}"
-                )
 
 
 async def ensure_controllers(
