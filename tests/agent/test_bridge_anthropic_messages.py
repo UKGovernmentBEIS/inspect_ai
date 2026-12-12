@@ -553,3 +553,43 @@ async def test_user_and_tool_result_multiple_internal_blocks(tool_result: bool) 
         ContentText(text="first", internal={"a": 1}),
         ContentText(text="second", internal={"b": 2}),
     ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool_result", [False, True])
+async def test_search_result_block(tool_result: bool) -> None:
+    """A search_result block (top level or in a tool_result) becomes text, not an error."""
+    from anthropic.types import (
+        MessageParam,
+        SearchResultBlockParam,
+        ToolResultBlockParam,
+    )
+
+    from inspect_ai._util.content import ContentText
+
+    block: SearchResultBlockParam = {
+        "type": "search_result",
+        "source": "https://example.com/a",
+        "title": "A",
+        "content": [
+            {"type": "text", "text": "First."},
+            {"type": "text", "text": "Second."},
+        ],
+    }
+    content: list[SearchResultBlockParam | ToolResultBlockParam] = (
+        [
+            ToolResultBlockParam(
+                type="tool_result", tool_use_id="call_1", content=[block]
+            )
+        ]
+        if tool_result
+        else [block]
+    )
+    param: MessageParam = {"role": "user", "content": content}
+    [message] = await messages_from_anthropic_input([param], tools=[])
+    assert isinstance(message, ChatMessageTool if tool_result else ChatMessageUser)
+    assert message.content == [
+        ContentText(text="A\nhttps://example.com/a"),
+        ContentText(text="First."),
+        ContentText(text="Second."),
+    ]
