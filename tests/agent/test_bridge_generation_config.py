@@ -34,6 +34,7 @@ from inspect_ai.model import GenerateConfig, GenerateInput, Model, ModelOutput
 from inspect_ai.model._chat_message import ChatMessage
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
+from inspect_ai.util._json import json_schema_dump
 
 # generation-tuning fields that must be dropped when not forwarding.
 # Hard-coded (not derived from the implementation's list) so this test fails if
@@ -1749,10 +1750,10 @@ def test_client_json_schema_warns_when_keywords_are_dropped(_warn_once_messages)
     assert "$ref" in _warn_once_messages[0]
     assert "$defs" in _warn_once_messages[0]
 
-    # the dropped `$ref` is the loss the warning is about: `address` survives as
+    # the dropped `$ref` is the loss the warning is about: `address` is dumped as
     # an empty schema rather than the nested object the client asked for
     assert schema.properties is not None
-    assert schema.properties["address"].model_dump(exclude_none=True) == {}
+    assert json_schema_dump(schema.properties["address"]) == {}
     assert schema.required == ["name", "address"]
 
 

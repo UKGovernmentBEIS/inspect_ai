@@ -2400,7 +2400,7 @@ class AnthropicAPI(ModelAPI):
             ToolParam(
                 name=tool.name,
                 description=tool.description,
-                input_schema=json_schema_dump(tool.parameters),
+                input_schema=json_schema_dump(tool.parameters, include_extra=True),
             )
         ]
 
