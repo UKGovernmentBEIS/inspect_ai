@@ -196,6 +196,12 @@
   author: "[Lizard](https://github.com/lizard-build)"
   categories: ["Sandboxes"]
 
+- name: "[Amber Sandbox](https://pypi.org/project/inspect-amber/)"
+  description: |
+    Run each Inspect sample in its own Firecracker microVM on Amber (sandbox.agent.cloud).
+  author: "[Summation AI](https://sandbox.agent.cloud)"
+  categories: ["Sandboxes"]
+
 - name: "[Proxmox Sandbox](https://github.com/UKGovernmentBEIS/inspect_proxmox_sandbox)"
   description: Use virtual machines, running within a Proxmox instance, as Inspect sandboxes.
   author: "[UK AISI](https://github.com/UKGovernmentBEIS/inspect_proxmox_sandbox)"
