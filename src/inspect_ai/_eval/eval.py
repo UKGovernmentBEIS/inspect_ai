@@ -49,8 +49,10 @@ from inspect_ai._display.core.active import active_display as active_task_displa
 from inspect_ai._display.core.active import display as task_display
 from inspect_ai._eval.task.scan import Scanners, scan_context
 from inspect_ai._sentinel._config import (
+    SentinelEndpoints,
     SentinelProxy,
     SentinelSpec,
+    resolve_sentinel_endpoints,
     resolve_sentinel_spec,
     sentinel_config,
 )
@@ -207,6 +209,7 @@ def eval(
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
     tamper_evident_store: str | None = None,
+    sentinel_endpoints: SentinelEndpoints | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model.
@@ -359,6 +362,8 @@ def eval(
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
+        sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+            A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. Merged over the task's endpoints by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
         **kwargs: Model generation options.
 
     Returns:
@@ -438,6 +443,7 @@ def eval(
                 eval_set_tasks=eval_set_tasks,
                 scan_id=scan_id,
                 task_retry_attempts=task_retry_attempts,
+                sentinel_endpoints=sentinel_endpoints,
                 **kwargs,
             )
 
@@ -524,6 +530,7 @@ async def eval_async(
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
     tamper_evident_store: str | None = None,
+    sentinel_endpoints: SentinelEndpoints | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model (async).
@@ -643,6 +650,8 @@ async def eval_async(
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
+        sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+            A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. Merged over the task's endpoints by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
         **kwargs: Model generation options.
 
     Returns:
@@ -735,6 +744,7 @@ async def eval_async(
                 eval_set_tasks=eval_set_tasks,
                 scan_id=scan_id,
                 task_retry_attempts=task_retry_attempts,
+                sentinel_endpoints=sentinel_endpoints,
                 **kwargs,
             )
         finally:
@@ -819,6 +829,7 @@ async def _eval_async_inner(
     eval_set_tasks: list[str] | None = None,
     scan_id: str | None = None,
     task_retry_attempts: int | None = None,
+    sentinel_endpoints: SentinelEndpoints | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     from inspect_ai.hooks._hooks import emit_run_end, emit_run_start
@@ -905,6 +916,11 @@ async def _eval_async_inner(
         )
         eval_sentinel = (
             resolve_sentinel_spec(sentinel) if sentinel is not None else None
+        )
+        eval_sentinel_endpoints = (
+            resolve_sentinel_endpoints(sentinel_endpoints)
+            if sentinel_endpoints is not None
+            else None
         )
 
         # warn and return empty string if we resolved no tasks
@@ -1204,6 +1220,7 @@ async def _eval_async_inner(
                         review=review,
                         sentinel=eval_sentinel,
                         sentinel_proxy=sentinel_proxy,
+                        sentinel_endpoints=eval_sentinel_endpoints,
                         tamper_evident_store=tamper_evident_store,
                         solver=solver,
                         scanner=scanner,

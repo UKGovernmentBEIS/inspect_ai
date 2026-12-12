@@ -1,4 +1,11 @@
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -22,6 +29,7 @@ from inspect_sentinel import (
     Escalations,
     EvalContext,
     Failed,
+    HostResponse,
     HumanAnswer,
     HumanDecision,
     Observation,
@@ -32,6 +40,7 @@ from inspect_sentinel import (
 )
 from inspect_sentinel._integration import (
     HostContext,
+    HostEndpoints,
     kept_human_decision,
     run_sentinel,
     supersedes,
@@ -94,6 +103,7 @@ from ._config import SENTINEL_MIN_VERSION, SentinelRoot
 from ._context import (
     SentinelFailure,
     active_sentinel,
+    active_sentinel_endpoints,
     active_task_description,
     active_task_metadata,
     fail_sample,
@@ -549,7 +559,7 @@ _bridged: "WeakKeyDictionary[Transcript, BridgedReviews]" = WeakKeyDictionary()
 
 def _host_context(recorder: "_Recorder") -> HostContext:
     return HostContext(
-        host=_HostNative(_eval_context()),
+        host=_HostNative(_eval_context(), active_sentinel_endpoints()),
         recorder=recorder,
         store=store(),
     )
@@ -725,8 +735,11 @@ def tool_turn(messages: Sequence[ChatMessage]) -> Iterator[None]:
 
 
 class _HostNative:
-    def __init__(self, eval: EvalContext | None) -> None:
+    def __init__(
+        self, eval: EvalContext | None, endpoints: HostEndpoints | None = None
+    ) -> None:
         self.eval = eval
+        self._endpoints = endpoints
 
     def _resolve(self, model: str | None, role: str | None) -> Model:
         """Resolve the model a host call names, the way `generate` does.
@@ -799,6 +812,28 @@ class _HostNative:
         config: GenerateConfig | None = None,
     ) -> int:
         return await self._resolve(model, role).count_tokens(input, config)
+
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        # a task without endpoints fetches from none, so the call fails as
+        # `unknown_endpoint`
+        endpoints = self._endpoints if self._endpoints is not None else HostEndpoints()
+        return await endpoints.fetch(
+            endpoint,
+            method=method,
+            json=json,
+            params=params,
+            headers=headers,
+            timeout=timeout,
+        )
 
     async def ask_human(
         self,

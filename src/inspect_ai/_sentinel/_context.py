@@ -1,11 +1,14 @@
 from contextvars import ContextVar
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai.util._limit import LimitExceededError
 
 from ._config import SentinelRoot
 from ._scope import current_origin, in_final_scope, is_agent_turn
+
+if TYPE_CHECKING:
+    from inspect_sentinel._integration import HostEndpoints
 
 
 class SentinelFailure(Exception):
@@ -44,6 +47,7 @@ class _ActiveSentinel(NamedTuple):
     root: "SentinelRoot"
     task_metadata: dict[str, Any]
     task_description: str | None
+    endpoints: "HostEndpoints | None"
 
 
 _active_sentinel: "ContextVar[_ActiveSentinel | None]" = ContextVar(
@@ -55,9 +59,10 @@ def init_sentinel(
     root: "SentinelRoot | None",
     task_metadata: dict[str, Any] | None = None,
     task_description: str | None = None,
+    endpoints: "HostEndpoints | None" = None,
 ) -> None:
     _active_sentinel.set(
-        _ActiveSentinel(root, task_metadata or {}, task_description)
+        _ActiveSentinel(root, task_metadata or {}, task_description, endpoints)
         if root is not None
         else None
     )
@@ -76,6 +81,11 @@ def active_task_metadata() -> dict[str, Any]:
 def active_task_description() -> str | None:
     active = _active_sentinel.get()
     return active.task_description if active is not None else None
+
+
+def active_sentinel_endpoints() -> "HostEndpoints | None":
+    active = _active_sentinel.get()
+    return active.endpoints if active is not None else None
 
 
 def is_agent_generate() -> bool:

@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from logging import getLogger
 from pathlib import PurePath
 from typing import (
+    TYPE_CHECKING,
     Any,
     Awaitable,
     Callable,
@@ -288,6 +289,9 @@ from .util import (
     slice_dataset,
     task_run_dir,
 )
+
+if TYPE_CHECKING:
+    from inspect_sentinel._integration import HostEndpoints
 
 py_logger = getLogger(__name__)
 
@@ -863,6 +867,8 @@ class TaskRunOptions:
     sentinel: "SentinelRoot | None" = field(default=None)
     sentinel_proxy: SentinelProxy | None = field(default=None)
     """Resolved root protocol of the task's sentinel."""
+    sentinel_endpoints: "HostEndpoints | None" = field(default=None)
+    """The endpoints the task's sentinel may call, which `eval_run` closes."""
     solver: Solver | None = field(default=None)
     scanner: "Scanners | None" = field(default=None)
     scan_id: str | None = field(default=None)
@@ -1119,6 +1125,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
         options.sentinel,
         options.task.metadata,
         options.task.description,
+        options.sentinel_endpoints,
     )
 
     # an attempt cancelled before it started (its abort was requested before

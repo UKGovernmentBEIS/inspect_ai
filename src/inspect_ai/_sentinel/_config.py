@@ -25,6 +25,7 @@ from inspect_ai._util.version import has_required_version
 if TYPE_CHECKING:
     import inspect_sentinel._integration
     from inspect_sentinel import Protocol
+    from inspect_sentinel._integration import HostEndpoints
 
 
 # The shape of inspect_sentinel's `Sentinels`, so that public signatures type
@@ -145,6 +146,13 @@ class SentinelEndpointConfig(BaseModel):
 
     headers: list[str]
     """The names of the headers the host adds to every call."""
+
+
+SentinelEndpoints: TypeAlias = str | Mapping[str, Any]
+"""A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields.
+
+Experimental: not yet a stable API; may change without notice.
+"""
 
 
 SentinelEntry.model_rebuild()
@@ -295,3 +303,48 @@ def sentinel_config(
     if relative_to is not None and config_relative_to is not None:
         return cast(SentinelConfig, config_relative_to(sentinels, relative_to))
     return cast(SentinelConfig, integration.config_from_sentinel(sentinels))
+
+
+def resolve_sentinel_endpoints(endpoints: SentinelEndpoints) -> dict[str, Any]:
+    """The endpoints a file holds, or a copy of the mapping given, with each value as given."""
+    _require_sentinel()
+    from inspect_sentinel._integration import read_endpoints
+
+    if isinstance(endpoints, str):
+        try:
+            return dict(read_endpoints(endpoints))
+        except ValueError as ex:
+            raise PrerequisiteError(str(ex)) from ex
+    return dict(endpoints)
+
+
+def merge_sentinel_endpoints(
+    *endpoints: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Merge endpoints by name, with later mappings taking priority and an endpoint replaced whole."""
+    merged: dict[str, Any] = {}
+    for mapping in endpoints:
+        if mapping:
+            merged.update(mapping)
+    return merged or None
+
+
+def sentinel_host_endpoints(endpoints: Mapping[str, Any]) -> "HostEndpoints":
+    """The host's endpoints, with each `${NAME}` replaced from the environment and each endpoint checked."""
+    _require_sentinel()
+    from inspect_sentinel._integration import HostEndpoints
+
+    try:
+        return HostEndpoints(endpoints)
+    except ValueError as ex:
+        raise PrerequisiteError(str(ex)) from ex
+
+
+def sentinel_endpoints_config(
+    host: "HostEndpoints",
+) -> dict[str, SentinelEndpointConfig]:
+    """The endpoints as the eval log records them: each URL as written and the names of its headers."""
+    return {
+        name: SentinelEndpointConfig.model_validate(described)
+        for name, described in host.described().items()
+    }
