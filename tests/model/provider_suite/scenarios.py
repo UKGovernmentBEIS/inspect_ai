@@ -9,6 +9,7 @@ runnable test or an entry in `matrix.py`.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Literal
 
@@ -43,8 +44,9 @@ class Scenario:
     """The failures the row's runner can record as a gap."""
 
     extra_oks: bool = False
-    """Whether the row also runs each extra `ok` fixture in place of the main
-    `ok` (rows 4, 5 and 10). The error rows keep the main `ok`."""
+    """Whether the row runs a test of each extra `ok` fixture, in addition to
+    its test of the main `ok` (rows 4, 5 and 10). The other rows serve only
+    the main `ok`."""
 
 
 BOTH: tuple[Mode, ...] = ("streamed", "non_streamed")
@@ -214,6 +216,12 @@ def eligible(
     ]
 
 
+def main_ok(fixtures: list[Fixture], wire: str, mode: Mode) -> Fixture | None:
+    """The wire's main `ok` for `mode`, never an extra one."""
+    oks = eligible(fixtures, wire, "ok", mode)
+    return next((f for f in oks if not f.extra_ok), None)
+
+
 def plan(fixtures: list[Fixture]) -> list[Cell]:
     """Every cell of the matrix, with the tests it can run."""
     cells: list[Cell] = []
@@ -223,7 +231,7 @@ def plan(fixtures: list[Fixture]) -> list[Cell]:
                 if mode not in adapter.modes:
                     continue
                 oks = eligible(fixtures, adapter.wire, "ok", mode)
-                ok = next((f for f in oks if not f.extra_ok), None)
+                ok = main_ok(fixtures, adapter.wire, mode)
                 served = [ok]
                 if scenario.extra_oks and ok is not None:
                     served += [f for f in oks if f.extra_ok]
@@ -253,6 +261,13 @@ def check_matrix(
 ) -> list[str]:
     """Problems that make the matrix incomplete or its entries invalid."""
     problems: list[str] = []
+    # an id joins fixture names, which can contain its separator
+    ids = Counter(test.id for cell in cells for test in cell.tests)
+    problems.extend(
+        f"{test_id}: {count} tests have this id"
+        for test_id, count in ids.items()
+        if count > 1
+    )
     names = {f.name for f in fixtures}
     by_cell = {(c.adapter.name, c.scenario.name, c.mode): c for c in cells}
 

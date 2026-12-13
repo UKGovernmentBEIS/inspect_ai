@@ -106,9 +106,10 @@ A fixture is `fixtures/<wire>/<case>.<label>.<mode>.json`, for example
 
 A wire has one main `ok` fixture per mode. A normal response with a shape
 the main `ok` lacks is an extra `ok`: an `ok` fixture with `"extra_ok": true`
-and its own label, such as `ok.vertex_missing_index.streamed.json`. It runs
-only in rows 4, 5 and 10, in place of the main `ok`; the error rows keep the
-main `ok`, which each of its modes must have.
+and its own label, such as `ok.vertex_missing_index.streamed.json`. Rows 4,
+5 and 10 run each extra `ok` as a test of its own, in addition to their test
+of the main `ok`. The other rows serve only the main `ok`, so an extra `ok`
+needs the main `ok` of each of its modes.
 
 ### Recorded fixtures
 
@@ -146,7 +147,7 @@ usage), the wire's prompt-too-long rejection, with HTTP 400, for
 the SDK read. The script also writes nothing
 for a payload that is not valid UTF-8 or cannot be stored as UTF-8, or an
 event whose data is a JSON string (the fixture format would serve it without
-its quotes). A wire has one `ok` per mode, so delete the `ok` fixture a
+its quotes). A wire has one main `ok` per mode, so delete the main `ok` a
 capture replaces.
 
 ### Incident fixtures
@@ -166,6 +167,12 @@ Never copy the request's body, headers or message content. Add the protocol
 headers the named error code implies on that wire, replace any message
 content in the error body with neutral text, and put the request id and the
 log in `source.evidence`.
+
+A normal response that a real failure shows the server sending, such as the
+Vertex stream captured in issue 6512, is an incident fixture too (usually an
+extra `ok`). Copy its payload from the report as captured, with the report's
+own shortenings, keep its content only when it is neutral (otherwise replace
+it with neutral text), and link the report in `source.evidence`.
 
 ### Documented fixtures
 

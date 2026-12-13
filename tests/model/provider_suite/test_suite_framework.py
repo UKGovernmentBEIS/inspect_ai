@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import shutil
 import socket
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -31,6 +32,7 @@ from . import runner as runner_module
 from .adapters import ADAPTERS
 from .capture import _aws_events, _events, _GenaiSSEDecoder, capture
 from .fixtures import (
+    FIXTURES_DIR,
     WIRES,
     Fixture,
     FixtureError,
@@ -40,7 +42,7 @@ from .fixtures import (
     load_fixtures,
 )
 from .grpc_player import EXECUTE_BATCH_ERROR, GrpcPlayer, _Handler, _Relay
-from .matrix import MISSING
+from .matrix import DOES_NOT_APPLY, GAPS, MISSING
 from .player import Delivery, Fault, Player, PlayerError, bypass_proxies
 from .runner import (
     INSPECT_RETRIES,
@@ -58,6 +60,7 @@ from .scenarios import (
     Missing,
     SuiteTest,
     check_matrix,
+    main_ok,
     plan,
 )
 
@@ -117,7 +120,6 @@ def _write(directory: Path, name: str, fixture: dict[str, Any]) -> Path:
             "non-ASCII",
         ),
         ({"case": "model_length", "mode": "streamed"}, "no scenario runs"),
-        ({"extra_ok": True}, "only an ok fixture can be an extra ok"),
         ({"case": "bad_request", "mode": "streamed"}, "no scenario runs"),
         (
             {
@@ -160,6 +162,7 @@ def _write(directory: Path, name: str, fixture: dict[str, Any]) -> Path:
             },
             "JSON object",
         ),
+        ({"extra_ok": True}, "only an ok fixture can be an extra ok"),
     ],
 )
 def test_schema_refuses(
@@ -212,11 +215,8 @@ def test_loader_refuses_an_extra_ok_without_the_main_ok(tmp_path: Path) -> None:
 def test_extra_ok_runs_only_in_rows_4_5_and_10() -> None:
     """The error rows keep the main `ok`, and every test keeps a distinct id."""
     fixtures = [f for f in load_fixtures() if not f.extra_ok]
-    main = next(
-        f
-        for f in fixtures
-        if f.wire == "openai-chat" and f.case == "ok" and f.mode == "streamed"
-    )
+    main = main_ok(fixtures, "openai-chat", "streamed")
+    assert main is not None
     extra = main.model_copy(update={"name": "ok.extra.streamed", "extra_ok": True})
     before = [t for cell in plan(fixtures) for t in cell.tests]
     after = [t for cell in plan([*fixtures, extra]) for t in cell.tests]
@@ -231,6 +231,21 @@ def test_extra_ok_runs_only_in_rows_4_5_and_10() -> None:
     }
     assert all(t.fixture is extra for t in added if t.scenario.number in (4, 5))
     assert all(t.fixture.case == "max_tokens" for t in added if t.scenario.number == 10)
+
+
+def test_matrix_check_refuses_two_tests_with_one_id(tmp_path: Path) -> None:
+    """A fixture name can make two row 10 pairs join to the same test id."""
+    shutil.copytree(FIXTURES_DIR, tmp_path, dirs_exist_ok=True)
+    wire = tmp_path / "google-genai"
+    clash = wire / "max_tokens.recorded.streamed-ok.vertex_missing_index.streamed.json"
+    clash.write_text((wire / "max_tokens.recorded.streamed.json").read_text())
+    fixtures = load_fixtures(tmp_path)
+    problems = check_matrix(plan(fixtures), fixtures, GAPS, MISSING, DOES_NOT_APPLY)
+    test_id = (
+        "google-concurrent-streamed-max_tokens.recorded.streamed"
+        "-ok.vertex_missing_index.streamed"
+    )
+    assert problems == [f"{test_id}: 2 tests have this id"]
 
 
 def test_committed_fixtures_load() -> None:
@@ -479,7 +494,9 @@ async def test_capture_stores_what_the_server_sent(
 
 def _suite_test(test_id: str) -> SuiteTest:
     tests = [t for cell in plan(load_fixtures()) for t in cell.tests]
-    return next(t for t in tests if t.id == test_id)
+    matches = [t for t in tests if t.id == test_id]
+    assert len(matches) == 1, f"{len(matches)} tests have the id {test_id}"
+    return matches[0]
 
 
 class _ProviderFailure(Exception):
