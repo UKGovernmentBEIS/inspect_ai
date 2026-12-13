@@ -254,12 +254,15 @@ README documents the format field by field; the design choices are these.
   generate endpoints (on Bedrock, Google and Grok the streaming and
   non-streaming modes call different ones), and the player fails a request
   to any other endpoint.
-- **One normal response per wire and mode.** Every row that serves an `ok`
-  uses the wire's single `ok` for that mode, and collection refuses a
-  second one.
+- **One main normal response per wire and mode.** Every row that serves an
+  `ok` uses the wire's main `ok` for that mode, and collection refuses a
+  second main one. A normal response with a shape the main `ok` lacks is an
+  extra `ok` (`"extra_ok": true`, with its own label): it runs only in rows
+  4, 5 and 10, in place of the main `ok`, and collection refuses it when the
+  main `ok` for its mode is missing.
 
 How a response is delivered (held, cut, emptied, followed by another
-response) belongs to the scenario, so one `ok` fixture serves rows 1 to 5
+response) belongs to the scenario, so the main `ok` fixture serves rows 1 to 5
 and 10.
 
 ### The player
@@ -524,10 +527,6 @@ change.
   one. Today only Bedrock's `throttlingException` frame is known, and
   `tests/model/providers/test_bedrock_streaming.py` classifies it from real
   wire bytes.
-- **A second normal response per wire and mode**, for an adapter whose
-  normal response has a shape the main `ok` lacks (citations, say). The
-  README notes the likely route: a labelled extra `ok` fixture that runs
-  only in rows 4, 5 and 10.
 - **A credential-refresh row.** Among the adapters only the OpenAI,
   OpenAI-compatible and Anthropic providers share a client and can fail
   it, and `test_refresh_preserves_concurrent_requests` already checks them;
