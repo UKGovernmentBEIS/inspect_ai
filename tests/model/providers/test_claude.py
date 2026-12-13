@@ -10,7 +10,6 @@ from inspect_ai.model import GenerateConfig as Config
 from inspect_ai.model._model_data.model_data import load_organizations_from_yaml
 from inspect_ai.model._providers._claude import (
     NOT_CLAUDE,
-    UNPLACED_CLAUDE_4,
     UNRECOGNIZED_CLAUDE,
     Adaptive,
     AdaptiveOnly,
@@ -23,7 +22,6 @@ from inspect_ai.model._providers._claude import (
     Thinking,
     ThinkingSupport,
     Unset,
-    claude_capabilities,
     default_max_tokens,
     lacks_text_editor,
     named_claude_capabilities,
@@ -62,6 +60,9 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         # `-latest` on a Claude 4 name is the newest 4.x, which no row lists
         ("claude-opus-4-latest", ClaudeModel("opus", 4, None)),
         ("claude-sonnet-4@latest", ClaudeModel("sonnet", 4, None)),
+        # a label run on to the major states no minor either
+        ("claude-opus-4x", ClaudeModel("opus", 4, None)),
+        ("claude-sonnet-4prod", ClaudeModel("sonnet", 4, None)),
         # any other label after the version leaves the release it names
         ("claude-sonnet-4-prod", ClaudeModel("sonnet", 4, 0)),
         ("claude-opus-4-thinking", ClaudeModel("opus", 4, 0)),
@@ -120,7 +121,6 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         # not a release name
         ("claude-mythos-preview", None),
         ("claude-3-6-sonnet", None),
-        ("claude-opus-4x", None),
         ("some-other-model", None),
     ],
 )
@@ -182,8 +182,7 @@ _ALWAYS = AdaptiveOnly(off=None)
 def test_claude_capabilities(
     name: str, thinking: ThinkingSupport, top_effort: str, max_output_tokens: int
 ) -> None:
-    caps = claude_capabilities(parse_claude_model(name))
-    assert caps is not None
+    caps = named_claude_capabilities(name)
     assert caps.thinking == thinking
     assert (
         caps.top_efforts
@@ -215,8 +214,7 @@ def test_claude_capabilities(
     ],
 )
 def test_claude_capabilities_fallbacks(name: str, fallbacks: bool) -> None:
-    caps = claude_capabilities(parse_claude_model(name))
-    assert caps is not None
+    caps = named_claude_capabilities(name)
     assert (caps.fallback is not None) is fallbacks
 
 
@@ -358,45 +356,64 @@ def test_takes_mid_conversation_system(name: str, expected: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "name",
+    "name,sampling_params",
     [
-        "claude-opus-6",
-        "claude-mythos-preview",
-        "claude-v2",
-        "gpt-oss",
-        "claude-30",
-        "claude-3-70",
+        ("claude-3-5-sonnet-20241022", True),
+        ("claude-sonnet-4-5", True),
+        ("claude-opus-4-6", True),
+        # 4.7 and every later release rejects them
+        ("claude-opus-4-7", False),
+        ("claude-opus-4-9", False),
+        ("claude-sonnet-5", False),
+        ("claude-haiku-5-5", False),
+        ("claude-fable-5-2", False),
+        ("claude-saga-5", False),
+        # a name that is no known release is sent what the config asks for
+        ("claude-opus-6", True),
+        ("gpt-4o", True),
     ],
 )
-def test_unplaced_names_have_no_capabilities(name: str) -> None:
-    assert claude_capabilities(parse_claude_model(name)) is None
+def test_claude_capabilities_sampling_params(name: str, sampling_params: bool) -> None:
+    assert named_claude_capabilities(name).sampling_params is sampling_params
 
 
 @pytest.mark.parametrize(
     "name,expected",
     [
-        ("claude-opus-4x", UNPLACED_CLAUDE_4),
-        ("anthropic.claude-sonnet-4x-v1:0", UNPLACED_CLAUDE_4),
+        ("claude-opus-6", UNRECOGNIZED_CLAUDE),
         ("claude-metis", UNRECOGNIZED_CLAUDE),
         ("claude-mythos-preview", UNRECOGNIZED_CLAUDE),
+        ("claude-v2", UNRECOGNIZED_CLAUDE),
         ("claude-2.1", NOT_CLAUDE),
+        ("claude-30", NOT_CLAUDE),
+        ("claude-3-70", NOT_CLAUDE),
+        ("gpt-oss", NOT_CLAUDE),
         ("gpt-4o", NOT_CLAUDE),
         # a provider that does not rewrite the name first, as the LiteLLM proxy
-        ("Claude-Opus-4x", UNPLACED_CLAUDE_4),
         ("Claude-Metis", UNRECOGNIZED_CLAUDE),
     ],
 )
 def test_names_that_are_no_release_get_a_fallback_row(
     name: str, expected: ClaudeCapabilities
 ) -> None:
-    assert parse_claude_model(name) is None
     assert named_claude_capabilities(name) is expected
 
 
-def test_a_release_name_gets_its_row() -> None:
-    assert named_claude_capabilities("Claude-Sonnet-4.5") is claude_capabilities(
-        ClaudeModel("sonnet", 4, 5)
-    )
+@pytest.mark.parametrize(
+    "name,same_as",
+    [
+        ("Claude-Sonnet-4.5", "claude-sonnet-4-5"),
+        # a label run on to the major could be any 4.x: the newest of the line
+        ("claude-opus-4x", "claude-opus-4-latest"),
+        ("anthropic.claude-sonnet-4x-v1:0", "claude-sonnet-4-latest"),
+        ("Claude-Opus-4x", "claude-opus-4-latest"),
+        ("claude-haiku-4x", "claude-haiku-4-5"),
+    ],
+)
+def test_a_release_name_gets_its_row(name: str, same_as: str) -> None:
+    caps = named_claude_capabilities(name)
+    assert caps is named_claude_capabilities(same_as)
+    assert caps not in (UNRECOGNIZED_CLAUDE, NOT_CLAUDE)
 
 
 @pytest.mark.parametrize(
@@ -444,8 +461,7 @@ def test_a_release_name_gets_its_row() -> None:
     ],
 )
 def test_resolve_thinking(name: str, config: Config, expected: Thinking) -> None:
-    caps = claude_capabilities(parse_claude_model(name))
-    assert caps is not None
+    caps = named_claude_capabilities(name)
     assert resolve_thinking(caps, config) == expected
 
 
@@ -494,14 +510,12 @@ def test_resolve_thinking(name: str, config: Config, expected: Thinking) -> None
     ],
 )
 def test_default_max_tokens(name: str, config: Config, expected: int) -> None:
-    caps = claude_capabilities(parse_claude_model(name))
-    assert caps is not None
+    caps = named_claude_capabilities(name)
     assert default_max_tokens(caps, config) == expected
 
 
 def test_default_max_tokens_at_top_effort_is_the_release_limit() -> None:
-    caps = claude_capabilities(parse_claude_model("claude-opus-4-8"))
-    assert caps is not None
+    caps = named_claude_capabilities("claude-opus-4-8")
     smaller = replace(caps, max_output_tokens=100_000)
     assert default_max_tokens(smaller, Config(reasoning_effort="max")) == 100_000
 
@@ -524,8 +538,8 @@ def _database_names() -> list[tuple[str, bool]]:
 
 @pytest.mark.parametrize("name,reasoning", _database_names())
 def test_capabilities_agree_with_model_database(name: str, reasoning: bool) -> None:
-    caps = claude_capabilities(parse_claude_model(name))
-    if caps is not None and reasoning:
+    caps = named_claude_capabilities(name)
+    if reasoning:
         assert not isinstance(caps.thinking, NoThinking)
 
 
@@ -553,9 +567,6 @@ def _bedrock(model_name: str) -> BedrockAPI:
             None,
             Adaptive("max"),
         ),
-        # an unplaced Claude name: adaptive on the native provider, budget-only on Bedrock
-        ("claude-opus-6", Config(reasoning_effort="high"), Adaptive("high"), Unset()),
-        ("claude-opus-6", Config(reasoning_tokens=4096), None, Budget(4096)),
     ],
 )
 def test_bedrock_thinking_differs_from_native(

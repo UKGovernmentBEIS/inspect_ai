@@ -1,0 +1,115 @@
+{
+  "wire": "bedrock-converse",
+  "case": "ok",
+  "mode": "streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-10",
+    "model": "amazon.nova-pro-v1:0",
+    "sdk_version": "botocore 1.43.117"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/vnd.amazon.eventstream",
+      "x-amzn-requestid": "49dcbd28-5270-4576-a534-c5f88a64041e"
+    },
+    "events": [
+      {
+        "event": "messageStart",
+        "message_type": "event",
+        "data": {
+          "p": "abcdefghijklmnopqrstu",
+          "role": "assistant"
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "contentBlockIndex": 0,
+          "delta": {
+            "text": "Hello"
+          },
+          "p": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ"
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "contentBlockIndex": 0,
+          "delta": {
+            "text": "! Hope"
+          },
+          "p": "abcdefghijklmnopqrstuv"
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "contentBlockIndex": 0,
+          "delta": {
+            "text": " you're having"
+          },
+          "p": "abcdefghijklmn"
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "contentBlockIndex": 0,
+          "delta": {
+            "text": " a great day."
+          },
+          "p": "abcdefghijklm"
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "contentBlockIndex": 0,
+          "delta": {
+            "text": ""
+          },
+          "p": "abcdefghijklmnopqrstuvwxyz"
+        }
+      },
+      {
+        "event": "contentBlockStop",
+        "message_type": "event",
+        "data": {
+          "contentBlockIndex": 0,
+          "p": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        }
+      },
+      {
+        "event": "messageStop",
+        "message_type": "event",
+        "data": {
+          "p": "abcdefghijklmnopqrstuvwxyzABCDEFG",
+          "stopReason": "end_turn"
+        }
+      },
+      {
+        "event": "metadata",
+        "message_type": "event",
+        "data": {
+          "metrics": {
+            "latencyMs": 1003
+          },
+          "p": "abcdefghijklmnopqrstuv",
+          "usage": {
+            "inputTokens": 6,
+            "outputTokens": 12,
+            "serverToolUsage": {},
+            "totalTokens": 18
+          }
+        }
+      }
+    ]
+  }
+}
