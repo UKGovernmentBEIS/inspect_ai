@@ -2421,3 +2421,58 @@ async def test_score_accumulates_sample_model_fallbacks(
         ModelFallback(model="solver/primary", fallback_model="solver/backup", count=1),
         ModelFallback(model="shared/primary", fallback_model="shared/backup", count=3),
     ]
+
+
+def test_score_preserves_generate_config_precedence(tmp_path: pathlib.Path) -> None:
+    from inspect_ai import Task, eval
+    from inspect_ai.event import ModelEvent
+    from inspect_ai.model import get_model
+
+    @scorer(metrics=[accuracy()])
+    def self_judge() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            await get_model().generate("Grade this answer.")
+            return Score(value=1.0)
+
+        return score
+
+    def scorer_model_configs(log: EvalLog) -> list[GenerateConfig]:
+        assert log.samples is not None
+        events = [e for e in log.samples[0].events if isinstance(e, ModelEvent)]
+        return [e.config for e in events]
+
+    log = eval(
+        Task(
+            dataset=[Sample(input="2+2?", target="4")],
+            scorer=self_judge(),
+            config=GenerateConfig(temperature=0.0),
+        ),
+        model=get_model(
+            "mockllm/model",
+            config=GenerateConfig(temperature=0.9, top_p=0.5),
+        ),
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+
+    eval_configs = scorer_model_configs(log)
+    assert len(eval_configs) == 2
+    assert eval_configs[1].temperature == 0.0
+    assert eval_configs[1].top_p == 0.5
+
+    rescored = score(log, self_judge(), action="overwrite", display="none")
+    rescore_configs = scorer_model_configs(rescored)
+    assert len(rescore_configs) == 2
+    assert rescore_configs[1].temperature == 0.0
+    assert rescore_configs[1].top_p == 0.5
+
+    override = score(
+        log,
+        self_judge(),
+        action="overwrite",
+        model=get_model("mockllm/model", config=GenerateConfig(temperature=0.4)),
+        display="none",
+    )
+    override_configs = scorer_model_configs(override)
+    assert len(override_configs) == 2
+    assert override_configs[1].temperature == 0.4

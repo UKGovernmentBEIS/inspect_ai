@@ -809,6 +809,230 @@ def test_google_bridge_keeps_openrouter_reasoning_after_sdk_serialization() -> N
     ) == reasoning_to_openrouter_reasoning_details(original)
 
 
+def _openrouter_gemini_signature() -> str:
+    gemini_sig = base64.b64encode(b"opaque gemini thought signature").decode()
+    routing = base64.urlsafe_b64encode(
+        b'{"endpoint_slug":"google/gemini-2.5-pro|google-vertex/global"}'
+    ).decode()
+    return f"{gemini_sig}.{routing}"
+
+
+@pytest.mark.parametrize(
+    "echo_mode",
+    ["wire", "sdk", "without_thought_signature", "without_think_tag"],
+)
+def test_google_bridge_encodes_and_round_trips_openrouter_dotted_signature(
+    echo_mode: str,
+) -> None:
+    openrouter_sig = _openrouter_gemini_signature()
+    original = openrouter_reasoning_details_to_reasoning(
+        [
+            {
+                "type": "reasoning.text",
+                "text": "Look at out.png",
+                "format": "google-gemini-v1",
+            },
+            {
+                "type": "reasoning.encrypted",
+                "data": openrouter_sig,
+                "format": "google-gemini-v1",
+            },
+        ]
+    )
+    output = ModelOutput.for_tool_call(
+        "mockllm/model", "read_file", {"path": "out.png"}
+    )
+    output.message.content = [original, ContentText(text="")]
+
+    response = gemini_response_from_output(output, "model")
+    fc_part = next(
+        p for p in response["candidates"][0]["content"]["parts"] if "functionCall" in p
+    )
+    wire_sig = fc_part["thoughtSignature"]
+    # Wire thoughtSignature must be canonical standard padded base64 (accepted by Go StdEncoding and google-genai).
+    decoded_wire = base64.b64decode(wire_sig, validate=True)
+    assert base64.b64encode(decoded_wire).decode("ascii") == wire_sig
+
+    parsed_response = types.GenerateContentResponse.model_validate(response)
+    assert parsed_response.candidates and parsed_response.candidates[0].content
+
+    wire_parts = response["candidates"][0]["content"]["parts"]
+    if echo_mode == "wire":
+        echoed_parts = wire_parts
+    elif echo_mode == "sdk":
+        echoed_parts = parsed_response.candidates[0].content.model_dump(
+            mode="json", exclude_none=True
+        )["parts"]
+    elif echo_mode == "without_thought_signature":
+        echoed_parts = [
+            {k: v for k, v in p.items() if k != "thoughtSignature"} for p in wire_parts
+        ]
+    else:
+        sdk_parts = parsed_response.candidates[0].content.model_dump(
+            mode="json", exclude_none=True
+        )["parts"]
+        echoed_parts = [p for p in sdk_parts if "function_call" in p]
+
+    reasoning = _reasoning(_assistant_from_parts(echoed_parts))
+    assert reasoning.reasoning == openrouter_sig
+    assert reasoning.redacted is True
+    if echo_mode != "without_think_tag":
+        assert reasoning.signature == original.signature
+        assert reasoning.summary == original.summary
+        assert reasoning_to_openrouter_reasoning_details(
+            reasoning
+        ) == reasoning_to_openrouter_reasoning_details(original)
+
+
+def test_google_bridge_encoded_signature_prefix_collision_and_mismatch() -> None:
+    from inspect_ai.agent._bridge.google_api_impl import (
+        _ENCODED_THOUGHT_SIGNATURE_PREFIX,
+        _encode_thought_signature,
+    )
+    from inspect_ai.event._model import ModelEvent
+    from inspect_ai.model._generate_config import GenerateConfig
+
+    # A canonical base64 signature whose decoded bytes happen to start with the
+    # internal marker prefix must still round-trip back to itself unchanged,
+    # both when thoughtSignature is echoed and when gemini-cli strips it.
+    colliding_sig = base64.b64encode(
+        _ENCODED_THOUGHT_SIGNATURE_PREFIX + b"raw-provider-bytes"
+    ).decode("ascii")
+    output = ModelOutput.for_tool_call("mockllm/model", "read_file", {"path": "a"})
+    output.message.content = [ContentReasoning(reasoning=colliding_sig, redacted=True)]
+    parts = gemini_response_from_output(output, "model")["candidates"][0]["content"][
+        "parts"
+    ]
+    assert _reasoning(_assistant_from_parts(parts)).reasoning == colliding_sig
+    stripped_parts = [
+        {k: v for k, v in p.items() if k != "thoughtSignature"} for p in parts
+    ]
+    assert _reasoning(_assistant_from_parts(stripped_parts)).reasoning == colliding_sig
+
+    # An encoded signature that disagrees with an embedded <think> capsule does not
+    # adopt the mismatched capsule.
+    other_sig = _openrouter_gemini_signature()
+    mismatched = _assistant_from_parts(
+        [
+            {"text": "<think>unrelated readable thought</think>"},
+            {
+                "functionCall": {"name": "read_file", "args": {"path": "a"}},
+                "thoughtSignature": _encode_thought_signature(other_sig),
+            },
+        ]
+    )
+    reasoning = _reasoning(mismatched)
+    assert reasoning.reasoning == other_sig
+    assert reasoning.redacted is True
+    assert reasoning.signature is None
+
+    # Base64-wrapped CESU-8 lone surrogates are rejected as invalid UTF-8 so a
+    # client cannot smuggle an unserializable surrogate into ModelEvent logs.
+    cesu8_surrogate = base64.b64encode(
+        _ENCODED_THOUGHT_SIGNATURE_PREFIX + b"\xed\xa0\x80"
+    ).decode("ascii")
+    surrogate_msg = _assistant_from_parts(
+        [
+            {
+                "functionCall": {"name": "read_file", "args": {"path": "a"}},
+                "thoughtSignature": cesu8_surrogate,
+            }
+        ]
+    )
+    assert _reasoning(surrogate_msg).reasoning == cesu8_surrogate
+    event = ModelEvent(
+        model="mockllm/model",
+        input=[surrogate_msg],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=ModelOutput.from_content("mockllm/model", "ok"),
+    )
+    assert cesu8_surrogate in event.model_dump_json()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("with_openrouter_details", [False, True])
+async def test_google_bridge_genai_client_round_trips_openrouter_signature(
+    with_openrouter_details: bool,
+) -> None:
+    from google import genai
+
+    from inspect_ai.agent import AgentState, agent_bridge
+    from inspect_ai.model import get_model
+
+    openrouter_sig = _openrouter_gemini_signature()
+    if with_openrouter_details:
+        original = openrouter_reasoning_details_to_reasoning(
+            [
+                {
+                    "type": "reasoning.text",
+                    "text": "Inspect out.png",
+                    "format": "google-gemini-v1",
+                },
+                {
+                    "type": "reasoning.encrypted",
+                    "data": openrouter_sig,
+                    "format": "google-gemini-v1",
+                },
+            ]
+        )
+    else:
+        original = ContentReasoning(reasoning=openrouter_sig, redacted=True)
+
+    first_output = ModelOutput.for_tool_call(
+        "mockllm/model", "read_file", {"path": "out.png"}
+    )
+    first_output.message.content = [original, ContentText(text="")]
+    second_output = ModelOutput.from_content("mockllm/model", "done")
+
+    seen_inputs: list[list[ChatMessage]] = []
+
+    def respond(input: list[ChatMessage], *_: object) -> ModelOutput:
+        seen_inputs.append(list(input))
+        return first_output if len(seen_inputs) == 1 else second_output
+
+    model = get_model("mockllm/model", custom_outputs=respond, memoize=False)
+    state = AgentState(messages=[])
+    async with agent_bridge(state) as bridge:
+        bridge.model_aliases = {"inspect": model}
+        async with genai.Client(api_key="unused").aio as client:
+            user = types.Content(
+                role="user", parts=[types.Part(text="Look at out.png.")]
+            )
+            first = await client.models.generate_content(
+                model="inspect", contents=[user]
+            )
+            assert first.candidates and first.candidates[0].content
+            first_reply_id = bridge.state.output.message.id
+            tool_result = types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            name="read_file", response={"output": "image bytes"}
+                        )
+                    )
+                ],
+            )
+            second = await client.models.generate_content(
+                model="inspect",
+                contents=[user, first.candidates[0].content, tool_result],
+            )
+            assert second.text == "done"
+
+    assert len(seen_inputs) == 2
+    [replayed_assistant] = [
+        m for m in seen_inputs[1] if isinstance(m, ChatMessageAssistant)
+    ]
+    assert replayed_assistant.id == first_reply_id
+    replayed_reasoning = _reasoning(replayed_assistant)
+    assert replayed_reasoning.reasoning == openrouter_sig
+    assert replayed_reasoning.signature == original.signature
+    assert replayed_reasoning.summary == original.summary
+    assert replayed_reasoning.redacted is True
+
+
 @pytest.mark.parametrize(
     "clear_before_typing",
     [None, False, True],

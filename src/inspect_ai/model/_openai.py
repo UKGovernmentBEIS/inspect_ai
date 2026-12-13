@@ -58,6 +58,7 @@ from inspect_ai._util.constants import BASE_64_DATA_REMOVED, NO_CONTENT
 from inspect_ai._util.content import (
     Content,
     ContentAudio,
+    ContentDocument,
     ContentImage,
     ContentReasoning,
     ContentText,
@@ -1016,9 +1017,33 @@ def content_from_openai(
         ]
     elif content["type"] == "refusal":
         return [ContentText(text=content["refusal"], refusal=True)]
+    elif content["type"] == "file":
+        return [_content_document_from_openai_file(content["file"])]
     else:
         content_type = content["type"]
         raise ValueError(f"Unexpected content type '{content_type}' in message.")
+
+
+def _content_document_from_openai_file(file: FileFile) -> ContentDocument:
+    """Read a Chat Completions `file` content part as a `ContentDocument`.
+
+    Only inline `file_data` can be read. A `file_id` refers to a file uploaded
+    to the provider's Files API, which Inspect has no way to resolve, so it is
+    rejected with an error that says so.
+    """
+    file_data = file.get("file_data")
+    if not file_data:
+        if file.get("file_id"):
+            raise ValueError(
+                "A 'file' content part that references an uploaded file "
+                f"(file_id={file['file_id']!r}) is not supported; send the "
+                "file inline as 'file_data' (a base64 'data:' URI) instead."
+            )
+        raise ValueError("A 'file' content part must include 'file_data'.")
+    filename = file.get("filename")
+    if filename:
+        return ContentDocument(document=file_data, filename=filename)
+    return ContentDocument(document=file_data)
 
 
 CompletionsReasoningSource: TypeAlias = Literal[
