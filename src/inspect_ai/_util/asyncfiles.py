@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import shutil
+import stat
 import time
 import uuid
 from contextlib import AbstractAsyncContextManager, contextmanager, suppress
@@ -89,11 +90,25 @@ def _partial_beside(local: str) -> Iterator[str]:
     The rename replaces whatever entry `local` names, a link included,
     rather than writing through it. The temp file is removed if the body
     raises or is cancelled. Its name does not extend `local`'s, so any
-    name the filesystem accepts for `local` works.
+    name the filesystem accepts for `local` works. A regular file at `local`
+    passes on its permission bits: the temp file is created with them (plus
+    owner write, so the writer can reopen it) and set to them before the
+    rename.
     """
+    keep: int | None = None
+    with suppress(FileNotFoundError):
+        entry = os.lstat(local)
+        if stat.S_ISREG(entry.st_mode):
+            keep = stat.S_IMODE(entry.st_mode) & 0o777
+    create_mode = 0o666 if keep is None else keep | stat.S_IWUSR
     partial_path = os.path.join(os.path.dirname(local), temp_name())
     try:
+        os.close(
+            os.open(partial_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, create_mode)
+        )
         yield partial_path
+        if keep is not None:
+            os.chmod(partial_path, keep)
         os.replace(partial_path, local)
     finally:
         with suppress(FileNotFoundError):

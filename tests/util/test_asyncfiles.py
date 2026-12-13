@@ -2247,6 +2247,39 @@ async def test_copy_file_local_replaces_link_at_destination(tmp_path: Path) -> N
     assert not [p for p in tmp_path.iterdir() if is_temp_name(p.name)]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+@pytest.mark.parametrize(
+    "method,source",
+    [("get_file", "local"), ("get_file", "memory"), ("copy_file", "local")],
+)
+async def test_replacing_destination_keeps_its_mode(
+    tmp_path: Path, method: str, source: str
+) -> None:
+    """A 0600 destination stays 0600 under umask 022."""
+    from inspect_ai._util.file import file
+
+    if source == "local":
+        src = str(tmp_path / "src.bin")
+        Path(src).write_bytes(b"payload")
+    else:
+        src = f"memory://keeps_mode_{method}/src.bin"
+        with file(src, "wb") as f:
+            f.write(b"payload")
+    dst = tmp_path / "dst.bin"
+    dst.write_bytes(b"existing")
+    dst.chmod(0o600)
+
+    old_umask = os.umask(0o022)
+    try:
+        async with AsyncFilesystem() as fs:
+            await getattr(fs, method)(src, str(dst))
+    finally:
+        os.umask(old_umask)
+
+    assert dst.read_bytes() == b"payload"
+    assert dst.stat().st_mode & 0o777 == 0o600
+
+
 def test_get_file_s3(mock_s3: None) -> None:
     """get_file downloads an S3 source to a local destination."""
     test_data = b"\xcd" * (10 * 1024 * 1024)  # 10MB, spans two 8MB ranged GETs
