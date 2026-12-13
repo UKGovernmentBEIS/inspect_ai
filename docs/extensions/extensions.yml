@@ -225,6 +225,12 @@
   author: "[Retnan Daser](https://github.com/32bitsret)"
   categories: ["Sandboxes"]
 
+- name: "[OpenShell K8s Sandbox](https://github.com/williamcaban/inspect-openshell-k8s-sandbox/)"
+  description: |
+    Runs each Inspect sample in a separate pod using NVIDIA OpenShell's Kubernetes compute driver.
+  author: "[William Caban](https://github.com/williamcaban)"
+  categories: ["Sandboxes"]
+
 
 - name: "[Policy Sandbox](https://github.com/Dedulus/inspect-policy-sandbox)"
   description: |
