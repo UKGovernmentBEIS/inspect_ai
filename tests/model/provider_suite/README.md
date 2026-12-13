@@ -73,8 +73,9 @@ entry for the same test or cell.
 ## Fixtures
 
 A fixture is `fixtures/<wire>/<case>.<label>.<mode>.json`, for example
-`content_filter.biorisk.non_streamed.json`. The loader reads only the file's
-`case`, `mode` and `extra_ok` fields; the name is a convention.
+`content_filter.biorisk.non_streamed.json`. The loader takes `case`, `mode`
+and `extra_ok` from the JSON, not from the name; the file name's stem is the
+fixture's name in test ids.
 
 - `mode` is the request modes the source shows the server sending this
   response for: `streamed`, `non_streamed` or `both`. `both` needs evidence

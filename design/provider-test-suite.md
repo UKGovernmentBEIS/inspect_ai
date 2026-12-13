@@ -161,7 +161,9 @@ the matrix: a mode the adapter leaves out has no cells, so it needs no
 entry and `test_matrix_is_complete` does not check it. "Does not apply" is
 for a cell that exists. A cell runs one test per
 eligible fixture of the case its row names, once per delivery variant; rows
-4 and 5 serve the wire's `ok` and run once per variant. A fixture is
+4 and 5 serve the wire's `ok` and run once per variant for each eligible
+`ok` (the main one and any extra `ok`), and row 10 pairs each eligible
+`max_tokens` fixture with each eligible `ok`. A fixture is
 eligible for a cell when it is on the adapter's wire and its mode covers the
 cell's mode. A row that serves an `ok` response (rows 1 to 5 and row 10)
 also needs the wire's `ok` fixture in the cell's mode; without
@@ -511,11 +513,14 @@ change.
   headers are kept, so cookies and account or organization headers never
   reach a fixture, and the schema refuses a fixture that carries one.
 - **Incident fixtures** start from eval logs or failure reports, which can
-  hold users' prompts and outputs. The procedure copies only statuses, error bodies, error text,
-  tracebacks, identifiers and the derived streaming mode, never the request's body,
-  headers or message content, and replaces any content in the error body
-  with neutral text. Provider request ids identify a request to the
-  provider and carry no credential.
+  hold users' prompts and outputs. For an error, the procedure copies only
+  statuses, error bodies, error text, tracebacks, identifiers and the
+  derived streaming mode, never the request's body, headers or message
+  content, and replaces any content in the error body with neutral text. A
+  normal response from a failure report follows the README's rule: its
+  payload is copied as reported only when its content is neutral, and
+  otherwise the content is replaced with neutral text. Provider request ids
+  identify a request to the provider and carry no credential.
 - The suite covers existing security fixes only where they are
   scenario-shaped (per-request isolation, row 10); media and bridge
   hardening stay with their own tests.
