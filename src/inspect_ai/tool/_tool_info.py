@@ -50,6 +50,11 @@ class ToolInfo(BaseModel):
 
     Dump in JSON mode, as shown, so parameter defaults such as an `Enum`
     member are converted to JSON values.
+
+    A schema declared as a dict (e.g. by an MCP server or an agent bridge
+    client) keeps keywords that `JSONSchema` has no field for, such as `oneOf`
+    or `$ref`, as extra fields, and `model_dump()` includes them. The built-in
+    providers send them only to APIs that accept full JSON Schema (Anthropic).
     """
 
     name: str

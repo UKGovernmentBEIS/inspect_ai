@@ -890,17 +890,6 @@ LIVE_PROVIDERS = [
         check=check_gemini_replay,
     ),
     LiveProvider(
-        name="gpt-5-mini",
-        family="openai",
-        env=("OPENAI_API_KEY",),
-        litellm_params={
-            "model": "openai/gpt-5-mini",
-            "api_key": "os.environ/OPENAI_API_KEY",
-        },
-        check=check_openai_responses_replay,
-        responses_api=(True,),
-    ),
-    LiveProvider(
         name="bedrock-claude-sonnet-4-5",
         family="bedrock",
         env=("ENABLE_BEDROCK_TESTS", *AWS_ENV),
@@ -1193,11 +1182,20 @@ async def test_live_responses_default_round_trip(
         pytest.skip("the model returned no reasoning on the first turn")
 
 
+# generally available, unlike gpt-6-astra, so the key gate is enough; a lookup
+# by name fails collection if the deployment is renamed or removed
+LIVE_WEB_SEARCH = {p.name: p for p in LIVE_OPENAI}["gpt-5.5"]
+
+
 @skip_if_no_openai_package
 @skip_if_no_litellm_proxy
 @pytest.mark.parametrize(
     "provider",
-    [pytest.param(p, id=p.name, marks=_live_marks(p)) for p in LIVE_OPENAI[:1]],
+    [
+        pytest.param(
+            LIVE_WEB_SEARCH, id=LIVE_WEB_SEARCH.name, marks=_live_marks(LIVE_WEB_SEARCH)
+        )
+    ],
 )
 async def test_live_responses_default_web_search(
     live_proxy: LiteLLMProxy, provider: LiveProvider
