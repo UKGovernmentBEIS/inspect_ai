@@ -185,8 +185,8 @@ def _strip_punctuation_keep_sign(s: str) -> str:
     s = s.translate(_MINUS_TO_ASCII)
     # Strip currency prefixes and thousands separators only within amounts.
     # Deleting arbitrary punctuation would turn "2*3 meters" into "23 meters".
-    s = re.sub(r"(?<=-)(?:\*\*?|__?)(?=(?:\\?[$£€])?\.?\d)", "", s)
-    s = re.sub(r"(?<!\d)\\?[$£€](?=\.?\d)", "", s)
+    s = re.sub(r"(?<=-)(?:\*\*?|__?)(?=(?:\\?[$£€¥￥])?\.?\d)", "", s)
+    s = re.sub(r"(?<!\d)\\?[$£€¥￥](?=\.?\d)", "", s)
     s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
     stripped = strip_punctuation(s)
     if stripped[:1].isdigit():
