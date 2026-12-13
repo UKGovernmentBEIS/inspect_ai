@@ -1061,6 +1061,10 @@ CAPITALS = ["Berlin", "Madrid", "Paris", "Rome"]
         ("ANSWER: **A** *B*", set()),
         ("ANSWER: $A *B*", set()),
         ("ANSWER: (C]", set()),
+        # a decorated hedge is a hedge, as undecorated "ANSWER: A/B" is
+        ("**ANSWER:** A/B", set()),
+        ("ANSWER: (A)/(B)", set()),
+        ("ANSWER: `A` / `B`", set()),
         # a wrapped letter later in the line is left alone, as on main
         ("ANSWER: B (I)", {"Madrid"}),
         # "_answer_" inside an identifier is not a decorated label
@@ -1116,6 +1120,8 @@ async def test_answer_decoration_parsing_is_linear(answer: str) -> None:
         ("ANSWER: (B) C D", {"Madrid", "Paris", "Rome"}),
         ("ANSWER: **B** *C*", {"Madrid", "Paris"}),
         ("ANSWER: $B, *C*", {"Madrid", "Paris"}),
+        ("**ANSWER:** B/C", {"Madrid", "Paris"}),
+        ("ANSWER: (B)/(C)", {"Madrid", "Paris"}),
     ],
 )
 @pytest.mark.anyio
