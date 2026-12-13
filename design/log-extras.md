@@ -26,8 +26,8 @@ viewer use only the primary log).
   files go to an output directory the user names. Nothing changes in
   `eval()`, the log schema or the files beside logs.
 - **Phase 2, during a run:** `eval()`, `eval_set()` and `eval_retry()` take
-  `log_convert` and `log_convert_dir`, and call the phase 1 writers on each
-  task's log when the task finishes (see [Phase 2](#phase-2-converting-during-a-run)).
+  `log_convert` and `log_convert_dir`, and run the phase 1 converters on each
+  task's log when the task ends (see [Phase 2](#phase-2-converting-during-a-run)).
   The mapping, the layout and the rules are phase 1's.
 
 A registry for third-party formats is out of scope (see
@@ -265,7 +265,8 @@ One directory per log, named from the log stem, with one file per sample and
 epoch. Files are named by sample uuid, not sample id: ids can contain `/` or
 other characters unsafe in paths, and a timestamp-shaped id could produce a
 name that matches Inspect's log file rule. A sample without a uuid (logs
-before Inspect 0.3.70), or whose uuid is not `[A-Za-z0-9_-]+`, raises. A
+before Inspect 0.3.70), or whose uuid is not `[A-Za-z0-9_-]+` or gives a
+file name that `is_log_file()` matches, raises. A
 sample that gives no step (ATIF requires at least one) gets no file, with a
 warning. The sample id and epoch are in the trajectory's root `extra`.
 
@@ -417,93 +418,103 @@ inspect eval swe.py --log-convert atif --log-convert eee \
   --eee-organization "Acme Labs" --eee-relationship third_party
 ```
 
-`eval()`, `eval_set()` and `eval_retry()` take `log_convert`, a list of the
-`eee` and `atif` targets that `convert_eval_logs(to=)` takes, and
-`log_convert_dir`, which is required with it. The `--eee-*` flags are the
-ones `inspect log convert` takes. When a task's log is finished (after
-`finish_task_log()`, where `on_task_end` fires), the run awaits the phase 1
-writers on that log with `overwrite=False`. The files are the ones `inspect
-log convert` writes for that log.
+`eval()`, `eval_set()` and `eval_retry()`, and their async forms, take
+`log_convert`, a list of the `eee` and `atif` targets that
+`convert_eval_logs(to=)` takes, and `log_convert_dir`, which is required with
+it. The `--eee-*` flags are the ones `inspect log convert` takes. When the
+run ends a task with a written `success` log, after it decides not to retry
+the task and outside the task's cancel scope, it awaits the phase 1
+converter for each target on that log with `overwrite=False`. The files are
+the ones `inspect log convert` writes for that log.
 
-### Phase 1 is built for this call site
-
-Phase 2 adds only the call site and the option, because phase 1 is built this way:
-
-- The writers have async cores that read the log one sample at a time and
-  write through `AsyncFilesystem` for remote stores. `write_eee()`,
-  `write_atif()` and `convert_eval_logs()` run them with `run_coroutine()`.
-  Phase 2 awaits them on the eval's event loop, where `to_thread` over a
-  remote fsspec store can deadlock.
-- The mapping is private functions of one sample and the log header
-  (`EvalLog` without samples): one ATIF trajectory, or the EEE rows, per
-  sample and epoch, and the EEE aggregate from the header. The writers are
-  loops over these functions.
+Phase 2 adds only this call site and the option, because phase 1 has one
+async single-log converter per target that both phases call. It reads the
+log one sample at a time and writes through `AsyncFilesystem`, so phase 2
+can await it on the eval's event loop, where `to_thread` over a remote
+fsspec store can deadlock. `write_eee()`, `write_atif()` and
+`convert_eval_logs()` run it with `run_coroutine()`. The mapping inside it
+stays private.
 
 ### Run-time rules
 
-- **Status.** Phase 2 converts only a log that ends `success`. Other logs get
-  a warning: `eval_set()` and `eval_retry()` retry them into a new log, and
-  output of the failed attempt would stay beside the retry's. Convert such a
-  log with phase 1.
-- **Retry.** A retry attempt's log is seeded with the samples the prior
+- **Status.** Phase 2 converts only a written `success` log that the run
+  does not retry. Other logs get a warning. An error or cancelled task is
+  retried into a new log (`eval_set()`, `eval_retry()`,
+  `task_retry_attempts`). That log is seeded with the samples the earlier
   attempt completed ([seeded retry logs](retry-seeded-attempt-log.md)), so
-  converting the finished log includes samples the attempt did not run.
-- **Resume.** Phase 2 converts only tasks that the call runs. `eval_set()`
-  skips a task that an earlier call finished, so its log gets output only if
-  that call had `log_convert`; else convert it with phase 1.
-- **Shards.** A shard log (in `<name>.shards/<k>/`) gets no output, with one
-  warning at the start, since its results cover only its own samples.
-  Convert the merged log after `inspect log merge-shards`.
-- **`log_samples=False`.** `atif` raises at the start of the eval, before any
-  sample runs, because the log will hold no samples. `eee` writes the
-  aggregate only, as for any log that gives no rows.
-- **Failures.** Conversion starts after the log is complete and never changes
-  the log, its status or what `eval()` returns. A conversion error, or an
-  output file that exists, gives a warning that names the log and the error.
+  converting the final log covers them. Convert an earlier attempt's log
+  with phase 1 if you want it.
+- **Snapshots.** Each output is a snapshot of one log, as in phase 1. A
+  later `eval_set()` call can re-run a `success` log that it judges
+  incomplete (more epochs, a larger sample selection, a drained remainder)
+  into a new log, and retry cleanup then deletes the old log. The old log's
+  output stays until you remove it.
+- **Resume.** Phase 2 converts only logs that the call's tasks write. A log
+  that the call reuses or recovers without running its task gets no output.
+  Convert it with phase 1.
+- **Shards.** A shard log (in `<name>.shards/<k>/`, as `inspect log
+  merge-shards` defines it) gets no output, with one warning at the start,
+  since its results cover only its own samples. Convert the merged log after
+  `merge-shards`. In both phases, an output directory inside a
+  `<name>.shards/` directory raises, since `merge-shards --delete-shards`
+  deletes everything there.
+- **`log_samples=False`.** `atif` raises before any task runs when the
+  effective `log_samples` (a retry inherits it) is `False`, because the log
+  will hold no samples. `eee` writes the aggregate only, as for any log that
+  gives no rows.
+- **Failures.** A conversion error, or an output file that exists, gives a
+  warning that names the log, the target and the error. Conversion never
+  changes the log, its status, whether the task is retried or what `eval()`
+  returns. A run cancellation during conversion still cancels the run.
   `inspect log convert --overwrite` writes the output again.
 - **Partial writes.** A failed or cancelled conversion can leave partial
-  output, as in phase 1. The EEE samples file is written before its
-  aggregate, so a pair without an aggregate shows an incomplete conversion.
-  An ATIF directory has no such marker.
+  output. An EEE samples file without its aggregate shows it (see
+  [Layout](#layout)). An ATIF directory has no such marker.
 - **Listing.** Output goes only under `log_convert_dir`, in phase 1's layout.
-  Its file names are uuids and hashes, which `is_log_file()` never matches, so a
-  `log_convert_dir` inside the log directory adds no logs to listings, the
-  viewer, `eval_set()` or the shard walk.
-- **Stores.** `log_convert_dir` is any location phase 1 accepts, local or an
-  fsspec URL that Inspect can write.
+  Its file names are uuids and hashes that `is_log_file()` never matches, so
+  a `log_convert_dir` inside the log directory adds no logs to listings, the
+  viewer or `eval_set()`.
 - **Not in the log.** `log_convert` and `log_convert_dir` are run options,
   as `log_dir` is, not `EvalConfig` fields. No log records them (or the
   organization name), and the log format does not change. Each `eval_set()`
   and `eval_retry()` call takes them again.
 
+Known limits: on remote stores other than S3, `AsyncFilesystem` writes are
+blocking fsspec calls on the event loop, and the mapping is CPU work there
+too, so conversion briefly stalls other tasks of the run.
+
 Phase 2 does not write a trajectory when each sample completes. A seeded
 sample never completes in a retry attempt, so that call site would miss it,
 and errored or cancelled attempts would leave files for samples that the
-final log replaces. A later per-sample call site can call the same
-per-sample function into the same layout, if users need trajectories before
-their task ends.
+final log replaces.
 
 Phase 2 needs no registry: it chooses between two built-in targets by name.
-An `on_task_end` hook already gets each finished log, so a format outside
-Inspect can be written at the same point today. A registry would add a
-public plugin contract that no user has asked for.
+An `on_task_end` hook already gets each finished log's location, so a format
+outside Inspect can be written at the same point today. A registry would add
+a public plugin contract that no user has asked for.
 
 ## Public API and one-way doors
 
-Changing any of these later breaks users: the names in the table, and the
-output layout (the ATIF directory per log stem, file per sample uuid and
-`images/<sha256>`, the EEE datastore layout and its file uuid rule, see
-[EvalEval open questions](#evaleval-eee), 5). Phase 2 writes phase 1's
-layout, so it adds no second one. The schema models, the mapping functions
-and the run-time rules stay private. Phase 2 adds no `EvalConfig` field, no
-file beside a log and no registry.
+Changing any of these later breaks users:
+
+1. The names in the table.
+2. The output layout: the ATIF directory per log stem, file per sample uuid
+   and `images/<sha256>`, and the EEE datastore layout with its file uuid
+   rule (see [EvalEval open questions](#evaleval-eee), 5).
+3. The identifiers inside the files that users join on: `evaluation_id`, the
+   `evaluation_result_id` format, ATIF `session_id` and `trajectory_id`, and
+   the root `extra` keys. These change only with a pinned schema version.
+
+Phase 2 writes phase 1's layout and identifiers, so it adds only its names.
+It adds no `EvalConfig` field, no file beside a log and no registry. The
+schema models and the mapping stay private.
 
 | Name | Module | Phase |
 |---|---|---|
 | `inspect log convert --to eee\|atif`, `--eee-organization`, `--eee-relationship`, `--eee-model-developer`, `--eee-no-instances` | CLI | 1 |
 | `convert_eval_logs(to=...)`, `EEEOptions`, `EEEFiles`, `write_eee`, `write_atif` | `inspect_ai.log` | 1 |
 | `--log-convert`, `--log-convert-dir` and the `--eee-*` flags on `inspect eval`, `eval-set` and `eval-retry` | CLI | 2 |
-| `log_convert`, `log_convert_dir` on `eval()`, `eval_set()`, `eval_retry()` | `inspect_ai` | 2 |
+| `log_convert`, `log_convert_dir` on `eval()`, `eval_async()`, `eval_set()`, `eval_retry()`, `eval_retry_async()` | `inspect_ai` | 2 |
 
 ## Build order
 
@@ -523,13 +534,16 @@ file beside a log and no registry.
    0.4.0, 0.3.0 or both, and whether the datastore still accepts 0.3.0
    records after it moves to 0.4.0.
 3. **Metric direction.** EEE requires `metric_config.lower_is_better` for
-   every result, and Inspect metrics carry no direction. The built-in metrics
-   go both ways: `accuracy` and `mean` are higher-is-better,
-   `perplexity_per_token` and `perplexity_per_seq` lower-is-better. Each
-   option below starts from a table of the built-in metrics' directions that
-   Inspect keeps. For other metrics:
+   every result, and Inspect metrics carry no direction. A few built-in
+   metrics have a fixed one: `accuracy` (C is correct) and
+   `krippendorff_alpha` are higher-is-better, `perplexity_per_token` and
+   `perplexity_per_seq` lower-is-better. Each option below starts from a
+   table of those that Inspect keeps. Other metrics, built-in ones included,
+   take their direction from the score: `mean` of an error count is
+   lower-is-better, and `std`, `stderr` and categorical counts have none.
+   For those:
    - Default to higher-is-better, with an `EEEOptions.lower_is_better` list of
-     `<scorer>/<metric>` names. Evals with only higher-is-better metrics need
+     `evaluation_result_id` values. Evals with only higher-is-better metrics need
      no option, but an unlisted lower-is-better metric (an error rate, a
      loss) is recorded with the wrong direction and nothing reports it.
    - Require a direction for each metric Inspect doesn't know, and raise
