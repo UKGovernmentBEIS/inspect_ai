@@ -117,6 +117,7 @@ def _write(directory: Path, name: str, fixture: dict[str, Any]) -> Path:
             "non-ASCII",
         ),
         ({"case": "model_length", "mode": "streamed"}, "no scenario runs"),
+        ({"extra_ok": True}, "only an ok fixture can be an extra ok"),
         ({"case": "bad_request", "mode": "streamed"}, "no scenario runs"),
         (
             {
@@ -187,6 +188,49 @@ def test_loader_refuses_second_ok(tmp_path: Path) -> None:
     _write(tmp_path, "ok.b.streamed", ok)
     with pytest.raises(FixtureError, match="two ok fixtures"):
         load_fixtures(tmp_path)
+
+
+def _openai_streamed_ok() -> dict[str, Any]:
+    path = Path(__file__).parent / "fixtures/openai-chat/ok.recorded.streamed.json"
+    return dict(json.loads(path.read_text()))
+
+
+def test_loader_accepts_an_extra_ok_beside_the_main_ok(tmp_path: Path) -> None:
+    ok = _openai_streamed_ok()
+    _write(tmp_path, "ok.a.streamed", ok)
+    _write(tmp_path, "ok.b.streamed", ok | {"extra_ok": True})
+    fixtures = load_fixtures(tmp_path)
+    assert [f.extra_ok for f in fixtures] == [False, True]
+
+
+def test_loader_refuses_an_extra_ok_without_the_main_ok(tmp_path: Path) -> None:
+    _write(tmp_path, "ok.b.streamed", _openai_streamed_ok() | {"extra_ok": True})
+    with pytest.raises(FixtureError, match="needs the openai-chat main ok"):
+        load_fixtures(tmp_path)
+
+
+def test_extra_ok_runs_only_in_rows_4_5_and_10() -> None:
+    """The error rows keep the main `ok`, and every test keeps a distinct id."""
+    fixtures = [f for f in load_fixtures() if not f.extra_ok]
+    main = next(
+        f
+        for f in fixtures
+        if f.wire == "openai-chat" and f.case == "ok" and f.mode == "streamed"
+    )
+    extra = main.model_copy(update={"name": "ok.extra.streamed", "extra_ok": True})
+    before = [t for cell in plan(fixtures) for t in cell.tests]
+    after = [t for cell in plan([*fixtures, extra]) for t in cell.tests]
+    added = [t for t in after if t.id not in {b.id for b in before}]
+    assert len({t.id for t in after}) == len(after)
+    assert {t.id for t in before} <= {t.id for t in after}
+    assert all(t.ok is extra for t in added)
+    assert {(t.adapter.wire, t.scenario.number) for t in added} == {
+        ("openai-chat", 4),
+        ("openai-chat", 5),
+        ("openai-chat", 10),
+    }
+    assert all(t.fixture is extra for t in added if t.scenario.number in (4, 5))
+    assert all(t.fixture.case == "max_tokens" for t in added if t.scenario.number == 10)
 
 
 def test_committed_fixtures_load() -> None:

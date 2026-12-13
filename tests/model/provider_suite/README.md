@@ -74,7 +74,7 @@ entry for the same test or cell.
 
 A fixture is `fixtures/<wire>/<case>.<label>.<mode>.json`, for example
 `content_filter.biorisk.non_streamed.json`. The loader reads only the file's
-`case` and `mode` fields; the name is a convention.
+`case`, `mode` and `extra_ok` fields; the name is a convention.
 
 - `mode` is the request modes the source shows the server sending this
   response for: `streamed`, `non_streamed` or `both`. `both` needs evidence
@@ -104,11 +104,11 @@ A fixture is `fixtures/<wire>/<case>.<label>.<mode>.json`, for example
   no messages is trailers-only, so its metadata goes in `trailers`.
 - A fixture stores nothing about the request.
 
-A wire has one `ok` fixture per mode. A second normal response per wire and
-mode (for an adapter whose normal response has a shape the main `ok` lacks,
-such as citations) is future work; the likely route is a labelled extra
-`ok` fixture that runs only in rows 4, 5 and 10, while the error rows keep
-the wire's main `ok`.
+A wire has one main `ok` fixture per mode. A normal response with a shape
+the main `ok` lacks is an extra `ok`: an `ok` fixture with `"extra_ok": true`
+and its own label, such as `ok.vertex_missing_index.streamed.json`. It runs
+only in rows 4, 5 and 10, in place of the main `ok`; the error rows keep the
+main `ok`, which each of its modes must have.
 
 ### Recorded fixtures
 

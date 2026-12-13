@@ -2,8 +2,9 @@
 
 A cell is an (adapter, scenario, streaming mode). Each cell runs one test per
 eligible fixture of the case its scenario names (rows 4 and 5 serve the
-wire's `ok` and run once), and once per delivery variant. Every cell must
-have a runnable test or an entry in `matrix.py`.
+wire's `ok` and run once), and once per delivery variant. Rows 4, 5 and 10
+also run once per extra `ok` of the wire and mode. Every cell must have a
+runnable test or an entry in `matrix.py`.
 """
 
 from __future__ import annotations
@@ -41,6 +42,10 @@ class Scenario:
     gap_kinds: frozenset[GapKind] = frozenset({"exception"})
     """The failures the row's runner can record as a gap."""
 
+    extra_oks: bool = False
+    """Whether the row also runs each extra `ok` fixture in place of the main
+    `ok` (rows 4, 5 and 10). The error rows keep the main `ok`."""
+
 
 BOTH: tuple[Mode, ...] = ("streamed", "non_streamed")
 
@@ -61,9 +66,25 @@ SCENARIOS: dict[str, Scenario] = {
             RECOVERS,
         ),
         Scenario(
-            4, "connection_dropped", BOTH, None, True, ("inspect", "sdk"), RECOVERS
+            4,
+            "connection_dropped",
+            BOTH,
+            None,
+            True,
+            ("inspect", "sdk"),
+            RECOVERS,
+            extra_oks=True,
         ),
-        Scenario(5, "empty_stream", ("streamed",), None, True, ("inspect",), RECOVERS),
+        Scenario(
+            5,
+            "empty_stream",
+            ("streamed",),
+            None,
+            True,
+            ("inspect",),
+            RECOVERS,
+            extra_oks=True,
+        ),
         # any exception passes the row, so no failure is left to record
         Scenario(
             6,
@@ -78,7 +99,16 @@ SCENARIOS: dict[str, Scenario] = {
         Scenario(8, "model_length", ("non_streamed",), "model_length", False),
         Scenario(9, "max_tokens", BOTH, "max_tokens", False),
         # an exception gap could hide the other call's failure or output
-        Scenario(10, "concurrent", BOTH, "max_tokens", True, (None,), frozenset()),
+        Scenario(
+            10,
+            "concurrent",
+            BOTH,
+            "max_tokens",
+            True,
+            (None,),
+            frozenset(),
+            extra_oks=True,
+        ),
     ]
 }
 
@@ -152,6 +182,8 @@ class SuiteTest:
     """The fixture under test (the wire's `ok` for rows 4 and 5)."""
 
     ok: Fixture | None
+    """The `ok` the row serves: the wire's main `ok`, or an extra one."""
+
     variant: Variant | None
     gap: Gap | None = None
     """The gap entry for this test, set when the matrix has one."""
@@ -159,6 +191,8 @@ class SuiteTest:
     @property
     def id(self) -> str:
         parts = [self.adapter.name, self.scenario.name, self.mode, self.fixture.name]
+        if self.ok is not None and self.ok.extra_ok and self.ok is not self.fixture:
+            parts.append(self.ok.name)
         if self.variant is not None:
             parts.append(self.variant)
         return "-".join(parts)
@@ -189,16 +223,21 @@ def plan(fixtures: list[Fixture]) -> list[Cell]:
                 if mode not in adapter.modes:
                     continue
                 oks = eligible(fixtures, adapter.wire, "ok", mode)
-                ok = oks[0] if oks else None
+                ok = next((f for f in oks if not f.extra_ok), None)
+                served = [ok]
+                if scenario.extra_oks and ok is not None:
+                    served += [f for f in oks if f.extra_ok]
+                pairs: list[tuple[Fixture, Fixture | None]]
                 if scenario.case is None:
-                    under_test = [ok] if ok is not None else []
+                    pairs = [(f, f) for f in served if f is not None]
                 else:
                     under_test = eligible(fixtures, adapter.wire, scenario.case, mode)
                     if scenario.serves_ok and ok is None:
                         under_test = []
+                    pairs = [(fixture, o) for o in served for fixture in under_test]
                 tests = tuple(
-                    SuiteTest(adapter, scenario, mode, fixture, ok, variant)
-                    for fixture in under_test
+                    SuiteTest(adapter, scenario, mode, fixture, served_ok, variant)
+                    for fixture, served_ok in pairs
                     for variant in scenario.variants
                 )
                 cells.append(Cell(adapter, scenario, mode, tests))
