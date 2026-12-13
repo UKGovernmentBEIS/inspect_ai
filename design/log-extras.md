@@ -86,7 +86,9 @@ Rules for the `eee` and `atif` targets:
   URL that Inspect can write. EEE writes every log into that one datastore root (see [Layout](#layout)).
   For ATIF, a directory conversion places each log's output with
   `contained_log_destination()`, so logs in subdirectories keep their relative
-  paths and no log's destination leaves the output directory.
+  paths and no log's destination leaves the output directory. An output
+  directory inside a `<name>.shards/` directory raises, since `inspect log
+  merge-shards --delete-shards` deletes everything there.
 - **Failures.** In a directory conversion the first log that fails raises,
   as `convert_eval_logs()` does today. A failed log's output may be
   incomplete or partly written.
@@ -418,7 +420,7 @@ inspect eval swe.py --log-convert atif --log-convert eee \
   --eee-organization "Acme Labs" --eee-relationship third_party
 ```
 
-`eval()`, `eval_set()` and `eval_retry()`, and their async forms, take
+`eval()`, `eval_async()`, `eval_set()`, `eval_retry()` and `eval_retry_async()` take
 `log_convert`, a list of the `eee` and `atif` targets that
 `convert_eval_logs(to=)` takes, and `log_convert_dir`, which is required with
 it. The `--eee-*` flags are the ones `inspect log convert` takes. When the
@@ -438,16 +440,16 @@ stays private.
 ### Run-time rules
 
 - **Status.** Phase 2 converts only a written `success` log that the run
-  does not retry. Other logs get a warning. An error or cancelled task is
-  retried into a new log (`eval_set()`, `eval_retry()`,
-  `task_retry_attempts`). That log is seeded with the samples the earlier
+  does not retry. Other logs get a warning. An error or cancelled task can
+  be retried later into a new log (`eval_set()`, `eval_retry()`, or within
+  the run with `task_retry_attempts` for an error). That log is seeded with the samples the earlier
   attempt completed ([seeded retry logs](retry-seeded-attempt-log.md)), so
   converting the final log covers them. Convert an earlier attempt's log
   with phase 1 if you want it.
 - **Snapshots.** Each output is a snapshot of one log, as in phase 1. A
   later `eval_set()` call can re-run a `success` log that it judges
   incomplete (more epochs, a larger sample selection, a drained remainder)
-  into a new log, and retry cleanup then deletes the old log. The old log's
+  into a new log, and retry cleanup (on by default) then deletes the old log. The old log's
   output stays until you remove it.
 - **Resume.** Phase 2 converts only logs that the call's tasks write. A log
   that the call reuses or recovers without running its task gets no output.
@@ -455,9 +457,8 @@ stays private.
 - **Shards.** A shard log (in `<name>.shards/<k>/`, as `inspect log
   merge-shards` defines it) gets no output, with one warning at the start,
   since its results cover only its own samples. Convert the merged log after
-  `merge-shards`. In both phases, an output directory inside a
-  `<name>.shards/` directory raises, since `merge-shards --delete-shards`
-  deletes everything there.
+  `merge-shards`. As in phase 1, a `log_convert_dir` inside a
+  `<name>.shards/` directory raises.
 - **`log_samples=False`.** `atif` raises before any task runs when the
   effective `log_samples` (a retry inherits it) is `False`, because the log
   will hold no samples. `eee` writes the aggregate only, as for any log that
@@ -503,7 +504,8 @@ Changing any of these later breaks users:
    rule (see [EvalEval open questions](#evaleval-eee), 5).
 3. The identifiers inside the files that users join on: `evaluation_id`, the
    `evaluation_result_id` format, ATIF `session_id` and `trajectory_id`, and
-   the root `extra` keys. These change only with a pinned schema version.
+   the ATIF root `extra` keys. Inspect changes them only when it moves to a
+   new pinned schema version.
 
 Phase 2 writes phase 1's layout and identifiers, so it adds only its names.
 It adds no `EvalConfig` field, no file beside a log and no registry. The
