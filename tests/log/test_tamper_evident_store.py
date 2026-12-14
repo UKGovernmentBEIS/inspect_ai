@@ -3990,15 +3990,17 @@ def _put_versioned_record(clean_run: CleanRun, record: str, version: Any) -> str
 
 
 @pytest.mark.parametrize("record", ["sample", "rescore_start"])
-def test_newer_record_version_stops(
+def test_newer_record_version_is_finding(
     clean_run: CleanRun, tamper_check_cli: TamperCheckCli, record: str
 ) -> None:
-    """A record with a later store format version than this inspect_ai reads stops the checker."""
+    """A record with a later store format version than this inspect_ai reads is an unreadable_record finding."""
     key = _put_versioned_record(clean_run, record, STORE_VERSION + 1)
     result = tamper_check_cli(clean_run.store, clean_run.log_dir)
-    assert result.exit_code != 0, result.output
-    assert result.findings() == [], result.output
-    assert f"Record {key} has store format version 2" in (result.output)
+    assert_fails_with(result, "unreadable_record")
+    assert (
+        f"unreadable_record {key}: Record {key} has store format version 2"
+        in result.output
+    )
     assert "upgrade inspect_ai" in result.output
 
 
@@ -4092,12 +4094,12 @@ def test_malformed_record(
 @pytest.mark.parametrize(
     "kind", ["not_json", "wrong_type", "no_version", "bad_event", "glacier"]
 )
-def test_unreadable_record_stops(
+def test_unreadable_record_is_finding(
     clean_run: CleanRun, tamper_check_cli: TamperCheckCli, kind: str
 ) -> None:
-    """A record that cannot be read or parsed, added with eval-host keys, stops the checker.
+    """A record that cannot be read or parsed, added with eval-host keys, is an unreadable_record finding.
 
-    The error names the record's key, or the attempt whose records cannot
+    The finding names the record's key, or the attempt whose records cannot
     be rebuilt. A record that S3 will not return (GLACIER storage class)
     cannot be read.
     """
@@ -4126,14 +4128,56 @@ def test_unreadable_record_stops(
                 StorageClass="GLACIER",
             )
     result = tamper_check_cli(clean_run.store, clean_run.log_dir)
-    assert result.exit_code != 0, result.output
-    assert result.findings() == [], result.output
-    expected = {
-        "glacier": f"Cannot read record {clean_run.store.prefix}/{key}: ",
-        "bad_event": "Cannot rebuild the events of "
-        f"{clean_run.eval_id}/s0.1/1 from its records: ",
-    }.get(kind, f"Cannot parse record {key}: ")
+    prefix = f"{clean_run.eval_id}/s0.1/1"
+    if kind == "bad_event":
+        # the forged record's nonce is checked before the events are rebuilt
+        assert_fails_with(result, "nonce", "unreadable_record")
+        expected = (
+            f"unreadable_record {prefix}: Cannot rebuild the events of {prefix} "
+            "from its records: "
+        )
+    else:
+        assert_fails_with(result, "unreadable_record")
+        expected = f"unreadable_record {key}: " + (
+            f"Cannot read record {clean_run.store.prefix}/{key}: "
+            if kind == "glacier"
+            else f"Cannot parse record {key}: "
+        )
     assert expected in result.output
+
+
+def test_unreadable_records_leave_other_evals_checked(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
+) -> None:
+    """Unreadable records of one eval are findings; the other eval in the store is still checked.
+
+    The added eval has a start record that fails validation and a sample
+    record with a later store format version. Each is named in its own
+    finding, and the clean eval's sample is still compared.
+    """
+    bad_id = "forged" + clean_run.eval_id[6:]
+    start = json.loads(clean_run.read(f"{clean_run.eval_id}/{START}"))
+    # not a string: fails validation
+    start["eval_id"] = 1
+    clean_run.put(f"{bad_id}/{START}", json.dumps(start))
+    sample = json.loads(clean_run.forged_record(1))
+    sample["eval_id"] = bad_id
+    sample["version"] = STORE_VERSION + 1
+    clean_run.put(f"{bad_id}/s0.1/1/1", json.dumps(sample))
+
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
+    assert_fails_with(result, "unreadable_record")
+    assert sorted(rest.split(":")[0] for _, rest in result.findings()) == [
+        f"{bad_id}/s0.1/1/1",
+        f"{bad_id}/{START}",
+    ], result.output
+    assert f"Cannot parse record {bad_id}/{START}: " in result.output
+    assert f"Record {bad_id}/s0.1/1/1 has store format version 2" in result.output
+    assert "2 eval(s), 1 sample(s) compared, 2 finding(s)." in result.output
+
+    report = tamper_check(clean_run.store, clean_run.log_dir)
+    assert report.samples_compared == 1
+    assert {f.eval_id for f in report.findings} == {bad_id}
 
 
 @pytest.mark.parametrize("field", ["input_refs", "call_refs"])

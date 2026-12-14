@@ -82,6 +82,7 @@ FindingKind = Literal[
     "missing_sample",
     "event_mismatch",
     "malformed_record",
+    "unreadable_record",
     "unstored_eval",
     "unstored_sample",
     "missing_rescore",
@@ -90,7 +91,10 @@ FindingKind = Literal[
 
 
 class UnreadableRecordError(Exception):
-    """A record the checker cannot read or parse. Stops the checker."""
+    """A record the checker cannot read or parse.
+
+    ``tamper_check_store`` reports it as an ``unreadable_record`` finding.
+    """
 
 
 class NewerStoreVersionError(UnreadableRecordError):
@@ -212,11 +216,10 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
           the checker's own configuration, never from a .eval file).
        log_dir: Directory holding the .eval copies.
 
-    Raises:
-       UnreadableRecordError: A record cannot be read or parsed, or a
-          sample's records cannot be rebuilt (``NewerStoreVersionError``: a
-          record has a later store format version than this inspect_ai
-          reads).
+    A record that cannot be read or parsed (also one with a later store
+    format version than this inspect_ai reads), or an attempt whose events
+    cannot be rebuilt, is an ``unreadable_record`` finding. The eval or
+    rescore it belongs to is not checked further; the other evals are.
     """
     findings = [Finding(kind="settings", message=m) for m in store.setup_problems()]
 
@@ -424,9 +427,10 @@ def _read_eval(
 ) -> _StoredEval:
     """Read and check one eval's records.
 
-    Raises:
-       UnreadableRecordError: A record cannot be parsed, or an attempt's
-          records cannot be rebuilt.
+    With an ``unreadable_record`` (a record that cannot be read or parsed,
+    or an attempt whose records cannot be rebuilt) or ``missing_start``
+    finding, nothing else of the eval is checked and its .eval file is not
+    compared.
     """
     findings: list[Finding] = []
     stopped: list[str] = []
@@ -441,12 +445,17 @@ def _read_eval(
         if record_type is None:
             finding("malformed_record", "Not a key the eval writes.", key)
             continue
-        stored[key] = _parse_record(record_type, key, read(key))
+        try:
+            stored[key] = _parse_record(record_type, key, read(key))
+        except UnreadableRecordError as ex:
+            finding("unreadable_record", str(ex), key)
+    if any(f.kind == "unreadable_record" for f in findings):
+        return _unchecked_eval(findings)
 
     start = stored.get(f"{eval_id}/{START}")
     if start is None:
         finding("missing_start", "No start record.")
-        return _StoredEval(findings, stopped, set(), None, {}, None, None)
+        return _unchecked_eval(findings)
     assert isinstance(start, StartRecord)
     nonce = start.nonce
 
@@ -485,9 +494,12 @@ def _read_eval(
         try:
             events = rebuild_events(sample_records)
         except Exception as ex:
-            raise UnreadableRecordError(
-                f"Cannot rebuild the events of {prefix} from its records: {ex}"
-            ) from ex
+            finding(
+                "unreadable_record",
+                f"Cannot rebuild the events of {prefix} from its records: {ex}",
+                prefix,
+            )
+            return _unchecked_eval(findings)
         closing = records.get(CLOSING)
         if closing is None:
             stopped.append(prefix)
@@ -522,6 +534,11 @@ def _read_eval(
         start.prior_eval_id,
         nonce,
     )
+
+
+def _unchecked_eval(findings: list[Finding]) -> _StoredEval:
+    """An eval whose records are not checked further, with the findings that say why."""
+    return _StoredEval(findings, [], set(), None, {}, None, None)
 
 
 class _NotLogged(NamedTuple):
@@ -769,9 +786,8 @@ def _read_rescore(
 
     Each record must have the eval's nonce (``eval_nonce``; None when the
     store has no start record of the eval, and then it is not checked).
-
-    Raises:
-       UnreadableRecordError: A record cannot be parsed.
+    With an ``unreadable_record`` finding, nothing else of the rescore is
+    checked, and samples that name it get ``missing_rescore``.
     """
     name = _rescore_name(eval_id, rescore_id)
     findings: list[Finding] = []
@@ -789,7 +805,12 @@ def _read_rescore(
             if last == CLOSING
             else RescoreSampleRecord
         )
-        stored[last] = _parse_record(record_type, key, read(key))
+        try:
+            stored[last] = _parse_record(record_type, key, read(key))
+        except UnreadableRecordError as ex:
+            finding("unreadable_record", str(ex), key)
+    if findings:
+        return _StoredRescore(findings, None, None, {})
 
     findings.extend(
         Finding(
