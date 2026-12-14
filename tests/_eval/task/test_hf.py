@@ -477,6 +477,14 @@ def test_hf_task_allows_input_image_data_uris_and_urls(monkeypatch, image):
 
 def _hf_tasks(monkeypatch, tmp_path, solvers, scorers, records=None):
     """The tasks `task_create_from_hf()` builds from an eval.yaml with these."""
+    from inspect_ai._eval.task import hf
+
+    _hf_spec(monkeypatch, tmp_path, solvers, scorers, records)
+    return hf.task_create_from_hf("hf/org/repo")
+
+
+def _hf_spec(monkeypatch, tmp_path, solvers, scorers, records=None):
+    """Serve `hf/org/repo` from an eval.yaml with these and an in-memory dataset."""
     import huggingface_hub
     import yaml
 
@@ -510,7 +518,6 @@ def _hf_tasks(monkeypatch, tmp_path, solvers, scorers, records=None):
             [sample_fields(r) for r in records], name=path
         ),
     )
-    return hf.task_create_from_hf("hf/org/repo")
 
 
 def test_hf_task_valid_spec_runs_its_solvers_and_scorers(monkeypatch, tmp_path):
@@ -589,6 +596,11 @@ def test_hf_task_valid_spec_runs_its_solvers_and_scorers(monkeypatch, tmp_path):
             "solver",
             {"name": "generate", "args": {"max_tokens": "10"}},
             "solver 'generate' argument 'max_tokens' is not a valid value",
+        ),
+        (
+            "solver",
+            {"name": "prompt_template", "args": {1: "x"}},
+            "Task 'hf/org/repo' solver 'prompt_template' argument '1' is not supported",
         ),
     ],
 )
@@ -705,3 +717,126 @@ def test_eval_yaml_refuses_aliases(tmp_path):
     yaml_path.write_text("a: &x [1, 2]\nb: *x\n", encoding="utf-8")
     with pytest.raises(PrerequisiteError, match="aliases are not supported"):
         _load_eval_yaml(yaml_path)
+
+
+def test_hf_task_refuses_args_before_loading_the_dataset(monkeypatch, tmp_path):
+    from inspect_ai._eval.task import hf
+    from inspect_ai._util.error import PrerequisiteError
+
+    _hf_spec(
+        monkeypatch,
+        tmp_path,
+        [{"name": "generate", "args": {"x": 1}}],
+        [{"name": "match"}],
+    )
+
+    def no_dataset(*args, **kwargs):
+        raise AssertionError("dataset loaded")
+
+    monkeypatch.setattr(hf, "hf_dataset", no_dataset)
+    with pytest.raises(PrerequisiteError, match="argument 'x' is not supported"):
+        hf.task_create_from_hf("hf/org/repo")
+
+
+@pytest.fixture
+def same_name_registrations():
+    """A local solver `generate` and scorer `match` that fail if built."""
+    from inspect_ai._util.registry import _registry, registry_key
+    from inspect_ai.scorer import accuracy, scorer
+    from inspect_ai.solver import solver
+
+    @solver(name="generate")
+    def local_generate():
+        raise AssertionError("local solver built")
+
+    @scorer(metrics=[accuracy()], name="match")
+    def local_match():
+        raise AssertionError("local scorer built")
+
+    @scorer(metrics=[accuracy()], name="model_graded_qa")
+    def local_model_graded_qa(**kwargs):
+        raise AssertionError("local scorer built")
+
+    yield
+    for type, name in [
+        ("solver", "generate"),
+        ("scorer", "match"),
+        ("scorer", "model_graded_qa"),
+    ]:
+        _registry.pop(registry_key(type, name), None)
+
+
+@pytest.mark.usefixtures("same_name_registrations")
+def test_hf_task_uses_built_in_factories(monkeypatch, tmp_path):
+    from inspect_ai._util.registry import registry_info
+
+    task = _hf_tasks(
+        monkeypatch, tmp_path, [{"name": "generate"}], [{"name": "match"}]
+    )[0]
+    # the local registrations raise if built
+    assert registry_info(task.scorer[0]).name == "inspect_ai/match"
+
+
+def _grader(text):
+    from inspect_ai.model import ModelOutput, get_model
+
+    return get_model(
+        "mockllm/model",
+        custom_outputs=[ModelOutput.from_content("mockllm/model", text)] * 2,
+    )
+
+
+def test_hf_task_grader_model_gives_way_to_bound_grader_role(
+    monkeypatch, tmp_path, caplog
+):
+    from inspect_ai import eval
+
+    _hf_spec(
+        monkeypatch,
+        tmp_path,
+        [{"name": "generate"}],
+        [{"name": "model_graded_qa", "args": {"model": "openai/gpt-4o"}}],
+    )
+    log = eval(
+        "hf/org/repo",
+        model="mockllm/model",
+        model_roles={"grader": _grader("GRADE: C")},
+    )[0]
+    assert log.status == "success"
+    assert log.samples[0].scores["model_graded_qa"].value == "C"
+    assert log.eval.scorers[0].options == {}
+    assert "argument 'model' in eval.yaml is ignored" in caplog.text
+
+
+@pytest.mark.usefixtures("same_name_registrations")
+def test_hf_scorer_rescoring_keeps_eval_yaml_rules(monkeypatch, tmp_path):
+    from inspect_ai import eval, score
+    from inspect_ai._eval.score import resolve_scorers
+    from inspect_ai.event import ModelEvent
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "grade.txt").write_text("file template", encoding="utf-8")
+    _hf_spec(
+        monkeypatch,
+        tmp_path,
+        [{"name": "generate"}],
+        [{"name": "model_graded_qa", "args": {"template": "grade.txt"}}],
+    )
+    log = eval("hf/org/repo", model="mockllm/model", score=False)[0]
+    assert log.eval.scorers[0].metadata["eval_yaml"] is True
+
+    # rebuilt with the built-in factory and the template as text
+    rescored = score(
+        log,
+        resolve_scorers(log),
+        model_roles={"grader": _grader("GRADE: C")},
+        action="overwrite",
+    )
+    assert rescored.samples[0].scores["model_graded_qa"].value == "C"
+    prompts = [
+        e.input[-1].text
+        for e in rescored.samples[0].events
+        if isinstance(e, ModelEvent)
+    ]
+    assert "grade.txt" in prompts
+    assert not any("file template" in p for p in prompts)

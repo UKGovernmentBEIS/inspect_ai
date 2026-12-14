@@ -114,6 +114,7 @@ from inspect_ai.util._display import (
 from inspect_ai.util._span import SCORER_SPAN_TYPE, SCORERS_SPAN_NAME, span
 from inspect_ai.util._store import init_subtask_store
 
+from .task.hf import HF_SCORER_METADATA, hf_scorer_from_log
 from .task.log import resolve_eval_scorers
 from .task.results import ScorerInfo, eval_results
 
@@ -1114,7 +1115,8 @@ def resolve_scorers(
 
     Scorer names recorded in the log are looked up in the registry only, never
     as paths. A recorded name or bare `scorer` name the registry cannot build
-    falls back to importing the log's task file.
+    falls back to importing the log's task file. Recorded scorers that a
+    Hugging Face task built from its `eval.yaml` are rebuilt with the same rules.
 
     Args:
         log: EvalLog object containing evaluation configuration and results
@@ -1139,7 +1141,9 @@ def resolve_scorers(
     # See if we can create scorers from the eval itself
     elif log.eval.scorers is not None:
         return [
-            scorer_from_log_name(score.name, task_path, **(score.options or {}))
+            hf_scorer_from_log(log.eval.task, score.name, score.options or {})
+            if (score.metadata or {}).get(HF_SCORER_METADATA)
+            else scorer_from_log_name(score.name, task_path, **(score.options or {}))
             for score in log.eval.scorers
         ]
 

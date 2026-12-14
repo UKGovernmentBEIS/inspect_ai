@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from logging import getLogger
 from pathlib import Path
 from string import ascii_uppercase
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
@@ -16,21 +17,31 @@ from pydantic import (
 from inspect_ai._eval.task import Task
 from inspect_ai._eval.task.epochs import Epochs
 from inspect_ai._eval.task.util import split_spec
+from inspect_ai._util.constants import PKG_NAME
 from inspect_ai._util.content import ContentImage, ContentText
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
-from inspect_ai._util.registry import DisallowedRegistryArg, create_registry_object
+from inspect_ai._util.logger import warn_once
+from inspect_ai._util.registry import (
+    DisallowedRegistryArg,
+    create_registry_object,
+    registry_info,
+    set_registry_info,
+)
 from inspect_ai._util.version import verify_required_version
 from inspect_ai.dataset import Dataset, FieldSpec, Sample, hf_dataset
 from inspect_ai.dataset._dataset import DatasetRecord
 from inspect_ai.dataset._sources.util import check_sample_input_media
 from inspect_ai.dataset._util import read_description
 from inspect_ai.model import ChatMessageUser
+from inspect_ai.model._model import model_roles
 from inspect_ai.scorer._scorer import Scorer
 from inspect_ai.solver._solver import Solver
 from inspect_ai.util._resource import literal_resources
 
 if TYPE_CHECKING:
     from inspect_ai.model import ChatMessage
+
+logger = getLogger(__name__)
 
 
 class HFSolver(BaseModel):
@@ -44,7 +55,7 @@ class HFSolver(BaseModel):
         "self_critique",
         "multiple_choice",
     ]
-    args: dict[str, Any] = Field(default_factory=dict)
+    args: dict[Any, Any] = Field(default_factory=dict)
 
 
 class HFScorer(BaseModel):
@@ -60,7 +71,7 @@ class HFScorer(BaseModel):
         "choice",
         "math",
     ]
-    args: dict[str, Any] = Field(default_factory=dict)
+    args: dict[Any, Any] = Field(default_factory=dict)
 
 
 HF_SOLVER_ARGS: dict[str, dict[str, Any]] = {
@@ -114,6 +125,9 @@ HF_SCORER_ARGS: dict[str, dict[str, Any]] = {
     "math": {},
 }
 """Arguments an `eval.yaml` may pass to each scorer, with their types."""
+
+HF_SCORER_METADATA = "eval_yaml"
+"""Registry metadata key that marks a scorer built from an `eval.yaml`."""
 
 
 @dataclass
@@ -186,7 +200,7 @@ def _hf_spec_args(
     task_name: str,
     kind: Literal["solver", "scorer"],
     name: str,
-    args: dict[str, Any],
+    args: dict[Any, Any],
     schema: dict[str, Any],
 ) -> None:
     """Check `eval.yaml` arguments for a solver or scorer against its schema.
@@ -217,27 +231,79 @@ def _hf_spec_args(
             ) from None
 
 
+def _hf_grader_args(task_name: str, name: str, args: dict[Any, Any]) -> dict[Any, Any]:
+    """Drop a model-graded scorer's `model` when the eval binds a grader role.
+
+    The eval chooses the grader. When no `grader` role is bound, the `model`
+    argument is left in place and refused by the argument schema.
+    """
+    if (
+        name.startswith("model_graded")
+        and "model" in args
+        and "grader" in model_roles()
+    ):
+        warn_once(
+            logger,
+            f"Task '{task_name}' scorer '{name}' argument 'model' in eval.yaml "
+            "is ignored: the scorer uses the eval's 'grader' model role.",
+        )
+        return {k: v for k, v in args.items() if k != "model"}
+    return args
+
+
 def _hf_create(
     task_name: str,
     kind: Literal["solver", "scorer"],
     name: str,
-    args: dict[str, Any],
+    args: dict[Any, Any],
 ) -> object:
     """Create a built-in solver or scorer from `eval.yaml` arguments.
 
+    `name` always selects the built-in factory, not a same-name registration.
     No model or registry object is built from the arguments, and template
     arguments are used as literal text, never read as a file or URL.
+    Scorers are marked with `HF_SCORER_METADATA` so that rescoring a log
+    rebuilds them the same way.
     """
-    schema = (HF_SOLVER_ARGS if kind == "solver" else HF_SCORER_ARGS)[name]
+    schema = (HF_SOLVER_ARGS if kind == "solver" else HF_SCORER_ARGS).get(name)
+    if schema is None:
+        raise PrerequisiteError(
+            f"Task '{task_name}' {kind} '{name}' is not supported in eval.yaml."
+        )
+    if kind == "scorer":
+        args = _hf_grader_args(task_name, name, args)
     _hf_spec_args(task_name, kind, name, args, schema)
     try:
         with literal_resources():
-            return create_registry_object(kind, name, args, allowed_types=frozenset())
+            created = create_registry_object(
+                kind, f"{PKG_NAME}/{name}", args, allowed_types=frozenset()
+            )
     except DisallowedRegistryArg as ex:
         raise PrerequisiteError(
             f"Task '{task_name}' {kind} '{name}' argument '{'.'.join(ex.path)}': "
             f"{ex.kind} cannot be created from eval.yaml."
         ) from None
+    if kind == "scorer":
+        info = registry_info(created)
+        set_registry_info(
+            created,
+            info.model_copy(
+                update={"metadata": info.metadata | {HF_SCORER_METADATA: True}}
+            ),
+        )
+    return created
+
+
+def hf_scorer_from_log(task_name: str, name: str, options: dict[str, Any]) -> Scorer:
+    """Rebuild a scorer that a log records as built from an `eval.yaml`.
+
+    The scorer is built as `task_create_from_hf()` built it: the built-in
+    factory, the `eval.yaml` argument rules and literal templates.
+
+    Raises:
+        PrerequisiteError: `name` or `options` are not allowed in eval.yaml.
+    """
+    return cast(Scorer, _hf_create(task_name, "scorer", name, options))
 
 
 def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
@@ -303,13 +369,6 @@ def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
             f"{task_name}/{hf_task.id}" if len(task_configs) > 1 else task_name
         )
 
-        # create dataset
-        dataset = _hf_task_dataset(repo_id, revision, hf_task)
-
-        # shuffle choides if requested
-        if hf_task.shuffle_choices:
-            dataset.shuffle_choices()
-
         # Build solvers and scorers
         solvers = [
             cast(Solver, _hf_create(name_for_task, "solver", s.name, s.args))
@@ -319,6 +378,13 @@ def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
             cast(Scorer, _hf_create(name_for_task, "scorer", s.name, s.args))
             for s in hf_task.scorers
         ]
+
+        # create dataset
+        dataset = _hf_task_dataset(repo_id, revision, hf_task)
+
+        # shuffle choides if requested
+        if hf_task.shuffle_choices:
+            dataset.shuffle_choices()
 
         # Build and return task
         task = Task(
