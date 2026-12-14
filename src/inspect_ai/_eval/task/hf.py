@@ -56,7 +56,8 @@ class HFSolver(BaseModel):
         "self_critique",
         "multiple_choice",
     ]
-    args: dict[Any, Any] = Field(default_factory=dict)
+    args: Any = Field(default_factory=dict)
+    """Checked when the solver is created from the task."""
 
 
 class HFScorer(BaseModel):
@@ -72,7 +73,8 @@ class HFScorer(BaseModel):
         "choice",
         "math",
     ]
-    args: dict[Any, Any] = Field(default_factory=dict)
+    args: Any = Field(default_factory=dict)
+    """Checked when the scorer is created from the task."""
 
 
 HF_SOLVER_ARGS: dict[str, dict[str, Any]] = {
@@ -197,6 +199,15 @@ def _load_eval_yaml(path: Path) -> dict[str, Any]:
     return cast(dict[str, Any], yaml.load(text, Loader=_NoAliasLoader))
 
 
+def _valid_unicode(text: str) -> bool:
+    """Whether `text` has no unpaired surrogates, so it round-trips through a log."""
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def _spec_error(message: str) -> PrerequisiteError:
     """An error whose Hub-supplied task and argument names stay on one line."""
     return PrerequisiteError(escape_control_characters(message))
@@ -212,8 +223,9 @@ def _hf_spec_args(
     """Check `eval.yaml` arguments for a solver or scorer against its schema.
 
     Raises:
-        PrerequisiteError: An argument is not in the schema or its value
-            does not have the schema's type.
+        PrerequisiteError: An argument is not in the schema, its value
+            does not have the schema's type, or a string in it is not valid
+            Unicode (an unpaired surrogate from a YAML escape).
     """
     for arg, value in args.items():
         context = f"Task '{task_name}' {kind} '{name}' argument '{arg}'"
@@ -229,6 +241,11 @@ def _hf_spec_args(
             raise _spec_error(
                 f"{context} is not a valid value: {ex.errors()[0]['msg']}."
             ) from None
+        for text in value if isinstance(value, list) else [value]:
+            if isinstance(text, str) and not _valid_unicode(text):
+                raise _spec_error(
+                    f"{context} is not a valid value: it is not valid Unicode."
+                )
 
 
 _REQUIRED_GRADER = {"name": "grader", "required": True}
@@ -303,6 +320,10 @@ def _hf_create(
         raise _spec_error(
             f"Task '{task_name}' {kind} '{name}' cannot be created from eval.yaml: "
             f"'{qualified}' is registered by code other than Inspect."
+        )
+    if not isinstance(args, dict):
+        raise _spec_error(
+            f"Task '{task_name}' {kind} '{name}' field 'args' is not a mapping."
         )
     args = dict(args)
     if kind == "scorer" and _hf_grader_args(task_name, name, args):

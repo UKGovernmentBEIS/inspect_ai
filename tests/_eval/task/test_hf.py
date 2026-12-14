@@ -1085,3 +1085,50 @@ def test_hf_spec_errors_name_the_selected_task(monkeypatch, tmp_path):
     )
     with pytest.raises(PrerequisiteError, match="^Task 'hf/org/repo/b@v1' solver"):
         hf.task_create_from_hf("hf/org/repo/b@v1")
+
+
+@pytest.mark.parametrize(
+    "kind,entry,match",
+    [
+        (
+            "solver",
+            {"name": "prompt_template", "args": ["template", "x"]},
+            "Task 'hf/org/repo' solver 'prompt_template' field 'args' is not a mapping",
+        ),
+        (
+            "scorer",
+            {"name": "match", "args": None},
+            "Task 'hf/org/repo' scorer 'match' field 'args' is not a mapping",
+        ),
+    ],
+)
+def test_hf_task_refuses_args_that_are_not_a_mapping(
+    monkeypatch, tmp_path, kind, entry, match
+):
+    from inspect_ai._util.error import PrerequisiteError
+
+    solvers = [entry] if kind == "solver" else [{"name": "generate"}]
+    scorers = [entry] if kind == "scorer" else [{"name": "match"}]
+    with pytest.raises(PrerequisiteError, match=match):
+        _hf_tasks(monkeypatch, tmp_path, solvers, scorers)
+
+
+def test_hf_task_refuses_strings_that_are_not_valid_unicode(monkeypatch, tmp_path):
+    from inspect_ai._eval.task import hf
+    from inspect_ai._util.error import PrerequisiteError
+
+    # a YAML escape decodes to an unpaired surrogate
+    _hf_spec(monkeypatch, tmp_path, [{"name": "generate"}], [{"name": "match"}])
+    (tmp_path / "eval.yaml").write_text(
+        "tasks:\n"
+        "- field_spec: {input: question, target: answer}\n"
+        '  solvers: [{name: prompt_template, args: {template: "a\\ud800b"}}]\n'
+        "  scorers: [{name: match}]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        PrerequisiteError,
+        match="solver 'prompt_template' argument 'template' is not a valid value: "
+        "it is not valid Unicode",
+    ):
+        hf.task_create_from_hf("hf/org/repo")
