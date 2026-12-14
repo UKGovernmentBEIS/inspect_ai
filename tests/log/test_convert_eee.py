@@ -332,6 +332,9 @@ def test_eee_is_correct(
     [
         ([grouped(accuracy(), "n", all=False), accuracy()], "letter/accuracy"),
         ([grouped(accuracy(), "n", all=False), stderr()], None),
+        # a grouped uncertainty does not take rows
+        ([grouped(stderr(), "n"), accuracy()], "letter/accuracy"),
+        ([grouped(stderr(), "n")], None),
     ],
 )
 def test_eee_rows_go_under_a_result_for_all_samples(

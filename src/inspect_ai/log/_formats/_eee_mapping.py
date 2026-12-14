@@ -394,16 +394,18 @@ def _score_field(entry: EvalScore, metric: EvalMetric) -> str:
 
 
 def _covers_entry(metric: EvalMetric) -> bool:
-    """A metric over all of the entry's samples, other than an uncertainty.
+    """A metric over all of the entry's samples, other than an uncertainty (alone or wrapped).
 
     A `grouped()` metric covers them only in its aggregate (`all`), which it
     leaves out for `all=False`.
     """
+    if _metric_identity(metric).name in _UNCERTAINTY_METRICS:
+        return False
     if metric.group == "grouped":
         return metric.params.get("all", "samples") is not False and (
             metric.name == metric.params.get("all_label", "all")
         )
-    return metric.group is None and metric.name not in _UNCERTAINTY_METRICS
+    return metric.group is None
 
 
 def _uncertainty(metrics: dict[str, Any]) -> eee.Uncertainty | None:
