@@ -67,19 +67,20 @@ def create_app(
         if not any(t.store == store and t.role == role for t in matching):
             raise HTTPException(403, f"The token has no {role} access to this store.")
 
-    def check_key(key: str) -> None:
-        if not all(
+    def check_key(key: str | None) -> str:
+        if key is None or not all(
             _KEY_SEGMENT.fullmatch(segment) and segment not in (".", "..")
             for segment in key.split("/")
         ):
             raise HTTPException(400, "Bad key.")
+        return key
 
     @app.put("/v1/stores/{store}/records", status_code=201)
     async def create_record(
-        request: Request, store: str, key: str = Query()
+        request: Request, store: str, key: str | None = Query(None)
     ) -> Response:
         authorize(request, store, "append")
-        check_key(key)
+        key = check_key(key)
         length = request.headers.get("content-length")
         if length is not None and length.isdigit() and int(length) > max_record_bytes:
             raise HTTPException(413, f"Records are at most {max_record_bytes} bytes.")
@@ -99,6 +100,8 @@ def create_app(
             created = await anyio.to_thread.run_sync(
                 backend.create, store, key, temp_path
             )
+        except ValueError as ex:
+            raise HTTPException(400, str(ex)) from ex
         finally:
             temp_path.unlink(missing_ok=True)
         if not created:
@@ -106,10 +109,11 @@ def create_app(
         return Response(status_code=201)
 
     @app.get("/v1/stores/{store}/records")
-    def read_record(request: Request, store: str, key: str = Query()) -> Response:
+    def read_record(
+        request: Request, store: str, key: str | None = Query(None)
+    ) -> Response:
         authorize(request, store, "read")
-        check_key(key)
-        body = backend.read(store, key)
+        body = backend.read(store, check_key(key))
         if body is None:
             raise HTTPException(404, "No record at the key.")
         return Response(body, media_type="application/octet-stream")

@@ -794,6 +794,8 @@ HTTP store:
   (often 255 bytes, about 29 CJK characters of sample id) fails the write
   and stops the eval. On a case-insensitive filesystem, two sample ids that
   differ only in case map to one file, and the second write gets `409`.
+  On Windows, a sample id that is a reserved device name (`con`, `nul`,
+  ...) cannot be stored.
 - `ROOT/tmp` and `ROOT/stores` must be on one filesystem with hard links.
   On Windows the server does not fsync folders.
 - One maximum record size; no quotas. A full disk fails writes and stops

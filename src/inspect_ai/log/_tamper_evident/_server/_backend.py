@@ -1,6 +1,7 @@
 """Where the server keeps records: the ``Backend`` interface and the folder backend."""
 
 import abc
+import errno
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,10 @@ class Backend(abc.ABC):
         """Create the record from the file at ``temp_path``, durably. False: the key exists.
 
         The app removes ``temp_path`` afterwards.
+
+        Raises:
+           ValueError: The backend can never store this key (the app answers
+              ``400``, which the client does not retry).
         """
 
     @abc.abstractmethod
@@ -70,6 +75,12 @@ class FolderBackend(Backend):
         except (FileExistsError, NotADirectoryError):
             # the key, or a folder or record on its path, exists
             return False
+        except OSError as ex:
+            if ex.errno == errno.ENAMETOOLONG:
+                raise ValueError(
+                    "A key segment is longer than the server's filesystem allows."
+                ) from ex
+            raise
         folder = path.parent
         while True:
             _fsync_dir(folder)

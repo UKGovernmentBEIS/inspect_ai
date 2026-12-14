@@ -97,6 +97,20 @@ def test_bad_key_refused(endpoint: str, root: Path, key: str) -> None:
     assert list((root / "stores" / STORE).iterdir()) == []
 
 
+def test_key_too_long_for_filesystem_refused(endpoint: str, root: Path) -> None:
+    """A deterministic failure is a 400 with its cause, so the client does not retry it."""
+    with pytest.raises(TamperEvidentStoreError, match="HTTP 400.*longer than"):
+        HttpStore(f"{endpoint}/{STORE}", APPEND_TOKEN).write(f"e/{'x' * 300}", b"{}")
+    assert list((root / "tmp").iterdir()) == []
+
+
+def test_missing_key_without_token_is_401(endpoint: str) -> None:
+    assert httpx.put(_records(endpoint)).status_code == 401
+    assert httpx.get(_records(endpoint)).status_code == 401
+    r = httpx.put(_records(endpoint), headers=_auth(APPEND_TOKEN))
+    assert r.status_code == 400
+
+
 def test_oversize_body_refused(tmp_path: Path) -> None:
     root = tmp_path / "root"
     with http_tamper_evident_server(root, max_record_bytes=10) as endpoint:
