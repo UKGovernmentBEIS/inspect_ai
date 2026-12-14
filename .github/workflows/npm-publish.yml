@@ -271,24 +271,34 @@ jobs:
                 );
               }
             }
+            const { name, version } = manifest;
+            if (name !== "@meridianlabs/log-viewer") {
+              refuse(`Unexpected package name ${JSON.stringify(name)}`);
+            }
+            // npm publishes the version as it normalizes it, so only the
+            // canonical forms the build writes are accepted.
+            const number = "(0|[1-9][0-9]*)";
+            const release = `${number}\\.${number}\\.${number}`;
+            if (process.env.PRERELEASE === "true") {
+              if (typeof version !== "string" || !new RegExp(`^${release}-beta\\.${number}$`).test(version)) {
+                refuse(`Prerelease version ${JSON.stringify(version)} is not X.Y.Z-beta.N`);
+              }
+            } else if (typeof version !== "string" || !new RegExp(`^${release}$`).test(version)) {
+              refuse(`Package version ${JSON.stringify(version)} is not X.Y.Z`);
+            } else if (version !== process.env.TAG) {
+              refuse(
+                `Package version ${JSON.stringify(version)} does not match release tag ${JSON.stringify(process.env.TAG)}`,
+              );
+            }
           });
           fs.createReadStream(tarball).on("error", cannotExtract).pipe(unpack);
           JS
           ) || fail "$ERROR"
           PACKAGE="$EXTRACTED/package"
-          NAME=$(jq -r .name "$PACKAGE/package.json")
-          VERSION=$(jq -r .version "$PACKAGE/package.json")
-          [ "$NAME" = "@meridianlabs/log-viewer" ] || fail "Unexpected package name '$NAME'"
-          if [ "$PRERELEASE" = "true" ]; then
-            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] ||
-              fail "Prerelease version '$VERSION' is not X.Y.Z-beta.N"
-          else
-            [ "$VERSION" = "$TAG" ] || fail "Package version '$VERSION' does not match release tag '$TAG'"
-          fi
           {
             echo "directory=$PACKAGE"
-            echo "name=$NAME"
-            echo "version=$VERSION"
+            echo "name=$(jq -r .name "$PACKAGE/package.json")"
+            echo "version=$(jq -r .version "$PACKAGE/package.json")"
           } >> "$GITHUB_OUTPUT"
 
       # npm never accepts a version twice, so a retried release skips the

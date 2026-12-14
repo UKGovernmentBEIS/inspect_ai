@@ -176,8 +176,10 @@ reads them when it repacks. The manifest may use only the top-level keys of
 the viewer's own manifest, and its `main`, `types` and `files` entries must be
 plain relative paths (no globs, no `!`, no `..`), since npm reads those paths
 when it repacks. A release that adds a key or a file name widens these
-lists in a reviewed PR. The check also refuses a missing manifest or a wrong
-name or version. Refusing `publishConfig` and `tag` keeps the registry and the
+lists in a reviewed PR. The check also refuses a missing manifest, a wrong
+name, and a version that is not exactly the release tag (or, for a prerelease,
+`X.Y.Z-beta.N`) in canonical form, since npm publishes the version as it
+normalizes it. Refusing `publishConfig` and `tag` keeps the registry and the
 dist-tag out of the package's hands. The check guards what the registry
 receives (the files and the manifest), not how an installer's filesystem
 resolves their names. The publish step passes
@@ -408,7 +410,10 @@ Re-running the Release workflow is safe at any point.
 - **Release created, then a later job failed or was cancelled** (build,
   either publish, or docs). In order of preference:
   1. *Re-run failed jobs.* This keeps the original run's tag, and when only a
-     publish job failed, it re-publishes the build job's original artifact.
+     publish job failed, it publishes from the build job's original artifact.
+     The npm publish job extracts and checks that artifact again and, if the
+     version is not yet on npm, has npm repack and upload the checked
+     directory.
   2. *Re-run all jobs*, or re-run a run that failed inside Release Please
      after it created the release. This is supported only when the release
      was created on that run's own commit, which is the normal case: the run

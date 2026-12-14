@@ -191,11 +191,14 @@ def run_publish_step(
     return StepRun(result.returncode, result.stdout, outputs)
 
 
-def tar_member(name: str, data: bytes = b"{}", mode: int = 0o644) -> bytes:
+def tar_member(
+    name: str, data: bytes = b"{}", mode: int = 0o644, mtime: int = 0
+) -> bytes:
     """One ustar regular-file member: header and padded data."""
     info = tarfile.TarInfo(name)
     info.size = len(data)
     info.mode = mode
+    info.mtime = mtime
     padding = b"\0" * (-len(data) % tarfile.BLOCKSIZE)
     return info.tobuf(format=tarfile.USTAR_FORMAT) + data + padding
 
@@ -265,6 +268,16 @@ _no_package_check = not _npm_tar_loads()
 _needs = "needs a POSIX shell, jq, node, and an npm whose tar module loads"
 
 
+def _npm_tar_limits_depth() -> bool:
+    """Whether npm's tar module refuses paths deeper than 1024 (node-tar 6.2.1+)."""
+    npm = shutil.which("npm")
+    if _no_package_check or not npm:
+        return False
+    tar_manifest = pathlib.Path(npm).resolve().parents[1] / "node_modules" / "tar"
+    version = json.loads((tar_manifest / "package.json").read_text())["version"]
+    return tuple(int(part) for part in version.split(".")[:3]) >= (6, 2, 1)
+
+
 @pytest.mark.skipif(_no_package_check, reason=_needs)
 def test_package_check_hands_npm_an_absolute_package_directory(
     tmp_path: pathlib.Path,
@@ -286,6 +299,12 @@ def test_package_check_hands_npm_an_absolute_package_directory(
         ("0.3.285", "main", "", False),
         ("0.3.285", "main", "true", False),
         ("0.3.286-beta.1761500000", "main", "true", True),
+        # npm publishes the version it normalizes, so only canonical forms pass.
+        ("0.3.285\n", "0.3.285", "", False),
+        ("v0.3.285", "v0.3.285", "", False),
+        ("0.3.285+build", "0.3.285+build", "", False),
+        ("00.3.286-beta.1761500000", "main", "true", False),
+        ("0.3.286-beta.01761500000", "main", "true", False),
     ],
 )
 def test_package_check_publishes_only_the_release_version(
@@ -301,7 +320,12 @@ def test_package_check_publishes_only_the_release_version(
     [
         ("@meridianlabs/log-viewer", 0, "Expected one package tarball, found 0"),
         ("@meridianlabs/log-viewer", 2, "Expected one package tarball, found 2"),
-        ("@meridianlabs/other", 1, "Unexpected package name '@meridianlabs/other'"),
+        ("@meridianlabs/other", 1, 'Unexpected package name "@meridianlabs/other"'),
+        (
+            "@meridianlabs/log-viewer\n",
+            1,
+            'Unexpected package name "@meridianlabs/log-viewer\\n"',
+        ),
     ],
 )
 def test_package_check_rejects_anything_but_one_log_viewer_tarball(
@@ -400,7 +424,9 @@ def test_package_check_refuses_an_unreadable_tarball(tmp_path: pathlib.Path) -> 
     assert check.outputs == {}
 
 
-@pytest.mark.skipif(_no_package_check, reason=_needs)
+@pytest.mark.skipif(
+    not _npm_tar_limits_depth(), reason="needs npm's tar module at 6.2.1 or later"
+)
 def test_package_check_refuses_a_path_too_deep_to_extract(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -510,14 +536,20 @@ def test_package_check_accepts_the_published_viewer_package(
     tmp_path: pathlib.Path,
 ) -> None:
     # The manifest and file paths of @meridianlabs/log-viewer 0.3.297 on npm.
+    # Its 741 members are all ustar regular files with the same mode and
+    # mtime, with no directory records or PAX headers; this rebuilds them
+    # with those header fields and placeholder contents.
     published = json.loads(_PUBLISHED.read_text())
-    check = run_package_check(
-        tmp_path,
-        "0.3.297",
-        "0.3.297",
-        manifest=published["manifest"],
-        members=tuple(published["paths"]),
+    header = published["member_header"]
+    archive = b"".join(
+        tar_member(name, data, header["mode"], header["mtime"])
+        for name, data in [
+            ("package/package.json", json.dumps(published["manifest"]).encode()),
+            *((path, b"{}") for path in published["paths"]),
+        ]
     )
+    archive += b"\0" * (2 * tarfile.BLOCKSIZE)
+    check = run_package_check(tmp_path, "0.3.297", "0.3.297", archive=archive)
     assert check.returncode == 0, check.stdout
 
 
