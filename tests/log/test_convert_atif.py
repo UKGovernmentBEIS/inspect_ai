@@ -1,0 +1,709 @@
+import base64
+import hashlib
+import json
+import logging
+import math
+import pathlib
+from typing import Any, Literal
+
+import pytest
+from click.testing import CliRunner
+
+from inspect_ai import Task, eval
+from inspect_ai._cli.log import convert_command
+from inspect_ai._util.content import ContentImage, ContentReasoning, ContentText
+from inspect_ai._util.error import EvalError
+from inspect_ai.agent import as_tool, handoff, react
+from inspect_ai.dataset import Sample
+from inspect_ai.event import (
+    CompactionEvent,
+    Event,
+    ModelEvent,
+    SpanBeginEvent,
+    SpanEndEvent,
+    ToolEvent,
+)
+from inspect_ai.log import (
+    EvalLog,
+    convert_eval_logs,
+    write_atif,
+    write_eval_log,
+)
+from inspect_ai.log._formats import _atif_types as atif
+from inspect_ai.log._log import (
+    EvalConfig,
+    EvalDataset,
+    EvalSample,
+    EvalSampleLimit,
+    EvalSpec,
+    EvalStatus,
+)
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageSystem,
+    ChatMessageTool,
+    ChatMessageUser,
+    GenerateConfig,
+    ModelOutput,
+    ModelUsage,
+    get_model,
+)
+from inspect_ai.model._openrouter_reasoning import (
+    OPENROUTER_REASONING_DETAILS_SIGNATURE,
+)
+from inspect_ai.scorer import Score, includes
+from inspect_ai.tool import ToolCall, ToolInfo, ToolParams, tool
+
+SYSTEM = ChatMessageSystem(content="You are helpful.")
+USER = ChatMessageUser(content="What is 1+2?")
+
+
+def assistant(
+    content: str | list[Any] = "", calls: list[tuple[str, str]] | None = None
+) -> ChatMessageAssistant:
+    return ChatMessageAssistant(
+        content=content,
+        tool_calls=[
+            ToolCall(id=id, function=function, arguments={"x": 1})
+            for id, function in calls or []
+        ]
+        or None,
+        model="m",
+    )
+
+
+def model_event(
+    input: list[ChatMessage],
+    output: ChatMessageAssistant,
+    span: str | None = None,
+    **kwargs: Any,
+) -> ModelEvent:
+    return ModelEvent(
+        model="mockllm/model",
+        input=input,
+        tools=kwargs.pop("tools", []),
+        tool_choice="auto",
+        config=kwargs.pop("config", GenerateConfig()),
+        output=ModelOutput.from_message(output),
+        span_id=span,
+        **kwargs,
+    )
+
+
+def tool_event(
+    id: str, result: Any = "ok", span: str | None = None, **kwargs: Any
+) -> ToolEvent:
+    return ToolEvent(
+        id=id,
+        function=kwargs.pop("function", "f"),
+        arguments={},
+        result=result,
+        span_id=span,
+        **kwargs,
+    )
+
+
+def span(
+    id: str, name: str, type: str, events: list[Event], parent: str | None = None
+) -> list[Event]:
+    return [
+        SpanBeginEvent(id=id, name=name, type=type, parent_id=parent, span_id=id),
+        *events,
+        SpanEndEvent(id=id, span_id=id),
+    ]
+
+
+def write_log(
+    path: pathlib.Path,
+    samples: list[EvalSample],
+    status: EvalStatus = "success",
+    solver: str | None = None,
+) -> str:
+    log = EvalLog(
+        eval=EvalSpec(
+            created="2026-01-01T00:00:00+00:00",
+            task="task",
+            dataset=EvalDataset(),
+            model="mockllm/model",
+            config=EvalConfig(),
+            solver=solver,
+        ),
+        status=status,
+        samples=samples,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_eval_log(log, str(path))
+    return str(path)
+
+
+def sample(
+    events: list[Event],
+    uuid: str | None = "sampleuuid",
+    messages: list[ChatMessage] | None = None,
+    **kwargs: Any,
+) -> EvalSample:
+    return EvalSample(
+        id=kwargs.pop("id", 1),
+        epoch=kwargs.pop("epoch", 1),
+        input="What is 1+2?",
+        target="3",
+        uuid=uuid,
+        events=events,
+        messages=messages or [],
+        **kwargs,
+    )
+
+
+def convert(
+    tmp_path: pathlib.Path, events: list[Event], **kwargs: Any
+) -> dict[str, Any]:
+    log = write_log(tmp_path / "logs" / "log.eval", [sample(events, **kwargs)])
+    [path] = [p for p in write_atif(log, str(tmp_path / "out")) if p.endswith(".json")]
+    return read_trajectory(path)
+
+
+def read_trajectory(path: str) -> dict[str, Any]:
+    def strict(value: str) -> Any:
+        raise ValueError(f"non-strict JSON constant {value}")
+
+    data = json.loads(pathlib.Path(path).read_text(), parse_constant=strict)
+    atif.Trajectory.model_validate(data)
+    return data
+
+
+def results(step: dict[str, Any]) -> list[dict[str, Any]]:
+    return step.get("observation", {}).get("results", [])
+
+
+def test_atif_basic_trajectory(tmp_path: pathlib.Path) -> None:
+    add = ToolInfo(name="f", description="first", parameters=ToolParams())
+    add2 = ToolInfo(name="f", description="second", parameters=ToolParams())
+    first = model_event(
+        [SYSTEM, USER],
+        assistant("calling", [("c1", "f"), ("c2", "f")]),
+        tools=[add],
+        config=GenerateConfig(reasoning_effort="high"),
+    )
+    events: list[Event] = [
+        first,
+        tool_event("c1", "one"),
+        tool_event("c2", "two"),
+        model_event([SYSTEM, USER], assistant("done"), tools=[add2]),
+    ]
+    first.output.usage = ModelUsage(
+        input_tokens=10,
+        output_tokens=5,
+        total_tokens=20,
+        input_tokens_cache_read=3,
+        input_tokens_cache_write=2,
+        total_cost=0.5,
+    )
+    trajectory = convert(
+        tmp_path,
+        events,
+        scores={"s": Score(value=1), "nan": Score(value=math.nan)},
+        error=EvalError(message="boom", traceback="", traceback_ansi=""),
+        limit=EvalSampleLimit(type="message", limit=10),
+    )
+
+    assert trajectory["schema_version"] == "ATIF-v1.8"
+    assert trajectory["session_id"] == trajectory["trajectory_id"] == "sampleuuid"
+    assert trajectory["agent"]["name"] == "inspect_ai"
+    assert trajectory["agent"]["model_name"] == "mockllm/model"
+    # the last definition of a name wins
+    assert trajectory["agent"]["tool_definitions"] == [
+        {
+            "type": "function",
+            "function": {
+                "name": "f",
+                "description": "second",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                    "additionalProperties": False,
+                },
+            },
+        }
+    ]
+    steps = trajectory["steps"]
+    # system and user messages give a step the first time only
+    assert [s["source"] for s in steps] == ["system", "user", "agent", "agent"]
+    agent = steps[2]
+    assert agent["message"] == "calling"
+    assert agent["model_name"] == "mockllm/model"
+    assert agent["reasoning_effort"] == "high"
+    assert [c["tool_call_id"] for c in agent["tool_calls"]] == ["c1", "c2"]
+    assert agent["metrics"] == {
+        "prompt_tokens": 15,
+        "completion_tokens": 5,
+        "cached_tokens": 3,
+        "cost_usd": 0.5,
+    }
+    # parallel calls: each result joins its own call
+    assert [(r["source_call_id"], r["content"]) for r in results(agent)] == [
+        ("c1", "one"),
+        ("c2", "two"),
+    ]
+    assert trajectory["extra"] == {
+        "sample_id": 1,
+        "epoch": 1,
+        "eval_id": trajectory["extra"]["eval_id"],
+        "scores": {"s": 1, "nan": None},
+        "error": "boom",
+        "limit": {"type": "message", "limit": 10.0},
+    }
+
+
+def test_atif_ambiguous_call_id_gives_no_result(tmp_path: pathlib.Path) -> None:
+    events: list[Event] = [
+        model_event([SYSTEM, USER], assistant("", [("c1", "f"), ("c1", "g")])),
+        tool_event("c1", "which?"),
+    ]
+    trajectory = convert(tmp_path, events)
+    assert results(trajectory["steps"][2]) == []
+
+
+def test_atif_result_joins_latest_proposing_step(tmp_path: pathlib.Path) -> None:
+    a1 = assistant("", [("c1", "f")])
+    a2 = assistant("", [("c1", "f")])
+    events: list[Event] = [
+        model_event([SYSTEM, USER], a1),
+        tool_event("c1", "first"),
+        model_event([SYSTEM, USER, a1], a2),
+        tool_event("c1", "second"),
+    ]
+    steps = convert(tmp_path, events)["steps"]
+    assert [r["content"] for r in results(steps[2])] == ["first"]
+    assert [r["content"] for r in results(steps[3])] == ["second"]
+
+
+def test_atif_agent_tool_call_ids_and_bridged_results(tmp_path: pathlib.Path) -> None:
+    # the model reused one id; the bridge gave the agent new ids, and the
+    # agent's own tools have no ToolEvent: their results are in the next input
+    output = assistant("", [("dup", "f"), ("dup", "g")])
+    later = assistant("next")
+    events: list[Event] = [
+        model_event([SYSTEM, USER], output, agent_tool_call_ids=["a1", "a2"]),
+        tool_event("a2", "host tool"),
+        model_event(
+            [
+                SYSTEM,
+                USER,
+                output,
+                ChatMessageTool(content="own tool", tool_call_id="a1"),
+                ChatMessageTool(content="host tool", tool_call_id="a2"),
+            ],
+            later,
+        ),
+        model_event([SYSTEM, USER], assistant("", [("b1", "f")])),
+    ]
+    steps = convert(tmp_path, events)["steps"]
+    assert [c["tool_call_id"] for c in steps[2]["tool_calls"]] == ["a1", "a2"]
+    assert [(r["source_call_id"], r["content"]) for r in results(steps[2])] == [
+        ("a2", "host tool"),
+        ("a1", "own tool"),
+    ]
+    # no later call has b1's result
+    assert results(steps[4]) == []
+
+
+def test_atif_utility_calls(tmp_path: pathlib.Path) -> None:
+    events: list[Event] = [
+        model_event([SYSTEM, USER], assistant("turn", [("c1", "f")])),
+        tool_event("c1"),
+        model_event([SYSTEM, USER], assistant("bridged summary"), utility=True),
+        model_event(
+            [SYSTEM, USER], assistant("bridged tool", [("c2", "f")]), utility=True
+        ),
+        model_event(
+            [ChatMessageSystem(content="Summarize."), USER],
+            assistant("helper call"),
+            origin="helper",
+        ),
+    ]
+    steps = convert(tmp_path, events)["steps"]
+    assert [s["message"] for s in steps if s["source"] == "agent"] == [
+        "turn",
+        "bridged tool",
+    ]
+
+
+def test_atif_scorer_calls_give_no_steps(tmp_path: pathlib.Path) -> None:
+    events: list[Event] = [
+        *span(
+            "solvers",
+            "solvers",
+            "solvers",
+            [model_event([SYSTEM, USER], assistant("answer"), span="solvers")],
+        ),
+        *span(
+            "scorers",
+            "scorers",
+            "scorers",
+            [
+                model_event(
+                    [ChatMessageUser(content="grade it")],
+                    assistant("GRADE: C"),
+                    span="scorers",
+                    origin="scorer",
+                )
+            ],
+        ),
+    ]
+    steps = convert(tmp_path, events)["steps"]
+    assert [s["message"] for s in steps] == [
+        "You are helpful.",
+        "What is 1+2?",
+        "answer",
+    ]
+
+
+def test_atif_as_tool_and_handoff_subagents(tmp_path: pathlib.Path) -> None:
+    @tool
+    def add() -> Any:
+        async def execute(x: int, y: int) -> int:
+            """Add.
+
+            Args:
+                x: x
+                y: y
+            """
+            return x + y
+
+        return execute
+
+    def run(solver: Any, outputs: list[ModelOutput]) -> str:
+        log = eval(
+            Task(
+                dataset=[Sample(input="1+2?", target="3")],
+                solver=solver,
+                scorer=includes(),
+            ),
+            model=get_model("mockllm/model", custom_outputs=outputs),
+            log_dir=str(tmp_path / "logs"),
+            display="none",
+        )[0]
+        [path] = write_atif(log.location, str(tmp_path / "out"))
+        return path
+
+    helper = react(name="helper", description="Helper", tools=[add()])
+    call = ModelOutput.for_tool_call
+    as_tool_path = run(
+        react(tools=[as_tool(helper)]),
+        [
+            call("mockllm/model", "helper", {"input": "add"}),
+            call("mockllm/model", "add", {"x": 1, "y": 2}),
+            call("mockllm/model", "submit", {"answer": "3"}),
+            call("mockllm/model", "submit", {"answer": "3"}),
+        ],
+    )
+    handoff_path = run(
+        react(tools=[handoff(helper)]),
+        [
+            call("mockllm/model", "transfer_to_helper", {}),
+            call("mockllm/model", "submit", {"answer": "3"}),
+            call("mockllm/model", "submit", {"answer": "3"}),
+        ],
+    )
+    for path, function, content in [
+        (as_tool_path, "helper", "3"),
+        (handoff_path, "transfer_to_helper", "Successfully transferred to helper."),
+    ]:
+        trajectory = read_trajectory(path)
+        assert trajectory["agent"]["name"] == "react"
+        [subagent] = trajectory["subagent_trajectories"]
+        assert subagent["agent"]["name"] == "helper"
+        step = next(
+            s
+            for s in trajectory["steps"]
+            if any(c["function_name"] == function for c in s.get("tool_calls", []))
+        )
+        [result] = results(step)
+        assert content in result["content"]
+        assert result["subagent_trajectory_ref"] == [
+            {"trajectory_id": subagent["trajectory_id"]}
+        ]
+
+
+def test_atif_agent_span_no_tool_started(tmp_path: pathlib.Path) -> None:
+    inner_user = ChatMessageUser(content="inner task")
+    events: list[Event] = [
+        model_event([SYSTEM, USER], assistant("outer")),
+        *span(
+            "inner",
+            "inner",
+            "agent",
+            [
+                model_event([SYSTEM, inner_user], assistant("inner one"), span="inner"),
+                model_event([SYSTEM, inner_user], assistant("inner two"), span="inner"),
+            ],
+        ),
+    ]
+    trajectory = convert(tmp_path, events)
+    [subagent] = trajectory["subagent_trajectories"]
+    assert subagent["trajectory_id"] == "inner"
+    assert subagent["agent"]["name"] == "inner"
+    dispatch = trajectory["steps"][-1]
+    assert dispatch["source"] == "agent"
+    assert dispatch["llm_call_count"] == 0
+    assert results(dispatch) == [
+        {"subagent_trajectory_ref": [{"trajectory_id": "inner"}]}
+    ]
+
+
+def test_atif_old_nested_tool_event(tmp_path: pathlib.Path) -> None:
+    nested = [
+        model_event([SYSTEM, ChatMessageUser(content="sub")], assistant("sub answer"))
+    ]
+    events: list[Event] = [
+        model_event([SYSTEM, USER], assistant("", [("c1", "transfer")])),
+        tool_event(
+            "c1", "agent result", agent="helper", events=nested, function="transfer"
+        ),
+    ]
+    trajectory = convert(tmp_path, events)
+    [subagent] = trajectory["subagent_trajectories"]
+    [result] = results(trajectory["steps"][2])
+    assert result["source_call_id"] == "c1"
+    assert result["content"] == "agent result"
+    assert result["subagent_trajectory_ref"] == [
+        {"trajectory_id": subagent["trajectory_id"]}
+    ]
+
+
+@pytest.mark.parametrize(
+    "compaction_type,later,expected",
+    [
+        ("summary", True, {"type": "compaction", "boundary": "replace"}),
+        ("trim", True, {"type": "pruning", "boundary": "truncate"}),
+        ("edit", True, {"type": "pruning"}),
+        ("summary", False, {"type": "compaction"}),
+    ],
+)
+def test_atif_compaction(
+    tmp_path: pathlib.Path,
+    compaction_type: Literal["summary", "edit", "trim"],
+    later: bool,
+    expected: dict[str, str],
+) -> None:
+    summary = ChatMessageUser(content="Summary of earlier work.")
+    events: list[Event] = [
+        model_event([SYSTEM, USER], assistant("first")),
+        model_event(
+            [SYSTEM, USER, ChatMessageUser(content="summarize")],
+            assistant("Summary of earlier work."),
+            origin="compaction",
+        ),
+        CompactionEvent(type=compaction_type),
+    ]
+    if later:
+        events.append(model_event([SYSTEM, summary], assistant("second")))
+    steps = convert(tmp_path, events)["steps"]
+    compaction = next(s for s in steps if s["source"] == "system" and "extra" in s)
+    assert compaction["message"] == f"Context {compaction_type} compaction"
+    assert compaction["extra"] == {"context_management": expected}
+    if expected.get("boundary") == "replace":
+        assert results(compaction) == [
+            {"content": "You are helpful.", "extra": {"role": "system"}},
+            {"content": "Summary of earlier work.", "extra": {"role": "user"}},
+        ]
+        # those messages give no other step
+        assert "Summary of earlier work." not in [
+            s["message"] for s in steps if s["source"] == "user"
+        ]
+    else:
+        assert "observation" not in compaction
+    assert [s["message"] for s in steps if s["source"] == "agent"] == (
+        ["first", "second"] if later else ["first"]
+    )
+
+
+def test_atif_failed_compaction_gives_no_step(tmp_path: pathlib.Path) -> None:
+    events: list[Event] = [
+        model_event([SYSTEM, USER], assistant("first")),
+        CompactionEvent(type="summary", metadata={"error": "failed"}),
+    ]
+    steps = convert(tmp_path, events)["steps"]
+    assert [s["source"] for s in steps] == ["system", "user", "agent"]
+
+
+@pytest.mark.parametrize(
+    "blocks,expected",
+    [
+        ([ContentReasoning(reasoning="plain")], "plain"),
+        (
+            [
+                ContentReasoning(
+                    reasoning="signature", summary="readable", redacted=True
+                )
+            ],
+            "readable",
+        ),
+        ([ContentReasoning(reasoning="encrypted", redacted=True)], None),
+        (
+            [
+                ContentReasoning(reasoning="a"),
+                ContentReasoning(reasoning="", summary="b"),
+            ],
+            "a\n\nb",
+        ),
+        (
+            [
+                ContentReasoning(
+                    reasoning='[{"type": "x"}]',
+                    signature=f'{OPENROUTER_REASONING_DETAILS_SIGNATURE}[{{"type": "x"}}]',
+                )
+            ],
+            None,
+        ),
+    ],
+)
+def test_atif_reasoning(
+    tmp_path: pathlib.Path, blocks: list[ContentReasoning], expected: str | None
+) -> None:
+    output = assistant([*blocks, ContentText(text="answer")])
+    steps = convert(tmp_path, [model_event([SYSTEM, USER], output)])["steps"]
+    assert steps[2]["message"] == "answer"
+    assert steps[2].get("reasoning_content") == expected
+
+
+PNG_BYTES = b"\x89PNG fake image"
+PNG = base64.b64encode(PNG_BYTES).decode()
+
+
+def test_atif_images(tmp_path: pathlib.Path) -> None:
+    user = ChatMessageUser(
+        content=[
+            ContentText(text="look"),
+            ContentImage(image=f"data:image/png;base64,{PNG}"),
+            ContentImage(image="https://example.com/cat.JPG?x=1"),
+            ContentImage(image="/local/path.png"),
+            ContentImage(image="data:image/bmp;base64,AAAA"),
+        ]
+    )
+    events: list[Event] = [model_event([SYSTEM, user], assistant("seen"))]
+    log = write_log(
+        tmp_path / "logs" / "log.eval",
+        [sample(events, uuid="u1"), sample(events, uuid="u2", id=2)],
+    )
+    written = write_atif(log, str(tmp_path / "out"))
+    image_name = f"images/{hashlib.sha256(PNG_BYTES).hexdigest()}.png"
+    # the image is written once for both samples
+    assert [p for p in written if "images/" in p] == [
+        str(tmp_path / "out" / "log" / image_name)
+    ]
+    trajectory = read_trajectory(str(tmp_path / "out" / "log" / "u1.json"))
+    assert trajectory["steps"][1]["message"] == [
+        {"type": "text", "text": "look"},
+        {"type": "image", "source": {"media_type": "image/png", "path": image_name}},
+        {
+            "type": "image",
+            "source": {
+                "media_type": "image/jpeg",
+                "path": "https://example.com/cat.JPG?x=1",
+            },
+        },
+    ]
+
+
+def test_atif_messages_fallback(tmp_path: pathlib.Path) -> None:
+    messages: list[ChatMessage] = [
+        SYSTEM,
+        USER,
+        assistant("", [("c1", "f")]),
+        ChatMessageTool(content="3", tool_call_id="c1"),
+        assistant("3"),
+    ]
+    trajectory = convert(tmp_path, [], messages=messages)
+    assert "no events" in trajectory["notes"]
+    steps = trajectory["steps"]
+    assert [s["source"] for s in steps] == ["system", "user", "agent", "agent"]
+    assert results(steps[2]) == [{"source_call_id": "c1", "content": "3"}]
+
+
+def test_atif_sample_with_no_step(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    log = write_log(tmp_path / "logs" / "log.eval", [sample([])])
+    with caplog.at_level(logging.WARNING):
+        assert write_atif(log, str(tmp_path / "out")) == []
+    assert "no ATIF step" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "uuid,match",
+    [
+        (None, "no uuid"),
+        ("has/slash", "cannot be used"),
+        ("2026-01-01T00-00-00_task_x", "cannot be used"),
+    ],
+)
+def test_atif_unusable_uuid_raises(
+    tmp_path: pathlib.Path, uuid: str | None, match: str
+) -> None:
+    log = write_log(
+        tmp_path / "logs" / "log.json",
+        [sample([model_event([SYSTEM, USER], assistant("a"))], uuid=uuid)],
+    )
+    with pytest.raises(ValueError, match=match):
+        write_atif(log, str(tmp_path / "out"))
+
+
+@pytest.mark.parametrize("status", ["success", "error", "cancelled"])
+def test_atif_converts_status(tmp_path: pathlib.Path, status: EvalStatus) -> None:
+    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
+    log = write_log(tmp_path / "logs" / "log.eval", [sample(events)], status=status)
+    assert len(write_atif(log, str(tmp_path / "out"))) == 1
+
+
+def test_atif_refuses_started_log(tmp_path: pathlib.Path) -> None:
+    log = write_log(tmp_path / "logs" / "log.json", [], status="started")
+    with pytest.raises(ValueError, match="status 'started'"):
+        write_atif(log, str(tmp_path / "out"))
+
+
+def test_atif_directory_conversion(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
+    write_log(tmp_path / "logs" / "a.eval", [sample(events)])
+    write_log(tmp_path / "logs" / "nested" / "b.eval", [sample(events)])
+    started = write_log(tmp_path / "logs" / "c.eval", [], status="started")
+    with caplog.at_level(logging.WARNING):
+        convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
+    assert started in caplog.text
+    assert sorted(
+        p.relative_to(tmp_path / "out").as_posix()
+        for p in (tmp_path / "out").rglob("*.json")
+    ) == ["a/sampleuuid.json", "nested/b/sampleuuid.json"]
+
+
+def test_atif_overwrite(tmp_path: pathlib.Path) -> None:
+    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
+    log = write_log(tmp_path / "logs" / "log.eval", [sample(events)])
+    out = str(tmp_path / "out")
+    first = write_atif(log, out)
+    with pytest.raises(FileExistsError):
+        write_atif(log, out)
+    assert write_atif(log, out, overwrite=True) == first
+
+
+def test_atif_agent_name(tmp_path: pathlib.Path) -> None:
+    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
+    log = write_log(
+        tmp_path / "logs" / "log.eval", [sample(events)], solver="pkg/my_agent"
+    )
+    [path] = write_atif(log, str(tmp_path / "out"))
+    assert read_trajectory(path)["agent"]["name"] == "my_agent"
+
+
+def test_atif_cli(tmp_path: pathlib.Path) -> None:
+    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
+    log = write_log(tmp_path / "logs" / "log.eval", [sample(events)])
+    result = CliRunner().invoke(
+        convert_command, [log, "--to", "atif", "--output-dir", str(tmp_path / "out")]
+    )
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "out" / "log" / "sampleuuid.json").exists()
