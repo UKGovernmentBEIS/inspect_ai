@@ -553,6 +553,21 @@ def test_hf_task_valid_spec_runs_its_solvers_and_scorers(monkeypatch, tmp_path):
             "Task 'hf/org/repo' solver 'prompt_template' argument 'extra' is not supported",
         ),
         (
+            "scorer",
+            {
+                "name": "model_graded_fact",
+                "args": {
+                    "model": {
+                        "model": "openai/gpt-4o",
+                        "config": {},
+                        "base_url": "http://localhost",
+                        "model_args": {},
+                    }
+                },
+            },
+            "scorer 'model_graded_fact' argument 'model' is not a valid value",
+        ),
+        (
             "solver",
             {"name": "prompt_template"},
             "Task 'hf/org/repo' solver 'prompt_template' argument 'template' is required",
@@ -945,13 +960,29 @@ def test_hf_scorer_rescoring_keeps_the_required_grader_role():
     assert rescored.samples[0].scores["model_graded_qa"].value == "C"
 
 
-def test_hf_scorer_rebuild_refuses_another_model_role():
+@pytest.mark.parametrize(
+    "model_role",
+    [
+        None,
+        {"name": "grader", "required": False},
+        {"name": "grader", "required": 1},
+        {"name": "critic", "required": True},
+        {"name": "grader", "required": True, "default": "openai/gpt-4o"},
+    ],
+)
+def test_hf_scorer_rebuild_refuses_another_model_role(model_role):
     from inspect_ai._eval.task.hf import hf_scorer_from_log
     from inspect_ai._util.error import PrerequisiteError
 
     with pytest.raises(PrerequisiteError, match="argument 'model_role'"):
-        hf_scorer_from_log(
-            "hf/org/repo",
-            "model_graded_qa",
-            {"model_role": {"name": "grader", "required": False}},
-        )
+        hf_scorer_from_log("hf/org/repo", "model_graded_qa", {"model_role": model_role})
+
+
+def test_hf_spec_errors_keep_hub_names_on_one_line():
+    from inspect_ai._eval.task.hf import _hf_create
+    from inspect_ai._util.error import PrerequisiteError
+
+    with pytest.raises(PrerequisiteError) as ex:
+        _hf_create("hf/org/repo/a\nb", "solver", "generate", {"x\x1b[2Jy": 1})
+    assert "\n" not in ex.value.message and "\x1b" not in ex.value.message
+    assert "hf/org/repo/a\\nb" in ex.value.message

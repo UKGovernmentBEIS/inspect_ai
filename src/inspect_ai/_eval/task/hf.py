@@ -29,6 +29,7 @@ from inspect_ai._util.registry import (
     registry_lookup,
     set_registry_info,
 )
+from inspect_ai._util.rich import escape_control_characters
 from inspect_ai._util.version import verify_required_version
 from inspect_ai.dataset import Dataset, FieldSpec, Sample, hf_dataset
 from inspect_ai.dataset._dataset import DatasetRecord
@@ -197,6 +198,11 @@ def _load_eval_yaml(path: Path) -> dict[str, Any]:
     return cast(dict[str, Any], yaml.load(text, Loader=_NoAliasLoader))
 
 
+def _spec_error(message: str) -> PrerequisiteError:
+    """An error whose Hub-supplied task and argument names stay on one line."""
+    return PrerequisiteError(escape_control_characters(message))
+
+
 def _hf_spec_args(
     task_name: str,
     kind: Literal["solver", "scorer"],
@@ -214,14 +220,14 @@ def _hf_spec_args(
         context = f"Task '{task_name}' {kind} '{name}' argument '{arg}'"
         if arg not in schema:
             supported = ", ".join(f"'{a}'" for a in schema) or "none"
-            raise PrerequisiteError(
+            raise _spec_error(
                 f"{context} is not supported in eval.yaml "
                 f"(supported arguments: {supported})."
             )
         try:
             TypeAdapter(schema[arg]).validate_python(value, strict=True)
         except ValidationError as ex:
-            raise PrerequisiteError(
+            raise _spec_error(
                 f"{context} is not a valid value: {ex.errors()[0]['msg']}."
             ) from None
 
@@ -233,15 +239,26 @@ _REQUIRED_GRADER = {"name": "grader", "required": True}
 def _hf_grader_args(task_name: str, name: str, args: dict[Any, Any]) -> bool:
     """Whether a model-graded scorer's spec names a grader `model`.
 
-    The eval chooses the grader, so the `model` is dropped from `args` with a
-    warning and the scorer then requires the eval's `grader` model role.
+    The eval chooses the grader, so the `model` (a model name) is dropped
+    from `args` with a warning and the scorer then requires the eval's
+    `grader` model role.
+
+    Raises:
+        PrerequisiteError: The `model` is not a string.
     """
     if name.startswith("model_graded") and "model" in args:
+        if not isinstance(args["model"], str):
+            raise _spec_error(
+                f"Task '{task_name}' scorer '{name}' argument 'model' is not a "
+                "valid value: Input should be a valid string."
+            )
         warn_once(
             logger,
-            f"Task '{task_name}' scorer '{name}' argument 'model' in eval.yaml "
-            "is ignored: the scorer requires a 'grader' model role "
-            "(for example `--model-role grader=<model>`).",
+            escape_control_characters(
+                f"Task '{task_name}' scorer '{name}' argument 'model' in eval.yaml "
+                "is ignored: the scorer requires a 'grader' model role "
+                "(for example `--model-role grader=<model>`)."
+            ),
         )
         del args["model"]
         return True
@@ -278,13 +295,13 @@ def _hf_create(
     """
     schema = (HF_SOLVER_ARGS if kind == "solver" else HF_SCORER_ARGS).get(name)
     if schema is None:
-        raise PrerequisiteError(
+        raise _spec_error(
             f"Task '{task_name}' {kind} '{name}' is not supported in eval.yaml."
         )
     qualified = f"{PKG_NAME}/{name}"
     factory = _hf_builtin(kind, name)
     if registry_lookup(kind, qualified) is not factory:
-        raise PrerequisiteError(
+        raise _spec_error(
             f"Task '{task_name}' {kind} '{name}' cannot be created from eval.yaml: "
             f"'{qualified}' is registered by code other than Inspect."
         )
@@ -298,13 +315,13 @@ def _hf_create(
             and param.default is param.empty
             and param.name not in args
         ):
-            raise PrerequisiteError(
+            raise _spec_error(
                 f"Task '{task_name}' {kind} '{name}' argument '{param.name}' "
                 "is required."
             )
     if required_grader:
         if not name.startswith("model_graded"):
-            raise PrerequisiteError(
+            raise _spec_error(
                 f"Task '{task_name}' {kind} '{name}' cannot require a grader."
             )
         args["model_role"] = ModelRole("grader", required=True)
@@ -314,7 +331,7 @@ def _hf_create(
                 kind, qualified, args, allowed_types=frozenset()
             )
     except DisallowedRegistryArg as ex:
-        raise PrerequisiteError(
+        raise _spec_error(
             f"Task '{task_name}' {kind} '{name}' argument '{'.'.join(ex.path)}': "
             f"{ex.kind} cannot be created from eval.yaml."
         ) from None
@@ -340,17 +357,22 @@ def hf_scorer_from_log(task_name: str, name: str, options: dict[str, Any]) -> Sc
         PrerequisiteError: `name` or `options` are not allowed in eval.yaml.
     """
     options = dict(options)
-    model_role = options.pop("model_role", None)
-    if model_role is not None and model_role != _REQUIRED_GRADER:
-        raise PrerequisiteError(
-            f"Task '{task_name}' scorer '{name}' argument 'model_role' "
-            "is not supported in eval.yaml."
-        )
+    required_grader = "model_role" in options
+    if required_grader:
+        model_role = options.pop("model_role")
+        if not (
+            isinstance(model_role, dict)
+            and model_role.keys() == _REQUIRED_GRADER.keys()
+            and model_role["name"] == "grader"
+            and model_role["required"] is True
+        ):
+            raise _spec_error(
+                f"Task '{task_name}' scorer '{name}' argument 'model_role' "
+                "is not supported in eval.yaml."
+            )
     return cast(
         Scorer,
-        _hf_create(
-            task_name, "scorer", name, options, required_grader=model_role is not None
-        ),
+        _hf_create(task_name, "scorer", name, options, required_grader=required_grader),
     )
 
 
