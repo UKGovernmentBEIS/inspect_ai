@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from .._http import STORE_NAME
 
@@ -29,6 +29,14 @@ def read_tokens(path: Path) -> list[Token]:
     """The token file: one JSON list of ``Token``.
 
     Raises:
-       ValueError: The file is not a valid token file.
+       ValueError: The file is not a valid token file. The message names
+          each bad field, never its value, which may be a token.
     """
-    return _TOKENS.validate_json(path.read_bytes())
+    try:
+        return _TOKENS.validate_json(path.read_bytes())
+    except ValidationError as ex:
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in e['loc']) or 'file'}: {e['msg']}"
+            for e in ex.errors(include_input=False, include_url=False)
+        )
+        raise ValueError(problems) from None

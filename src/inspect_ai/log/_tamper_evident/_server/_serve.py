@@ -9,7 +9,7 @@ from typing import IO
 from inspect_ai._util.error import PrerequisiteError
 
 from ._app import create_app
-from ._backend import FolderBackend
+from ._backend import FolderBackend, make_dirs_durable
 from ._tokens import Token, read_tokens
 
 
@@ -41,7 +41,7 @@ def serve(
             f"Cannot read the token file {tokens_file}: {ex}"
         ) from ex
 
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    make_dirs_durable(root, mode=0o700)
     lock = open(root / "lock", "a")
     if not _try_lock(lock):
         lock.close()
@@ -60,12 +60,12 @@ def serve(
 
 
 def prepare_root(root: Path, tokens: Sequence[Token]) -> FolderBackend:
-    """Empty ``ROOT/tmp`` and create each store's folder. Only the process that serves the root may call it."""
+    """Empty ``ROOT/tmp`` and create each store's folder, durably. Only the process that serves the root may call it."""
     backend = FolderBackend(root)
     shutil.rmtree(backend.temp_dir, ignore_errors=True)
     backend.temp_dir.mkdir(parents=True)
     for store in {t.store for t in tokens}:
-        backend.store_dir(store).mkdir(parents=True, exist_ok=True)
+        make_dirs_durable(backend.store_dir(store))
     return backend
 
 

@@ -3,7 +3,11 @@
 What every provider meets is in ``test_tamper_evident_store_contract.py``.
 """
 
+import os
+import random
+import sys
 import threading
+import traceback
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -19,9 +23,10 @@ from test_helpers.tamper_evident_http import (
 )
 
 from inspect_ai._cli.log import log_command
-from inspect_ai.log._tamper_evident._http import TOKEN_ENV, HttpStore
+from inspect_ai.log._tamper_evident._http import TOKEN_ENV, HttpStore, http_client
 from inspect_ai.log._tamper_evident._server import Token
-from inspect_ai.log._tamper_evident._server._serve import _try_lock
+from inspect_ai.log._tamper_evident._server._backend import make_dirs_durable
+from inspect_ai.log._tamper_evident._server._serve import _try_lock, prepare_root
 from inspect_ai.log._tamper_evident._store import (
     TamperEvidentStoreError,
     put,
@@ -192,15 +197,88 @@ def test_second_serve_on_root_exits(tmp_path: Path) -> None:
     assert "Another tamper-store server is serving" in str(result.exception)
 
 
-def test_bad_token_file_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "entry,problem",
+    [
+        ('{"name": "x", "token": "SECRET-1", "role": "write", "store": "s"}', "role"),
+        ('{"name": "x", "token": "SECRET-1", "role": "read", "store": "S"}', "store"),
+        (
+            '{"name": "x", "token": "SECRET-1", "role": "read", "store": "s", "x": 1}',
+            "x",
+        ),
+        ('{"name": "x", "token": "SECRET-1", "role": "read", "store": "s"', "JSON"),
+    ],
+)
+def test_bad_token_file_refused_without_token(
+    tmp_path: Path, entry: str, problem: str
+) -> None:
+    """Store names are lowercase, so none shares a folder with another on a case-insensitive filesystem."""
     tokens = tmp_path / "tokens.json"
-    tokens.write_text('[{"name": "x", "token": "t", "role": "write", "store": "s"}]')
+    tokens.write_text(f"[{entry}]")
     result = CliRunner().invoke(
         log_command,
         ["tamper-store", "serve", str(tmp_path / "root"), "--tokens", str(tokens)],
     )
     assert result.exit_code != 0
-    assert "Cannot read the token file" in str(result.exception)
+    message = str(result.exception)
+    assert "Cannot read the token file" in message and problem in message
+    rendered = "".join(traceback.format_exception(result.exception))
+    assert "SECRET" not in rendered
+
+
+def test_new_folders_made_durable_at_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    synced: list[Path] = []
+    monkeypatch.setattr(
+        "inspect_ai.log._tamper_evident._server._backend._fsync_dir", synced.append
+    )
+    root = tmp_path / "new" / "root"
+    make_dirs_durable(root, mode=0o700)
+    prepare_root(root, TOKENS)
+    assert synced == [
+        root,
+        tmp_path / "new",
+        tmp_path,
+        root / "stores" / STORE,
+        root / "stores",
+        root,
+    ]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs folder permissions"
+)
+def test_unreadable_folder_fails_listing_and_check(
+    endpoint: str, root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listing never leaves out a folder it cannot read: the check fails instead."""
+    monkeypatch.setattr("inspect_ai.log._tamper_evident._http._BACKOFF_BASE", 0.001)
+    url = f"{endpoint}/{STORE}"
+    HttpStore(url, APPEND_TOKEN).write("e/start", b"{}")
+    hidden = root / "stores" / STORE / "e"
+    hidden.chmod(0)
+    try:
+        with pytest.raises(
+            TamperEvidentStoreError, match="Cannot list the whole store"
+        ):
+            HttpStore(url, READ_TOKEN).versions()
+        monkeypatch.setenv(TOKEN_ENV, READ_TOKEN)
+        result = CliRunner().invoke(
+            log_command, ["tamper-check", str(tmp_path), "--store", url]
+        )
+    finally:
+        hidden.chmod(0o700)
+    assert result.exit_code != 0
+    assert "Cannot list the whole store" in str(result.exception)
+
+
+def test_get_key_too_long_for_filesystem_refused(endpoint: str) -> None:
+    HttpStore(f"{endpoint}/{STORE}", APPEND_TOKEN).write("e/start", b"{}")
+    r = httpx.get(
+        _records(endpoint), params={"key": f"e/{'x' * 300}"}, headers=_auth(READ_TOKEN)
+    )
+    assert r.status_code == 400 and "longer than" in r.text
 
 
 # ----------------------------------------------------------------- client
@@ -316,7 +394,15 @@ def test_no_proxy_on_loopback(endpoint: str, monkeypatch: pytest.MonkeyPatch) ->
         "http://host/evals/",
         "http://host/a/b",
         "http://host/a.b",
-        "http://user:pw@host/evals",
+        "http://user:SECRET@host/evals",
+        "http://host/Evals",
+        "http://host:99999/evals",
+        "http://host:SECRET/evals",
+        "http://127.1/evals",
+        "http://0x7f000001/evals",
+        "http://2130706433/evals",
+        "http://127.0.0.01/evals",
+        "http://[::FFFF:7f00:1]/evals",
         "http://host/evals?x=1",
         "http://host/evals#x",
         "ftp://host/evals",
@@ -324,8 +410,60 @@ def test_no_proxy_on_loopback(endpoint: str, monkeypatch: pytest.MonkeyPatch) ->
     ],
 )
 def test_bad_url_refused(url: str) -> None:
-    with pytest.raises(ValueError):
+    """Refused without quoting the URL, which may hold a credential."""
+    with pytest.raises(ValueError) as ex:
         HttpStore(url)
+    assert url not in str(ex.value) and "SECRET" not in str(ex.value)
+
+
+@pytest.mark.parametrize(
+    "host,loopback",
+    [
+        ("localhost", True),
+        ("localhost.", True),
+        ("a.localhost", True),
+        ("127.0.0.1", True),
+        ("127.9.9.9", True),
+        ("::1", True),
+        ("::ffff:127.0.0.1", True),
+        ("example.com", False),
+        ("localhost.example.com", False),
+        ("10.0.0.1", False),
+    ],
+)
+def test_loopback_hosts_skip_proxies(host: str, loopback: bool) -> None:
+    netloc = f"[{host}]" if ":" in host else host
+    client = http_client(f"http://{netloc}:8000/evals", "t")
+    assert client.trust_env is not loopback
+
+
+def test_jitter_leaves_module_rng_alone(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    """An eval that seeds and uses ``random`` sees the same sequence with store writes on."""
+    transport(_answers(201, 503, 201))
+    before = random.getstate()
+    HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert random.getstate() == before
+
+
+def test_requests_stay_within_deadline(
+    transport: Callable[[Handler], list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each attempt's timeouts are cut to the time left, and no attempt starts after the deadline."""
+    monkeypatch.setattr("inspect_ai.log._tamper_evident._http.HTTP_DEADLINE", 5.0)
+    timeouts: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions["timeout"]["read"])
+        return httpx.Response(503)
+
+    transport(handler)
+    with pytest.raises(TamperEvidentStoreError, match="HTTP 503"):
+        HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert len(timeouts) == 8
+    assert all(0 < t <= 5.0 for t in timeouts)
 
 
 def test_store_from_url_does_no_io(monkeypatch: pytest.MonkeyPatch) -> None:

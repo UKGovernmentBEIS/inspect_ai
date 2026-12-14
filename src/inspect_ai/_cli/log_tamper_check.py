@@ -46,7 +46,10 @@ def tamper_check_command(
     does not show that the run was honest: records written after a compromise
     match too.
     """
-    from inspect_ai.log._tamper_evident import store_from_url
+    from inspect_ai.log._tamper_evident import (
+        TamperEvidentStoreError,
+        store_from_url,
+    )
     from inspect_ai.log._tamper_evident._tamper_check import (
         UnreadableRecordError,
         read_eval_nonce,
@@ -71,7 +74,7 @@ def tamper_check_command(
 
     try:
         report = tamper_check_store(tamper_evident_store, log_dir)
-    except UnreadableRecordError as ex:
+    except (UnreadableRecordError, TamperEvidentStoreError) as ex:
         raise PrerequisiteError(str(ex)) from ex
     for key in report.stopped:
         click.echo(

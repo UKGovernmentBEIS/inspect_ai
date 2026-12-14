@@ -113,7 +113,10 @@ def create_app(
         request: Request, store: str, key: str | None = Query(None)
     ) -> Response:
         authorize(request, store, "read")
-        body = backend.read(store, check_key(key))
+        try:
+            body = backend.read(store, check_key(key))
+        except ValueError as ex:
+            raise HTTPException(400, str(ex)) from ex
         if body is None:
             raise HTTPException(404, "No record at the key.")
         return Response(body, media_type="application/octet-stream")
@@ -121,11 +124,14 @@ def create_app(
     @app.get("/v1/stores/{store}/keys")
     def list_keys(request: Request, store: str) -> JSONResponse:
         authorize(request, store, "read")
+        try:
+            entries = backend.list(store)
+        except OSError as ex:
+            raise HTTPException(
+                500, f"Cannot list the whole store: {ex.strerror}"
+            ) from ex
         return JSONResponse(
-            [
-                {"key": e.key, "arrival": e.arrival.isoformat()}
-                for e in backend.list(store)
-            ]
+            [{"key": e.key, "arrival": e.arrival.isoformat()} for e in entries]
         )
 
     return app

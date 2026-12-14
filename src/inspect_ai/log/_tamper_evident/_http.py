@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from functools import cached_property
 from typing import Any, NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import httpx
 
@@ -22,42 +22,102 @@ from ._store import RecordVersion, TamperEvidentStore, TamperEvidentStoreError
 TOKEN_ENV = "INSPECT_TAMPER_EVIDENT_TOKEN"
 """The bearer token: an append token on the eval host, a read token for the checker."""
 
-STORE_NAME = re.compile(r"[A-Za-z0-9_-]+")
-"""A store name: the URL's one path segment, and a folder on the server."""
+STORE_NAME = re.compile(r"[a-z0-9_-]+")
+"""A store name: the URL's one path segment, and a folder on the server.
+
+Lowercase only, so two names never share a folder on a case-insensitive
+filesystem.
+"""
 
 HTTP_MAX_ATTEMPTS = 8
 """Attempts per request on a network error, a timeout or a 5xx."""
 
 HTTP_DEADLINE = 600.0
-"""Seconds from the first attempt after which no further attempt starts."""
+"""Seconds from the first attempt within which every attempt, and its wait, must end."""
 
 _BACKOFF_BASE = 0.5
 _BACKOFF_MAX = 20.0
 
 _RETRIED = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 
+_JITTER = random.Random()
+"""Backoff jitter, apart from the module RNG that evals may seed and use."""
+
+_NUMERIC_HOST = re.compile(r"(0x[0-9a-f]*|[0-9]+)(\.(0x[0-9a-f]*|[0-9]+))*\.?")
+"""A host the resolver may read as an IPv4 address in a non-canonical form (``127.1``, ``0x7f.1``)."""
+
 
 def http_client(url: str, token: str) -> httpx.Client:
     """An httpx client for the store's server, with the token on every request.
 
     No redirects (a ``3xx`` fails). For a loopback host the environment's
-    proxy settings are ignored, so no proxy sees the token.
+    proxy settings are ignored, so no proxy sees the token;
+    ``SSL_CERT_FILE`` and ``SSL_CERT_DIR`` still apply.
     """
     return httpx.Client(
         headers={"Authorization": f"Bearer {token}"},
         timeout=httpx.Timeout(60.0, connect=10.0),
         follow_redirects=False,
+        verify=httpx.create_ssl_context(),
         trust_env=not _is_loopback(urlsplit(url).hostname or ""),
     )
 
 
 def _is_loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
+    """Whether ``host`` (as ``urlsplit`` gives it: lowercase, no brackets) is loopback.
+
+    Raises:
+       ValueError: An IP address in a form other than its canonical one, which
+          the platform's resolver may read differently.
+    """
     try:
-        return ipaddress.ip_address(host).is_loopback
+        ip = ipaddress.ip_address(host)
     except ValueError:
+        if _NUMERIC_HOST.fullmatch(host):
+            raise ValueError("the host is not a canonical IP address") from None
+        name = host.removesuffix(".")
+        return name == "localhost" or name.endswith(".localhost")
+    if str(ip) != host:
+        raise ValueError("the host is not a canonical IP address")
+    mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+    return (mapped or ip).is_loopback
+
+
+def _wait_to_retry(attempt: int, deadline: float) -> bool:
+    """Sleep before another attempt; False if there is none (the last attempt, or no time left)."""
+    if attempt >= HTTP_MAX_ATTEMPTS:
         return False
+    wait = _JITTER.uniform(0, min(_BACKOFF_MAX, _BACKOFF_BASE * 2**attempt))
+    if time.monotonic() + wait >= deadline:
+        return False
+    time.sleep(wait)
+    return time.monotonic() < deadline
+
+
+def _url_problem(url: str, parts: SplitResult) -> str | None:
+    """What makes ``url`` not a store URL (None: nothing). Never quotes the URL: it may hold a credential."""
+    if parts.scheme not in ("http", "https"):
+        return "the scheme must be http or https"
+    if parts.username is not None or parts.password is not None:
+        return "it must not have a user name or password"
+    if "?" in url or "#" in url:
+        return "it must not have a query or fragment"
+    if not parts.hostname:
+        return "it has no host"
+    try:
+        _ = parts.port  # raises for a port that is not a number from 0 to 65535
+    except ValueError:
+        return "the port is not valid"
+    try:
+        _is_loopback(parts.hostname)
+    except ValueError as ex:
+        return str(ex)
+    if not STORE_NAME.fullmatch(parts.path.removeprefix("/")):
+        return (
+            "the store name must be one path segment of lowercase letters, "
+            "digits, '_' and '-'"
+        )
+    return None
 
 
 class HttpStore(TamperEvidentStore):
@@ -70,22 +130,13 @@ class HttpStore(TamperEvidentStore):
     def __init__(self, url: str, token: str | None = None) -> None:
         super().__init__(url)
         parts = urlsplit(url)
-        store = parts.path.removeprefix("/")
-        if (
-            parts.scheme not in ("http", "https")
-            or not parts.hostname
-            or parts.username is not None
-            or parts.password is not None
-            or "?" in url
-            or "#" in url
-            or not STORE_NAME.fullmatch(store)
-        ):
+        problem = _url_problem(url, parts)
+        if problem is not None:
             raise ValueError(
-                "Tamper-evident store URL must be http(s)://host[:port]/<store>, "
-                f"with a store name of letters, digits, '_' and '-': {url!r}"
+                f"Tamper-evident store URL must be http(s)://host[:port]/<store>: {problem}."
             )
-        self.store = store
-        self._base = f"{parts.scheme}://{parts.netloc}/v1/stores/{store}"
+        self.store = parts.path.removeprefix("/")
+        self._base = f"{parts.scheme}://{parts.netloc}/v1/stores/{self.store}"
         self._token = token
 
     @cached_property
@@ -102,30 +153,25 @@ class HttpStore(TamperEvidentStore):
         """``method`` with retries on a network error, a timeout or a 5xx.
 
         At most ``HTTP_MAX_ATTEMPTS`` attempts, with exponential backoff and
-        jitter, and none started after ``HTTP_DEADLINE`` seconds. A ``4xx``
-        is not retried.
+        jitter, all within ``HTTP_DEADLINE`` seconds: each request's timeouts
+        are cut to the time left. A ``4xx`` is not retried.
         """
         deadline = time.monotonic() + HTTP_DEADLINE
         attempt = 0
         while True:
             attempt += 1
-            wait = random.uniform(0, min(_BACKOFF_MAX, _BACKOFF_BASE * 2**attempt))
-            last = attempt >= HTTP_MAX_ATTEMPTS
+            remaining = max(deadline - time.monotonic(), 0.001)
+            timeout = httpx.Timeout(min(60.0, remaining), connect=min(10.0, remaining))
             try:
                 response = self._client.request(
-                    method, f"{self._base}/{path}", **kwargs
+                    method, f"{self._base}/{path}", timeout=timeout, **kwargs
                 )
             except _RETRIED:
-                if last or time.monotonic() + wait > deadline:
+                if not _wait_to_retry(attempt, deadline):
                     raise
             else:
-                if (
-                    response.status_code < 500
-                    or last
-                    or time.monotonic() + wait > deadline
-                ):
+                if response.status_code < 500 or not _wait_to_retry(attempt, deadline):
                     return _Response(response, attempt)
-            time.sleep(wait)
 
     def write(self, key: str, body: bytes) -> None:
         """Create the record: ``201``. Any ``409`` fails, also one after a retry.

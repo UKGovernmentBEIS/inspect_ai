@@ -514,12 +514,18 @@ eval with no closing record is inconclusive, also after a retry closes.
     client change, since a refusal is a failed write.
 25. **A token covers one exact store, and each store has its own folder.**
     Nested or empty prefixes would let two stores' keys collide. A token
-    for store `a` cannot list or read store `ab`.
+    for store `a` cannot list or read store `ab`. Store names are lowercase,
+    so two names never share a folder on a case-insensitive filesystem.
 26. **The HTTP client: no redirects, no proxy for a loopback URL, its own
     retries.** Up to 8 attempts on a network error, a timeout or a 5xx,
-    with exponential backoff and jitter (at most 20 s a wait), and no
-    attempt started after 10 minutes. Connect timeout 10 s, read, write and
-    pool 60 s. Any `409` fails, also after a retry, as any `412` does on
+    with exponential backoff and jitter (at most 20 s a wait), all within
+    10 minutes: each attempt's timeouts are cut to the time left. Connect
+    timeout 10 s, read, write and pool 60 s. The jitter comes from its own
+    `random.Random`, drawn only before a retry, so store writes do not
+    change the module RNG that an eval may seed and use. `SSL_CERT_FILE`
+    and `SSL_CERT_DIR` apply also when proxies are ignored. A
+    non-canonical IP host (`127.1`) is refused, so every loopback spelling
+    the client accepts skips proxies. Any `409` fails, also after a retry, as any `412` does on
     S3; after a retry the error says the record may be the eval's own
     write.
 27. **The folder server: `os.link` for create-once, fsync to the store
@@ -797,7 +803,10 @@ HTTP store:
   On Windows, a sample id that is a reserved device name (`con`, `nul`,
   ...) cannot be stored.
 - `ROOT/tmp` and `ROOT/stores` must be on one filesystem with hard links.
-  On Windows the server does not fsync folders.
+  On Windows the server does not fsync folders, so a power loss can lose a
+  confirmed record there.
+- A local process that listens on the loopback port before the server
+  starts receives the tokens sent to it. `https` on loopback prevents this.
 - One maximum record size; no quotas. A full disk fails writes and stops
   evals.
 - A stolen append token can add keys to its store until it is removed from
