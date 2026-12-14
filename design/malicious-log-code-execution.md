@@ -375,7 +375,9 @@ log (`eval.scorers[*].name`, or `results.scores[*].name` for logs without
 registry, as score keys are ([above](#score-keys-are-registry-names)), and is
 never imported. `--scorer` goes through `scorer_from_spec()`, so
 `--scorer path.py@name` loads that file, and a bare `--scorer NAME` reaches
-`scorer_from_log_name()` (decision: Ransom, 2026-10-14).
+`scorer_from_log_name()` (decision: Ransom, 2026-10-14). A header scorer
+marked as built from a Hugging Face `eval.yaml` is rebuilt with the Hub rules
+instead, with no task-file fallback ([below](#eval-retry)).
 
 `scorer_from_log_name()` tries `scorer_from_registry()`; when that raises
 `ValueError` (not registered, or a registered factory rejecting the recorded
@@ -478,9 +480,7 @@ keeping a recorded required `grader` role (exactly
 nests in one is rescored like any other Python scorer (decision: Ransom,
 2026-12-14). `hf_hub_download()` may download and cache a larger file; Inspect
 reads only the first 1 MiB of the cached copy and refuses a larger one before
-parsing it, and YAML aliases are refused (decision: Ransom, 2026-12-11). If the
-scorer header is missing and only the results carry the marker, rescoring
-refuses to rebuild the scorers rather than rebuild them by name.
+parsing it, and YAML aliases are refused (decision: Ransom, 2026-12-11).
 
 ### What the docs say
 
