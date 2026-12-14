@@ -1073,6 +1073,44 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
     return wrapper
 
 
+def _defer_env_defaults_to_generate_config(
+    ctx: click.Context, params: dict[str, Any]
+) -> None:
+    """Clear `INSPECT_EVAL_*` values an explicit `--generate-config` supersedes.
+
+    With `--generate-config` passed on the command line, a field the file
+    supplies outranks the matching `INSPECT_EVAL_*` default (#7344); explicit
+    flags still beat the file, and env defaults still fill fields the file
+    omits. When the file itself is selected through `INSPECT_EVAL_GENERATE_CONFIG`
+    the per-field environment precedence is unchanged (sharded eval-set workers
+    rely on it). This is the `--generate-config` counterpart of the
+    `--run-config` handling in `eval_command`.
+    """
+    from click.core import ParameterSource
+
+    if not params.get("generate_config"):
+        return
+    if ctx.get_parameter_source("generate_config") != ParameterSource.COMMANDLINE:
+        return
+    file_keys = {
+        key
+        for key, value in resolve_args(params["generate_config"]).items()
+        if value is not None and key in GenerateConfigArgs.__annotations__
+    }
+    for param in ctx.command.params:
+        name = param.name
+        if name is None or name == "generate_config":
+            continue
+        envvar = getattr(param, "envvar", None)
+        if not (isinstance(envvar, str) and envvar.startswith("INSPECT_EVAL_")):
+            continue
+        if ctx.get_parameter_source(name) != ParameterSource.ENVIRONMENT:
+            continue
+        if name in file_keys:
+            value = params.get(name)
+            params[name] = () if isinstance(value, tuple) else None
+
+
 @click.command("eval", cls=EvalCommand)
 @click.argument("tasks", nargs=-1)
 @click.option(
@@ -1158,6 +1196,8 @@ def eval_command(ctx: click.Context, /, **params: Any) -> None:
                     continue
                 value = params.get(name)
                 params[name] = () if isinstance(value, tuple) else None
+
+        _defer_env_defaults_to_generate_config(ctx, params)
 
         _eval_command_impl(run_params=run_params, **params)
 
@@ -1685,8 +1725,13 @@ def eval_set_command(
         if detach:
             exec_detached(ctl_server=ctl_server)
 
+        params = dict(locals())
+        # an explicit --generate-config outranks INSPECT_EVAL_* defaults for
+        # fields the file supplies (see _defer_env_defaults_to_generate_config)
+        _defer_env_defaults_to_generate_config(ctx, params)
+
         # read config
-        config = config_from_locals(dict(locals()))
+        config = config_from_locals(params)
 
         # --json owns stdout (JSON lines only), so route the display to the
         # quiet "none" renderer — including when --no-ansi would otherwise

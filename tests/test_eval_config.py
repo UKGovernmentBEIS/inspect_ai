@@ -389,6 +389,89 @@ def test_eval_generate_config_cli():
         assert log.plan.config.seed == 42
 
 
+def test_eval_generate_config_file_outranks_env_defaults():
+    """An explicitly passed --generate-config beats INSPECT_EVAL_* defaults.
+
+    The file is an explicit instruction, the env var an ambient default
+    often set in a .env file (#7344). An env var still fills a field the
+    file omits, and an explicit flag still beats the file (see
+    test_eval_generate_config_cli).
+    """
+    with tempfile.TemporaryDirectory() as temp_dir:
+        config = Path(temp_dir) / "generate_config.yaml"
+        config.write_text("temperature: 0.9\nmax_tokens: 512\n", encoding="utf-8")
+        log_dir = Path(temp_dir) / "logs"
+        result = run_eval_cli(
+            [
+                "tests/test_eval_config.py@eval_config_task",
+                "--generate-config",
+                config.as_posix(),
+                "--log-dir",
+                log_dir.as_posix(),
+                "--model",
+                "mockllm/model",
+            ],
+            env={"INSPECT_EVAL_TEMPERATURE": "0.55", "INSPECT_EVAL_SEED": "7"},
+        )
+        assert_cli_success(result)
+        log = read_eval_log(list_eval_logs(log_dir.as_posix())[0])
+        assert log.plan.config.temperature == 0.9
+        assert log.plan.config.max_tokens == 512
+        # fields the file omits still take the env default
+        assert log.plan.config.seed == 7
+
+
+def test_eval_generate_config_cache_file_outranks_env_default():
+    """A cache policy from an explicit --generate-config beats INSPECT_EVAL_CACHE."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        config = Path(temp_dir) / "generate_config.yaml"
+        config.write_text("cache: {expiry: 1D}\n", encoding="utf-8")
+        log_dir = Path(temp_dir) / "logs"
+        result = run_eval_cli(
+            [
+                "tests/test_eval_config.py@eval_config_task",
+                "--generate-config",
+                config.as_posix(),
+                "--log-dir",
+                log_dir.as_posix(),
+                "--model",
+                "mockllm/model",
+            ],
+            env={"INSPECT_EVAL_CACHE": "3D"},
+        )
+        assert_cli_success(result)
+        log = read_eval_log(list_eval_logs(log_dir.as_posix())[0])
+        assert log.plan.config.cache == CachePolicy(expiry="1D")
+
+
+def test_eval_generate_config_env_selected_file_keeps_env_precedence():
+    """A file selected through INSPECT_EVAL_GENERATE_CONFIG keeps env precedence.
+
+    Sharded eval-set workers pass per-field settings through the environment
+    and rely on a variable outranking the file it selects (#7344).
+    """
+    with tempfile.TemporaryDirectory() as temp_dir:
+        config = Path(temp_dir) / "generate_config.yaml"
+        config.write_text("temperature: 0.9\n", encoding="utf-8")
+        log_dir = Path(temp_dir) / "logs"
+        result = run_eval_cli(
+            [
+                "tests/test_eval_config.py@eval_config_task",
+                "--log-dir",
+                log_dir.as_posix(),
+                "--model",
+                "mockllm/model",
+            ],
+            env={
+                "INSPECT_EVAL_GENERATE_CONFIG": config.as_posix(),
+                "INSPECT_EVAL_TEMPERATURE": "0.55",
+            },
+        )
+        assert_cli_success(result)
+        log = read_eval_log(list_eval_logs(log_dir.as_posix())[0])
+        assert log.plan.config.temperature == 0.55
+
+
 MODEL_SPECS = [
     "--model-spec",
     "{model: mockllm/model, temperature: 0.25}",
