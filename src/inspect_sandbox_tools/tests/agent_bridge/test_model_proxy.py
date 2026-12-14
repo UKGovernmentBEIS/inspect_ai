@@ -1532,6 +1532,176 @@ async def test_model_proxy_responses_streaming_lifecycle_output_is_empty(
 
 
 @pytest.mark.asyncio
+async def test_model_proxy_responses_stream_snapshots_hold_each_text_once(
+    proxy_server: tuple[AsyncHTTPServer, str],
+) -> None:
+    """The SDK's text snapshot grows by each delta and ends as the text (#6077).
+
+    `output_item.added` must not already hold the text the deltas then stream,
+    or the snapshot reads the text twice.
+    """
+    _server, base_url = proxy_server
+    client = AsyncOpenAI(base_url=f"{base_url}/v1", api_key="test")
+    # Long enough to stream in several deltas.
+    prompt = "Hello streaming! " * 8
+    expected = f"You said: {prompt}"
+
+    streamed = ""
+    deltas = 0
+    async with client.responses.stream(model="gpt-4o", input=prompt) as stream:
+        async for event in stream:
+            if event.type == "response.output_text.delta":
+                streamed += event.delta
+                deltas += 1
+                assert event.snapshot == streamed
+        final = await stream.get_final_response()
+
+    assert deltas > 1
+    assert streamed == expected
+    assert final.output_text == expected
+
+
+@pytest.mark.asyncio
+async def test_model_proxy_responses_stream_snapshots_hold_arguments_once(
+    proxy_server: tuple[AsyncHTTPServer, str],
+) -> None:
+    """The SDK's arguments snapshot grows by each delta and ends as the arguments (#6077)."""
+    _server, base_url = proxy_server
+    client = AsyncOpenAI(base_url=f"{base_url}/v1", api_key="test")
+    tool = FunctionToolParam(
+        type="function",
+        name="get_weather",
+        description="Get the current weather",
+        parameters={"type": "object", "properties": {"location": {"type": "string"}}},
+        strict=False,
+    )
+
+    streamed = ""
+    async with client.responses.stream(
+        model="gpt-4o", input="What's the weather?", tools=[tool]
+    ) as stream:
+        async for event in stream:
+            if event.type == "response.function_call_arguments.delta":
+                streamed += event.delta
+                assert event.snapshot == streamed
+        final = await stream.get_final_response()
+
+    assert json.loads(streamed) == {"location": "San Francisco"}
+    call = final.output[0]
+    assert call.type == "function_call"
+    assert json.loads(call.arguments) == {"location": "San Francisco"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_body", "item_type", "streamed_field", "empty"),
+    [
+        ({"input": "Hello streaming!"}, "message", "content", []),
+        (
+            {"input": "test_web_search: dispatch me"},
+            "function_call",
+            "arguments",
+            "",
+        ),
+        (
+            {"input": "test_custom_tool_call: dispatch me"},
+            "custom_tool_call",
+            "input",
+            "",
+        ),
+    ],
+)
+async def test_model_proxy_responses_added_item_leaves_streamed_content_empty(
+    proxy_server: tuple[AsyncHTTPServer, str],
+    request_body: dict[str, Any],
+    item_type: str,
+    streamed_field: str,
+    empty: Any,
+) -> None:
+    """On the wire, `output_item.added` leaves out what the deltas stream (#6077).
+
+    Clients that append deltas to the added item otherwise hold everything
+    twice; `output_item.done` still carries the finished item.
+    """
+    _server, base_url = proxy_server
+
+    async with ClientSession() as session:
+        async with session.post(
+            f"{base_url}/v1/responses",
+            json={"model": "gpt-4o", "stream": True, **request_body},
+        ) as response:
+            assert response.status == 200
+            body = await response.text()
+
+    events = _parse_sse_events(body)
+    added = [
+        e["item"]
+        for e in events
+        if e["type"] == "response.output_item.added" and e["item"]["type"] == item_type
+    ]
+    done = [
+        e["item"]
+        for e in events
+        if e["type"] == "response.output_item.done" and e["item"]["type"] == item_type
+    ]
+    completed = events[-1]["response"]["output"][0]
+
+    assert len(added) == 1 and len(done) == 1
+    assert added[0][streamed_field] == empty
+    assert added[0]["id"] == done[0]["id"] == completed["id"]
+    assert done[0][streamed_field] == completed[streamed_field]
+    assert done[0][streamed_field] != empty
+
+
+@pytest.mark.asyncio
+async def test_model_proxy_responses_reasoning_added_events_leave_text_empty(
+    proxy_server: tuple[AsyncHTTPServer, str],
+) -> None:
+    """Reasoning text and summary text start empty and arrive once (#6077)."""
+    _server, base_url = proxy_server
+
+    async with ClientSession() as session:
+        async with session.post(
+            f"{base_url}/v1/responses",
+            json={"model": "gpt-4o", "stream": True, "input": "test_reasoning: x"},
+        ) as response:
+            assert response.status == 200
+            body = await response.text()
+
+    events = _parse_sse_events(body)
+    added = next(
+        e["item"]
+        for e in events
+        if e["type"] == "response.output_item.added"
+        and e["item"]["type"] == "reasoning"
+    )
+    summary_parts = [
+        e["part"]
+        for e in events
+        if e["type"] == "response.reasoning_summary_part.added"
+    ]
+    text = "".join(
+        e["delta"] for e in events if e["type"] == "response.reasoning_text.delta"
+    )
+    summary = "".join(
+        e["delta"]
+        for e in events
+        if e["type"] == "response.reasoning_summary_text.delta"
+    )
+    done = next(
+        e["item"]
+        for e in events
+        if e["type"] == "response.output_item.done" and e["item"]["type"] == "reasoning"
+    )
+
+    assert added["summary"] == []
+    assert [part["text"] for part in added["content"]] == [""]
+    assert [part["text"] for part in summary_parts] == [""]
+    assert text == done["content"][0]["text"] != ""
+    assert summary == done["summary"][0]["text"] != ""
+
+
+@pytest.mark.asyncio
 async def test_model_proxy_responses_web_search(
     proxy_server: tuple[AsyncHTTPServer, str],
 ) -> None:

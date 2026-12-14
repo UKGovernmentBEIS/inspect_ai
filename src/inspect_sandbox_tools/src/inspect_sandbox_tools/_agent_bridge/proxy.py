@@ -829,6 +829,44 @@ def _google_error_body(status: int, message: str) -> dict[str, Any]:
     }
 
 
+# What a Responses output item's later events stream into it, and the empty
+# value it starts from. Message parts arrive via `content_part.added` and
+# reasoning summary parts via `reasoning_summary_part.added`; the strings
+# arrive as `*.delta` events.
+_RESPONSES_STREAMED_FIELDS: dict[str, tuple[str, Any]] = {
+    "message": ("content", []),
+    "function_call": ("arguments", ""),
+    "custom_tool_call": ("input", ""),
+    "mcp_call": ("arguments", ""),
+    "code_interpreter_call": ("code", ""),
+    "reasoning": ("summary", []),
+}
+
+
+def _responses_added_item(item: dict[str, Any]) -> dict[str, Any]:
+    """The item as `response.output_item.added` sends it: in progress, empty.
+
+    Like the real API, the added item holds none of what the following events
+    stream into it, so a client that appends those events to it (such as
+    openai-python's `responses.stream()` snapshot) holds each piece once.
+    `response.output_item.done` carries the finished item.
+    """
+    added = dict(item)
+    if "status" in added:
+        added["status"] = "in_progress"
+    field, empty = _RESPONSES_STREAMED_FIELDS.get(added.get("type", ""), (None, None))
+    if field is not None and added.get(field):
+        added[field] = empty
+    if added.get("type") == "reasoning" and added.get("content"):
+        # No part event precedes `reasoning_text.delta`, so keep each part
+        # for the deltas to fill, with its text cleared.
+        added["content"] = [
+            {**part, "text": ""} if "text" in part else part
+            for part in added["content"]
+        ]
+    return added
+
+
 async def model_proxy_server(
     port: int,
     call_bridge_model_service_async: Any = None,
@@ -1000,15 +1038,10 @@ async def model_proxy_server(
 
                         # 3a. response.output_item.added
                         seq_num += 1
-                        # Set initial status to in_progress for streaming
-                        item_dict = dict(output_item)
-                        if "status" in item_dict:
-                            item_dict["status"] = "in_progress"
-
                         yield _sse_event(
                             "response.output_item.added",
                             {
-                                "item": item_dict,
+                                "item": _responses_added_item(output_item),
                                 "output_index": output_index,
                                 "sequence_number": seq_num,
                                 "type": "response.output_item.added",
@@ -1214,7 +1247,7 @@ async def model_proxy_server(
                                 for summary_index, summary_part in enumerate(
                                     output_item.get("summary", [])
                                 ):
-                                    # Add summary part
+                                    # Add summary part, its text cleared for streaming
                                     seq_num += 1
                                     yield _sse_event(
                                         "response.reasoning_summary_part.added",
@@ -1222,7 +1255,9 @@ async def model_proxy_server(
                                             "item_id": item_id,
                                             "output_index": output_index,
                                             "summary_index": summary_index,
-                                            "part": summary_part,
+                                            "part": {**summary_part, "text": ""}
+                                            if "text" in summary_part
+                                            else summary_part,
                                             "sequence_number": seq_num,
                                             "type": "response.reasoning_summary_part.added",
                                         },
@@ -1408,7 +1443,7 @@ async def model_proxy_server(
                             )
 
                             # Stream code if available
-                            code = item_dict.get("code", "")
+                            code = output_item.get("code", "")
                             if code:
                                 for chunk in _iter_chunks(code):
                                     seq_num += 1
@@ -1476,7 +1511,7 @@ async def model_proxy_server(
                             )
 
                             # Stream MCP arguments
-                            arguments = item_dict.get("arguments", "")
+                            arguments = output_item.get("arguments", "")
                             for chunk in _iter_chunks(arguments, max_len=32):
                                 seq_num += 1
                                 yield _sse_event(
@@ -1505,7 +1540,7 @@ async def model_proxy_server(
                             )
 
                             # Complete or fail based on error
-                            if item_dict.get("error"):
+                            if output_item.get("error"):
                                 seq_num += 1
                                 yield _sse_event(
                                     "response.mcp_call.failed",
@@ -1545,7 +1580,7 @@ async def model_proxy_server(
                             )
 
                             # Complete or fail based on error
-                            if item_dict.get("error"):
+                            if output_item.get("error"):
                                 seq_num += 1
                                 yield _sse_event(
                                     "response.mcp_list_tools.failed",
@@ -1572,7 +1607,7 @@ async def model_proxy_server(
 
                         elif item_type == "custom_tool_call":
                             # Custom tool call events
-                            input_data = item_dict.get("input", "")
+                            input_data = output_item.get("input", "")
 
                             # Stream custom tool input
                             for chunk in _iter_chunks(input_data, max_len=32):
