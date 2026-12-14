@@ -17,6 +17,7 @@ from inspect_ai.log import EEEOptions, EvalLog, write_atif, write_eee
 from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageUser,
+    CompactionSummary,
     ModelOutput,
     get_model,
 )
@@ -50,6 +51,15 @@ def add() -> Tool:
             y: Second number.
         """
         return x + y
+
+    return execute
+
+
+@tool
+def verbose() -> Tool:
+    async def execute() -> str:
+        """Return a long result."""
+        return "x" * 1500
 
     return execute
 
@@ -164,6 +174,20 @@ def main(output_dir: str) -> None:
                 submit(),
                 submit(),
             ],
+            log_dir,
+        ),
+        # an agent whose context is compacted
+        run(
+            Task(
+                dataset=question,
+                solver=react(
+                    tools=[verbose()],
+                    compaction=CompactionSummary(threshold=1000),
+                ),
+                scorer=includes(),
+            ),
+            [ModelOutput.for_tool_call(MODEL, "verbose", {}) for _ in range(4)]
+            + [ModelOutput.from_content(MODEL, "Summary: four calls."), submit()],
             log_dir,
         ),
         # a handoff

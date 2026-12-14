@@ -405,6 +405,8 @@ def timeline_build(
     - If present, partitions events into init (setup), agent (solvers),
       and scoring sections.
     - If absent, treats the entire event stream as the agent.
+    - A log written before Inspect 0.3.100 has an init span but no solvers
+      span: its other top-level spans, other than scorer spans, are the agent.
 
     **Phase 2 — Agent classification:**
 
@@ -506,9 +508,22 @@ def _timeline_build(
                     content=init_content,
                 )
 
-        # Build agent node from solvers
+        # Build agent node from solvers (a log before Inspect 0.3.100 has no
+        # solvers span: its solver and scorer spans are at the top level)
+        outside_phases = [
+            item
+            for item in tree
+            if not (
+                isinstance(item, EventTreeSpan)
+                and (top_spans.get(item.name) is item or item.type == "scorer")
+            )
+        ]
         agent_node = (
-            _build_agent_from_solvers_span(solvers_span) if solvers_span else None
+            _build_agent_from_solvers_span(solvers_span)
+            if solvers_span
+            else _build_agent_from_tree(outside_phases)
+            if outside_phases
+            else None
         )
 
         # Build scoring span
