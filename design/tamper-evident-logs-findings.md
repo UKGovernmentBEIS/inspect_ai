@@ -518,9 +518,13 @@ eval with no closing record is inconclusive, also after a retry closes.
     so two names never share a folder on a case-insensitive filesystem.
 26. **The HTTP client: no redirects, no proxy for a loopback URL, its own
     retries.** Up to 8 attempts on a network error, a timeout or a 5xx,
-    with exponential backoff and jitter (at most 20 s a wait), all within
-    10 minutes: each attempt's timeouts are cut to the time left. Connect
-    timeout 10 s, read, write and pool 60 s. The jitter comes from its own
+    with exponential backoff and jitter (at most 20 s a wait). No attempt
+    or wait starts after 10 minutes, and each attempt's timeouts are cut to
+    the time left when it starts: connect 10 s, read, write and pool 60 s.
+    This is not a hard bound: each network operation of a slow attempt
+    (the connect, and each read or write) can take up to its timeout, so
+    the attempt can end after the 10 minutes. There is no whole-request
+    watchdog: it is not worth its machinery. The jitter comes from its own
     `random.Random`, drawn only before a retry, so store writes do not
     change the module RNG that an eval may seed and use. `SSL_CERT_FILE`
     and `SSL_CERT_DIR` apply also when proxies are ignored. A

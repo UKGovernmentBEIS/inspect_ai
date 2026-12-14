@@ -520,7 +520,7 @@ def test_jitter_leaves_module_rng_alone(
     assert random.getstate() == before
 
 
-def test_requests_stay_within_deadline(
+def test_attempt_timeouts_cut_to_deadline(
     transport: Callable[[Handler], list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each attempt's timeouts are cut to the time left, and no attempt starts after the deadline."""

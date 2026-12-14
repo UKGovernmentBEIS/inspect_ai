@@ -39,7 +39,12 @@ HTTP_MAX_ATTEMPTS = 8
 """Attempts per request on a network error, a timeout or a 5xx."""
 
 HTTP_DEADLINE = 600.0
-"""Seconds from the first attempt within which every attempt, and its wait, must end."""
+"""Seconds from the first attempt after which no attempt or wait starts.
+
+Not a hard bound: an attempt that starts before it can end after it, by up
+to its network operations' timeouts, each cut to the time left when the
+attempt starts.
+"""
 
 _BACKOFF_BASE = 0.5
 _BACKOFF_MAX = 20.0
@@ -199,8 +204,11 @@ class HttpStore(TamperEvidentStore):
         """``method`` with retries on a network error, a timeout or a 5xx.
 
         At most ``HTTP_MAX_ATTEMPTS`` attempts, with exponential backoff and
-        jitter, all within ``HTTP_DEADLINE`` seconds: each request's timeouts
-        are cut to the time left. A ``4xx`` is not retried.
+        jitter. No attempt or wait starts after ``HTTP_DEADLINE`` seconds, and
+        each attempt's timeouts (connect, and each read or write) are cut to
+        the time left when it starts. So a slow attempt can end after the
+        deadline, by up to those per-operation timeouts. A ``4xx`` is not
+        retried.
 
         The status decides once the headers arrive. The body is read only for
         a ``200`` when ``read_body``; any other response is closed unread, so
