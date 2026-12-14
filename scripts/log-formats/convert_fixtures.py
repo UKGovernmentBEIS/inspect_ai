@@ -27,8 +27,10 @@ from inspect_ai.scorer import (
     Scorer,
     Target,
     accuracy,
+    aggregate,
     includes,
     match,
+    mean,
     scorer,
     stderr,
 )
@@ -77,6 +79,19 @@ def dict_scorer() -> Scorer:
     return score
 
 
+@scorer(metrics=[aggregate("length", mean())])
+def length_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(
+            value={
+                "length": min(len(state.output.completion), 100) / 100,
+                "length_scorer": 0.0,
+            }
+        )
+
+    return score
+
+
 def tool_calls(calls: list[tuple[str, str, dict[str, int]]]) -> ModelOutput:
     message = ChatMessageAssistant(
         content=[ContentReasoning(reasoning="I should add."), ContentText(text="")],
@@ -112,7 +127,7 @@ def main(output_dir: str) -> None:
                     Sample(id=i, input=f"Say {i}", target=str(i)) for i in range(1, 4)
                 ],
                 solver=generate(),
-                scorer=[match(), includes(), dict_scorer()],
+                scorer=[match(), includes(), dict_scorer(), length_scorer()],
                 epochs=2,
             ),
             None,
