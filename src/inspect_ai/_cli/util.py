@@ -510,6 +510,12 @@ def eee_options_from_cli(
     )
 
 
+def check_no_eee_options(*values: Any) -> None:
+    """Raise if any `--eee-*` option is set, for a command with no eee target."""
+    if any(values):
+        raise click.UsageError("The --eee-* options apply only to the eee target.")
+
+
 def log_convert_options(func: Callable[..., Any]) -> Callable[..., Any]:
     """The `--log-convert` options of `inspect eval`, `eval-set` and `eval-retry`.
 
@@ -552,6 +558,14 @@ def log_convert_options(func: Callable[..., Any]) -> Callable[..., Any]:
                 eee_lower_is_better,
             )
 
+        if "eee" not in log_convert:
+            check_no_eee_options(
+                eee_organization,
+                eee_relationship,
+                eee_model_developer,
+                eee_no_instances,
+                eee_lower_is_better,
+            )
         if bool(log_convert) != (kwargs["log_convert_dir"] is not None):
             raise click.UsageError(
                 "--log-convert and --log-convert-dir must be given together."

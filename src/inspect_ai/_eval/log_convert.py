@@ -40,13 +40,6 @@ def resolve_log_convert(
     output_dir = check_log_convert(log_convert, log_convert_dir, log_samples)
     if not log_convert or output_dir is None:
         return None
-    eee_targets = [t for t in log_convert if isinstance(t, EEEOptions)]
-    if eee_targets:
-        from inspect_ai.log._formats._eee_mapping import model_identity
-
-        for target in eee_targets:
-            for model in models:
-                model_identity(model, target.model_developer)
     if merged_log_for_shard(f"{log_dir.rstrip('/')}/log") is not None:
         logger.warning(
             f"Not converting logs: '{log_dir}' is a shard directory, and a shard "
@@ -54,6 +47,13 @@ def resolve_log_convert(
             "'inspect log merge-shards'."
         )
         return None
+    eee_targets = [t for t in log_convert if isinstance(t, EEEOptions)]
+    if eee_targets:
+        from inspect_ai.log._formats._eee_mapping import model_identity
+
+        for target in eee_targets:
+            for model in models:
+                model_identity(model, target.model_developer)
     return LogConvert(targets=list(log_convert), output_dir=output_dir)
 
 
@@ -99,8 +99,8 @@ async def convert_task_log(log: EvalLog, log_convert: LogConvert) -> None:
     if log.status != "success" or not log.location:
         logger.warning(
             f"Not converting log {log.location or '(not written)'}: its status is "
-            f"'{log.status}', and log_convert converts only a 'success' log. "
-            "Convert it with 'inspect log convert'."
+            f"'{log.status}', and log_convert converts only a task's final "
+            "'success' log."
         )
         return
     for target in log_convert.targets:

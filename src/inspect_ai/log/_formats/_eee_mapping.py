@@ -316,6 +316,12 @@ def evaluation_results(header: EvalLog, task: str, options: EEEOptions) -> list[
                     entry,
                 )
             )
+    unmatched = set(options.lower_is_better) - {r.id for r in results}
+    if unmatched:
+        logger.warning(
+            f"lower_is_better names no evaluation_result_id of this log: "
+            f"{', '.join(sorted(unmatched))}."
+        )
     return results
 
 
@@ -346,7 +352,7 @@ def _entry_value(score: Score | None, entry: EvalScore) -> Value | None:
     if score is None:
         return None
     if isinstance(score.value, dict):
-        return score.value.get(entry.name) if entry.name != entry.scorer else None
+        return score.value.get(entry.name)
     return score.value
 
 

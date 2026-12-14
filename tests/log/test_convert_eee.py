@@ -80,6 +80,14 @@ def parts() -> Any:
     return score
 
 
+@scorer(metrics=[{"same": [mean()], "other": [mean()]}])
+def same() -> Any:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value={"same": 1, "other": 0})
+
+    return score
+
+
 @scorer(metrics=[mean()])
 def number(values: list[float]) -> Any:
     remaining = list(values)
@@ -248,6 +256,22 @@ def test_eee_dict_scores(tmp_path: pathlib.Path) -> None:
     assert by_result == {"parts/a/mean": 1.0, "parts/b/mean": 0.5}
 
 
+def test_eee_dict_key_named_as_scorer(tmp_path: pathlib.Path) -> None:
+    log = run_log(tmp_path, scorers=[same()])
+    aggregate, rows = read_files(
+        write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
+    )
+    assert [r["evaluation_result_id"] for r in aggregate["evaluation_results"]] == [
+        "same/mean",
+        "same/other/mean",
+    ]
+    assert {
+        r["evaluation_result_id"]: r["evaluation"]["score"]
+        for r in rows
+        if r["sample_id"] == "s1"
+    } == {"same/mean": 1.0, "same/other/mean": 0.0}
+
+
 def test_eee_reducers_give_per_epoch_rows(tmp_path: pathlib.Path) -> None:
     log = run_log(tmp_path, samples=1, epochs=Epochs(2, ["mean", "max"]))
     aggregate, rows = read_files(
@@ -398,11 +422,20 @@ def test_eee_duplicate_result_ids_raise(tmp_path: pathlib.Path) -> None:
         write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
 
 
-def test_eee_lower_is_better(tmp_path: pathlib.Path) -> None:
+def test_eee_lower_is_better(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
     log = run_log(tmp_path)
-    options = OPTIONS.model_copy(update={"lower_is_better": ["letter/accuracy"]})
-    aggregate, _ = read_files(write_eee(log.location, str(tmp_path / "eee"), options))
+    options = OPTIONS.model_copy(
+        update={"lower_is_better": ["letter/accuracy", "letter/typo"]}
+    )
+    with caplog.at_level(logging.WARNING):
+        aggregate, _ = read_files(
+            write_eee(log.location, str(tmp_path / "eee"), options)
+        )
     assert aggregate["evaluation_results"][0]["metric_config"]["lower_is_better"]
+    assert "names no evaluation_result_id of this log: letter/typo" in caplog.text
+    assert "letter/accuracy" not in caplog.text
 
 
 def test_eee_without_instances(
@@ -616,6 +649,21 @@ def test_eee_cli(tmp_path: pathlib.Path) -> None:
     )
     assert result.exit_code != 0
     assert "--eee-organization" in result.output
+
+    result = runner.invoke(
+        convert_command,
+        [
+            log.location,
+            "--to",
+            "atif",
+            "--output-dir",
+            str(tmp_path / "atif"),
+            "--eee-organization",
+            "Acme",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "apply only to the eee target" in result.output
 
     result = runner.invoke(
         convert_command,

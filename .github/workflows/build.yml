@@ -391,7 +391,7 @@ jobs:
   # Check EEE and ATIF conversion output with EEE's and Harbor's own
   # validators, at the schema versions Inspect pins (design/log-extras.md,
   # "Schema versions"). The validators need Python 3.12+ and are not Inspect
-  # dependencies, so they run in their own venv from a hashed lock
+  # dependencies, so they run in their own environment from a hashed lock
   # (scripts/log-formats/requirements.txt; its header is the command that
   # regenerates it).
   log-formats:
@@ -417,9 +417,19 @@ jobs:
         run: uv run --no-sync python scripts/log-formats/convert_fixtures.py "$RUNNER_TEMP/log-formats"
 
       - name: Install validators
-        run: |-
-          uv venv --python 3.12 "$RUNNER_TEMP/validators"
-          uv pip sync --python "$RUNNER_TEMP/validators/bin/python" --require-hashes scripts/log-formats/requirements.txt
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        with:
+          versions: hashed-requirements
+          python-version: "3.12"
+          requirements-file: scripts/log-formats/requirements.txt
+          environment-dir: ${{ runner.temp }}/validators
+          package-format: wheels-only
+          project-uv-settings: ignore
+
+      # The validators install with --no-deps, so check that requirements.txt
+      # is a full closure.
+      - name: Check the validators are complete
+        run: uv pip check --python "$RUNNER_TEMP/validators"
 
       - name: Validate
         run: |-

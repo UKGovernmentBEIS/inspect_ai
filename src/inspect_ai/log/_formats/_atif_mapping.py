@@ -233,13 +233,17 @@ class _SpanBuilder:
         ]
         for index, (item, _) in enumerate(self.items):
             if isinstance(item, TimelineSpan):
-                if item.id not in self.subagent_ids:
-                    continue
-                ref = [atif.SubagentTrajectoryRef(trajectory_id=item.id)]
+                ref = (
+                    [atif.SubagentTrajectoryRef(trajectory_id=item.id)]
+                    if item.id in self.subagent_ids
+                    else None
+                )
                 if item.id.startswith(_NESTED_TOOL_AGENT_PREFIX):
+                    # the span replaces the call's ToolEvent: join its result
+                    # even when the agent gave no trajectory
                     call_id = item.id[len(_NESTED_TOOL_AGENT_PREFIX) :]
                     self._join(drafts, pending, call_id, item.agent_result, ref)
-                elif not item.tool_invoked:
+                elif ref is not None and not item.tool_invoked:
                     drafts.append(
                         _Draft(
                             {"source": "agent", "message": "", "llm_call_count": 0},

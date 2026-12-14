@@ -13,6 +13,7 @@ from inspect_ai._cli.common import CommonOptions, common_options, process_common
 from inspect_ai._cli.log_merge_shards import merge_shards_command
 from inspect_ai._cli.log_tamper_check import tamper_check_command
 from inspect_ai._cli.util import (
+    check_no_eee_options,
     eee_options,
     eee_options_from_cli,
     int_or_bool_flag_callback,
@@ -229,6 +230,14 @@ def convert_command(
     stream: int | bool = False,
 ) -> None:
     """Convert between log file formats."""
+    if to != "eee":
+        check_no_eee_options(
+            eee_organization,
+            eee_relationship,
+            eee_model_developer,
+            eee_no_instances,
+            eee_lower_is_better,
+        )
     convert_eval_logs(
         path,
         eee_options_from_cli(

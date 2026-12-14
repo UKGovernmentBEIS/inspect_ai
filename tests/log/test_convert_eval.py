@@ -135,6 +135,24 @@ def test_shard_run_warns_once_and_converts_nothing(
     assert not out.exists()
 
 
+def test_shard_run_skips_eee_developer_check(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    no_developer = EEEOptions(
+        organization_name="Acme Labs", evaluator_relationship="third_party"
+    )
+    with caplog.at_level(logging.WARNING):
+        (log,) = eval(
+            convert_task(),
+            model="mockllm/model",
+            log_dir=str(tmp_path / "x.shards" / "0"),
+            log_convert=[no_developer],
+            log_convert_dir=str(tmp_path / "out"),
+        )
+    assert log.status == "success"
+    assert "is a shard directory" in caplog.text
+
+
 def test_atif_without_samples_raises_before_run(tmp_path: pathlib.Path) -> None:
     logs = tmp_path / "logs"
     with pytest.raises(ValueError, match="log_samples is False"):
@@ -417,6 +435,23 @@ def test_cli(tmp_path: pathlib.Path) -> None:
     )
     assert result.exit_code != 0
     assert "must be given together" in result.output
+
+    result = CliRunner().invoke(
+        eval_command,
+        [
+            str(task_file),
+            "--model",
+            "mockllm/model",
+            "--log-convert",
+            "atif",
+            "--log-convert-dir",
+            str(tmp_path / "out-stray"),
+            "--eee-organization",
+            "Acme",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "apply only to the eee target" in result.output
 
     # a repeated target converts once
     out = tmp_path / "out-repeated"

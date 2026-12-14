@@ -3,7 +3,6 @@ import hashlib
 import json
 import logging
 import math
-import os
 import pathlib
 from typing import Any, Literal
 
@@ -681,12 +680,15 @@ def test_atif_directory_conversion(
     ) == ["a/sampleuuid.json", "nested/b/sampleuuid.json"]
 
 
-def test_atif_directory_conversion_skips_merged_shards(tmp_path: pathlib.Path) -> None:
+def test_atif_directory_conversion_skips_shards(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
     events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
     shard = write_log(tmp_path / "logs" / "a.shards" / "0" / "s.eval", [sample(events)])
     write_log(tmp_path / "logs" / "a.eval", [sample(events)])
-    os.utime(shard, (0, 0))
-    convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
+    with caplog.at_level(logging.WARNING):
+        convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
+    assert "Skipping shard log" in caplog.text and shard in caplog.text
     assert [
         p.relative_to(tmp_path / "out").as_posix()
         for p in (tmp_path / "out").rglob("*.json")
@@ -720,3 +722,28 @@ def test_atif_cli(tmp_path: pathlib.Path) -> None:
     )
     assert result.exit_code == 0, result.output
     assert (tmp_path / "out" / "log" / "sampleuuid.json").exists()
+
+
+@pytest.mark.parametrize("utility", [True, False])
+def test_atif_nested_agent_without_turns_keeps_result(
+    tmp_path: pathlib.Path, utility: bool
+) -> None:
+    nested: list[Event] = (
+        [
+            model_event(
+                [ChatMessageUser(content="title?")], assistant("title"), utility=True
+            )
+        ]
+        if utility
+        else []
+    )
+    events: list[Event] = [
+        model_event([SYSTEM, USER], assistant("", [("c1", "helper")])),
+        tool_event(
+            "c1", "agent result", agent="helper", events=nested, function="helper"
+        ),
+    ]
+    trajectory = convert(tmp_path, events)
+    assert "subagent_trajectories" not in trajectory
+    [result] = results(trajectory["steps"][2])
+    assert result == {"source_call_id": "c1", "content": "agent result"}
