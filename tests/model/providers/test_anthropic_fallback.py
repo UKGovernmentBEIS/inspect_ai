@@ -502,12 +502,12 @@ def hint_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return warnings
 
 
-def _refusal_details() -> StopDetails:
+def _refusal_details(category: str = "cyber") -> StopDetails:
     return StopDetails(
         type="refusal",
-        category="cyber",
-        explanation="This request was declined because it could enable cyber harm.",
-        categories=[StopCategory(category="cyber")],
+        category=category,
+        explanation="This request was declined by the safety classifier.",
+        categories=[StopCategory(category=category)],
     )
 
 
@@ -684,6 +684,108 @@ async def test_refusal_hint_via_message_flow(hint_warnings: list[str]) -> None:
     _warn_refusal_without_fallback(api, GenerateConfig(), output)
     assert len(hint_warnings) == 1
     assert "fallback_models" in hint_warnings[0]
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "claude-fable-5-2",
+        "claude-mythos-5-2",
+        "claude-sonnet-5-5",
+        "claude-opus-4-8",
+        "claude-sonnet-5",
+        "claude-haiku-5-5",
+    ],
+)
+def test_refusal_hint_reasoning_extraction_does_not_suggest_fallback(
+    model_name: str, hint_warnings: list[str]
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    _warn_refusal_without_fallback(
+        api,
+        GenerateConfig(),
+        _refusal_output(_refusal_details("reasoning_extraction"), model=model_name),
+    )
+    assert len(hint_warnings) == 1
+    msg = hint_warnings[0]
+    assert "reasoning_extraction" in msg
+    assert "reasoning in the output" in msg
+    assert "fallback_models" not in msg
+    assert "--fallback-models" not in msg
+    assert "https://inspect.aisi.org.uk/fallbacks.html" not in msg
+    assert (
+        "https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback"
+        in msg
+    )
+
+
+def test_refusal_hint_reasoning_extraction_emitted_with_fallback_configured(
+    hint_warnings: list[str],
+) -> None:
+    api = AnthropicAPI(model_name=REQUESTED_MODEL, api_key="test-key")
+    _warn_refusal_without_fallback(
+        api,
+        GenerateConfig(fallback_models=[FALLBACK_MODEL]),
+        _refusal_output(_refusal_details("reasoning_extraction")),
+    )
+    assert len(hint_warnings) == 1
+    assert "reasoning_extraction" in hint_warnings[0]
+    assert "fallback_models" not in hint_warnings[0]
+
+
+def test_refusal_hint_reasoning_extraction_and_cyber_warn_independently(
+    hint_warnings: list[str],
+) -> None:
+    api = AnthropicAPI(model_name=REQUESTED_MODEL, api_key="test-key")
+    _warn_refusal_without_fallback(
+        api, GenerateConfig(), _refusal_output(_refusal_details("reasoning_extraction"))
+    )
+    # repeated reasoning_extraction deduplicates via warn_once
+    _warn_refusal_without_fallback(
+        api, GenerateConfig(), _refusal_output(_refusal_details("reasoning_extraction"))
+    )
+    # a subsequent rescuable refusal still emits the fallback_models hint
+    _warn_refusal_without_fallback(
+        api, GenerateConfig(), _refusal_output(_refusal_details("cyber"))
+    )
+    assert len(hint_warnings) == 2
+    assert "reasoning_extraction" in hint_warnings[0]
+    assert "fallback_models" not in hint_warnings[0]
+    assert "cyber" in hint_warnings[1]
+    assert "fallback_models" in hint_warnings[1]
+
+
+@pytest.mark.anyio
+async def test_refusal_hint_reasoning_extraction_via_message_flow(
+    hint_warnings: list[str],
+) -> None:
+    """Wire reasoning_extraction refusal flows through without suggesting fallback_models."""
+    init_sample_anthropic_assistant_internal()
+    data = {
+        "id": "msg_test_re",
+        "type": "message",
+        "role": "assistant",
+        "model": REQUESTED_MODEL,
+        "content": [],
+        "stop_reason": "refusal",
+        "stop_details": {
+            "type": "refusal",
+            "category": "reasoning_extraction",
+            "explanation": "This request was declined.",
+        },
+        "usage": {"input_tokens": 412, "output_tokens": 0},
+    }
+    message = cast(Message, construct_type(value=data, type_=Message))
+    output, _pause = await model_output_from_message(None, REQUESTED_MODEL, message, [])
+    assert output.choices[0].stop_reason == "content_filter"
+    assert output.choices[0].stop_details is not None
+    assert output.choices[0].stop_details.category == "reasoning_extraction"
+
+    api = AnthropicAPI(model_name=REQUESTED_MODEL, api_key="test-key")
+    _warn_refusal_without_fallback(api, GenerateConfig(), output)
+    assert len(hint_warnings) == 1
+    assert "reasoning_extraction" in hint_warnings[0]
+    assert "fallback_models" not in hint_warnings[0]
 
 
 # ---------------------------------------------------------------------------
