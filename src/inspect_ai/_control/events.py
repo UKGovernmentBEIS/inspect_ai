@@ -86,6 +86,7 @@ HIGH_SIGNAL_EVENT_TYPES = frozenset(
     {
         "model",
         "tool",
+        "message",
         "error",
         "score",
         "approval",

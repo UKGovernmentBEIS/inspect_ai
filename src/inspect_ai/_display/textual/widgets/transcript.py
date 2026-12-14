@@ -34,6 +34,7 @@ from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._input import InputEvent
 from inspect_ai.event._interrupt import InterruptEvent
 from inspect_ai.event._logger import LoggerEvent
+from inspect_ai.event._message import MessageEvent
 from inspect_ai.event._model import CANCEL_ERRORS, ModelEvent
 from inspect_ai.event._review import ReviewEvent
 from inspect_ai.event._sample_init import SampleInitEvent
@@ -503,6 +504,12 @@ def render_swarm_event(event: SwarmEvent) -> EventDisplay:
     return EventDisplay(f"swarm: {escape(_display_text(event.kind))}", line)
 
 
+def render_message_event(event: MessageEvent) -> EventDisplay:
+    return EventDisplay(
+        f"message: {event.message.role}", Group(*render_message(event.message))
+    )
+
+
 def render_info_event(event: InfoEvent) -> EventDisplay:
     if isinstance(event.data, str):
         content: RenderableType = transcript_markdown(event.data)
@@ -611,6 +618,7 @@ _renderers: list[tuple[Type[Event], EventRenderer]] = [
     (InterruptEvent, render_interrupt_event),
     (ModelEvent, render_model_event),
     (ToolEvent, render_tool_event),
+    (MessageEvent, render_message_event),
     (SubtaskEvent, render_subtask_event),
     (ScoreEvent, render_score_event),
     (InputEvent, render_input_event),
