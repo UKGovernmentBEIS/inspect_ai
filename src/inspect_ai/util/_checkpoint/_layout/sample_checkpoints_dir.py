@@ -18,9 +18,11 @@ The optional ``_<retry>`` suffix on the dir name is omitted until
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
 import shutil
+import stat
 from logging import getLogger
 from pathlib import Path
 from typing import TypeVar
@@ -30,11 +32,13 @@ from pydantic import BaseModel, ValidationError
 
 from inspect_ai._util.asyncfiles import get_async_filesystem, is_s3_filename
 from inspect_ai._util.file import local_path
+from inspect_ai._util.nofollow import Directory, UnsafePathError, is_link
 
-from .._async_fs import async_mkdir
+from .._async_fs import is_local_path, read_bytes, write_bytes
+from ._owned_dirs import create_eval_dir, create_sample_dir, forget_tree
 from ._paths import sample_dir_segment
 from .schemas import Checkpoint, ResticConfig
-from .staging_dir import clear_sample_staging_dir, restic_config_path, restic_dir
+from .staging_dir import clear_sample_staging_dir, restic_config_path
 
 logger = getLogger(__name__)
 
@@ -79,21 +83,36 @@ def sample_dir_name(sample_id: int | str, epoch: int) -> str:
 
 
 def sample_checkpoints_dir(eval_dir: str, sample_id: int | str, epoch: int) -> str:
-    """Return the per-sample checkpoints dir path (no FS side effects)."""
-    return f"{eval_dir}/{sample_dir_name(sample_id, epoch)}"
+    """Return the per-sample checkpoints dir path (no FS side effects).
+
+    A local ``eval_dir`` (a plain path or ``file://`` URI) is resolved to a
+    plain path before the sample dir name is joined onto it, so the path
+    used is the one ``sample_dir_segment`` validated: a ``%`` in a sample id
+    is never percent-decoded.
+    """
+    base = eval_dir if is_s3_filename(eval_dir) else local_path(eval_dir)
+    return f"{base}/{sample_dir_name(sample_id, epoch)}"
 
 
 async def ensure_sample_checkpoints_dir(
     eval_dir: str, sample_id: int | str, epoch: int
 ) -> str:
-    """Create (idempotent) and return the sample checkpoints dir path.
+    """Create and return the sample checkpoints dir path.
 
-    Single mkdir — for local fs, ``async_mkdir`` resolves to
-    ``makedirs`` which creates parents; for S3, it's a no-op (no
-    directory concept).
+    On a local filesystem the eval checkpoints dir and the sample dir are
+    created if absent. An existing one is used only if this process
+    created it (a sample retry, or hydration after the retry startup
+    copy); anything else there raises ``UnsafePathError`` (see
+    ``_owned_dirs``). Object stores have no directories, so nothing is
+    created there.
     """
     sample_dir = sample_checkpoints_dir(eval_dir, sample_id, epoch)
-    await async_mkdir(sample_dir)
+    if is_local_path(eval_dir):
+        base = local_path(eval_dir)
+        await create_eval_dir(base, exclusive=False)
+        await create_sample_dir(
+            base, sample_dir_name(sample_id, epoch), exclusive=False
+        )
     return sample_dir
 
 
@@ -109,9 +128,10 @@ async def ensure_restic_config(sample_root: str) -> ResticConfig:
     is the first file written into it.
     """
     path = restic_config_path(sample_root)
-    if await get_async_filesystem().exists(path):
+    try:
         return await _load_model_json(path, ResticConfig)
-    await async_mkdir(restic_dir(sample_root))
+    except FileNotFoundError:
+        pass
     config = ResticConfig(restic_password=secrets.token_urlsafe(32))
     await _write_model_json(path, config)
     return config
@@ -198,9 +218,7 @@ async def _read_checkpoint_file(
     result — orphan discard would delete its snapshot, the next fire
     would reuse its id and overwrite it.
     """
-    raw = await get_async_filesystem().read_file(
-        f"{sample_checkpoints_dir}/{checkpoint_file_name(n)}"
-    )
+    raw = await read_bytes(f"{sample_checkpoints_dir}/{checkpoint_file_name(n)}")
     try:
         return Checkpoint.model_validate_json(raw)
     except ValidationError:
@@ -240,12 +258,20 @@ async def _delete_tree_checkpoints_first(target: str) -> None:
 
     Checkpoint files (matched by base name at any depth) go first, newest
     first: they are the commit point, so an interrupted delete leaves at
-    most an older checkpoint behind.
+    most an older checkpoint behind. A local ``target`` that is a link or
+    not a directory raises ``UnsafePathError``; links inside it are
+    removed, not followed.
     """
     if not is_s3_filename(target):
 
         def rmtree_checkpoints_first() -> None:
             root = Path(local_path(target))
+            st = os.lstat(root)
+            if is_link(st) or not stat.S_ISDIR(st.st_mode):
+                raise UnsafePathError(
+                    f"Refusing to delete {root}: it is a link or not a directory."
+                )
+            forget_tree(str(root))
             for checkpoint_file in sorted(
                 (f for f in root.rglob("ckpt-*.json") if f.is_file()),
                 key=lambda f: checkpoint_file_id(f.name) or 0,
@@ -284,12 +310,13 @@ async def write_checkpoint_file(
 ) -> str:
     """Write ``ckpt-NNNNN.json`` for this checkpoint. Returns the path.
 
-    Non-atomic on purpose. Per ``checkpointing-working.md`` §4d, the
+    Need not be atomic. Per ``checkpointing-working.md`` §4d, the
     commit point is "checkpoint file that parses": resume globs
     ``ckpt-*.json``, parse-and-skips torn / missing entries, and falls
     back to the prior parseable checkpoint file. A mid-write crash
     costs at most one checkpoint's progress — same as crashing before
-    the file starts.
+    the file starts. A local file is written through a temporary file
+    and a rename, without following links (see ``write_bytes``).
     """
     path = f"{sample_checkpoints_dir}/{checkpoint_file_name(checkpoint.checkpoint_id)}"
     await _write_model_json(path, checkpoint)
@@ -299,38 +326,56 @@ async def write_checkpoint_file(
 async def _list_checkpoint_ids(sample_dir: str) -> list[int]:
     """Return every checkpoint id present as ``ckpt-NNNNN.json`` in ``sample_dir``.
 
-    Unsorted. Names that don't parse as an int are silently skipped.
-    Works over any ``AsyncFilesystem``-supported scheme; a missing dir
-    yields nothing, so no existence pre-check is needed — S3 has no
-    real directories, and ``AsyncFilesystem.exists(prefix)`` returns
-    False for an S3 dir prefix even when files exist under it.
+    Unsorted. Names that are not checkpoint file names are skipped. A
+    missing dir yields nothing, so no existence pre-check is needed — S3
+    has no real directories, and ``AsyncFilesystem.exists(prefix)``
+    returns False for an S3 dir prefix even when files exist under it. A
+    local dir is listed with its links (see ``_local_names``).
     """
+    if is_local_path(sample_dir):
+        names = await anyio.to_thread.run_sync(_local_names, local_path(sample_dir))
+    else:
+        names = []
+        try:
+            async for uri in get_async_filesystem().iter_files(
+                sample_dir, pattern="ckpt-*.json"
+            ):
+                names.append(uri.rsplit("/", 1)[-1])
+        except FileNotFoundError:
+            pass
     ids: list[int] = []
-    try:
-        async for uri in get_async_filesystem().iter_files(
-            sample_dir, pattern="ckpt-*.json"
-        ):
-            checkpoint_id = checkpoint_file_id(uri.rsplit("/", 1)[-1])
-            if checkpoint_id is not None:
-                ids.append(checkpoint_id)
-    except FileNotFoundError:
-        pass
+    for name in names:
+        checkpoint_id = checkpoint_file_id(name)
+        if checkpoint_id is not None:
+            ids.append(checkpoint_id)
     return ids
 
 
+def _local_names(path: str) -> list[str]:
+    """Entry names in a local dir (missing → []); a link at ``path`` raises.
+
+    Every entry is named, links included, so a link at a checkpoint file
+    name is refused when it is read rather than skipped.
+    """
+    try:
+        with Directory(path):
+            return os.listdir(path)
+    except FileNotFoundError:
+        return []
+
+
 async def _load_model_json(path: str, model_cls: type[_M]) -> _M:
-    """Load a pydantic model from a JSON file via ``AsyncFilesystem``."""
-    raw = await get_async_filesystem().read_file(path)
+    """Load a pydantic model from a JSON file, without following a local link."""
+    raw = await read_bytes(path)
     return model_cls.model_validate_json(raw)
 
 
 async def _write_model_json(path: str, model: BaseModel) -> None:
     """Write a pydantic model to a JSON file via ``AsyncFilesystem``.
 
-    Pretty-printed (``indent=2``); non-atomic. ``exclude_none`` keeps
-    opt-in fields (e.g. ``SnapshotDetails.files``) out of the file when
-    unset — no other field is ever ``None``.
+    Pretty-printed (``indent=2``). ``exclude_none`` keeps opt-in fields
+    (e.g. ``SnapshotDetails.files``) out of the file when unset — no
+    other field is ever ``None``. A local file is written without
+    following links (see ``write_bytes``).
     """
-    await get_async_filesystem().write_file(
-        path, model.model_dump_json(indent=2, exclude_none=True).encode()
-    )
+    await write_bytes(path, model.model_dump_json(indent=2, exclude_none=True).encode())

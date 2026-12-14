@@ -1146,7 +1146,11 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     # the attempt's log starts here: a queued task holds no recorder entry,
     # temporary file or buffer database. A failure escapes task_run, and the
     # dispatcher reports it as an errored attempt (see unwritten_task_log)
-    await logger.init()
+    await logger.init(
+        checkpoints_dir=lambda log: eval_checkpoints_dir_from_config(
+            log, checkpoint, eval_checkpoint
+        )
+    )
     location = logger.location
     assert location is not None
 

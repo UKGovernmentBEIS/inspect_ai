@@ -6,12 +6,11 @@ import importlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from inspect_ai._util.asyncfiles import get_async_filesystem
+from inspect_ai._util.nofollow import UnsafePathError
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
     _read_restic_config,
@@ -319,29 +318,21 @@ async def test_scan_committed_checkpoints_propagates_read_errors(
                 host=_info(f"snap-{checkpoint_id}"),
             ),
         )
-    real_fs = get_async_filesystem()
+    module = importlib.import_module(
+        "inspect_ai.util._checkpoint._layout.sample_checkpoints_dir"
+    )
+    real_read = module.read_bytes
 
-    class _FlakyFs:
-        def __getattr__(self, name: str) -> Any:
-            return getattr(real_fs, name)
-
-        async def read_file(self, filename: str) -> bytes:
-            if filename.endswith("ckpt-00003.json"):
-                raise error_type("checkpoint read failed")
-            return await real_fs.read_file(filename)
+    async def flaky_read(path: str) -> bytes:
+        if path.endswith("ckpt-00003.json"):
+            raise error_type("checkpoint read failed")
+        return await real_read(path)
 
     # Resolve the submodule explicitly: the `_layout` package re-exports a
     # *function* named `sample_checkpoints_dir`, so a dotted `patch` target
     # (or `from _layout import sample_checkpoints_dir`) lands on that
     # function instead of the module on Python 3.10.
-    module = importlib.import_module(
-        "inspect_ai.util._checkpoint._layout.sample_checkpoints_dir"
-    )
-    with patch.object(
-        module,
-        "get_async_filesystem",
-        return_value=_FlakyFs(),
-    ):
+    with patch.object(module, "read_bytes", flaky_read):
         with pytest.raises(error_type, match="checkpoint read failed"):
             await scan_committed_checkpoints(sample_dir)
         if error_type is FileNotFoundError:
@@ -553,3 +544,177 @@ async def test_scan_torn_only_checkpoint_file_is_uncommitted(
     finally:
         module.logger.removeHandler(caplog.handler)
     assert any("none parse" in r.getMessage() for r in caplog.records)
+
+
+# -- links and pre-existing directories ----------------------------------
+
+
+def _symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError as ex:
+        pytest.skip(f"cannot create symbolic links here: {ex}")
+
+
+def _tree(root: Path) -> dict[str, bytes | None]:
+    """Every path under ``root`` with a regular file's bytes (``None`` otherwise)."""
+    return {
+        p.relative_to(root).as_posix(): (
+            p.read_bytes() if p.is_file() and not p.is_symlink() else None
+        )
+        for p in root.rglob("*")
+    }
+
+
+@pytest.mark.parametrize(
+    "existing", ["eval_dir", "eval_dir_link", "sample_dir", "sample_dir_link"]
+)
+async def test_ensure_refuses_existing_dir_not_created_by_eval(
+    tmp_path: Path, existing: str
+) -> None:
+    """An existing eval or sample dir is used only if this process created it."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    eval_dir = tmp_path / "a.checkpoints"
+    if existing == "eval_dir":
+        eval_dir.mkdir()
+    elif existing == "eval_dir_link":
+        _symlink(eval_dir, outside)
+    else:
+        await ensure_sample_checkpoints_dir(str(eval_dir), "other", 0)
+        if existing == "sample_dir":
+            (eval_dir / "s__0").mkdir()
+        else:
+            _symlink(eval_dir / "s__0", outside)
+
+    with pytest.raises(UnsafePathError, match="Refusing to use"):
+        await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0)
+    assert list(outside.iterdir()) == []
+
+
+async def test_ensure_after_delete_recreates_sample_dir(tmp_path: Path) -> None:
+    """A sample re-run from scratch in the same attempt gets a new dir."""
+    eval_dir = str(tmp_path / "a.checkpoints")
+    sample_dir = await ensure_sample_checkpoints_dir(eval_dir, "s", 0)
+    await write_checkpoint_file(
+        sample_checkpoints_dir=sample_dir,
+        checkpoint=_checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ),
+    )
+    await delete_sample_checkpoints_dir(
+        eval_dir, "s", 0, log_location=str(tmp_path / "a.eval")
+    )
+
+    assert await ensure_sample_checkpoints_dir(eval_dir, "s", 0) == sample_dir
+    assert list(Path(sample_dir).iterdir()) == []
+
+
+async def test_scan_refuses_link_at_checkpoint_file(tmp_path: Path) -> None:
+    sample_dir = await ensure_sample_checkpoints_dir(
+        str(tmp_path / "a.checkpoints"), "s", 0
+    )
+    elsewhere = await write_checkpoint_file(
+        sample_checkpoints_dir=str(tmp_path),
+        checkpoint=_checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ),
+    )
+    _symlink(Path(sample_dir) / "ckpt-00001.json", Path(elsewhere))
+
+    with pytest.raises(UnsafePathError, match="link"):
+        await scan_latest_committed_checkpoint(sample_dir)
+    with pytest.raises(UnsafePathError, match="link"):
+        await scan_committed_checkpoints(sample_dir)
+
+
+async def test_restic_config_refuses_link(tmp_path: Path) -> None:
+    sample_dir = await ensure_sample_checkpoints_dir(
+        str(tmp_path / "a.checkpoints"), "s", 0
+    )
+    (Path(sample_dir) / "restic").mkdir()
+    target = tmp_path / "config.json"
+    target.write_text('{"restic_password": "pw"}')
+    _symlink(Path(sample_dir) / "restic" / "restic-config.json", target)
+
+    with pytest.raises(UnsafePathError, match="link"):
+        await ensure_restic_config(sample_dir)
+
+
+async def test_write_checkpoint_file_replaces_link_at_name(tmp_path: Path) -> None:
+    sample_dir = await ensure_sample_checkpoints_dir(
+        str(tmp_path / "a.checkpoints"), "s", 0
+    )
+    target = tmp_path / "target"
+    target.write_bytes(b"outside")
+    _symlink(Path(sample_dir) / "ckpt-00001.json", target)
+
+    path = await write_checkpoint_file(
+        sample_checkpoints_dir=sample_dir,
+        checkpoint=_checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ),
+    )
+
+    assert not Path(path).is_symlink()
+    assert Checkpoint.model_validate_json(Path(path).read_bytes()).checkpoint_id == 1
+    assert target.read_bytes() == b"outside"
+
+
+async def test_delete_sample_checkpoints_dir_refuses_link(tmp_path: Path) -> None:
+    eval_dir = tmp_path / "a.checkpoints"
+    await ensure_sample_checkpoints_dir(str(eval_dir), "other", 0)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "ckpt-00001.json").write_text("{}")
+    _symlink(eval_dir / "s__0", outside)
+
+    with pytest.raises(UnsafePathError, match="Refusing to delete"):
+        await delete_sample_checkpoints_dir(
+            str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
+        )
+    assert (outside / "ckpt-00001.json").exists()
+
+
+@pytest.mark.parametrize("sample_id", ["%2e%2e%2fvictim", "a#b?c", "50%", "%41"])
+async def test_file_uri_eval_dir_keeps_sample_id_literal(
+    tmp_path: Path, sample_id: str
+) -> None:
+    """With a ``file://`` eval dir, a sample id is never percent-decoded.
+
+    The write, the resume lookup and the delete all use the directory
+    named by the id itself.
+    """
+    logs = tmp_path / "log dir"
+    logs.mkdir()
+    (logs / "victim__1").mkdir()
+    (logs / "victim__1" / "keep").write_text("keep")
+    eval_path = logs / "a.checkpoints"
+    eval_uri = eval_path.as_uri()
+    literal = eval_path / f"{sample_id}__1"
+
+    sample_dir = await ensure_sample_checkpoints_dir(eval_uri, sample_id, 1)
+    assert sample_dir == str(literal)
+    assert sample_checkpoints_dir(eval_uri, sample_id, 1) == str(literal)
+    await write_checkpoint_file(
+        sample_checkpoints_dir=sample_dir,
+        checkpoint=_checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ),
+    )
+    assert [p.name for p in eval_path.iterdir()] == [literal.name]
+    found = await scan_latest_committed_checkpoint(
+        sample_checkpoints_dir(eval_uri, sample_id, 1)
+    )
+    assert found is not None and found.checkpoint_id == 1
+    before = _tree(tmp_path)
+
+    await delete_sample_checkpoints_dir(
+        eval_uri, sample_id, 1, log_location=(logs / "a.eval").as_uri()
+    )
+
+    assert not literal.exists()
+    after = _tree(tmp_path)
+    assert {k: v for k, v in before.items() if not k.startswith("log dir/a.")} == {
+        k: v for k, v in after.items() if not k.startswith("log dir/a.")
+    }

@@ -10,7 +10,7 @@ import anyio
 import pytest
 
 import inspect_ai._eval.task.run as task_run_module
-from inspect_ai import Task, eval_async, eval_retry_async, task
+from inspect_ai import Task, eval_async, eval_retry_async, eval_set, task
 from inspect_ai._control.cancel import drain_task
 from inspect_ai._control.eval_state import get_eval_state
 from inspect_ai.dataset import Sample
@@ -364,3 +364,37 @@ async def test_retention_keeps_checkpoints_when_a_retry_reruns_a_sample(
         # its solver finished, so it resumes from the agent_complete checkpoint
         "2 resume_for_scoring" if failure == "unserializable" else "2 resume",
     ]
+
+
+def test_eval_set_rerun_resumes_from_checkpoint(tmp_path: Path) -> None:
+    """Re-running an eval set resumes a failed sample from its checkpoint.
+
+    The re-run writes a new log, copies the prior checkpoints into a new
+    checkpoints dir, and the sample resumes there.
+    """
+    checkpoints_location = tmp_path / "checkpoints"
+    attempts_file = tmp_path / "attempts.txt"
+    log_dir = str(tmp_path / "logs")
+
+    def run() -> bool:
+        success, _ = eval_set(
+            _checkpoint_record_attempt_task(
+                str(checkpoints_location), str(attempts_file), "error"
+            ),
+            log_dir=log_dir,
+            model="mockllm/model",
+            retry_attempts=0,
+            max_samples=1,
+        )
+        return success
+
+    assert not run()
+    first_dirs = sorted(checkpoints_location.glob("*.checkpoints"))
+    assert len(first_dirs) == 1
+
+    assert run()
+    assert [
+        line for line in attempts_file.read_text().splitlines() if line[0] == "2"
+    ] == ["2 initial", "2 resume"]
+    # the re-run's own checkpoints dir was deleted after it succeeded
+    assert sorted(checkpoints_location.glob("*.checkpoints")) == first_dirs

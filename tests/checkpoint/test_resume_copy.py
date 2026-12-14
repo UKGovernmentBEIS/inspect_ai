@@ -10,12 +10,19 @@ copy helpers are covered in ``test_fs_copy_s3.py``.
 
 from __future__ import annotations
 
+import os
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 import inspect_ai.util._checkpoint._resume_copy as resume_copy
+from inspect_ai._util.nofollow import UnsafePathError
+from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
+    ensure_restic_config,
+    ensure_sample_checkpoints_dir,
+)
 from inspect_ai.util._checkpoint._layout.schemas import Checkpoint, SnapshotDetails
 from inspect_ai.util._checkpoint._resume_copy import copy_resume_payloads
 
@@ -178,3 +185,113 @@ async def test_copy_resume_payloads_copies_incomplete_sample_dirs_verbatim(
     assert not (dest_eval / "s1__1" / "restic" / "sandboxes" / "torn").exists()
     assert (dest_eval / "s2__1" / "restic" / "restic-config.json").read_text() == "{}"
     assert not list((dest_eval / "s2__1").glob("ckpt-*.json"))
+
+
+def _symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError as ex:
+        pytest.skip(f"cannot create symbolic links here: {ex}")
+
+
+@pytest.mark.parametrize(
+    "link", ["s1__1/ckpt-00001.json", "s1__1/restic/host", "s2__1", "eval_dir"]
+)
+async def test_copy_resume_payloads_refuses_links_in_source(
+    tmp_path: Path, link: str
+) -> None:
+    """A link at a file or directory of the source tree fails the copy."""
+    outside = tmp_path / "outside"
+    _build_payload(outside, checkpoint_ids=[1])
+    source_eval = tmp_path / "old.checkpoints"
+    _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
+    (source_eval / "s2__1").mkdir()
+    if link == "eval_dir":
+        source_eval.rename(tmp_path / "real.checkpoints")
+        _symlink(source_eval, tmp_path / "real.checkpoints")
+    else:
+        at = source_eval / link
+        if at.is_dir():
+            shutil.rmtree(at)
+        else:
+            at.unlink()
+        _symlink(at, outside.joinpath(*Path(link).parts[1:]))
+
+    with pytest.raises(UnsafePathError, match="link"):
+        await copy_resume_payloads(
+            source_eval_dir=str(source_eval),
+            destination_eval_dir=str(tmp_path / "new.checkpoints"),
+        )
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+async def test_copy_resume_payloads_refuses_non_regular_file(tmp_path: Path) -> None:
+    source_eval = tmp_path / "old.checkpoints"
+    _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
+    os.mkfifo(source_eval / "s1__1" / "restic" / "fifo")
+
+    with pytest.raises(UnsafePathError, match="not a regular file"):
+        await copy_resume_payloads(
+            source_eval_dir=str(source_eval),
+            destination_eval_dir=str(tmp_path / "new.checkpoints"),
+        )
+
+
+@pytest.mark.parametrize("existing", ["eval_dir", "eval_dir_link"])
+async def test_copy_resume_payloads_refuses_existing_destination(
+    tmp_path: Path, existing: str
+) -> None:
+    """The destination eval dir is created by the copy, never adopted."""
+    source_eval = tmp_path / "old.checkpoints"
+    _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    dest_eval = tmp_path / "new.checkpoints"
+    if existing == "eval_dir":
+        dest_eval.mkdir()
+    else:
+        _symlink(dest_eval, outside)
+
+    with pytest.raises(UnsafePathError, match="already exists"):
+        await copy_resume_payloads(
+            source_eval_dir=str(source_eval),
+            destination_eval_dir=str(dest_eval),
+        )
+    assert list(outside.iterdir()) == []
+
+
+async def test_copy_payload_files_refuses_existing_entry_in_destination(
+    tmp_path: Path,
+) -> None:
+    """Directories under the destination are created exclusively."""
+    source = tmp_path / "old.checkpoints" / "s1__1"
+    _build_payload(source, checkpoint_ids=[1])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    dest = tmp_path / "staging"
+    dest.mkdir()
+    _symlink(dest / "restic", outside)
+
+    with pytest.raises(UnsafePathError, match="already exists"):
+        await resume_copy.copy_payload_files(str(source), str(dest))
+    assert list(outside.iterdir()) == []
+
+
+async def test_copied_sample_dirs_are_used_by_the_resumed_attempt(
+    tmp_path: Path,
+) -> None:
+    """Hydration and a later retry of the sample write into the copied dir."""
+    source_eval = tmp_path / "old.checkpoints"
+    _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
+    dest_eval = tmp_path / "new.checkpoints"
+    await copy_resume_payloads(
+        source_eval_dir=str(source_eval), destination_eval_dir=str(dest_eval)
+    )
+
+    for _ in range(2):
+        sample_dir = await ensure_sample_checkpoints_dir(str(dest_eval), "s1", 1)
+        assert sample_dir == str(dest_eval / "s1__1")
+        assert (await ensure_restic_config(sample_dir)).restic_password == "pw"
+    assert await ensure_sample_checkpoints_dir(str(dest_eval), "s3", 1) == str(
+        dest_eval / "s3__1"
+    )

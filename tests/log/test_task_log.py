@@ -1224,6 +1224,50 @@ def _seed_logger(recorder: Recorder) -> TaskLoggerShim:
     return logger
 
 
+@pytest.mark.parametrize("companion", ["dir", "dangling_link"])
+async def test_task_logger_init_skips_name_with_existing_checkpoints_dir(
+    tmp_path: Path, companion: str
+) -> None:
+    """A log name whose checkpoints dir exists is skipped like an existing log."""
+    from inspect_ai._util.log_layout import eval_checkpoints_dir
+
+    recorder = EvalRecorder(str(tmp_path))
+    logger = _seed_logger(recorder)
+    logger._prior_created = None
+    logger._process_updates_recorded = 0
+    logger.eval = logger.eval.model_copy(
+        update={"config": EvalConfig(log_realtime=False)}
+    )
+    first = recorder._log_file_path(logger.eval)
+    taken = Path(eval_checkpoints_dir(first, None))
+    if companion == "dir":
+        taken.mkdir()
+    else:
+        taken.symlink_to(tmp_path / "missing")
+
+    await logger.init(checkpoints_dir=lambda log: eval_checkpoints_dir(log, None))
+
+    assert _initialized_location(logger) != first
+    assert logger.eval.created == "2026-05-18T00:00:02+00:00"
+
+
+def test_task_logger_clamps_prior_created_to_now() -> None:
+    """A prior log's `created` in the future does not move the new log name there."""
+    from datetime import datetime, timedelta, timezone
+
+    logger = _seed_logger(EvalRecorder("unused"))
+    now = datetime.now(timezone.utc)
+    logger.eval = logger.eval.model_copy(
+        update={"created": now.isoformat(timespec="seconds")}
+    )
+    logger._prior_created = (now + timedelta(days=365)).isoformat()
+
+    logger._bump_created_past_prior()
+
+    created = datetime.fromisoformat(logger.eval.created)
+    assert now < created <= now + timedelta(seconds=2)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX shared buffer lifecycle")
 async def test_shared_buffer_waits_for_first_successful_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

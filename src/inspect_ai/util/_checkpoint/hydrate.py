@@ -57,6 +57,7 @@ from shortuuid import uuid as shortuuid
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import get_async_filesystem
 from inspect_ai._util.file import file, local_path
+from inspect_ai._util.nofollow import Directory
 from inspect_ai._util.trace import trace_action, trace_message
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.event._event import Event
@@ -923,7 +924,11 @@ def _validate_resume_state(
             continue
 
         try:
-            checkpoint = Checkpoint.model_validate_json(checkpoint_file.read_bytes())
+            with (
+                Directory(sample_dir) as directory,
+                directory.open_file(checkpoint_file.name) as f,
+            ):
+                checkpoint = Checkpoint.model_validate_json(f.read())
         except (ValueError, OSError):
             continue
         if checkpoint.checkpoint_id != filename_id:

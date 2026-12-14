@@ -200,16 +200,13 @@ class Directory:
         :class:`UnsafePathError`. A missing file raises ``FileNotFoundError``.
         """
         *dirs, name = _parts(rel)
+        if dirs:
+            with self.subdir("/".join(dirs)) as parent:
+                return parent.open_file(name)
         flags = os.O_RDONLY | _BINARY
+        path = self.path / name
         if self._fd is None:
             self._check()
-            path = self.path
-            for part in dirs:
-                path = path / part
-                st = os.lstat(path)
-                if is_link(st) or not stat.S_ISDIR(st.st_mode):
-                    raise _refused(path, "directory")
-            path = path / name
             st = os.lstat(path)
             if is_link(st) or not stat.S_ISREG(st.st_mode):
                 raise _refused(path, "regular file")
@@ -218,11 +215,38 @@ class Directory:
                 os.close(fd)
                 raise UnsafePathError(f"{path} was replaced while it was opened.")
             return os.fdopen(fd, "rb")
+        try:
+            fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._fd)
+        except OSError as ex:
+            if ex.errno == errno.ELOOP:
+                raise _refused(path, "regular file") from ex
+            raise
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise _refused(path, "regular file")
+        return os.fdopen(fd, "rb")
+
+    def subdir(self, rel: str) -> Directory:
+        """Open the directory at ``rel`` below this one.
+
+        ``rel`` is ``/``-separated. A link at any component, or anything but
+        a directory, raises :class:`UnsafePathError`. A missing directory
+        raises ``FileNotFoundError``. The caller closes the result.
+        """
+        parts = _parts(rel)
+        path = self.path
+        if self._fd is None:
+            self._check()
+            for part in parts[:-1]:
+                path = path / part
+                st = os.lstat(path)
+                if is_link(st) or not stat.S_ISDIR(st.st_mode):
+                    raise _refused(path, "directory")
+            return Directory(path / parts[-1])
         opened: list[int] = []
         try:
             current = self._fd
-            path = self.path
-            for part in dirs:
+            for part in parts:
                 path = path / part
                 try:
                     current = open_dir(part, parent=current)
@@ -231,22 +255,24 @@ class Directory:
                         raise _refused(path, "directory") from ex
                     raise
                 opened.append(current)
-            path = path / name
-            try:
-                fd = os.open(
-                    name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current
-                )
-            except OSError as ex:
-                if ex.errno == errno.ELOOP:
-                    raise _refused(path, "regular file") from ex
-                raise
+            fd = opened.pop()
         finally:
             for handle in opened:
                 os.close(handle)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
-            raise _refused(path, "regular file")
-        return os.fdopen(fd, "rb")
+        directory = Directory.__new__(Directory)
+        directory.path = path
+        directory._fd = fd
+        directory._stat = os.fstat(fd)
+        return directory
+
+    def mkdir(self, name: str, mode: int = 0o777) -> None:
+        """Create the directory ``name``; fail if any entry, a link included, has that name."""
+        _check_name(name)
+        if self._fd is None:
+            self._check()
+            os.mkdir(self.path / name, mode)
+        else:
+            os.mkdir(name, mode, dir_fd=self._fd)
 
     def create_file(self, name: str, mode: int = 0o666) -> BinaryIO:
         """Create ``name`` for writing; fail if any entry, a link included, has that name."""

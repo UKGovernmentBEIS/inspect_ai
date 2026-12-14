@@ -129,6 +129,41 @@ def test_open_file_refuses_non_regular_file(handles: str, work: Path) -> None:
             directory.open_file("fifo")
 
 
+def test_subdir_opens_nested_directory(handles: str, work: Path) -> None:
+    (work / "a" / "b").mkdir(parents=True)
+    (work / "a" / "b" / "c").write_bytes(b"content")
+    with Directory(work) as directory, directory.subdir("a/b") as sub:
+        assert sub.path == work / "a" / "b"
+        with sub.open_file("c") as f:
+            assert f.read() == b"content"
+
+
+@pytest.mark.parametrize("rel", ["sub", "sub/inner", "real/sub"])
+def test_subdir_refuses_link_at_any_component(
+    handles: str, work: Path, outside: Path, rel: str
+) -> None:
+    (outside / "inner").mkdir()
+    (work / "real").mkdir()
+    symlink(work / "sub", outside)
+    symlink(work / "real" / "sub", outside)
+    with Directory(work) as directory, pytest.raises(UnsafePathError, match="link"):
+        directory.subdir(rel).close()
+
+
+def test_mkdir_creates_directory_and_refuses_existing_link(
+    handles: str, work: Path, outside: Path
+) -> None:
+    symlink(work / "link", outside)
+    with Directory(work) as directory:
+        directory.mkdir("new")
+        with pytest.raises(FileExistsError):
+            directory.mkdir("new")
+        with pytest.raises(FileExistsError):
+            directory.mkdir("link")
+    assert (work / "new").is_dir()
+    assert sorted(p.name for p in outside.iterdir()) == ["target"]
+
+
 @pytest.mark.parametrize("rel", ["", "..", "a/../b", "/abs"])
 def test_open_file_rejects_invalid_names(handles: str, work: Path, rel: str) -> None:
     with Directory(work) as directory, pytest.raises(ValueError):
