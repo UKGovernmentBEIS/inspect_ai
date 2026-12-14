@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import version as package_version
 from logging import getLogger
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
@@ -23,11 +23,10 @@ from inspect_ai.event._timeline import (
     timeline_build,
 )
 from inspect_ai.event._tool import ToolEvent
-from inspect_ai.log._file import is_log_file
+from inspect_ai.log._file import read_eval_log_async
 from inspect_ai.log._log import EvalLog, EvalSample
 from inspect_ai.model._chat_message import (
     ChatMessage,
-    ChatMessageAssistant,
     ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
@@ -39,8 +38,7 @@ from . import _atif_types as atif
 from ._common import (
     UnsupportedLogStatus,
     check_writable,
-    open_log_samples,
-    write_file,
+    log_samples,
 )
 from ._reasoning import readable_reasoning
 
@@ -55,37 +53,36 @@ _ATIF_STATUSES = ("success", "error", "cancelled")
 
 async def convert_atif(log: str, log_dir: str, overwrite: bool) -> list[str]:
     """Write a log's ATIF files into `log_dir` (see `write_atif()`)."""
+    header = await read_eval_log_async(log, header_only=True)
+    _check_status(header, log)
     written: list[str] = []
-    async with open_log_samples(log, _check_status) as log_samples:
-        header = log_samples.header
-        async with AsyncFilesystem() as fs:
-            images_written: set[str] = set()
-            async for sample in log_samples.samples():
-                uuid = _check_uuid(sample.uuid, sample.id, sample.epoch, log)
-                images: dict[str, bytes] = {}
-                trajectory = sample_trajectory(sample, header, images)
-                if trajectory is None:
-                    logger.warning(
-                        f"Sample {sample.id} (epoch {sample.epoch}) of log {log} "
-                        "gives no ATIF step: it gets no trajectory file."
-                    )
-                    continue
-                for name, data in images.items():
-                    path = f"{log_dir}/{name}"
-                    if path in images_written:
-                        continue
-                    await check_writable(fs, [path], overwrite)
-                    await write_file(fs, path, data)
-                    images_written.add(path)
-                    written.append(path)
-                path = f"{log_dir}/{uuid}.json"
-                await check_writable(fs, [path], overwrite)
-                await write_file(
-                    fs,
-                    path,
-                    trajectory.model_dump_json(exclude_none=True, indent=2).encode(),
+    images_written: set[str] = set()
+    async with AsyncFilesystem() as fs:
+        async for sample in log_samples(log, fs):
+            uuid = _check_uuid(sample.uuid, sample.id, sample.epoch, log)
+            images: dict[str, bytes] = {}
+            trajectory = sample_trajectory(sample, header, images)
+            if trajectory is None:
+                logger.warning(
+                    f"Sample {sample.id} (epoch {sample.epoch}) of log {log} "
+                    "gives no ATIF step: it gets no trajectory file."
                 )
+                continue
+            for name, data in images.items():
+                path = f"{log_dir}/{name}"
+                if path in images_written:
+                    continue
+                await check_writable(fs, [path], overwrite)
+                await fs.write_file(path, data)
+                images_written.add(path)
                 written.append(path)
+            path = f"{log_dir}/{uuid}.json"
+            await check_writable(fs, [path], overwrite)
+            await fs.write_file(
+                path,
+                trajectory.model_dump_json(exclude_none=True, indent=2).encode(),
+            )
+            written.append(path)
     return written
 
 
@@ -103,7 +100,7 @@ def _check_uuid(uuid: str | None, id: int | str, epoch: int, log: str) -> str:
             f"Sample {id} (epoch {epoch}) of log {log} has no uuid (logs "
             "written before Inspect 0.3.70), which ATIF file names need."
         )
-    if not _SAFE_UUID.fullmatch(uuid) or is_log_file(f"{uuid}.json", [".json"]):
+    if not _SAFE_UUID.fullmatch(uuid):
         raise ValueError(
             f"Sample {id} (epoch {epoch}) of log {log} has uuid '{uuid}', "
             "which cannot be used as an ATIF file name."
@@ -162,29 +159,12 @@ def _agent_name(header: EvalLog) -> str:
     return eval_plan_agent_name(header.plan) or PKG_NAME
 
 
-class _CallIds(NamedTuple):
-    """The ids of a tool call."""
-
-    model: str
-    """The id the model gave."""
-
-    agent: str
-    """The id the agent received."""
-
-
 @dataclass
 class _Draft:
     """A step under construction."""
 
     fields: dict[str, Any]
-    calls: list[_CallIds] = field(default_factory=list)
-    """The ids of each tool call."""
-    message_id: str | None = None
-    """The id of the assistant message that proposed the calls."""
     results: list[atif.ObservationResult] = field(default_factory=list)
-
-
-_NESTED_TOOL_AGENT_PREFIX = "tool-agent-"
 
 
 class _SpanBuilder:
@@ -226,7 +206,7 @@ class _SpanBuilder:
     def steps(self) -> list[atif.Step]:
         drafts: list[_Draft] = []
         seen: set[str] = set()
-        pending: dict[str, _Draft] = {}
+        open_calls: dict[str, _Draft] = {}
         for index, item in enumerate(self.items):
             if isinstance(item, TimelineSpan):
                 ref = (
@@ -234,12 +214,7 @@ class _SpanBuilder:
                     if item.id in self.subagent_ids
                     else None
                 )
-                if item.id.startswith(_NESTED_TOOL_AGENT_PREFIX):
-                    # the span replaces the call's ToolEvent: join its result
-                    # even when the agent gave no trajectory
-                    call_id = item.id[len(_NESTED_TOOL_AGENT_PREFIX) :]
-                    self._join(drafts, pending, call_id, item.agent_result, ref)
-                elif ref is not None and not item.tool_invoked:
+                if ref is not None and not item.tool_invoked:
                     drafts.append(
                         _Draft(
                             {"source": "agent", "message": "", "llm_call_count": 0},
@@ -254,7 +229,7 @@ class _SpanBuilder:
                 continue
             event = item.event
             if isinstance(event, ModelEvent) and _is_agent_call(event):
-                self._turn(event, drafts, seen, pending)
+                self._turn(event, drafts, seen, open_calls)
             elif isinstance(event, ToolEvent):
                 subagent_ref = (
                     [atif.SubagentTrajectoryRef(trajectory_id=event.agent_span_id)]
@@ -264,14 +239,7 @@ class _SpanBuilder:
                 content = (
                     event.error.message if event.error is not None else event.result
                 )
-                self._join(
-                    drafts,
-                    pending,
-                    event.id,
-                    content,
-                    subagent_ref,
-                    event.call_message_id,
-                )
+                self._join(open_calls, event.id, content, subagent_ref)
             elif isinstance(event, CompactionEvent) and not compaction_failed(event):
                 later = next(
                     (
@@ -279,7 +247,7 @@ class _SpanBuilder:
                         for later in self.items[index + 1 :]
                         if isinstance(later, TimelineEvent)
                         and isinstance(later.event, ModelEvent)
-                        and _is_turn(later.event)
+                        and _is_agent_call(later.event)
                     ),
                     None,
                 )
@@ -292,17 +260,17 @@ class _SpanBuilder:
         event: ModelEvent,
         drafts: list[_Draft],
         seen: set[str],
-        pending: dict[str, _Draft],
+        open_calls: dict[str, _Draft],
     ) -> None:
-        self._join_bridged(event.input, pending)
+        self._join_bridged(event.input, open_calls)
         drafts.extend(_input_steps(event.input, seen, self.images))
         if not event.output.choices:
             return
 
         message = event.output.message
         agent_ids = event.agent_tool_call_ids or []
-        calls = [
-            _CallIds(call.id, agent_ids[i] if i < len(agent_ids) else call.id)
+        call_ids = [
+            agent_ids[i] if i < len(agent_ids) else call.id
             for i, call in enumerate(message.tool_calls or [])
         ]
         for tool in event.tools:
@@ -317,90 +285,58 @@ class _SpanBuilder:
                 "reasoning_effort": event.config.reasoning_effort,
                 "tool_calls": [
                     atif.ToolCall(
-                        tool_call_id=ids.agent,
+                        tool_call_id=call_id,
                         function_name=call.function,
                         arguments=call.arguments,
                     )
-                    for call, ids in zip(message.tool_calls or [], calls)
+                    for call, call_id in zip(message.tool_calls or [], call_ids)
                 ]
                 or None,
                 "metrics": _metrics(event),
-            },
-            calls=calls,
-            message_id=message.id,
+            }
         )
         drafts.append(draft)
-        pending.update({ids.agent: draft for ids in calls})
+        open_calls.update({call_id: draft for call_id in call_ids})
 
     def _join_bridged(
-        self, messages: list[ChatMessage], pending: dict[str, _Draft]
+        self, messages: list[ChatMessage], open_calls: dict[str, _Draft]
     ) -> None:
         """Add the results of calls with no `ToolEvent` from a later call's input.
 
-        A call's result is the tool message with its id after the message that
-        proposed it (anywhere in the input when that message is not in it). More
-        than one such tool message is ambiguous and gives no result.
+        An open call's result is the last tool message with its id.
         """
-        proposed = {
-            message.id: index
-            for index, message in enumerate(messages)
-            if isinstance(message, ChatMessageAssistant) and message.id
+        replies = {
+            message.tool_call_id: message
+            for message in messages
+            if isinstance(message, ChatMessageTool)
+            and message.tool_call_id in open_calls
         }
-        for call_id, draft in list(pending.items()):
-            start = proposed.get(draft.message_id or "", -1) + 1
-            replies = [
-                message
-                for message in messages[start:]
-                if isinstance(message, ChatMessageTool)
-                and message.tool_call_id == call_id
-            ]
-            if not replies:
-                continue
-            del pending[call_id]
-            if len(replies) == 1:
-                draft.results.append(
-                    atif.ObservationResult(
-                        source_call_id=call_id,
-                        content=_content(replies[0].content, self.images),
-                    )
+        for call_id, reply in replies.items():
+            open_calls.pop(call_id).results.append(
+                atif.ObservationResult(
+                    source_call_id=call_id,
+                    content=_content(reply.content, self.images),
                 )
+            )
 
     def _join(
         self,
-        drafts: list[_Draft],
-        pending: dict[str, _Draft],
+        open_calls: dict[str, _Draft],
         call_id: str,
         content: ToolResult | None,
         ref: list[atif.SubagentTrajectoryRef] | None,
-        message_id: str | None = None,
     ) -> None:
-        """Add a tool call's result to the step that proposed the call.
+        """Add a tool call's result to the step that last proposed its id.
 
-        A result joins its call by the call id (as the model gave it or as the
-        agent received it), on the step whose message is `message_id` when one
-        is, else on the latest step whose calls have that id. A step where more
-        than one call has the id is ambiguous and gives no result.
+        Call ids are the ids the agent received. A call id names one open call
+        at a time, so a reused id joins the latest call that has it.
         """
-        proposing = [d for d in drafts if any(call_id in ids for ids in d.calls)]
-        if not proposing:
-            return
-        draft = next(
-            (
-                d
-                for d in reversed(proposing)
-                if message_id and d.message_id == message_id
-            ),
-            proposing[-1],
-        )
-        matches = [ids.agent for ids in draft.calls if call_id in ids]
-        for agent_id in matches:
-            if pending.get(agent_id) is draft:
-                del pending[agent_id]
-        if len(matches) != 1:
+        draft = open_calls.pop(call_id, None)
+        if draft is None:
             return
         draft.results.append(
             atif.ObservationResult(
-                source_call_id=matches[0],
+                source_call_id=call_id,
                 content=_content(content, self.images) if content is not None else None,
                 subagent_trajectory_ref=ref,
             )
@@ -464,15 +400,6 @@ def _is_agent_call(event: ModelEvent) -> bool:
     """
     return not event.utility or (
         bool(event.output.choices) and bool(event.output.message.tool_calls)
-    )
-
-
-def _is_turn(event: Any) -> bool:
-    """A model call that gives an agent step."""
-    return (
-        isinstance(event, ModelEvent)
-        and _is_agent_call(event)
-        and bool(event.output.choices)
     )
 
 

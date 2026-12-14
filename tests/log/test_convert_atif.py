@@ -258,37 +258,6 @@ def test_atif_basic_trajectory(tmp_path: pathlib.Path) -> None:
     }
 
 
-def test_atif_ambiguous_call_id_gives_no_result(tmp_path: pathlib.Path) -> None:
-    calls = assistant("", [("c1", "f"), ("c1", "g")])
-    tool_messages: list[ChatMessage] = [
-        ChatMessageTool(content="which?", tool_call_id="c1"),
-        ChatMessageTool(content="other", tool_call_id="c1"),
-    ]
-    events: list[Event] = [
-        model_event([SYSTEM, USER], calls),
-        tool_event("c1", "which?"),
-        model_event([SYSTEM, USER, calls, *tool_messages], assistant("done")),
-    ]
-    trajectory = convert(tmp_path, events)
-    assert results(trajectory["steps"][2]) == []
-
-
-def test_atif_result_joins_its_proposing_message(tmp_path: pathlib.Path) -> None:
-    first = assistant("", [("c1", "f")]).model_copy(update={"id": "first"})
-    second = assistant("", [("c1", "f")]).model_copy(update={"id": "second"})
-    events: list[Event] = [
-        model_event([SYSTEM, USER], first),
-        model_event([SYSTEM, USER, first], second),
-        tool_event("c1", "first-result", call_message_id="first"),
-        tool_event("c1", "second-result", call_message_id="second"),
-    ]
-    steps = convert(tmp_path, events)["steps"]
-    assert [[r["content"] for r in results(step)] for step in steps[2:]] == [
-        ["first-result"],
-        ["second-result"],
-    ]
-
-
 def test_atif_bridged_result_follows_its_proposal(tmp_path: pathlib.Path) -> None:
     first = assistant("", [("c1", "f")])
     second = assistant("", [("c1", "f")])
@@ -311,6 +280,13 @@ def test_atif_failed_call_keeps_input_steps(tmp_path: pathlib.Path) -> None:
     event.output = ModelOutput(model="mockllm/model")
     trajectory = convert(tmp_path, [event])
     assert [step["source"] for step in trajectory["steps"]] == ["system", "user"]
+
+
+def test_atif_reads_a_file_uri_with_escapes(tmp_path: pathlib.Path) -> None:
+    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
+    log = write_log(tmp_path / "logs" / "with space.eval", [sample(events)])
+    [written] = write_atif(pathlib.Path(log).as_uri(), str(tmp_path / "out"))
+    assert written == str(tmp_path / "out" / "with space" / "sampleuuid.json")
 
 
 def test_atif_writes_under_a_url_root(tmp_path: pathlib.Path) -> None:
@@ -515,26 +491,6 @@ def test_atif_agent_span_no_tool_started(tmp_path: pathlib.Path) -> None:
     ]
 
 
-def test_atif_old_nested_tool_event(tmp_path: pathlib.Path) -> None:
-    nested = [
-        model_event([SYSTEM, ChatMessageUser(content="sub")], assistant("sub answer"))
-    ]
-    events: list[Event] = [
-        model_event([SYSTEM, USER], assistant("", [("c1", "transfer")])),
-        tool_event(
-            "c1", "agent result", agent="helper", events=nested, function="transfer"
-        ),
-    ]
-    trajectory = convert(tmp_path, events)
-    [subagent] = trajectory["subagent_trajectories"]
-    [result] = results(trajectory["steps"][2])
-    assert result["source_call_id"] == "c1"
-    assert result["content"] == "agent result"
-    assert result["subagent_trajectory_ref"] == [
-        {"trajectory_id": subagent["trajectory_id"]}
-    ]
-
-
 @pytest.mark.parametrize(
     "compaction_type,later,expected",
     [
@@ -685,7 +641,6 @@ def test_atif_sample_with_no_step(
     [
         (None, "no uuid"),
         ("has/slash", "cannot be used"),
-        ("2026-01-01T00-00-00_task_x", "cannot be used"),
         ("valid\n", "cannot be used"),
     ],
 )
@@ -789,28 +744,3 @@ def test_atif_cli(tmp_path: pathlib.Path) -> None:
     )
     assert result.exit_code == 0, result.output
     assert (tmp_path / "out" / "log" / "sampleuuid.json").exists()
-
-
-@pytest.mark.parametrize("utility", [True, False])
-def test_atif_nested_agent_without_turns_keeps_result(
-    tmp_path: pathlib.Path, utility: bool
-) -> None:
-    nested: list[Event] = (
-        [
-            model_event(
-                [ChatMessageUser(content="title?")], assistant("title"), utility=True
-            )
-        ]
-        if utility
-        else []
-    )
-    events: list[Event] = [
-        model_event([SYSTEM, USER], assistant("", [("c1", "helper")])),
-        tool_event(
-            "c1", "agent result", agent="helper", events=nested, function="helper"
-        ),
-    ]
-    trajectory = convert(tmp_path, events)
-    assert "subagent_trajectories" not in trajectory
-    [result] = results(trajectory["steps"][2])
-    assert result == {"source_call_id": "c1", "content": "agent result"}

@@ -6,11 +6,12 @@ import anyio
 
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.file import exists, filesystem
+from inspect_ai._util.file import exists, filesystem, local_path
 from inspect_ai.log import resolve_sample_attachments
 from inspect_ai.log._condense import condense_sample
 from inspect_ai.log._file import (
     contained_log_destination,
+    list_eval_logs,
     log_files_from_ls,
     read_eval_log,
     read_eval_log_async,
@@ -154,22 +155,14 @@ def _convert_to_format(
 ) -> None:
     from inspect_ai._display import display
 
+    path = local_path(path)
     fs = filesystem(path)
     if not fs.exists(path):
         raise PrerequisiteError(f"Error: path '{path}' does not exist.")
 
     is_dir = fs.info(path).type != "file"
     logs = (
-        [
-            info.name
-            for info in without_merged_shards(
-                log_files_from_ls(
-                    without_excluded_dirs(fs.ls(path, recursive=True), path, fs),
-                    None,
-                    True,
-                )
-            )
-        ]
+        [info.name for info in without_merged_shards(list_eval_logs(path))]
         if is_dir
         else [path]
     )

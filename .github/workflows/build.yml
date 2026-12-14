@@ -167,6 +167,7 @@ jobs:
             log_formats:
               - 'src/inspect_ai/log/**'
               - 'src/inspect_ai/event/**'
+              - 'src/inspect_ai/agent/**'
               - 'src/inspect_ai/model/**'
               - 'src/inspect_ai/scorer/**'
               - 'src/inspect_ai/tool/**'

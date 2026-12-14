@@ -2,20 +2,17 @@
 
 import json
 import math
-import os
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
-from typing import Any, BinaryIO, NamedTuple
+from collections.abc import AsyncIterator
+from typing import Any
 
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
-from inspect_ai._util.file import filesystem
 from inspect_ai.log._file import (
     read_eval_log_async,
     read_eval_log_sample_async,
     resolve_local_path,
 )
-from inspect_ai.log._log import EvalLog, EvalSample
+from inspect_ai.log._log import EvalSample
 from inspect_ai.log._recorders.create import recorder_type_for_location
 
 
@@ -30,53 +27,27 @@ def output_path(output_dir: str, path: str) -> str:
     return f"{output_dir}{separator}{path}"
 
 
-class LogSamples(NamedTuple):
-    """A log's header and its samples."""
+async def log_samples(log: str, fs: AsyncFilesystem) -> AsyncIterator[EvalSample]:
+    """A log's samples, with their attachments resolved in full.
 
-    header: EvalLog
-    samples: Callable[[], AsyncIterator[EvalSample]]
-
-
-@asynccontextmanager
-async def open_log_samples(
-    log: str, check_status: Callable[[EvalLog, str], None]
-) -> AsyncIterator[LogSamples]:
-    """Open a log for conversion, with its attachments resolved in full.
-
-    `check_status` gets the log's header before any sample is read, so a log
-    the target does not convert is refused even if its samples are invalid.
     An `.eval` log is read one sample at a time, over the samples stored in
     it (not `dataset.sample_ids`). A `.json` log is read whole.
     """
-    header = await read_eval_log_async(log, header_only=True)
-    check_status(header, log)
     if log.endswith(".json"):
         full = await read_eval_log_async(log, resolve_attachments="full")
-        stored = full.samples or []
-
-        async def json_samples() -> AsyncIterator[EvalSample]:
-            for sample in stored:
-                yield sample
-
-        yield LogSamples(full.model_copy(update={"samples": None}), json_samples)
+        for sample in full.samples or []:
+            yield sample
         return
 
-    recorder = recorder_type_for_location(log)
-    keys = await recorder.read_log_sample_keys(log)
-    async with AsyncFilesystem() as fs:
-        reader = AsyncZipReader(fs, log)
-
-        async def eval_samples() -> AsyncIterator[EvalSample]:
-            for key in keys:
-                yield await read_eval_log_sample_async(
-                    log,
-                    id=key.sample_id,
-                    epoch=key.epoch,
-                    resolve_attachments="full",
-                    reader=reader,
-                )
-
-        yield LogSamples(header, eval_samples)
+    reader = AsyncZipReader(fs, log)
+    for key in await recorder_type_for_location(log).read_log_sample_keys(log):
+        yield await read_eval_log_sample_async(
+            log,
+            id=key.sample_id,
+            epoch=key.epoch,
+            resolve_attachments="full",
+            reader=reader,
+        )
 
 
 def json_string(value: Any) -> str:
@@ -100,24 +71,3 @@ async def check_writable(
             raise FileExistsError(
                 f"Output file {path} already exists (convert with overwrite to replace it)"
             )
-
-
-def _make_parent_dir(path: str) -> None:
-    fs = filesystem(path)
-    if fs.is_local():
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-
-
-async def write_file(fs: AsyncFilesystem, path: str, content: bytes) -> None:
-    """Write `content` to `path`, making its local parent directory."""
-    _make_parent_dir(path)
-    await fs.write_file(path, content)
-
-
-async def write_file_streaming(
-    fs: AsyncFilesystem, path: str, source: BinaryIO
-) -> None:
-    """Write `source` from its start to `path`, making its local parent directory."""
-    _make_parent_dir(path)
-    source.seek(0)
-    await fs.write_file_streaming(path, source)

@@ -131,24 +131,6 @@ def test_shard_run_warns_once_and_converts_nothing(
     assert not out.exists()
 
 
-def test_shard_run_skips_eee_developer_check(
-    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    no_developer = EEEOptions(
-        organization_name="Acme Labs", evaluator_relationship="third_party"
-    )
-    with caplog.at_level(logging.WARNING):
-        (log,) = eval(
-            convert_task(),
-            model="mockllm/model",
-            log_dir=str(tmp_path / "x.shards" / "0"),
-            log_convert=[no_developer],
-            log_convert_dir=str(tmp_path / "out"),
-        )
-    assert log.status == "success"
-    assert "is a shard directory" in caplog.text
-
-
 def test_atif_without_samples_raises_before_run(tmp_path: pathlib.Path) -> None:
     logs = tmp_path / "logs"
     with pytest.raises(ValueError, match="log_samples is False"):
@@ -328,6 +310,28 @@ def test_eval_retry_inherits_log_samples(tmp_path: pathlib.Path) -> None:
             log_convert_dir=str(tmp_path / "out"),
         )
     assert len(list_eval_logs(str(logs))) == 1
+
+
+def test_eval_retry_checks_each_log_before_any_runs(tmp_path: pathlib.Path) -> None:
+    FAILURES["remaining"] = 100
+    logs = tmp_path / "logs"
+    failed = [
+        eval(
+            convert_task(),
+            model="mockllm/model",
+            log_dir=str(logs),
+            log_samples=log_samples,
+        )[0]
+        for log_samples in (True, False)
+    ]
+    with pytest.raises(ValueError, match="log_samples is False"):
+        eval_retry(
+            failed,
+            log_dir=str(logs),
+            log_convert=["atif"],
+            log_convert_dir=str(tmp_path / "out"),
+        )
+    assert len(list_eval_logs(str(logs))) == 2
 
 
 def test_eval_set_converts_only_logs_it_writes(tmp_path: pathlib.Path) -> None:

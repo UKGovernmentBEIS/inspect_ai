@@ -12,7 +12,8 @@ from typing import Any, NamedTuple
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.registry import registry_unqualified_name
-from inspect_ai.log._log import EvalLog, EvalSample, EvalScore
+from inspect_ai.log._file import read_eval_log_async
+from inspect_ai.log._log import EvalLog, EvalMetric, EvalSample, EvalScore
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
@@ -27,10 +28,8 @@ from ._common import (
     check_writable,
     finite,
     json_string,
-    open_log_samples,
+    log_samples,
     output_path,
-    write_file,
-    write_file_streaming,
 )
 from ._reasoning import readable_reasoning
 from .eee import EEEFiles, EEEOptions
@@ -47,87 +46,85 @@ async def convert_eee(
     overwrite: bool,
 ) -> EEEFiles:
     """Write a log's EEE files (see `write_eee()`)."""
-    async with open_log_samples(log, _check_status) as log_samples:
-        header = log_samples.header
-        model = model_identity(header.eval.model, options.model_developer)
-        task = registry_unqualified_name(header.eval.task)
-        evaluation_id = f"{task}/{model.id.replace('/', '_')}/{header.eval.eval_id}"
-        file_uuid = _file_uuid(header.eval.eval_id)
-        repo_dir = "/".join(
-            ["data", _flatten(task, "task name"), *datastore_model_dir(model)]
+    header = await read_eval_log_async(log, header_only=True)
+    _check_status(header, log)
+    model = model_identity(header.eval.model, options.model_developer)
+    task = registry_unqualified_name(header.eval.task)
+    evaluation_id = f"{task}/{model.id.replace('/', '_')}/{header.eval.eval_id}"
+    file_uuid = _file_uuid(header.eval.eval_id)
+    repo_dir = "/".join(
+        ["data", _flatten(task, "task name"), *datastore_model_dir(model)]
+    )
+    aggregate_path = output_path(output_dir, f"{repo_dir}/{file_uuid}.json")
+    samples_repo_path = f"{repo_dir}/{file_uuid}_samples.jsonl"
+    samples_path = output_path(output_dir, samples_repo_path)
+
+    results = evaluation_results(header, task)
+    row_results = [result for result in results if result.rows]
+
+    async with AsyncFilesystem() as fs:
+        await check_writable(fs, [aggregate_path, samples_path], overwrite)
+
+        detailed: eee.DetailedEvaluationResults | None = None
+        if options.instances:
+            with tempfile.TemporaryFile() as rows_file:
+                hasher = hashlib.sha256()
+                rows, skipped = 0, 0
+                async for sample in log_samples(log, fs):
+                    sample_rows = instance_rows(
+                        sample, row_results, evaluation_id, model.id, task
+                    )
+                    skipped += len(row_results) - len(sample_rows)
+                    for row in sample_rows:
+                        line = (row.model_dump_json(exclude_none=True) + "\n").encode()
+                        hasher.update(line)
+                        rows_file.write(line)
+                        rows += 1
+                if rows > 0:
+                    rows_file.seek(0)
+                    await fs.write_file_streaming(samples_path, rows_file)
+                    detailed = eee.DetailedEvaluationResults(
+                        format=eee.Format.jsonl,
+                        file_path=samples_repo_path,
+                        hash_algorithm=eee.HashAlgorithm.sha256,
+                        checksum=hasher.hexdigest(),
+                        total_rows=rows,
+                        additional_details={"skipped_rows": str(skipped)},
+                    )
+        if detailed is None and options.instances:
+            logger.warning(
+                f"No EEE instance rows for log {log}: writing the aggregate only."
+            )
+
+        aggregate = eee.EvaluationLog(
+            schema_version=EEE_SCHEMA_VERSION,
+            evaluation_id=evaluation_id,
+            evaluation_timestamp=_unix_seconds(header.eval.created),
+            retrieved_timestamp=str(int(time.time())),
+            source_metadata=eee.SourceMetadata(
+                source_type=eee.SourceType.evaluation_run,
+                source_organization_name=options.organization_name,
+                evaluator_relationship=eee.EvaluatorRelationship(
+                    options.evaluator_relationship
+                ),
+            ),
+            eval_library=eee.EvalLibrary(
+                name="inspect_ai",
+                version=header.eval.packages.get("inspect_ai", "unknown"),
+                additional_details={"eval_id": header.eval.eval_id},
+            ),
+            model_info=eee.ModelInfo(
+                name=header.eval.model,
+                id=model.id,
+                developer=model.developer,
+            ),
+            evaluation_results=[result.result for result in results],
+            detailed_evaluation_results=detailed,
         )
-        aggregate_path = output_path(output_dir, f"{repo_dir}/{file_uuid}.json")
-        samples_repo_path = f"{repo_dir}/{file_uuid}_samples.jsonl"
-        samples_path = output_path(output_dir, samples_repo_path)
-
-        results = evaluation_results(header, task)
-        row_results = _row_results(results)
-
-        async with AsyncFilesystem() as fs:
-            await check_writable(fs, [aggregate_path, samples_path], overwrite)
-
-            detailed: eee.DetailedEvaluationResults | None = None
-            if options.instances:
-                with tempfile.TemporaryFile() as rows_file:
-                    hasher = hashlib.sha256()
-                    rows, skipped = 0, 0
-                    async for sample in log_samples.samples():
-                        sample_rows = instance_rows(
-                            sample, row_results, evaluation_id, model.id, task
-                        )
-                        skipped += len(row_results) - len(sample_rows)
-                        for row in sample_rows:
-                            line = (
-                                row.model_dump_json(exclude_none=True) + "\n"
-                            ).encode()
-                            hasher.update(line)
-                            rows_file.write(line)
-                            rows += 1
-                    if rows > 0:
-                        await write_file_streaming(fs, samples_path, rows_file)
-                        detailed = eee.DetailedEvaluationResults(
-                            format=eee.Format.jsonl,
-                            file_path=samples_repo_path,
-                            hash_algorithm=eee.HashAlgorithm.sha256,
-                            checksum=hasher.hexdigest(),
-                            total_rows=rows,
-                            additional_details={"skipped_rows": str(skipped)},
-                        )
-            if detailed is None and options.instances:
-                logger.warning(
-                    f"No EEE instance rows for log {log}: writing the aggregate only."
-                )
-
-            aggregate = eee.EvaluationLog(
-                schema_version=EEE_SCHEMA_VERSION,
-                evaluation_id=evaluation_id,
-                evaluation_timestamp=_unix_seconds(header.eval.created),
-                retrieved_timestamp=str(int(time.time())),
-                source_metadata=eee.SourceMetadata(
-                    source_type=eee.SourceType.evaluation_run,
-                    source_organization_name=options.organization_name,
-                    evaluator_relationship=eee.EvaluatorRelationship(
-                        options.evaluator_relationship
-                    ),
-                ),
-                eval_library=eee.EvalLibrary(
-                    name="inspect_ai",
-                    version=header.eval.packages.get("inspect_ai", "unknown"),
-                    additional_details={"eval_id": header.eval.eval_id},
-                ),
-                model_info=eee.ModelInfo(
-                    name=header.eval.model,
-                    id=model.id,
-                    developer=model.developer,
-                ),
-                evaluation_results=[result.result for result in results],
-                detailed_evaluation_results=detailed,
-            )
-            await write_file(
-                fs,
-                aggregate_path,
-                aggregate.model_dump_json(exclude_none=True, indent=2).encode(),
-            )
+        await fs.write_file(
+            aggregate_path,
+            aggregate.model_dump_json(exclude_none=True, indent=2).encode(),
+        )
 
     return EEEFiles(aggregate_path, samples_path if detailed else None)
 
@@ -249,6 +246,8 @@ _UNCERTAINTY_METRICS = {"stderr", "bootstrap_stderr", "std"}
 class Result(NamedTuple):
     result: eee.EvaluationResult
     entry: EvalScore
+    rows: bool
+    """The entry's instance rows go under this result."""
 
     @property
     def id(self) -> str:
@@ -257,7 +256,12 @@ class Result(NamedTuple):
 
 
 def evaluation_results(header: EvalLog, task: str) -> list[Result]:
-    """One EEE result per metric of each `results.scores` entry."""
+    """One EEE result per metric of each `results.scores` entry.
+
+    A sample has one score per entry, so it gets one row per entry, under the
+    entry's first result that covers all of its samples (see `_covers_entry()`).
+    An entry with no such result gives no rows.
+    """
     assert header.results is not None
     dataset = header.eval.dataset
     source_data = eee.SourceDataPrivate(
@@ -281,6 +285,7 @@ def evaluation_results(header: EvalLog, task: str) -> list[Result]:
             None,
         )
         uncertainty = _uncertainty(metrics) if primary else None
+        has_rows = False
         for key, metric in entry.metrics.items():
             if primary and metric.group is None and metric.name in _UNCERTAINTY_METRICS:
                 continue
@@ -300,6 +305,8 @@ def evaluation_results(header: EvalLog, task: str) -> list[Result]:
                     "cannot represent: it gives no EEE result."
                 )
                 continue
+            rows = not has_rows and _covers_entry(metric)
+            has_rows = has_rows or rows
             results.append(
                 Result(
                     eee.EvaluationResult(
@@ -307,7 +314,9 @@ def evaluation_results(header: EvalLog, task: str) -> list[Result]:
                         evaluation_name=task,
                         source_data=source_data,
                         metric_config=eee.MetricConfig(
-                            metric_name=metric.name,
+                            metric_name=f"{metric.group}/{metric.name}"
+                            if metric.group
+                            else metric.name,
                             lower_is_better=metric.name in _LOWER_IS_BETTER,
                         ),
                         score_details=eee.ScoreDetails(
@@ -316,23 +325,23 @@ def evaluation_results(header: EvalLog, task: str) -> list[Result]:
                         ),
                     ),
                     entry,
+                    rows,
                 )
             )
     return results
 
 
-def _row_results(results: list[Result]) -> list[Result]:
-    """The result that each scores entry's instance rows go under: its first one.
+def _covers_entry(metric: EvalMetric) -> bool:
+    """A metric over all of the entry's samples, other than an uncertainty.
 
-    A sample has one score per entry, so it gets one row per entry, not one per
-    metric. For `grouped()` the first result is `all`, so no sample gets a row
-    under a group it is not in.
+    A `grouped()` metric covers them only in its aggregate (`all`), which it
+    leaves out for `all=False`.
     """
-    return [
-        result
-        for index, result in enumerate(results)
-        if all(earlier.entry is not result.entry for earlier in results[:index])
-    ]
+    if metric.group == "grouped":
+        return metric.params.get("all", "samples") is not False and (
+            metric.name == metric.params.get("all_label", "all")
+        )
+    return metric.group is None and metric.name not in _UNCERTAINTY_METRICS
 
 
 def _uncertainty(metrics: dict[str, Any]) -> eee.Uncertainty | None:
@@ -384,15 +393,19 @@ def score_float(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _is_correct(value: Value | None) -> bool:
+def _is_correct(value: Value | None, entry: EvalScore) -> bool:
+    """`C` or `True`, or the number 1 in an entry with an `accuracy` metric.
+
+    Binary scorers use `accuracy`. A graded scorer (for example 1 to 10 with
+    `mean()`) does not, so its lowest grade is not correct.
+    """
+    if value == "C" or value is True:
+        return True
     return (
-        value == "C"
-        or value is True
-        or (
-            isinstance(value, int | float)
-            and not isinstance(value, bool)
-            and value == 1
-        )
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and value == 1
+        and any(metric.name == "accuracy" for metric in entry.metrics.values())
     )
 
 
@@ -457,7 +470,7 @@ def instance_rows(
                     score.answer, result.entry.scorer, sample, single_turn
                 ),
                 evaluation=eee_rows.Evaluation(
-                    score=value, is_correct=_is_correct(raw)
+                    score=value, is_correct=_is_correct(raw, result.entry)
                 ),
                 error=sample.error.message if sample.error else None,
                 metadata=metadata,

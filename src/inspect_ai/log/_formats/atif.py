@@ -3,6 +3,7 @@
 import posixpath
 
 from inspect_ai._util._async import run_coroutine
+from inspect_ai._util.file import local_path
 
 from ._common import output_path
 
@@ -37,5 +38,6 @@ async def write_atif_async(
     """`write_atif()` for use on an event loop."""
     from ._atif_mapping import convert_atif
 
+    log = local_path(log)
     stem = posixpath.splitext(posixpath.basename(log.replace("\\", "/")))[0]
     return await convert_atif(log, output_path(output_dir, stem), overwrite)

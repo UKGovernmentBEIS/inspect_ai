@@ -297,15 +297,39 @@ def test_eee_reducers_give_per_epoch_rows(tmp_path: pathlib.Path) -> None:
     ]
 
 
-def test_eee_is_correct(tmp_path: pathlib.Path) -> None:
-    log = run_log(tmp_path, scorers=[number([1, 0.5])])
+@pytest.mark.parametrize("binary", [True, False])
+def test_eee_is_correct(tmp_path: pathlib.Path, binary: bool) -> None:
+    log = run_log(
+        tmp_path,
+        scorers=[number([1, 0.5])],
+        metrics=[accuracy()] if binary else [mean()],
+    )
     _, rows = read_files(write_eee(log.location, str(tmp_path / "eee"), OPTIONS))
     assert sorted(
         (r["evaluation"]["score"], r["evaluation"]["is_correct"]) for r in rows
     ) == [
         (0.5, False),
-        (1.0, True),
+        (1.0, binary),
     ]
+
+
+@pytest.mark.parametrize(
+    "metrics,row_result",
+    [
+        ([grouped(accuracy(), "n", all=False), accuracy()], "letter/accuracy"),
+        ([grouped(accuracy(), "n", all=False), stderr()], None),
+    ],
+)
+def test_eee_rows_go_under_a_result_for_all_samples(
+    tmp_path: pathlib.Path, metrics: list[Any], row_result: str | None
+) -> None:
+    log = run_log(tmp_path, samples=2, outputs=["1", "1"], metrics=metrics)
+    files = write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
+    if row_result is None:
+        assert files.instances is None
+    else:
+        _, rows = read_files(files)
+        assert [r["evaluation_result_id"] for r in rows] == [row_result] * 2
 
 
 def test_eee_grouped_metric_rows(tmp_path: pathlib.Path) -> None:
@@ -325,6 +349,9 @@ def test_eee_grouped_metric_rows(tmp_path: pathlib.Path) -> None:
         "letter/3",
         "letter/stderr",
     ]
+    assert [
+        r["metric_config"]["metric_name"] for r in aggregate["evaluation_results"]
+    ] == ["grouped/all", "grouped/1", "grouped/2", "grouped/3", "stderr"]
     assert sorted((r["sample_id"], r["evaluation_result_id"]) for r in rows) == [
         ("s1", "letter/all"),
         ("s2", "letter/all"),

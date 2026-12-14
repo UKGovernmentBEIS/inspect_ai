@@ -5,6 +5,7 @@ from typing import Literal, NamedTuple
 from pydantic import BaseModel
 
 from inspect_ai._util._async import run_coroutine
+from inspect_ai._util.file import local_path
 
 
 class EEEOptions(BaseModel):
@@ -67,4 +68,4 @@ async def write_eee_async(
     """`write_eee()` for use on an event loop."""
     from ._eee_mapping import convert_eee
 
-    return await convert_eee(log, output_dir, options, overwrite)
+    return await convert_eee(local_path(log), output_dir, options, overwrite)
