@@ -11,7 +11,7 @@ from typing import Any, BinaryIO
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem, is_s3_filename
 from inspect_ai._util.error import WriteConflictError
-from inspect_ai._util.file import filesystem
+from inspect_ai._util.file import filesystem, url_protocol
 from inspect_ai.log._file import (
     read_eval_log_async,
     read_eval_log_sample_async,
@@ -26,9 +26,15 @@ class UnsupportedLogStatus(ValueError):
 
 
 def output_path(output_dir: str, path: str) -> str:
-    """`path` under `output_dir`, which keeps its root and scheme (`/`, `memory://`)."""
+    """`path` under `output_dir`, which keeps its root and scheme (`/`, `memory://`).
+
+    A local directory is joined natively (on POSIX a trailing backslash is part
+    of its name); a URL is joined with `/`.
+    """
     output_dir = resolve_local_path(output_dir)
-    separator = "" if output_dir.endswith(("/", "\\")) else "/"
+    if url_protocol(output_dir) is None:
+        return os.path.join(output_dir, path)
+    separator = "" if output_dir.endswith("/") else "/"
     return f"{output_dir}{separator}{path}"
 
 

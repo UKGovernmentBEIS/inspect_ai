@@ -2,6 +2,7 @@ import json
 import pathlib
 import re
 import shutil
+import sys
 import zipfile
 from typing import Any, Callable, Literal, NamedTuple
 
@@ -25,7 +26,7 @@ from inspect_ai.event import (
     SubtaskEvent,
     ToolEvent,
 )
-from inspect_ai.log import EvalError, EvalRetryError
+from inspect_ai.log import EEEOptions, EvalError, EvalRetryError, write_atif, write_eee
 from inspect_ai.log._condense import MAX_JSON_VALUE_DEPTH, resolve_sample_attachments
 from inspect_ai.log._convert import convert_eval_logs
 from inspect_ai.log._edit import (
@@ -40,6 +41,7 @@ from inspect_ai.log._file import (
     read_eval_log,
     write_eval_log,
 )
+from inspect_ai.log._formats._common import output_path
 from inspect_ai.log._log import EvalLog, EvalSample
 from inspect_ai.log._recorders.chunked import convert_eval_logs_to_chunked
 from inspect_ai.log._recorders.chunked.convert import (
@@ -1399,3 +1401,41 @@ def test_convert_chunked_renumbers_references_in_legacy_nested_events(
     for ref in refs:
         assert re.fullmatch(r"attachment://\d+", ref), ref
         assert attachments[ref.removeprefix("attachment://")] == content
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a backslash is a separator")
+@pytest.mark.parametrize("converter", ["atif", "eee"])
+def test_output_dir_with_trailing_backslash_on_posix(
+    tmp_path: pathlib.Path, converter: str
+) -> None:
+    """On POSIX a trailing backslash is part of the directory name."""
+    output_dir = tmp_path / "out\\"
+    assert output_path(str(output_dir), "a/b.json") == f"{output_dir}/a/b.json"
+    assert output_path("memory://out/", "a/b.json") == "memory://out/a/b.json"
+    assert output_path("s3://bucket/out", "a/b.json") == "s3://bucket/out/a/b.json"
+
+    log = inspect_eval(
+        Task(dataset=[Sample(input="hi", target="x")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )[0]
+    assert log.location
+    if converter == "atif":
+        written = write_atif(log.location, str(output_dir))
+    else:
+        written = [
+            write_eee(
+                log.location,
+                str(output_dir),
+                EEEOptions(
+                    organization_name="Acme",
+                    evaluator_relationship="other",
+                    model_developer="Mock",
+                ),
+            ).aggregate
+        ]
+    assert written
+    assert all(path.startswith(f"{output_dir}/") for path in written)
+    assert all(pathlib.Path(path).is_file() for path in written)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["logs", "out\\"]
