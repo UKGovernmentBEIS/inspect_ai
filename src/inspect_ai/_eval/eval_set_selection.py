@@ -93,6 +93,8 @@ A worker always serves ACP, its only human channel: on the default owner-only
 socket, or under `acp_transport="definition"` (version 10) on the transport the
 definition chose; see `EvalSetSelection.acp_transport`.
 
+`overrides.generate_config` may set `max_transient_retries` from version 11.
+
 Scanning in selection mode is **record-only**: a worker dispatches scanners
 per settled sample and writes scout's per-transcript buffer, but never touches
 the scan directory's lifecycle — no init, no finalize, no orphan cleanup. The
@@ -132,7 +134,7 @@ from .eval_set_overrides import EvalSetOverrides, validate_eval_set_overrides
 
 INSPECT_EVAL_SET_SELECTION = "INSPECT_EVAL_SET_SELECTION"
 
-EVAL_SET_SELECTION_VERSION = 10
+EVAL_SET_SELECTION_VERSION = 11
 
 
 def eval_set_selection_requested() -> str | None:
@@ -298,6 +300,11 @@ def _override_field_min_version(name: str) -> int:
     return _OVERRIDE_FIELD_INTRODUCED.get(name, 6)
 
 
+# generate-config fields an override may set from a later version than the
+# `generate_config` override itself, which arrived with the rest in version 6
+_GENERATE_CONFIG_FIELD_INTRODUCED: dict[str, int] = {"max_transient_retries": 11}
+
+
 def _document_version(document: object) -> int | None:
     """Read a selection document's version before it has been validated.
 
@@ -397,11 +404,23 @@ def read_eval_set_selection(selection_path: str) -> EvalSetSelection:
             if _override_field_min_version(name) > selection.version
             and getattr(selection.overrides, name) is not None
         }
+        | {
+            f"overrides.generate_config.{name}"
+            for name, introduced in _GENERATE_CONFIG_FIELD_INTRODUCED.items()
+            if introduced > selection.version
+            and selection.overrides is not None
+            and selection.overrides.generate_config is not None
+            and getattr(selection.overrides.generate_config, name) is not None
+        }
     )
     if too_new:
         versions = {**_FIELD_MIN_VERSION, **_TASK_FIELD_MIN_VERSION}
         required = max(
-            _override_field_min_version(name.removeprefix("overrides."))
+            _GENERATE_CONFIG_FIELD_INTRODUCED[
+                name.removeprefix("overrides.generate_config.")
+            ]
+            if name.startswith("overrides.generate_config.")
+            else _override_field_min_version(name.removeprefix("overrides."))
             if name.startswith("overrides.")
             else versions[name]
             for name in too_new

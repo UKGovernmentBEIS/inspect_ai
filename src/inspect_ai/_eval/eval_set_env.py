@@ -628,12 +628,6 @@ def _generate_config(environ: Mapping[str, str]) -> dict[str, Any] | None:
             f"ERROR: the generate config in the environment is not usable: {ex}"
         ) from ex
 
-    limit = config.get("max_transient_retries")
-    if limit is not None and limit < 0:
-        raise PrerequisiteError(
-            f"ERROR: max_transient_retries must be non-negative (reading {', '.join(consulted)})."
-        )
-
     # `config_from_locals` accepts the whole of GenerateConfigArgs, because a
     # command line may set the whole of it. A driven run may not: everything
     # outside the exclusion set is part of what the model is asked to do, so

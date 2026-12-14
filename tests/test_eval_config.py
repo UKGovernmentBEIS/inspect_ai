@@ -9,7 +9,8 @@ from click.testing import CliRunner, Result
 from pydantic import ValidationError
 
 import inspect_ai._cli.eval as cli_eval
-from inspect_ai import Epochs, Task, eval, task
+import inspect_ai._eval.eval as eval_module
+from inspect_ai import Epochs, Task, eval, eval_set, task
 from inspect_ai._cli.eval import (
     RunConfigInput,
     eval_command,
@@ -393,24 +394,101 @@ def test_eval_generate_config_cli():
         assert log.plan.config.seed == 42
 
 
-@pytest.mark.parametrize("batch_on_model", [False, True])
+@pytest.mark.parametrize("batch_on", ["eval", "model", "role"])
 def test_eval_refuses_transient_retry_limit_with_batch(
-    tmp_path: Path, batch_on_model: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_on: str
 ) -> None:
+    """Refused before the launch handoff, which tells a detached launch it started."""
+    handoffs: list[object] = []
+    monkeypatch.setattr(eval_module, "emit_launch_handoff", handoffs.append)
+    batch = GenerateConfig(batch=True)
     model = get_model(
         "mockllm/model",
-        config=GenerateConfig(batch=True if batch_on_model else None),
+        config=batch if batch_on == "model" else GenerateConfig(),
         memoize=False,
     )
+    grader = get_model("mockllm/model", config=batch, memoize=False)
     with pytest.raises(PrerequisiteError, match="doesn't apply to batch mode"):
         eval(
             Task(dataset=[Sample(input="hi")]),
             model=model,
+            model_roles={"grader": grader} if batch_on == "role" else None,
             max_transient_retries=0,
-            batch=None if batch_on_model else True,
+            batch=True if batch_on == "eval" else None,
             log_dir=tmp_path.as_posix(),
         )
+    assert handoffs == []
     assert list_eval_logs(tmp_path.as_posix()) == []
+
+
+@pytest.mark.parametrize("limit", [-1, 0])
+def test_eval_generate_config_file_transient_retry_limit(
+    tmp_path: Path, limit: int
+) -> None:
+    config = tmp_path / "generate.yaml"
+    config.write_text(f"max_transient_retries: {limit}\n")
+    result = run_eval_cli(
+        [
+            "tests/test_eval_config.py@eval_config_task",
+            "--model",
+            "mockllm/model",
+            "--generate-config",
+            config.as_posix(),
+            "--log-dir",
+            tmp_path.as_posix(),
+        ]
+    )
+    if limit < 0:
+        assert result.exit_code == 2
+        assert "max_transient_retries must be non-negative, got -1." in result.output
+    else:
+        assert_cli_success(result)
+        log = read_eval_log(list_eval_logs(tmp_path.as_posix())[0])
+        assert log.plan.config.max_transient_retries == 0
+
+
+def test_eval_retry_cli_overrides_logged_transient_retry_limit(tmp_path: Path) -> None:
+    log_dir = tmp_path.as_posix()
+    assert_cli_success(
+        run_eval_cli(
+            [
+                "tests/test_eval_config.py@eval_config_task",
+                "--model",
+                "mockllm/model",
+                "--max-transient-retries",
+                "1",
+                "--log-dir",
+                log_dir,
+            ]
+        )
+    )
+    [logged] = list_eval_logs(log_dir)
+    assert_cli_success(
+        run_eval_retry_cli(
+            [logged.name, "--max-transient-retries", "0", "--log-dir", log_dir]
+        )
+    )
+    limits = {
+        read_eval_log(log).plan.config.max_transient_retries
+        for log in list_eval_logs(log_dir)
+    }
+    assert limits == {0, 1}
+
+
+def test_finished_eval_set_refuses_transient_retry_limit_with_batch(
+    tmp_path: Path,
+) -> None:
+    task = Task(dataset=[Sample(input="hi")], name="refusal")
+    success, _ = eval_set(task, model="mockllm/model", log_dir=tmp_path.as_posix())
+    assert success
+    with pytest.raises(PrerequisiteError, match="doesn't apply to batch mode"):
+        eval_set(
+            task,
+            model="mockllm/model",
+            log_dir=tmp_path.as_posix(),
+            batch=True,
+            max_transient_retries=0,
+        )
 
 
 MODEL_SPECS = [

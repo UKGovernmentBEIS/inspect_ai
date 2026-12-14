@@ -164,6 +164,7 @@ from .eval_set_selection import (
     read_eval_set_selection,
 )
 from .loader import resolve_task_args, shuffle_requested, solver_from_spec
+from .run import refuse_task_batch_transient_retries
 from .task import Epochs
 from .task.resolved import ResolvedTask, resolved_task_names
 from .task.sample_source import HANDLE_DATASET_NAME
@@ -1239,6 +1240,11 @@ def eval_set(
                 "Error: No inspect tasks were found at the specified paths."
             )
         _validate_sentinel(sentinel)
+        # also before any log is reused, so a finished set refuses it too
+        for resolved_task in resolved_tasks:
+            refuse_task_batch_transient_retries(
+                resolved_task, resolved_task.task.config.merge(config)
+            )
 
         # list all logs currently in the log directory (update manifest if there are some)
         nonlocal first_listing

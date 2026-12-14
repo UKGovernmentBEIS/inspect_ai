@@ -279,29 +279,36 @@ class TestBatcher:
     async def test_batch_admin_retries_are_not_counted_on_a_sample(
         self, monkeypatch: pytest.MonkeyPatch
     ):
-        """Admin retries for two batches on one worker stay off the sample the worker inherits."""
+        """Admin retries for two batches on one worker stay off the sample the worker inherits.
+
+        They still count toward the global and per-model retry totals.
+        """
         from types import SimpleNamespace
 
         from inspect_ai._util.retry import http_retries_count
         from inspect_ai.model import GenerateConfig, RetryDecision
         from inspect_ai.model._retry import batch_admin_retry_config
+        from inspect_ai.model._throughput import _registry, init_model_throughput
 
         sample = SimpleNamespace(http_retries=0)
         monkeypatch.setattr("inspect_ai.log._samples.sample_active", lambda: sample)
+        init_model_throughput()
 
         class FlakyCreateBatcher(FakeBatcher):
             def __init__(self) -> None:
                 super().__init__(
                     config=BatchConfig(size=1, send_delay=0.01, tick=0.001),
-                    batch_completion_delay=0.2,
+                    batch_completion_delay=0,
                 )
                 self._retry_config = batch_admin_retry_config(
-                    "test",
+                    "model",
                     GenerateConfig(max_retries=3),
                     lambda ex: RetryDecision.transient(),
+                    qualified_model_name="test/model",
                 )
                 self.create_attempts: list[str] = []
                 self.first_created = anyio.Event()
+                self.second_created = anyio.Event()
                 self.worker_starts = 0
 
             async def _batch_worker(self) -> None:
@@ -315,8 +322,22 @@ class TestBatcher:
                 if self.create_attempts.count(first) == 1:
                     raise RuntimeError("transient")
                 batch_id = await super()._create_batch(batch_requests)
+                if self.first_created.is_set():
+                    self.second_created.set()
                 self.first_created.set()
                 return batch_id
+
+            async def _check_batch(self, batch) -> BatchCheckResult[FakeCompletionInfo]:
+                # the first batch stays in flight until the second is created,
+                # so one worker serves both
+                if not self.second_created.is_set():
+                    return BatchCheckResult(
+                        completed_count=0,
+                        failed_count=0,
+                        created_at=int(time.time()),
+                        completion_info=None,
+                    )
+                return await super()._check_batch(batch)
 
         async def test_logic():
             batcher = FlakyCreateBatcher()
@@ -326,17 +347,18 @@ class TestBatcher:
             async def request(prompt: str) -> None:
                 results.append(await batcher.generate_for_request({"prompt": prompt}))
 
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(request, "first")
-                # the second request arrives while the first batch is in flight
-                await batcher.first_created.wait()
-                tg.start_soon(request, "second")
+            with anyio.fail_after(10):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(request, "first")
+                    await batcher.first_created.wait()
+                    tg.start_soon(request, "second")
 
             assert len(results) == 2
             assert all(result.startswith("result-for-") for result in results)
             assert len(batcher._created_batches) == 2
             assert batcher.worker_starts == 1
             assert http_retries_count() - before == 2
+            assert _registry["test/model"].retries_transient == 2
             assert sample.http_retries == 0
 
         await self._run_with_task_group(test_logic)

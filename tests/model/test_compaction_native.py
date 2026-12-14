@@ -397,11 +397,15 @@ async def test_native_compaction_retry_records_each_attempt(
     assert succeeded.output.usage == usage
 
 
-@pytest.mark.parametrize("max_transient_retries", [None, 0])
+@pytest.mark.parametrize("max_transient_retries", [None, 0, 1])
 def test_native_compaction_takes_the_eval_transient_retry_limit(
     monkeypatch: pytest.MonkeyPatch, max_transient_retries: int | None
 ) -> None:
-    """An eval-level transient limit stops compaction although the model's config retries."""
+    """With a transient limit, compaction takes its limits from the eval, not the model.
+
+    The model allows three retries and the eval none. Without a transient
+    limit, compaction keeps the model's limits and retries.
+    """
     calls = patch_compact(
         monkeypatch,
         [ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)],
@@ -424,6 +428,7 @@ def test_native_compaction_takes_the_eval_transient_retry_limit(
                 "mockllm/model", config=GenerateConfig(max_retries=3), memoize=False
             )
         },
+        max_retries=0,
         max_transient_retries=max_transient_retries,
     )[0]
 

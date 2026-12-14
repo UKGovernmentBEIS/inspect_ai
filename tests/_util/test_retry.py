@@ -7,14 +7,29 @@ import pytest
 from tenacity import RetryCallState, RetryError, wait_exponential_jitter
 from tenacity.wait import WaitBaseT
 
+from inspect_ai._util._async import tg_collect
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.retry import backoff_multiplier, http_retries_count
-from inspect_ai.model import GenerateConfig, ModelOutput, RetryDecision, get_model
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageUser,
+    GenerateConfig,
+    ModelOutput,
+    RetryDecision,
+    get_model,
+)
+from inspect_ai.model._generate_config import BatchConfig
 from inspect_ai.model._generate_overrides import (
     reset_generate_config_overrides,
     set_generate_config_override,
 )
-from inspect_ai.model._retry import model_retry_config
+from inspect_ai.model._providers.util.batch import (
+    Batch,
+    BatchCheckResult,
+    Batcher,
+    BatchRequest,
+)
+from inspect_ai.model._retry import batch_admin_retry_config, model_retry_config
 
 
 @pytest.mark.parametrize(
@@ -28,6 +43,7 @@ from inspect_ai.model._retry import model_retry_config
         (4, 0, [429, 429], True),
         (0, 1, [429], False),
         (None, 0, [500], False),
+        (None, 0, [429, 429, 429], True),
     ],
 )
 async def test_model_retry_limits(
@@ -121,6 +137,52 @@ async def test_generate_refuses_transient_retry_limit_with_batch() -> None:
         )
 
 
+class _UnusedBatcher(Batcher[str, None]):
+    async def _create_batch(self, batch: list[BatchRequest[str]]) -> str:
+        raise AssertionError("not used")
+
+    async def _check_batch(self, batch: Batch[str]) -> BatchCheckResult[None]:
+        raise AssertionError("not used")
+
+    async def _handle_batch_result(
+        self, batch: Batch[str], completion_info: None
+    ) -> dict[str, str | Exception]:
+        raise AssertionError("not used")
+
+
+async def test_model_with_a_batcher_refuses_transient_retry_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider that has built a batcher sends every later request through it."""
+    model = get_model("mockllm/model", memoize=False)
+    generate = AsyncMock(return_value=ModelOutput.from_content("mockllm/model", "ok"))
+    monkeypatch.setattr(model.api, "generate", generate)
+    config = GenerateConfig(batch=False, max_transient_retries=0)
+    assert (await model.generate("hello", config=config)).completion == "ok"
+
+    batcher = _UnusedBatcher(
+        BatchConfig(),
+        batch_admin_retry_config("m", GenerateConfig(), lambda ex: True),
+        max_batch_request_count=1,
+        max_batch_size_mb=1,
+    )
+    monkeypatch.setattr(model.api, "_batcher", batcher, raising=False)
+    with pytest.raises(PrerequisiteError, match="has sent batch requests"):
+        await model.generate("hello", config=config)
+    assert (await model.generate("hello", config=GenerateConfig())).completion == "ok"
+    assert generate.await_count == 2
+
+
+async def test_native_compaction_refuses_transient_retry_limit_with_batch() -> None:
+    model = get_model(
+        "mockllm/model",
+        config=GenerateConfig(batch=True, max_transient_retries=0),
+        memoize=False,
+    )
+    with pytest.raises(PrerequisiteError, match="doesn't apply to batch mode"):
+        await model.compact([ChatMessageUser(content="hello")], [])
+
+
 async def test_cancel_during_retry_releases_model_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -132,7 +194,7 @@ async def test_cancel_during_retry_releases_model_connection(
         async def generate(*args: object, **kwargs: object) -> ModelOutput:
             nonlocal attempts
             attempts += 1
-            if attempts == 1:
+            if attempts in (1, 3):
                 raise RuntimeError("transient")
             if attempts == 2:
                 scope.cancel()
@@ -143,9 +205,74 @@ async def test_cancel_during_retry_releases_model_connection(
         monkeypatch.setattr(model.api, "should_retry", lambda ex: True)
         await model.generate("hello", config=config)
     assert scope.cancelled_caught
+    # the next call spends its own allowance on its first failure
     with anyio.fail_after(5):
         assert (await model.generate("hello", config=config)).completion == "ok"
-    assert attempts == 3
+    assert attempts == 4
+
+
+async def test_concurrent_calls_each_spend_their_transient_allowance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = get_model("mockllm/model", memoize=False)
+    attempts: dict[str, int] = {}
+    first_attempts = 0
+    both_failing = anyio.Event()
+
+    async def generate(
+        input: list[ChatMessage], *args: object, **kwargs: object
+    ) -> ModelOutput:
+        nonlocal first_attempts
+        prompt = input[0].text
+        attempts[prompt] = attempts.get(prompt, 0) + 1
+        if attempts[prompt] == 1:
+            # both calls are in their retry loops before either fails
+            first_attempts += 1
+            if first_attempts == 2:
+                both_failing.set()
+            await both_failing.wait()
+            raise RuntimeError("transient")
+        return ModelOutput.from_content("mockllm/model", prompt)
+
+    monkeypatch.setattr(model.api, "generate", generate)
+    monkeypatch.setattr(model.api, "should_retry", lambda ex: RetryDecision.transient())
+    config = GenerateConfig(max_connections=2, max_transient_retries=1)
+    with anyio.fail_after(10):
+        outputs = await tg_collect(
+            [
+                lambda: model.generate("a", config=config),
+                lambda: model.generate("b", config=config),
+            ]
+        )
+    assert [output.completion for output in outputs] == ["a", "b"]
+    assert attempts == {"a": 2, "b": 2}
+
+
+async def test_transient_limit_keeps_live_total_and_sample_retry_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the limit set, a live max_retries retune still applies, and retries count on the sample."""
+    sample_retries: list[None] = []
+    monkeypatch.setattr(
+        "inspect_ai.log._samples.report_active_sample_retry",
+        lambda: sample_retries.append(None),
+    )
+    model = get_model("mockllm/model", memoize=False)
+    generate = AsyncMock(side_effect=RuntimeError("rate limited"))
+    monkeypatch.setattr(model.api, "generate", generate)
+    monkeypatch.setattr(
+        model.api, "should_retry", lambda ex: RetryDecision.rate_limit()
+    )
+    set_generate_config_override("max_retries", 1)
+    try:
+        with pytest.raises(RetryError):
+            await model.generate(
+                "hello", config=GenerateConfig(max_retries=5, max_transient_retries=0)
+            )
+    finally:
+        reset_generate_config_overrides()
+    assert generate.await_count == 2
+    assert len(sample_retries) == 2
 
 
 def _waits(wait: WaitBaseT, attempts: int) -> list[float]:
