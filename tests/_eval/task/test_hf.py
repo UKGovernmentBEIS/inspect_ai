@@ -553,9 +553,14 @@ def test_hf_task_valid_spec_runs_its_solvers_and_scorers(monkeypatch, tmp_path):
             "Task 'hf/org/repo' solver 'prompt_template' argument 'extra' is not supported",
         ),
         (
+            "solver",
+            {"name": "prompt_template"},
+            "Task 'hf/org/repo' solver 'prompt_template' argument 'template' is required",
+        ),
+        (
             "scorer",
-            {"name": "model_graded_fact", "args": {"model": "openai/gpt-4o"}},
-            "scorer 'model_graded_fact' argument 'model' is not supported.*--model-role grader",
+            {"name": "pattern", "args": {"ignore_case": True}},
+            "Task 'hf/org/repo' scorer 'pattern' argument 'pattern' is required",
         ),
         (
             "scorer",
@@ -786,26 +791,66 @@ def _grader(text):
     )
 
 
-def test_hf_task_grader_model_gives_way_to_bound_grader_role(
-    monkeypatch, tmp_path, caplog
-):
-    from inspect_ai import eval
+@pytest.fixture
+def hf_grader_spec(monkeypatch, tmp_path):
+    """`hf/org/repo` with a spec that names a grader `model`."""
+    from inspect_ai._util import logger
 
+    # warn_once() state is per process
+    monkeypatch.setattr(logger, "_warned", [])
     _hf_spec(
         monkeypatch,
         tmp_path,
         [{"name": "generate"}],
         [{"name": "model_graded_qa", "args": {"model": "openai/gpt-4o"}}],
     )
+
+
+@pytest.mark.usefixtures("hf_grader_spec")
+def test_hf_task_grader_model_gives_way_to_the_grader_role(caplog):
+    from inspect_ai import eval
+
     log = eval(
         "hf/org/repo",
         model="mockllm/model",
         model_roles={"grader": _grader("GRADE: C")},
+        display="none",
     )[0]
     assert log.status == "success"
     assert log.samples[0].scores["model_graded_qa"].value == "C"
-    assert log.eval.scorers[0].options == {}
+    assert log.eval.scorers[0].options == {
+        "model_role": {"name": "grader", "required": True}
+    }
     assert "argument 'model' in eval.yaml is ignored" in caplog.text
+
+
+@pytest.mark.usefixtures("hf_grader_spec")
+def test_hf_task_grader_model_without_a_grader_role_fails_at_scoring():
+    # a task built where a grader is bound, then added to a run without one
+    from inspect_ai import Task, enqueue_task, eval
+    from inspect_ai._eval.task import hf
+    from inspect_ai.dataset import Sample
+    from inspect_ai.solver import solver
+
+    @solver
+    def enqueue_hub_task():
+        async def solve(state, generate):
+            enqueue_task(hf.task_create_from_hf("hf/org/repo"))
+            return state
+
+        return solve
+
+    parent = Task(
+        dataset=[Sample(input="hi")],
+        solver=enqueue_hub_task(),
+        model_roles={"grader": _grader("GRADE: C")},
+        name="parent",
+    )
+    logs = eval(parent, model="mockllm/model", display="none")
+    hub = next(log for log in logs if log.eval.task == "hf/org/repo")
+    assert hub.status == "error"
+    assert "Model role 'grader' is required" in hub.error.message
+    assert not hub.samples or not hub.samples[0].scores
 
 
 @pytest.mark.usefixtures("same_name_registrations")
@@ -883,69 +928,30 @@ def test_rescoring_ignores_unnamespaced_eval_yaml_metadata():
         _registry.pop(registry_key("scorer", "tagged_scorer"), None)
 
 
-@pytest.fixture
-def hf_grader_spec(monkeypatch, tmp_path):
-    """`hf/org/repo` with a spec that names a grader `model`."""
-    _hf_spec(
-        monkeypatch,
-        tmp_path,
-        [{"name": "generate"}],
-        [{"name": "model_graded_qa", "args": {"model": "openai/gpt-4o"}}],
-    )
-
-
-def _enqueues_hub_task(errors):
-    from inspect_ai import enqueue_task
-    from inspect_ai.solver import solver
-
-    @solver
-    def enqueue_hub_task():
-        async def solve(state, generate):
-            try:
-                enqueue_task("hf/org/repo")
-            except Exception as ex:
-                errors.append(str(ex))
-            return state
-
-        return solve
-
-    return enqueue_hub_task()
-
-
 @pytest.mark.usefixtures("hf_grader_spec")
-def test_queued_hub_task_ignores_its_creators_grader_role():
-    from inspect_ai import Task, eval
-    from inspect_ai.dataset import Sample
+def test_hf_scorer_rescoring_keeps_the_required_grader_role():
+    from inspect_ai import eval, score
+    from inspect_ai._eval.score import resolve_scorers
 
-    errors: list[str] = []
-    parent = Task(
-        dataset=[Sample(input="hi")],
-        solver=_enqueues_hub_task(errors),
-        model_roles={"grader": _grader("GRADE: C")},
-        name="parent",
+    log = eval("hf/org/repo", model="mockllm/model", score=False, display="none")[0]
+    scorers = resolve_scorers(log)
+
+    with pytest.raises(Exception, match="Model role 'grader' is required"):
+        score(log, scorers, action="overwrite")
+
+    rescored = score(
+        log, scorers, model_roles={"grader": _grader("GRADE: C")}, action="overwrite"
     )
-    logs = eval(parent, model="mockllm/model", display="none")
-    assert [log.eval.task for log in logs] == ["parent"]
-    assert len(errors) == 1 and "argument 'model'" in errors[0]
+    assert rescored.samples[0].scores["model_graded_qa"].value == "C"
 
 
-@pytest.mark.usefixtures("hf_grader_spec")
-def test_queued_hub_task_uses_the_runs_grader_role():
-    from inspect_ai import Task, eval
-    from inspect_ai.dataset import Sample
+def test_hf_scorer_rebuild_refuses_another_model_role():
+    from inspect_ai._eval.task.hf import hf_scorer_from_log
+    from inspect_ai._util.error import PrerequisiteError
 
-    errors: list[str] = []
-    parent = Task(
-        dataset=[Sample(input="hi")],
-        solver=_enqueues_hub_task(errors),
-        name="parent",
-    )
-    logs = eval(
-        parent,
-        model="mockllm/model",
-        model_roles={"grader": _grader("GRADE: C")},
-        display="none",
-    )
-    assert errors == []
-    hub = next(log for log in logs if log.eval.task == "hf/org/repo")
-    assert hub.samples[0].scores["model_graded_qa"].value == "C"
+    with pytest.raises(PrerequisiteError, match="argument 'model_role'"):
+        hf_scorer_from_log(
+            "hf/org/repo",
+            "model_graded_qa",
+            {"model_role": {"name": "grader", "required": False}},
+        )
