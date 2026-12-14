@@ -128,6 +128,10 @@ def store_from_url(url: str) -> TamperEvidentStore:
             from ._s3 import S3Store
 
             return S3Store(url)
+        case "http" | "https":
+            from ._http import HttpStore
+
+            return HttpStore(url)
         case scheme:
             raise ValueError(f"No tamper-evident store for '{scheme}://': {url!r}")
 

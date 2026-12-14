@@ -1,0 +1,343 @@
+"""The HTTP tamper-evident store: the folder server and the client's own behaviour.
+
+What every provider meets is in ``test_tamper_evident_store_contract.py``.
+"""
+
+import threading
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import httpx
+import pytest
+from click.testing import CliRunner
+from test_helpers.tamper_evident_http import (
+    APPEND_TOKEN,
+    READ_TOKEN,
+    STORE,
+    TOKENS,
+    http_tamper_evident_server,
+)
+
+from inspect_ai._cli.log import log_command
+from inspect_ai.log._tamper_evident._http import TOKEN_ENV, HttpStore
+from inspect_ai.log._tamper_evident._server import Token
+from inspect_ai.log._tamper_evident._server._serve import _try_lock
+from inspect_ai.log._tamper_evident._store import (
+    TamperEvidentStoreError,
+    put,
+    sample_key_part,
+    store_from_url,
+)
+
+# ----------------------------------------------------------------- server
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    return tmp_path / "root"
+
+
+@pytest.fixture
+def endpoint(root: Path) -> Iterator[str]:
+    with http_tamper_evident_server(root) as url:
+        yield url
+
+
+def _records(endpoint: str, store: str = STORE) -> str:
+    return f"{endpoint}/v1/stores/{store}/records"
+
+
+def _auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_concurrent_creates_of_one_key_give_one_201(endpoint: str, root: Path) -> None:
+    statuses: dict[int, int] = {}
+
+    def create(i: int) -> None:
+        statuses[i] = httpx.put(
+            _records(endpoint),
+            params={"key": "e/new/start"},
+            content=f"{i}".encode(),
+            headers=_auth(APPEND_TOKEN),
+        ).status_code
+
+    threads = [threading.Thread(target=create, args=(i,)) for i in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    (winner,) = [i for i, status in statuses.items() if status == 201]
+    assert sorted(statuses.values()) == [201] + [409] * 19
+    assert (
+        HttpStore(f"{endpoint}/{STORE}", READ_TOKEN).read("e/new/start", None)
+        == f"{winner}".encode()
+    )
+    assert list((root / "tmp").iterdir()) == []
+
+
+@pytest.mark.parametrize("sample_id", [".hidden", "..", "%41", "/a/b", "é中", "a.b"])
+async def test_sample_id_round_trips(endpoint: str, sample_id: str) -> None:
+    key = f"e/{sample_key_part(sample_id, 1)}/1/1"
+    await put(HttpStore(f"{endpoint}/{STORE}", APPEND_TOKEN), key, b"body")
+    checker = HttpStore(f"{endpoint}/{STORE}", READ_TOKEN)
+    assert [v.key for v in checker.versions()] == [key]
+    assert checker.read(key, None) == b"body"
+
+
+@pytest.mark.parametrize(
+    "key", ["", "e/./x", "e/../x", "../x", "..", "e//x", "e/x/", "e/a b", "e/a\\b"]
+)
+def test_bad_key_refused(endpoint: str, root: Path, key: str) -> None:
+    for method, token in [("PUT", APPEND_TOKEN), ("GET", READ_TOKEN)]:
+        r = httpx.request(
+            method, _records(endpoint), params={"key": key}, headers=_auth(token)
+        )
+        assert r.status_code == 400, (method, r.text)
+    assert list((root / "stores" / STORE).iterdir()) == []
+
+
+def test_oversize_body_refused(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    with http_tamper_evident_server(root, max_record_bytes=10) as endpoint:
+
+        def chunks() -> Iterator[bytes]:
+            yield b"x" * 8
+            yield b"x" * 8
+
+        streamed = httpx.put(
+            _records(endpoint),
+            params={"key": "e/streamed"},
+            content=chunks(),
+            headers=_auth(APPEND_TOKEN),
+        )
+        declared = httpx.put(
+            _records(endpoint),
+            params={"key": "e/declared"},
+            content=b"x" * 11,
+            headers=_auth(APPEND_TOKEN),
+        )
+        at_cap = httpx.put(
+            _records(endpoint),
+            params={"key": "e/at-cap"},
+            content=b"x" * 10,
+            headers=_auth(APPEND_TOKEN),
+        )
+    assert "content-length" not in streamed.request.headers
+    assert (streamed.status_code, declared.status_code) == (413, 413)
+    assert at_cap.status_code == 201
+    assert [p.name for p in (root / "stores" / STORE / "e").iterdir()] == ["at-cap"]
+    assert list((root / "tmp").iterdir()) == []
+
+
+def test_token_store_and_role_checks(tmp_path: Path) -> None:
+    """No or an unknown token: 401. A token for another store, ``ab`` next to ``a``, or role: 403."""
+    tokens = [
+        Token(name="a-host", token="a-append", role="append", store="a"),
+        Token(name="a-checker", token="a-read", role="read", store="a"),
+        Token(name="ab-host", token="ab-append", role="append", store="ab"),
+    ]
+    with http_tamper_evident_server(tmp_path / "root", tokens) as endpoint:
+        HttpStore(f"{endpoint}/ab", "ab-append").write("e/start", b"{}")
+
+        def status(method: str, path: str, headers: dict[str, str]) -> int:
+            return httpx.request(
+                method,
+                f"{endpoint}/v1/stores/{path}",
+                params={"key": "e/start"},
+                headers=headers,
+            ).status_code
+
+        assert status("GET", "a/keys", {}) == 401
+        assert status("GET", "a/keys", _auth("nope")) == 401
+        assert status("GET", "a/keys", {"Authorization": "a-read"}) == 401
+        assert status("PUT", "a/records", _auth("a-read")) == 403
+        assert status("GET", "a/records", _auth("a-append")) == 403
+        assert status("GET", "a/keys", _auth("a-append")) == 403
+        assert status("GET", "ab/keys", _auth("a-read")) == 403
+        assert status("GET", "ab/records", _auth("a-read")) == 403
+        assert status("PUT", "ab/records", _auth("a-append")) == 403
+        assert status("PUT", "nostore/records", _auth("a-append")) == 403
+        assert status("DELETE", "a/records", _auth("a-append")) == 405
+        assert status("GET", "a/keys", _auth("a-read")) == 200
+        assert status("GET", "a/records", _auth("a-read")) == 404
+
+
+def test_second_serve_on_root_exits(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    tokens = tmp_path / "tokens.json"
+    tokens.write_text("[" + ",".join(t.model_dump_json() for t in TOKENS) + "]")
+    with open(root / "lock", "a") as held:
+        assert _try_lock(held)
+        result = CliRunner().invoke(
+            log_command,
+            ["tamper-store", "serve", str(root), "--tokens", str(tokens)],
+        )
+    assert result.exit_code != 0
+    assert "Another tamper-store server is serving" in str(result.exception)
+
+
+def test_bad_token_file_refused(tmp_path: Path) -> None:
+    tokens = tmp_path / "tokens.json"
+    tokens.write_text('[{"name": "x", "token": "t", "role": "write", "store": "s"}]')
+    result = CliRunner().invoke(
+        log_command,
+        ["tamper-store", "serve", str(tmp_path / "root"), "--tokens", str(tokens)],
+    )
+    assert result.exit_code != 0
+    assert "Cannot read the token file" in str(result.exception)
+
+
+# ----------------------------------------------------------------- client
+
+Handler = Callable[[httpx.Request], httpx.Response]
+
+
+@pytest.fixture
+def transport(monkeypatch: pytest.MonkeyPatch) -> Callable[[Handler], list[str]]:
+    """Answer the store's requests with ``handler``; returns the list of requests made."""
+
+    def install(handler: Handler) -> list[str]:
+        requests: list[str] = []
+
+        def record(request: httpx.Request) -> httpx.Response:
+            requests.append(request.method)
+            return handler(request)
+
+        monkeypatch.setattr(
+            "inspect_ai.log._tamper_evident._http.http_client",
+            lambda url, token: httpx.Client(transport=httpx.MockTransport(record)),
+        )
+        monkeypatch.setattr("inspect_ai.log._tamper_evident._http._BACKOFF_BASE", 0.001)
+        return requests
+
+    return install
+
+
+STORE_URL = "http://store.example/evals"
+
+
+def _answers(*answers: int | Exception) -> Handler:
+    queue = list(answers)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        answer = queue.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(answer)
+
+    return handler
+
+
+def test_retry_then_success(transport: Callable[[Handler], list[str]]) -> None:
+    requests = transport(_answers(503, httpx.ConnectError("refused"), 201))
+    HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert requests == ["PUT"] * 3
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 413])
+def test_no_retry_on_4xx(
+    transport: Callable[[Handler], list[str]], status: int
+) -> None:
+    requests = transport(_answers(status))
+    with pytest.raises(TamperEvidentStoreError, match=f"HTTP {status}"):
+        HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert len(requests) == 1
+
+
+def test_attempts_capped(transport: Callable[[Handler], list[str]]) -> None:
+    requests = transport(_answers(*[httpx.ConnectError("refused")] * 8))
+    with pytest.raises(httpx.ConnectError):
+        HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert len(requests) == 8
+
+
+def test_deadline_stops_retries(
+    transport: Callable[[Handler], list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("inspect_ai.log._tamper_evident._http.HTTP_DEADLINE", 0.0)
+    requests = transport(_answers(503))
+    with pytest.raises(TamperEvidentStoreError, match="HTTP 503"):
+        HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert len(requests) == 1
+
+
+def test_409_after_retry_has_lost_reply_note(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    transport(_answers(httpx.ReadTimeout("lost"), 409, 409))
+    with pytest.raises(TamperEvidentStoreError, match="reply was lost"):
+        HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    with pytest.raises(TamperEvidentStoreError) as ex:
+        HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert "HTTP 409" in str(ex.value) and "reply was lost" not in str(ex.value)
+
+
+def test_no_redirects(transport: Callable[[Handler], list[str]]) -> None:
+    requests = transport(
+        lambda request: httpx.Response(
+            307, headers={"Location": "http://elsewhere.example/"}
+        )
+    )
+    with pytest.raises(TamperEvidentStoreError, match="HTTP 307"):
+        HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert len(requests) == 1
+
+
+def test_no_proxy_on_loopback(endpoint: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Proxy variables point at a closed port; the loopback store is reached directly."""
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "all_proxy"]:
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    for name in ["NO_PROXY", "no_proxy"]:
+        monkeypatch.delenv(name, raising=False)
+    HttpStore(f"{endpoint}/{STORE}", APPEND_TOKEN).write("e/start", b"{}")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://host",
+        "http://host/",
+        "http://host/evals/",
+        "http://host/a/b",
+        "http://host/a.b",
+        "http://user:pw@host/evals",
+        "http://host/evals?x=1",
+        "http://host/evals#x",
+        "ftp://host/evals",
+        "http:///evals",
+    ],
+)
+def test_bad_url_refused(url: str) -> None:
+    with pytest.raises(ValueError):
+        HttpStore(url)
+
+
+def test_store_from_url_does_no_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_client(url: str, token: str) -> httpx.Client:
+        raise AssertionError("client built")
+
+    monkeypatch.setattr("inspect_ai.log._tamper_evident._http.http_client", no_client)
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
+    assert isinstance(store_from_url("https://store.example:8443/evals"), HttpStore)
+
+
+def test_missing_token_fails_on_first_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
+    with pytest.raises(TamperEvidentStoreError, match=TOKEN_ENV):
+        HttpStore(STORE_URL).write("e/start", b"{}")
+
+
+def test_probe_error_has_no_record_body(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    """A host that can read gets an error without the record, which holds the nonce."""
+    transport(
+        lambda request: httpx.Response(
+            409 if request.method == "PUT" else 200, content=b'{"nonce": "secret"}'
+        )
+    )
+    with pytest.raises(TamperEvidentStoreError, match="read got HTTP 200") as ex:
+        HttpStore(STORE_URL, "t").probe_append_only("e/start", b"{}")
+    assert "secret" not in str(ex.value)

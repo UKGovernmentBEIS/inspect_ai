@@ -483,7 +483,7 @@ eval with no closing record is inconclusive, also after a retry closes.
     eval start record to check their nonce against. Each rescore is still
     read: one with no rescore start record gives `missing_start`, and an
     unreadable record stops the checker.
-22. **A provider interface, with S3 as its only provider.** `TamperEvidentStore`
+22. **A provider interface, with S3 and HTTP as its providers.** `TamperEvidentStore`
     in `log/_tamper_evident/_store.py` is an ABC with five synchronous methods:
     `write` and `probe_append_only` for the eval host, and `setup_problems`, `versions`
     and `read` for the checker. A provider is one subclass and one `case`
@@ -498,6 +498,44 @@ eval with no closing record is inconclusive, also after a retry closes.
     `tests/log/test_tamper_evident_store_contract.py` on its emulator. An emulator
     cannot prove the WORM property, so a provider also needs a run against
     the real service before it ships.
+23. **An HTTP store whose only write creates a record**
+    (`log/_tamper_evident/_http.py`, server in `_server/`).
+    `http(s)://host[:port]/<store>`, one path segment. The token is in
+    `INSPECT_TAMPER_EVIDENT_TOKEN`, never in the URL or an option: an
+    append token for the eval host, a read token for the checker. The key
+    is a query parameter, so it is encoded once. There is no overwrite or
+    delete request, so no precondition header and no versions:
+    `versions()` lists each key with version None. The probe expects `409`
+    for the write again, `403` for a read and `403` or `405` for a delete;
+    `setup_problems()` is empty.
+24. **The HTTP server does not check the nonce** (Eric). It never parses a
+    record body; the checker reports a wrong nonce. A later server can
+    refuse a record whose nonce differs from its eval's start record with no
+    client change, since a refusal is a failed write.
+25. **A token covers one exact store, and each store has its own folder.**
+    Nested or empty prefixes would let two stores' keys collide. A token
+    for store `a` cannot list or read store `ab`.
+26. **The HTTP client: no redirects, no proxy for a loopback URL, its own
+    retries.** Up to 8 attempts on a network error, a timeout or a 5xx,
+    with exponential backoff and jitter (at most 20 s a wait), and no
+    attempt started after 10 minutes. Connect timeout 10 s, read, write and
+    pool 60 s. Any `409` fails, also after a retry, as any `412` does on
+    S3; after a retry the error says the record may be the eval's own
+    write.
+27. **The folder server: `os.link` for create-once, fsync to the store
+    folder, one process per root.** The body streams to `ROOT/tmp` under
+    the size cap and is fsynced; `os.link` to the key fails if the key
+    exists, so concurrent writes need no lock; then the key's folder and
+    every ancestor up to the store folder are fsynced before `201`. Temp
+    files are outside the record tree, so a key segment that starts with a
+    dot works. `serve` takes an exclusive lock on `ROOT/lock` before it
+    empties `ROOT/tmp`. Key segments must match `[A-Za-z0-9_.~%-]+` (the
+    output alphabet of `quote(safe="")`) and not be `.` or `..`.
+28. **One `Backend` and `create_app(backend, tokens)` for relays.** Auth,
+    key rules and the size cap are in the app; a backend has `temp_dir`
+    (where the app streams the body), `create(store, key, temp_path)`,
+    `read(store, key)` and `list(store)`. A relay is its own script in an
+    extension package that calls `create_app` and runs uvicorn.
 
 ## Honest runs with no findings
 
@@ -744,7 +782,25 @@ Not handled:
 
 - Merged shard logs, and samples removed during the run.
 - Cost of a check: the checker reads every record of every eval under the
-  prefix, with one S3 request per record.
+  prefix, with one request per record.
+
+HTTP store:
+
+- The folder server's operator, and anyone who controls its folder or token
+  file, can change any record. The server has no equivalent of COMPLIANCE
+  retention, and no versions, so the checker cannot report an overwrite or
+  a delete there.
+- Each key segment is a file name: a segment over the filesystem's limit
+  (often 255 bytes, about 29 CJK characters of sample id) fails the write
+  and stops the eval. On a case-insensitive filesystem, two sample ids that
+  differ only in case map to one file, and the second write gets `409`.
+- `ROOT/tmp` and `ROOT/stores` must be on one filesystem with hard links.
+  On Windows the server does not fsync folders.
+- One maximum record size; no quotas. A full disk fails writes and stops
+  evals.
+- A stolen append token can add keys to its store until it is removed from
+  the token file and the server restarts. Rotation is manual.
+- Plain `http` across a network sends tokens and nonces in clear text.
 - A forged event row that is not JSON, or not a JSON object, and that a
   later version of the same event replaced, is not parsed by
   `rebuild_events`.

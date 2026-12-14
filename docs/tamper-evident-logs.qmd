@@ -1,6 +1,6 @@
 ---
 title: Tamper-Evident Logs
-llms-description: Storing a copy of each sample's events in a tamper-evident store (an S3 bucket) while an eval runs, then checking .eval files against it with inspect log tamper-check.
+llms-description: Storing a copy of each sample's events in a tamper-evident store (an S3 bucket or an HTTP store) while an eval runs, then checking .eval files against it with inspect log tamper-check.
 ---
 
 ::: {.callout-important appearance="simple"}
@@ -11,13 +11,13 @@ Tamper-evident logs are experimental. The option, the store layout and the outpu
 
 An eval log (a `.eval` file) can be changed after it is written, either by someone with write access to the log directory or by the eval process itself if it is compromised while it runs. Tamper-evident logs let you detect such changes.
 
-While an eval runs, each sample writes its events to a *tamper-evident store*: an S3 bucket in a separate AWS account, where the eval host can add objects but cannot change or delete them. A sample writes to the store at the following points:
+While an eval runs, each sample writes its events to a *tamper-evident store*: an S3 bucket in a separate AWS account, or an HTTP store run by another user or on another machine. The eval host can add records to the store but cannot read, change or delete them. A sample writes to the store at the following points:
 
 -   Before each model call sends its request.
 -   Before each set of tool calls starts.
 -   At the end of the sample, after scoring.
 
-At each of these points the sample waits until S3 confirms the write. Model and tool calls after the sample is logged (for example in a scanner or an `on_sample_end` hook) write nothing to the store. Later, you can use the `inspect log tamper-check` command to compare the `.eval` files with the tamper-evident store and report each difference.
+At each of these points the sample waits until the store confirms the write. Model and tool calls after the sample is logged (for example in a scanner or an `on_sample_end` hook) write nothing to the store. Later, you can use the `inspect log tamper-check` command to compare the `.eval` files with the tamper-evident store and report each difference.
 
 The store protects two things: each sample's events, and the set of samples in the `.eval` files. It does not protect anything else in the log, for example the metrics, the eval header, the sample summaries, metadata or tags. If the checker finds no evidence of tampering, a score or a metric can still be changed (see [What Is Not Protected](#what-is-not-protected)).
 
@@ -67,7 +67,9 @@ See [Tamper-check edge cases](https://github.com/UKGovernmentBEIS/inspect_ai/blo
 
 ## Store Setup
 
-To set up the tamper-evident store you'll use two AWS accounts:
+There are two kinds of store: an S3 bucket (`s3://<bucket>/<prefix>`), set up below, and an HTTP store (`http(s)://<host>:<port>/<store>`), which Inspect can serve from a folder (see [HTTP Store](#http-store)).
+
+To set up an S3 store you'll use two AWS accounts:
 
 -   The bucket's account, which holds the bucket and the checker's role.
 -   The eval hosts' account, which holds the eval hosts and their role.
@@ -175,9 +177,61 @@ Here are the steps required to create the store:
     }
     ```
 
+### HTTP Store
+
+The `inspect log tamper-store serve` command serves HTTP stores from a folder. Each record is a file, and the server creates a record only if its key does not exist: there is no request that changes, deletes or overwrites one. Each store is one name in the store URL and one folder on the server, and each token covers one store with one role: `append` for eval hosts and `read` for the checker.
+
+1.  Write the token file, a JSON list with one entry per token and store. Use long random tokens (for example from `python -c "import secrets; print(secrets.token_urlsafe(32))"`), and give each eval host's token only the `append` role:
+
+    ``` json
+    [
+      {"name": "team-a-hosts", "token": "<append token>", "role": "append", "store": "team-a"},
+      {"name": "checker", "token": "<read token>", "role": "read", "store": "team-a"}
+    ]
+    ```
+
+    A store name has only letters, digits, `_` and `-`. The tokens are plain text, so only the server's user may read the file. The server reads it once at start: to add or remove a token, edit the file and restart the server (the eval hosts' retries cover a short restart).
+
+2.  Run the server as a user that the eval hosts cannot act as, with a root folder that only that user can read (mode 700):
+
+    ``` bash
+    inspect log tamper-store serve /srv/tamper-store --tokens /etc/tamper-store/tokens.json \
+      --host 127.0.0.1 --port 7577
+    ```
+
+    Records go in `ROOT/stores/<store>/`. Only one server can serve a root folder: a second one exits. On the same machine as the evals, this protects the records against the eval process, but not against root on that machine.
+
+3.  On each eval host, set `INSPECT_TAMPER_EVIDENT_TOKEN` to the append token and pass the store URL, for example `--tamper-evident-store http://127.0.0.1:7577/team-a`. The checker uses the same URL with the read token in `INSPECT_TAMPER_EVIDENT_TOKEN`. The token is never part of the URL or an option.
+
+To run the server in Docker, keep the root folder in a volume and mount the token file read-only:
+
+``` dockerfile
+FROM python:3.12-slim
+RUN pip install inspect_ai
+VOLUME /data
+EXPOSE 7577
+CMD ["inspect", "log", "tamper-store", "serve", "/data", \
+     "--tokens", "/run/secrets/tokens.json", "--host", "0.0.0.0", "--port", "7577"]
+```
+
+``` bash
+docker run -v tamper-store:/data -v /etc/tamper-store/tokens.json:/run/secrets/tokens.json:ro \
+  -p 127.0.0.1:7577:7577 tamper-store
+```
+
+Across a network, use `https`: pass `--ssl-keyfile` and `--ssl-certfile`, or put a TLS proxy in front of the server. With plain `http`, the tokens and each eval's nonce cross the network in clear text. For a loopback URL, the client ignores proxy environment variables. It never follows redirects.
+
+Things to know about the HTTP store:
+
+-   **The operator is trusted.** Whoever controls the server, its folder or its token file can change any record. Unlike S3 with Object Lock in COMPLIANCE mode, nothing stops them. Use S3 where this matters.
+-   **No versions.** The server keeps one value per key, so the checker cannot report an overwrite or a delete the way it does on S3.
+-   **File names.** Each key segment is a file name. A sample id whose URL-encoded form is longer than the filesystem's limit (often 255 bytes, which is about 29 CJK characters) fails its write and stops the eval; S3 accepts it. On a case-insensitive filesystem (the default on macOS and Windows), two sample ids that differ only in case map to one file, and the second write fails.
+-   **One filesystem.** `ROOT/tmp` and `ROOT/stores` must be on one filesystem that supports hard links.
+-   **Size.** A record over the maximum size (256 MiB by default, `--max-record-bytes`) is refused and stops the eval. There are no quotas: when the disk is full, writes fail and evals stop.
+
 ### Store Layout
 
-The store location is a bucket and an optional prefix (`s3://<bucket>/<prefix>`). Under the prefix, each eval has a folder named by its eval id, and each sample attempt has a folder named by its sample id, epoch and attempt number. Rescores go under `rescores/`:
+The store location is a bucket and an optional prefix (`s3://<bucket>/<prefix>`), or a store on an HTTP server (`http(s)://<host>:<port>/<store>`). Under the prefix (on the HTTP server, under `ROOT/stores/<store>/`), each eval has a folder named by its eval id, and each sample attempt has a folder named by its sample id, epoch and attempt number. Rescores go under `rescores/`:
 
 ``` default
 <bucket>/<prefix>/
@@ -259,15 +313,15 @@ The store supports the setups in the Supported column of this table. Some of the
 Before the first sample starts, the eval runs a series of checks against the store:
 
 1.  It writes its first record.
-2.  It writes the record again (S3 must refuse).
-3.  It tries to read and delete the record (S3 must refuse).
-4.  It reads the Object Lock settings (they must be COMPLIANCE).
+2.  It writes the record again (the store must refuse: S3 with 412, the HTTP store with 409).
+3.  It tries to read and delete the record (the store must refuse: S3 with `AccessDenied`, the HTTP store with 403, or 405 for the delete).
+4.  On S3, it reads the Object Lock settings (they must be COMPLIANCE).
 
 If any check fails, the eval fails.
 
 ### Errors and Cancellation
 
-If a write fails with a network error, throttling or a server error, the S3 client tries it up to 8 times. The waits between tries add up to at most about 70 seconds. Each try can also take up to the client's connect and read timeouts (60 seconds each by default). If every try reaches both timeouts, a failing write takes about 17 minutes. The client tries fewer times when many writes fail at once. If the write still fails (or fails for another reason), the eval stops with the error, whatever `fail_on_error`, `score_on_error` and `retry_on_error` say. This includes a write that S3 refuses because the object already exists, for example when a put reached S3, its response was lost, and the S3 client tried it again. The sample is not retried and is never in the `.eval` file. A solver can catch the error and return, and then the sample may still be scored. A bridged agent is the usual case: `sandbox_agent_bridge()` turns the error into an error reply to the agent CLI. The checker lists the sample as inconclusive. If the sample's closing record reached S3, the checker also lists the sample as `not_logged`.
+If a write fails with a network error, throttling or a server error, the S3 client tries it up to 8 times. The waits between tries add up to at most about 70 seconds. Each try can also take up to the client's connect and read timeouts (60 seconds each by default). If every try reaches both timeouts, a failing write takes about 17 minutes. The client tries fewer times when many writes fail at once. The HTTP store's client also tries a write up to 8 times on a network error, a timeout or a server error (HTTP 5xx), with waits of at most 20 seconds each, and starts no try after 10 minutes. Any other answer, including a redirect, fails at once. If the write still fails (or fails for another reason), the eval stops with the error, whatever `fail_on_error`, `score_on_error` and `retry_on_error` say. This includes a write that the store refuses because the record already exists (S3 412, HTTP 409), for example when a put reached the store, its response was lost, and the client tried it again. The sample is not retried and is never in the `.eval` file. A solver can catch the error and return, and then the sample may still be scored. A bridged agent is the usual case: `sandbox_agent_bridge()` turns the error into an error reply to the agent CLI. The checker lists the sample as inconclusive. If the sample's closing record reached S3, the checker also lists the sample as `not_logged`.
 
 The one exception is the eval closing record, which the eval writes after its `.eval` file is finished. If that write cannot be confirmed, the eval keeps its status (for example `success`), and Inspect logs a warning that names the eval id and the error. If the record is absent from the store, the checker lists the eval as `stopped` and inconclusive. The record can still exist, for example when the put reached S3 but its response was lost.
 
@@ -332,7 +386,7 @@ A retry of a rescored log reuses its samples along with their rescores, and the 
 
 ## Checking Logs for Tampering
 
-Use the `inspect log tamper-check` command to check a log directory against the tamper-evident store. Run it with the read-only credentials of the checker, and always take the store location from your own configuration, never from a `.eval` file. For example:
+Use the `inspect log tamper-check` command to check a log directory against the tamper-evident store. Run it with the read-only credentials of the checker (for an HTTP store, the read token in `INSPECT_TAMPER_EVIDENT_TOKEN`), and always take the store location from your own configuration, never from a `.eval` file. For example:
 
 ``` bash
 inspect log tamper-check logs --store s3://my-tamper-evident-store/team-a
@@ -465,7 +519,7 @@ Tamper-evident logs currently have the following known limits. See [Supported Se
 
 -   **Deeply nested content.** If a sample's content is nested deeper than about 250 levels (in tool call arguments, `store().set()` values or metadata), Inspect logs the sample with its content removed, and the checker reports `event_mismatch` for it. If sample or score metadata is nested about 251 levels or deeper, the eval stops with an error, because the sample's closing record cannot be written to the store.
 
--   **Cost of a check.** The checker reads every record of every eval under the prefix, using one S3 request for each record.
+-   **Cost of a check.** The checker reads every record of every eval under the prefix, using one request for each record.
 
 -   **Events that skip the sample buffer.** A warning logged from a worker thread during a sample can cause an event to skip the local sample buffer, in which case it never reaches the store. An event that the sample buffer cannot insert (for example, because the disk is full) also never reaches the store. The checker will then report an `event_mismatch` for a run that was not changed.
 

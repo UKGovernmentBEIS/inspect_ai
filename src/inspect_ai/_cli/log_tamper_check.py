@@ -15,7 +15,7 @@ from inspect_ai.log._log import EvalResults
     type=str,
     required=True,
     envvar="INSPECT_TAMPER_CHECK_STORE",
-    help="URL of the tamper-evident store (s3://bucket/prefix). Taken from this option, "
+    help="URL of the tamper-evident store (s3://bucket/prefix, or http(s)://host:port/store with a token in INSPECT_TAMPER_EVIDENT_TOKEN). Taken from this option, "
     "never from a .eval file. Use one prefix per log directory: every eval "
     "under the prefix with no .eval file in LOG_DIR is reported.",
 )
