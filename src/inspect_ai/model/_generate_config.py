@@ -13,6 +13,7 @@ from pydantic import (
 from typing_extensions import TypedDict
 
 from inspect_ai._util.constants import DEFAULT_BATCH_SIZE, DESERIALIZING
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.redact import redact_credentials
 from inspect_ai.model._cache import CachePolicy
 from inspect_ai.util._concurrency import AdaptiveConcurrency
@@ -490,3 +491,20 @@ def normalized_batch_config(
         if not batch
         else BatchConfig(size=DEFAULT_BATCH_SIZE if batch is True else batch)
     )
+
+
+def refuse_batch_transient_retries(config: GenerateConfig) -> None:
+    """Refuse a transient retry limit together with batch mode.
+
+    Batch processing doesn't apply `max_transient_retries`.
+
+    Raises:
+        PrerequisiteError: If the config sets both.
+    """
+    if (
+        config.max_transient_retries is not None
+        and normalized_batch_config(config.batch) is not None
+    ):
+        raise PrerequisiteError(
+            "max_transient_retries doesn't apply to batch mode. Use one or the other."
+        )

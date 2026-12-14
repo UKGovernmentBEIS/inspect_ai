@@ -138,9 +138,7 @@ async def generate_completions(
         try:
             completion: ChatCompletion
             if batcher:
-                completion = await batcher.generate_for_request(
-                    request, config.max_transient_retries
-                )
+                completion = await batcher.generate_for_request(request)
             elif streaming:
                 async with await client.chat.completions.create(**request) as stream:
                     completion = await openai_chat_completion_stream_final(stream)

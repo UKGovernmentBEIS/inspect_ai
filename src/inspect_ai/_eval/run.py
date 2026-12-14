@@ -73,6 +73,7 @@ from inspect_ai.log._file import EvalLogInfo
 from inspect_ai.log._recorders import Recorder
 from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model import GenerateConfigArgs
+from inspect_ai.model._generate_config import refuse_batch_transient_retries
 from inspect_ai.model._model import (
     Model,
     ModelName,
@@ -274,6 +275,12 @@ async def eval_run(
                             "samples have no dataset position); use a plain "
                             "numeric --limit to cap total samples."
                         )
+
+                refuse_batch_transient_retries(
+                    resolved_task.model.config.merge(
+                        task.config.merge(GenerateConfigArgs(**kwargs))
+                    )
+                )
 
                 # resolve the task scorers
                 eval_scorer_specs = (

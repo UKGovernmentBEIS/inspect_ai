@@ -1475,9 +1475,7 @@ class AnthropicAPI(ModelAPI):
                             qualified_model_name=self.qualified_model_name,
                         ),
                     )
-                head_message = await self._batcher.generate_for_request(
-                    request, config.max_transient_retries
-                )
+                head_message = await self._batcher.generate_for_request(request)
             elif streaming:
                 async with self.client.messages.stream(
                     **request, timeout=self._generate_timeout(request, True)

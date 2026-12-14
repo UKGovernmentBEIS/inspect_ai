@@ -19,9 +19,10 @@ from inspect_ai._cli.eval import (
 )
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.approval._policy import ApprovalPolicyConfig
+from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog
 from inspect_ai.log._file import list_eval_logs, read_eval_log
-from inspect_ai.model import CachePolicy, get_model
+from inspect_ai.model import CachePolicy, GenerateConfig, get_model
 from inspect_ai.solver import (
     Solver,
     SolverSpec,
@@ -390,6 +391,26 @@ def test_eval_generate_config_cli():
         # these should come from the config file
         assert log.plan.config.max_tokens == 512
         assert log.plan.config.seed == 42
+
+
+@pytest.mark.parametrize("batch_on_model", [False, True])
+def test_eval_refuses_transient_retry_limit_with_batch(
+    tmp_path: Path, batch_on_model: bool
+) -> None:
+    model = get_model(
+        "mockllm/model",
+        config=GenerateConfig(batch=True if batch_on_model else None),
+        memoize=False,
+    )
+    with pytest.raises(PrerequisiteError, match="doesn't apply to batch mode"):
+        eval(
+            Task(dataset=[Sample(input="hi")]),
+            model=model,
+            max_transient_retries=0,
+            batch=None if batch_on_model else True,
+            log_dir=tmp_path.as_posix(),
+        )
+    assert list_eval_logs(tmp_path.as_posix()) == []
 
 
 MODEL_SPECS = [

@@ -15,6 +15,7 @@ def report_http_retry(
     kind: Literal["rate_limit", "transient"] = "transient",
     retry_after: float | None = None,
     model: str | None = None,
+    sample: bool = True,
 ) -> None:
     """Report an HTTP retry event.
 
@@ -28,6 +29,9 @@ def report_http_retry(
     when set, the retry is additionally attributed to that model in the
     per-model throughput registry. Call sites without model context (e.g.
     non-model traffic) leave it None and count only toward the global scalar.
+
+    `sample=False` leaves the retry off the active sample and its model event,
+    for a retry made on behalf of several samples (a batcher's admin operations).
     """
     from inspect_ai.log._samples import report_active_sample_retry
     from inspect_ai.util._concurrency import _active_controller, _request_had_retry
@@ -43,7 +47,8 @@ def report_http_retry(
         record_retry(model, kind)
 
     # report sample retry
-    report_active_sample_retry()
+    if sample:
+        report_active_sample_retry()
 
     # mark request as retried so the eventual success won't count as scale-up
     _request_had_retry.set(True)

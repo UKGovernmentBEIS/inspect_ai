@@ -3,8 +3,7 @@ from __future__ import annotations
 import functools
 import json
 import time
-from pathlib import Path
-from typing import Callable, NamedTuple
+from typing import NamedTuple
 
 import anyio
 import pytest
@@ -18,7 +17,6 @@ from inspect_ai._util.working import (
     sample_timing,
     sample_waiting_time,
 )
-from inspect_ai.model import RetryDecision
 from inspect_ai.model._generate_config import BatchConfig
 from inspect_ai.model._providers.util.batch import (
     Batch,
@@ -47,7 +45,6 @@ class FakeBatcher(Batcher[str, FakeCompletionInfo]):
         fail_batch_ids: set[str] | None = None,
         fail_request_ids: set[str] | None = None,
         handle_batch_error: Exception | None = None,
-        should_retry: Callable[[BaseException], bool | RetryDecision] = lambda e: True,
     ):
         """Initialize test batcher.
 
@@ -57,7 +54,6 @@ class FakeBatcher(Batcher[str, FakeCompletionInfo]):
             fail_batch_ids: Set of batch IDs that should fail during processing
             fail_request_ids: Set of request custom_ids that should return errors
             handle_batch_error: Error to raise when handling batch results
-            should_retry: Retry classifier for the batch operations
         """
         super().__init__(
             config or BatchConfig(size=3, send_delay=0.01, tick=0.001),
@@ -65,7 +61,7 @@ class FakeBatcher(Batcher[str, FakeCompletionInfo]):
                 "test",
                 3,
                 None,
-                should_retry,
+                lambda e: True,
                 lambda ex: None,
                 lambda m, s: None,
                 wait=wait_none(),
@@ -277,6 +273,71 @@ class TestBatcher:
 
             assert result.startswith("result-for-")
             assert worker_saw_model_event == [False]
+
+        await self._run_with_task_group(test_logic)
+
+    async def test_batch_admin_retries_are_not_counted_on_a_sample(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Admin retries for two batches on one worker stay off the sample the worker inherits."""
+        from types import SimpleNamespace
+
+        from inspect_ai._util.retry import http_retries_count
+        from inspect_ai.model import GenerateConfig, RetryDecision
+        from inspect_ai.model._retry import batch_admin_retry_config
+
+        sample = SimpleNamespace(http_retries=0)
+        monkeypatch.setattr("inspect_ai.log._samples.sample_active", lambda: sample)
+
+        class FlakyCreateBatcher(FakeBatcher):
+            def __init__(self) -> None:
+                super().__init__(
+                    config=BatchConfig(size=1, send_delay=0.01, tick=0.001),
+                    batch_completion_delay=0.2,
+                )
+                self._retry_config = batch_admin_retry_config(
+                    "test",
+                    GenerateConfig(max_retries=3),
+                    lambda ex: RetryDecision.transient(),
+                )
+                self.create_attempts: list[str] = []
+                self.first_created = anyio.Event()
+                self.worker_starts = 0
+
+            async def _batch_worker(self) -> None:
+                self.worker_starts += 1
+                await super()._batch_worker()
+
+            async def _create_batch(self, batch_requests) -> str:
+                # each batch's first creation attempt fails
+                first = batch_requests[0].custom_id
+                self.create_attempts.append(first)
+                if self.create_attempts.count(first) == 1:
+                    raise RuntimeError("transient")
+                batch_id = await super()._create_batch(batch_requests)
+                self.first_created.set()
+                return batch_id
+
+        async def test_logic():
+            batcher = FlakyCreateBatcher()
+            before = http_retries_count()
+            results: list[str] = []
+
+            async def request(prompt: str) -> None:
+                results.append(await batcher.generate_for_request({"prompt": prompt}))
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(request, "first")
+                # the second request arrives while the first batch is in flight
+                await batcher.first_created.wait()
+                tg.start_soon(request, "second")
+
+            assert len(results) == 2
+            assert all(result.startswith("result-for-") for result in results)
+            assert len(batcher._created_batches) == 2
+            assert batcher.worker_starts == 1
+            assert http_retries_count() - before == 2
+            assert sample.http_retries == 0
 
         await self._run_with_task_group(test_logic)
 
@@ -1623,151 +1684,3 @@ async def test_openai_batcher_polls_completed_batch_until_it_has_files() -> None
     assert isinstance(run.results["answered"], ChatCompletion)
     assert isinstance(run.results["unanswered"], RuntimeError)
     assert "completed" in str(run.results["unanswered"])
-
-
-class _RateLimited(Exception):
-    pass
-
-
-class _ServerError(Exception):
-    pass
-
-
-def _classify(ex: BaseException) -> RetryDecision:
-    if isinstance(ex, _RateLimited):
-        return RetryDecision.rate_limit()
-    return RetryDecision.transient()
-
-
-class _ScriptedBatcher(FakeBatcher):
-    """Fails each batch's first result retrieval and the first status checks."""
-
-    def __init__(
-        self,
-        fail_first_result: bool = False,
-        check_errors: list[Exception] | None = None,
-    ) -> None:
-        super().__init__(
-            config=BatchConfig(size=10, send_delay=0.01, tick=0.001),
-            should_retry=_classify,
-        )
-        self.fail_first_result = fail_first_result
-        self.result_attempts: set[str] = set()
-        self.check_errors = list(check_errors or [])
-        self.check_count = 0
-        self.created: list[list[str]] = []
-
-    async def _create_batch(self, batch_requests) -> str:
-        self.created.append([r.request["prompt"] for r in batch_requests])
-        return await super()._create_batch(batch_requests)
-
-    async def _check_batch(self, batch) -> BatchCheckResult[FakeCompletionInfo]:
-        self.check_count += 1
-        if self.check_errors:
-            raise self.check_errors.pop(0)
-        return await super()._check_batch(batch)
-
-    async def _handle_batch_result(
-        self, batch, completion_info: FakeCompletionInfo
-    ) -> dict[str, str | Exception]:
-        if self.fail_first_result and batch.id not in self.result_attempts:
-            self.result_attempts.add(batch.id)
-            raise _ServerError()
-        return await super()._handle_batch_result(batch, completion_info)
-
-
-async def _generate(
-    batcher: FakeBatcher, prompt: str, max_transient_retries: int | None
-) -> str | Exception:
-    from inspect_ai._util.background import set_background_task_group
-
-    result: str | Exception
-    async with anyio.create_task_group() as tg:
-        set_background_task_group(tg)
-        try:
-            with anyio.fail_after(10):
-                result = await batcher.generate_for_request(
-                    {"prompt": prompt}, max_transient_retries
-                )
-        except Exception as ex:
-            result = ex
-        finally:
-            set_background_task_group(None)
-    return result
-
-
-@pytest.mark.parametrize(
-    ("limit", "errors", "fails"),
-    [
-        (None, [_ServerError()] * 3, False),
-        (0, [_RateLimited()] * 3, False),
-        (0, [_ServerError()], True),
-        (1, [_ServerError(), _RateLimited(), _RateLimited(), _ServerError()], True),
-        (1, [_ServerError(), _RateLimited(), _RateLimited()], False),
-    ],
-)
-async def test_status_checks_take_the_batch_transient_retry_limit(
-    limit: int | None, errors: list[Exception], fails: bool
-) -> None:
-    """A batch fails once its consecutive transient check failures exceed its limit.
-
-    Rate limits do not count toward the limit and do not reset the count.
-    """
-    batcher = _ScriptedBatcher(check_errors=errors)
-    result = await _generate(batcher, "p", limit)
-    if fails:
-        assert result is errors[-1]
-        assert batcher.check_count == len(errors)
-    else:
-        assert isinstance(result, str) and result.startswith("result-for-")
-
-
-async def test_reused_batcher_applies_each_request_limit() -> None:
-    """Requests with different transient limits go in separate batches, each with its own limit."""
-    from inspect_ai._util.background import set_background_task_group
-
-    batcher = _ScriptedBatcher(fail_first_result=True)
-    results: dict[str, str | Exception] = {}
-
-    async def run(prompt: str, limit: int | None) -> None:
-        try:
-            results[prompt] = await batcher.generate_for_request(
-                {"prompt": prompt}, limit
-            )
-        except Exception as ex:
-            results[prompt] = ex
-
-    async with anyio.create_task_group() as tg:
-        set_background_task_group(tg)
-        try:
-            with anyio.fail_after(10):
-                async with anyio.create_task_group() as requests:
-                    requests.start_soon(run, "unlimited", None)
-                    requests.start_soon(run, "no-retries", 0)
-        finally:
-            set_background_task_group(None)
-
-    # each batch's first result retrieval fails: only the unlimited batch retries
-    assert isinstance(results["no-retries"], RetryError)
-    assert isinstance(results["unlimited"], str)
-    assert sorted(batcher.created) == [["no-retries"], ["unlimited"]]
-
-
-def test_every_batched_provider_passes_the_transient_retry_limit() -> None:
-    """Each provider call to `generate_for_request` passes the request's limit."""
-    import ast
-
-    import inspect_ai
-
-    src = Path(inspect_ai.__file__).parent
-    calls = []
-    for path in src.rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "generate_for_request"
-            ):
-                calls.append((path.name, len(node.args) + len(node.keywords)))
-    assert len(calls) == 6
-    assert all(count == 2 for _, count in calls), calls

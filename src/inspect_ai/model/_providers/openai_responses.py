@@ -289,9 +289,7 @@ async def generate_responses(
             # generate response
             model_response: Response
             if batcher:
-                model_response = await batcher.generate_for_request(
-                    request, config.max_transient_retries
-                )
+                model_response = await batcher.generate_for_request(request)
             elif request.get("stream"):
                 model_response = await _generate_responses_stream(
                     client, request, stream_state

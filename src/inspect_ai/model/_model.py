@@ -169,6 +169,7 @@ from ._display import (
 from ._generate_config import (
     GenerateConfig,
     active_generate_config,
+    refuse_batch_transient_retries,
     set_active_generate_config,
 )
 from ._message_ids import content_hash, edited_message, with_edited_id
@@ -333,9 +334,11 @@ class RetryDecision:
     def __bool__(self) -> bool:
         return self.retry
 
-    def _report(self, model: str | None) -> None:
+    def _report(self, model: str | None, sample: bool = True) -> None:
         if self.retry:
-            report_http_retry(kind=self.kind, retry_after=self.retry_after, model=model)
+            report_http_retry(
+                kind=self.kind, retry_after=self.retry_after, model=model, sample=sample
+            )
 
     @classmethod
     def no(cls) -> "RetryDecision":
@@ -1037,7 +1040,18 @@ async def _held_connection_slot(
 class _RetryCredentialRefresh:
     """Refresh immediately before a retry dispatch, using call-local state."""
 
-    def __init__(self, model: "Model") -> None:
+    def __init__(self, model: "Model", max_transient_retries: int | None) -> None:
+        # The public boolean should_retry() can't tell rate limits from
+        # transient failures, so an override of it can't take the limit.
+        self._overridden = (
+            getattr(model.should_retry, "__func__", None) is not Model.should_retry
+        )
+        if self._overridden and max_transient_retries is not None:
+            raise PrerequisiteError(
+                f"Model '{model}' overrides should_retry(), so it can't use "
+                "max_transient_retries: the override doesn't say which failures "
+                "are rate limits."
+            )
         self._model = model
         self._retry_error: BaseException | None = None
         self._refresh_error: Exception | None = None
@@ -1075,10 +1089,7 @@ class _RetryCredentialRefresh:
         if self.failed(ex):
             return RetryDecision.no()
         # A custom Model may override the public boolean retry policy.
-        if (
-            getattr(self._model.should_retry, "__func__", None)
-            is not Model.should_retry
-        ):
+        if self._overridden:
             return self._model.should_retry(ex)
         return self._model._retry_decision(ex)
 
@@ -1263,6 +1274,7 @@ class Model:
         # resolve config
         config = self._resolve_config(config)
         self._refuse_redacted_credentials(config)
+        refuse_batch_transient_retries(config)
 
         # resolve cache (prefer arg, fall back to config)
         if isinstance(cache, NotGiven):
@@ -1632,7 +1644,9 @@ class Model:
 
         retry_config = self._auxiliary_retry_config(config)
         attempts = ModelAttempts()
-        retry_refresh = _RetryCredentialRefresh(self)
+        retry_refresh = _RetryCredentialRefresh(
+            self, retry_config.max_transient_retries
+        )
 
         # Retry handler for token counting (429/timeouts retried with the
         # same backoff as `generate`). Count-token calls still need a
@@ -1843,7 +1857,9 @@ class Model:
         async with _held_connection_slot(compact_sem.semaphore) as slot:
             retry_config = self._auxiliary_retry_config(config)
             attempts = ModelAttempts()
-            retry_refresh = _RetryCredentialRefresh(self)
+            retry_refresh = _RetryCredentialRefresh(
+                self, retry_config.max_transient_retries
+            )
 
             @retry(
                 **model_retry_config(
@@ -2087,7 +2103,7 @@ class Model:
         # the last response received (served or from the cache), whose model
         # fallback is recorded once below, also when the check after it raises
         received: list[ModelOutput] = []
-        retry_refresh = _RetryCredentialRefresh(self)
+        retry_refresh = _RetryCredentialRefresh(self, config.max_transient_retries)
 
         @retry(
             **model_retry_config(

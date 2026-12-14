@@ -391,9 +391,7 @@ class GrokAPI(ModelAPI):
             if self._batcher:
                 # Batch requests carry response_format/schema to xAI; parse() is only
                 # used in the direct path below.
-                chat_response = await self._batcher.generate_for_request(
-                    request, config.max_transient_retries
-                )
+                chat_response = await self._batcher.generate_for_request(request)
             else:
                 async with self.model_client(conv_id) as client:
                     # chat call

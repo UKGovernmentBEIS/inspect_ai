@@ -4,20 +4,17 @@ from unittest.mock import AsyncMock
 
 import anyio
 import pytest
-from tenacity import RetryCallState, RetryError, retry, wait_exponential_jitter
+from tenacity import RetryCallState, RetryError, wait_exponential_jitter
 from tenacity.wait import WaitBaseT
 
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.retry import backoff_multiplier, http_retries_count
 from inspect_ai.model import GenerateConfig, ModelOutput, RetryDecision, get_model
 from inspect_ai.model._generate_overrides import (
     reset_generate_config_overrides,
     set_generate_config_override,
 )
-from inspect_ai.model._retry import (
-    batch_admin_retry_config,
-    model_retry_config,
-    with_transient_retry_limit,
-)
+from inspect_ai.model._retry import model_retry_config
 
 
 @pytest.mark.parametrize(
@@ -104,20 +101,24 @@ async def test_model_retry_override(monkeypatch: pytest.MonkeyPatch) -> None:
     assert generate.await_count == 1
 
 
-async def test_batch_retry_limits_per_operation() -> None:
-    config = with_transient_retry_limit(
-        batch_admin_retry_config("m", GenerateConfig(max_retries=3), lambda ex: True),
-        1,
-    )
+async def test_model_retry_override_refuses_transient_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = get_model("mockllm/model", memoize=False)
+    generate = AsyncMock(return_value=ModelOutput.from_content("mockllm/model", "ok"))
+    monkeypatch.setattr(model.api, "generate", generate)
+    monkeypatch.setattr(model, "should_retry", lambda ex: True)
+    with pytest.raises(PrerequisiteError, match="overrides should_retry"):
+        await model.generate("hello", config=GenerateConfig(max_transient_retries=0))
+    assert generate.await_count == 0
 
-    @retry(**config)
-    async def poll() -> None:
-        raise RuntimeError("transient")
 
-    for _ in range(2):
-        with pytest.raises(RetryError) as exc:
-            await poll()
-        assert exc.value.last_attempt.attempt_number == 2
+async def test_generate_refuses_transient_retry_limit_with_batch() -> None:
+    model = get_model("mockllm/model", memoize=False)
+    with pytest.raises(PrerequisiteError, match="doesn't apply to batch mode"):
+        await model.generate(
+            "hello", config=GenerateConfig(batch=True, max_transient_retries=0)
+        )
 
 
 async def test_cancel_during_retry_releases_model_connection(
