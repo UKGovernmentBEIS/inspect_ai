@@ -2564,10 +2564,13 @@ def test_unreadable_retry_keeps_retry_chain(
 
     report = tamper_check(evalhost_env, log_dir)
     closed_by_middle = bad_key.startswith("s1.1/")
-    assert [(f.kind, f.key) for f in report.findings] == [
-        ("unreadable_record", key),
-        *([("unstored_sample", f"{last}/s1.1")] if closed_by_middle else []),
-    ]
+    # findings come in eval id order, and the ids are random
+    assert sorted((f.kind, f.key) for f in report.findings) == sorted(
+        [
+            ("unreadable_record", key),
+            *([("unstored_sample", f"{last}/s1.1")] if closed_by_middle else []),
+        ]
+    )
     assert clean.samples_compared == 2
     assert report.samples_compared == (1 if closed_by_middle else 2)
     assert report.prior_without_file == clean.prior_without_file
