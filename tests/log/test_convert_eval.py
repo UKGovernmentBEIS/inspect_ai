@@ -1,5 +1,6 @@
 """Converting each task's log when the task ends (`log_convert` on `eval()`)."""
 
+import importlib
 import inspect
 import logging
 import pathlib
@@ -226,6 +227,32 @@ def test_conversion_error_warns_and_keeps_log(
     assert "conversion failed" in caplog.text
     assert log.location
     assert [p.name for p in out.iterdir()] == [stem(log.location)]
+
+
+def test_unusable_destination_warns_and_keeps_log(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A destination whose filesystem package is missing (e.g. `gs://` without `gcsfs`)."""
+    monkeypatch.setitem(
+        importlib.import_module("fsspec.registry").known_implementations,
+        "missingfs",
+        {"class": "missing_fsspec_package.MissingFS", "err": "Install missingfs"},
+    )
+    with caplog.at_level(logging.WARNING):
+        (log,) = eval(
+            convert_task(),
+            model="mockllm/model",
+            log_dir=str(tmp_path / "logs"),
+            log_convert=[EEE, "atif"],
+            log_convert_dir="missingfs://bucket/out",
+        )
+    assert log.status == "success"
+    assert log.location and pathlib.Path(log.location).exists()
+    assert f"Could not convert log {log.location} to eee" in caplog.text
+    assert f"Could not convert log {log.location} to atif" in caplog.text
+    assert "Install missingfs" in caplog.text
 
 
 async def test_existing_output_warns(

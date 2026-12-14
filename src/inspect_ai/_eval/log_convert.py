@@ -1,8 +1,9 @@
+import os
 from logging import getLogger
 from typing import Literal, NamedTuple, TypeAlias
 
+from inspect_ai._util.file import url_protocol
 from inspect_ai._util.log_layout import merged_log_for_shard
-from inspect_ai.log._file import resolve_local_path
 from inspect_ai.log._formats.atif import write_atif_async
 from inspect_ai.log._formats.eee import EEEOptions, write_eee_async
 from inspect_ai.log._log import EvalLog
@@ -61,6 +62,9 @@ def resolve_log_convert(
     Returns `None` when there is nothing to convert, including for a shard run
     (a `log_dir` of `<name>.shards/<k>/`), whose logs cover only their own
     samples: it gets one warning here and no output.
+
+    A local `log_convert_dir` is made absolute here. No filesystem is opened: a destination that cannot be used gives a warning when each
+    task converts (see `convert_task_log()`), not an error before the run.
     """
     check_log_convert(log_convert, log_convert_dir, log_samples)
     if not log_convert or log_convert_dir is None:
@@ -73,7 +77,10 @@ def resolve_log_convert(
         )
         return None
     return LogConvert(
-        targets=list(log_convert), output_dir=resolve_local_path(log_convert_dir)
+        targets=list(log_convert),
+        output_dir=log_convert_dir
+        if url_protocol(log_convert_dir)
+        else os.path.abspath(os.path.expanduser(log_convert_dir)),
     )
 
 

@@ -463,8 +463,9 @@ stays private.
   effective `log_samples` (a retry inherits it) is `False`, because the log
   will hold no samples. `eee` writes the aggregate only, as for any log that
   gives no rows.
-- **Failures.** A conversion error, or an output file that exists, gives a
-  warning that names the log, the target and the error. Conversion never
+- **Failures.** A conversion error, an output file that exists, or a
+  `log_convert_dir` whose filesystem cannot be opened (such as `gs://` without
+  `gcsfs`), gives a warning that names the log, the target and the error. Conversion never
   changes the log, its status, whether the task is retried or what `eval()`
   returns. A run cancellation during conversion still cancels the run.
   `inspect log convert --overwrite` writes the output again.
