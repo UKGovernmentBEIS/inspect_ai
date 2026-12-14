@@ -760,10 +760,41 @@ def test_hf_task_refuses_args_before_loading_the_dataset(monkeypatch, tmp_path):
 
 @pytest.fixture
 def same_name_registrations():
-    """A local solver `generate` and scorer `match` that fail if built."""
-    from inspect_ai._util.registry import _registry, registry_key
+    """Local `generate`, `match` and `model_graded_qa` that fail if built.
+
+    They are registered under bare names, with the built-ins under
+    `inspect_ai/` names.
+    Sets the layout itself, so it holds whether or not the ambient install
+    registered the built-ins with the package prefix. Restores what it
+    changed directly: `monkeypatch` undoes after `protect_registrations`
+    checks the registry.
+    """
+    import inspect_ai.scorer
+    import inspect_ai.solver
+    from inspect_ai._util.registry import (
+        REGISTRY_INFO,
+        _registry,
+        registry_info,
+        registry_key,
+    )
     from inspect_ai.scorer import accuracy, scorer
     from inspect_ai.solver import solver
+
+    built_ins = [
+        ("solver", inspect_ai.solver.generate),
+        ("scorer", inspect_ai.scorer.match),
+        ("scorer", inspect_ai.scorer.model_graded_qa),
+    ]
+    saved_registry = dict(_registry)
+    saved_info = [(factory, registry_info(factory)) for _, factory in built_ins]
+    touched: list[str] = []
+    for kind, factory in built_ins:
+        info = registry_info(factory)
+        bare = info.name.removeprefix("inspect_ai/")
+        qualified = f"inspect_ai/{bare}"
+        _registry[registry_key(kind, qualified)] = factory
+        setattr(factory, REGISTRY_INFO, info.model_copy(update={"name": qualified}))
+        touched += [registry_key(kind, qualified), registry_key(kind, bare)]
 
     @solver(name="generate")
     def local_generate():
@@ -777,13 +808,16 @@ def same_name_registrations():
     def local_model_graded_qa(**kwargs):
         raise AssertionError("local scorer built")
 
-    yield
-    for type, name in [
-        ("solver", "generate"),
-        ("scorer", "match"),
-        ("scorer", "model_graded_qa"),
-    ]:
-        _registry.pop(registry_key(type, name), None)
+    try:
+        yield
+    finally:
+        for factory, info in saved_info:
+            setattr(factory, REGISTRY_INFO, info)
+        for key in touched:
+            if key in saved_registry:
+                _registry[key] = saved_registry[key]
+            else:
+                _registry.pop(key, None)
 
 
 @pytest.mark.usefixtures("same_name_registrations")
@@ -903,16 +937,18 @@ def test_hf_scorer_rescoring_keeps_eval_yaml_rules(monkeypatch, tmp_path):
 
 
 def test_hf_task_refuses_a_replaced_built_in(monkeypatch, tmp_path):
+    import re
+
     from inspect_ai._util.error import PrerequisiteError
-    from inspect_ai._util.registry import _registry, registry_key
+    from inspect_ai._util.registry import _registry, registry_info, registry_key
+    from inspect_ai.scorer import match
 
     def replacement(**kwargs):
         raise AssertionError("replacement built")
 
-    monkeypatch.setitem(
-        _registry, registry_key("scorer", "inspect_ai/match"), replacement
-    )
-    with pytest.raises(PrerequisiteError, match="'inspect_ai/match' is registered"):
+    name = registry_info(match).name
+    monkeypatch.setitem(_registry, registry_key("scorer", name), replacement)
+    with pytest.raises(PrerequisiteError, match=re.escape(f"'{name}' is registered")):
         _hf_tasks(monkeypatch, tmp_path, [{"name": "generate"}], [{"name": "match"}])
 
 
@@ -939,7 +975,9 @@ def test_hf_task_uses_built_ins_registered_under_bare_names(monkeypatch, tmp_pat
         bare = info.name.removeprefix("inspect_ai/")
         monkeypatch.setitem(_registry, registry_key(kind, bare), factory)
         # nothing usable under the qualified name
-        monkeypatch.setitem(_registry, registry_key(kind, info.name), not_built_in)
+        monkeypatch.setitem(
+            _registry, registry_key(kind, f"inspect_ai/{bare}"), not_built_in
+        )
         monkeypatch.setattr(
             factory, REGISTRY_INFO, info.model_copy(update={"name": bare})
         )
@@ -1020,3 +1058,30 @@ def test_hf_spec_errors_keep_hub_names_on_one_line():
         _hf_create("hf/org/repo/a\nb", "solver", "generate", {"x\x1b[2Jy": 1})
     assert "\n" not in ex.value.message and "\x1b" not in ex.value.message
     assert "hf/org/repo/a\\nb" in ex.value.message
+
+
+def test_hf_spec_errors_name_the_selected_task(monkeypatch, tmp_path):
+    import huggingface_hub
+    import yaml
+
+    from inspect_ai._eval.task import hf
+    from inspect_ai._util.error import PrerequisiteError
+
+    def spec_task(id, solver_args):
+        return {
+            "id": id,
+            "field_spec": {"input": "question", "target": "answer"},
+            "solvers": [{"name": "generate", "args": solver_args}],
+            "scorers": [{"name": "match"}],
+        }
+
+    yaml_path = tmp_path / "eval.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump({"tasks": [spec_task("a", {}), spec_task("b", {"x": 1})]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        huggingface_hub, "hf_hub_download", lambda **kwargs: str(yaml_path)
+    )
+    with pytest.raises(PrerequisiteError, match="^Task 'hf/org/repo/b@v1' solver"):
+        hf.task_create_from_hf("hf/org/repo/b@v1")

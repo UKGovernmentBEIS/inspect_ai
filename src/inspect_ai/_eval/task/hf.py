@@ -390,6 +390,7 @@ def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
 
     # see if there is a revision in the repo_id (otherwise use task arg)
     task_spec, revision = split_spec(task_name.replace("hf/", ""))
+    spec_revision = revision
     if revision is None:
         revision = kwargs.get("revision", "main")
 
@@ -438,13 +439,20 @@ def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
             f"{task_name}/{hf_task.id}" if len(task_configs) > 1 else task_name
         )
 
+        # task reference for diagnostics: repo, task id, then any revision
+        label = f"hf/{repo_id}"
+        if hf_task.id is not None and (name is not None or len(task_configs) > 1):
+            label += f"/{hf_task.id}"
+        if spec_revision is not None:
+            label += f"@{spec_revision}"
+
         # Build solvers and scorers
         solvers = [
-            cast(Solver, _hf_create(name_for_task, "solver", s.name, s.args))
+            cast(Solver, _hf_create(label, "solver", s.name, s.args))
             for s in hf_task.solvers
         ]
         scorers = [
-            cast(Scorer, _hf_create(name_for_task, "scorer", s.name, s.args))
+            cast(Scorer, _hf_create(label, "scorer", s.name, s.args))
             for s in hf_task.scorers
         ]
 
