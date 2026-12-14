@@ -1,4 +1,5 @@
-from typing import Any, Callable, cast
+import functools
+from typing import Any, Callable, Literal, cast
 
 import click
 import yaml
@@ -507,3 +508,54 @@ def eee_options_from_cli(
             "lower_is_better": list(eee_lower_is_better),
         }
     )
+
+
+def log_convert_options(func: Callable[..., Any]) -> Callable[..., Any]:
+    """The `--log-convert` options of `inspect eval`, `eval-set` and `eval-retry`.
+
+    The decorated function gets `log_convert` (the targets, or `None`) and
+    `log_convert_dir` in place of the options.
+    """
+
+    @click.option(
+        "--log-convert",
+        type=click.Choice(["eee", "atif"], case_sensitive=False),
+        multiple=True,
+        help="Convert each task's log when the task ends with a 'success' log: 'eee' (Every Eval Ever) or 'atif' (Agent Trajectory Interchange Format). May be given more than once. Requires --log-convert-dir.",
+    )
+    @click.option(
+        "--log-convert-dir",
+        type=str,
+        default=None,
+        help="Directory to write --log-convert output to.",
+    )
+    @eee_options
+    @functools.wraps(func)
+    def wrapper(
+        *args: Any,
+        log_convert: tuple[str, ...],
+        eee_organization: str | None,
+        eee_relationship: str | None,
+        eee_model_developer: str | None,
+        eee_no_instances: bool,
+        eee_lower_is_better: tuple[str, ...],
+        **kwargs: Any,
+    ) -> Any:
+        def target(name: str) -> Literal["atif"] | EEEOptions:
+            if name == "atif":
+                return "atif"
+            return eee_options_from_cli(
+                eee_organization,
+                eee_relationship,
+                eee_model_developer,
+                eee_no_instances,
+                eee_lower_is_better,
+            )
+
+        return func(
+            *args,
+            log_convert=[target(name) for name in log_convert] or None,
+            **kwargs,
+        )
+
+    return wrapper

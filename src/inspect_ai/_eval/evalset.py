@@ -101,6 +101,7 @@ from inspect_ai.log._file import (
     write_log_dir_manifest,
     write_log_listing,
 )
+from inspect_ai.log._formats.eee import EEEOptions
 from inspect_ai.log._log import EvalConfig
 from inspect_ai.log._recorders.buffer.buffer import cleanup_sample_buffers_for_log
 from inspect_ai.log._recorders.buffer.database import sample_buffer_shutdown_pending
@@ -396,6 +397,8 @@ def eval_set(
     log_refusals: bool | None = None,
     log_buffer: int | None = None,
     log_shared: bool | int | None = None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
     bundle_dir: str | None = None,
     bundle_overwrite: bool = False,
     log_dir_allow_dirty: bool | None = None,
@@ -569,6 +572,12 @@ def eval_set(
         log_shared: Sync sample events to log directory so that users on other systems
             can see log updates in realtime (defaults to no syncing). Specify `True`
             to sync every 10 seconds, otherwise an integer to sync every `n` seconds.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
         bundle_dir: If specified, the log viewer and logs generated
             by this eval set will be bundled into this directory.
         bundle_overwrite: Whether to overwrite files in the bundle_dir.
@@ -714,6 +723,8 @@ def eval_set(
             log_refusals=log_refusals,
             log_buffer=log_buffer,
             log_shared=log_shared,
+            log_convert=log_convert,
+            log_convert_dir=log_convert_dir,
             log_header_only=True,
             score=score,
             score_display=score_display,

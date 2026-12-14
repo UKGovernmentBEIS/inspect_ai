@@ -83,6 +83,7 @@ from inspect_ai.approval._policy import (
 )
 from inspect_ai.log import EvalConfig, EvalLog, EvalLogInfo, IncompleteAction
 from inspect_ai.log._file import read_eval_log_async
+from inspect_ai.log._formats.eee import EEEOptions
 from inspect_ai.log._recorders import create_recorder_for_format
 from inspect_ai.log._recorders.buffer import cleanup_sample_buffers
 from inspect_ai.log._tamper_evident._supported import check_supported
@@ -124,6 +125,7 @@ from inspect_ai.util._notify import build_apprise, init_apprise
 from .context import init_eval_context
 from .eval_set_pruning import is_placeholder
 from .loader import resolve_task_file_sandbox, resolve_task_source, resolve_tasks
+from .log_convert import check_log_samples, resolve_log_convert
 from .run import eval_run
 from .task import Epochs, PreviousTask, Task, TaskSource
 from .task.enqueue import (
@@ -196,6 +198,8 @@ def eval(
     log_refusals: bool | None = None,
     log_buffer: int | None = None,
     log_shared: bool | int | None = None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
     log_header_only: bool | None = None,
     run_samples: bool = True,
     score: bool = True,
@@ -344,6 +348,12 @@ def eval(
         log_shared: Sync sample events to log directory so that users on other systems
             can see log updates in realtime (defaults to no syncing). Specify `True`
             to sync every 10 seconds, otherwise an integer to sync every `n` seconds.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
         log_header_only: If `True`, the function should return only log headers rather
             than full logs with samples (defaults to `False`).
         run_samples: Run samples. If `False`, a log with `status=="started"` and an
@@ -428,6 +438,8 @@ def eval(
                 log_refusals=log_refusals,
                 log_buffer=log_buffer,
                 log_shared=log_shared,
+                log_convert=log_convert,
+                log_convert_dir=log_convert_dir,
                 log_header_only=log_header_only,
                 run_samples=run_samples,
                 score=score,
@@ -513,6 +525,8 @@ async def eval_async(
     log_refusals: bool | None = None,
     log_buffer: int | None = None,
     log_shared: bool | int | None = None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
     log_header_only: bool | None = None,
     run_samples: bool = True,
     score: bool = True,
@@ -630,6 +644,12 @@ async def eval_async(
             If not specified, an appropriate default for the format and filesystem is
             chosen (10 for most all cases, 100 for JSON logs on remote filesystems).
         log_shared: Indicate that the log directory is shared, which results in additional syncing of realtime log data for Inspect View.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
         log_header_only: If `True`, the function should return only log headers rather than full logs with samples (defaults to `False`).
         run_samples: Run samples. If `False`, a log with `status=="started"` and an empty `samples` list is returned.
         score: Score output (defaults to True)
@@ -725,6 +745,8 @@ async def eval_async(
                 log_refusals=log_refusals,
                 log_buffer=log_buffer,
                 log_shared=log_shared,
+                log_convert=log_convert,
+                log_convert_dir=log_convert_dir,
                 log_header_only=log_header_only,
                 run_samples=run_samples,
                 score=score,
@@ -811,6 +833,8 @@ async def _eval_async_inner(
     log_refusals: bool | None = None,
     log_buffer: int | None = None,
     log_shared: bool | int | None = None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
     log_header_only: bool | None = None,
     run_samples: bool = True,
     score: bool = True,
@@ -972,6 +996,9 @@ async def _eval_async_inner(
             raise PrerequisiteError(
                 f"ERROR: You do not have write permission for the log_dir '{log_dir}'"
             )
+        resolved_log_convert = resolve_log_convert(
+            log_convert, log_convert_dir, log_dir, log_samples
+        )
 
         # resolve log_shared
         log_shared = DEFAULT_LOG_SHARED if log_shared is True else log_shared
@@ -1199,6 +1226,7 @@ async def _eval_async_inner(
                         eval_checkpoint=checkpoint,
                         recorder=recorder,
                         header_only=log_header_only,
+                        log_convert=resolved_log_convert,
                         epochs_reducer=epochs_reducer,
                         approval=approval,
                         review=review,
@@ -1386,6 +1414,8 @@ def eval_retry(
     log_refusals: bool | None = None,
     log_buffer: int | None = None,
     log_shared: bool | int | None = None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
     score: bool = True,
     score_display: bool | None = None,
     acp_server: bool | int | str | None = None,
@@ -1468,6 +1498,12 @@ def eval_retry(
         log_shared: Sync sample events to log directory so that users on other systems
             can see log updates in realtime (defaults to no syncing). Specify `True`
             to sync every 10 seconds, otherwise an integer to sync every `n` seconds.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
         score: Score output (defaults to True)
         score_display: Show scoring metrics in realtime (defaults to True)
         ctl_server: Control-channel server for this eval process.
@@ -1572,6 +1608,8 @@ def eval_retry(
             log_refusals=log_refusals,
             log_buffer=log_buffer,
             log_shared=log_shared,
+            log_convert=log_convert,
+            log_convert_dir=log_convert_dir,
             score=score,
             score_display=score_display,
             acp_server=acp_server,
@@ -1732,6 +1770,8 @@ async def eval_retry_async(
     log_refusals: bool | None = None,
     log_buffer: int | None = None,
     log_shared: bool | int | None = None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
     score: bool = True,
     score_display: bool | None = None,
     acp_server: bool | int | str | None = None,
@@ -1804,6 +1844,12 @@ async def eval_retry_async(
            chosen (10 for most all cases, 100 for JSON logs on remote filesystems).
         log_shared: Indicate that the log directory is shared, which results in
             additional syncing of realtime log data for Inspect View.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
         score: Score output (defaults to True)
         score_display: Show scoring metrics in realtime (defaults to True)
         ctl_server: Control-channel server for this eval process.
@@ -1881,6 +1927,12 @@ async def eval_retry_async(
     ]
     for eval_log in retry_eval_logs:
         _check_merged_log_retry(eval_log)
+        check_log_samples(
+            log_convert,
+            log_samples
+            if log_samples is not None
+            else eval_log.eval.config.log_samples,
+        )
     # opportunistically recover crashed logs before retrying
     from inspect_ai.log._recover import (
         RecoveryNotAvailable,
@@ -2216,6 +2268,8 @@ async def eval_retry_async(
                 log_refusals=log_refusals,
                 log_buffer=log_buffer,
                 log_shared=log_shared,
+                log_convert=log_convert,
+                log_convert_dir=log_convert_dir,
                 score=score,
                 score_display=score_display,
                 checkpoint=checkpoint,
