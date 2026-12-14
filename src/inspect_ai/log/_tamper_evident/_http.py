@@ -9,6 +9,7 @@ import ipaddress
 import os
 import random
 import re
+import ssl
 import time
 from datetime import datetime
 from functools import cached_property
@@ -108,6 +109,18 @@ def _wait_to_retry(attempt: int, deadline: float) -> bool:
         return False
     time.sleep(wait)
     return time.monotonic() < deadline
+
+
+def _is_cert_failure(ex: BaseException) -> bool:
+    """Whether ``ex`` came from a failed certificate check: not retried, since another attempt fails the same way."""
+    seen: set[int] = set()
+    cause: BaseException | None = ex
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            return True
+        seen.add(id(cause))
+        cause = cause.__cause__ or cause.__context__
+    return False
 
 
 def _url_problem(url: str, parts: SplitResult) -> str | None:
@@ -217,10 +230,19 @@ class HttpStore(TamperEvidentStore):
                 finally:
                     response.close()
             except httpx.HTTPError as ex:
-                if not (isinstance(ex, _RETRIED) and _wait_to_retry(attempt, deadline)):
+                cert_failure = _is_cert_failure(ex)
+                if cert_failure or not (
+                    isinstance(ex, _RETRIED) and _wait_to_retry(attempt, deadline)
+                ):
+                    hint = (
+                        " The certificate verification failed: check SSL_CERT_FILE "
+                        "or the server's certificate."
+                        if cert_failure
+                        else ""
+                    )
                     raise TamperEvidentStoreError(
                         f"Tamper-evident store request {method} {path} failed: "
-                        f"{type(ex).__name__}."
+                        f"{type(ex).__name__}.{hint}"
                     ) from None
             else:
                 if response.status_code < 500 or not _wait_to_retry(attempt, deadline):

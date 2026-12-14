@@ -5,6 +5,7 @@ What every provider meets is in ``test_tamper_evident_store_contract.py``.
 
 import os
 import random
+import ssl
 import sys
 import threading
 import traceback
@@ -338,6 +339,23 @@ def test_transport_failure_is_store_error(
         f"Tamper-evident store request GET keys failed: {type(error).__name__}."
     )
     assert ex.value.__cause__ is None and ex.value.__suppress_context__
+    assert "SECRET" not in "".join(traceback.format_exception(ex.value))
+
+
+def test_certificate_failure_not_retried_and_hinted(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        try:
+            raise ssl.SSLCertVerificationError("SECRET")
+        except ssl.SSLCertVerificationError as cause:
+            raise httpx.ConnectError("SECRET") from cause
+
+    requests = transport(handler)
+    with pytest.raises(TamperEvidentStoreError) as ex:
+        HttpStore(STORE_URL, "t").versions()
+    assert requests == ["GET"]
+    assert "ConnectError. The certificate verification failed" in str(ex.value)
     assert "SECRET" not in "".join(traceback.format_exception(ex.value))
 
 

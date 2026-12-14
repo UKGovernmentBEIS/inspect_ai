@@ -531,7 +531,8 @@ eval with no closing record is inconclusive, also after a retry closes.
     or listing reads the body, so a body cut off after a `201` or a
     refusal does not repeat the request. A transport failure, after any
     retries, is a store error that names only the request and the
-    exception class. An explicit port must be 1–65535: a server may take
+    exception class, with a fixed hint and no retry when a certificate
+    check failed. An explicit port must be 1–65535: a server may take
     `0` as any free port, and the client would send to the scheme's
     default.
 27. **The folder server: `os.link` for create-once, fsync to the store
