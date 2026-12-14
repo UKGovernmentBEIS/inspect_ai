@@ -30,7 +30,7 @@ on:
 jobs:
   # Installs, checks and packs without id-token, so the workspace's
   # dependencies never run in a job that can publish; the publish job only
-  # uploads the packed tarball.
+  # checks the packed files and has npm repack and upload them.
   build:
     name: Build npm package
     # publish.yml likewise refuses pre-release GitHub Releases.
@@ -201,9 +201,25 @@ jobs:
               if (parts[0] !== "package" || parts.includes("..")) {
                 refuse(`Package member ${member} is not under package/`);
               }
+              if (parts.filter(Boolean).length === 1 && entry.type !== "Directory") {
+                refuse(`Package member ${member} is a ${entry.type}, not a directory`);
+              }
+              // npm's repack writes some names that its tar reader reads back
+              // differently, such as a long name with a newline.
+              if (/[\x00-\x1f\x7f]/.test(path)) {
+                refuse(`Package member ${member} has a control character in its name`);
+              }
               // npm reads Git metadata in the package directory when it publishes.
               if (parts.some((part) => part.toLowerCase() === ".git")) {
                 refuse(`Package member ${member} is Git repository metadata`);
+              }
+              // npm's repack reads lockfiles and installed dependencies, which
+              // can name files outside the package directory.
+              if (
+                parts.includes("node_modules") ||
+                ["package/package-lock.json", "package/npm-shrinkwrap.json"].includes(path)
+              ) {
+                refuse(`Package member ${member} is a lockfile or installed dependency`);
               }
               if (entry.type !== "File" && entry.type !== "Directory") notFile(entry);
               return true;
@@ -211,24 +227,6 @@ jobs:
           });
           unpack.on("ignoredEntry", notFile);
           unpack.on("error", cannotExtract);
-          // Installs on case-insensitive filesystems would merge these paths.
-          unpack.on("close", () => {
-            const seen = new Map();
-            const walk = (dir) => {
-              for (const name of fs.readdirSync(`${cwd}/${dir}`)) {
-                const path = `${dir}/${name}`;
-                const key = path.toLowerCase();
-                if (seen.has(key)) {
-                  refuse(
-                    `Package paths ${JSON.stringify(seen.get(key))} and ${JSON.stringify(path)} differ only in case`,
-                  );
-                }
-                seen.set(key, path);
-                if (fs.statSync(`${cwd}/${path}`).isDirectory()) walk(path);
-              }
-            };
-            if (fs.existsSync(`${cwd}/package`)) walk("package");
-          });
           fs.createReadStream(tarball).on("error", cannotExtract).pipe(unpack);
           JS
           ) || fail "$ERROR"

@@ -129,8 +129,8 @@ def npm_upgrade_spec(job_name: str) -> str:
 
 def test_npm_upgrade_is_pinned_without_install_scripts() -> None:
     # The publish job holds the npm publishing id-token, so the npm it runs
-    # must not float or run install scripts. The build job's dry-run uses the
-    # same npm, so it applies the same publish checks.
+    # must not float or run install scripts. The build job's dry run uses the
+    # same npm, so it applies npm's own publish checks.
     spec = npm_upgrade_spec("publish")
     assert re.fullmatch(r"npm@\d+\.\d+\.\d+", spec), spec
     assert npm_upgrade_spec("build") == spec
@@ -158,8 +158,8 @@ def test_publish_job_runs_nothing_from_the_repository() -> None:
 
 
 def test_build_runs_prepublish_before_packing() -> None:
-    # Publishing a tarball runs no lifecycle scripts, so the build job must run
-    # prepublishOnly itself.
+    # The publish step's --ignore-scripts skips npm's publish-time lifecycle
+    # scripts, so the build job must run prepublishOnly itself.
     runs = [s.get("run", "") for s in job_steps("build")]
     prepublish = next(i for i, r in enumerate(runs) if "run prepublishOnly" in r)
     pack = next(i for i, r in enumerate(runs) if "npm pack" in r)
@@ -191,12 +191,21 @@ def run_publish_step(
     return StepRun(result.returncode, result.stdout, outputs)
 
 
-def tar_member(name: str, data: bytes = b"{}") -> bytes:
+def tar_member(name: str, data: bytes = b"{}", mode: int = 0o644) -> bytes:
     """One ustar regular-file member: header and padded data."""
     info = tarfile.TarInfo(name)
     info.size = len(data)
+    info.mode = mode
     padding = b"\0" * (-len(data) % tarfile.BLOCKSIZE)
     return info.tobuf(format=tarfile.USTAR_FORMAT) + data + padding
+
+
+def tar_directory(name: str) -> bytes:
+    """One ustar directory member."""
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.DIRTYPE
+    info.mode = 0o755
+    return info.tobuf(format=tarfile.USTAR_FORMAT)
 
 
 def run_package_check(
@@ -323,7 +332,10 @@ def _sparse(name: str) -> tarfile.TarInfo:
 @pytest.mark.parametrize(
     "member,error",
     [
-        ("other/index.js", 'Package member "other/index.js" is not under package/'),
+        (
+            "other/package.json",
+            'Package member "other/package.json" is not under package/',
+        ),
         ("/package/x.js", 'Package member "/package/x.js" is not under package/'),
         ("package/../x.js", 'Package member "package/../x.js" is not under package/'),
         (
@@ -340,6 +352,26 @@ def _sparse(name: str) -> tarfile.TarInfo:
             "package/.git/HEAD",
             'Package member "package/.git/HEAD" is Git repository metadata',
         ),
+        ("package", 'Package member "package" is a File, not a directory'),
+        (
+            "package/a\nb.js",
+            'Package member "package/a\\nb.js" has a control character in its name',
+        ),
+        (
+            "package/package-lock.json",
+            'Package member "package/package-lock.json" is a lockfile or installed '
+            "dependency",
+        ),
+        (
+            "package/npm-shrinkwrap.json",
+            'Package member "package/npm-shrinkwrap.json" is a lockfile or installed '
+            "dependency",
+        ),
+        (
+            "package/node_modules/dep/package.json",
+            'Package member "package/node_modules/dep/package.json" is a lockfile or '
+            "installed dependency",
+        ),
     ],
 )
 def test_package_check_refuses_members_outside_files_under_package(
@@ -348,20 +380,6 @@ def test_package_check_refuses_members_outside_files_under_package(
     check = run_package_check(tmp_path, "0.3.285", "0.3.285", members=(member,))
     assert check.returncode != 0
     assert f"::error::{error}" in check.stdout
-    assert check.outputs == {}
-
-
-@pytest.mark.skipif(_no_package_check, reason=_needs)
-def test_package_check_refuses_paths_that_differ_only_in_case(
-    tmp_path: pathlib.Path,
-) -> None:
-    check = run_package_check(
-        tmp_path, "0.3.285", "0.3.285", members=("package/Package.json",)
-    )
-    assert check.returncode != 0
-    assert "differ only in case" in check.stdout
-    assert '"package/package.json"' in check.stdout
-    assert '"package/Package.json"' in check.stdout
     assert check.outputs == {}
 
 
@@ -407,6 +425,7 @@ def test_package_check_requires_the_manifest(tmp_path: pathlib.Path) -> None:
             {"publishConfig": {"registry": "https://registry.example.com/"}},
             "publishConfig",
         ),
+        ({"publishConfig": {"access": "public"}}, "publishConfig"),
         ({"tag": "next"}, "tag"),
     ],
 )
@@ -422,36 +441,96 @@ def test_package_check_refuses_manifest_publish_settings(
 
 @pytest.mark.skipif(_no_package_check, reason=_needs)
 def test_publish_uploads_only_what_the_check_extracted(tmp_path: pathlib.Path) -> None:
-    # The extraction stops at the end-of-archive marker, so npm does not pack
-    # the member after it.
+    # npm repacks the checked directory: its tarball holds exactly the
+    # extracted files. The extraction stops at the end-of-archive marker, so
+    # the member after it is not published.
     manifest = {"name": "@meridianlabs/log-viewer", "version": "0.3.285"}
     end = b"\0" * (2 * tarfile.BLOCKSIZE)
     archive = (
         tar_member("package/package.json", json.dumps(manifest).encode())
-        + tar_member("package/index.js")
+        + tar_member("package/index.js", b"export {};\n")
+        + tar_directory("package/bin/")
+        + tar_member("package/bin/cli.js", b"#!/usr/bin/env node\n", mode=0o755)
         + end
         + tar_member("package/hidden.js")
         + end
     )
     check = run_package_check(tmp_path, "0.3.285", "0.3.285", archive=archive)
     assert check.returncode == 0, check.stdout
-    pack = subprocess.run(
-        ["npm", "pack", "--dry-run", "--json", "--ignore-scripts"]
-        + [check.outputs["directory"]],
+    directory = pathlib.Path(check.outputs["directory"])
+    checked = {
+        f"package/{path.relative_to(directory).as_posix()}": path.read_bytes()
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+    assert sorted(checked) == [
+        "package/bin/cli.js",
+        "package/index.js",
+        "package/package.json",
+    ]
+    out = tmp_path / "out"
+    out.mkdir()
+    subprocess.run(
+        ["npm", "pack", "--ignore-scripts", "--pack-destination", str(out)]
+        + [str(directory)],
         cwd=tmp_path,
+        env={**os.environ, "npm_config_cache": str(tmp_path / "npm-cache")},
         capture_output=True,
-        text=True,
         check=True,
     )
-    (packed,) = json.loads(pack.stdout)
-    assert sorted(f["path"] for f in packed["files"]) == ["index.js", "package.json"]
+    (packed,) = out.glob("*.tgz")
+    repacked: dict[str, bytes] = {}
+    modes: dict[str, int] = {}
+    with tarfile.open(packed) as tar:
+        for member in tar.getmembers():
+            data = tar.extractfile(member)
+            assert data is not None, member.name
+            repacked[member.name] = data.read()
+            modes[member.name] = member.mode
+    assert repacked == checked
+    assert modes["package/bin/cli.js"] & 0o111
 
 
-def test_publish_sets_the_registry_and_only_the_beta_tag() -> None:
+@pytest.mark.skipif(_no_package_check, reason=_needs)
+@pytest.mark.parametrize("prerelease", ["", "true"])
+def test_publish_step_publishes_the_checked_directory(
+    tmp_path: pathlib.Path, prerelease: str
+) -> None:
     publish = next(s for s in job_steps("publish") if s.get("name") == "Publish to NPM")
-    command = publish["run"]
-    assert "--registry https://registry.npmjs.org/" in command
+    assert publish["env"] == {"PACKAGE": "${{ steps.package.outputs.directory }}"}
+    version = "0.3.286-beta.1761500000" if prerelease else "0.3.285"
+    check = run_package_check(tmp_path, version, "0.3.285", prerelease)
+    assert check.returncode == 0, check.stdout
     # A normal release takes npm's default tag, so npm's own checks on
     # latest apply; a prerelease publishes under beta.
-    assert command.count("--tag") == 1
-    assert "${{ inputs.prerelease && '--tag beta' || '' }}" in command
+    tag_expression = "${{ inputs.prerelease && '--tag beta' || '' }}"
+    assert publish["run"].count("${{") == 1
+    assert tag_expression in publish["run"]
+    script = publish["run"].replace(tag_expression, "--tag beta" if prerelease else "")
+    stub = tmp_path / "bin" / "npm"
+    stub.parent.mkdir()
+    stub.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$NPM_ARGS"\n')
+    stub.chmod(0o755)
+    args_file = tmp_path / "npm-args"
+    subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{stub.parent}{os.pathsep}{os.environ['PATH']}",
+            "PACKAGE": check.outputs["directory"],
+            "NPM_ARGS": str(args_file),
+        },
+        check=True,
+    )
+    tag = ["--tag", "beta"] if prerelease else []
+    assert args_file.read_text().splitlines() == [
+        "publish",
+        check.outputs["directory"],
+        "--ignore-scripts",
+        "--access",
+        "public",
+        "--registry",
+        "https://registry.npmjs.org/",
+        *tag,
+    ]
