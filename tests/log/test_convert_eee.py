@@ -297,13 +297,20 @@ def test_eee_reducers_give_per_epoch_rows(tmp_path: pathlib.Path) -> None:
     ]
 
 
-@pytest.mark.parametrize("binary", [True, False])
-def test_eee_is_correct(tmp_path: pathlib.Path, binary: bool) -> None:
-    log = run_log(
-        tmp_path,
-        scorers=[number([1, 0.5])],
-        metrics=[accuracy()] if binary else [mean()],
-    )
+@pytest.mark.parametrize(
+    "metrics,binary",
+    [
+        ([accuracy()], True),
+        ([mean()], False),
+        ([grouped(accuracy(), "n")], True),
+        # a group labelled "accuracy" is not the accuracy metric
+        ([grouped(mean(), "n", name_template="accuracy")], False),
+    ],
+)
+def test_eee_is_correct(
+    tmp_path: pathlib.Path, metrics: list[Any], binary: bool
+) -> None:
+    log = run_log(tmp_path, scorers=[number([1, 0.5])], metrics=metrics)
     _, rows = read_files(write_eee(log.location, str(tmp_path / "eee"), OPTIONS))
     assert sorted(
         (r["evaluation"]["score"], r["evaluation"]["is_correct"]) for r in rows

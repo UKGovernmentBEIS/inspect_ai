@@ -684,6 +684,15 @@ def test_atif_directory_skips_unsupported_log_with_bad_samples(
     assert (tmp_path / "out" / "good" / "sampleuuid.json").exists()
 
 
+def test_atif_directory_conversion_keeps_percent_in_file_names(
+    tmp_path: pathlib.Path,
+) -> None:
+    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
+    write_log(tmp_path / "logs" / "a%20b.eval", [sample(events)])
+    convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
+    assert (tmp_path / "out" / "a%20b" / "sampleuuid.json").exists()
+
+
 def test_atif_directory_conversion(
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:

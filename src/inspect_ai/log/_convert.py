@@ -7,6 +7,7 @@ import anyio
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import exists, filesystem, local_path
+from inspect_ai._util.path import native_path
 from inspect_ai.log import resolve_sample_attachments
 from inspect_ai.log._condense import condense_sample
 from inspect_ai.log._file import (
@@ -162,7 +163,7 @@ def _convert_to_format(
 
     is_dir = fs.info(path).type != "file"
     logs = (
-        [info.name for info in without_merged_shards(list_eval_logs(path))]
+        [native_path(info.name) for info in without_merged_shards(list_eval_logs(path))]
         if is_dir
         else [path]
     )

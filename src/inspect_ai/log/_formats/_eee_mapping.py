@@ -405,8 +405,16 @@ def _is_correct(value: Value | None, entry: EvalScore) -> bool:
         isinstance(value, int | float)
         and not isinstance(value, bool)
         and value == 1
-        and any(metric.name == "accuracy" for metric in entry.metrics.values())
+        and any(_is_accuracy(metric) for metric in entry.metrics.values())
     )
+
+
+def _is_accuracy(metric: EvalMetric) -> bool:
+    """`accuracy()`, alone or wrapped by `grouped()` (a group's label is not a metric name)."""
+    if metric.group == "grouped":
+        wrapped = metric.params.get("metric")
+        return isinstance(wrapped, dict) and wrapped.get("name") == "accuracy"
+    return metric.group is None and metric.name == "accuracy"
 
 
 def instance_rows(
