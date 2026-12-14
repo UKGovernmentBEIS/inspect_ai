@@ -208,25 +208,44 @@ def test_task_retry_converts_final_log_only(
 
 
 def test_conversion_error_warns_and_keeps_log(
-    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    async def fail(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("conversion failed")
+
+    monkeypatch.setattr(log_convert_module, "write_eee_async", fail)
     out = tmp_path / "out"
-    no_developer = EEEOptions(
-        organization_name="Acme Labs", evaluator_relationship="third_party"
-    )
     with caplog.at_level(logging.WARNING):
         (log,) = eval(
             convert_task(),
             model="mockllm/model",
             log_dir=str(tmp_path / "logs"),
-            log_convert=[no_developer, "atif"],
+            log_convert=[EEE, "atif"],
             log_convert_dir=str(out),
         )
     assert log.status == "success"
     assert f"Could not convert log {log.location} to eee" in caplog.text
-    assert "model_developer" in caplog.text
+    assert "conversion failed" in caplog.text
     assert log.location
     assert [p.name for p in out.iterdir()] == [stem(log.location)]
+
+
+def test_eee_model_developer_checked_before_run(tmp_path: pathlib.Path) -> None:
+    logs = tmp_path / "logs"
+    no_developer = EEEOptions(
+        organization_name="Acme Labs", evaluator_relationship="third_party"
+    )
+    with pytest.raises(ValueError, match="model_developer"):
+        eval(
+            convert_task(),
+            model="mockllm/model",
+            log_dir=str(logs),
+            log_convert=[no_developer],
+            log_convert_dir=str(tmp_path / "out"),
+        )
+    assert not logs.exists() or not list_eval_logs(str(logs))
 
 
 async def test_existing_output_warns(
@@ -286,6 +305,15 @@ def test_eval_retry_converts_retried_log(tmp_path: pathlib.Path) -> None:
     assert retried.status == "success"
     assert retried.location
     assert [p.name for p in out.iterdir()] == [stem(retried.location)]
+
+
+def test_eval_retry_checks_options_first(tmp_path: pathlib.Path) -> None:
+    FAILURES["remaining"] = 100
+    logs = tmp_path / "logs"
+    (failed,) = eval(convert_task(), model="mockllm/model", log_dir=str(logs))
+    with pytest.raises(ValueError, match="requires log_convert_dir"):
+        eval_retry(failed, log_dir=str(logs), log_convert=["atif"])
+    assert len(list_eval_logs(str(logs))) == 1
 
 
 def test_eval_retry_inherits_log_samples(tmp_path: pathlib.Path) -> None:
@@ -382,6 +410,37 @@ def test_cli(tmp_path: pathlib.Path) -> None:
     )
     assert result.exit_code != 0
     assert "requires --eee-organization and --eee-relationship" in result.output
+
+    result = CliRunner().invoke(
+        eval_command,
+        [str(task_file), "--model", "mockllm/model", "--log-convert", "atif"],
+    )
+    assert result.exit_code != 0
+    assert "must be given together" in result.output
+
+    # a repeated target converts once
+    out = tmp_path / "out-repeated"
+    result = CliRunner().invoke(
+        eval_command,
+        [
+            str(task_file),
+            "--model",
+            "mockllm/model",
+            "--log-dir",
+            str(tmp_path / "logs-repeated"),
+            "--display",
+            "none",
+            "--log-convert",
+            "atif",
+            "--log-convert",
+            "atif",
+            "--log-convert-dir",
+            str(out),
+        ],
+    )
+    assert result.exit_code == 0, f"{result.output}\n{result.exception}"
+    assert "already exists" not in result.output
+    assert len(list(out.iterdir())) == 1
 
     (log,) = list_eval_logs(str(tmp_path / "logs-eval"))
     out = tmp_path / "out-retry"

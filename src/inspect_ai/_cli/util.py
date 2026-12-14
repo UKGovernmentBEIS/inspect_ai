@@ -552,9 +552,13 @@ def log_convert_options(func: Callable[..., Any]) -> Callable[..., Any]:
                 eee_lower_is_better,
             )
 
+        if bool(log_convert) != (kwargs["log_convert_dir"] is not None):
+            raise click.UsageError(
+                "--log-convert and --log-convert-dir must be given together."
+            )
         return func(
             *args,
-            log_convert=[target(name) for name in log_convert] or None,
+            log_convert=[target(name) for name in dict.fromkeys(log_convert)] or None,
             **kwargs,
         )
 

@@ -314,7 +314,7 @@ class _SpanBuilder:
                 "source": "agent",
                 "timestamp": event.timestamp.isoformat(),
                 "model_name": event.model,
-                "message": _content(message.content, self.images, reasoning=False),
+                "message": _content(message.content, self.images),
                 "reasoning_content": readable_reasoning(message),
                 "reasoning_effort": event.config.reasoning_effort,
                 "tool_calls": [
@@ -508,7 +508,7 @@ def _message_steps(
                     {
                         "source": "agent",
                         "model_name": message.model,
-                        "message": _content(message.content, images, reasoning=False),
+                        "message": _content(message.content, images),
                         "reasoning_content": readable_reasoning(message),
                         "tool_calls": [
                             atif.ToolCall(
@@ -616,7 +616,6 @@ _DATA_URL = re.compile(r"^data:(image/[a-z]+);base64,(.*)$", re.S)
 def _content(
     content: str | Sequence[Content] | ToolResult,
     images: dict[str, bytes],
-    reasoning: bool = True,
 ) -> str | list[atif.ContentPart]:
     """Message or result content as an ATIF string or content parts.
 

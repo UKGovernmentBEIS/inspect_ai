@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import pathlib
 from typing import Any, Literal
 
@@ -678,6 +679,18 @@ def test_atif_directory_conversion(
         p.relative_to(tmp_path / "out").as_posix()
         for p in (tmp_path / "out").rglob("*.json")
     ) == ["a/sampleuuid.json", "nested/b/sampleuuid.json"]
+
+
+def test_atif_directory_conversion_skips_merged_shards(tmp_path: pathlib.Path) -> None:
+    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
+    shard = write_log(tmp_path / "logs" / "a.shards" / "0" / "s.eval", [sample(events)])
+    write_log(tmp_path / "logs" / "a.eval", [sample(events)])
+    os.utime(shard, (0, 0))
+    convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
+    assert [
+        p.relative_to(tmp_path / "out").as_posix()
+        for p in (tmp_path / "out").rglob("*.json")
+    ] == ["a/sampleuuid.json"]
 
 
 def test_atif_overwrite(tmp_path: pathlib.Path) -> None:

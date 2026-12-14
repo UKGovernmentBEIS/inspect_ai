@@ -17,6 +17,7 @@ from inspect_ai.log._file import (
     read_eval_log_async,
     resolve_local_path,
     without_excluded_dirs,
+    without_merged_shards,
     write_eval_log,
 )
 from inspect_ai.log._formats._common import resolve_output_dir
@@ -176,7 +177,7 @@ def _convert_to_format(
                     ).destination
                 )[0],
             )
-            for info in log_files_from_ls(files, None, True)
+            for info in without_merged_shards(log_files_from_ls(files, None, True))
         ]
         is_dir = True
 
