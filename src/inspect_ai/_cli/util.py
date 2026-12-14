@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from inspect_ai._util.config import parse_cli_args, resolve_args
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.flag_values import int_bool_or_str_value, int_or_bool_value
+from inspect_ai.log._formats.eee import EEEOptions
 from inspect_ai.model import GenerateConfig, Model, ModelRoles, get_model
 from inspect_ai.util._limit import TokenLimit, parse_token_limit
 from inspect_ai.util._sandbox.environment import SandboxEnvironmentSpec
@@ -443,3 +444,66 @@ def default_provenance_author() -> str:
         return getpass.getuser()
     except Exception:
         return "unknown"
+
+
+def eee_options(func: Callable[..., Any]) -> Callable[..., Any]:
+    """The `--eee-*` options of the `eee` conversion target."""
+    options = [
+        click.option(
+            "--eee-organization",
+            type=str,
+            default=None,
+            help="Every Eval Ever: who ran the evaluation (required with the eee target).",
+        ),
+        click.option(
+            "--eee-relationship",
+            type=click.Choice(["first_party", "third_party", "collaborative", "other"]),
+            default=None,
+            help="Every Eval Ever: relationship of the organization that ran the evaluation to the model developer (required with the eee target).",
+        ),
+        click.option(
+            "--eee-model-developer",
+            type=str,
+            default=None,
+            help="Every Eval Ever: developer of the evaluated model (e.g. 'Anthropic'), for a model name with no developer in it. Applies to each log with no developer.",
+        ),
+        click.option(
+            "--eee-no-instances",
+            type=bool,
+            is_flag=True,
+            default=False,
+            help="Every Eval Ever: do not write instance-level rows.",
+        ),
+        click.option(
+            "--eee-lower-is-better",
+            type=str,
+            multiple=True,
+            help="Every Eval Ever: evaluation_result_id of a metric for which a lower value is better (may be given more than once).",
+        ),
+    ]
+    for option in reversed(options):
+        func = option(func)
+    return func
+
+
+def eee_options_from_cli(
+    eee_organization: str | None,
+    eee_relationship: str | None,
+    eee_model_developer: str | None,
+    eee_no_instances: bool,
+    eee_lower_is_better: tuple[str, ...],
+) -> EEEOptions:
+    """`EEEOptions` from the `--eee-*` options; raise if a required one is missing."""
+    if eee_organization is None or eee_relationship is None:
+        raise click.UsageError(
+            "The eee target requires --eee-organization and --eee-relationship."
+        )
+    return EEEOptions.model_validate(
+        {
+            "organization_name": eee_organization,
+            "evaluator_relationship": eee_relationship,
+            "instances": not eee_no_instances,
+            "model_developer": eee_model_developer,
+            "lower_is_better": list(eee_lower_is_better),
+        }
+    )

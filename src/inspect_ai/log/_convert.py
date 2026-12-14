@@ -1,4 +1,6 @@
 import os
+import posixpath
+from logging import getLogger
 from typing import Literal
 
 import anyio
@@ -17,14 +19,19 @@ from inspect_ai.log._file import (
     without_excluded_dirs,
     write_eval_log,
 )
+from inspect_ai.log._formats._common import resolve_output_dir
+from inspect_ai.log._formats.atif import check_atif_status, write_atif_log
+from inspect_ai.log._formats.eee import EEEOptions, check_eee_status, write_eee_async
 from inspect_ai.log._recorders import create_recorder_for_location
 from inspect_ai.log._recorders.create import recorder_type_for_location
 from inspect_ai.log._resolve import resolve_sample_events_data
 
+logger = getLogger(__name__)
+
 
 def convert_eval_logs(
     path: str,
-    to: Literal["eval", "json"],
+    to: Literal["eval", "json", "atif"] | EEEOptions,
     output_dir: str,
     overwrite: bool = False,
     resolve_attachments: bool | Literal["full", "core"] = False,
@@ -37,20 +44,36 @@ def convert_eval_logs(
     Args:
         path (str): Path to source log file(s). Should be either a single
             log file or a directory containing log files.
-        to (Literal["eval", "json"]): Format to convert to. Every log is read
-            and rewritten in this format (including a log already in it), which
-            updates logs from older Inspect versions to the current format
-            (e.g. normalizing deprecated constructs and, for `.eval` output,
-            adding sample summaries) rather than copying them byte-for-byte.
+        to (Literal["eval", "json", "atif"] | EEEOptions): Format to convert to.
+            For `"eval"` and `"json"`, every log is read and rewritten in this
+            format (including a log already in it), which updates logs from
+            older Inspect versions to the current format (e.g. normalizing
+            deprecated constructs and, for `.eval` output, adding sample
+            summaries) rather than copying them byte-for-byte. `"atif"` writes
+            Agent Trajectory Interchange Format files (see `write_atif()`), and
+            an `EEEOptions` writes Every Eval Ever files (see `write_eee()`).
+            A directory conversion to `"atif"` or EEE skips logs whose status
+            the target does not convert, with a warning.
         output_dir (str): Output directory to write converted log file(s) to.
         overwrite (bool): Overwrite existing log files (defaults to `False`,
             raising an error if the output file path already exists).
         resolve_attachments (bool): Resolve attachments (duplicated content blocks)
-            to their full content.
+            to their full content. Not used with `"atif"` or EEE (which always
+            resolve attachments in full).
         stream (int | bool): Stream samples through the conversion process instead of
-            reading the entire log into memory. Useful for large logs.
+            reading the entire log into memory. Useful for large logs. Not used
+            with `"atif"` or EEE (which convert samples one at a time).
     """
     from inspect_ai._display import display
+
+    if isinstance(to, EEEOptions) or to == "atif":
+        if resolve_attachments or stream:
+            raise ValueError(
+                "resolve_attachments and stream do not apply to the 'atif' and "
+                "'eee' targets."
+            )
+        _convert_to_format(path, to, output_dir, overwrite)
+        return
 
     # confirm that path exists
     fs = filesystem(path)
@@ -121,6 +144,63 @@ def convert_eval_logs(
             for destination in destinations:
                 convert_file(destination.relative, destination.destination)
                 p.update()
+
+
+def _convert_to_format(
+    path: str,
+    to: Literal["atif"] | EEEOptions,
+    output_dir: str,
+    overwrite: bool,
+) -> None:
+    from inspect_ai._display import display
+
+    fs = filesystem(path)
+    if not fs.exists(path):
+        raise PrerequisiteError(f"Error: path '{path}' does not exist.")
+    output_dir = resolve_output_dir(output_dir)
+
+    # (log, its ATIF directory); EEE writes every log into the output_dir root
+    if fs.info(path).type == "file":
+        stem = posixpath.splitext(posixpath.basename(path.replace("\\", "/")))[0]
+        logs = [(path, f"{output_dir}/{stem}")]
+        is_dir = False
+    else:
+        root_dir = fs.info(path).name
+        files = without_excluded_dirs(fs.ls(path, recursive=True), path, fs)
+        logs = [
+            (
+                info.name,
+                posixpath.splitext(
+                    contained_log_destination(
+                        info.name, root_dir, output_dir
+                    ).destination
+                )[0],
+            )
+            for info in log_files_from_ls(files, None, True)
+        ]
+        is_dir = True
+
+    async def convert(log: str, atif_dir: str) -> None:
+        if is_dir:
+            header = await read_eval_log_async(log, header_only=True)
+            try:
+                if isinstance(to, EEEOptions):
+                    check_eee_status(header, log)
+                else:
+                    check_atif_status(header, log)
+            except ValueError as ex:
+                logger.warning(f"Skipping log: {ex}")
+                return
+        if isinstance(to, EEEOptions):
+            await write_eee_async(log, output_dir, to, overwrite)
+        else:
+            await write_atif_log(log, atif_dir, overwrite)
+
+    display().print("Converting log files...")
+    with display().progress(total=len(logs)) as p:
+        for log, atif_dir in logs:
+            run_coroutine(convert(log, atif_dir))
+            p.update()
 
 
 async def _stream_convert_file(
