@@ -519,6 +519,7 @@ class _LaunchRecorder:
 
     def __init__(self) -> None:
         self.launches: list[dict[str, Any]] = []
+        self.fail_next = False
 
     def __call__(
         self, cmd: list[str], *, host: str, port: int | None, api_key: str, **_: Any
@@ -526,6 +527,9 @@ class _LaunchRecorder:
         # widen the window in which a second resolve could start another server
         time.sleep(0.01)
         self.launches.append({"cmd": list(cmd), "host": host, "api_key": api_key})
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("Failed to start vLLM server")
         process = Mock(spec=Popen)
         process.poll.return_value = None
         found_port = 31000 + len(self.launches)
@@ -618,6 +622,37 @@ async def test_restart_after_close_generates_a_new_key(
     assert second_key != first_key
     assert api1.client.api_key == second_key
     assert api2.client.api_key == second_key
+
+
+async def test_failed_start_leaves_no_key_and_retry_uses_a_new_one(
+    vllm_launcher: _LaunchRecorder,
+) -> None:
+    api = VLLMAPI("org/model")
+    vllm_launcher.fail_next = True
+    with pytest.raises(RuntimeError):
+        await api._resolve_server_off_loop()
+    assert api._server.api_key is None
+    assert api._server.base_url is None
+
+    await api._resolve_server_off_loop()
+    assert len(vllm_launcher.launches) == 2
+    key = vllm_launcher.flag(1, "--api-key")
+    assert key != vllm_launcher.flag(0, "--api-key")
+    assert api._server.api_key == key
+    assert api.client.api_key == key
+
+
+async def test_refresh_credentials_keeps_the_started_server_key(
+    vllm_launcher: _LaunchRecorder,
+) -> None:
+    api = VLLMAPI("org/model")
+    await api._resolve_server_off_loop()
+    key = vllm_launcher.flag(0, "--api-key")
+
+    await api.refresh_credentials()
+
+    assert api.api_key == key
+    assert api.client.api_key == key
 
 
 @pytest.mark.parametrize(

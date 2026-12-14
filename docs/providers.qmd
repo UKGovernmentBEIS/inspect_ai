@@ -1249,7 +1249,7 @@ The `vllm` provider streams only when the caller passes an `on_stream` callback 
 
 ### Server Access {#vllm-server-access}
 
-A vLLM server that Inspect starts accepts connections only from the machine it runs on, and only with an API key that Inspect generates for it. Inspect uses that key for its own requests, so you don't need to configure anything.
+A vLLM server that Inspect starts accepts connections only from the machine it runs on, and only with its API key. Unless you set a key yourself, Inspect generates one for the server and uses it for its own requests, so you don't need to configure anything.
 
 If you want other machines to reach the server (e.g. to share it across a cluster), set the `host` to bind to and an API key of your own:
 
@@ -1532,7 +1532,7 @@ or
 $ inspect eval arc.py --model sglang/meta-llama/Meta-Llama-3-8B-Instruct --model-base-url http://localhost:8080/v1 -M api_key=<your-server-api-key>
 ```
 
-As with vLLM, a server that Inspect starts accepts connections only from the machine it runs on, and only with an API key that Inspect generates for it. To let other machines reach it, set `host` and an API key of your own (e.g. `-M host=0.0.0.0 -M api_key=<your-server-api-key>`). See [Server Access](#vllm-server-access) for details.
+As with vLLM, a server that Inspect starts accepts connections only from the machine it runs on, and only with its API key (one that Inspect generates, unless you set your own). To let other machines reach it, set `host` and an API key of your own (e.g. `-M host=0.0.0.0 -M api_key=<your-server-api-key>`). See [Server Access](#vllm-server-access) for details.
 
 ### Tool Use and Reasoning
 

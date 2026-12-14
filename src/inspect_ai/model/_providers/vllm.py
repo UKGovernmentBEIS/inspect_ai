@@ -129,7 +129,8 @@ class VLLMAPI(OpenAICompatibleAPI):
         api_key (str | None): API key for the vLLM server. Defaults to
             the ``VLLM_API_KEY`` env var. If neither is set, a server that
             Inspect starts gets a randomly generated key, which Inspect
-            uses for its own requests.
+            uses for its own requests, and ``"inspectai"`` is sent to an
+            existing server.
         config (GenerateConfig): Configuration for generation. Defaults
             to ``GenerateConfig()``.
         is_mistral (bool): Whether the model is a Mistral model. If
@@ -266,14 +267,15 @@ class VLLMAPI(OpenAICompatibleAPI):
                         "starting the server instead."
                     )
             else:
-                self._apply_api_key_overrides()
-                # the key belongs to the server this instance is about to
-                # start; other instances adopt it in _apply_api_key_overrides()
+                # resolve hooks without touching the shared record, which is
+                # written only once the server it describes is running
+                super()._apply_api_key_overrides()
                 self.api_key = self.api_key or generate_api_key()
-                server.api_key = self.api_key
                 base_url, process, port = self._start_server(self.base_model, self.port)
                 logger.info(f"vLLM server started at {base_url}")
 
+                # other instances adopt this key in _apply_api_key_overrides()
+                server.api_key = self.api_key
                 server.base_url = base_url
                 server.process = process
                 server.port = port
