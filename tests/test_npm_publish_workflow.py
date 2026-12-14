@@ -337,6 +337,18 @@ def test_package_check_refuses_an_unreadable_tarball(tmp_path: pathlib.Path) -> 
 
 
 @pytest.mark.skipif(_no_package_check, reason=_needs)
+def test_package_check_refuses_a_path_too_deep_to_extract(
+    tmp_path: pathlib.Path,
+) -> None:
+    member = "package/" + "a/" * 1024 + "x.js"
+    check = run_package_check(tmp_path, "0.3.285", "0.3.285", members=(member,))
+    assert check.returncode != 0
+    assert "::error::Cannot extract the package tarball" in check.stdout
+    assert "path excessively deep" in check.stdout
+    assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason=_needs)
 def test_package_check_requires_the_manifest(tmp_path: pathlib.Path) -> None:
     check = run_package_check(
         tmp_path,
