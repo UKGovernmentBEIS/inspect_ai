@@ -4,7 +4,7 @@ import logging
 import math
 import pathlib
 import re
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from click.testing import CliRunner
@@ -43,12 +43,17 @@ from inspect_ai.model import (
 from inspect_ai.scorer import (
     CORRECT,
     INCORRECT,
+    Metric,
+    SampleScore,
     Score,
     Target,
     accuracy,
+    aggregate,
     grouped,
     includes,
     mean,
+    metric,
+    perplexity_per_seq,
     scorer,
     stderr,
 )
@@ -364,6 +369,105 @@ def test_eee_grouped_metric_rows(tmp_path: pathlib.Path) -> None:
         ("s2", "letter/all"),
         ("s3", "letter/all"),
     ]
+
+
+@scorer(metrics=[mean()])
+def quality_scorer() -> Any:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value={"quality": 0.25, "quality_scorer": 0.9})
+
+    return score
+
+
+@pytest.mark.parametrize(
+    "metrics,result_id",
+    [
+        ([aggregate("quality", mean())], "quality_scorer/aggregate"),
+        ([grouped(aggregate("quality", mean()), "n")], "quality_scorer/all"),
+    ],
+)
+def test_eee_rows_read_the_field_the_metric_records(
+    tmp_path: pathlib.Path, metrics: list[Any], result_id: str
+) -> None:
+    log = run_log(tmp_path, scorers=[quality_scorer()], metrics=metrics, samples=1)
+    aggregate_log, rows = read_files(
+        write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
+    )
+    assert aggregate_log["evaluation_results"][0]["score_details"]["score"] == 0.25
+    assert [(r["evaluation_result_id"], r["evaluation"]["score"]) for r in rows] == [
+        (result_id, 0.25)
+    ]
+
+
+@metric
+def score_mean() -> Metric:
+    def compute(scores: list[SampleScore]) -> float:
+        values = [float(cast(Any, s.score.value)["score"]) for s in scores]
+        return sum(values) / len(values) if values else 0.0
+
+    return compute
+
+
+@scorer(metrics=[score_mean()])
+def answered() -> Any:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value={"score": 0.25, "is_answered": 1})
+
+    return score
+
+
+def test_eee_rows_with_an_unknown_field_are_reported(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    log = run_log(tmp_path, scorers=[answered()], samples=2)
+    with caplog.at_level(logging.WARNING):
+        files = write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
+    assert files.instances is None
+    assert "'answered/score_mean'" in caplog.text
+    assert "2 samples" in caplog.text
+
+
+@scorer(metrics=[perplexity_per_seq()])
+def perplexity() -> Any:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=1, metadata={"num_tokens": 4, "sum_log_probs": -4.0})
+
+    return score
+
+
+@pytest.mark.parametrize(
+    "metrics,lower_is_better",
+    [
+        ([perplexity_per_seq()], [True]),
+        ([grouped(perplexity_per_seq(), "subset")], [True, True]),
+        # a group labelled as a perplexity metric is not one
+        ([grouped(mean(), "subset")], [False, False]),
+    ],
+)
+def test_eee_lower_is_better(
+    tmp_path: pathlib.Path, metrics: list[Any], lower_is_better: list[bool]
+) -> None:
+    log = eval(
+        Task(
+            dataset=[
+                Sample(
+                    input="Say 1", target="1", metadata={"subset": "perplexity_per_seq"}
+                )
+            ],
+            scorer=perplexity(),
+            metrics=metrics,
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )[0]
+    aggregate_log, _ = read_files(
+        write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
+    )
+    assert [
+        r["metric_config"]["lower_is_better"]
+        for r in aggregate_log["evaluation_results"]
+    ] == lower_is_better
 
 
 @pytest.mark.parametrize(

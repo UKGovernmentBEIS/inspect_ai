@@ -6,6 +6,7 @@ import re
 import tempfile
 import time
 import uuid
+from collections import Counter
 from datetime import datetime
 from logging import getLogger
 from typing import Any, NamedTuple
@@ -70,7 +71,9 @@ async def convert_eee(
             with tempfile.TemporaryFile() as rows_file:
                 hasher = hashlib.sha256()
                 rows, skipped = 0, 0
+                missing: Counter[str] = Counter()
                 async for sample in log_samples(log, fs):
+                    missing.update(missing_fields(sample, row_results))
                     sample_rows = instance_rows(
                         sample, row_results, evaluation_id, model.id, task
                     )
@@ -80,6 +83,7 @@ async def convert_eee(
                         hasher.update(line)
                         rows_file.write(line)
                         rows += 1
+                _warn_missing_fields(missing, row_results, log)
                 if rows > 0:
                     rows_file.seek(0)
                     await fs.write_file_streaming(samples_path, rows_file)
@@ -248,6 +252,8 @@ class Result(NamedTuple):
     entry: EvalScore
     rows: bool
     """The entry's instance rows go under this result."""
+    field: str
+    """The field that rows read from a dict-valued score (see `_score_field()`)."""
 
     @property
     def id(self) -> str:
@@ -317,7 +323,8 @@ def evaluation_results(header: EvalLog, task: str) -> list[Result]:
                             metric_name=f"{metric.group}/{metric.name}"
                             if metric.group
                             else metric.name,
-                            lower_is_better=metric.name in _LOWER_IS_BETTER,
+                            lower_is_better=_metric_identity(metric).name
+                            in _LOWER_IS_BETTER,
                         ),
                         score_details=eee.ScoreDetails(
                             score=value,
@@ -326,9 +333,43 @@ def evaluation_results(header: EvalLog, task: str) -> list[Result]:
                     ),
                     entry,
                     rows,
+                    _score_field(entry, metric),
                 )
             )
     return results
+
+
+class MetricIdentity(NamedTuple):
+    name: str | None
+    params: dict[str, Any]
+
+
+def _metric_identity(metric: EvalMetric) -> MetricIdentity:
+    """The name and params of the metric that computed a result.
+
+    For a `grouped()` result, that is the metric it wraps: the result's name
+    is a group's label, not a metric name.
+    """
+    if metric.group == "grouped":
+        wrapped = metric.params.get("metric")
+        if not isinstance(wrapped, dict):
+            return MetricIdentity(None, {})
+        params = wrapped.get("params")
+        return MetricIdentity(
+            wrapped.get("name"), params if isinstance(params, dict) else {}
+        )
+    return MetricIdentity(metric.group or metric.name, metric.params)
+
+
+def _score_field(entry: EvalScore, metric: EvalMetric) -> str:
+    """The field of a dict-valued score that the entry's rows read.
+
+    The key that `aggregate()` records, alone or wrapped, else the entry name
+    (the key of a dict of metrics).
+    """
+    identity = _metric_identity(metric)
+    key = identity.params.get("key")
+    return key if identity.name == "aggregate" and isinstance(key, str) else entry.name
 
 
 def _covers_entry(metric: EvalMetric) -> bool:
@@ -366,13 +407,24 @@ def _uncertainty(metrics: dict[str, Any]) -> eee.Uncertainty | None:
 _LETTER_VALUES = {"C": 1.0, "I": 0.0, "P": 0.5, "N": 0.0}
 
 
-def _entry_value(score: Score | None, entry: EvalScore) -> Value | None:
-    """The raw value of `entry` in a sample's score for its scorer."""
+def _entry_value(score: Score | None, field: str) -> Value | None:
+    """The raw value of a sample's score, or of its `field` when it is a dict."""
     if score is None:
         return None
     if isinstance(score.value, dict):
-        return score.value.get(entry.name)
+        return score.value.get(field)
     return score.value
+
+
+def missing_fields(sample: EvalSample, results: list[Result]) -> list[str]:
+    """Ids of the given results whose field the sample's dict-valued score lacks."""
+    return [
+        result.id
+        for result in results
+        if isinstance(score := (sample.scores or {}).get(result.entry.scorer), Score)
+        and isinstance(score.value, dict)
+        and score.value.get(result.field) is None
+    ]
 
 
 def score_float(value: Any) -> float | None:
@@ -410,11 +462,21 @@ def _is_correct(value: Value | None, entry: EvalScore) -> bool:
 
 
 def _is_accuracy(metric: EvalMetric) -> bool:
-    """`accuracy()`, alone or wrapped by `grouped()` (a group's label is not a metric name)."""
-    if metric.group == "grouped":
-        wrapped = metric.params.get("metric")
-        return isinstance(wrapped, dict) and wrapped.get("name") == "accuracy"
-    return metric.group is None and metric.name == "accuracy"
+    """`accuracy()`, alone or wrapped by `grouped()`."""
+    return _metric_identity(metric).name == "accuracy"
+
+
+def _warn_missing_fields(
+    missing: Counter[str], results: list[Result], log: str
+) -> None:
+    for result in results:
+        if missing[result.id]:
+            logger.warning(
+                f"EEE result '{result.id}' of log {log} gets no instance row for "
+                f"{missing[result.id]} samples: their dict-valued score has no "
+                f"field '{result.field}'. A row reads the key that the result's "
+                "aggregate() metric records, else the entry name."
+            )
 
 
 def instance_rows(
@@ -458,7 +520,7 @@ def instance_rows(
     rows: list[eee_rows.InstanceLevelEvaluationLog] = []
     for result in results:
         score = (sample.scores or {}).get(result.entry.scorer)
-        raw = _entry_value(score, result.entry)
+        raw = _entry_value(score, result.field)
         value = score_float(raw)
         if score is None or value is None:
             continue
