@@ -454,15 +454,18 @@ strings), checked with Pydantic strict validation. An unknown name or a value
 of the wrong type, or a missing required argument, is refused with a
 `PrerequisiteError` naming the task, the solver or scorer and the argument,
 with control characters, line separators and unpaired surrogates in those
-names escaped. The message is a Rich `Text`, so the CLI prints markup and emoji
-codes in it as written, and `str()` of the error is the plain text.
+names escaped. The message is a plain string and prints like any other
+Inspect error.
 The schemas leave out `model` and `model_role`: a model-graded scorer uses the
 eval's grader role or model. When a spec names a grader `model` (which must be
 a valid Unicode string), the argument is dropped with a warning and the scorer is built with
 `ModelRole("grader", required=True)`, so it fails at scoring when no
 `grader` role is bound rather than grading with the evaluated model (decision:
 Ransom, 2026-12-14). They also leave out every `generate` setting that changes where or with what headers a request is sent;
-`generate` takes only sampling settings. The checked arguments are created
+`generate` takes only sampling settings. A spec cannot supply headers, header
+values or routing configuration. A provider can still derive a header from an
+allowed sampling setting, such as Anthropic's output-length beta header from
+`max_tokens` when the eval enables thinking (decision: Ransom, 2026-12-14). The checked arguments are created
 with `create_registry_object(..., allowed_types=frozenset())`, so a model or
 registry dict cannot be built even if a schema admitted a dict, and inside
 `literal_resources()`, so `resource()` returns template arguments as literal

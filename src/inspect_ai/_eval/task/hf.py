@@ -14,7 +14,6 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
 )
-from rich.text import Text
 
 from inspect_ai._eval.task import Task
 from inspect_ai._eval.task.epochs import Epochs
@@ -217,13 +216,8 @@ def _printable(text: str) -> str:
 
 
 def _spec_error(message: str) -> PrerequisiteError:
-    """An error that shows Hub-supplied task and argument names as plain text.
-
-    The names stay on one line. The message is a Rich `Text`, so the CLI
-    prints markup and emoji codes in them literally, and `str()` of the
-    error is the plain text.
-    """
-    return PrerequisiteError(Text(_printable(message)))
+    """An error whose Hub-supplied task and argument names stay on one line."""
+    return PrerequisiteError(_printable(message))
 
 
 def _hf_spec_args(

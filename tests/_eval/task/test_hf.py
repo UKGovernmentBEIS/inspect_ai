@@ -542,6 +542,9 @@ def test_hf_task_valid_spec_runs_its_solvers_and_scorers(monkeypatch, tmp_path):
     assert log.samples[0].input == "What is 1+1?"
     assert log.samples[0].messages[0].text == "Q: What is 1+1?"
     assert log.samples[0].scores["match"].value == "C"
+    [event] = [e for e in log.samples[0].events if e.event == "model"]
+    assert event.config.max_tokens == 10
+    assert event.config.temperature == 0.5
 
 
 @pytest.mark.parametrize(
@@ -611,6 +614,19 @@ def test_hf_task_valid_spec_runs_its_solvers_and_scorers(monkeypatch, tmp_path):
             "solver",
             {"name": "generate", "args": {"extra_body": {"x": "y"}}},
             "solver 'generate' argument 'extra_body' is not supported",
+        ),
+        (
+            "solver",
+            {"name": "generate", "args": {"fallback_models": ["openai/gpt-4o"]}},
+            "solver 'generate' argument 'fallback_models' is not supported",
+        ),
+        (
+            "scorer",
+            {
+                "name": "model_graded_qa",
+                "args": {"model_role": {"name": "grader", "required": True}},
+            },
+            "scorer 'model_graded_qa' argument 'model_role' is not supported",
         ),
         (
             "solver",
@@ -724,9 +740,34 @@ def test_eval_yaml_refuses_oversized_file(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hf, "MAX_EVAL_YAML_BYTES", 100)
     yaml_path = tmp_path / "eval.yaml"
-    yaml_path.write_text("tasks: []\n" + "#" * 100, encoding="utf-8")
+    yaml_path.write_text("tasks: []\n" + "#" * 1000, encoding="utf-8")
+
+    # the file is read only up to the limit plus one byte, and never parsed
+    reads = []
+    real_open = open
+
+    class Reader:
+        def __init__(self, path, mode):
+            self.file = real_open(path, mode)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.file.close()
+
+        def read(self, size=-1):
+            reads.append(size)
+            return self.file.read(size)
+
+    def no_parse(*args, **kwargs):
+        raise AssertionError("parsed")
+
+    monkeypatch.setattr(hf, "open", Reader, raising=False)
+    monkeypatch.setattr(hf.yaml, "load", no_parse)
     with pytest.raises(PrerequisiteError, match="larger than the 100 byte limit"):
         hf._load_eval_yaml(yaml_path)
+    assert reads == [101]
 
 
 def test_eval_yaml_refuses_aliases(tmp_path):
@@ -739,15 +780,16 @@ def test_eval_yaml_refuses_aliases(tmp_path):
         _load_eval_yaml(yaml_path)
 
 
-def test_hf_task_refuses_args_before_loading_the_dataset(monkeypatch, tmp_path):
+@pytest.mark.parametrize("kind", ["solver", "scorer"])
+def test_hf_task_refuses_args_before_loading_the_dataset(monkeypatch, tmp_path, kind):
     from inspect_ai._eval.task import hf
     from inspect_ai._util.error import PrerequisiteError
 
     _hf_spec(
         monkeypatch,
         tmp_path,
-        [{"name": "generate", "args": {"x": 1}}],
-        [{"name": "match"}],
+        [{"name": "generate", "args": {"x": 1} if kind == "solver" else {}}],
+        [{"name": "match", "args": {"x": 1} if kind == "scorer" else {}}],
     )
 
     def no_dataset(*args, **kwargs):
@@ -903,10 +945,12 @@ def test_hf_task_grader_model_without_a_grader_role_fails_at_scoring():
 
 
 @pytest.mark.usefixtures("same_name_registrations")
-def test_hf_scorer_rescoring_keeps_eval_yaml_rules(monkeypatch, tmp_path):
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_hf_scorer_rescoring_keeps_eval_yaml_rules(monkeypatch, tmp_path, log_format):
     from inspect_ai import eval, score
     from inspect_ai._eval.score import resolve_scorers
     from inspect_ai.event import ModelEvent
+    from inspect_ai.log import read_eval_log
 
     monkeypatch.chdir(tmp_path)
     (tmp_path / "grade.txt").write_text("file template", encoding="utf-8")
@@ -916,7 +960,10 @@ def test_hf_scorer_rescoring_keeps_eval_yaml_rules(monkeypatch, tmp_path):
         [{"name": "generate"}],
         [{"name": "model_graded_qa", "args": {"template": "grade.txt"}}],
     )
-    log = eval("hf/org/repo", model="mockllm/model", score=False)[0]
+    log = eval(
+        "hf/org/repo", model="mockllm/model", score=False, log_format=log_format
+    )[0]
+    log = read_eval_log(log.location)
     assert log.eval.scorers[0].metadata["inspect_ai/eval_yaml"] is True
 
     # rebuilt with the built-in factory and the template as text
@@ -988,14 +1035,16 @@ def test_hf_task_uses_built_ins_registered_under_bare_names(monkeypatch, tmp_pat
     assert registry_info(task.scorer[0]).name == "match"
 
 
-def test_rescoring_ignores_unnamespaced_eval_yaml_metadata():
+@pytest.mark.parametrize("metadata", [{"eval_yaml": True}, {"inspect_ai/eval_yaml": 1}])
+def test_rescoring_ignores_other_eval_yaml_metadata(metadata):
+    # only the namespaced key with the value `true` selects the Hub rebuild
     from inspect_ai import Task, eval
     from inspect_ai._eval.score import resolve_scorers
     from inspect_ai._util.registry import _registry, registry_info, registry_key
     from inspect_ai.dataset import Sample
     from inspect_ai.scorer import Score, accuracy, scorer
 
-    @scorer(metrics=[accuracy()], name="tagged_scorer", eval_yaml=True)
+    @scorer(metrics=[accuracy()], name="tagged_scorer", **metadata)
     def tagged_scorer():
         async def score(state, target):
             return Score(value=1)
@@ -1008,7 +1057,7 @@ def test_rescoring_ignores_unnamespaced_eval_yaml_metadata():
             model="mockllm/model",
             display="none",
         )[0]
-        assert log.eval.scorers[0].metadata == {"eval_yaml": True}
+        assert log.eval.scorers[0].metadata == metadata
         rebuilt = resolve_scorers(log)
         assert registry_info(rebuilt[0]).name == "tagged_scorer"
     finally:
@@ -1016,11 +1065,21 @@ def test_rescoring_ignores_unnamespaced_eval_yaml_metadata():
 
 
 @pytest.mark.usefixtures("hf_grader_spec")
-def test_hf_scorer_rescoring_keeps_the_required_grader_role():
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_hf_scorer_rescoring_keeps_the_required_grader_role(tmp_path, log_format):
     from inspect_ai import eval, score
     from inspect_ai._eval.score import resolve_scorers
+    from inspect_ai.log import read_eval_log
 
-    log = eval("hf/org/repo", model="mockllm/model", score=False, display="none")[0]
+    log = eval(
+        "hf/org/repo",
+        model="mockllm/model",
+        score=False,
+        display="none",
+        log_dir=str(tmp_path / "logs"),
+        log_format=log_format,
+    )[0]
+    log = read_eval_log(log.location)
     scorers = resolve_scorers(log)
 
     with pytest.raises(Exception, match="Model role 'grader' is required"):
@@ -1129,72 +1188,42 @@ def test_hf_task_refuses_args_that_are_not_a_mapping(
         _hf_tasks(monkeypatch, tmp_path, solvers, scorers)
 
 
-def test_hf_task_refuses_strings_that_are_not_valid_unicode(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "solver,name,argument",
+    [
+        (
+            '{name: prompt_template, args: {template: "a\\ud800b"}}',
+            "prompt_template",
+            "template",
+        ),
+        (
+            '{name: generate, args: {stop_seqs: ["a", "b\\ud800"]}}',
+            "generate",
+            "stop_seqs",
+        ),
+    ],
+)
+def test_hf_task_refuses_strings_that_are_not_valid_unicode(
+    monkeypatch, tmp_path, solver, name, argument
+):
     from inspect_ai._eval.task import hf
     from inspect_ai._util.error import PrerequisiteError
 
-    # a YAML escape decodes to an unpaired surrogate
+    # a YAML escape decodes to an unpaired surrogate, in a string or a list item
     _hf_spec(monkeypatch, tmp_path, [{"name": "generate"}], [{"name": "match"}])
     (tmp_path / "eval.yaml").write_text(
         "tasks:\n"
         "- field_spec: {input: question, target: answer}\n"
-        '  solvers: [{name: prompt_template, args: {template: "a\\ud800b"}}]\n'
+        f"  solvers: [{solver}]\n"
         "  scorers: [{name: match}]\n",
         encoding="utf-8",
     )
     with pytest.raises(
         PrerequisiteError,
-        match="solver 'prompt_template' argument 'template' is not a valid value: "
+        match=f"solver '{name}' argument '{argument}' is not a valid value: "
         "it is not valid Unicode",
     ):
         hf.task_create_from_hf("hf/org/repo")
-
-
-def test_hf_spec_errors_print_as_plain_text(monkeypatch, capsys):
-    # a surrogate, Rich markup and an emoji code in Hub-supplied names print
-    # as written in the default, quiet and --json output paths
-    from rich import get_console
-
-    from inspect_ai._cli.eval import _json_prerequisite_errors_to_stderr
-    from inspect_ai._eval.task.hf import _hf_create
-    from inspect_ai._util.error import (
-        PrerequisiteError,
-        SilentException,
-        exception_hook,
-    )
-
-    with pytest.raises(PrerequisiteError) as ex:
-        _hf_create(
-            "hf/org/repo/a[/b]:smile:", "solver", "generate", {"x\ud800[bold]y": 1}
-        )
-    expected = [
-        "Task 'hf/org/repo/a[/b]:smile:' solver 'generate'",
-        "argument 'x\\ud800[bold]y' is not supported",
-    ]
-
-    def assert_plain(out: str) -> None:
-        out = " ".join(out.split())
-        for text in expected:
-            assert text in out
-
-    assert_plain(str(ex.value))
-
-    console = get_console()
-    monkeypatch.setattr(console, "quiet", False)
-    with console.capture() as capture:
-        exception_hook()(PrerequisiteError, ex.value, None)
-    assert_plain(capture.get())
-
-    monkeypatch.setattr(console, "quiet", True)
-    exception_hook()(PrerequisiteError, ex.value, None)
-    assert_plain(capsys.readouterr().err)
-
-    with pytest.raises(SilentException):
-        with _json_prerequisite_errors_to_stderr(True):
-            raise ex.value
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert_plain(captured.err)
 
 
 def test_hf_task_refuses_a_grader_model_that_is_not_valid_unicode(
@@ -1217,3 +1246,65 @@ def test_hf_task_refuses_a_grader_model_that_is_not_valid_unicode(
         "it is not valid Unicode",
     ):
         hf.task_create_from_hf("hf/org/repo")
+
+
+async def test_hf_task_refused_when_queued_from_a_sample_is_recorded_once(
+    monkeypatch, tmp_path
+):
+    # a sample that queues a refused Hub task records the Hub diagnostic as
+    # its error, and the one failure stays below fail_on_error=2
+    import huggingface_hub
+    import yaml
+
+    from inspect_ai import Task, enqueue_task, eval_async
+    from inspect_ai.dataset import Sample
+    from inspect_ai.solver import solver
+    from inspect_ai.util._display import init_display_type
+
+    yaml_path = tmp_path / "eval.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                "tasks": [
+                    {
+                        "field_spec": {"input": "question", "target": "answer"},
+                        "solvers": [{"name": "generate", "args": {"x": 1}}],
+                        "scorers": [{"name": "match"}],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        huggingface_hub, "hf_hub_download", lambda **kwargs: str(yaml_path)
+    )
+
+    @solver
+    def queue_hub_task():
+        async def solve(state, generate):
+            if state.sample_id == 1:
+                enqueue_task("hf/org/repo")
+            return state
+
+        return solve
+
+    init_display_type("none")
+    [log] = await eval_async(
+        Task(
+            dataset=[Sample(id=i, input="x") for i in (1, 2, 3)],
+            solver=queue_hub_task(),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        fail_on_error=2,
+    )
+    assert log.status == "success"
+    assert log.samples is not None
+    errors = {sample.id: sample.error for sample in log.samples}
+    assert errors[2] is None and errors[3] is None
+    assert errors[1] is not None
+    assert (
+        "Task 'hf/org/repo' solver 'generate' argument 'x' is not supported"
+        in errors[1].message
+    )
