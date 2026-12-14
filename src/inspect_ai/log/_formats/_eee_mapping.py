@@ -65,13 +65,13 @@ async def convert_eee(
     row_results = [result for result in results if result.rows]
 
     async with AsyncFilesystem() as fs:
-        if not options.instances:
-            await _check_no_companion(fs, samples_path)
-        await check_writable(fs, [aggregate_path, samples_path], overwrite)
+        with tempfile.TemporaryFile() as rows_file:
+            if not options.instances:
+                await _check_no_companion(fs, samples_path)
+            await check_writable(fs, [aggregate_path, samples_path], overwrite)
 
-        detailed: eee.DetailedEvaluationResults | None = None
-        if options.instances:
-            with tempfile.TemporaryFile() as rows_file:
+            detailed: eee.DetailedEvaluationResults | None = None
+            if options.instances:
                 hasher = hashlib.sha256()
                 rows, skipped = 0, 0
                 missing: Counter[str] = Counter()
@@ -88,8 +88,6 @@ async def convert_eee(
                         rows += 1
                 _warn_missing_fields(missing, row_results, log)
                 if rows > 0:
-                    rows_file.seek(0)
-                    await write_output(fs, samples_path, rows_file, overwrite)
                     detailed = eee.DetailedEvaluationResults(
                         format=eee.Format.jsonl,
                         file_path=samples_repo_path,
@@ -98,43 +96,46 @@ async def convert_eee(
                         total_rows=rows,
                         additional_details={"skipped_rows": str(skipped)},
                     )
-        if detailed is None and options.instances:
-            await _check_no_companion(fs, samples_path)
-            logger.warning(
-                f"No EEE instance rows for log {log}: writing the aggregate only."
-            )
+            if detailed is None and options.instances:
+                await _check_no_companion(fs, samples_path)
+                logger.warning(
+                    f"No EEE instance rows for log {log}: writing the aggregate only."
+                )
 
-        aggregate = eee.EvaluationLog(
-            schema_version=EEE_SCHEMA_VERSION,
-            evaluation_id=evaluation_id,
-            evaluation_timestamp=_unix_seconds(header.eval.created),
-            retrieved_timestamp=str(int(time.time())),
-            source_metadata=eee.SourceMetadata(
-                source_type=eee.SourceType.evaluation_run,
-                source_organization_name=options.organization_name,
-                evaluator_relationship=eee.EvaluatorRelationship(
-                    options.evaluator_relationship
+            aggregate = eee.EvaluationLog(
+                schema_version=EEE_SCHEMA_VERSION,
+                evaluation_id=evaluation_id,
+                evaluation_timestamp=_unix_seconds(header.eval.created),
+                retrieved_timestamp=str(int(time.time())),
+                source_metadata=eee.SourceMetadata(
+                    source_type=eee.SourceType.evaluation_run,
+                    source_organization_name=options.organization_name,
+                    evaluator_relationship=eee.EvaluatorRelationship(
+                        options.evaluator_relationship
+                    ),
                 ),
-            ),
-            eval_library=eee.EvalLibrary(
-                name="inspect_ai",
-                version=header.eval.packages.get("inspect_ai", "unknown"),
-                additional_details={"eval_id": header.eval.eval_id},
-            ),
-            model_info=eee.ModelInfo(
-                name=header.eval.model,
-                id=model.id,
-                developer=model.developer,
-            ),
-            evaluation_results=[result.result for result in results],
-            detailed_evaluation_results=detailed,
-        )
-        await write_output(
-            fs,
-            aggregate_path,
-            aggregate.model_dump_json(exclude_none=True, indent=2).encode(),
-            overwrite,
-        )
+                eval_library=eee.EvalLibrary(
+                    name="inspect_ai",
+                    version=header.eval.packages.get("inspect_ai", "unknown"),
+                    additional_details={"eval_id": header.eval.eval_id},
+                ),
+                model_info=eee.ModelInfo(
+                    name=header.eval.model,
+                    id=model.id,
+                    developer=model.developer,
+                ),
+                evaluation_results=[result.result for result in results],
+                detailed_evaluation_results=detailed,
+            )
+            await write_output(
+                fs,
+                aggregate_path,
+                aggregate.model_dump_json(exclude_none=True, indent=2).encode(),
+                overwrite,
+            )
+            if detailed:
+                rows_file.seek(0)
+                await write_output(fs, samples_path, rows_file, overwrite)
 
     return EEEFiles(aggregate_path, samples_path if detailed else None)
 

@@ -100,7 +100,7 @@ Rules for the `eee` and `atif` targets:
   it writes; it never deletes a file or directory. An EEE conversion that
   writes the aggregate only (`instances=False`, or no rows) raises when a
   samples file exists at its path, with or without `--overwrite`. A failed EEE conversion with `--overwrite` can
-  leave a new samples file beside the old aggregate; the pair can then fail
+  leave a new aggregate beside the old samples file; the pair can then fail
   EEE's companion checks (row count, ids) until the log is converted again.
 - **Staleness.** An output is a snapshot of the log when it was converted:
   after `inspect log exclude`, re-scoring or other edits, convert again with
@@ -190,9 +190,11 @@ rows: EEE requires `detailed_evaluation_results.file_path` to match
 it is chosen is open (see [EvalEval open questions](#evaleval-eee)).
 `output_dir` is the root of a datastore checkout, ready to submit as a PR.
 
-The samples file is written first, then the aggregate with its path, sha256
-checksum and row count. An output with a samples file and no aggregate is an
-incomplete conversion.
+The aggregate is written first, with the samples file's path, sha256
+checksum and row count, then the samples file. Without `--overwrite` the
+aggregate is created only if absent, so the conversion that creates it owns
+the pair, and a conversion that loses writes no samples file. An aggregate
+whose declared samples file is missing is an incomplete conversion.
 
 EEE rejects a samples file with no rows. A log that gives no rows (no
 samples, no usable scores or `instances=False`) gets the aggregate only: no
@@ -475,7 +477,7 @@ stays private.
   returns. A run cancellation during conversion still cancels the run.
   `inspect log convert --overwrite` writes the output again.
 - **Partial writes.** A failed or cancelled conversion can leave partial
-  output. An EEE samples file without its aggregate shows it (see
+  output. An EEE aggregate without its declared samples file shows it (see
   [Layout](#layout)). An ATIF directory has no such marker.
 - **Listing.** Output goes only under `log_convert_dir`, in phase 1's layout.
   Its file names are uuids and hashes that `is_log_file()` never matches, so

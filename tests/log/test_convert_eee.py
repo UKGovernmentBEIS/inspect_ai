@@ -13,7 +13,7 @@ from inspect_ai import Epochs, Task, eval
 from inspect_ai._cli.log import convert_command
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.error import EvalError
-from inspect_ai._util.file import file
+from inspect_ai._util.file import exists, file
 from inspect_ai.dataset import Sample
 from inspect_ai.log import (
     EEEFiles,
@@ -701,6 +701,32 @@ def test_eee_concurrent_conversion_conflicts(
         write_eee(log.location, output_dir, other)
     with file(first.aggregate, "r") as f:
         assert "Acme Labs" in f.read()
+
+
+@pytest.mark.parametrize("out", ["local", "s3"])
+def test_eee_losing_instance_conversion_writes_no_samples_file(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    out: str,
+) -> None:
+    log = run_log(tmp_path)
+    if out == "s3":
+        request.getfixturevalue("mock_s3")
+        output_dir = f"s3://test-bucket/eee-{tmp_path.name}"
+    else:
+        output_dir = str(tmp_path / "eee")
+    winner = write_eee(
+        log.location, output_dir, OPTIONS.model_copy(update={"instances": False})
+    )
+    lose_existence_check(monkeypatch)
+    with pytest.raises(FileExistsError, match="already exists"):
+        write_eee(log.location, output_dir, OPTIONS)
+    monkeypatch.undo()
+    samples_path = winner.aggregate.removesuffix(".json") + "_samples.jsonl"
+    assert not exists(samples_path)
+    with file(winner.aggregate, "r") as f:
+        assert "detailed_evaluation_results" not in json.load(f)
 
 
 @pytest.mark.parametrize(
