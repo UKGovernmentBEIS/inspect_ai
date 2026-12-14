@@ -112,7 +112,12 @@ async def mistral_conversation_generate(
                 {"error": {"message": str(ex)}}, http_hooks.end_request(request_id)
             )
             if ex.status_code == 400:
-                return handle_bad_request(ex), model_call
+                converted = handle_bad_request(ex)
+                if isinstance(converted, ModelOutput):
+                    # the SDK raises SDKError for an error status, before any
+                    # output or usage
+                    converted._rejection = True
+                return converted, model_call
             else:
                 raise ex
 
@@ -179,9 +184,7 @@ def mistral_conversation_completion_args(
             json_schema=JSONSchema(
                 name=config.response_schema.name,
                 description=config.response_schema.description,
-                schema_definition=config.response_schema.json_schema.model_dump(
-                    exclude_none=True
-                ),
+                schema_definition=json_schema_dump(config.response_schema.json_schema),
                 strict=config.response_schema.strict,
             ),
         )

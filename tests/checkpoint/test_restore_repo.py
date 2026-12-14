@@ -332,6 +332,11 @@ async def test_restore_does_not_reapply_extended_attributes(tmp_path: Path) -> N
     The control restores the source dir alone, so it does not depend on
     restic being able to reapply the metadata of the dirs above it.
     """
+    if sys.platform != "linux":
+        # the marker above skips the test before its fixtures are set up; this
+        # repeats it as a check mypy reads, so the calls below type-check on
+        # platforms that lack them
+        pytest.skip("os.setxattr is Linux-only")
     restic, repo = await _init_repo(tmp_path)
     source = tmp_path / "sample" / "context"
     source.mkdir(parents=True)

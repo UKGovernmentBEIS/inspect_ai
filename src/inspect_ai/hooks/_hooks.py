@@ -263,7 +263,12 @@ class ModelUsageData:
     task_name: str | None = None
     """The name of the task that generated this usage (if any)."""
     retries: int = 0
-    """The number of HTTP retries made before the successful call."""
+    """The number of HTTP retries made within the attempt that reported this usage.
+
+    Retries made by Inspect's outer retry loop, and those made within the
+    call's other attempts, are not counted -- so this plus the number of
+    `on_model_retry` firings is not the call's total.
+    """
 
 
 @dataclass(frozen=True)
@@ -504,8 +509,11 @@ class Hooks:
     async def on_sample_start(self, data: SampleStart) -> None:
         """On sample start.
 
-        Called when a sample is about to be start. If the sample errors and retries,
-        this will not be called again.
+        Called when a sample is about to start, after its sandbox environments
+        are created. Called once, by the first attempt that starts: an attempt
+        that fails before it starts (for example, in sandbox setup) does not call
+        it, and a retry after an attempt that started does not call it again. A
+        sample whose every attempt fails before it starts never calls it.
 
         If a sample is run for multiple epochs, this will be called once per epoch.
 
@@ -570,8 +578,10 @@ class Hooks:
     async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
         """On sample attempt start.
 
-        Fired at the beginning of every attempt (including the first).
+        Fired at the beginning of every attempt that starts (including the first).
         Unlike on_sample_start which fires once per sample, this fires on retries too.
+        Not fired for an attempt that fails before it starts (for example, in
+        sandbox setup).
 
         Args:
            data: Sample attempt start data.
@@ -581,7 +591,7 @@ class Hooks:
     async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
         """On sample attempt end.
 
-        Fired at the end of every attempt (including the last).
+        Fired at the end of every attempt that started (including the last).
         Unlike on_sample_end which fires once per sample, this fires on retries too.
 
         Args:
@@ -1030,7 +1040,7 @@ async def emit_sample_attempt_end(
 
 
 async def emit_model_usage(
-    model_name: str, usage: ModelUsage, call_duration: float
+    model_name: str, usage: ModelUsage, call_duration: float, retries: int
 ) -> None:
     from inspect_ai.log._samples import sample_active
 
@@ -1040,19 +1050,11 @@ async def emit_model_usage(
     run_id: str | None = None
     eval_id: str | None = None
     task_name: str | None = None
-    retries: int = 0
     if active is not None:
         eval_set_id = active.eval_set_id
         run_id = active.run_id
         eval_id = active.eval_id
         task_name = active.task
-
-    # Read retry count from the active model event (if available).
-    from inspect_ai.log._samples import _active_model_event
-
-    model_event = _active_model_event.get()
-    if model_event is not None and model_event.retries is not None:
-        retries = model_event.retries
 
     data = ModelUsageData(
         model_name=model_name,

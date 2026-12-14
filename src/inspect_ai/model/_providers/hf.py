@@ -15,7 +15,7 @@ from logging import getLogger
 from queue import Empty, Queue
 from threading import Thread
 from types import MethodType
-from typing import Any, Hashable, Literal, Protocol, cast
+from typing import Any, Hashable, Literal, NamedTuple, Protocol, cast
 
 import anyio
 import numpy as np
@@ -342,6 +342,7 @@ class HuggingFaceAPI(ModelAPI):
                 generator=generator,
                 decoder=decoder,
                 batch_size=config.max_connections or self.max_connections(),
+                end_tokens=self._end_tokens(),
             )
         )
 
@@ -438,6 +439,34 @@ class HuggingFaceAPI(ModelAPI):
             ),
             trust_remote_code=self.trust_remote_code,
         )
+
+    def _end_tokens(self) -> "EndTokens":
+        """Token ids `model.generate` ends and pads a sequence with.
+
+        EOS ids come from the model's generation config. The pad id is the
+        tokenizer's when it has one (`generate` is passed it explicitly), else
+        the generation config's, else the first EOS id, as `generate` does.
+        When the generation config has no `eos_token_id`, `generate` has no EOS
+        stopping criterion and doesn't pad finished rows, so the pad id is None
+        and no tokens are trimmed.
+        """
+        generation_config = getattr(self.model, "generation_config", None)
+        eos = getattr(generation_config, "eos_token_id", None)
+        if eos is None:
+            return EndTokens(eos_token_ids=frozenset(), pad_token_id=None)
+        eos_ids = (
+            [eos]
+            if isinstance(eos, int)
+            else [v for v in eos if isinstance(v, int)]
+            if isinstance(eos, list | tuple)
+            else []
+        )
+        pad = self.tokenizer.pad_token_id
+        if not isinstance(pad, int):
+            pad = getattr(generation_config, "pad_token_id", None)
+        if not isinstance(pad, int):
+            pad = eos_ids[0] if eos_ids else None
+        return EndTokens(eos_token_ids=frozenset(eos_ids), pad_token_id=pad)
 
     @override
     def max_tokens(self) -> int | None:
@@ -716,6 +745,13 @@ class Decoder(Protocol):
     def __call__(self, sequences: Tensor) -> list[str]: ...
 
 
+class EndTokens(NamedTuple):
+    """Token ids `model.generate` ends a sequence with and pads it with."""
+
+    eos_token_ids: frozenset[int]
+    pad_token_id: int | None
+
+
 @dataclass
 class GenerateInput:
     input: str
@@ -724,6 +760,8 @@ class GenerateInput:
     generator: Generator
     decoder: Decoder
     batch_size: int
+    end_tokens: EndTokens
+    """EOS and padding ids, used to find where each sample's output ends."""
 
 
 @dataclass
@@ -892,12 +930,20 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
             assert logprobs.shape[1] == generated_tokens.shape[1]
         outputs = decoder(sequences=generated_tokens)
 
+        # inputs are padded to the longest prompt and outputs to the longest
+        # generation in the batch, so count each sample's own tokens
+        input_lengths = attention_mask.sum(dim=1).tolist()
+        output_lengths = [
+            _output_length(row, first_input.end_tokens)
+            for row in generated_tokens.tolist()
+        ]
+
         # call back futures
         total_time = time.monotonic() - start_time
         for i, output in enumerate(outputs):
             future = batch[i].future
-            input_tokens = input_ids.size(dim=1)
-            output_tokens = generate_ids.size(dim=1) - input_ids.size(dim=1)
+            input_tokens = int(input_lengths[i])
+            output_tokens = output_lengths[i]
 
             # asyncio futures are not thread safe, so we need to pass the event loop
             # down to this point, so we can mark the future as done in a thread safe manner.
@@ -908,7 +954,9 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     total_tokens=input_tokens + output_tokens,
-                    logprobs=logprobs[i] if logprobs is not None else None,
+                    logprobs=(
+                        logprobs[i][:output_tokens] if logprobs is not None else None
+                    ),
                     # slice this sample out of the batch dimension and
                     # materialize to lists here (off the event loop) so each
                     # sample records only its own activations, once
@@ -925,6 +973,35 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
             # exception on it would raise and stop the batch thread
             if not item.future.done():
                 item.future.set_exception(ex)
+
+
+def _output_length(tokens: list[int], end_tokens: EndTokens) -> int:
+    """Number of tokens a sample generated, excluding batch padding.
+
+    `generate` pads a finished sequence with a trailing run of pad ids, so the
+    count ends at the first EOS id (inclusive) or where that trailing run
+    starts, whichever is first. A pad id generated mid-text is counted. When
+    the pad id is also an EOS id, a sample that ended on a stop string and was
+    then padded can't be told apart from one that ended on EOS, so it counts
+    one token too many. When the pad id is not an EOS id, a sample whose real
+    output ends with the pad id has those tokens dropped, since they look like
+    padding.
+    """
+    length = len(tokens)
+    for i, token in enumerate(tokens):
+        if token in end_tokens.eos_token_ids:
+            length = i + 1
+            break
+    pad = end_tokens.pad_token_id
+    if pad is not None:
+        unpadded = len(tokens)
+        while unpadded > 0 and tokens[unpadded - 1] == pad:
+            unpadded -= 1
+        if pad in end_tokens.eos_token_ids and unpadded < len(tokens):
+            # the first token of the run is the sequence's own EOS
+            unpadded += 1
+        length = min(length, unpadded)
+    return length
 
 
 def extract_logprobs(

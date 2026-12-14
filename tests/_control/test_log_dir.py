@@ -3305,9 +3305,11 @@ async def test_a_warm_poll_of_a_running_log_reads_only_its_central_directory_and
     from inspect_ai._control.log_dir import cache as cache_module
     from inspect_ai._control.log_dir import snapshot as snapshot_module
     from inspect_ai.log._recorders.eval import (
+        _read_header_member_json as read_header_member_json,
+    )
+    from inspect_ai.log._recorders.eval import (
         _read_journal_summaries as read_journal,
     )
-    from inspect_ai.log._recorders.eval import _read_member_json as read_member_json
 
     running = await _start_running_log(
         tmp_path, finished_log, logged=[1], sample_ids=[1, 2, 3]
@@ -3320,12 +3322,14 @@ async def test_a_warm_poll_of_a_running_log_reads_only_its_central_directory_and
         member_reads.append(path)
         return await read_journal(reader, path)
 
-    async def member_json_read(reader: AsyncZipReader, path: str) -> Any:
+    async def header_member_json_read(reader: AsyncZipReader, path: str) -> Any:
         member_reads.append(path)
-        return await read_member_json(reader, path)
+        return await read_header_member_json(reader, path)
 
     monkeypatch.setattr(cache_module, "_read_journal_summaries", journal_read)
-    monkeypatch.setattr(snapshot_module, "_read_member_json", member_json_read)
+    monkeypatch.setattr(
+        snapshot_module, "_read_header_member_json", header_member_json_read
+    )
 
     def journal() -> set[str]:
         with zipfile.ZipFile(running.location) as archive:
@@ -3361,9 +3365,11 @@ async def test_a_warm_poll_of_a_shard_set_answers_as_an_uncached_one(
     from inspect_ai._control.log_dir import cache as cache_module
     from inspect_ai._control.log_dir import snapshot as snapshot_module
     from inspect_ai.log._recorders.eval import (
+        _read_header_member_json as read_header_member_json,
+    )
+    from inspect_ai.log._recorders.eval import (
         _read_journal_summaries as read_journal,
     )
-    from inspect_ai.log._recorders.eval import _read_member_json as read_member_json
 
     # a merged log, a finished shard and a running shard
     companion = await _shard_set(tmp_path, finished_log, {"1": [3]})
@@ -3402,12 +3408,14 @@ async def test_a_warm_poll_of_a_shard_set_answers_as_an_uncached_one(
         member_reads.append(path)
         return await read_journal(reader, path)
 
-    async def member_json_read(reader: AsyncZipReader, path: str) -> Any:
+    async def header_member_json_read(reader: AsyncZipReader, path: str) -> Any:
         member_reads.append(path)
-        return await read_member_json(reader, path)
+        return await read_header_member_json(reader, path)
 
     monkeypatch.setattr(cache_module, "_read_journal_summaries", journal_read)
-    monkeypatch.setattr(snapshot_module, "_read_member_json", member_json_read)
+    monkeypatch.setattr(
+        snapshot_module, "_read_header_member_json", header_member_json_read
+    )
 
     def journal() -> set[str]:
         with zipfile.ZipFile(running.location) as archive:
@@ -3957,11 +3965,11 @@ async def test_failed_and_cancelled_reads_store_no_snapshot(
     started = anyio.Event()
     original = async_zip.AsyncZipReader.read_member_fully
 
-    async def blocked(self: AsyncZipReader, member: Any) -> bytes:
+    async def blocked(self: AsyncZipReader, member: Any, *args: Any) -> bytes:
         if member == "summaries.json":
             started.set()
             await anyio.sleep_forever()
-        return await original(self, member)
+        return await original(self, member, *args)
 
     monkeypatch.setattr(async_zip.AsyncZipReader, "read_member_fully", blocked)
     async with AsyncFilesystem() as fs:

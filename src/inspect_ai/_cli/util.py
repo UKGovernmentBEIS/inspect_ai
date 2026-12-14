@@ -183,6 +183,17 @@ def parse_cli_config(
     return cli_config
 
 
+def parse_model_role_bindings(
+    model_roles: tuple[str, ...] | None,
+) -> dict[str, Any]:
+    try:
+        return parse_cli_args(model_roles, force_str=False)
+    except Exception as e:
+        raise ValueError(
+            "Could not parse model role arguments. Should be key-value pairs or valid YAML/JSON."
+        ) from e
+
+
 def parse_model_role_cli_args(
     model_roles: tuple[str, ...] | None,
 ) -> ModelRoles:
@@ -201,12 +212,7 @@ def parse_model_role_cli_args(
         ("grader={model: mockllm/model, temperature: 0.5}",) -> {'grader': <Model>}
         ('grader={"model": "mockllm/model", "temperature": 0.5}',) -> {'grader': <Model>}
     """
-    try:
-        parsed_args = parse_cli_args(model_roles, force_str=False)
-    except Exception as e:
-        raise ValueError(
-            "Could not parse model role arguments. Should be key-value pairs or valid YAML/JSON."
-        ) from e
+    parsed_args = parse_model_role_bindings(model_roles)
 
     def resolve_role_value(role_name: str, params: Any) -> str | Model:
         # if value is a dict, create a model instance
@@ -286,8 +292,8 @@ def parse_model_spec_cli_args(
         # Name a spec by its position and never by its content. The model args
         # of a spec can hold an api key, and its extra_headers can hold a token.
         # An error message reaches a terminal, a CI log, or a bug report.
-        # (model_args_for_log() redacts api keys from model args before a log
-        # records them; extra_headers is recorded verbatim.)
+        # (A log records model args and extra_headers with credentials dropped
+        # or redacted; see model_args_for_log() and generate_config_for_log().)
         label = f"--model-spec #{index}"
 
         try:

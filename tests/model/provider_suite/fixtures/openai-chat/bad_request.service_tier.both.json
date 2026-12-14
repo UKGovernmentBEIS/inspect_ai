@@ -1,0 +1,25 @@
+{
+  "wire": "openai-chat",
+  "case": "bad_request",
+  "mode": "both",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-03",
+    "url": "https://developers.openai.com/api/docs/guides/error-codes#400---invalid-service_tier-argument",
+    "evidence": "'400 - Invalid service_tier argument': the message verbatim, as an invalid_request_error with param service_tier, in the API's error envelope. A status error is sent before any response body, in either mode."
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "message": "Invalid `service_tier` argument: The requested service tier is not allowed for this project.",
+        "type": "invalid_request_error",
+        "param": "service_tier",
+        "code": null
+      }
+    }
+  }
+}

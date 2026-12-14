@@ -1,13 +1,14 @@
 import functools
 import json
 import tempfile
+from copy import deepcopy
 from pathlib import Path
 from random import randint
 from typing import Any, Generator
 
 import anyio
 import pytest
-from test_helpers.limits import check_limit_event, find_limit_event
+from test_helpers.limits import check_limit_event, find_limit_event, priced_models
 from test_helpers.tools import addition
 from test_helpers.utils import (
     flaky_retry,
@@ -26,6 +27,7 @@ from inspect_ai._util.working import (
     add_sample_wait,
     report_sample_waiting_time,
     sample_clock,
+    sample_waiting_time,
 )
 from inspect_ai.agent import sandbox_agent_bridge
 from inspect_ai.approval import (
@@ -36,9 +38,9 @@ from inspect_ai.approval import (
     auto_approver,
 )
 from inspect_ai.dataset import Sample
-from inspect_ai.event import ModelEvent, SubtaskEvent, ToolEvent
+from inspect_ai.event import ModelEvent, SampleLimitEvent, SubtaskEvent, ToolEvent
 from inspect_ai.log._log import EvalLog, EvalSample
-from inspect_ai.log._samples import awaiting_human
+from inspect_ai.log._samples import awaiting_human, sample_active
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
@@ -74,9 +76,20 @@ from inspect_ai.tool import (
     ToolResult,
     tool,
 )
-from inspect_ai.util import sandbox, subtask
+from inspect_ai.util import background, sandbox, subtask
 from inspect_ai.util._concurrency import concurrency
-from inspect_ai.util._limit import TokenLimit, sample_limits, suspend_working_limit
+from inspect_ai.util._limit import (
+    LimitExceededError,
+    TokenLimit,
+    UnmeteredCallError,
+    cost_limit,
+    record_model_cost,
+    record_model_usage,
+    record_turn,
+    sample_limits,
+    suspend_limits,
+    suspend_working_limit,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -392,18 +405,18 @@ def test_turn_limit():
     )
 
     log = eval(task, model=model)[0]
-    # turn_limit(2) allows 2 generations; the 3rd records the turn and exceeds.
+    # turn_limit(2) allows 2 generations; the 3rd is refused before dispatch.
     total_generations = sum(
         usage.total_tokens for usage in log.stats.model_usage.values()
     )
-    assert total_generations == 3
+    assert total_generations == 2
     check_limit_event(log, "turn")
     # The limit which halted the sample is recorded on the sample.
     assert log.samples
     assert log.samples[0].limit is not None
     assert log.samples[0].limit.type == "turn"
     assert log.samples[0].limit.limit == turn_limit
-    assert log.samples[0].limit.reason == "Turn limit exceeded. value: 3; limit: 2"
+    assert log.samples[0].limit.reason == "Turn limit reached. value: 2; limit: 2"
 
 
 def test_turn_limit_does_not_apply_to_scorer():
@@ -620,7 +633,7 @@ def test_cost_limit() -> None:
 
 
 def test_cost_limit_without_cost_data_errors() -> None:
-    with pytest.raises(PrerequisiteError, match="Missing cost data for"):
+    with pytest.raises(PrerequisiteError, match="No cost data for 'mockllm/model'"):
         eval(
             Task(
                 dataset=[Sample(input="hi")],
@@ -636,7 +649,7 @@ def test_model_without_cost_data_errors() -> None:
     set_model_info("model", ModelInfo())
     with pytest.raises(
         PrerequisiteError,
-        match="Missing cost data for",
+        match="No cost data for 'mockllm/model'",
     ):
         eval(
             Task(
@@ -767,8 +780,63 @@ def test_two_models_both_with_cost_data_tracks_cost() -> None:
     assert cost2 == pytest.approx(0.014)
 
 
+@pytest.mark.parametrize("suspended", [True, False], ids=("suspended", "unsuspended"))
+def test_unpriced_role_model_is_refused_only_when_called_under_the_cost_limit(
+    suspended: bool,
+) -> None:
+    set_model_info(
+        "model",
+        ModelInfo(
+            cost=ModelCost(
+                input=1.0, output=1.0, input_cache_write=0.0, input_cache_read=0.0
+            )
+        ),
+    )
+    monitor_calls: list[str] = []
+
+    def monitor_output(*args: Any) -> ModelOutput:
+        monitor_calls.append("monitor")
+        return ModelOutput.from_content("mockllm/monitor", "ok")
+
+    @solver
+    def calls_the_monitor() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            monitor = get_model(role="monitor")
+            if suspended:
+                # as an in-process sentinel monitor calls its model
+                with suspend_limits():
+                    await monitor.generate("Judge this.")
+            else:
+                await monitor.generate("Judge this.")
+            return state
+
+        return solve
+
+    # an unpriced role model no longer fails the eval at start
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")], solver=calls_the_monitor()),
+        model="mockllm/model",
+        model_roles={
+            "monitor": get_model("mockllm/monitor", custom_outputs=monitor_output)
+        },
+        cost_limit=1.0,
+        display="none",
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    if suspended:
+        assert sample.error is None
+        assert monitor_calls == ["monitor"]
+    else:
+        assert sample.error is not None
+        assert "No cost data for 'mockllm/monitor'" in sample.error.message
+        assert UnmeteredCallError.__name__ in sample.error.traceback
+        assert monitor_calls == []
+
+
 def test_task_level_cost_limit_without_cost_data_errors() -> None:
-    with pytest.raises(PrerequisiteError, match="Missing cost data for"):
+    with pytest.raises(PrerequisiteError, match="No cost data for 'mockllm/model'"):
         eval(
             Task(
                 dataset=[Sample(input="hi")],
@@ -907,6 +975,249 @@ def test_operator_limit_records_reason() -> None:
     assert summary.limit_reason == "Tool call approver requested termination."
 
 
+def _swallowing_solver(action: str) -> Solver:
+    """A solver that makes one call, catches any limit error, and ends.
+
+    `action` is how it ends: "return", "raise_budget" (raise the sample
+    token limit, then return), "error" (raise a RuntimeError) or
+    "interrupt" (an operator interrupt).
+    """
+
+    @solver
+    def swallowing() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            try:
+                await get_model().generate("hi")
+            except LimitExceededError:
+                if action == "raise_budget":
+                    state.token_limit = 100
+            if action == "error":
+                raise RuntimeError("solver failed")
+            if action == "interrupt":
+                active = sample_active()
+                assert active is not None
+                active.interrupt("score")
+                await anyio.sleep_forever()
+            return state
+
+        return solve
+
+    return swallowing()
+
+
+@pytest.mark.parametrize(
+    "tokens,action,limited",
+    [
+        (11, "return", "token"),
+        (10, "return", None),
+        (11, "raise_budget", None),
+        (11, "interrupt", "operator"),
+    ],
+)
+def test_sample_exit_check_records_a_swallowed_limit(
+    tokens: int, action: str, limited: str | None
+) -> None:
+    model = get_model(
+        "mockllm/model", custom_outputs=repeat_forever(mock_model_output(tokens))
+    )
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=_swallowing_solver(action),
+        token_limit=10,
+    )
+
+    log = eval(task, model=model)[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.error is None
+    assert (sample.limit.type if sample.limit else None) == limited
+
+
+@pytest.mark.parametrize(
+    "spent,primary,events",
+    [
+        ("cost", "cost", ["cost"]),
+        ("turn", "turn", ["turn"]),
+        ("all", "token", ["cost", "token", "turn"]),
+    ],
+)
+def test_sample_exit_check_records_every_exceeded_budget(
+    spent: str, primary: str, events: list[str]
+) -> None:
+    @solver
+    def spends_without_a_check() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            if spent in ("token", "all"):
+                record_model_usage(ModelUsage(total_tokens=11))
+            if spent in ("cost", "all"):
+                record_model_cost(2.0)
+            if spent in ("turn", "all"):
+                record_turn()
+                record_turn()
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=spends_without_a_check(),
+        token_limit=10,
+        cost_limit=1.0,
+        turn_limit=1,
+    )
+
+    with priced_models({"model": 1.0}):
+        log = eval(task, model="mockllm/model")[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.error is None
+    assert sample.limit is not None and sample.limit.type == primary
+    limit_events = [e.type for e in sample.events if isinstance(e, SampleLimitEvent)]
+    assert sorted(limit_events) == events
+
+
+def test_sample_exit_check_reads_the_live_limits_not_a_returned_copy() -> None:
+    model = get_model(
+        "mockllm/model", custom_outputs=repeat_forever(mock_model_output(11))
+    )
+
+    @solver
+    def returns_a_copy() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            copied = deepcopy(state)
+            try:
+                await get_model().generate("hi")
+            except LimitExceededError:
+                pass
+            return copied
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=returns_a_copy(),
+        token_limit=10,
+    )
+
+    log = eval(task, model=model)[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.error is None
+    assert sample.limit is not None and sample.limit.type == "token"
+
+
+def test_sample_exit_check_does_not_hide_a_solver_error() -> None:
+    model = get_model(
+        "mockllm/model", custom_outputs=repeat_forever(mock_model_output(11))
+    )
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=_swallowing_solver("error"),
+        token_limit=10,
+    )
+
+    log = eval(task, model=model, fail_on_error=False)[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.error is not None and "solver failed" in sample.error.message
+    assert sample.limit is None
+
+
+@pytest.mark.parametrize("plan_ends", ["return", "raise"])
+def test_sample_exit_check_sees_a_limit_reached_in_background_cleanup(
+    plan_ends: str,
+) -> None:
+    model = get_model(
+        "mockllm/model", custom_outputs=repeat_forever(mock_model_output(11))
+    )
+
+    @solver
+    def starts_a_worker() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            started = anyio.Event()
+
+            async def worker() -> None:
+                try:
+                    started.set()
+                    await anyio.sleep_forever()
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        try:
+                            await get_model().generate("hi")
+                        except LimitExceededError:
+                            pass
+
+            background(worker)
+            await started.wait()
+            if plan_ends == "raise":
+                raise RuntimeError("solver failed")
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=starts_a_worker(),
+        token_limit=10,
+    )
+
+    log = eval(task, model=model, fail_on_error=False)[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    if plan_ends == "return":
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "token"
+    else:
+        assert sample.error is not None and "solver failed" in sample.error.message
+        assert sample.limit is None
+
+
+@pytest.mark.parametrize("leading_error", [False, True])
+def test_sample_records_the_combined_limits_of_an_escaping_group(
+    leading_error: bool,
+) -> None:
+    @solver
+    def raises_a_group() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            sample_token = sample_limits().token
+            with cost_limit(1.0) as inner:
+                errors: list[Exception] = [
+                    LimitExceededError("cost", value=2, limit=1, source=inner),
+                    LimitExceededError(
+                        "token", value=11, limit=10, source=sample_token
+                    ),
+                ]
+                if leading_error:
+                    errors.insert(0, RuntimeError("solver failed"))
+                raise ExceptionGroup("escaping", errors)
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=raises_a_group(),
+        token_limit=10,
+    )
+
+    log = eval(task, model="mockllm/model", fail_on_error=False)[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    if leading_error:
+        assert sample.error is not None and "solver failed" in sample.error.message
+        assert sample.limit is None
+    else:
+        # the sample's token limit was entered first, so it is the primary
+        # limit, though the inner cost limit's error came first in the group
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "token"
+
+
 # Working time under concurrent and late-known waits
 # (design/working-time-concurrency.md). These run real samples with short
 # real sleeps; the retry backoff sleep is shortened through `_sleep`.
@@ -951,6 +1262,8 @@ class _FlakyAPI(ModelAPI):
         # (instead of `attempt_seconds`)
         self.started: anyio.Event | None = None
         self.until: anyio.Event | None = None
+        # start and end of each attempt, on the sample clock
+        self.attempt_times: list[tuple[float, float]] = []
 
     async def generate(
         self,
@@ -987,12 +1300,14 @@ class _FlakyAPI(ModelAPI):
 
     async def _attempt(self, key: str) -> None:
         self.attempts[key] = self.attempts.get(key, 0) + 1
+        start = sample_clock()
         if self.started is not None:
             self.started.set()
         if self.until is not None:
             await self.until.wait()
         else:
             await anyio.sleep(self.attempt_seconds)
+        self.attempt_times.append((start, sample_clock()))
         if self.attempts[key] <= self.fail_times:
             raise _FlakyError(f"attempt {self.attempts[key]} failed")
 
@@ -1558,30 +1873,42 @@ def test_late_wait_after_generate_in_tool_is_waiting(
 
 def test_semaphore_wait_beside_generate_is_working(flaky_model: None) -> None:
     """A task queued on a semaphore while its holder generates is charged."""
+    times: dict[str, float] = {}
 
     @solver
     def queued_beside_generate() -> Solver:
         async def solve(state: TaskState, generate: Generate) -> TaskState:
             model = get_model("flakytiming/m", attempt_seconds=0.5, memoize=False)
-            held = anyio.Event()
+            assert isinstance(model.api, _FlakyAPI)
+            held, queued = anyio.Event(), anyio.Event()
 
             async def holder() -> None:
                 async with concurrency("working-time-generate", 1):
                     held.set()
+                    # the waiter's wait is open before the attempt starts
+                    await queued.wait()
                     await model.generate("held")
 
             async def waiter() -> None:
                 await held.wait()
+                times["queued"] = sample_clock()
+                queued.set()
                 async with concurrency("working-time-generate", 1):
-                    pass
+                    times["acquired"] = sample_clock()
 
             await tg_collect([holder, waiter])
+            ((times["start"], times["end"]),) = model.api.attempt_times
+            times["waiting"] = sample_waiting_time(times["start"], times["end"])
             return state
 
         return solve
 
-    sample = _run_timing_solver(queued_beside_generate())
-    assert _waiting(sample) < 0.1
+    _run_timing_solver(queued_beside_generate())
+    # the second task was queued for the whole attempt
+    assert times["queued"] < times["start"] and times["end"] < times["acquired"]
+    # The attempt is working. The time around it (the model call's plumbing
+    # and the semaphore handoffs) is waiting, and grows under CPU load.
+    assert times["waiting"] < 0.001
 
 
 def test_model_approver_generate_is_waiting(flaky_model: None) -> None:

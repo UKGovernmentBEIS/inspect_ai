@@ -42,6 +42,7 @@ from inspect_ai.model._chat_message import ChatMessageAssistant, ChatMessageUser
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._providers.bedrock import (
     REDACTED_CONTENT_KEY,
+    SIGNING_FAMILY_KEY,
     BedrockAPI,
     ConverseMessage,
     ConverseMessageContent,
@@ -384,6 +385,56 @@ async def test_emulated_think_tag_omits_a_foreign_signature() -> None:
     assert "visible part" in blocks[0].text
     assert "signature=" not in blocks[0].text
     assert signature not in blocks[0].text
+
+
+@pytest.mark.parametrize("signs_reasoning", [True, False])
+async def test_claude_takes_back_only_redacted_reasoning_a_signing_family_returned(
+    signs_reasoning: bool,
+) -> None:
+    """Claude rejects another family's blob: "Invalid `data` in `redacted_thinking` block"."""
+    response = ConverseResponse(
+        output=ConverseOutput(
+            message=ConverseMessage(
+                role="assistant",
+                content=[
+                    ConverseMessageContent(
+                        reasoningContent=ConverseReasoningContent(
+                            redactedContent=REDACTED_BYTES
+                        )
+                    ),
+                    ConverseMessageContent(text="150"),
+                ],
+            )
+        ),
+        stopReason="end_turn",
+        usage=ConverseUsage(inputTokens=1, outputTokens=1, totalTokens=2),
+        metrics=ConverseMetrics(latencyMs=1),
+    )
+    output = model_output_from_response(
+        "an-inference-profile", response, [], signs_reasoning=signs_reasoning
+    )
+
+    blocks = await converse_contents(output.message.content, emulate_reasoning=True)
+
+    assert [b.text for b in blocks if b.text is not None] == ["150"]
+    redacted = [
+        b.reasoningContent.redactedContent
+        for b in blocks
+        if b.reasoningContent is not None
+    ]
+    assert redacted == ([REDACTED_BYTES] if signs_reasoning else [])
+
+
+async def test_a_signing_family_mark_alone_sends_nothing() -> None:
+    reasoning = ContentReasoning(
+        reasoning="", redacted=True, internal={SIGNING_FAMILY_KEY: True}
+    )
+
+    blocks = await converse_contents(
+        [reasoning, ContentText(text="150")], emulate_reasoning=True
+    )
+
+    assert [b.text for b in blocks] == ["150"]
 
 
 # --------------------------------------------------------------- streaming
@@ -787,3 +838,35 @@ async def test_binary_reasoning_replays_verbatim_through_the_provider(
     _validate_against_service_model(
         {"modelId": "m", "messages": client.converse_calls[-1]["messages"]}
     )
+
+
+@pytest.mark.parametrize("text", ["hm", ""])
+async def test_streamed_reasoning_signature_is_kept(text: str) -> None:
+    """Claude's signature arrives as its own delta, with or without text before it."""
+    deltas = [{"reasoningContent": {"text": text}}] if text else []
+    deltas.append({"reasoningContent": {"signature": "sig-1"}})
+    events: list[dict[str, object]] = [{"messageStart": {"role": "assistant"}}]
+    events += [
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": delta}}
+        for delta in deltas
+    ]
+    events += [
+        {"contentBlockStop": {"contentBlockIndex": 0}},
+        {"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"text": "150"}}},
+        {"contentBlockStop": {"contentBlockIndex": 1}},
+        {"messageStop": {"stopReason": "end_turn"}},
+        {
+            "metadata": {
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                "metrics": {"latencyMs": 1},
+            }
+        },
+    ]
+
+    response = await converse_response_from_stream(_stream(events))
+
+    content = response.output.message.content
+    assert content[0].model_dump(exclude_none=True) == {
+        "reasoningContent": {"reasoningText": {"text": text, "signature": "sig-1"}}
+    }
+    assert content[1].text == "150"

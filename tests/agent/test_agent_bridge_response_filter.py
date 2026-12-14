@@ -1438,8 +1438,9 @@ def test_sandbox_response_filter_limit_with_termination_terminates(
 ) -> None:
     """A filter's concurrent limit and termination end the sample as a termination.
 
-    `_apply_response_filter` raises the group's first control-flow leaf (the
-    limit) with the group as its context. The service dispatcher finds the
+    `_apply_response_filter` raises the combined error of the group's limits
+    (its first leaf is a limit), with the group as its cause. The service
+    dispatcher finds the
     termination in that history before routing the limit to the sample, so it
     answers the RPC once and propagates the termination: the sample ends with
     the operator reason, not a token limit, and the monitor is not signalled.

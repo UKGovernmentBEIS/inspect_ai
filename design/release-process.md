@@ -7,7 +7,7 @@ and published to PyPI and npm by GitHub Actions with trusted publishing.
 
 1. **PR titles set the version.** PRs are squash-merged and their titles follow
    Conventional Commits (enforced by `pr-title-lint.yml`). Since the last
-   release, any `fix`, `feat`, `perf` or `revert`, or any breaking change (`!`
+   release, any `fix`, `feat`, `perf`, `revert` or `security`, or any breaking change (`!`
    on any type, including `chore!:`), makes the next release a patch (0.3.x).
    Other types make no release on their own, except a commit whose message ends
    with a `Release-As: X.Y.Z` footer, which makes a release of that version. A
@@ -31,7 +31,8 @@ and published to PyPI and npm by GitHub Actions with trusted publishing.
 3. **Checks.** `release-pr-checks.yml` fails the release PR if the version is
    not newer than PyPI's latest or is already tagged, if any sandbox-tools
    artifact pinned in `SHA256SUMS` is not on S3 with its digest, or if the PR
-   head fails the build gates (`build-dist`). `publish-parity.yml`, which
+   head fails the [viewer bundle check](#viewer-bundle-check) or the build
+   gates (`build-dist`). `publish-parity.yml`, which
    rebuilds PyPI's latest version and compares it with PyPI, runs on PRs that
    change the build or publish files, not on the release PR, whose only
    build-file change is `fallback_version`, which tagged builds don't read.
@@ -42,7 +43,8 @@ and published to PyPI and npm by GitHub Actions with trusted publishing.
    code-owner review required on `main`, one of them must approve it.
 5. **Release.** Merging tags `X.Y.Z` and creates the GitHub Release, whose
    notes are the version's changelog section. In the same `release.yml` run,
-   `build` builds and gates the distributions, and `publish-pypi` (environment
+   `viewer` checks the viewer bundle, `build` then builds and gates the
+   distributions, and `publish-pypi` (environment
    `pypi`) and `publish-npm` (environment `npm`, via `npm-publish.yml`) each
    wait for an environment reviewer's approval. Once `publish-pypi` succeeds,
    `announce` posts the release to Slack (see [Slack
@@ -78,8 +80,8 @@ Release Please writes `CHANGELOG.md` and the GitHub Release notes from the
 squash-merged PR titles since the last release, as in `inspect_scout`. Each
 release adds a `## [X.Y.Z](compare link) (YYYY-MM-DD)` section below the
 `# Changelog` title, with an entry per commit (linking its PR and commit)
-grouped by type: `feat` under Features, `fix` under Bug Fixes, `perf` under
-Performance Improvements, `revert` under Reverts. Other types are hidden
+grouped by type: `security` under Security, `feat` under Features, `fix` under
+Bug Fixes, `perf` under Performance Improvements, `revert` under Reverts. Other types are hidden
 (`changelog-sections` in `.release-please-config.json`). Sections before
 0.3.279 were curated by hand and keep their format.
 
@@ -143,11 +145,15 @@ repository (`ghcr.io/UKGovernmentBEIS/...`, which Docker rejects as
 uppercase); that is how the 0.3.279 publish failed.
 `release.yml`'s publish job runs `publish-dist` from the run's own commit
 (a second checkout into `.ci/`), not from the tag, so a recovery dispatch on
-`main` publishes an older tag with the current publish steps.
+`main` publishes an older tag with the current publish steps. Its viewer and
+build jobs run `check-viewer-dist` and `build-dist` from the tag, so the tag
+is checked, built and verified with its own rules.
 
 Both registries build in a job without `id-token`, so the dependencies and
-build tools never run where they could publish. The PyPI `build` job uploads
-the sdist and wheel; `npm-publish.yml`'s `build` job installs the ts-mono
+build tools never run where they could publish. The PyPI `build` job builds
+and uploads the sdist and wheel, and runs no npm code: the viewer build that
+the [viewer bundle check](#viewer-bundle-check) needs runs in the `viewer`
+job. `npm-publish.yml`'s `build` job installs the ts-mono
 workspace, runs the viewer's checks and `prepublishOnly`, and uploads the
 packed tarball. Each publish job only checks the downloaded files against the
 release tag and uploads them; neither builds anything or installs the
@@ -160,6 +166,195 @@ publisher. The `pypi` and `npm` environments must allow deployments from
 `main` (release.yml) and from version tags (break-glass). The `github-pages`
 environment must allow `main`, and the Pages source must be "GitHub Actions".
 `publish-docs.yml` refuses any tag that is not a published release's.
+
+## Viewer bundle check
+
+The wheel ships the committed viewer bundle (`src/inspect_ai/_view/dist`); no
+release job rebuilds it. So before the sdist and wheel are built, a `viewer`
+job builds the viewer from the ts-mono commit that the built tree pins and
+fails unless the committed bundle is that build
+(`.github/actions/check-viewer-dist`). A `dist` that differs, is missing, or
+is not a directory in the commit (a symlink, for example) fails the job. Every
+job that builds the distributions needs a `viewer` job: `build` in
+`release.yml` and `publish.yml`, `checks` in `release-pr-checks.yml` on the
+release PR head, and `parity` in `publish-parity.yml` on the tag it rebuilds.
+
+The viewer build runs the viewer's npm dependencies, so it has a job, and a
+runner, of its own: no npm code runs where the distributions are built. The
+`viewer` job has read-only contents permission, no secrets and no cache, and
+uploads nothing. The job that builds the distributions runs only if it
+succeeded, checks out the same ref itself, and takes one value from it: the
+`commit` output, which `check-viewer-dist` writes before it installs the
+viewer's dependencies. The comparison names that commit, so a build that
+leaves the checkout at another commit is still compared with the one the job
+reports. `build-dist` fails unless its checkout is at that commit
+(`viewer-dist.sh packaged <commit>`), so a tag that moved between the two
+checkouts stops the build. In `publish-parity.yml` a `version` job resolves
+the version for both jobs.
+
+`release.yml` checks a tag out by name in both jobs, and builds with the
+`build-dist` at the tag, which at a commit from before the check does not
+compare commits. So its `viewer` job also records the commit it read the tag
+at, in a step of the workflow, and `build`'s `Check release tag` step fails
+unless its checkout is at that commit. `publish.yml` and
+`release-pr-checks.yml` need no such step: their checkouts are of the run's
+own commit, which `actions/checkout` pins, and their workflow and `build-dist`
+come from that commit too.
+
+The `viewer` job still relies on the viewer's locked dependencies for its own
+verdict: code that runs in the build can write to that job's checkout, scripts
+and runner. It cannot reach the checkout, scripts or files of the job that
+builds the distributions.
+
+The distributions package the bundle's files from the checkout, not from the
+commit. So `build-dist` also fails unless the checkout's `dist` directory
+holds exactly the committed files: an added file, even an ignored one such as
+a source map, or changed content stops the build. That comparison reads the
+files without line-ending conversion and fails if git attributes apply to the
+bundle. The sandbox tools are downloaded and digest-gated directly before the
+build, so they are packaged right after they are verified.
+
+The comparison is the one `dist-validation` (`log_viewer.yml`) makes on pull
+requests and pushes to `main`; both call `scripts/build-dist/viewer-dist.sh
+check`. It hashes the build output, without source maps, as a git tree and
+compares it with the `dist` tree in the commit. `dist-validation` builds in
+the submodule. `check-viewer-dist` builds a copy of the pinned commit's files
+outside the checkout (`viewer-dist.sh export`), so the build does not depend
+on the submodule's working tree. It reads pnpm's version from that copy,
+removes any build output the pinned commit holds, and fails if the build
+selects no package. These jobs restore no cache and set
+`cache-mode: none`, so the viewer's dependencies come from ts-mono's lockfile
+and the npm registry, which a release therefore needs.
+
+The release PR's checks show a mismatch before the merge. A tag whose bundle
+does not match cannot be built by `release.yml` or `publish.yml`: merge a PR
+that rebuilds `dist` and release the next version. A dispatched
+`publish-parity.yml` run for an older version fails the same way if that tag's
+bundle does not match its pin. `release.yml` and `publish.yml` check and build
+with the `check-viewer-dist` and `build-dist` at the tag, so a recovery or
+break-glass build of a tag older than the check runs that tag's build steps,
+without the check: `release.yml`'s `viewer` job skips the check for a tag
+that has no `check-viewer-dist` and says so in a notice. A tag that has the
+check cannot be built without it, because its `build-dist` fails without the
+checked commit.
+
+## Sandbox tools S3 publishing
+
+The `inspect-sandbox-tools` injectable binaries are published to S3 by
+`.github/workflows/sandbox-tools-publish.yml`, not by a maintainer's machine.
+That workflow is the only path that holds AWS credentials. It assumes an IAM
+role through GitHub's OIDC provider, in its last step, behind the
+`sandbox-tools-release` environment. The release flow is in
+`src/inspect_sandbox_tools/design/RELEASING.md`; the AWS and GitHub setup is
+recorded here, like the PyPI and npm trusted publishers above.
+
+An admin does this setup once. Replace `<ACCOUNT_ID>` in the trust policy with
+the id of the account that holds the bucket.
+
+Create the `sandbox-tools-release` environment, with its required reviewers and
+its `main`-only branch rule (admin bypass off), before you create the role, and
+set `SANDBOX_TOOLS_AWS_ROLE_ARN` after. GitHub creates a missing environment,
+unprotected, when a job names it, so while the role exists without the
+protected environment, anyone with write access could run a branch workflow
+that names it and assume the role with no approval.
+
+### OIDC provider
+
+Add the GitHub Actions OIDC provider to the account if it is not there:
+`token.actions.githubusercontent.com`, audience `sts.amazonaws.com`.
+
+### Role
+
+`inspect-ai-sandbox-tools-release`, max session duration 1 hour. Its trust
+policy allows `sts:AssumeRoleWithWebIdentity` only from this repo's
+`sandbox-tools-release` environment (`StringEquals` on `sub`, not
+`StringLike`, so no wildcard):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:UKGovernmentBEIS/inspect_ai:environment:sandbox-tools-release"
+        }
+      }
+    }
+  ]
+}
+```
+
+### Permission policy
+
+The role may only put objects, and only when the put carries an
+`If-None-Match` header. The `Null` condition requires that header, so the role
+cannot overwrite an object. No Get, List, Delete, or `s3:PutObjectAcl`: the
+upload sets no object ACL.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::inspect-sandbox-tools/*",
+      "Condition": {
+        "Null": {
+          "s3:if-none-match": "false"
+        }
+      }
+    }
+  ]
+}
+```
+
+IAM accepts an unknown condition key when you save a policy. So each publish
+run proves the condition before it uploads: `upload_to_s3.py
+--check-no-overwrite` puts the private probe object
+`inspect-sandbox-tools-no-overwrite-probe` three times. The first put seeds it.
+A put without `If-None-Match` must get 403, and a put with it must get 412. Any
+other result fails the run before a release object is put.
+
+### Bucket policy
+
+Public read comes from the bucket policy, not from object ACLs. Its statement
+`PublicReadSandboxToolsReleases` allows anonymous `s3:GetObject` on release
+objects only, so the no-overwrite probe stays private:
+
+```json
+{
+  "Sid": "PublicReadSandboxToolsReleases",
+  "Effect": "Allow",
+  "Principal": "*",
+  "Action": "s3:GetObject",
+  "Resource": "arn:aws:s3:::inspect-sandbox-tools/inspect-sandbox-tools-*-v*"
+}
+```
+
+### GitHub environment
+
+`sandbox-tools-release`, with required reviewers jjallaire, dragonstyle,
+epatey and ransomr (any one approves alone), "Prevent self-review" off, "Allow
+administrators to bypass configured protection rules" off, and the deployment
+branch rule limited to `main`. Set the environment variable
+`SANDBOX_TOOLS_AWS_ROLE_ARN` to the role's ARN; the workflow reads it as
+`vars.SANDBOX_TOOLS_AWS_ROLE_ARN`. Only the workflow's `publish` job uses the
+environment. It waits for one of those reviewers to approve it, and it starts
+only after the `check` job, which has no environment and no AWS access, has
+verified the build. The person who starts a run may approve it. Before
+approving, the reviewer reads the `check` job's summary, which shows the built
+commit, the open PRs containing it with their heads, and the verified digests,
+and checks that the built commit is the approved release PR's head (the
+summary omits PRs from forks; compare with the head on the PR page). See
+`src/inspect_sandbox_tools/design/RELEASING.md`.
 
 ## Minor or major release
 
@@ -241,8 +436,6 @@ Re-running the Release workflow is safe at any point.
   they are at the tag, so it cannot publish a tag whose publish steps are
   broken (such as 0.3.279); use the recovery dispatch of `release.yml`. Dispatch `npm-publish.yml` on the tag
   with dry-run unchecked.
-- **Local:** `python scripts/pypi-release.py release X.Y.Z` (PyPI only; its
-  tag push no longer triggers npm, so dispatch `npm-publish.yml` on the tag).
 
 None of these deploy the docs; the next release's deploy includes their
 changes.

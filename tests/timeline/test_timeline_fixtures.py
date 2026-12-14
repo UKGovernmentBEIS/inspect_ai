@@ -265,3 +265,72 @@ def test_timeline_fixture_reads_pooled_inputs_as_expanded_ones(
     expanded = _timeline_build(events, continuity=True).root
     pooled = _timeline_build(condensed, message_pool=pool, continuity=True).root
     assert _utility_uuids(pooled) == _utility_uuids(expanded)
+
+
+def test_an_agent_result_only_a_utility_call_holds_is_found_with_pooled_inputs() -> (
+    None
+):
+    # the log's own form: the result is looked up in the message pool
+    from inspect_ai.event._pool import condense_model_event_inputs
+    from inspect_ai.event._timeline import _timeline_build
+
+    fixture = _load_fixture("helper_call_holds_agent_result")
+    events = _events_adapter.validate_python(fixture["events"])
+    condensed, _, entries = condense_model_event_inputs(events, 0, {})
+    pool = [message for _, message in entries]
+    timeline = _timeline_build(condensed, message_pool=pool)
+    _assert_timeline_matches(timeline, fixture["expected"])
+
+
+def test_an_agent_span_named_like_a_utility_wrapper_is_not_one() -> None:
+    # a span of the log with the wrapper's name and id prefix, holding one
+    # call under another system prompt, is a utility agent but not the
+    # wrapper the timeline makes for a utility call of its parent
+    from inspect_ai.event._timeline import is_utility_wrapper
+
+    fixture = _load_fixture("utility_requests_stay_in_the_agent")
+    events: list[dict[str, Any]] = fixture["events"]
+    answer = next(e for e in events if e.get("uuid") == "m3")
+    system = {"role": "system", "content": "You are a helper."}
+    helper = {
+        **answer,
+        "uuid": "h1",
+        "span_id": "utility-helper",
+        "input": [system, {"role": "user", "content": "Help."}],
+    }
+    warm_up = {
+        **answer,
+        "uuid": "w1",
+        "input": [{"role": "user", "content": "warmup"}],
+        "config": {"max_tokens": 1},
+    }
+    end = next(i for i, e in enumerate(events) if e.get("uuid") == "se-bridge")
+    events[end:end] = [
+        {
+            "event": "span_begin",
+            "id": "utility-helper",
+            "name": "utility",
+            "type": "agent",
+            "parent_id": "bridge",
+            "timestamp": "2026-01-01T00:00:10Z",
+            "uuid": "sb-helper",
+        },
+        helper,
+        warm_up,
+        {
+            "event": "span_end",
+            "id": "utility-helper",
+            "timestamp": "2026-01-01T00:00:10Z",
+            "uuid": "se-helper",
+        },
+    ]
+    root = timeline_build(_events_adapter.validate_python(events)).root
+
+    def spans(span: TimelineSpan) -> list[TimelineSpan]:
+        children = _child_spans(span)
+        return children + [s for child in children for s in spans(child)]
+
+    utility = {span.id: span for span in spans(root) if span.utility}
+    assert sorted(utility) == ["utility-helper", "utility-w1"]
+    assert is_utility_wrapper(utility["utility-w1"])
+    assert not is_utility_wrapper(utility["utility-helper"])

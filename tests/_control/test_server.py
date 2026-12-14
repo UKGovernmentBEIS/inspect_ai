@@ -112,6 +112,9 @@ def test_stop_reraises_cancellation_without_warning(
             await stop_task
         # the cancellation must have propagated (stop did not swallow it)...
         assert stop_task.cancelled()
+        # ...and stop() dropped the uvicorn server, whose listeners hold the
+        # run's context on Python 3.15+
+        assert server._uvicorn_server is None
         return cleaned_up
 
     with caplog.at_level(logging.WARNING, logger="inspect_ai._control.server"):
@@ -1381,6 +1384,7 @@ def test_eval_logs_freed_after_control_server_stops(short_data_dir: Path) -> Non
     server must not keep the run's context (the run queue and its logs).
     """
     import gc
+    import time
     import weakref
 
     from inspect_ai import Task, eval
@@ -1407,7 +1411,13 @@ def test_eval_logs_freed_after_control_server_stops(short_data_dir: Path) -> Non
     assert published == [1]
     log_ref = weakref.ref(logs[0])
     del logs
-    gc.collect()
+    # anyio's worker thread holds the root task's result (the eval() logs)
+    # until it exits, which can lag on a busy machine
+    for _ in range(100):
+        gc.collect()
+        if log_ref() is None:
+            break
+        time.sleep(0.01)
     assert log_ref() is None
 
 

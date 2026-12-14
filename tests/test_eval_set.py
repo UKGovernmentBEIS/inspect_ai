@@ -96,7 +96,16 @@ from inspect_ai.log._recorders.buffer.database import (
 )
 from inspect_ai.log._recorders.eval import LogStart, ZipLogFile
 from inspect_ai.log._recorders.types import SampleEvent
-from inspect_ai.model import CachePolicy, Model, ModelOutput, get_model
+from inspect_ai.model import (
+    CachePolicy,
+    ChatCompletionChoice,
+    ChatMessageAssistant,
+    Logprob,
+    Logprobs,
+    Model,
+    ModelOutput,
+    get_model,
+)
 from inspect_ai.model._generate_config import GenerateConfig, active_generate_config
 from inspect_ai.model._model import active_model, model_roles
 from inspect_ai.scorer import (
@@ -112,6 +121,7 @@ from inspect_ai.scorer import (
 )
 from inspect_ai.scorer._match import includes
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
+from inspect_ai.tool._tool_info import REDACTED
 from inspect_ai.util import (
     ComposeConfig,
     SandboxEnvironment,
@@ -1255,7 +1265,8 @@ def test_eval_set_resume_uses_task_sandbox_not_log_sandbox(
         assert _recorded_sandbox_samples == ["resolved_override"]
 
 
-def test_eval_set_preserves_token_usage():
+@pytest.mark.parametrize("retry_immediate", [False, True])
+def test_eval_set_preserves_token_usage(retry_immediate: bool) -> None:
     # baseline: a single-sample task that succeeds first try
     with tempfile.TemporaryDirectory() as log_dir:
         success, logs = eval_set(
@@ -1280,11 +1291,7 @@ def test_eval_set_preserves_token_usage():
     # then raises on the first call. The same Task instance is reused across
     # eval_set retries, so the closure-bound counter survives. The first
     # attempt records baseline_tokens (generate ran before the failure), and
-    # the retry records baseline_tokens again — so a final log with token
-    # rollover wired up should exceed baseline_tokens.
-    #
-    # This exercises legacy batch-retry mode (retry_immediate=False), where each
-    # retry produces a fresh eval log and usage is rolled forward across logs.
+    # the retry records baseline_tokens again.
     @solver
     def fail_first_after_generate() -> Solver:
         counter = {"value": 0}
@@ -1307,14 +1314,14 @@ def test_eval_set_preserves_token_usage():
             log_dir=log_dir,
             retry_attempts=2,
             retry_wait=0.1,
-            retry_immediate=False,
+            retry_immediate=retry_immediate,
             model="mockllm/model",
         )
         assert success
         retried_log = read_eval_log(logs[0].location)
         retried_tokens = retried_log.stats.model_usage[model_name].total_tokens
 
-    assert retried_tokens > baseline_tokens
+    assert retried_tokens == 2 * baseline_tokens
 
 
 def test_eval_set_retry_nan_dict_score_leaves() -> None:
@@ -1682,6 +1689,141 @@ def test_task_identifier_with_redacted_model_args():
         return resolve_tasks([task1], {}, model1, None, None, None)
 
     run_eval_set(create_resolved_tasks)
+
+
+@pytest.mark.parametrize("plaintext_log", [False, True])
+def test_eval_set_matches_logs_with_and_without_redacted_credentials(
+    tmp_path: Path, plaintext_log: bool
+) -> None:
+    def run_eval_set() -> tuple[bool, list[EvalLog]]:
+        headers = GenerateConfig(extra_headers={"Authorization": "secret"})
+        return eval_set(
+            hello_world(),
+            log_dir=str(tmp_path),
+            log_format="json",
+            model=get_model(
+                "mockllm/model",
+                config=headers,
+                auth_token="secret",
+                default_headers={"X-Api-Key": "secret", "X-Team": "evals"},
+            ),
+            model_roles={
+                "grader": get_model("mockllm/grader", config=headers, token="secret")
+            },
+            extra_headers={"Cookie": "secret"},
+        )
+
+    success, logs = run_eval_set()
+    assert success
+    log_file = Path(local_path(logs[0].location))
+    assert "secret" not in log_file.read_text()
+    if plaintext_log:
+        # a log written before credentials were redacted records them
+        log_file.write_text(log_file.read_text().replace(REDACTED, "secret"))
+        header = read_eval_log(str(log_file), header_only=True)
+        assert header.eval.model_args["auth_token"] == "secret"
+        assert header.plan.config.extra_headers == {"Cookie": "secret"}
+
+    # the existing log is the task's, so the task does not run again
+    success, logs = run_eval_set()
+    assert success
+    assert [Path(local_path(log.location)) for log in logs] == [log_file]
+    assert len(list_all_eval_logs(str(tmp_path))) == 1
+
+
+@solver
+def _asks_helpers(helpers: list[Model]) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        return state
+
+    return solve
+
+
+@task
+def _helper_task(helper: Model) -> Task:
+    return Task(dataset=[Sample(input="hello")], solver=_asks_helpers([helper]))
+
+
+def test_eval_set_matches_log_with_plaintext_model_argument(tmp_path: Path) -> None:
+    def run_eval_set() -> tuple[bool, list[EvalLog]]:
+        helper = get_model(
+            "mockllm/helper",
+            base_url="https://user:secret@helper-test.invalid/v1",
+            config=GenerateConfig(extra_headers={"Authorization": "secret"}),
+            auth_token="secret",
+            aws_region="us-east-1",
+        )
+        return eval_set(
+            _helper_task(helper),
+            log_dir=str(tmp_path),
+            log_format="json",
+            model="mockllm/model",
+        )
+
+    success, logs = run_eval_set()
+    assert success
+    log_file = Path(local_path(logs[0].location))
+    log = json.loads(log_file.read_text())
+    recorded = {
+        "model": "mockllm/helper",
+        "config": {"extra_headers": {"Authorization": REDACTED}},
+        "base_url": f"https://{REDACTED}@helper-test.invalid/v1",
+        "model_args": {"auth_token": REDACTED},
+    }
+    assert log["eval"]["task_args_passed"] == {"helper": recorded}
+    assert log["plan"]["steps"][0]["params_passed"] == {"helpers": [recorded]}
+
+    # a log written before credentials were redacted records the model as given
+    plaintext = {
+        "model": "mockllm/helper",
+        "config": {"extra_headers": {"Authorization": "secret"}},
+        "base_url": "https://user:secret@helper-test.invalid/v1",
+        "model_args": {"auth_token": "secret", "aws_region": "us-east-1"},
+    }
+    for args in ["task_args", "task_args_passed"]:
+        log["eval"][args] = {"helper": plaintext}
+    for params in ["params", "params_passed"]:
+        log["plan"]["steps"][0][params] = {"helpers": [plaintext]}
+    log_file.write_text(json.dumps(log))
+
+    # the existing log is still the task's, so the task does not run again
+    success, logs = run_eval_set()
+    assert success
+    assert [Path(local_path(log.location)) for log in logs] == [log_file]
+    assert len(list_all_eval_logs(str(tmp_path))) == 1
+
+
+@pytest.mark.parametrize("held_by", ["model", "role"])
+def test_eval_set_matches_log_with_object_model_argument(
+    tmp_path: Path, held_by: str
+) -> None:
+    def run_eval_set() -> tuple[bool, list[EvalLog]]:
+        # a model arg that holds objects, which a log records as plain data
+        # (`token` is a credential name)
+        reply = ChatCompletionChoice(
+            message=ChatMessageAssistant(id="reply", content="hello"),
+            logprobs=Logprobs(content=[Logprob(token="hello", logprob=-0.1)]),
+        )
+        outputs = [ModelOutput(model="mockllm", choices=[reply])]
+        with_objects = get_model("mockllm/model", custom_outputs=outputs)
+        plain = get_model("mockllm/model")
+        return eval_set(
+            Task(dataset=[Sample(input="hello")], name="object_argument"),
+            log_dir=str(tmp_path),
+            model=with_objects if held_by == "model" else plain,
+            model_roles={"grader": with_objects if held_by == "role" else plain},
+        )
+
+    success, logs = run_eval_set()
+    assert success
+
+    # the log is still the task's, so the task does not run again
+    success, again = run_eval_set()
+    assert success
+    assert [local_path(log.location) for log in again] == [
+        local_path(log.location) for log in logs
+    ]
+    assert len(list_all_eval_logs(str(tmp_path))) == 1
 
 
 def test_task_identifier_with_model_roles_model_configs():
@@ -2772,6 +2914,33 @@ def test_eval_set_shuffle_seed_changed_not_reused_with_limit(tmp_path: Path):
         model="mockllm/model",
         limit=5,
         sample_shuffle=123,
+    )
+    assert result
+    assert logs[0].eval.eval_id != first_eval_id
+
+
+def test_eval_set_shuffle_seed_zero_not_reused_with_limit(tmp_path: Path):
+    """An unshuffled log should not be reused for seed 0, though 0 == False."""
+    task1 = hello_world(samples=10)
+    log_dir = str(tmp_path)
+
+    [result, logs] = eval_set(
+        tasks=[task1],
+        log_dir=log_dir,
+        model="mockllm/model",
+        limit=5,
+        sample_shuffle=False,
+    )
+    assert result
+    verify_logs(logs, log_dir, samples=5)
+    first_eval_id = logs[0].eval.eval_id
+
+    [result, logs] = eval_set(
+        tasks=[task1],
+        log_dir=log_dir,
+        model="mockllm/model",
+        limit=5,
+        sample_shuffle=0,
     )
     assert result
     assert logs[0].eval.eval_id != first_eval_id
@@ -4372,9 +4541,11 @@ def test_retry_abandoned_during_seed_never_starts_the_log(
     started: list[str] = []
     original_start = TaskLogger.log_start
 
-    async def recording_start(self: TaskLogger, plan: EvalPlan) -> None:
+    async def recording_start(
+        self: TaskLogger, plan: EvalPlan, prior_eval_id: str | None = None
+    ) -> None:
         started.append(self.eval.eval_id)
-        await original_start(self, plan)
+        await original_start(self, plan, prior_eval_id)
 
     monkeypatch.setattr(TaskLogger, "log_start", recording_start)
 

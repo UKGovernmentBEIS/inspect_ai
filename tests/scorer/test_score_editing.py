@@ -26,10 +26,12 @@ from inspect_ai.scorer import (
     Target,
     accuracy,
     exact,
+    grouped,
     includes,
     match,
     mean,
     scorer,
+    stderr,
 )
 from inspect_ai.scorer._metric import ScoreEdit, score_is_excluded
 from inspect_ai.scorer._scorer import Scorer
@@ -580,6 +582,146 @@ async def test_recompute_metrics_when_task_has_no_scorers():
 
     assert log.results.scores[0].name == "custom_key"
     assert log.results.scores[0].metrics["mean"].value == 0.75  # (0 + 1 + 1 + 1) / 4
+
+
+@solver
+def solver_relabels_category(set_score: bool = False) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        state.metadata["category"] = "relabelled"
+        if set_score:
+            state.scores = {"solver_score": _score_for_sample_one(state)}
+        return state
+
+    return solve
+
+
+def _score_for_sample_one(state: TaskState) -> Score:
+    return Score(value="C" if state.sample_id == 1 else "I")
+
+
+@scorer(metrics=[grouped(accuracy(), "category"), stderr(cluster="category")])
+def correct_for_sample_one() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return _score_for_sample_one(state)
+
+    return score
+
+
+def _category_task(**kwargs: Any) -> Task:
+    return Task(
+        dataset=MemoryDataset(
+            [
+                Sample(id=1, input="a", metadata={"category": "x"}),
+                Sample(id=2, input="b", metadata={"category": "y"}),
+            ]
+        ),
+        **kwargs,
+    )
+
+
+def _metric_values(log: EvalLog, index: int = 0) -> dict[str, float]:
+    assert log.results is not None
+    return {k: v.value for k, v in log.results.scores[index].metrics.items()}
+
+
+# grouped by the solver's category; the clustered stderr has one cluster
+FINAL_CATEGORY_METRICS = {"relabelled": 0.5, "all": 0.5, "stderr": 0.0}
+
+
+@pytest.mark.anyio
+async def test_recomputed_metrics_match_the_run_when_a_solver_changes_metadata():
+    """The run's metrics and recomputed ones group by the final metadata."""
+    task = _category_task(
+        solver=solver_relabels_category(), scorer=correct_for_sample_one()
+    )
+    log = (await eval_async(task, model="mockllm/model"))[0]
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
+
+    recompute_metrics(log)
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
+
+    # a score edit that changes no value leaves the metrics as they were
+    edit_score(log, 1, "correct_for_sample_one", ScoreEdit(explanation="clarified"))
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
+
+
+@pytest.mark.anyio
+async def test_posthoc_scores_match_the_run_when_a_solver_changes_metadata():
+    """score_async() reports the run's metrics, also for a key only the log has."""
+    task = _category_task(
+        solver=solver_relabels_category(), scorer=correct_for_sample_one()
+    )
+    log = (await eval_async(task, model="mockllm/model"))[0]
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
+    assert log.samples is not None
+    for sample in log.samples:
+        sample.metadata["tool_used"] = sample.id == 1
+
+    @scorer(metrics=[grouped(accuracy(), "tool_used")])
+    def tool_scorer() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            return _score_for_sample_one(state)
+
+        return score
+
+    rescored = await score_async(log, [correct_for_sample_one()], action="overwrite")
+    assert _metric_values(rescored) == FINAL_CATEGORY_METRICS
+    recompute_metrics(rescored)
+    assert _metric_values(rescored) == FINAL_CATEGORY_METRICS
+
+    appended = await score_async(rescored, [tool_scorer()], action="append")
+    tool_metrics = {"True": 1.0, "False": 0.0, "all": 0.5}
+    assert _metric_values(appended, -1) == tool_metrics
+    recompute_metrics(appended)
+    assert _metric_values(appended, -1) == tool_metrics
+
+
+@pytest.mark.anyio
+async def test_recomputed_metrics_of_solver_set_scores_use_final_metadata():
+    """A solver-set score's metrics get the final metadata, in the run and on recompute."""
+    task = _category_task(
+        solver=solver_relabels_category(set_score=True),
+        metrics=[grouped(accuracy(), "category")],
+    )
+    log = (await eval_async(task, model="mockllm/model"))[0]
+    expected = {"relabelled": 0.5, "all": 0.5}
+    assert _metric_values(log) == expected
+
+    recompute_metrics(log)
+    assert _metric_values(log) == expected
+
+
+@solver
+def solver_adds_bucket() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        state.metadata["bucket"] = "odd" if int(state.sample_id) % 2 else "even"
+        return state
+
+    return solve
+
+
+@scorer(metrics=[grouped(accuracy(), "bucket")])
+def correct_for_odd_ids() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value="C" if int(state.sample_id) % 2 else "I")
+
+    return score
+
+
+@pytest.mark.anyio
+async def test_run_grouped_by_a_key_a_solver_adds_completes():
+    """Metrics grouped by a key only the solver sets see it in a fresh run."""
+    task = Task(
+        dataset=MemoryDataset([Sample(id=1, input="a"), Sample(id=2, input="b")]),
+        solver=solver_adds_bucket(),
+        scorer=correct_for_odd_ids(),
+    )
+    log = (await eval_async(task, model="mockllm/model"))[0]
+    assert log.status == "success"
+    assert _metric_values(log) == {"odd": 1.0, "even": 0.0, "all": 0.5}
+
+    recompute_metrics(log)
+    assert _metric_values(log) == {"odd": 1.0, "even": 0.0, "all": 0.5}
 
 
 def test_resolve_scorers_info_loads_task_file_metrics_once(
@@ -1304,6 +1446,45 @@ async def test_exclude_samples_errored_sample_without_scores():
     assert list(errored.scores) == ["match"]
     assert score_is_excluded(errored.scores["match"])
     assert errored.error is not None
+
+
+@scorer(metrics=[accuracy()])
+def scores_all_but(sample_id: str) -> Scorer:
+    """Scores `C`, and nothing for `sample_id`."""
+
+    async def score(state: TaskState, target: Target) -> Score | None:
+        return None if state.sample_id == sample_id else Score(value="C")
+
+    return score
+
+
+@pytest.mark.anyio
+async def test_exclude_samples_sample_without_scores_uses_recorded_score_name():
+    log = (
+        await eval_async(
+            Task(
+                dataset=MemoryDataset(
+                    [Sample(id="a", input=""), Sample(id="b", input="")]
+                ),
+                scorer=scores_all_but("b"),
+            ),
+            model="mockllm/model",
+        )
+    )[0]
+    log = await score_async(
+        log, {"strict": scores_all_but("b")}, action="overwrite", display="none"
+    )
+    unscored = log.samples[1]
+    assert not unscored.scores
+
+    exclude_samples(log, ["b"], _provenance())
+
+    assert list(unscored.scores) == ["strict"]
+    assert score_is_excluded(unscored.scores["strict"])
+    assert [e.score_name for e in unscored.events if isinstance(e, ScoreEditEvent)] == [
+        "strict"
+    ]
+    assert [score.name for score in log.results.scores] == ["strict"]
 
 
 @pytest.mark.anyio
