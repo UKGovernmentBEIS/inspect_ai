@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 INSPECT_EVAL_SET_CAPTURE = "INSPECT_EVAL_SET_CAPTURE"
 
-EVAL_SET_CAPTURE_VERSION = 4
+EVAL_SET_CAPTURE_VERSION = 5
 
 
 def eval_set_capture_requested() -> str | None:
@@ -157,6 +157,8 @@ class EvalSetCapture(BaseModel):
     """Operational overrides in force for this capture, or `None` where the run is the definition's own.
 
     Added in version 2. Every field in it is one `task_identifier()` ignores, so no identifier here is affected by one — but `epochs` and `limit` change a task's sample count, so `tasks[].samples` reflects these and `options` does not. Recording them is what lets a reader account for the difference rather than infer it.
+
+    `generate_config.max_transient_retries` may be set from version 5.
     """
 
     scan: "EvalSetCaptureScan | None" = None

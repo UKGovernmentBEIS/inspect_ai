@@ -9,7 +9,6 @@ from test_helpers.tools import addition
 
 from inspect_ai._util.content import ContentImage
 from inspect_ai._util.entrypoints import ensure_entry_points
-from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.images import UnresolvedMediaError
 from inspect_ai._util.registry import _registry, registry_lookup
 from inspect_ai.event import InfoEvent
@@ -489,55 +488,3 @@ async def test_cache_policy_store_uses_explicit_cache_policy() -> None:
         cache_clear("mockllm/model")
 
     assert calls == 1
-
-
-class RetryConfigMutatingHooks(Hooks):
-    update: dict[str, object] = {}
-
-    async def on_before_model_generate(self, data: BeforeModelGenerate) -> None:
-        for name, value in self.update.items():
-            setattr(data.config, name, value)
-
-
-@pytest.mark.parametrize(
-    "config,update,error",
-    [
-        (
-            GenerateConfig(max_transient_retries=0),
-            {"batch": True},
-            "doesn't apply to batch mode",
-        ),
-        (
-            GenerateConfig(max_transient_retries=2),
-            {"max_transient_retries": 0},
-            "can't change max_transient_retries",
-        ),
-        (GenerateConfig(), {"max_transient_retries": 0}, "can't change"),
-    ],
-)
-@pytest.mark.anyio
-async def test_before_generate_hook_cannot_change_transient_retry_policy(
-    monkeypatch: pytest.MonkeyPatch,
-    config: GenerateConfig,
-    update: dict[str, object],
-    error: str,
-) -> None:
-    current = Transcript(log_model_api=True)
-    init_transcript(current)
-    model = get_model("mockllm/model", memoize=False)
-    calls = 0
-
-    async def generate(*args: object, **kwargs: object) -> ModelOutput:
-        nonlocal calls
-        calls += 1
-        return ModelOutput.from_content("mockllm/model", "ok")
-
-    monkeypatch.setattr(model.api, "generate", generate)
-    monkeypatch.setattr(RetryConfigMutatingHooks, "update", update)
-
-    with _register_hook("retry_config_mutating", RetryConfigMutatingHooks):
-        with pytest.raises(PrerequisiteError, match=error):
-            await model.generate("hello", config=config)
-
-    assert calls == 0
-    assert _model_events(current) == []

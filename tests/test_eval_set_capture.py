@@ -658,6 +658,15 @@ _EXPECTED_CAPTURE_FIELDS: dict[int, set[str]] = {
 }
 _EXPECTED_CAPTURE_FIELDS[4] = _EXPECTED_CAPTURE_FIELDS[3]
 
+# v5 changed neither field set: `overrides.generate_config` may carry
+# `max_transient_retries`, which a version 4 reader refuses.
+_EXPECTED_CAPTURE_TASK_FIELDS[5] = _EXPECTED_CAPTURE_TASK_FIELDS[4]
+_EXPECTED_CAPTURE_FIELDS[5] = _EXPECTED_CAPTURE_FIELDS[4]
+
+# generate-config fields an override may set, by the capture version that
+# added them (fields not listed here have been allowed since version 2)
+_CAPTURE_OVERRIDE_GENERATE_CONFIG_FIELD_INTRODUCED = {"max_transient_retries": 5}
+
 
 def test_eval_set_capture_schema_stability() -> None:
     assert EVAL_SET_CAPTURE_VERSION in _EXPECTED_CAPTURE_TASK_FIELDS
@@ -668,6 +677,10 @@ def test_eval_set_capture_schema_stability() -> None:
     assert (
         set(EvalSetCapture.model_fields.keys())
         == _EXPECTED_CAPTURE_FIELDS[EVAL_SET_CAPTURE_VERSION]
+    )
+    assert all(
+        introduced <= EVAL_SET_CAPTURE_VERSION
+        for introduced in _CAPTURE_OVERRIDE_GENERATE_CONFIG_FIELD_INTRODUCED.values()
     )
     # empty task args hash (also pinned in test_task_identifier_version.py)
     assert (

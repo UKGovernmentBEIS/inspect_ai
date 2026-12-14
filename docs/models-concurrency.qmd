@@ -147,7 +147,7 @@ Inspect uses the provider's retry classification. Providers that return only `Tr
 
 When you set a transient limit, token counting and native compaction use both retry limits and the timeout from the effective request configuration. Without it, those operations keep the limits and timeout set on the model.
 
-The transient limit does not apply to [batch processing](models-batch.qmd). Inspect refuses an eval that sets both. OpenAI background response polling also uses its own retry policy.
+The transient limit does not apply to [batch processing](models-batch.qmd). Inspect refuses an eval or a request that sets both. Inspect checks the configuration only when the eval starts and when a request begins. If batching is turned on later, the request is batched without the transient limit. This happens when a `before_model_generate` hook enables batching, or when a provider reuses a batcher that an earlier batched request created. OpenAI background response polling also uses its own retry policy.
 
 You can put a limit on the total time for retries using the `--timeout` option:
 

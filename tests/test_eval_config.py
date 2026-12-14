@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 import inspect_ai._cli.eval as cli_eval
 import inspect_ai._eval.eval as eval_module
-from inspect_ai import Epochs, Task, eval, eval_set, task
+from inspect_ai import Epochs, Task, eval, task
 from inspect_ai._cli.eval import (
     RunConfigInput,
     eval_command,
@@ -18,6 +18,7 @@ from inspect_ai._cli.eval import (
     eval_set_command,
     merge_run_config_params,
 )
+from inspect_ai._eval.task.enqueue import enqueue_task
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.approval._policy import ApprovalPolicyConfig
 from inspect_ai.dataset import Sample
@@ -25,8 +26,10 @@ from inspect_ai.log import EvalLog
 from inspect_ai.log._file import list_eval_logs, read_eval_log
 from inspect_ai.model import CachePolicy, GenerateConfig, get_model
 from inspect_ai.solver import (
+    Generate,
     Solver,
     SolverSpec,
+    TaskState,
     chain,
     generate,
     solver,
@@ -447,7 +450,73 @@ def test_eval_generate_config_file_transient_retry_limit(
         assert log.plan.config.max_transient_retries == 0
 
 
-def test_eval_retry_cli_overrides_logged_transient_retry_limit(tmp_path: Path) -> None:
+def test_eval_transient_retry_flag_overrides_config_file(tmp_path: Path) -> None:
+    config = tmp_path / "generate.yaml"
+    config.write_text("max_transient_retries: 3\n")
+    result = run_eval_cli(
+        [
+            "tests/test_eval_config.py@eval_config_task",
+            "--model",
+            "mockllm/model",
+            "--generate-config",
+            config.as_posix(),
+            "--max-transient-retries",
+            "0",
+            "--log-dir",
+            tmp_path.as_posix(),
+        ]
+    )
+    assert_cli_success(result)
+    log = read_eval_log(list_eval_logs(tmp_path.as_posix())[0])
+    assert log.plan.config.max_transient_retries == 0
+
+
+def test_eval_refuses_enqueued_task_with_transient_retry_limit_and_batch() -> None:
+    @solver
+    def enqueue_batched() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            enqueue_task(
+                Task(
+                    dataset=[Sample(input="hi")],
+                    name="child",
+                    config=GenerateConfig(batch=True),
+                )
+            )
+            return state
+
+        return solve
+
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")], solver=enqueue_batched(), name="parent"),
+        model="mockllm/model",
+        max_transient_retries=0,
+    )
+    assert log.status == "error"
+    assert log.error is not None
+    assert "doesn't apply to batch mode" in log.error.message
+
+
+def test_eval_launches_capped_model_beside_batched_grader(tmp_path: Path) -> None:
+    """A role inherits the task and eval limit, not the primary model's own."""
+    model = get_model(
+        "mockllm/model", config=GenerateConfig(max_transient_retries=0), memoize=False
+    )
+    grader = get_model(
+        "mockllm/model", config=GenerateConfig(batch=True), memoize=False
+    )
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model=model,
+        model_roles={"grader": grader},
+        log_dir=tmp_path.as_posix(),
+    )
+    assert log.status == "success"
+
+
+@pytest.mark.parametrize("source", ["flag", "env"])
+def test_eval_retry_cli_overrides_logged_transient_retry_limit(
+    tmp_path: Path, source: str
+) -> None:
     log_dir = tmp_path.as_posix()
     assert_cli_success(
         run_eval_cli(
@@ -463,32 +532,21 @@ def test_eval_retry_cli_overrides_logged_transient_retry_limit(tmp_path: Path) -
         )
     )
     [logged] = list_eval_logs(log_dir)
-    assert_cli_success(
-        run_eval_retry_cli(
+    if source == "flag":
+        retried = run_eval_retry_cli(
             [logged.name, "--max-transient-retries", "0", "--log-dir", log_dir]
         )
-    )
+    else:
+        retried = run_eval_retry_cli(
+            [logged.name, "--log-dir", log_dir],
+            env={"INSPECT_EVAL_MAX_TRANSIENT_RETRIES": "0"},
+        )
+    assert_cli_success(retried)
     limits = {
         read_eval_log(log).plan.config.max_transient_retries
         for log in list_eval_logs(log_dir)
     }
     assert limits == {0, 1}
-
-
-def test_finished_eval_set_refuses_transient_retry_limit_with_batch(
-    tmp_path: Path,
-) -> None:
-    task = Task(dataset=[Sample(input="hi")], name="refusal")
-    success, _ = eval_set(task, model="mockllm/model", log_dir=tmp_path.as_posix())
-    assert success
-    with pytest.raises(PrerequisiteError, match="doesn't apply to batch mode"):
-        eval_set(
-            task,
-            model="mockllm/model",
-            log_dir=tmp_path.as_posix(),
-            batch=True,
-            max_transient_retries=0,
-        )
 
 
 MODEL_SPECS = [

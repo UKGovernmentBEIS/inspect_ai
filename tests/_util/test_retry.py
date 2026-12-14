@@ -18,18 +18,11 @@ from inspect_ai.model import (
     RetryDecision,
     get_model,
 )
-from inspect_ai.model._generate_config import BatchConfig
 from inspect_ai.model._generate_overrides import (
     reset_generate_config_overrides,
     set_generate_config_override,
 )
-from inspect_ai.model._providers.util.batch import (
-    Batch,
-    BatchCheckResult,
-    Batcher,
-    BatchRequest,
-)
-from inspect_ai.model._retry import batch_admin_retry_config, model_retry_config
+from inspect_ai.model._retry import model_retry_config
 
 
 @pytest.mark.parametrize(
@@ -129,48 +122,25 @@ async def test_model_retry_override_refuses_transient_limit(
     assert generate.await_count == 0
 
 
+async def test_negative_transient_retry_limit_is_refused_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = get_model("mockllm/model", memoize=False)
+    generate = AsyncMock(return_value=ModelOutput.from_content("mockllm/model", "ok"))
+    monkeypatch.setattr(model.api, "generate", generate)
+    config = GenerateConfig()
+    config.max_transient_retries = -1
+    with pytest.raises(ValueError, match="must be non-negative, got -1"):
+        await model.generate("hello", config=config)
+    assert generate.await_count == 0
+
+
 async def test_generate_refuses_transient_retry_limit_with_batch() -> None:
     model = get_model("mockllm/model", memoize=False)
     with pytest.raises(PrerequisiteError, match="doesn't apply to batch mode"):
         await model.generate(
             "hello", config=GenerateConfig(batch=True, max_transient_retries=0)
         )
-
-
-class _UnusedBatcher(Batcher[str, None]):
-    async def _create_batch(self, batch: list[BatchRequest[str]]) -> str:
-        raise AssertionError("not used")
-
-    async def _check_batch(self, batch: Batch[str]) -> BatchCheckResult[None]:
-        raise AssertionError("not used")
-
-    async def _handle_batch_result(
-        self, batch: Batch[str], completion_info: None
-    ) -> dict[str, str | Exception]:
-        raise AssertionError("not used")
-
-
-async def test_model_with_a_batcher_refuses_transient_retry_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A provider that has built a batcher sends every later request through it."""
-    model = get_model("mockllm/model", memoize=False)
-    generate = AsyncMock(return_value=ModelOutput.from_content("mockllm/model", "ok"))
-    monkeypatch.setattr(model.api, "generate", generate)
-    config = GenerateConfig(batch=False, max_transient_retries=0)
-    assert (await model.generate("hello", config=config)).completion == "ok"
-
-    batcher = _UnusedBatcher(
-        BatchConfig(),
-        batch_admin_retry_config("m", GenerateConfig(), lambda ex: True),
-        max_batch_request_count=1,
-        max_batch_size_mb=1,
-    )
-    monkeypatch.setattr(model.api, "_batcher", batcher, raising=False)
-    with pytest.raises(PrerequisiteError, match="has sent batch requests"):
-        await model.generate("hello", config=config)
-    assert (await model.generate("hello", config=GenerateConfig())).completion == "ok"
-    assert generate.await_count == 2
 
 
 async def test_native_compaction_refuses_transient_retry_limit_with_batch() -> None:

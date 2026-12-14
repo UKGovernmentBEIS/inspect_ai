@@ -1037,13 +1037,6 @@ async def _held_connection_slot(
         await slot.release()
 
 
-def _has_batcher(api: ModelAPI) -> bool:
-    """Whether the provider has built a batcher for its requests."""
-    from inspect_ai.model._providers.util.batch import Batcher
-
-    return any(isinstance(value, Batcher) for value in vars(api).values())
-
-
 class _RetryCredentialRefresh:
     """Refresh immediately before a retry dispatch, using call-local state."""
 
@@ -1281,7 +1274,7 @@ class Model:
         # resolve config
         config = self._resolve_config(config)
         self._refuse_redacted_credentials(config)
-        self._refuse_batch_transient_retries(config)
+        refuse_batch_transient_retries(config)
 
         # resolve cache (prefer arg, fall back to config)
         if isinstance(cache, NotGiven):
@@ -1815,7 +1808,7 @@ class Model:
         _validate_model_input_media(input)
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
-        self._refuse_batch_transient_retries(config)
+        refuse_batch_transient_retries(config)
 
         if not self.api._native_compaction_available():
             # raises the provider's NotImplementedError
@@ -2111,8 +2104,7 @@ class Model:
         # the last response received (served or from the cache), whose model
         # fallback is recorded once below, also when the check after it raises
         received: list[ModelOutput] = []
-        max_transient_retries = config.max_transient_retries
-        retry_refresh = _RetryCredentialRefresh(self, max_transient_retries)
+        retry_refresh = _RetryCredentialRefresh(self, config.max_transient_retries)
 
         @retry(
             **model_retry_config(
@@ -2132,7 +2124,7 @@ class Model:
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
-                max_transient_retries=max_transient_retries,
+                max_transient_retries=config.max_transient_retries,
             )
         )
         async def generate() -> tuple[ModelOutput, BaseModel]:
@@ -2155,12 +2147,6 @@ class Model:
                 cache=cache_mode,
             )
             _validate_model_input_media(input)
-            # the retry loop already applies the limit it started with
-            if config.max_transient_retries != max_transient_retries:
-                raise PrerequisiteError(
-                    "A before_model_generate hook can't change max_transient_retries."
-                )
-            self._refuse_batch_transient_retries(config)
 
             event_tools = (
                 snapshot_tools_for_event(call_tools, base_tools)
@@ -2868,23 +2854,6 @@ class Model:
 
         # merge passed config
         return base_config.merge(config or GenerateConfig())
-
-    def _refuse_batch_transient_retries(self, config: GenerateConfig) -> None:
-        """Refuse a transient retry limit for a request that could be batched.
-
-        A provider that has built a batcher sends every later request through
-        it, whatever the request's own batch setting.
-
-        Raises:
-            PrerequisiteError: If the config sets the limit and the request
-                asks for batching or the provider has a batcher.
-        """
-        refuse_batch_transient_retries(config)
-        if config.max_transient_retries is not None and _has_batcher(self.api):
-            raise PrerequisiteError(
-                f"Model '{self}' has sent batch requests, so it can't use "
-                "max_transient_retries: batch mode doesn't apply the limit."
-            )
 
     def _refuse_redacted_credentials(
         self, config: GenerateConfig, hint: str = ""

@@ -6,6 +6,7 @@ from typing import Any, Sequence, cast
 import anyio
 import httpx2
 import pytest
+from tenacity import RetryError
 from test_helpers.compaction import CompactRetryError, patch_compact
 from test_helpers.utils import (
     no_flaky_retry,
@@ -395,6 +396,31 @@ async def test_native_compaction_retry_records_each_attempt(
     assert failed.output.empty
     assert succeeded.error is None
     assert succeeded.output.usage == usage
+
+
+@pytest.mark.parametrize("max_transient_retries", [0, 1])
+async def test_native_compaction_transient_retry_limit(
+    monkeypatch: pytest.MonkeyPatch, max_transient_retries: int
+) -> None:
+    """The transient limit alone stops compaction: the total is unlimited."""
+    calls = patch_compact(
+        monkeypatch,
+        [ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)],
+        fail=[CompactRetryError("server error")],
+    )
+    init_transcript(Transcript())
+    model = get_model(
+        "mockllm/model",
+        config=GenerateConfig(max_transient_retries=max_transient_retries),
+        memoize=False,
+    )
+    if max_transient_retries == 0:
+        with pytest.raises(RetryError):
+            await model.compact(_sample_messages(), [])
+        assert len(calls) == 1
+    else:
+        await model.compact(_sample_messages(), [])
+        assert len(calls) == 2
 
 
 @pytest.mark.parametrize("max_transient_retries", [None, 0, 1])

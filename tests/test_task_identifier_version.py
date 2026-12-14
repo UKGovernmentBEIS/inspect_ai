@@ -95,7 +95,8 @@ def _create_resolved_task_with_all_fields(
     def version_test_task(task_arg: str = "test_value", grader: Model | None = None):
         return Task(
             dataset=[Sample(input="test input", target="test target")],
-            solver=[generate()],
+            # dropped from identity, so the hash is the one pinned before it
+            solver=[generate(max_transient_retries=1)],
             scorer=exact(),
             version=2,
             message_limit=50,

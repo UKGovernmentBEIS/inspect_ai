@@ -73,7 +73,10 @@ from inspect_ai.log._file import EvalLogInfo
 from inspect_ai.log._recorders import Recorder
 from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model import GenerateConfigArgs
-from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._generate_config import (
+    GenerateConfig,
+    refuse_batch_transient_retries,
+)
 from inspect_ai.model._model import (
     Model,
     ModelName,
@@ -577,17 +580,13 @@ def refuse_task_batch_transient_retries(
     Raises:
         PrerequisiteError: If a model would batch requests under the limit.
     """
-    model = resolved_task.model
-    model_config = model.config.merge(config)
-    model._refuse_batch_transient_retries(model_config)
-    inherited = GenerateConfig(max_transient_retries=model_config.max_transient_retries)
+    refuse_batch_transient_retries(resolved_task.model.config.merge(config))
+    inherited = GenerateConfig(max_transient_retries=config.max_transient_retries)
     for role_models in (resolved_task.model_roles or {}).values():
         for role_model in (
             role_models if isinstance(role_models, list) else [role_models]
         ):
-            role_model._refuse_batch_transient_retries(
-                role_model.config.merge(inherited)
-            )
+            refuse_batch_transient_retries(role_model.config.merge(inherited))
 
 
 async def ensure_controllers(

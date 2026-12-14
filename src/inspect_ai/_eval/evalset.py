@@ -87,7 +87,7 @@ from inspect_ai._util.file import (
 from inspect_ai._util.json import to_json_safe
 from inspect_ai._util.log_layout import _SHARDS_SUFFIX
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
-from inspect_ai._util.registry import redact_model_dicts
+from inspect_ai._util.registry import is_model_dict, redact_model_dicts
 from inspect_ai.agent._agent import Agent, is_agent
 from inspect_ai.agent._as_solver import as_solver
 from inspect_ai.approval._policy import ApprovalPolicy, ApprovalPolicyConfig
@@ -164,7 +164,6 @@ from .eval_set_selection import (
     read_eval_set_selection,
 )
 from .loader import resolve_task_args, shuffle_requested, solver_from_spec
-from .run import refuse_task_batch_transient_retries
 from .task import Epochs
 from .task.resolved import ResolvedTask, resolved_task_names
 from .task.sample_source import HANDLE_DATASET_NAME
@@ -1240,11 +1239,6 @@ def eval_set(
                 "Error: No inspect tasks were found at the specified paths."
             )
         _validate_sentinel(sentinel)
-        # also before any log is reused, so a finished set refuses it too
-        for resolved_task in resolved_tasks:
-            refuse_task_batch_transient_retries(
-                resolved_task, resolved_task.task.config.merge(config)
-            )
 
         # list all logs currently in the log directory (update manifest if there are some)
         nonlocal first_listing
@@ -2505,6 +2499,36 @@ GENERATE_CONFIG_FIELDS_TO_EXCLUDE = {
 }
 
 
+def _without_transient_retry_limit(
+    solver: str, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Solver params without `max_transient_retries`, which task identity ignores.
+
+    The built-in `generate()` solver takes it as an argument, and a model passed
+    to a solver records it in its config. Only this field is dropped, so the
+    other runtime fields keep the identity they had before it was added.
+    """
+    if solver == "generate":
+        params = {k: v for k, v in params.items() if k != "max_transient_retries"}
+    return cast(dict[str, Any], _model_dicts_without_transient_retry_limit(params))
+
+
+def _model_dicts_without_transient_retry_limit(value: Any) -> Any:
+    if is_model_dict(value):
+        config = value["config"]
+        if isinstance(config, dict):
+            config = {k: v for k, v in config.items() if k != "max_transient_retries"}
+        return {**value, "config": config}
+    elif isinstance(value, dict):
+        return {
+            k: _model_dicts_without_transient_retry_limit(v) for k, v in value.items()
+        }
+    elif isinstance(value, list):
+        return [_model_dicts_without_transient_retry_limit(v) for v in value]
+    else:
+        return value
+
+
 def resolve_solver(
     solver: Solver | SolverSpec | Agent | Sequence[Solver] | None,
 ) -> Solver | None:
@@ -2674,7 +2698,9 @@ def task_identifier(
                 step.model_copy(
                     update={
                         "params": None,
-                        "params_passed": redact_model_dicts(step.params_passed),
+                        "params_passed": _without_transient_retry_limit(
+                            step.solver, redact_model_dicts(step.params_passed)
+                        ),
                     }
                 )
                 for step in eval_plan.steps

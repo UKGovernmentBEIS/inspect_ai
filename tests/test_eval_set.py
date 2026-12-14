@@ -120,7 +120,14 @@ from inspect_ai.scorer import (
     scorer,
 )
 from inspect_ai.scorer._match import includes
-from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
+from inspect_ai.solver import (
+    Generate,
+    Solver,
+    TaskState,
+    generate,
+    self_critique,
+    solver,
+)
 from inspect_ai.tool._tool_info import REDACTED
 from inspect_ai.util import (
     ComposeConfig,
@@ -1906,6 +1913,33 @@ def test_task_identifier_ignores_runtime_config(field: str, value: object):
     assert ident(plan_cfg=semantic) != baseline
     assert ident(role_cfg=semantic) != baseline
     assert ident(role_list_cfg=semantic) != baseline
+
+
+def test_eval_set_resumes_when_only_a_solver_transient_retry_limit_changes(
+    tmp_path: Path,
+) -> None:
+    """The limit in generate() arguments or a solver's model leaves task identity alone."""
+
+    def capped(limit: int | None) -> Task:
+        grader = get_model(
+            "mockllm/model",
+            config=GenerateConfig(max_transient_retries=limit),
+            memoize=False,
+        )
+        return Task(
+            name="capped",
+            dataset=[Sample(input="hi")],
+            solver=[
+                generate(max_transient_retries=limit),
+                self_critique(model=grader),
+            ],
+        )
+
+    log_dir = tmp_path.as_posix()
+    for limit in (None, 1, 0):
+        success, _ = eval_set(capped(limit), model="mockllm/model", log_dir=log_dir)
+        assert success
+    assert len(list_eval_logs(log_dir)) == 1
 
 
 def test_task_identifier_ignores_role_base_url():
