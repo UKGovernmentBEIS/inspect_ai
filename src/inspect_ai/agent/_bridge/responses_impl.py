@@ -494,11 +494,13 @@ def _reject_previous_response_id(json_data: dict[str, Any]) -> None:
 
 
 def _has_native_computer_tool(tools: list[ToolInfo | Tool]) -> bool:
-    """Whether the request sends the provider's native computer tool.
+    """Whether the request declares the provider's native computer tool.
 
-    Uses the provider's own test: Inspect's `computer()` tool, unless it is a
-    verbatim function or custom declaration that only shares the name. The
-    provider turns storage on for such a request.
+    That is Inspect's `computer()` tool, unless it is a verbatim function or
+    custom declaration that only shares the name. The provider turns storage on
+    when it sends the tool natively. It sends `computer()` as a function tool,
+    with storage left off, to a model without native computer use; the bridge
+    treats that request as a computer use request all the same.
     """
     for tool in tools:
         info = tool if isinstance(tool, ToolInfo) else tool_to_tool_info(tool)
