@@ -493,6 +493,8 @@ def _read_eval(
         seqs = [r.seq for r in sample_records]
         try:
             events = rebuild_events(sample_records)
+            # also parses the rows the rebuild skips (replaced versions)
+            version_problems = list(_event_version_problems(sample_records))
         except Exception as ex:
             finding(
                 "unreadable_record",
@@ -518,7 +520,7 @@ def _read_eval(
                 or current.closing.sample.attempt < closing.sample.attempt
             ):
                 final_attempts[sample_part] = _FinalAttempt(closing, events)
-        for message in _event_version_problems(sample_records):
+        for message in version_problems:
             finding(*message, key=prefix)
 
     return _StoredEval(

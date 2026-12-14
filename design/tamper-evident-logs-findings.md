@@ -746,11 +746,6 @@ Not handled:
 - Merged shard logs, and samples removed during the run.
 - Cost of a check: the checker reads every record of every eval under the
   prefix, with one S3 request per record.
-- A forged event row that is not JSON, or not a JSON object, and that a
-  later version of the same event replaced, is not parsed by
-  `rebuild_events`.
-  `_event_version_problems` then raises, so `inspect log tamper-check`
-  exits with 1 and a traceback, not an `unreadable_record` finding.
 - The sentinel sidecar's output and timing updates can be late versions when
   sub-agents of one sample run at once (code reading, not run).
 

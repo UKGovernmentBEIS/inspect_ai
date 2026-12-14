@@ -4092,7 +4092,8 @@ def test_malformed_record(
 
 
 @pytest.mark.parametrize(
-    "kind", ["not_json", "wrong_type", "no_version", "bad_event", "glacier"]
+    "kind",
+    ["not_json", "wrong_type", "no_version", "bad_event", "replaced_row", "glacier"],
 )
 def test_unreadable_record_is_finding(
     clean_run: CleanRun, tamper_check_cli: TamperCheckCli, kind: str
@@ -4119,6 +4120,15 @@ def test_unreadable_record_is_finding(
             clean_run.put(
                 key, clean_run.forged_record(seq, {"uuid": "u", "event": "info"})
             )
+        case "replaced_row":
+            # a row that is not JSON, replaced by a later version of its
+            # event: the rebuild reads only the later one
+            event = clean_run.stored_events(1)[0]
+            record = json.loads(clean_run.forged_record(seq, event))
+            record["rows"]["events"].insert(
+                0, {"event_id": event["uuid"], "data": "not json"}
+            )
+            clean_run.put(key, json.dumps(record))
         case _:
             clean_run.store.client(clean_run.store.evalhost).put_object(
                 Bucket=BUCKET,
@@ -4129,7 +4139,7 @@ def test_unreadable_record_is_finding(
             )
     result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     prefix = f"{clean_run.eval_id}/s0.1/1"
-    if kind == "bad_event":
+    if kind in ("bad_event", "replaced_row"):
         # the forged record's nonce is checked before the events are rebuilt
         assert_fails_with(result, "nonce", "unreadable_record")
         expected = (
