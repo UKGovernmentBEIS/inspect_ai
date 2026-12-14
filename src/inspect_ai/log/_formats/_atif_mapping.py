@@ -22,6 +22,7 @@ from inspect_ai.event._step import StepEvent
 from inspect_ai.event._timeline import (
     TimelineEvent,
     TimelineSpan,
+    _call_failed,
     timeline_build,
 )
 from inspect_ai.event._tool import ToolEvent
@@ -284,7 +285,7 @@ class _SpanBuilder:
     ) -> None:
         self._join_bridged(event.input, open_calls)
         drafts.extend(_input_steps(event.input, seen, self.images))
-        if not event.output.choices:
+        if _call_failed(event) or not event.output.choices:
             return
 
         message = event.output.message

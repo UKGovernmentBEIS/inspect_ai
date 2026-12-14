@@ -284,6 +284,18 @@ def test_atif_failed_call_keeps_input_steps(tmp_path: pathlib.Path) -> None:
     assert [step["source"] for step in trajectory["steps"]] == ["system", "user"]
 
 
+def test_atif_failed_request_gives_no_agent_step(tmp_path: pathlib.Path) -> None:
+    """A failed request records an empty assistant choice beside its error."""
+    failed = model_event([SYSTEM, USER], assistant(""), error="ConnectionError()")
+    retried = model_event([SYSTEM, USER], assistant("answer"))
+    steps = convert(tmp_path, [failed, retried])["steps"]
+    assert [(s["source"], s["message"]) for s in steps] == [
+        ("system", "You are helpful."),
+        ("user", "What is 1+2?"),
+        ("agent", "answer"),
+    ]
+
+
 def test_atif_reads_a_file_uri_with_escapes(tmp_path: pathlib.Path) -> None:
     events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
     log = write_log(tmp_path / "logs" / "with space.eval", [sample(events)])
