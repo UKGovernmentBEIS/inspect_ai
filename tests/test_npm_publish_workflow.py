@@ -348,34 +348,43 @@ def _sparse(name: str) -> tarfile.TarInfo:
             'Package member "package/index.js" is a SparseFile, not a file or '
             "directory",
         ),
-        (
-            "package/.git/HEAD",
-            'Package member "package/.git/HEAD" is Git repository metadata',
-        ),
         ("package", 'Package member "package" is a File, not a directory'),
-        (
-            "package/a\nb.js",
-            'Package member "package/a\\nb.js" has a control character in its name',
-        ),
-        (
-            "package/package-lock.json",
-            'Package member "package/package-lock.json" is a lockfile or installed '
-            "dependency",
-        ),
-        (
-            "package/npm-shrinkwrap.json",
-            'Package member "package/npm-shrinkwrap.json" is a lockfile or installed '
-            "dependency",
-        ),
-        (
-            "package/node_modules/dep/package.json",
-            'Package member "package/node_modules/dep/package.json" is a lockfile or '
-            "installed dependency",
-        ),
     ],
 )
 def test_package_check_refuses_members_outside_files_under_package(
     tmp_path: pathlib.Path, member: str | tarfile.TarInfo, error: str
+) -> None:
+    check = run_package_check(tmp_path, "0.3.285", "0.3.285", members=(member,))
+    assert check.returncode != 0
+    assert f"::error::{error}" in check.stdout
+    assert check.outputs == {}
+
+
+_TOP_LEVEL = "is not one of package.json, README.md, lib"
+_CHARACTER = "has a character outside A-Z a-z 0-9 . _ @ + -"
+
+
+@pytest.mark.skipif(_no_package_check, reason=_needs)
+@pytest.mark.parametrize(
+    "member,error",
+    [
+        ("package/.git/HEAD", f'Package path "package/.git" {_TOP_LEVEL}'),
+        # The check reads the name on disk, not the archive's spelling.
+        (
+            "package/./package-lock.json",
+            f'Package path "package/package-lock.json" {_TOP_LEVEL}',
+        ),
+        (
+            "package/node_modules/dep/package.json",
+            f'Package path "package/node_modules" {_TOP_LEVEL}',
+        ),
+        ("package/lib/a*b.js", f'Package path "package/lib/a*b.js" {_CHARACTER}'),
+        ("package/lib/a\\b.js", f'Package path "package/lib/a\\\\b.js" {_CHARACTER}'),
+        ("package/lib/a\nb.js", f'Package path "package/lib/a\\nb.js" {_CHARACTER}'),
+    ],
+)
+def test_package_check_accepts_only_plain_names_the_viewer_ships(
+    tmp_path: pathlib.Path, member: str, error: str
 ) -> None:
     check = run_package_check(tmp_path, "0.3.285", "0.3.285", members=(member,))
     assert check.returncode != 0
@@ -419,24 +428,67 @@ def test_package_check_requires_the_manifest(tmp_path: pathlib.Path) -> None:
 
 @pytest.mark.skipif(_no_package_check, reason=_needs)
 @pytest.mark.parametrize(
-    "manifest,field",
+    "manifest,error",
     [
         (
             {"publishConfig": {"registry": "https://registry.example.com/"}},
-            "publishConfig",
+            'Package manifest sets "publishConfig", which the viewer package does '
+            "not use",
         ),
-        ({"publishConfig": {"access": "public"}}, "publishConfig"),
-        ({"tag": "next"}, "tag"),
+        (
+            {"tag": "next"},
+            'Package manifest sets "tag", which the viewer package does not use',
+        ),
+        (
+            {"workspaces": ["../*"]},
+            'Package manifest sets "workspaces", which the viewer package does not use',
+        ),
+        (
+            {"main": "/etc/index.js"},
+            'Package manifest main "/etc/index.js" is not a relative path inside the '
+            "package",
+        ),
+        (
+            {"types": "../index.d.ts"},
+            'Package manifest types "../index.d.ts" is not a relative path inside the '
+            "package",
+        ),
+        (
+            {"files": ["lib", "lib/../../x"]},
+            'Package manifest files "lib/../../x" is not a relative path inside the '
+            "package",
+        ),
     ],
 )
-def test_package_check_refuses_manifest_publish_settings(
-    tmp_path: pathlib.Path, manifest: dict[str, Any], field: str
+def test_package_check_accepts_only_the_manifest_the_viewer_uses(
+    tmp_path: pathlib.Path, manifest: dict[str, Any], error: str
 ) -> None:
-    # The publish step chooses the registry and the dist-tag.
+    # The publish step chooses the registry and the dist-tag, and npm's repack
+    # must not read outside the package directory.
     check = run_package_check(tmp_path, "0.3.285", "0.3.285", manifest=manifest)
     assert check.returncode != 0
-    assert f"::error::Package manifest sets {field}" in check.stdout
+    assert f"::error::{error}" in check.stdout
     assert check.outputs == {}
+
+
+_VIEWER_MANIFEST = TS_MONO / "apps" / "inspect" / "package.json"
+
+
+@pytest.mark.skipif(_no_package_check, reason=_needs)
+@pytest.mark.skipif(
+    not _VIEWER_MANIFEST.exists(), reason="ts-mono submodule not initialized"
+)
+def test_package_check_accepts_the_viewer_manifest(tmp_path: pathlib.Path) -> None:
+    # A new key in the viewer's manifest must be added to the check's list.
+    manifest = {**json.loads(_VIEWER_MANIFEST.read_text()), "version": "0.3.285"}
+    check = run_package_check(
+        tmp_path,
+        "0.3.285",
+        "0.3.285",
+        manifest=manifest,
+        members=("package/README.md", "package/lib/index.js"),
+    )
+    assert check.returncode == 0, check.stdout
 
 
 @pytest.mark.skipif(_no_package_check, reason=_needs)
@@ -448,11 +500,11 @@ def test_publish_uploads_only_what_the_check_extracted(tmp_path: pathlib.Path) -
     end = b"\0" * (2 * tarfile.BLOCKSIZE)
     archive = (
         tar_member("package/package.json", json.dumps(manifest).encode())
-        + tar_member("package/index.js", b"export {};\n")
-        + tar_directory("package/bin/")
-        + tar_member("package/bin/cli.js", b"#!/usr/bin/env node\n", mode=0o755)
+        + tar_member("package/README.md", b"# Viewer\n")
+        + tar_directory("package/lib/")
+        + tar_member("package/lib/cli.js", b"#!/usr/bin/env node\n", mode=0o755)
         + end
-        + tar_member("package/hidden.js")
+        + tar_member("package/lib/hidden.js")
         + end
     )
     check = run_package_check(tmp_path, "0.3.285", "0.3.285", archive=archive)
@@ -464,8 +516,8 @@ def test_publish_uploads_only_what_the_check_extracted(tmp_path: pathlib.Path) -
         if path.is_file()
     }
     assert sorted(checked) == [
-        "package/bin/cli.js",
-        "package/index.js",
+        "package/README.md",
+        "package/lib/cli.js",
         "package/package.json",
     ]
     out = tmp_path / "out"
@@ -488,7 +540,7 @@ def test_publish_uploads_only_what_the_check_extracted(tmp_path: pathlib.Path) -
             repacked[member.name] = data.read()
             modes[member.name] = member.mode
     assert repacked == checked
-    assert modes["package/bin/cli.js"] & 0o111
+    assert modes["package/lib/cli.js"] & 0o111
 
 
 @pytest.mark.skipif(_no_package_check, reason=_needs)

@@ -163,17 +163,22 @@ The npm publish job extracts the tarball with npm's own tar module into a new
 directory, checks what was extracted, and publishes that directory, so npm
 packs and uploads only the checked files. The extraction refuses any member
 that is not a regular file or a directory (including one npm's tar module
-skips), is not under `package/`, or has a control character in its name,
-which npm's repack may not write back unchanged. It also refuses `package`
-itself as anything but a directory, Git repository metadata (a `.git`
-component), and a lockfile, shrinkwrap or `node_modules`, which npm's repack
-reads and which can name files outside the package. Any archive npm's tar
-module cannot extract cleanly is refused. The check guards what the registry
+skips), is not under `package/`, or makes `package` anything but a directory,
+and any archive npm's tar module cannot extract cleanly.
+
+The check then accepts only what the viewer package uses, reading the
+extracted files on disk rather than the archive's spelling. Every path
+component must match `[A-Za-z0-9._@+-]+`, and the package's top level may hold
+only `package.json`, `README.md` and `lib`. This keeps out names npm's repack
+may not write back unchanged, Git metadata, lockfiles and `node_modules`,
+which npm reads when it repacks. The manifest may use only the top-level keys
+of the viewer's own manifest, and its `main`, `types` and `files` paths must
+stay inside the package. A release that adds a key or a file name widens these
+lists in a reviewed PR. The check also refuses a missing manifest or a wrong
+name or version. Refusing `publishConfig` and `tag` keeps the registry and the
+dist-tag out of the package's hands. The check guards what the registry
 receives (the files and the manifest), not how an installer's filesystem
-resolves their names. The check then refuses an
-extracted `package/package.json` that is missing, has the wrong name or
-version, or sets `publishConfig` or a top-level `tag`, which keeps the
-registry and the dist-tag out of the package's hands. The publish step passes
+resolves their names. The publish step passes
 `--registry` itself, and `--tag beta` for a prerelease. A normal release takes
 npm's default `latest` tag, so npm still refuses to give `latest` to a
 prerelease version, or to a version below the highest stable, non-deprecated

@@ -163,6 +163,8 @@ jobs:
       # being run (or, for a prerelease, a beta version). The tarball is
       # extracted with npm's own tar module, and the publish step publishes
       # the extracted package directory, so npm uploads only what was checked.
+      # The check accepts only the manifest keys and file names the viewer
+      # package uses; a release that needs another widens the lists here.
       - name: Check the package
         id: package
         env:
@@ -186,6 +188,12 @@ jobs:
             console.log(message);
             process.exit(1);
           };
+          const MANIFEST_KEYS = [
+            "name", "version", "description", "license", "type", "main", "module",
+            "types", "files", "repository", "scripts", "exports", "dependencies",
+            "devDependencies", "peerDependencies",
+          ];
+          const TOP_LEVEL = ["package.json", "README.md", "lib"];
           const cannotExtract = (error) =>
             refuse(`Cannot extract the package tarball: ${error.message}`);
           const notFile = (entry) =>
@@ -204,39 +212,66 @@ jobs:
               if (parts.filter(Boolean).length === 1 && entry.type !== "Directory") {
                 refuse(`Package member ${member} is a ${entry.type}, not a directory`);
               }
-              // npm's repack writes some names that its tar reader reads back
-              // differently, such as a long name with a newline.
-              if (/[\x00-\x1f\x7f]/.test(path)) {
-                refuse(`Package member ${member} has a control character in its name`);
-              }
-              // npm reads Git metadata in the package directory when it publishes.
-              if (parts.some((part) => part.toLowerCase() === ".git")) {
-                refuse(`Package member ${member} is Git repository metadata`);
-              }
-              // npm's repack reads lockfiles and installed dependencies, which
-              // can name files outside the package directory.
-              if (
-                parts.includes("node_modules") ||
-                ["package/package-lock.json", "package/npm-shrinkwrap.json"].includes(path)
-              ) {
-                refuse(`Package member ${member} is a lockfile or installed dependency`);
-              }
               if (entry.type !== "File" && entry.type !== "Directory") notFile(entry);
               return true;
             },
           });
           unpack.on("ignoredEntry", notFile);
           unpack.on("error", cannotExtract);
+          // Checks what is on disk, which is what npm repacks.
+          unpack.on("close", () => {
+            const walk = (dir) => {
+              for (const name of fs.readdirSync(`${cwd}/${dir}`)) {
+                const path = `${dir}/${name}`;
+                if (!/^[A-Za-z0-9._@+-]+$/.test(name)) {
+                  refuse(`Package path ${JSON.stringify(path)} has a character outside A-Z a-z 0-9 . _ @ + -`);
+                }
+                if (dir === "package" && !TOP_LEVEL.includes(name)) {
+                  refuse(`Package path ${JSON.stringify(path)} is not one of ${TOP_LEVEL.join(", ")}`);
+                }
+                if (fs.lstatSync(`${cwd}/${path}`).isDirectory()) walk(path);
+              }
+            };
+            const manifestPath = `${cwd}/package/package.json`;
+            if (!fs.existsSync(manifestPath)) refuse("Package has no package/package.json");
+            walk("package");
+            let manifest;
+            try {
+              manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+            } catch (error) {
+              refuse(`Package manifest is not valid JSON: ${error.message}`);
+            }
+            if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest)) {
+              refuse("Package manifest is not a JSON object");
+            }
+            for (const key of Object.keys(manifest)) {
+              if (!MANIFEST_KEYS.includes(key)) {
+                refuse(`Package manifest sets ${JSON.stringify(key)}, which the viewer package does not use`);
+              }
+            }
+            // npm reads these paths when it repacks.
+            const paths = [["main", manifest.main], ["types", manifest.types]];
+            if (manifest.files !== undefined) {
+              if (!Array.isArray(manifest.files)) refuse("Package manifest files is not a list");
+              for (const file of manifest.files) paths.push(["files", file]);
+            }
+            for (const [field, value] of paths) {
+              if (
+                value !== undefined &&
+                (typeof value !== "string" ||
+                  /^([\\/]|[A-Za-z]:)/.test(value) ||
+                  value.split(/[\\/]/).includes(".."))
+              ) {
+                refuse(
+                  `Package manifest ${field} ${JSON.stringify(value)} is not a relative path inside the package`,
+                );
+              }
+            }
+          });
           fs.createReadStream(tarball).on("error", cannotExtract).pipe(unpack);
           JS
           ) || fail "$ERROR"
           PACKAGE="$EXTRACTED/package"
-          [ -f "$PACKAGE/package.json" ] || fail "Package has no package/package.json"
-          # The manifest must not choose the registry or the dist-tag.
-          for FIELD in publishConfig tag; do
-            [ "$(jq --arg field "$FIELD" 'has($field)' "$PACKAGE/package.json")" = false ] ||
-              fail "Package manifest sets $FIELD"
-          done
           NAME=$(jq -r .name "$PACKAGE/package.json")
           VERSION=$(jq -r .version "$PACKAGE/package.json")
           [ "$NAME" = "@meridianlabs/log-viewer" ] || fail "Unexpected package name '$NAME'"
