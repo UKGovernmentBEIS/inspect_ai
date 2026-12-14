@@ -13,13 +13,9 @@ No or an unknown token gets ``401``; a token for another store or role
 ``403``. There is no overwrite or delete.
 """
 
-import os
 import re
 import secrets
-import tempfile
 from collections.abc import Sequence
-from io import BufferedWriter
-from pathlib import Path
 from typing import Literal
 
 import anyio.to_thread
@@ -29,7 +25,7 @@ from fastapi.responses import JSONResponse
 from ._backend import Backend
 from ._tokens import Token
 
-DEFAULT_MAX_RECORD_BYTES = 256 * 1024 * 1024
+DEFAULT_MAX_RECORD_BYTES = 64 * 1024 * 1024
 
 _KEY_SEGMENT = re.compile(r"[A-Za-z0-9_.~%-]{1,255}")
 """The output alphabet of ``quote(safe="")``, at most the usual file name limit (255 bytes)."""
@@ -80,24 +76,18 @@ def create_app(
     ) -> Response:
         authorize(request, store, "append")
         check_key(key)
-        fd, name = tempfile.mkstemp(dir=backend.temp_dir)
-        temp_path = Path(name)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                size = 0
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > max_record_bytes:
-                        raise HTTPException(
-                            413, f"Records are at most {max_record_bytes} bytes."
-                        )
-                    await anyio.to_thread.run_sync(f.write, chunk)
-                await anyio.to_thread.run_sync(_flush_and_fsync, f)
-            created = await anyio.to_thread.run_sync(
-                backend.create, store, key, temp_path
-            )
-        finally:
-            temp_path.unlink(missing_ok=True)
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > max_record_bytes:
+                raise HTTPException(
+                    413, f"Records are at most {max_record_bytes} bytes."
+                )
+            chunks.append(chunk)
+        created = await anyio.to_thread.run_sync(
+            backend.create, store, key, b"".join(chunks)
+        )
         if not created:
             raise HTTPException(409, "The key exists.")
         return Response(status_code=201)
@@ -125,8 +115,3 @@ def create_app(
         )
 
     return app
-
-
-def _flush_and_fsync(f: BufferedWriter) -> None:
-    f.flush()
-    os.fsync(f.fileno())

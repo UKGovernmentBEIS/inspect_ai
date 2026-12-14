@@ -1,10 +1,7 @@
 """`inspect log tamper-store serve`: the folder server."""
 
-import shutil
-import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import IO
 
 from inspect_ai._util.error import PrerequisiteError
 
@@ -24,13 +21,8 @@ def serve(
 ) -> None:
     """Serve the stores in ``root`` until stopped.
 
-    Takes an exclusive lock on ``ROOT/lock`` (a second serve on the root
-    exits) before ``prepare_root`` empties ``ROOT/tmp``, so only this
-    process owns the temp files it removes.
-
     Raises:
-       PrerequisiteError: The token file is not valid, or another serve
-          holds the root.
+       PrerequisiteError: The token file is not valid.
     """
     import uvicorn
 
@@ -42,44 +34,19 @@ def serve(
         ) from ex
 
     make_dirs_durable(root, mode=0o700)
-    lock = open(root / "lock", "a")
-    if not _try_lock(lock):
-        lock.close()
-        raise PrerequisiteError(f"Another tamper-store server is serving {root}.")
-
-    try:
-        uvicorn.run(
-            create_app(prepare_root(root, tokens), tokens, max_record_bytes),
-            host=host,
-            port=port,
-            ssl_keyfile=ssl_keyfile,
-            ssl_certfile=ssl_certfile,
-        )
-    finally:
-        lock.close()
+    uvicorn.run(
+        create_app(prepare_root(root, tokens), tokens, max_record_bytes),
+        host=host,
+        port=port,
+        ssl_keyfile=ssl_keyfile,
+        ssl_certfile=ssl_certfile,
+    )
 
 
 def prepare_root(root: Path, tokens: Sequence[Token]) -> FolderBackend:
-    """Empty ``ROOT/tmp`` and create each store's folder, durably. Only the process that serves the root may call it."""
+    """Create ``ROOT/tmp`` and each store's folder, if missing; the store folders durably."""
     backend = FolderBackend(root)
-    shutil.rmtree(backend.temp_dir, ignore_errors=True)
-    backend.temp_dir.mkdir(parents=True)
+    backend.temp_dir.mkdir(parents=True, exist_ok=True)
     for store in {t.store for t in tokens}:
         make_dirs_durable(backend.store_dir(store))
     return backend
-
-
-def _try_lock(f: IO[str]) -> bool:
-    """An exclusive lock on the open file, held until it is closed. False: another process holds it."""
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return False
-    return True

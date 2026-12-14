@@ -26,7 +26,7 @@ from inspect_ai._cli.log import log_command
 from inspect_ai.log._tamper_evident._http import TOKEN_ENV, HttpStore, http_client
 from inspect_ai.log._tamper_evident._server import Token
 from inspect_ai.log._tamper_evident._server._backend import make_dirs_durable
-from inspect_ai.log._tamper_evident._server._serve import _try_lock, prepare_root
+from inspect_ai.log._tamper_evident._server._serve import prepare_root
 from inspect_ai.log._tamper_evident._store import (
     TamperEvidentStoreError,
     put,
@@ -173,21 +173,6 @@ def test_token_store_and_role_checks(tmp_path: Path) -> None:
         assert status("DELETE", "a/records", _auth("a-append")) == 405
         assert status("GET", "a/keys", _auth("a-read")) == 200
         assert status("GET", "a/records", _auth("a-read")) == 404
-
-
-def test_second_serve_on_root_exits(tmp_path: Path) -> None:
-    root = tmp_path / "root"
-    root.mkdir()
-    tokens = tmp_path / "tokens.json"
-    tokens.write_text("[" + ",".join(t.model_dump_json() for t in TOKENS) + "]")
-    with open(root / "lock", "a") as held:
-        assert _try_lock(held)
-        result = CliRunner().invoke(
-            log_command,
-            ["tamper-store", "serve", str(root), "--tokens", str(tokens)],
-        )
-    assert result.exit_code != 0
-    assert "Another tamper-store server is serving" in str(result.exception)
 
 
 @pytest.mark.parametrize(

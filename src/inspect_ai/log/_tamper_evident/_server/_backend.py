@@ -2,6 +2,7 @@
 
 import abc
 import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -23,15 +24,9 @@ class Backend(abc.ABC):
     synchronous and run in worker threads, at the same time.
     """
 
-    temp_dir: Path
-    """A local folder that the app streams each request body into before ``create``."""
-
     @abc.abstractmethod
-    def create(self, store: str, key: str, temp_path: Path) -> bool:
-        """Create the record from the file at ``temp_path``, durably. False: the key exists.
-
-        The app removes ``temp_path`` afterwards.
-        """
+    def create(self, store: str, key: str, body: bytes) -> bool:
+        """Create the record, durably. False: the key exists."""
 
     @abc.abstractmethod
     def read(self, store: str, key: str) -> bytes | None:
@@ -52,6 +47,8 @@ class FolderBackend(Backend):
 
     ``os.link`` creates a record only if its key does not exist, so writes of
     one key at once need no lock. Each key segment is a folder or file name.
+    A temp file outlives its write only if the server is killed during it;
+    such files can be deleted while the server is stopped.
     """
 
     def __init__(self, root: Path) -> None:
@@ -61,19 +58,27 @@ class FolderBackend(Backend):
     def store_dir(self, store: str) -> Path:
         return self.root / "stores" / store
 
-    def create(self, store: str, key: str, temp_path: Path) -> bool:
-        """Link the temp file to the key, then fsync each folder from the key's up to the store's.
+    def create(self, store: str, key: str, body: bytes) -> bool:
+        """Write and fsync a temp file, link it to the key, then fsync each folder from the key's up to the store's.
 
         Every ancestor, not only those this write made: two first writes into
         a new folder at once each need its entry on disk before ``201``.
         """
         store_dir = self.store_dir(store)
         path = store_dir / key
+        fd, name = tempfile.mkstemp(dir=self.temp_dir)
+        temp_path = Path(name)
         try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(body)
+                f.flush()
+                os.fsync(f.fileno())
             path.parent.mkdir(parents=True, exist_ok=True)
             os.link(temp_path, path)
         except FileExistsError:
             return False
+        finally:
+            temp_path.unlink(missing_ok=True)
         folder = path.parent
         while True:
             _fsync_dir(folder)

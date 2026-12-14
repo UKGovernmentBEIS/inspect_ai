@@ -529,19 +529,20 @@ eval with no closing record is inconclusive, also after a retry closes.
     S3; after a retry the error says the record may be the eval's own
     write.
 27. **The folder server: `os.link` for create-once, fsync to the store
-    folder, one process per root.** The body streams to `ROOT/tmp` under
-    the size cap and is fsynced; `os.link` to the key fails if the key
-    exists, so concurrent writes need no lock; then the key's folder and
-    every ancestor up to the store folder are fsynced before `201`. Temp
-    files are outside the record tree, so a key segment that starts with a
-    dot works. `serve` takes an exclusive lock on `ROOT/lock` before it
-    empties `ROOT/tmp`. Key segments must match `[A-Za-z0-9_.~%-]{1,255}` (the
+    folder.** The app collects the body under the size cap (64 MiB by
+    default); the folder backend writes and fsyncs a temp file in
+    `ROOT/tmp`; `os.link` to the key fails if the key exists, so
+    concurrent writes need no lock; then the key's folder and every
+    ancestor up to the store folder are fsynced before `201`, and the temp
+    file is removed. Temp files are outside the record tree, so a key
+    segment that starts with a dot works. There is no root lock and no
+    cleanup at start (Eric): a temp file is left only when the server is
+    killed during a write, and can be deleted while it is stopped. Key segments must match `[A-Za-z0-9_.~%-]{1,255}` (the
     output alphabet of `quote(safe="")`, within the usual file name
     limit) and not be `.` or `..`.
 28. **One `Backend` and `create_app(backend, tokens)` for relays.** Auth,
-    key rules and the size cap are in the app; a backend has `temp_dir`
-    (where the app streams the body), `create(store, key, temp_path)`,
-    `read(store, key)` and `list(store)`. A relay is its own script in an
+    key rules and the size cap are in the app; a backend has
+    `create(store, key, body)`, `read(store, key)` and `list(store)`. A relay is its own script in an
     extension package that calls `create_app` and runs uvicorn.
 
 ## Honest runs with no findings

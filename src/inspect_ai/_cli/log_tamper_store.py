@@ -27,7 +27,7 @@ def tamper_store_command() -> None:
     "--max-record-bytes",
     type=click.IntRange(min=1),
     default=None,
-    help="Largest record a write may send (default 256 MiB).",
+    help="Largest record a write may send (default 64 MiB).",
 )
 @click.option("--ssl-keyfile", type=str, default=None, help="TLS key file, for https.")
 @click.option(
@@ -47,7 +47,8 @@ def serve_command(
     Eval hosts use http(s)://HOST:PORT/<store> as their --tamper-evident-store,
     with an append token in INSPECT_TAMPER_EVIDENT_TOKEN; the checker uses the
     same URL as --store, with a read token. Records are kept in
-    ROOT/stores/<store>/. Only one server may serve a ROOT.
+    ROOT/stores/<store>/. Run one server per ROOT. Temp files that a killed
+    server leaves in ROOT/tmp can be deleted while it is stopped.
     """
     from inspect_ai.log._tamper_evident._server._app import DEFAULT_MAX_RECORD_BYTES
     from inspect_ai.log._tamper_evident._server._serve import serve
