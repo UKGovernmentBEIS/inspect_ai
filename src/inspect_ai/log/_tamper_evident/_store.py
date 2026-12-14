@@ -123,7 +123,12 @@ def store_from_url(url: str) -> TamperEvidentStore:
     Raises:
        ValueError: No provider has the scheme, or the URL is not valid for it.
     """
-    match urlparse(url).scheme:
+    try:
+        scheme = urlparse(url).scheme
+    except ValueError:
+        # never the URL or the parser's message: either may hold a credential
+        raise ValueError("The tamper-evident store URL cannot be parsed.") from None
+    match scheme:
         case "s3":
             from ._s3 import S3Store
 
@@ -133,7 +138,7 @@ def store_from_url(url: str) -> TamperEvidentStore:
 
             return HttpStore(url)
         case scheme:
-            raise ValueError(f"No tamper-evident store for '{scheme}://': {url!r}")
+            raise ValueError(f"No tamper-evident store for '{scheme}://'.")
 
 
 def url_path(url: str) -> str:

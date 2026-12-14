@@ -185,6 +185,11 @@ def test_token_store_and_role_checks(tmp_path: Path) -> None:
             "x",
         ),
         ('{"name": "x", "token": "SECRET-1", "role": "read", "store": "s"', "JSON"),
+        (
+            '{"name": "x", "token": "SECRET-1\\n", "role": "read", "store": "s"}',
+            "token",
+        ),
+        ('{"name": "x", "token": "SECRET 1", "role": "read", "store": "s"}', "token"),
     ],
 )
 def test_bad_token_file_refused_without_token(
@@ -237,9 +242,7 @@ def test_unreadable_folder_fails_listing_and_check(
     hidden = root / "stores" / STORE / "e"
     hidden.chmod(0)
     try:
-        with pytest.raises(
-            TamperEvidentStoreError, match="Cannot list the whole store"
-        ):
+        with pytest.raises(TamperEvidentStoreError, match="listing failed: HTTP 500"):
             HttpStore(url, READ_TOKEN).versions()
         monkeypatch.setenv(TOKEN_ENV, READ_TOKEN)
         result = CliRunner().invoke(
@@ -248,7 +251,7 @@ def test_unreadable_folder_fails_listing_and_check(
     finally:
         hidden.chmod(0o700)
     assert result.exit_code != 0
-    assert "Cannot list the whole store" in str(result.exception)
+    assert "listing failed: HTTP 500" in str(result.exception)
 
 
 def test_get_key_segment_over_255_refused(endpoint: str) -> None:
@@ -384,7 +387,9 @@ def test_no_proxy_on_loopback(endpoint: str, monkeypatch: pytest.MonkeyPatch) ->
         "http://0x7f000001/evals",
         "http://2130706433/evals",
         "http://127.0.0.01/evals",
-        "http://[::FFFF:7f00:1]/evals",
+        "http://[0:0:0:0:0:ffff:7f00:1]/evals",
+        "http://ｌｏｃａｌｈｏｓｔ/evals",
+        "http://lоcalhost/evals",
         "http://host/evals?x=1",
         "http://host/evals#x",
         "ftp://host/evals",
@@ -399,6 +404,23 @@ def test_bad_url_refused(url: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "url",
+    [
+        "http://user:SECRET@[v1.SECRET]/evals",
+        "http://user:SECRET@[::1/evals",
+        "http://user:SECRET@[SECRET]/evals?q=SECRET",
+    ],
+)
+def test_unparseable_url_refused_without_echo(url: str) -> None:
+    """The parser's own message can quote the URL; neither error path shows it."""
+    for build in (HttpStore, store_from_url):
+        with pytest.raises(ValueError) as ex:
+            build(url)
+        rendered = "".join(traceback.format_exception(ex.value))
+        assert "SECRET" not in rendered, rendered
+
+
+@pytest.mark.parametrize(
     "host,loopback",
     [
         ("localhost", True),
@@ -408,6 +430,8 @@ def test_bad_url_refused(url: str) -> None:
         ("127.9.9.9", True),
         ("::1", True),
         ("::ffff:127.0.0.1", True),
+        ("::ffff:7f00:1", True),
+        ("::ffff:10.0.0.1", False),
         ("example.com", False),
         ("localhost.example.com", False),
         ("10.0.0.1", False),
@@ -475,3 +499,56 @@ def test_probe_error_has_no_record_body(
     with pytest.raises(TamperEvidentStoreError, match="read got HTTP 200") as ex:
         HttpStore(STORE_URL, "t").probe_append_only("e/start", b"{}")
     assert "secret" not in str(ex.value)
+
+
+@pytest.mark.parametrize("body", [b"{}", b'{"key": "e/start"}', b"[{}]", b"not json"])
+def test_listing_not_an_array_of_keys_fails(
+    transport: Callable[[Handler], list[str]], body: bytes
+) -> None:
+    """Never zero records: an empty object would let the check pass with nothing listed."""
+    transport(lambda request: httpx.Response(200, content=body))
+    with pytest.raises(TamperEvidentStoreError, match="not a JSON array"):
+        HttpStore(STORE_URL, "t").versions()
+
+
+@pytest.mark.parametrize("token", ["SECRET\n", "SECRET 1", "SECRÉT", "SECRET\r\nX: y"])
+def test_bad_token_refused_without_echo(
+    transport: Callable[[Handler], list[str]], token: str
+) -> None:
+    requests = transport(lambda request: httpx.Response(201))
+    with pytest.raises(TamperEvidentStoreError) as ex:
+        HttpStore(STORE_URL, token).write("e/start", b"{}")
+    assert "SECRET" not in "".join(traceback.format_exception(ex.value))
+    assert requests == []
+
+
+@pytest.mark.parametrize("status", [400, 403, 500, 502])
+def test_error_body_not_in_message(
+    transport: Callable[[Handler], list[str]], status: int
+) -> None:
+    """A server or gateway error body can echo the request, token and nonce included."""
+    transport(
+        lambda request: httpx.Response(
+            status, content=b"Authorization: Bearer SECRET; nonce SECRET"
+        )
+    )
+    with pytest.raises(TamperEvidentStoreError) as ex:
+        HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert f"HTTP {status}" in str(ex.value)
+    assert "SECRET" not in str(ex.value)
+
+
+def test_startup_fsyncs_existing_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a restart, the root and store folders are fsynced again: an earlier start may have stopped before it did."""
+    root = tmp_path / "root"
+    make_dirs_durable(root)
+    prepare_root(root, TOKENS)
+    synced: list[Path] = []
+    monkeypatch.setattr(
+        "inspect_ai.log._tamper_evident._server._backend._fsync_dir", synced.append
+    )
+    make_dirs_durable(root, mode=0o700)
+    prepare_root(root, TOKENS)
+    assert synced == [root, tmp_path, root / "stores" / STORE, root / "stores"]

@@ -190,7 +190,7 @@ The `inspect log tamper-store serve` command serves HTTP stores from a folder. E
     ]
     ```
 
-    A store name has only lowercase letters, digits, `_` and `-`, so two stores never share a folder on a case-insensitive filesystem. Token values never appear in the server's error messages. The tokens are plain text, so only the server's user may read the file. The server reads it once at start: to add or remove a token, edit the file and restart the server (the eval hosts' retries cover a short restart).
+    A store name has only lowercase letters, digits, `_` and `-`, so two stores never share a folder on a case-insensitive filesystem. A token may have only letters, digits and `._~+/=-`; the server and the client refuse any other character, such as a trailing newline. Token values never appear in error messages. The tokens are plain text, so only the server's user may read the file. The server reads it once at start: to add or remove a token, edit the file and restart the server (the eval hosts' retries cover a short restart).
 
 2.  Run the server as a user that the eval hosts cannot act as, with a root folder that only that user can read (mode 700):
 
@@ -228,7 +228,8 @@ Things to know about the HTTP store:
 -   **File names.** Each key segment is a file name. The server refuses a key segment over 255 bytes, the usual file name limit, so a sample id whose URL-encoded form is longer (about 29 CJK characters) fails its write and stops the eval; S3 accepts it. On a case-insensitive filesystem (the default on macOS and Windows), two sample ids that differ only in case map to one file, and the second write fails. On Windows, a sample id that is a reserved device name (such as `con` or `nul`) cannot be stored.
 -   **One filesystem.** `ROOT/tmp` and `ROOT/stores` must be on one filesystem that supports hard links.
 -   **Windows.** Windows cannot fsync a folder, so on Windows a power loss right after a write was confirmed can lose the record. Run the server on Linux or macOS where this matters.
--   **Size.** A record over the maximum size (64 MiB by default, `--max-record-bytes`) is refused and stops the eval. There are no quotas: when the disk is full, writes fail and evals stop.
+-   **Size.** A record over the maximum size (64 MiB by default, `--max-record-bytes`) is refused and stops the eval. The server holds each record in memory while it writes it, so its memory use can reach the maximum size times the number of writes at once. There are no quotas: when the disk is full, writes fail and evals stop.
+-   **Keys that block later keys.** Each key segment is a file or a folder. A holder of an append token can create a record at a key that a later write needs as a folder, for example under `rescores/`, and that later write then fails. This is a denial of service within one store, like creating another eval's keys first, and it stays after the token is removed.
 
 ### Store Layout
 

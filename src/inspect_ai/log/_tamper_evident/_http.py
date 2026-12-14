@@ -16,11 +16,15 @@ from typing import Any, NamedTuple
 from urllib.parse import SplitResult, urlsplit
 
 import httpx
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from ._store import RecordVersion, TamperEvidentStore, TamperEvidentStoreError
 
 TOKEN_ENV = "INSPECT_TAMPER_EVIDENT_TOKEN"
 """The bearer token: an append token on the eval host, a read token for the checker."""
+
+TOKEN_CHARS = re.compile(r"[A-Za-z0-9._~+/=-]+")
+"""The characters of a bearer token (RFC 6750 ``b64token``)."""
 
 STORE_NAME = re.compile(r"[a-z0-9_-]+")
 """A store name: the URL's one path segment, and a folder on the server.
@@ -77,10 +81,21 @@ def _is_loopback(host: str) -> bool:
             raise ValueError("the host is not a canonical IP address") from None
         name = host.removesuffix(".")
         return name == "localhost" or name.endswith(".localhost")
-    if str(ip) != host:
-        raise ValueError("the host is not a canonical IP address")
     mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+    if host not in _canonical(ip, mapped):
+        raise ValueError("the host is not a canonical IP address")
     return (mapped or ip).is_loopback
+
+
+def _canonical(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    mapped: ipaddress.IPv4Address | None,
+) -> set[str]:
+    """The accepted spellings of ``ip``: an IPv4-mapped address in both forms, since ``str()`` differs across Python versions."""
+    if mapped is None:
+        return {ip.compressed}
+    high, low = divmod(int(mapped), 0x10000)
+    return {f"::ffff:{mapped}", f"::ffff:{high:x}:{low:x}"}
 
 
 def _wait_to_retry(attempt: int, deadline: float) -> bool:
@@ -104,6 +119,8 @@ def _url_problem(url: str, parts: SplitResult) -> str | None:
         return "it must not have a query or fragment"
     if not parts.hostname:
         return "it has no host"
+    if not parts.hostname.isascii():
+        return "the host must be ASCII (use the punycode form of a name)"
     try:
         _ = parts.port  # raises for a port that is not a number from 0 to 65535
     except ValueError:
@@ -129,12 +146,15 @@ class HttpStore(TamperEvidentStore):
 
     def __init__(self, url: str, token: str | None = None) -> None:
         super().__init__(url)
-        parts = urlsplit(url)
+        url_format = "Tamper-evident store URL must be http(s)://host[:port]/<store>"
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            # never the parser's message: it may quote the URL's credentials
+            raise ValueError(f"{url_format}: it cannot be parsed.") from None
         problem = _url_problem(url, parts)
         if problem is not None:
-            raise ValueError(
-                f"Tamper-evident store URL must be http(s)://host[:port]/<store>: {problem}."
-            )
+            raise ValueError(f"{url_format}: {problem}.")
         self._base = (
             f"{parts.scheme}://{parts.netloc}/v1/stores/{parts.path.removeprefix('/')}"
         )
@@ -147,6 +167,12 @@ class HttpStore(TamperEvidentStore):
         if not token:
             raise TamperEvidentStoreError(
                 f"The tamper-evident store {self.url} needs a token in {TOKEN_ENV}."
+            )
+        if not TOKEN_CHARS.fullmatch(token):
+            raise TamperEvidentStoreError(
+                f"The tamper-evident store token has characters a bearer token "
+                f"cannot have (allowed: letters, digits and ._~+/=-). Check "
+                f"{TOKEN_ENV} for a trailing newline or space."
             )
         return http_client(self.url, token)
 
@@ -225,10 +251,13 @@ class HttpStore(TamperEvidentStore):
             raise TamperEvidentStoreError(
                 f"Tamper-evident store listing failed: {r.describe()}"
             )
-        return [
-            RecordVersion(entry["key"], None, datetime.fromisoformat(entry["arrival"]))
-            for entry in r.response.json()
-        ]
+        try:
+            listed = _LISTING.validate_json(r.response.content)
+        except ValidationError:
+            raise TamperEvidentStoreError(
+                "Tamper-evident store listing is not a JSON array of keys and arrival times."
+            ) from None
+        return [RecordVersion(entry.key, None, entry.arrival) for entry in listed]
 
     def read(self, key: str, version: str | None) -> bytes:
         """The record's bytes. ``version`` is always None: ``versions()`` lists none."""
@@ -249,6 +278,17 @@ class _Response(NamedTuple):
         return self.response.status_code
 
     def describe(self) -> str:
-        """The status, with the server's message for an error; never a record's body."""
-        detail = self.response.text[:200].strip() if self.status >= 400 else ""
-        return f"HTTP {self.status}" + (f" ({detail})" if detail else "")
+        """The status and its standard reason, never the body.
+
+        A record's body holds the nonce, and a server's or gateway's error
+        body can echo the request, token included.
+        """
+        return f"HTTP {self.status} ({self.response.reason_phrase})"
+
+
+class _ListedKey(BaseModel):
+    key: str
+    arrival: datetime
+
+
+_LISTING = TypeAdapter(list[_ListedKey])

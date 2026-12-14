@@ -810,7 +810,12 @@ HTTP store:
 - A local process that listens on the loopback port before the server
   starts receives the tokens sent to it. `https` on loopback prevents this.
 - One maximum record size; no quotas. A full disk fails writes and stops
-  evals.
+  evals. The app holds each body in memory, so server memory can reach the
+  maximum record size times the number of writes at once.
+- A key segment is a file or a folder: an append-token holder can create a
+  record where a later key (a rescore's, say) needs a folder, and that
+  write fails. Denial of service within one store, like creating another
+  eval's keys first; it stays after the token is removed.
 - A stolen append token can add keys to its store until it is removed from
   the token file and the server restarts. Rotation is manual.
 - Plain `http` across a network sends tokens and nonces in clear text.

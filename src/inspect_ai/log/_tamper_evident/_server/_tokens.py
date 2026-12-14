@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from .._http import STORE_NAME
+from .._http import STORE_NAME, TOKEN_CHARS
 
 
 class Token(BaseModel):
@@ -15,7 +15,8 @@ class Token(BaseModel):
 
     name: str
     """Who holds the token; for the operator only."""
-    token: str = Field(min_length=1)
+    token: str = Field(pattern=f"^{TOKEN_CHARS.pattern}$")
+    """A bearer token: letters, digits and ``._~+/=-`` (no trailing newline)."""
     role: Literal["append", "read"]
     """``append``: create records (the eval host). ``read``: list and read them (the checker)."""
     store: str = Field(pattern=f"^{STORE_NAME.pattern}$")
