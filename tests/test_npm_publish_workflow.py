@@ -207,6 +207,8 @@ def run_package_check(
                     tar.addfile(info, io.BytesIO(b"{}"))
     output = tmp_path / "github_output"
     output.touch()
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
 
     script = next(s for s in job_steps("publish") if s.get("id") == "package")["run"]
     result = subprocess.run(
@@ -217,10 +219,12 @@ def run_package_check(
             "TAG": tag,
             "PRERELEASE": prerelease,
             "GITHUB_OUTPUT": str(output),
+            "TMPDIR": str(scratch),
         },
         capture_output=True,
         text=True,
     )
+    assert not any(scratch.iterdir()), "the check left temporary files behind"
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
     return PackageCheck(result.returncode, result.stdout, outputs)
 
@@ -234,7 +238,11 @@ def test_package_check_hands_npm_an_absolute_tarball_path(
 ) -> None:
     # npm reads a relative `dir/file.tgz` as a GitHub `user/repo` shorthand.
     check = run_package_check(
-        tmp_path, "0.3.285", "0.3.285", members=("package/lib/", "package/lib/a.js")
+        tmp_path,
+        "0.3.285",
+        "0.3.285",
+        manifest={"description": "Inspect log viewer"},
+        members=("package/lib/", "package/lib/a.js"),
     )
     assert check.returncode == 0, check.stdout
     assert pathlib.Path(check.outputs["tarball"]).is_absolute()
@@ -329,6 +337,7 @@ def test_publish_sets_the_registry_and_tags_only_prereleases(
     assert expression in publish["run"]
     rendered = publish["run"].replace(expression, "--tag beta" if prerelease else "")
     assert "${{" not in rendered
+    assert "\n" not in rendered.strip()
     args = shlex.split(rendered)
     assert option_values(args, "--registry") == ["https://registry.npmjs.org/"]
     assert option_values(args, "--tag") == tags

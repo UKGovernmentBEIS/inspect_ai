@@ -175,6 +175,7 @@ jobs:
           # tarball, so package/package.json must be the only manifest in it.
           # A file, not $(...), keeps an empty last member name.
           MEMBERS=$(mktemp)
+          trap 'rm -f "$MEMBERS"' EXIT
           tar -tzf "${TARBALLS[0]}" > "$MEMBERS"
           BAD=$(awk '
             !/^package\// { print "Tarball member outside package/: " $0; exit }
@@ -186,9 +187,8 @@ jobs:
           [ -z "$BAD" ] || fail "$BAD"
           MANIFEST=$(tar -xOzf "${TARBALLS[0]}" package/package.json)
           # Only the workflow chooses the registry and dist-tag.
-          if jq -e 'has("publishConfig") or has("tag")' <<< "$MANIFEST" > /dev/null; then
-            fail "package.json must not set publishConfig or tag"
-          fi
+          SETTINGS=$(jq 'has("publishConfig") or has("tag")' <<< "$MANIFEST")
+          [ "$SETTINGS" = false ] || fail "package.json must not set publishConfig or tag"
           NAME=$(jq -r .name <<< "$MANIFEST")
           VERSION=$(jq -r .version <<< "$MANIFEST")
           [ "$NAME" = "@meridianlabs/log-viewer" ] || fail "Unexpected package name '$NAME'"
