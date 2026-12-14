@@ -64,6 +64,10 @@ from inspect_ai.model._providers._bedrock_family import (
         ("mistralai/Mistral-Large-Instruct-2407", MISTRAL_LARGE_2024),
         ("mistral.mistral-large-3-675b-instruct", MISTRAL_LARGE_3),
         ("mistralai/Mistral-Large-3-675B-Instruct-2512", MISTRAL_LARGE_3),
+        ("mistral/mistral-large-2512", MISTRAL_LARGE_3),
+        # other Mistral Large names get no limit
+        ("mistral-large", UNRECOGNIZED),
+        ("mistralai/Mistral-Large-Instruct-2411", UNRECOGNIZED),
         ("mistral.mistral-7b-instruct-v0:2", MISTRAL_7B),
         ("mistral.mixtral-8x7b-instruct-v0:1", MIXTRAL),
         ("us.meta.llama4-maverick-17b-instruct-v1:0", LLAMA_4),
