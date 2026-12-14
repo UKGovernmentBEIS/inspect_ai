@@ -161,8 +161,10 @@ project's dependencies. The npm publish runs no lifecycle scripts (`--ignore-scr
 The npm publish job extracts the tarball with npm's own tar module into a new
 directory, checks what was extracted, and publishes that directory, so npm
 packs and uploads only the checked files. The extraction refuses any member
-that is not a regular file or a directory, or is not under `package/`, and any
-archive npm's tar module cannot extract cleanly. The check then refuses an
+that is not a regular file or a directory (including one npm's tar module
+skips), is not under `package/`, or is Git repository metadata (a `.git`
+component), and any archive npm's tar module cannot extract cleanly. It also
+refuses two extracted paths that differ only in case. The check then refuses an
 extracted `package/package.json` that is missing, has the wrong name or
 version, or sets `publishConfig` or a top-level `tag`, which keeps the
 registry and the dist-tag out of the package's hands. The publish step passes

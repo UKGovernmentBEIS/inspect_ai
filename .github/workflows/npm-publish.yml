@@ -180,29 +180,56 @@ jobs:
           NPM_DIR=$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")
           ERROR=$(node - "$NPM_DIR" "${TARBALLS[0]}" "$EXTRACTED" <<'JS'
           const [npmDir, tarball, cwd] = process.argv.slice(2);
+          const fs = require("fs");
           const tar = require("module").createRequire(`${npmDir}/package.json`)("tar");
           const refuse = (message) => {
             console.log(message);
             process.exit(1);
           };
-          tar
-            .x({
-              file: tarball,
-              cwd,
-              strict: true,
-              filter: (path, entry) => {
-                const member = JSON.stringify(path);
-                const parts = path.split("/");
-                if (parts[0] !== "package" || parts.includes("..")) {
-                  refuse(`Package member ${member} is not under package/`);
+          const cannotExtract = (error) =>
+            refuse(`Cannot extract the package tarball: ${error.message}`);
+          const notFile = (entry) =>
+            refuse(
+              `Package member ${JSON.stringify(entry.path)} is a ${entry.type}, not a file or directory`,
+            );
+          const unpack = tar.x({
+            cwd,
+            strict: true,
+            filter: (path, entry) => {
+              const member = JSON.stringify(path);
+              const parts = path.split("/");
+              if (parts[0] !== "package" || parts.includes("..")) {
+                refuse(`Package member ${member} is not under package/`);
+              }
+              // npm reads Git metadata in the package directory when it publishes.
+              if (parts.some((part) => part.toLowerCase() === ".git")) {
+                refuse(`Package member ${member} is Git repository metadata`);
+              }
+              if (entry.type !== "File" && entry.type !== "Directory") notFile(entry);
+              return true;
+            },
+          });
+          unpack.on("ignoredEntry", notFile);
+          unpack.on("error", cannotExtract);
+          // Installs on case-insensitive filesystems would merge these paths.
+          unpack.on("close", () => {
+            const seen = new Map();
+            const walk = (dir) => {
+              for (const name of fs.readdirSync(`${cwd}/${dir}`)) {
+                const path = `${dir}/${name}`;
+                const key = path.toLowerCase();
+                if (seen.has(key)) {
+                  refuse(
+                    `Package paths ${JSON.stringify(seen.get(key))} and ${JSON.stringify(path)} differ only in case`,
+                  );
                 }
-                if (entry.type !== "File" && entry.type !== "Directory") {
-                  refuse(`Package member ${member} is a ${entry.type}, not a file or directory`);
-                }
-                return true;
-              },
-            })
-            .catch((error) => refuse(`Cannot extract the package tarball: ${error.message}`));
+                seen.set(key, path);
+                if (fs.statSync(`${cwd}/${path}`).isDirectory()) walk(path);
+              }
+            };
+            if (fs.existsSync(`${cwd}/package`)) walk("package");
+          });
+          fs.createReadStream(tarball).on("error", cannotExtract).pipe(unpack);
           JS
           ) || fail "$ERROR"
           PACKAGE="$EXTRACTED/package"

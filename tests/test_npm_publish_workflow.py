@@ -191,6 +191,14 @@ def run_publish_step(
     return StepRun(result.returncode, result.stdout, outputs)
 
 
+def tar_member(name: str, data: bytes = b"{}") -> bytes:
+    """One ustar regular-file member: header and padded data."""
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    padding = b"\0" * (-len(data) % tarfile.BLOCKSIZE)
+    return info.tobuf(format=tarfile.USTAR_FORMAT) + data + padding
+
+
 def run_package_check(
     tmp_path: pathlib.Path,
     version: str,
@@ -305,6 +313,12 @@ def _symlink(name: str) -> tarfile.TarInfo:
     return info
 
 
+def _sparse(name: str) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.GNUTYPE_SPARSE
+    return info
+
+
 @pytest.mark.skipif(_no_package_check, reason=_needs)
 @pytest.mark.parametrize(
     "member,error",
@@ -317,6 +331,15 @@ def _symlink(name: str) -> tarfile.TarInfo:
             'Package member "package/link.js" is a SymbolicLink, not a file or '
             "directory",
         ),
+        (
+            _sparse("package/index.js"),
+            'Package member "package/index.js" is a SparseFile, not a file or '
+            "directory",
+        ),
+        (
+            "package/.git/HEAD",
+            'Package member "package/.git/HEAD" is Git repository metadata',
+        ),
     ],
 )
 def test_package_check_refuses_members_outside_files_under_package(
@@ -325,6 +348,20 @@ def test_package_check_refuses_members_outside_files_under_package(
     check = run_package_check(tmp_path, "0.3.285", "0.3.285", members=(member,))
     assert check.returncode != 0
     assert f"::error::{error}" in check.stdout
+    assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason=_needs)
+def test_package_check_refuses_paths_that_differ_only_in_case(
+    tmp_path: pathlib.Path,
+) -> None:
+    check = run_package_check(
+        tmp_path, "0.3.285", "0.3.285", members=("package/Package.json",)
+    )
+    assert check.returncode != 0
+    assert "differ only in case" in check.stdout
+    assert '"package/package.json"' in check.stdout
+    assert '"package/Package.json"' in check.stdout
     assert check.outputs == {}
 
 
@@ -385,12 +422,18 @@ def test_package_check_refuses_manifest_publish_settings(
 
 @pytest.mark.skipif(_no_package_check, reason=_needs)
 def test_publish_uploads_only_what_the_check_extracted(tmp_path: pathlib.Path) -> None:
-    # The extraction writes no sparse-file member, so npm does not pack it.
-    sparse = tarfile.TarInfo("package/hidden.js")
-    sparse.type = tarfile.GNUTYPE_SPARSE
-    check = run_package_check(
-        tmp_path, "0.3.285", "0.3.285", members=("package/index.js", sparse)
+    # The extraction stops at the end-of-archive marker, so npm does not pack
+    # the member after it.
+    manifest = {"name": "@meridianlabs/log-viewer", "version": "0.3.285"}
+    end = b"\0" * (2 * tarfile.BLOCKSIZE)
+    archive = (
+        tar_member("package/package.json", json.dumps(manifest).encode())
+        + tar_member("package/index.js")
+        + end
+        + tar_member("package/hidden.js")
+        + end
     )
+    check = run_package_check(tmp_path, "0.3.285", "0.3.285", archive=archive)
     assert check.returncode == 0, check.stdout
     pack = subprocess.run(
         ["npm", "pack", "--dry-run", "--json", "--ignore-scripts"]
