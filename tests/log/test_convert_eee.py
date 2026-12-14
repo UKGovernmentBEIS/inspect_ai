@@ -11,7 +11,9 @@ from click.testing import CliRunner
 
 from inspect_ai import Epochs, Task, eval
 from inspect_ai._cli.log import convert_command
+from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.error import EvalError
+from inspect_ai._util.file import file
 from inspect_ai.dataset import Sample
 from inspect_ai.log import (
     EEEFiles,
@@ -665,6 +667,68 @@ def test_eee_overwrite(tmp_path: pathlib.Path) -> None:
     with pytest.raises(FileExistsError):
         write_eee(log.location, out, OPTIONS)
     assert write_eee(log.location, out, OPTIONS, overwrite=True) == first
+
+
+def lose_existence_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another conversion writes the files after this one checked for them."""
+
+    async def absent(self: AsyncFilesystem, filename: str) -> bool:
+        return False
+
+    monkeypatch.setattr(AsyncFilesystem, "exists", absent)
+
+
+@pytest.mark.parametrize("out", ["local", "s3"])
+def test_eee_concurrent_conversion_conflicts(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    out: str,
+) -> None:
+    log = run_log(tmp_path)
+    if out == "s3":
+        request.getfixturevalue("mock_s3")
+        output_dir = f"s3://test-bucket/eee-{tmp_path.name}"
+    else:
+        output_dir = str(tmp_path / "eee")
+    first = write_eee(log.location, output_dir, OPTIONS)
+    lose_existence_check(monkeypatch)
+    other = OPTIONS.model_copy(update={"organization_name": "Other Org"})
+    with pytest.raises(FileExistsError, match="already exists"):
+        write_eee(log.location, output_dir, other)
+    with file(first.aggregate, "r") as f:
+        assert "Acme Labs" in f.read()
+
+
+@pytest.mark.parametrize(
+    "second", [{"instances": False}, {"organization_name": "Other Org"}]
+)
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_eee_aggregate_only_refuses_beside_a_samples_file(
+    tmp_path: pathlib.Path, second: dict[str, Any], overwrite: bool
+) -> None:
+    log = read_eval_log(run_log(tmp_path).location)
+    out = str(tmp_path / "eee")
+    first = write_eee(log.location, out, OPTIONS)
+    assert first.instances
+    aggregate_before = pathlib.Path(first.aggregate).read_text()
+    if "instances" not in second:
+        # a reconversion that gives no rows
+        for sample in log.samples or []:
+            sample.scores = None
+        write_eval_log(log, log.location)
+    companion = overwrite or "instances" in second
+    with pytest.raises(
+        FileExistsError,
+        match="choose a fresh output" if companion else "already exists",
+    ):
+        write_eee(
+            log.location,
+            out,
+            OPTIONS.model_copy(update=second),
+            overwrite=overwrite,
+        )
+    assert pathlib.Path(first.aggregate).read_text() == aggregate_before
 
 
 def test_eee_convert_refuses_stream_and_attachments(tmp_path: pathlib.Path) -> None:

@@ -31,6 +31,7 @@ from ._common import (
     json_string,
     log_samples,
     output_path,
+    write_output,
 )
 from ._reasoning import readable_reasoning
 from .eee import EEEFiles, EEEOptions
@@ -64,6 +65,8 @@ async def convert_eee(
     row_results = [result for result in results if result.rows]
 
     async with AsyncFilesystem() as fs:
+        if not options.instances:
+            await _check_no_companion(fs, samples_path)
         await check_writable(fs, [aggregate_path, samples_path], overwrite)
 
         detailed: eee.DetailedEvaluationResults | None = None
@@ -86,7 +89,7 @@ async def convert_eee(
                 _warn_missing_fields(missing, row_results, log)
                 if rows > 0:
                     rows_file.seek(0)
-                    await fs.write_file_streaming(samples_path, rows_file)
+                    await write_output(fs, samples_path, rows_file, overwrite)
                     detailed = eee.DetailedEvaluationResults(
                         format=eee.Format.jsonl,
                         file_path=samples_repo_path,
@@ -96,6 +99,7 @@ async def convert_eee(
                         additional_details={"skipped_rows": str(skipped)},
                     )
         if detailed is None and options.instances:
+            await _check_no_companion(fs, samples_path)
             logger.warning(
                 f"No EEE instance rows for log {log}: writing the aggregate only."
             )
@@ -125,12 +129,29 @@ async def convert_eee(
             evaluation_results=[result.result for result in results],
             detailed_evaluation_results=detailed,
         )
-        await fs.write_file(
+        await write_output(
+            fs,
             aggregate_path,
             aggregate.model_dump_json(exclude_none=True, indent=2).encode(),
+            overwrite,
         )
 
     return EEEFiles(aggregate_path, samples_path if detailed else None)
+
+
+async def _check_no_companion(fs: AsyncFilesystem, samples_path: str) -> None:
+    """Refuse an aggregate-only write beside an existing samples file.
+
+    EEE requires an aggregate to declare its samples file, so the pair would
+    be invalid. This holds with overwrite too, since conversion never deletes
+    a file.
+    """
+    if await fs.exists(samples_path):
+        raise FileExistsError(
+            f"Samples file {samples_path} exists, and this conversion writes "
+            "the aggregate only, which EEE would reject beside it. Move the "
+            "samples file, or choose a fresh output directory."
+        )
 
 
 def _check_status(header: EvalLog, log: str) -> None:

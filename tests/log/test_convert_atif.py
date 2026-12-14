@@ -12,6 +12,7 @@ from click.testing import CliRunner
 
 from inspect_ai import Task, eval
 from inspect_ai._cli.log import convert_command
+from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.content import ContentImage, ContentReasoning, ContentText
 from inspect_ai._util.error import EvalError
 from inspect_ai._util.file import filesystem
@@ -803,6 +804,24 @@ def test_atif_overwrite(tmp_path: pathlib.Path) -> None:
     with pytest.raises(FileExistsError):
         write_atif(log, out)
     assert write_atif(log, out, overwrite=True) == first
+
+
+def test_atif_concurrent_conversion_conflicts(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
+    log = write_log(tmp_path / "logs" / "log.eval", [sample(events)])
+    out = str(tmp_path / "out")
+    [path] = write_atif(log, out)
+    pathlib.Path(path).write_text("written by another conversion")
+
+    async def absent(self: AsyncFilesystem, filename: str) -> bool:
+        return False
+
+    monkeypatch.setattr(AsyncFilesystem, "exists", absent)
+    with pytest.raises(FileExistsError, match="already exists"):
+        write_atif(log, out)
+    assert pathlib.Path(path).read_text() == "written by another conversion"
 
 
 def test_atif_agent_name(tmp_path: pathlib.Path) -> None:

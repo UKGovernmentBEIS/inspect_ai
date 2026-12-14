@@ -92,9 +92,14 @@ Rules for the `eee` and `atif` targets:
 - **Failures.** In a directory conversion the first log that fails raises,
   as `convert_eval_logs()` does today. A failed log's output may be
   incomplete or partly written.
-- **Overwrite.** A file that exists raises unless `--overwrite` is given. With
-  `--overwrite`, the converter replaces only the files it writes; it never
-  deletes a file or directory. A failed EEE conversion with `--overwrite` can
+- **Overwrite.** A file that exists raises unless `--overwrite` is given.
+  Without it, each file is created only if absent (exclusive creation for a
+  local file, a conditional write for S3), so of two conversions to one path,
+  one fails; on other remote stores the existence check narrows the race but
+  does not close it. With `--overwrite`, the converter replaces only the files
+  it writes; it never deletes a file or directory. An EEE conversion that
+  writes the aggregate only (`instances=False`, or no rows) raises when a
+  samples file exists at its path, with or without `--overwrite`. A failed EEE conversion with `--overwrite` can
   leave a new samples file beside the old aggregate; the pair can then fail
   EEE's companion checks (row count, ids) until the log is converted again.
 - **Staleness.** An output is a snapshot of the log when it was converted:

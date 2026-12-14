@@ -39,8 +39,8 @@ from inspect_ai.tool._tool_info import ToolInfo
 from . import _atif_types as atif
 from ._common import (
     UnsupportedLogStatus,
-    check_writable,
     log_samples,
+    write_output,
 )
 from ._reasoning import readable_reasoning
 
@@ -74,15 +74,15 @@ async def convert_atif(log: str, log_dir: str, overwrite: bool) -> list[str]:
                 path = f"{log_dir}/{name}"
                 if path in images_written:
                     continue
-                await check_writable(fs, [path], overwrite)
-                await fs.write_file(path, data)
+                await write_output(fs, path, data, overwrite)
                 images_written.add(path)
                 written.append(path)
             path = f"{log_dir}/{uuid}.json"
-            await check_writable(fs, [path], overwrite)
-            await fs.write_file(
+            await write_output(
+                fs,
                 path,
                 trajectory.model_dump_json(exclude_none=True, indent=2).encode(),
+                overwrite,
             )
             written.append(path)
     return written

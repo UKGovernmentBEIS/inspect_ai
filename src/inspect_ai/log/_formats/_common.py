@@ -1,12 +1,17 @@
 """Reading a log and writing files for the `eee` and `atif` conversions."""
 
+import io
 import json
 import math
+import os
+import shutil
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, BinaryIO
 
 from inspect_ai._util.async_zip import AsyncZipReader
-from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.asyncfiles import AsyncFilesystem, is_s3_filename
+from inspect_ai._util.error import WriteConflictError
+from inspect_ai._util.file import filesystem
 from inspect_ai.log._file import (
     read_eval_log_async,
     read_eval_log_sample_async,
@@ -63,11 +68,53 @@ def finite(value: float | None) -> float | None:
 async def check_writable(
     fs: AsyncFilesystem, paths: list[str], overwrite: bool
 ) -> None:
-    """Raise `FileExistsError` for the first of `paths` that exists, unless `overwrite`."""
+    """Raise `FileExistsError` for the first of `paths` that exists, unless `overwrite`.
+
+    Fails a conversion before it writes anything; `write_output()` still
+    refuses a file that another conversion creates after this check.
+    """
     if overwrite:
         return
     for path in paths:
         if await fs.exists(path):
-            raise FileExistsError(
-                f"Output file {path} already exists (convert with overwrite to replace it)"
-            )
+            raise _exists(path)
+
+
+async def write_output(
+    fs: AsyncFilesystem, path: str, data: bytes | BinaryIO, overwrite: bool
+) -> None:
+    """Write `path`, or, unless `overwrite`, create it only if it does not exist.
+
+    Creation is exclusive for a local file and conditional for S3, so of two
+    conversions to one path, one fails. Other filesystems have no such write:
+    there the file is checked for first, which narrows the race but does not
+    close it.
+
+    Raises:
+        FileExistsError: `path` exists and `overwrite` is false.
+    """
+    source = io.BytesIO(data) if isinstance(data, bytes) else data
+    if overwrite:
+        await fs.write_file_streaming(path, source)
+    elif is_s3_filename(path):
+        try:
+            await fs.write_file_conditional(path, source, if_none_match=True)
+        except WriteConflictError as ex:
+            raise _exists(path) from ex
+    elif filesystem(path).is_local():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            with open(path, "xb") as f:
+                shutil.copyfileobj(source, f)
+        except FileExistsError as ex:
+            raise _exists(path) from ex
+    else:
+        if await fs.exists(path):
+            raise _exists(path)
+        await fs.write_file_streaming(path, source)
+
+
+def _exists(path: str) -> FileExistsError:
+    return FileExistsError(
+        f"Output file {path} already exists (convert with overwrite to replace it)"
+    )
