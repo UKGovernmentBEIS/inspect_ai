@@ -198,8 +198,6 @@ def eval(
     log_refusals: bool | None = None,
     log_buffer: int | None = None,
     log_shared: bool | int | None = None,
-    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
-    log_convert_dir: str | None = None,
     log_header_only: bool | None = None,
     run_samples: bool = True,
     score: bool = True,
@@ -211,6 +209,9 @@ def eval(
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
     tamper_evident_store: str | None = None,
+    *,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model.
@@ -348,12 +349,6 @@ def eval(
         log_shared: Sync sample events to log directory so that users on other systems
             can see log updates in realtime (defaults to no syncing). Specify `True`
             to sync every 10 seconds, otherwise an integer to sync every `n` seconds.
-        log_convert: Convert each task's log when the task ends with a `success`
-            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
-            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
-            Other logs, and conversion errors, give a warning.
-        log_convert_dir: Directory to write `log_convert` output to (required
-            with `log_convert`).
         log_header_only: If `True`, the function should return only log headers rather
             than full logs with samples (defaults to `False`).
         run_samples: Run samples. If `False`, a log with `status=="started"` and an
@@ -369,6 +364,12 @@ def eval(
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
         **kwargs: Model generation options.
 
     Returns:
@@ -525,8 +526,6 @@ async def eval_async(
     log_refusals: bool | None = None,
     log_buffer: int | None = None,
     log_shared: bool | int | None = None,
-    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
-    log_convert_dir: str | None = None,
     log_header_only: bool | None = None,
     run_samples: bool = True,
     score: bool = True,
@@ -538,6 +537,9 @@ async def eval_async(
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
     tamper_evident_store: str | None = None,
+    *,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model (async).
@@ -644,12 +646,6 @@ async def eval_async(
             If not specified, an appropriate default for the format and filesystem is
             chosen (10 for most all cases, 100 for JSON logs on remote filesystems).
         log_shared: Indicate that the log directory is shared, which results in additional syncing of realtime log data for Inspect View.
-        log_convert: Convert each task's log when the task ends with a `success`
-            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
-            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
-            Other logs, and conversion errors, give a warning.
-        log_convert_dir: Directory to write `log_convert` output to (required
-            with `log_convert`).
         log_header_only: If `True`, the function should return only log headers rather than full logs with samples (defaults to `False`).
         run_samples: Run samples. If `False`, a log with `status=="started"` and an empty `samples` list is returned.
         score: Score output (defaults to True)
@@ -663,6 +659,12 @@ async def eval_async(
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
         **kwargs: Model generation options.
 
     Returns:
@@ -1414,8 +1416,6 @@ def eval_retry(
     log_refusals: bool | None = None,
     log_buffer: int | None = None,
     log_shared: bool | int | None = None,
-    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
-    log_convert_dir: str | None = None,
     score: bool = True,
     score_display: bool | None = None,
     acp_server: bool | int | str | None = None,
@@ -1436,6 +1436,9 @@ def eval_retry(
     model_args: dict[str, Any] | str = dict(),
     model_roles: ModelRoles | None = None,
     tamper_evident_store: str | None = None,
+    *,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1498,12 +1501,6 @@ def eval_retry(
         log_shared: Sync sample events to log directory so that users on other systems
             can see log updates in realtime (defaults to no syncing). Specify `True`
             to sync every 10 seconds, otherwise an integer to sync every `n` seconds.
-        log_convert: Convert each task's log when the task ends with a `success`
-            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
-            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
-            Other logs, and conversion errors, give a warning.
-        log_convert_dir: Directory to write `log_convert` output to (required
-            with `log_convert`).
         score: Score output (defaults to True)
         score_display: Show scoring metrics in realtime (defaults to True)
         ctl_server: Control-channel server for this eval process.
@@ -1573,6 +1570,12 @@ def eval_retry(
             redacted in the role of the same name. Nothing else about a role
             is changed. Not supported for a role with more than one model.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
 
     Returns:
         List of EvalLog (one for each task)
@@ -1770,8 +1773,6 @@ async def eval_retry_async(
     log_refusals: bool | None = None,
     log_buffer: int | None = None,
     log_shared: bool | int | None = None,
-    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
-    log_convert_dir: str | None = None,
     score: bool = True,
     score_display: bool | None = None,
     acp_server: bool | int | str | None = None,
@@ -1792,6 +1793,9 @@ async def eval_retry_async(
     model_args: dict[str, Any] | str = dict(),
     model_roles: ModelRoles | None = None,
     tamper_evident_store: str | None = None,
+    *,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1844,12 +1848,6 @@ async def eval_retry_async(
            chosen (10 for most all cases, 100 for JSON logs on remote filesystems).
         log_shared: Indicate that the log directory is shared, which results in
             additional syncing of realtime log data for Inspect View.
-        log_convert: Convert each task's log when the task ends with a `success`
-            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
-            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
-            Other logs, and conversion errors, give a warning.
-        log_convert_dir: Directory to write `log_convert` output to (required
-            with `log_convert`).
         score: Score output (defaults to True)
         score_display: Show scoring metrics in realtime (defaults to True)
         ctl_server: Control-channel server for this eval process.
@@ -1902,6 +1900,12 @@ async def eval_retry_async(
             redacted in the role of the same name. Nothing else about a role
             is changed. Not supported for a role with more than one model.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
 
     Returns:
         List of EvalLog (one for each task)

@@ -23,9 +23,11 @@ class UnsupportedLogStatus(ValueError):
     """A log's status is one the target cannot convert; raised before any write."""
 
 
-def resolve_output_dir(output_dir: str) -> str:
-    """Resolve `output_dir` to the absolute path writers use, without a trailing separator."""
-    return resolve_local_path(output_dir).rstrip("/\\")
+def output_path(output_dir: str, path: str) -> str:
+    """`path` under `output_dir`, which keeps its root and scheme (`/`, `memory://`)."""
+    output_dir = resolve_local_path(output_dir)
+    separator = "" if output_dir.endswith(("/", "\\")) else "/"
+    return f"{output_dir}{separator}{path}"
 
 
 class LogSamples(NamedTuple):
@@ -36,12 +38,18 @@ class LogSamples(NamedTuple):
 
 
 @asynccontextmanager
-async def open_log_samples(log: str) -> AsyncIterator[LogSamples]:
+async def open_log_samples(
+    log: str, check_status: Callable[[EvalLog, str], None]
+) -> AsyncIterator[LogSamples]:
     """Open a log for conversion, with its attachments resolved in full.
 
+    `check_status` gets the log's header before any sample is read, so a log
+    the target does not convert is refused even if its samples are invalid.
     An `.eval` log is read one sample at a time, over the samples stored in
     it (not `dataset.sample_ids`). A `.json` log is read whole.
     """
+    header = await read_eval_log_async(log, header_only=True)
+    check_status(header, log)
     if log.endswith(".json"):
         full = await read_eval_log_async(log, resolve_attachments="full")
         stored = full.samples or []
@@ -54,7 +62,6 @@ async def open_log_samples(log: str) -> AsyncIterator[LogSamples]:
         return
 
     recorder = recorder_type_for_location(log)
-    header = await read_eval_log_async(log, header_only=True)
     keys = await recorder.read_log_sample_keys(log)
     async with AsyncFilesystem() as fs:
         reader = AsyncZipReader(fs, log)

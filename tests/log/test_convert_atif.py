@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import pathlib
 from typing import Any, Literal
 
@@ -13,6 +14,7 @@ from inspect_ai import Task, eval
 from inspect_ai._cli.log import convert_command
 from inspect_ai._util.content import ContentImage, ContentReasoning, ContentText
 from inspect_ai._util.error import EvalError
+from inspect_ai._util.file import filesystem
 from inspect_ai.agent import as_tool, handoff, react
 from inspect_ai.dataset import Sample
 from inspect_ai.event import (
@@ -269,6 +271,55 @@ def test_atif_ambiguous_call_id_gives_no_result(tmp_path: pathlib.Path) -> None:
     ]
     trajectory = convert(tmp_path, events)
     assert results(trajectory["steps"][2]) == []
+
+
+def test_atif_result_joins_its_proposing_message(tmp_path: pathlib.Path) -> None:
+    first = assistant("", [("c1", "f")]).model_copy(update={"id": "first"})
+    second = assistant("", [("c1", "f")]).model_copy(update={"id": "second"})
+    events: list[Event] = [
+        model_event([SYSTEM, USER], first),
+        model_event([SYSTEM, USER, first], second),
+        tool_event("c1", "first-result", call_message_id="first"),
+        tool_event("c1", "second-result", call_message_id="second"),
+    ]
+    steps = convert(tmp_path, events)["steps"]
+    assert [[r["content"] for r in results(step)] for step in steps[2:]] == [
+        ["first-result"],
+        ["second-result"],
+    ]
+
+
+def test_atif_bridged_result_follows_its_proposal(tmp_path: pathlib.Path) -> None:
+    first = assistant("", [("c1", "f")])
+    second = assistant("", [("c1", "f")])
+    old = ChatMessageTool(content="first-result", tool_call_id="c1")
+    new = ChatMessageTool(content="second-result", tool_call_id="c1")
+    events: list[Event] = [
+        model_event([SYSTEM, USER], first),
+        model_event([SYSTEM, USER, first, old], second),
+        model_event([SYSTEM, USER, first, old, second, new], assistant("done")),
+    ]
+    steps = convert(tmp_path, events)["steps"]
+    assert [[r["content"] for r in results(step)] for step in steps[2:4]] == [
+        ["first-result"],
+        ["second-result"],
+    ]
+
+
+def test_atif_failed_call_keeps_input_steps(tmp_path: pathlib.Path) -> None:
+    event = model_event([SYSTEM, USER], assistant("ignored"))
+    event.output = ModelOutput(model="mockllm/model")
+    trajectory = convert(tmp_path, [event])
+    assert [step["source"] for step in trajectory["steps"]] == ["system", "user"]
+
+
+def test_atif_writes_under_a_url_root(tmp_path: pathlib.Path) -> None:
+    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
+    log = write_log(tmp_path / "logs" / "log.eval", [sample(events)])
+    for output_dir in ["memory://", "memory://pr-review/out/"]:
+        [written] = write_atif(pathlib.Path(log).as_uri(), output_dir)
+        assert written == f"{output_dir}log/sampleuuid.json"
+        assert filesystem(written).exists(written)
 
 
 def test_atif_result_joins_latest_proposing_step(tmp_path: pathlib.Path) -> None:
@@ -589,7 +640,7 @@ def test_atif_images(tmp_path: pathlib.Path) -> None:
         content=[
             ContentText(text="look"),
             ContentImage(image=f"data:image/png;base64,{PNG}"),
-            ContentImage(image="https://example.com/cat.JPG?x=1"),
+            ContentImage(image="https://example.com/cat.JPG#frame"),
             ContentImage(image="/local/path.png"),
             ContentImage(image="data:image/bmp;base64,AAAA"),
         ]
@@ -613,7 +664,7 @@ def test_atif_images(tmp_path: pathlib.Path) -> None:
             "type": "image",
             "source": {
                 "media_type": "image/jpeg",
-                "path": "https://example.com/cat.JPG?x=1",
+                "path": "https://example.com/cat.JPG#frame",
             },
         },
     ]
@@ -635,6 +686,7 @@ def test_atif_sample_with_no_step(
         (None, "no uuid"),
         ("has/slash", "cannot be used"),
         ("2026-01-01T00-00-00_task_x", "cannot be used"),
+        ("valid\n", "cannot be used"),
     ],
 )
 def test_atif_unusable_uuid_raises(
@@ -661,6 +713,22 @@ def test_atif_refuses_started_log(tmp_path: pathlib.Path) -> None:
         write_atif(log, str(tmp_path / "out"))
 
 
+def test_atif_directory_skips_unsupported_log_with_bad_samples(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
+    started = tmp_path / "logs" / "2026-01-01T00-00-00_task_started.json"
+    write_log(started, [sample(events)], status="started")
+    data = json.loads(started.read_text())
+    data["samples"] = [{"id": 1}]
+    started.write_text(json.dumps(data))
+    write_log(tmp_path / "logs" / "good.eval", [sample(events)])
+    with caplog.at_level(logging.WARNING):
+        convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
+    assert str(started) in caplog.text
+    assert (tmp_path / "out" / "good" / "sampleuuid.json").exists()
+
+
 def test_atif_directory_conversion(
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -677,19 +745,21 @@ def test_atif_directory_conversion(
     ) == ["a/sampleuuid.json", "b/sampleuuid.json"]
 
 
-def test_atif_directory_conversion_skips_shards(
-    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_atif_directory_conversion_hides_merged_shards(tmp_path: pathlib.Path) -> None:
     events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
-    shard = write_log(tmp_path / "logs" / "a.shards" / "0" / "s.eval", [sample(events)])
+    covered = write_log(
+        tmp_path / "logs" / "a.shards" / "0" / "covered.eval", [sample(events)]
+    )
+    os.utime(covered, (0, 0))
     write_log(tmp_path / "logs" / "a.eval", [sample(events)])
-    with caplog.at_level(logging.WARNING):
-        convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
-    assert "Skipping shard log" in caplog.text and shard in caplog.text
-    assert [
+    write_log(
+        tmp_path / "logs" / "b.shards" / "0" / "standalone.eval", [sample(events)]
+    )
+    convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
+    assert sorted(
         p.relative_to(tmp_path / "out").as_posix()
         for p in (tmp_path / "out").rglob("*.json")
-    ] == ["a/sampleuuid.json"]
+    ) == ["a/sampleuuid.json", "standalone/sampleuuid.json"]
 
 
 def test_atif_overwrite(tmp_path: pathlib.Path) -> None:

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from importlib.metadata import version as package_version
 from logging import getLogger
 from typing import Any, Literal, NamedTuple
+from urllib.parse import urlparse
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import PKG_NAME
@@ -26,6 +27,7 @@ from inspect_ai.log._file import is_log_file
 from inspect_ai.log._log import EvalLog, EvalSample
 from inspect_ai.model._chat_message import (
     ChatMessage,
+    ChatMessageAssistant,
     ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
@@ -46,7 +48,7 @@ logger = getLogger(__name__)
 
 ATIF_SCHEMA_VERSION: Literal["ATIF-v1.8"] = "ATIF-v1.8"
 
-_SAFE_UUID = re.compile(r"^[A-Za-z0-9_-]+$")
+_SAFE_UUID = re.compile(r"[A-Za-z0-9_-]+")
 
 _ATIF_STATUSES = ("success", "error", "cancelled")
 
@@ -54,9 +56,8 @@ _ATIF_STATUSES = ("success", "error", "cancelled")
 async def convert_atif(log: str, log_dir: str, overwrite: bool) -> list[str]:
     """Write a log's ATIF files into `log_dir` (see `write_atif()`)."""
     written: list[str] = []
-    async with open_log_samples(log) as log_samples:
+    async with open_log_samples(log, _check_status) as log_samples:
         header = log_samples.header
-        _check_status(header, log)
         async with AsyncFilesystem() as fs:
             images_written: set[str] = set()
             async for sample in log_samples.samples():
@@ -102,7 +103,7 @@ def _check_uuid(uuid: str | None, id: int | str, epoch: int, log: str) -> str:
             f"Sample {id} (epoch {epoch}) of log {log} has no uuid (logs "
             "written before Inspect 0.3.70), which ATIF file names need."
         )
-    if not _SAFE_UUID.match(uuid) or is_log_file(f"{uuid}.json", [".json"]):
+    if not _SAFE_UUID.fullmatch(uuid) or is_log_file(f"{uuid}.json", [".json"]):
         raise ValueError(
             f"Sample {id} (epoch {epoch}) of log {log} has uuid '{uuid}', "
             "which cannot be used as an ATIF file name."
@@ -178,6 +179,8 @@ class _Draft:
     fields: dict[str, Any]
     calls: list[_CallIds] = field(default_factory=list)
     """The ids of each tool call."""
+    message_id: str | None = None
+    """The id of the assistant message that proposed the calls."""
     results: list[atif.ObservationResult] = field(default_factory=list)
 
 
@@ -250,7 +253,7 @@ class _SpanBuilder:
                     )
                 continue
             event = item.event
-            if isinstance(event, ModelEvent) and _is_turn(event):
+            if isinstance(event, ModelEvent) and _is_agent_call(event):
                 self._turn(event, drafts, seen, pending)
             elif isinstance(event, ToolEvent):
                 subagent_ref = (
@@ -261,7 +264,14 @@ class _SpanBuilder:
                 content = (
                     event.error.message if event.error is not None else event.result
                 )
-                self._join(drafts, pending, event.id, content, subagent_ref)
+                self._join(
+                    drafts,
+                    pending,
+                    event.id,
+                    content,
+                    subagent_ref,
+                    event.call_message_id,
+                )
             elif isinstance(event, CompactionEvent) and not compaction_failed(event):
                 later = next(
                     (
@@ -284,16 +294,10 @@ class _SpanBuilder:
         seen: set[str],
         pending: dict[str, _Draft],
     ) -> None:
-        for message in event.input:
-            if isinstance(message, ChatMessageTool) and message.tool_call_id in pending:
-                draft = pending.pop(message.tool_call_id)
-                draft.results.append(
-                    atif.ObservationResult(
-                        source_call_id=message.tool_call_id,
-                        content=_content(message.content, self.images),
-                    )
-                )
+        self._join_bridged(event.input, pending)
         drafts.extend(_input_steps(event.input, seen, self.images))
+        if not event.output.choices:
+            return
 
         message = event.output.message
         agent_ids = event.agent_tool_call_ids or []
@@ -323,9 +327,43 @@ class _SpanBuilder:
                 "metrics": _metrics(event),
             },
             calls=calls,
+            message_id=message.id,
         )
         drafts.append(draft)
         pending.update({ids.agent: draft for ids in calls})
+
+    def _join_bridged(
+        self, messages: list[ChatMessage], pending: dict[str, _Draft]
+    ) -> None:
+        """Add the results of calls with no `ToolEvent` from a later call's input.
+
+        A call's result is the tool message with its id after the message that
+        proposed it (anywhere in the input when that message is not in it). More
+        than one such tool message is ambiguous and gives no result.
+        """
+        proposed = {
+            message.id: index
+            for index, message in enumerate(messages)
+            if isinstance(message, ChatMessageAssistant) and message.id
+        }
+        for call_id, draft in list(pending.items()):
+            start = proposed.get(draft.message_id or "", -1) + 1
+            replies = [
+                message
+                for message in messages[start:]
+                if isinstance(message, ChatMessageTool)
+                and message.tool_call_id == call_id
+            ]
+            if not replies:
+                continue
+            del pending[call_id]
+            if len(replies) == 1:
+                draft.results.append(
+                    atif.ObservationResult(
+                        source_call_id=call_id,
+                        content=_content(replies[0].content, self.images),
+                    )
+                )
 
     def _join(
         self,
@@ -334,24 +372,32 @@ class _SpanBuilder:
         call_id: str,
         content: ToolResult | None,
         ref: list[atif.SubagentTrajectoryRef] | None,
+        message_id: str | None = None,
     ) -> None:
-        """Add a tool call's result to the latest step that proposed the call.
+        """Add a tool call's result to the step that proposed the call.
 
-        A result joins its call by the call id, on the latest step whose calls
-        have that id (as the model gave it or as the agent received it). A step
-        where more than one call has the id is ambiguous and gives no result.
+        A result joins its call by the call id (as the model gave it or as the
+        agent received it), on the step whose message is `message_id` when one
+        is, else on the latest step whose calls have that id. A step where more
+        than one call has the id is ambiguous and gives no result.
         """
+        proposing = [d for d in drafts if any(call_id in ids for ids in d.calls)]
+        if not proposing:
+            return
         draft = next(
-            (d for d in reversed(drafts) if any(call_id in call for call in d.calls)),
-            None,
+            (
+                d
+                for d in reversed(proposing)
+                if message_id and d.message_id == message_id
+            ),
+            proposing[-1],
         )
-        if draft is None:
-            return
         matches = [ids.agent for ids in draft.calls if call_id in ids]
+        for agent_id in matches:
+            if pending.get(agent_id) is draft:
+                del pending[agent_id]
         if len(matches) != 1:
-            pending.pop(call_id, None)
             return
-        pending.pop(matches[0], None)
         draft.results.append(
             atif.ObservationResult(
                 source_call_id=matches[0],
@@ -410,16 +456,23 @@ def _flatten(
     return items
 
 
-def _is_turn(event: Any) -> bool:
-    """A model call that gives an agent step.
+def _is_agent_call(event: ModelEvent) -> bool:
+    """A model call of the agent's own, which gives its new input steps.
 
-    A bridged call its agent marked as utility gives none, unless it issued
-    tool calls (as the viewer shows it).
+    A bridged call its agent marked as utility is not, unless it issued tool
+    calls (as the viewer shows it).
     """
+    return not event.utility or (
+        bool(event.output.choices) and bool(event.output.message.tool_calls)
+    )
+
+
+def _is_turn(event: Any) -> bool:
+    """A model call that gives an agent step."""
     return (
         isinstance(event, ModelEvent)
+        and _is_agent_call(event)
         and bool(event.output.choices)
-        and not (event.utility and not event.output.message.tool_calls)
     )
 
 
@@ -549,7 +602,7 @@ def _image_source(image: str, images: dict[str, bytes]) -> atif.ImageSource | No
         images[path] = data
         return atif.ImageSource(media_type=media_type, path=path)
     if image.startswith(("http://", "https://")):
-        extension = posixpath.splitext(image.split("?", 1)[0])[1].lstrip(".").lower()
+        extension = posixpath.splitext(urlparse(image).path)[1].lstrip(".").lower()
         if extension in _URL_EXTENSIONS:
             return atif.ImageSource(media_type=_URL_EXTENSIONS[extension], path=image)
     return None

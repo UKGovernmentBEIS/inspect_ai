@@ -28,7 +28,7 @@ from ._common import (
     finite,
     json_string,
     open_log_samples,
-    resolve_output_dir,
+    output_path,
     write_file,
     write_file_streaming,
 )
@@ -47,10 +47,8 @@ async def convert_eee(
     overwrite: bool,
 ) -> EEEFiles:
     """Write a log's EEE files (see `write_eee()`)."""
-    output_dir = resolve_output_dir(output_dir)
-    async with open_log_samples(log) as log_samples:
+    async with open_log_samples(log, _check_status) as log_samples:
         header = log_samples.header
-        _check_status(header, log)
         model = model_identity(header.eval.model, options.model_developer)
         task = registry_unqualified_name(header.eval.task)
         evaluation_id = f"{task}/{model.id.replace('/', '_')}/{header.eval.eval_id}"
@@ -58,11 +56,11 @@ async def convert_eee(
         repo_dir = "/".join(
             ["data", _flatten(task, "task name"), *datastore_model_dir(model)]
         )
-        aggregate_path = f"{output_dir}/{repo_dir}/{file_uuid}.json"
+        aggregate_path = output_path(output_dir, f"{repo_dir}/{file_uuid}.json")
         samples_repo_path = f"{repo_dir}/{file_uuid}_samples.jsonl"
-        samples_path = f"{output_dir}/{samples_repo_path}"
+        samples_path = output_path(output_dir, samples_repo_path)
 
-        results = evaluation_results(header, task, options)
+        results = evaluation_results(header, task)
         row_results = _row_results(results)
 
         async with AsyncFilesystem() as fs:
@@ -258,7 +256,7 @@ class Result(NamedTuple):
         return self.result.evaluation_result_id
 
 
-def evaluation_results(header: EvalLog, task: str, options: EEEOptions) -> list[Result]:
+def evaluation_results(header: EvalLog, task: str) -> list[Result]:
     """One EEE result per metric of each `results.scores` entry."""
     assert header.results is not None
     dataset = header.eval.dataset
@@ -268,6 +266,7 @@ def evaluation_results(header: EvalLog, task: str, options: EEEOptions) -> list[
         additional_details={"location": dataset.location} if dataset.location else None,
     )
     results: list[Result] = []
+    result_ids: set[str] = set()
     for entry in header.results.scores:
         metrics = {
             key: metric for key, metric in entry.metrics.items() if metric.group is None
@@ -291,8 +290,9 @@ def evaluation_results(header: EvalLog, task: str, options: EEEOptions) -> list[
                 + ([entry.reducer] if entry.reducer else [])
                 + [key]
             )
-            if any(r.id == result_id for r in results):
+            if result_id in result_ids:
                 raise ValueError(f"Duplicate EEE evaluation_result_id '{result_id}'.")
+            result_ids.add(result_id)
             value = finite(metric.value)
             if value is None:
                 logger.warning(
@@ -308,8 +308,7 @@ def evaluation_results(header: EvalLog, task: str, options: EEEOptions) -> list[
                         source_data=source_data,
                         metric_config=eee.MetricConfig(
                             metric_name=metric.name,
-                            lower_is_better=result_id in options.lower_is_better
-                            or metric.name in _LOWER_IS_BETTER,
+                            lower_is_better=metric.name in _LOWER_IS_BETTER,
                         ),
                         score_details=eee.ScoreDetails(
                             score=value,

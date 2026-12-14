@@ -1,5 +1,6 @@
 """Converting each task's log when the task ends (`log_convert` on `eval()`)."""
 
+import inspect
 import logging
 import pathlib
 from typing import Any, cast
@@ -8,7 +9,15 @@ import anyio
 import pytest
 from click.testing import CliRunner
 
-from inspect_ai import Task, eval, eval_async, eval_retry, eval_set, task
+from inspect_ai import (
+    Task,
+    eval,
+    eval_async,
+    eval_retry,
+    eval_retry_async,
+    eval_set,
+    task,
+)
 from inspect_ai._cli.eval import eval_command, eval_retry_command, eval_set_command
 from inspect_ai._eval import log_convert as log_convert_module
 from inspect_ai._eval.log_convert import LogConvert, convert_task_log
@@ -442,3 +451,34 @@ def test_cli(tmp_path: pathlib.Path) -> None:
     )
     assert result.exit_code == 0, f"{result.output}\n{result.exception}"
     assert len(list(out.iterdir())) == 1
+
+
+@pytest.mark.parametrize(
+    "function", [eval, eval_async, eval_set, eval_retry, eval_retry_async]
+)
+def test_log_convert_options_are_keyword_only(function: Any) -> None:
+    parameters = inspect.signature(function).parameters
+    assert [parameters[name].kind for name in ("log_convert", "log_convert_dir")] == [
+        inspect.Parameter.KEYWORD_ONLY
+    ] * 2
+
+
+def test_eee_without_developer_warns_and_keeps_other_targets(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    no_developer = EEEOptions(
+        organization_name="Acme Labs", evaluator_relationship="third_party"
+    )
+    out = tmp_path / "out"
+    with caplog.at_level(logging.WARNING):
+        (log,) = eval(
+            convert_task(),
+            model="mockllm/model",
+            log_dir=str(tmp_path / "logs"),
+            display="none",
+            log_convert=[no_developer, "atif"],
+            log_convert_dir=str(out),
+        )
+    assert log.status == "success"
+    assert "model_developer" in caplog.text
+    assert len(list(out.rglob("*.json"))) == 2

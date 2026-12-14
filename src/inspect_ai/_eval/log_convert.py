@@ -2,7 +2,7 @@ from logging import getLogger
 from typing import Literal, NamedTuple, TypeAlias
 
 from inspect_ai._util.log_layout import merged_log_for_shard
-from inspect_ai.log._formats._common import resolve_output_dir
+from inspect_ai.log._file import resolve_local_path
 from inspect_ai.log._formats.atif import write_atif_async
 from inspect_ai.log._formats.eee import EEEOptions, write_eee_async
 from inspect_ai.log._log import EvalLog
@@ -61,7 +61,7 @@ def resolve_log_convert(
         )
         return None
     return LogConvert(
-        targets=list(log_convert), output_dir=resolve_output_dir(log_convert_dir)
+        targets=list(log_convert), output_dir=resolve_local_path(log_convert_dir)
     )
 
 

@@ -397,8 +397,6 @@ def eval_set(
     log_refusals: bool | None = None,
     log_buffer: int | None = None,
     log_shared: bool | int | None = None,
-    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
-    log_convert_dir: str | None = None,
     bundle_dir: str | None = None,
     bundle_overwrite: bool = False,
     log_dir_allow_dirty: bool | None = None,
@@ -407,6 +405,9 @@ def eval_set(
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
     tamper_evident_store: str | None = None,
+    *,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> tuple[bool, list[EvalLog]]:
     r"""Evaluate a set of tasks.
@@ -572,12 +573,6 @@ def eval_set(
         log_shared: Sync sample events to log directory so that users on other systems
             can see log updates in realtime (defaults to no syncing). Specify `True`
             to sync every 10 seconds, otherwise an integer to sync every `n` seconds.
-        log_convert: Convert each task's log when the task ends with a `success`
-            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
-            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
-            Other logs, and conversion errors, give a warning.
-        log_convert_dir: Directory to write `log_convert` output to (required
-            with `log_convert`).
         bundle_dir: If specified, the log viewer and logs generated
             by this eval set will be bundled into this directory.
         bundle_overwrite: Whether to overwrite files in the bundle_dir.
@@ -592,6 +587,12 @@ def eval_set(
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
         **kwargs: Model generation options.
 
     Returns:

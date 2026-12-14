@@ -226,7 +226,6 @@ def convert_command(
     eee_relationship: str | None,
     eee_model_developer: str | None,
     eee_no_instances: bool,
-    eee_lower_is_better: tuple[str, ...],
     stream: int | bool = False,
 ) -> None:
     """Convert between log file formats."""
@@ -236,7 +235,6 @@ def convert_command(
             eee_relationship,
             eee_model_developer,
             eee_no_instances,
-            eee_lower_is_better,
         )
     convert_eval_logs(
         path,
@@ -245,7 +243,6 @@ def convert_command(
             eee_relationship,
             eee_model_developer,
             eee_no_instances,
-            eee_lower_is_better,
         )
         if to == "eee"
         else to,

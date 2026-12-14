@@ -7,7 +7,6 @@ import anyio
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import exists, filesystem
-from inspect_ai._util.log_layout import merged_log_for_shard
 from inspect_ai.log import resolve_sample_attachments
 from inspect_ai.log._condense import condense_sample
 from inspect_ai.log._file import (
@@ -17,9 +16,10 @@ from inspect_ai.log._file import (
     read_eval_log_async,
     resolve_local_path,
     without_excluded_dirs,
+    without_merged_shards,
     write_eval_log,
 )
-from inspect_ai.log._formats._common import UnsupportedLogStatus, resolve_output_dir
+from inspect_ai.log._formats._common import UnsupportedLogStatus
 from inspect_ai.log._formats.atif import write_atif_async
 from inspect_ai.log._formats.eee import EEEOptions, write_eee_async
 from inspect_ai.log._recorders import create_recorder_for_location
@@ -157,16 +157,17 @@ def _convert_to_format(
     fs = filesystem(path)
     if not fs.exists(path):
         raise PrerequisiteError(f"Error: path '{path}' does not exist.")
-    output_dir = resolve_output_dir(output_dir)
 
     is_dir = fs.info(path).type != "file"
     logs = (
         [
             info.name
-            for info in log_files_from_ls(
-                without_excluded_dirs(fs.ls(path, recursive=True), path, fs),
-                None,
-                True,
+            for info in without_merged_shards(
+                log_files_from_ls(
+                    without_excluded_dirs(fs.ls(path, recursive=True), path, fs),
+                    None,
+                    True,
+                )
             )
         ]
         if is_dir
@@ -174,12 +175,6 @@ def _convert_to_format(
     )
 
     async def convert(log: str) -> None:
-        if is_dir and merged_log_for_shard(log) is not None:
-            logger.warning(
-                f"Skipping shard log {log}: a shard log covers only its own "
-                "samples. Convert the merged log."
-            )
-            return
         try:
             if isinstance(to, EEEOptions):
                 await write_eee_async(log, output_dir, to, overwrite)

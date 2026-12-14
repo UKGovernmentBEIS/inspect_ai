@@ -475,12 +475,6 @@ def eee_options(func: Callable[..., Any]) -> Callable[..., Any]:
             default=False,
             help="Every Eval Ever: do not write instance-level rows.",
         ),
-        click.option(
-            "--eee-lower-is-better",
-            type=str,
-            multiple=True,
-            help="Every Eval Ever: evaluation_result_id of a metric for which a lower value is better (may be given more than once).",
-        ),
     ]
     for option in reversed(options):
         func = option(func)
@@ -492,7 +486,6 @@ def eee_options_from_cli(
     eee_relationship: str | None,
     eee_model_developer: str | None,
     eee_no_instances: bool,
-    eee_lower_is_better: tuple[str, ...],
 ) -> EEEOptions:
     """`EEEOptions` from the `--eee-*` options; raise if a required one is missing."""
     if eee_organization is None or eee_relationship is None:
@@ -505,7 +498,6 @@ def eee_options_from_cli(
             "evaluator_relationship": eee_relationship,
             "instances": not eee_no_instances,
             "model_developer": eee_model_developer,
-            "lower_is_better": list(eee_lower_is_better),
         }
     )
 
@@ -544,7 +536,6 @@ def log_convert_options(func: Callable[..., Any]) -> Callable[..., Any]:
         eee_relationship: str | None,
         eee_model_developer: str | None,
         eee_no_instances: bool,
-        eee_lower_is_better: tuple[str, ...],
         **kwargs: Any,
     ) -> Any:
         def target(name: str) -> Literal["atif"] | EEEOptions:
@@ -555,7 +546,6 @@ def log_convert_options(func: Callable[..., Any]) -> Callable[..., Any]:
                 eee_relationship,
                 eee_model_developer,
                 eee_no_instances,
-                eee_lower_is_better,
             )
 
         if "eee" not in log_convert:
@@ -564,7 +554,6 @@ def log_convert_options(func: Callable[..., Any]) -> Callable[..., Any]:
                 eee_relationship,
                 eee_model_developer,
                 eee_no_instances,
-                eee_lower_is_better,
             )
         return func(
             *args,

@@ -440,20 +440,18 @@ def test_eee_entry_without_accuracy_or_mean_gives_uncertainty_results(
     ]
 
 
-def test_eee_duplicate_result_ids_raise(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("first_finite", [True, False])
+def test_eee_duplicate_result_ids_raise(
+    tmp_path: pathlib.Path, first_finite: bool
+) -> None:
     log = read_eval_log(run_log(tmp_path).location)
     assert log.results
-    log.results.scores.append(log.results.scores[0])
+    log.results.scores.append(log.results.scores[0].model_copy(deep=True))
+    if not first_finite:
+        log.results.scores[0].metrics["accuracy"].value = math.nan
     write_eval_log(log, log.location)
     with pytest.raises(ValueError, match="Duplicate"):
         write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
-
-
-def test_eee_lower_is_better(tmp_path: pathlib.Path) -> None:
-    log = run_log(tmp_path)
-    options = OPTIONS.model_copy(update={"lower_is_better": ["letter/accuracy"]})
-    aggregate, _ = read_files(write_eee(log.location, str(tmp_path / "eee"), options))
-    assert aggregate["evaluation_results"][0]["metric_config"]["lower_is_better"]
 
 
 def test_eee_without_instances(
@@ -559,7 +557,7 @@ def _sample(messages: list[Any], score: Score, **kwargs: Any) -> EvalSample:
 def _rows(sample: EvalSample, log: EvalLog) -> list[dict[str, Any]]:
     from inspect_ai.log._formats._eee_mapping import evaluation_results
 
-    results = evaluation_results(log, "task", OPTIONS)
+    results = evaluation_results(log, "task")
     return [
         row.model_dump(mode="json", exclude_none=True)
         for row in instance_rows(sample, results, "e", "m/m", "task")
@@ -686,8 +684,6 @@ def test_eee_cli(tmp_path: pathlib.Path) -> None:
             "--eee-model-developer",
             "Mock",
             "--eee-no-instances",
-            "--eee-lower-is-better",
-            "letter/accuracy",
         ],
     )
     assert result.exit_code == 0, result.output
@@ -695,7 +691,6 @@ def test_eee_cli(tmp_path: pathlib.Path) -> None:
     aggregate = json.loads(aggregate_file.read_text())
     assert aggregate["source_metadata"]["evaluator_relationship"] == "first_party"
     assert "detailed_evaluation_results" not in aggregate
-    assert aggregate["evaluation_results"][0]["metric_config"]["lower_is_better"]
 
 
 def test_eee_includes_scorer(tmp_path: pathlib.Path) -> None:

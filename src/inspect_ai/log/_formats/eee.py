@@ -2,14 +2,9 @@
 
 from typing import Literal, NamedTuple
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from inspect_ai._util._async import run_coroutine
-
-EEEEvaluatorRelationship = Literal[
-    "first_party", "third_party", "collaborative", "other"
-]
-"""Relationship of the organization that ran an evaluation to the model developer."""
 
 
 class EEEOptions(BaseModel):
@@ -18,7 +13,9 @@ class EEEOptions(BaseModel):
     organization_name: str
     """Who ran the evaluation. Required."""
 
-    evaluator_relationship: EEEEvaluatorRelationship
+    evaluator_relationship: Literal[
+        "first_party", "third_party", "collaborative", "other"
+    ]
     """Their relationship to the model developer. Required."""
 
     instances: bool = True
@@ -26,13 +23,6 @@ class EEEOptions(BaseModel):
 
     model_developer: str | None = None
     """Developer of the evaluated model (e.g. "Anthropic"), for a flat model name under a hosting or local provider."""
-
-    lower_is_better: list[str] = Field(default_factory=list)
-    """`evaluation_result_id` values of metrics for which a lower value is better.
-
-    Inspect metrics carry no direction, and EEE requires one: other metrics are
-    recorded as higher-is-better, except built-in ones with a fixed direction.
-    """
 
 
 class EEEFiles(NamedTuple):
