@@ -453,10 +453,11 @@ names it accepts, each a plain value (string, number, boolean or list of
 strings), checked with Pydantic strict validation. An unknown name or a value
 of the wrong type, or a missing required argument, is refused with a
 `PrerequisiteError` naming the task, the solver or scorer and the argument,
-with control characters in those names escaped.
+with control characters and unpaired surrogates in those names escaped and
+Rich markup shown literally, so the CLI prints them as plain text.
 The schemas leave out `model` and `model_role`: a model-graded scorer uses the
 eval's grader role or model. When a spec names a grader `model` (which must be
-a string), the argument is dropped with a warning and the scorer is built with
+a valid Unicode string), the argument is dropped with a warning and the scorer is built with
 `ModelRole("grader", required=True)`, so it fails at scoring when no
 `grader` role is bound rather than grading with the evaluated model (decision:
 Ransom, 2026-12-14). They also leave out every `generate` setting that changes where or with what headers a request is sent;
@@ -469,7 +470,10 @@ text instead of reading a file or URL they name. These scorers carry
 rebuilds a scorer so marked with the same rules when a log is scored again,
 keeping a recorded required `grader` role (exactly
 `{"name": "grader", "required": true}`) and refusing any other `model_role`
-(a log cannot use the marker to loosen them). The file is read only up to 1 MiB, and
+(a log cannot use the marker to loosen them). A spec cannot build
+`multi_scorer()` or `cascade()`, so a Hub scorer that the user's own Python
+nests in one is rescored like any other Python scorer (decision: Ransom,
+2026-12-14). The file is read only up to 1 MiB, and
 YAML aliases are refused (decision: Ransom, 2026-12-11).
 
 ### What the docs say

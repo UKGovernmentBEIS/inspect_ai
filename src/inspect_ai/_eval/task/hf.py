@@ -14,6 +14,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
 )
+from rich.markup import escape as escape_markup
 
 from inspect_ai._eval.task import Task
 from inspect_ai._eval.task.epochs import Epochs
@@ -208,9 +209,19 @@ def _valid_unicode(text: str) -> bool:
         return False
 
 
+def _printable(text: str) -> str:
+    """`text` on one line, with unpaired surrogates shown as escapes."""
+    text = text.encode("utf-8", "backslashreplace").decode("utf-8")
+    return escape_control_characters(text)
+
+
 def _spec_error(message: str) -> PrerequisiteError:
-    """An error whose Hub-supplied task and argument names stay on one line."""
-    return PrerequisiteError(escape_control_characters(message))
+    """An error that shows Hub-supplied task and argument names as plain text.
+
+    The names stay on one line, and the CLI prints Rich markup in them
+    literally.
+    """
+    return PrerequisiteError(escape_markup(_printable(message)))
 
 
 def _hf_spec_args(
@@ -260,17 +271,21 @@ def _hf_grader_args(task_name: str, name: str, args: dict[Any, Any]) -> bool:
     `grader` model role.
 
     Raises:
-        PrerequisiteError: The `model` is not a string.
+        PrerequisiteError: The `model` is not a valid Unicode string.
     """
     if name.startswith("model_graded") and "model" in args:
+        context = f"Task '{task_name}' scorer '{name}' argument 'model'"
         if not isinstance(args["model"], str):
             raise _spec_error(
-                f"Task '{task_name}' scorer '{name}' argument 'model' is not a "
-                "valid value: Input should be a valid string."
+                f"{context} is not a valid value: Input should be a valid string."
+            )
+        if not _valid_unicode(args["model"]):
+            raise _spec_error(
+                f"{context} is not a valid value: it is not valid Unicode."
             )
         warn_once(
             logger,
-            escape_control_characters(
+            _printable(
                 f"Task '{task_name}' scorer '{name}' argument 'model' in eval.yaml "
                 "is ignored: the scorer requires a 'grader' model role "
                 "(for example `--model-role grader=<model>`)."

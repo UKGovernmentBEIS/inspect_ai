@@ -1132,3 +1132,43 @@ def test_hf_task_refuses_strings_that_are_not_valid_unicode(monkeypatch, tmp_pat
         "it is not valid Unicode",
     ):
         hf.task_create_from_hf("hf/org/repo")
+
+
+def test_hf_spec_errors_print_as_plain_text(monkeypatch):
+    # a surrogate and Rich markup in Hub-supplied names print literally
+    from rich import get_console
+
+    from inspect_ai._eval.task.hf import _hf_create
+    from inspect_ai._util.error import PrerequisiteError, exception_hook
+
+    with pytest.raises(PrerequisiteError) as ex:
+        _hf_create("hf/org/repo/a[/b]", "solver", "generate", {"x\ud800[bold]y": 1})
+    console = get_console()
+    monkeypatch.setattr(console, "quiet", False)
+    with console.capture() as capture:
+        exception_hook()(PrerequisiteError, ex.value, None)
+    out = " ".join(capture.get().split())
+    assert "Task 'hf/org/repo/a[/b]' solver 'generate'" in out
+    assert "argument 'x\\ud800[bold]y' is not supported" in out
+
+
+def test_hf_task_refuses_a_grader_model_that_is_not_valid_unicode(
+    monkeypatch, tmp_path
+):
+    from inspect_ai._eval.task import hf
+    from inspect_ai._util.error import PrerequisiteError
+
+    _hf_spec(monkeypatch, tmp_path, [{"name": "generate"}], [{"name": "match"}])
+    (tmp_path / "eval.yaml").write_text(
+        "tasks:\n"
+        "- field_spec: {input: question, target: answer}\n"
+        "  solvers: [{name: generate}]\n"
+        '  scorers: [{name: model_graded_qa, args: {model: "a\\ud800b"}}]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        PrerequisiteError,
+        match="scorer 'model_graded_qa' argument 'model' is not a valid value: "
+        "it is not valid Unicode",
+    ):
+        hf.task_create_from_hf("hf/org/repo")
