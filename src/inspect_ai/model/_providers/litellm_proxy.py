@@ -24,7 +24,7 @@ from typing_extensions import override
 
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
-from inspect_ai._util.redact import is_redacted_url, redacted_names
+from inspect_ai._util.redact import is_redacted_url, redact_url, redacted_names
 from inspect_ai.log._samples import active_model_event_call, sample_active
 from inspect_ai.tool import ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.tool._tool_info import INTERNAL_TOOL_TYPE
@@ -387,7 +387,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                 logger,
                 f"LiteLLM proxy model '{self.service_model_name()}' is served "
                 f"by more than one proxy "
-                f"({', '.join(sorted([str(previous.base_url), str(self.base_url)]))}) "
+                f"({', '.join(sorted(redact_url(str(url)) for url in (previous.base_url, self.base_url)))}) "
                 "with different model info; models with this name use the "
                 "info from the one created last.",
             )
@@ -903,8 +903,9 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         breakpoints unless `cache_prompt` is false (see
         `_litellm_proxy_caching`).
 
-        Gemini efforts are first mapped as in the native provider (see
-        `_gemini_effort`). A rejection (see `_litellm_proxy_reasoning_effort`)
+        Gemini efforts and Grok's `max` are first mapped as in the native
+        providers (see `_mapped_effort`). A rejection (see
+        `_litellm_proxy_reasoning_effort`)
         is remembered for this model, a warning names the value used instead,
         and the request is retried. Later requests use the lowered value
         directly. A rejected `thinking` parameter (see `_thinking_for`) is
@@ -1113,9 +1114,15 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     ) -> str | None:
         """The effort to ask for, before any rejections.
 
-        `requested`, except for Google models (see `_gemini_effort`).
+        `requested`, except for Google models (see `_gemini_effort`) and for
+        `max` on Grok, which becomes `xhigh` as in the native provider: xAI
+        accepts `max` but documents no level above `xhigh`.
         """
-        if requested is None or self._vendor != "google":
+        if requested is None:
+            return None
+        if self._vendor == "grok":
+            return "xhigh" if requested == "max" else requested
+        if self._vendor != "google":
             return requested
         return self._gemini_effort(requested, config)
 
@@ -1226,7 +1233,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
 
     @override
     def supports_max_reasoning_effort(self) -> bool:
-        """Always true: `max` is sent, and lowered by `generate` if rejected.
+        """Always true: `generate` maps `max` or lowers it if rejected.
 
         The base check recognizes only OpenAI models, so it would lower `max`
         for other upstreams (e.g. Claude) that accept it.

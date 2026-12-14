@@ -194,6 +194,61 @@ async def test_mcp_list_tools_stops_on_repeated_cursor(cursor: str) -> None:
     assert session.cursors == [None, cursor]
 
 
+@skip_if_no_mcp_package
+def test_mcp_tool_params_resolve_schema_refs() -> None:
+    """Pydantic-model arguments reach the model with their full schema.
+
+    The MCP SDK puts model-typed arguments in `$defs` and refers to them with
+    `$ref`, which `ToolParams` has no fields for.
+    """
+    from mcp.types import Tool as MCPTool
+
+    from inspect_ai.tool._mcp._local import MCPServerLocalSession
+
+    address = {
+        "type": "object",
+        "properties": {"street": {"type": "string"}, "city": {"type": "string"}},
+        "required": ["street", "city"],
+    }
+    session = MCPServerLocalSession(_no_transport_client, name="refs", events=False)
+    tool_def = session._tool_def_from_mcp_tool(
+        MCPTool.model_validate(
+            {
+                "name": "ship",
+                "inputSchema": {
+                    "$defs": {"Address": address},
+                    "type": "object",
+                    "properties": {
+                        "address": {"$ref": "#/$defs/Address"},
+                        "alt": {
+                            "anyOf": [{"$ref": "#/$defs/Address"}, {"type": "null"}],
+                            "default": None,
+                        },
+                        "many": {
+                            "type": "array",
+                            "items": {"$ref": "#/$defs/Address"},
+                        },
+                    },
+                    "required": ["address"],
+                    "title": "shipArguments",
+                },
+            }
+        )
+    )
+
+    params = tool_def.parameters.properties
+    assert params["address"].model_dump(exclude_none=True) == address | {
+        "description": "address"
+    }
+    alt = params["alt"].anyOf
+    assert alt is not None
+    assert alt[0].model_dump(exclude_none=True) == address
+    assert alt[1].type == "null"
+    items = params["many"].items
+    assert items is not None
+    assert items.model_dump(exclude_none=True) == address
+
+
 def _flatten_exc(exc: BaseException) -> list[BaseException]:
     if isinstance(exc, BaseExceptionGroup):
         return [leaf for sub in exc.exceptions for leaf in _flatten_exc(sub)]

@@ -33,7 +33,11 @@ class ClaudeModel(NamedTuple):
     major: int
 
     minor: int | None
-    """None for `-latest` on a Claude 4 name (`claude-opus-4-latest`): the newest 4.x of that line."""
+    """None for a Claude 4 name that could be any 4.x: the newest 4.x of that line.
+
+    `claude-opus-4-latest` is one. So is a name with a label run on to the
+    major (`claude-opus-4x`).
+    """
 
 
 # a dot between the digits of a version: claude-sonnet-4.5, claude-3.5-sonnet
@@ -74,7 +78,7 @@ def standard_claude_name(name: str) -> str:
     )
 
 
-def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
+def _token_model(token: re.Match[str], name: str) -> ClaudeModel:
     """The release one Claude token of `name` refers to."""
     if token.re in (_CLAUDE_3, _CLAUDE_3_NO_LINE):
         return ClaudeModel(line=None, major=3, minor=int(token.group(1) or 0))
@@ -87,11 +91,12 @@ def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
         minor = _CLAUDE_4_MINOR.match(rest)
         if minor:
             return ClaudeModel(line, 4, int(minor.group(1)))
-        if not rest.startswith("-"):
-            return None
-        # a label that is no minor (`-prod`, `-v1:0`, `-2411`) leaves the base
-        # release
-        return ClaudeModel(line, 4, 0)
+        if rest.startswith("-"):
+            # a label that is no minor (`-prod`, `-v1:0`, `-2411`) leaves the
+            # base release
+            return ClaudeModel(line, 4, 0)
+        # a label run on to the major (`4x`) could be any 4.x
+        return ClaudeModel(line, 4, None)
     point = _POINT_RELEASE.match(rest)
     return ClaudeModel(line, major, int(point.group(1)) if point else 0)
 
@@ -149,12 +154,6 @@ class OptInThinking:
 
     adaptive: bool = False
     """Also accepts adaptive thinking at an effort, which `reasoning_effort` then uses."""
-
-    effort_as_budget: bool = True
-    """Whether `reasoning_effort` asks for a budget when it can't ask for adaptive thinking.
-
-    False where only `reasoning_tokens` turns thinking on.
-    """
 
 
 @dataclass(frozen=True)
@@ -303,6 +302,13 @@ class ClaudeCapabilities:
     The others return a 400 for `any` and for a named tool.
     """
 
+    sampling_params: bool = True
+    """Whether the model takes `temperature`, `top_p` and `top_k`.
+
+    One that does still rejects them while it thinks. Read by the Bedrock
+    provider: the anthropic provider sends them to no model.
+    """
+
     unknown_release: bool = False
     """Whether the provider treats the model as a new release it knows nothing of.
 
@@ -341,7 +347,7 @@ _CLAUDE_3_7 = ClaudeCapabilities(
     web_search=True,
     code_execution=True,
 )
-CLAUDE_4 = ClaudeCapabilities(
+_CLAUDE_4 = ClaudeCapabilities(
     OptInThinking(),
     max_output_tokens=64_000,
     computer=_COMPUTER_2025_01,
@@ -350,14 +356,14 @@ CLAUDE_4 = ClaudeCapabilities(
     memory=True,
 )
 """Claude 4.0 to 4.5: thinking on request, with a token budget."""
-_OPUS_4 = replace(CLAUDE_4, max_output_tokens=32_000)
+_OPUS_4 = replace(_CLAUDE_4, max_output_tokens=32_000)
 # Opus 4.5 was the first to take the `computer_20251124` tool
-_OPUS_4_5 = replace(CLAUDE_4, computer=_COMPUTER_2025_11)
+_OPUS_4_5 = replace(_CLAUDE_4, computer=_COMPUTER_2025_11)
 # 4.6 added adaptive thinking and the `max` effort, and still accepts a budget.
 # It also brought the 128k output limit, the 1M context window and web search
 # with dynamic filtering.
 _CLAUDE_4_6 = replace(
-    CLAUDE_4,
+    _CLAUDE_4,
     thinking=OptInThinking(adaptive=True),
     max_output_tokens=128_000,
     top_efforts=frozenset({"max"}),
@@ -366,11 +372,13 @@ _CLAUDE_4_6 = replace(
     web_search_filtering=True,
     memory_on_bedrock=True,
 )
-# 4.7 removed `budget_tokens`, leaving adaptive thinking, and added the `xhigh` effort
+# 4.7 removed `budget_tokens`, leaving adaptive thinking, and the sampling
+# parameters. It added the `xhigh` effort
 _CLAUDE_4_7 = replace(
     _CLAUDE_4_6,
     thinking=AdaptiveOnly(off=Off("disabled")),
     top_efforts=frozenset({"xhigh", "max"}),
+    sampling_params=False,
 )
 # 4.8 added the computer toolset and mid-conversation system messages
 _CLAUDE_4_8 = replace(
@@ -455,12 +463,6 @@ _CLAUDE_5_UNLISTED = replace(
     _MYTHOS_5_1, binding=ThinkingBinding(), forced_tool_choice=True
 )
 
-UNPLACED_CLAUDE_4 = _CLAUDE_4_UNLISTED
-"""What the native provider assumes of a Claude 4 name whose version it can't read.
-
-`claude-opus-4x` is one. It is treated as an unlisted 4.x minor.
-"""
-
 UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     AdaptiveOnly(off=Off("disabled")),
     max_output_tokens=128_000,
@@ -474,7 +476,7 @@ UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     mid_conversation_system=True,
     unknown_release=True,
 )
-"""What the native provider assumes of a name that is no Claude 3, 4 or 5 release.
+"""What a provider assumes of a name that is no Claude 3, 4 or 5 release.
 
 It is no release's row. The model is assumed to think adaptively, as every
 release since 4.7 does, and to accept each option such a model can be sent:
@@ -485,21 +487,28 @@ server tools it is offered web search, and not code execution or memory.
 """
 
 NOT_CLAUDE = replace(UNRECOGNIZED_CLAUDE, binding=None)
-"""What the native provider assumes of a name with no `claude-<letter>` in it.
+"""What a provider assumes of a name with no `claude-<letter>` in it.
 
 A compatible endpoint serving another model is one. It gets no binding
 opt-in, because the opt-in sends a `thinking` setting.
 """
 
 
-def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
-    """What a release supports, or None if this table doesn't place it.
+_CLAUDE_NAME = re.compile(r"claude-[a-z]")
+
+
+def named_claude_capabilities(name: str) -> ClaudeCapabilities:
+    """What the model `name` supports, whatever the name is.
 
     The first matching case wins. A 4.x minor that isn't listed is treated as
     the newest 4.x that also binds thinking blocks, and a later point release
     of a Claude 5 line keeps the capabilities of the last one listed for it.
+
+    A name that is no Claude 3, 4 or 5 release gets `UNRECOGNIZED_CLAUDE`, so
+    new models work without a package update, and a name with no
+    `claude-<letter>` in it gets `NOT_CLAUDE`.
     """
-    match model:
+    match parse_claude_model(name):
         case ClaudeModel(line=None, major=3, minor=0):
             return _CLAUDE_3_0
         case ClaudeModel(line=None, major=3, minor=5):
@@ -511,10 +520,10 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
         case ClaudeModel(line="opus", major=4, minor=5):
             return _OPUS_4_5
         case ClaudeModel(major=4, minor=0 | 1 | 5):
-            return CLAUDE_4
+            return _CLAUDE_4
         # `claude-haiku-4-latest`: no Haiku 4.x follows Haiku 4.5
         case ClaudeModel(line="haiku", major=4, minor=None):
-            return CLAUDE_4
+            return _CLAUDE_4
         case ClaudeModel(major=4, minor=6):
             return _CLAUDE_4_6
         case ClaudeModel(major=4, minor=7):
@@ -546,28 +555,9 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
         case ClaudeModel(major=5):
             return _CLAUDE_5_UNLISTED
         case _:
-            return None
-
-
-_CLAUDE_NAME = re.compile(r"claude-[a-z]")
-_CLAUDE_4_NAME = re.compile(r"claude-[a-z]+-4")
-
-
-def named_claude_capabilities(name: str) -> ClaudeCapabilities:
-    """What the model `name` supports, whatever the name is.
-
-    A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new models
-    work without a package update. A Claude 4 name whose version can't be read
-    gets `UNPLACED_CLAUDE_4`, and a name with no `claude-<letter>` in it gets
-    `NOT_CLAUDE`.
-    """
-    caps = claude_capabilities(parse_claude_model(name))
-    if caps is not None:
-        return caps
-    name = standard_claude_name(name)
-    if _CLAUDE_4_NAME.search(name):
-        return UNPLACED_CLAUDE_4
-    return UNRECOGNIZED_CLAUDE if _CLAUDE_NAME.search(name) else NOT_CLAUDE
+            if _CLAUDE_NAME.search(standard_claude_name(name)):
+                return UNRECOGNIZED_CLAUDE
+            return NOT_CLAUDE
 
 
 # --- models the rows don't tell apart ---------------------------------------
@@ -683,13 +673,12 @@ def budget_tokens(caps: ClaudeCapabilities, config: GenerateConfig) -> int | Non
     """The thinking budget a config asks for.
 
     `reasoning_tokens` when set. Otherwise `reasoning_effort` as a token
-    count, on models that don't think adaptively (see
-    `OptInThinking.effort_as_budget`).
+    count, on models that don't think adaptively.
     """
     if config.reasoning_tokens is not None:
         return config.reasoning_tokens
     match caps.thinking:
-        case OptInThinking(adaptive=False, effort_as_budget=True) | NoThinking():
+        case OptInThinking(adaptive=False) | NoThinking():
             return effort_to_reasoning_tokens(config.reasoning_effort)
         case _:
             return None

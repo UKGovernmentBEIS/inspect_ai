@@ -55,7 +55,7 @@ _OPENAI_RESPONSES_EFFORT_PARAM = "reasoning.effort"
 # to reject every value this way, the ladder is walked once (one failed request
 # per value) before the effort is dropped; rejections are remembered.
 _UNNAMED_VALUE_REJECTED = (
-    # xAI (e.g. `max` for grok-4.7)
+    # xAI, for a value it does not know
     re.compile(r"\bInvalid reasoning effort\."),
 )
 

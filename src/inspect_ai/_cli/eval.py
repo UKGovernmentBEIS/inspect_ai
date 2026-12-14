@@ -2000,7 +2000,9 @@ def parse_run_config(
 
 
 def merge_run_config_params(
-    run_params: dict[str, Any], cli_params: dict[str, Any]
+    run_params: dict[str, Any],
+    cli_params: dict[str, Any],
+    solver_args: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     params = dict(run_params)
     for key, value in cli_params.items():
@@ -2012,8 +2014,22 @@ def merge_run_config_params(
             params[key] = params[key] | value
         elif key == "model_roles" and key in params:
             params[key] = params[key] | value
+        elif (
+            key == "epochs"
+            and isinstance(value, Epochs)
+            and value.reducer is None
+            and isinstance(file_epochs := params.get(key), Epochs)
+        ):
+            params[key] = Epochs(value.epochs, file_epochs.reducer)
         else:
             params[key] = value
+    if (
+        solver_args
+        and cli_params.get("solver") is None
+        and isinstance(file_solver := run_params.get("solver"), SolverSpec)
+    ):
+        args = file_solver.args | solver_args
+        params["solver"] = SolverSpec(file_solver.solver, args, args)
     return params
 
 
@@ -2369,7 +2385,9 @@ def eval_exec(
         | kwargs
     )
     params = (
-        merge_run_config_params(run_params, cli_params) if run_params else cli_params
+        merge_run_config_params(run_params, cli_params, solver_args=solver_args)
+        if run_params
+        else cli_params
     )
 
     # evaluate

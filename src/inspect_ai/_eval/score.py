@@ -36,6 +36,7 @@ from inspect_ai._eval.task.task import resolve_scorer, resolve_scorer_metrics
 from inspect_ai._sentinel._scope import sentinel_scope
 from inspect_ai._util._async import configured_async_backend, run_coroutine, tg_collect
 from inspect_ai._util.platform import platform_init, running_in_notebook
+from inspect_ai._util.redact import redact_url
 from inspect_ai._util.registry import (
     LOG_METRIC_OPTION_TYPES,
     DisallowedRegistryArg,
@@ -404,7 +405,7 @@ async def score_async(
         if model is not None
         else get_model(
             model=log.eval.model,
-            config=log.plan.config.merge(log.eval.model_generate_config),
+            config=log.eval.model_generate_config.merge(log.plan.config),
             base_url=log.eval.model_base_url,
             **log.eval.model_args,
         )
@@ -1101,7 +1102,7 @@ def log_model_record(log: EvalLog) -> str | None:
         return None
     return escape_control_characters(
         f"Scoring model {log.eval.model} from the log, "
-        f"base URL {log.eval.model_base_url}."
+        f"base URL {redact_url(log.eval.model_base_url)}."
     )
 
 

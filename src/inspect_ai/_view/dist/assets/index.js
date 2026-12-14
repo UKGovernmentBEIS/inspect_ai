@@ -60310,11 +60310,11 @@ var assistantBlocksMessage = fields$1({
 	content: listOf(content$5),
 	tool_calls: listOf(toolCall)
 });
-var message$7 = (value, resolve) => {
+var message$6 = (value, resolve) => {
 	if (!isRecord(value)) return value;
 	return (typeof value.content === "string" ? textMessage : value.role === "assistant" ? assistantBlocksMessage : blocksMessage)(value, resolve);
 };
-var messages$1 = listOf(message$7);
+var messages$1 = listOf(message$6);
 var sampleInput = (value, resolve) => typeof value === "string" ? value : messages$1(value, resolve);
 var toolResultBlock = byKind("type", mediaWalks);
 var toolResult = (value, resolve) => Array.isArray(value) ? mapArray(value, (v) => toolResultBlock(v, resolve)) : toolResultBlock(value, resolve);
@@ -60330,7 +60330,7 @@ var firstChoiceText = (output) => {
 	return isRecord(first) ? messageText$1(first.message) : void 0;
 };
 var modelOutput = (value, resolve) => {
-	const walked = fields$1({ choices: listOf(fields$1({ message: message$7 })) })(value, resolve);
+	const walked = fields$1({ choices: listOf(fields$1({ message: message$6 })) })(value, resolve);
 	if (!isRecord(value) || !isRecord(walked) || typeof value.completion !== "string" || value.completion !== firstChoiceText(value)) return walked;
 	const completion = firstChoiceText(walked);
 	return completion === void 0 || completion === value.completion ? walked : {
@@ -60384,7 +60384,7 @@ function event$2(value, resolve) {
 var resolver = (walk) => (value, attachments, onFailedResolve) => walk(value, (ref) => resolveString(ref, attachments, onFailedResolve));
 var oneOrMany = (walk) => (value, resolve) => Array.isArray(value) ? listOf(walk)(value, resolve) : walk(value, resolve);
 /** Resolves an event or a list of events (`walk_events`). */ var resolveEventAttachments = resolver(oneOrMany(event$2));
-/** Resolves a chat message or a list of them (`walk_chat_messages`). */ var resolveMessageAttachments = resolver(oneOrMany(message$7));
+/** Resolves a chat message or a list of them (`walk_chat_messages`). */ var resolveMessageAttachments = resolver(oneOrMany(message$6));
 /** Resolves an `EvalSample.input`; a string input stays as written. */ var resolveInputAttachments = resolver(sampleInput);
 // src/log_data/sampleFetch.ts
 /**
@@ -74176,8 +74176,8 @@ var ToolCheckInset_module_default = {
 	return t5;
 };
 /** One row naming the result that took effect for a stage. */ var CheckSummary = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(40);
-	const { icon, iconClassName, verdict, verdictClassName, badge, who, whoSuffix, reason, reasonClassName, references, error, scores, flagged, failed, toggle, clampReason, time, timeTitle } = t0;
+	const $ = (0, import_compiler_runtime.c)(41);
+	const { icon, iconClassName, verdict, verdictClassName, badge, who, whoSuffix, reason, reasonClassName, references, error, scores, flagged, failed, toggle, clampReason, stage, time, timeTitle } = t0;
 	const [reasonOpen, setReasonOpen] = (0, import_react.useState)(false);
 	const [overflows, setOverflows] = (0, import_react.useState)(false);
 	const clamped = !!clampReason && !reasonOpen;
@@ -74279,10 +74279,14 @@ var ToolCheckInset_module_default = {
 		$[25] = t8;
 	} else t8 = $[25];
 	let t9;
-	if ($[26] !== failed || $[27] !== flagged || $[28] !== time || $[29] !== timeTitle || $[30] !== toggle) {
-		t9 = flagged || failed || toggle || time ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+	if ($[26] !== failed || $[27] !== flagged || $[28] !== stage || $[29] !== time || $[30] !== timeTitle || $[31] !== toggle) {
+		t9 = flagged || failed || toggle || time || stage ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 			className: ToolCheckInset_module_default.trailing,
 			children: [
+				stage ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: clsx(ToolCheckInset_module_default.time, ToolCheckInset_module_default.mono),
+					children: stage
+				}) : null,
 				time ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 					className: ToolCheckInset_module_default.time,
 					title: timeTitle,
@@ -74310,13 +74314,14 @@ var ToolCheckInset_module_default = {
 		}) : null;
 		$[26] = failed;
 		$[27] = flagged;
-		$[28] = time;
-		$[29] = timeTitle;
-		$[30] = toggle;
-		$[31] = t9;
-	} else t9 = $[31];
+		$[28] = stage;
+		$[29] = time;
+		$[30] = timeTitle;
+		$[31] = toggle;
+		$[32] = t9;
+	} else t9 = $[32];
 	let t10;
-	if ($[32] !== badge || $[33] !== t3 || $[34] !== t5 || $[35] !== t6 || $[36] !== t7 || $[37] !== t8 || $[38] !== t9) {
+	if ($[33] !== badge || $[34] !== t3 || $[35] !== t5 || $[36] !== t6 || $[37] !== t7 || $[38] !== t8 || $[39] !== t9) {
 		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: ToolCheckInset_module_default.summary,
 			children: [
@@ -74329,15 +74334,15 @@ var ToolCheckInset_module_default = {
 				t9
 			]
 		});
-		$[32] = badge;
-		$[33] = t3;
-		$[34] = t5;
-		$[35] = t6;
-		$[36] = t7;
-		$[37] = t8;
-		$[38] = t9;
-		$[39] = t10;
-	} else t10 = $[39];
+		$[33] = badge;
+		$[34] = t3;
+		$[35] = t5;
+		$[36] = t6;
+		$[37] = t7;
+		$[38] = t8;
+		$[39] = t9;
+		$[40] = t10;
+	} else t10 = $[40];
 	return t10;
 };
 /** Whether two tool call argument values are equal, key order aside. */ var sameArguments = (a, b) => {
@@ -75601,6 +75606,85 @@ function _temp4$34(e_0) {
 function _temp5$19(e_1) {
 	return e_1.stopPropagation();
 }
+// ../../packages/inspect-components/src/transcript/timeline/retryGrouping.ts
+/**
+* Group consecutive failed-then-successful ModelEvent retries inside the
+* same `span_id` into a single visible event.
+*
+* Run AFTER `correctRetryTimestamps` so the success event's timestamp is
+* already past its preceding failed siblings (the stable key relies on that
+* post-correction uniqueness).
+*
+* Returns:
+* - `events` — input list with failed retry attempts removed; the success
+*    event survives unchanged.
+* - `attempts` — map keyed by the success event's stable key, holding the
+*    full ordered attempt list (failed first, success last). Single-attempt
+*    calls are not added to the map.
+*
+* When no retries are detected, returns the input array reference unchanged
+* so callers can memoize on identity.
+*
+* Identity guard: a failed event is only treated as a retry of a later
+* successful event when their `model`, `input.length`, `tools` (length +
+* names), and `tool_choice` match. Without this guard, an unrelated failure
+* (e.g. failed model A then a fallback successful call to model B in the
+* same span) would be hidden as a "retry" of an unrelated call.
+*/ var retryAttemptKey = (event) => {
+	if (event.uuid) return `uuid:${event.uuid}`;
+	const epoch = Date.parse(event.timestamp);
+	const tsPart = Number.isNaN(epoch) ? event.timestamp : String(epoch);
+	return `ts:${event.span_id ?? ""}:${tsPart}`;
+};
+function toolChoiceEqual(a, b) {
+	if (a === b) return true;
+	if (typeof a === "string" || typeof b === "string") return a === b;
+	return a.name === b.name;
+}
+function toolsEqual(a, b) {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (a[i]?.name !== b[i]?.name) return false;
+	return true;
+}
+function isSameCall(failed, success) {
+	return failed.model === success.model && failed.input.length === success.input.length && toolsEqual(failed.tools, success.tools) && toolChoiceEqual(failed.tool_choice, success.tool_choice);
+}
+function groupRetryAttempts(events) {
+	const attempts = /* @__PURE__ */ new Map();
+	const pendingFailed = /* @__PURE__ */ new Map();
+	const dropIndices = /* @__PURE__ */ new Set();
+	for (const [i, e] of events.entries()) {
+		if (e.event !== "model") continue;
+		const m = e;
+		const key = m.span_id ?? "";
+		if (m.error != null) {
+			const run = pendingFailed.get(key) ?? [];
+			run.push({
+				event: m,
+				index: i
+			});
+			pendingFailed.set(key, run);
+			continue;
+		}
+		const run = pendingFailed.get(key);
+		if (run && run.length > 0) {
+			const matches = run.filter((p) => isSameCall(p.event, m));
+			if (matches.length > 0) {
+				attempts.set(retryAttemptKey(m), [...matches.map((p) => p.event), m]);
+				for (const p of matches) dropIndices.add(p.index);
+			}
+			pendingFailed.delete(key);
+		}
+	}
+	if (dropIndices.size === 0) return {
+		events,
+		attempts
+	};
+	return {
+		events: events.filter((_, i) => !dropIndices.has(i)),
+		attempts
+	};
+}
 // ../../packages/inspect-components/src/transcript/transform/toolSentinels.ts
 /** The span a sentinel's dispatch runs in; it holds the step's events and the model calls its monitors made. */ var isSentinelSpan = (node) => node.event.event === "span_begin" && node.event.type === "sentinel";
 var kConversationSpanTypes$1 = /* @__PURE__ */ new Set([
@@ -76033,6 +76117,43 @@ var kRootConversation = { key: "" };
 * the agent's calls, whose ids they may share.
 */ var scopeOf = (span) => span?.node.id ?? "";
 var kToolStages = /* @__PURE__ */ new Set(["tool_call", "tool_result"]);
+var kGenerateStages = /* @__PURE__ */ new Set(["model_input", "model_output"]);
+/**
+* The model calls a generate-stage step may judge, by generate id: the `uuid`
+* of the generate's first ModelEvent, which is the step's `step_id`. A
+* generate that was retried records one ModelEvent per attempt, and the
+* transcript keeps only the last (`groupRetryAttempts`), so that one answers
+* to every attempt's uuid, the first's among them. Grouping also folds an
+* earlier generate's failures into the next call that succeeds, so that
+* generate's steps find the same model call; the first step of a stage takes
+* it (`hostModel`) and the other keeps its own row.
+*/ var indexGenerates = (models, retryAttempts) => {
+	const byGenerate = /* @__PURE__ */ new Map();
+	for (const node of models) {
+		const attempts = retryAttempts?.get(retryAttemptKey(node.event)) ?? [];
+		for (const { uuid } of [...attempts, node.event]) if (uuid && !byGenerate.has(uuid)) byGenerate.set(uuid, node);
+	}
+	return byGenerate;
+};
+/**
+* The ModelEvent a generate-stage step judged: the one its `step_id` names
+* (`indexGenerates`), in any recording order, since an in-process sentinel
+* records around the call and a remote one after it. None for a tool-stage
+* step, for a generate that recorded no ModelEvent (a `model_input` terminate
+* stops it before the model is called), and for a model call that already
+* hosts a step of the same stage.
+*/ var hostModel = (byGenerate, step, claimed) => {
+	if (!kGenerateStages.has(step.stage)) return void 0;
+	const model = byGenerate.get(step.stepId);
+	return model && !claimed.has(`${step.stage}\u0000${model.id}`) ? model : void 0;
+};
+/** Records a generate-stage step as rendered inside its model call's panel. */ var pairModel = (modelSentinels, claimed, model, step) => {
+	claimed.add(`${step.stage}\u0000${model.id}`);
+	const paired = modelSentinels.get(model.id) ?? {};
+	if (step.stage === "model_input") paired.before = step;
+	else paired.after = step;
+	modelSentinels.set(model.id, paired);
+};
 /**
 * The conversation of the calls a step judges: the one its span sits in, or
 * for an agent bridge's check routed out of it, the one it recorded. A model
@@ -76117,13 +76238,16 @@ var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event")
 };
 /**
 * Groups SentinelEvents by the step they judged and pairs tool-stage steps to
-* their ToolEvent, so the tool panel renders them inline. A sample whose log
-* records `execution_id` (`recordsExecutionIds`) pairs by execution
+* their ToolEvent, and generate-stage steps to their ModelEvent
+* (`hostModel`), so the tool or model panel renders them inline. A sample
+* whose log records `execution_id` (`recordsExecutionIds`) pairs by execution
 * (`pairToolSentinelsByExecution`); any other pairs as before the field
 * (`pairToolSentinelsLegacy`). Callers that render part of a sample
 * pass the sample's answer, so every view of it pairs the same way.
-*/ function pairToolSentinels(eventNodes, recordsExecutions = treeRecordsExecutionIds(eventNodes)) {
-	return recordsExecutions ? pairToolSentinelsByExecution(eventNodes) : pairToolSentinelsLegacy(eventNodes);
+* `retryAttempts` are the attempts the nodes' ModelEvents stand for; without
+* them a retried generate's steps find no model call and render as rows.
+*/ function pairToolSentinels(eventNodes, recordsExecutions = treeRecordsExecutionIds(eventNodes), retryAttempts) {
+	return recordsExecutions ? pairToolSentinelsByExecution(eventNodes, retryAttempts) : pairToolSentinelsLegacy(eventNodes, retryAttempts);
 }
 /**
 * Pairs tool-stage steps to their ToolEvent (`executionIdOf` ==
@@ -76141,8 +76265,9 @@ var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event")
 * these pairing rules belongs in both. It pairs native steps by count per
 * call id, which agrees with `judgedTool` unless calls under one id are in
 * flight together.
-*/ function pairToolSentinelsByExecution(eventNodes) {
+*/ function pairToolSentinelsByExecution(eventNodes, retryAttempts) {
 	const tools = [];
+	const models = [];
 	const proposals = /* @__PURE__ */ new Map();
 	const nativeProposals = /* @__PURE__ */ new Map();
 	const nativeProposedAt = /* @__PURE__ */ new Map();
@@ -76187,6 +76312,7 @@ var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event")
 			} else if (n.event.event === "model") {
 				if (span) span.modelCalls.push(eventNodeOf(n, "model"));
 				else {
+					models.push(eventNodeOf(n, "model"));
 					const proposed = n.event.output.choices.flatMap((choice) => choice.message.tool_calls ?? []);
 					for (const call of proposed) {
 						const key = conversationKey(conversation, call.id);
@@ -76226,10 +76352,12 @@ var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event")
 	};
 	walk(eventNodes, void 0, kRootConversation);
 	const toolSentinels = /* @__PURE__ */ new Map();
+	const modelSentinels = /* @__PURE__ */ new Map();
 	const standaloneSentinels = /* @__PURE__ */ new Map();
 	const hiddenSentinelIds = /* @__PURE__ */ new Set();
 	const sentinelScrollRedirects = /* @__PURE__ */ new Map();
 	const claimed = /* @__PURE__ */ new Set();
+	const generates = indexGenerates(models, retryAttempts);
 	const toolIndex = {
 		toolsById: /* @__PURE__ */ new Map(),
 		toolsByExecution: /* @__PURE__ */ new Map()
@@ -76261,14 +76389,16 @@ var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event")
 	for (const { events, step, bridge, conversation, output } of built) {
 		const { nodes, span } = events;
 		const tool = kToolStages.has(step.stage) ? hostTool(toolIndex, nativeProposedAt, step, events, conversation, claimed, bridge, outputs.discarded(output)) : void 0;
-		const hostId = tool?.node.id ?? span?.node.id ?? expectDefined(nodes[0], "a step event").id;
+		const model = hostModel(generates, step, claimed);
+		const hostId = tool?.node.id ?? model?.id ?? span?.node.id ?? expectDefined(nodes[0], "a step event").id;
 		if (tool) {
 			claimed.add(`${step.stage}\u0000${tool.node.id}`);
 			const paired = toolSentinels.get(tool.node.id) ?? {};
 			if (step.stage === "tool_call") paired.before = step;
 			else paired.after = step;
 			toolSentinels.set(tool.node.id, paired);
-		} else standaloneSentinels.set(hostId, step);
+		} else if (model) pairModel(modelSentinels, claimed, model, step);
+		else standaloneSentinels.set(hostId, step);
 		const hidden = span ? [span.node, ...span.members] : nodes;
 		for (const node of hidden) {
 			if (node.id === hostId) continue;
@@ -76296,6 +76426,7 @@ var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event")
 	}
 	return {
 		toolSentinels,
+		modelSentinels,
 		standaloneSentinels,
 		hiddenSentinelIds,
 		sentinelScrollRedirects
@@ -76323,8 +76454,9 @@ var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event")
 * The Activity view pairs in `collectSentinelDecisionsLegacy`
 * (sample-activity/activityData.ts), by count per call id over the flat event
 * list. The two agree unless calls under one id are in flight together.
-*/ function pairToolSentinelsLegacy(eventNodes) {
+*/ function pairToolSentinelsLegacy(eventNodes, retryAttempts) {
 	const tools = [];
+	const models = [];
 	const proposals = /* @__PURE__ */ new Map();
 	const proposedAt = /* @__PURE__ */ new Map();
 	const steps = /* @__PURE__ */ new Map();
@@ -76353,6 +76485,7 @@ var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event")
 			} else if (n.event.event === "model") {
 				if (span) span.modelCalls.push(eventNodeOf(n, "model"));
 				else {
+					models.push(eventNodeOf(n, "model"));
 					const proposed = n.event.output.choices.flatMap((choice) => choice.message.tool_calls ?? []);
 					for (const id of new Set(proposed.map((call) => call.id))) {
 						proposals.set(id, proposed.filter((call) => call.id === id));
@@ -76374,10 +76507,12 @@ var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event")
 	};
 	walk(eventNodes, void 0);
 	const toolSentinels = /* @__PURE__ */ new Map();
+	const modelSentinels = /* @__PURE__ */ new Map();
 	const standaloneSentinels = /* @__PURE__ */ new Map();
 	const hiddenSentinelIds = /* @__PURE__ */ new Set();
 	const sentinelScrollRedirects = /* @__PURE__ */ new Map();
 	const claimed = /* @__PURE__ */ new Set();
+	const generates = indexGenerates(models, retryAttempts);
 	const ordered = [...steps.values()].sort((a, b) => a.order - b.order);
 	for (const { nodes, order: at, span } of ordered) {
 		const step = buildSentinelStep(nodes, span?.modelCalls);
@@ -76386,14 +76521,16 @@ var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event")
 			order: at,
 			start: stepStart(span?.node, nodes)
 		}, claimed, bridge) : void 0;
-		const hostId = tool?.node.id ?? span?.node.id ?? expectDefined(nodes[0], "a step event").id;
+		const model = hostModel(generates, step, claimed);
+		const hostId = tool?.node.id ?? model?.id ?? span?.node.id ?? expectDefined(nodes[0], "a step event").id;
 		if (tool) {
 			claimed.add(`${step.stage}\u0000${tool.node.id}`);
 			const paired = toolSentinels.get(tool.node.id) ?? { proposed: tool.proposed };
 			if (step.stage === "tool_call") paired.before = step;
 			else paired.after = step;
 			toolSentinels.set(tool.node.id, paired);
-		} else standaloneSentinels.set(hostId, step);
+		} else if (model) pairModel(modelSentinels, claimed, model, step);
+		else standaloneSentinels.set(hostId, step);
 		const hidden = span ? [span.node, ...span.members] : nodes;
 		for (const node of hidden) {
 			if (node.id === hostId) continue;
@@ -76403,16 +76540,17 @@ var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event")
 	}
 	return {
 		toolSentinels,
+		modelSentinels,
 		standaloneSentinels,
 		hiddenSentinelIds,
 		sentinelScrollRedirects
 	};
 }
-var sentinelStageLabels = {
-	model_input: "model input",
-	model_output: "model output",
-	tool_call: "before call",
-	tool_result: "after call"
+/** The stage names the sentinel docs use, in the order a turn reaches them. */ var sentinelStageNames = {
+	model_input: "BeforeGenerate",
+	model_output: "AfterGenerate",
+	tool_call: "BeforeToolCall",
+	tool_result: "AfterToolCall"
 };
 var kUnjudgedReasons = { cancelled: "cancelled before judging finished" };
 /** Why a step wasn't judged, phrased for a reader; a reason this viewer doesn't know reads as recorded. */ var unjudgedReasonText = (reason) => kUnjudgedReasons[reason] ?? reason;
@@ -81074,110 +81212,33 @@ var StopReasonBadge = (t0) => {
 	return t6;
 };
 var ModelEventView_module_default = {
-	container: "_container_1jcqw_1",
-	all: "_all_1jcqw_6",
-	tableSelection: "_tableSelection_1jcqw_12",
-	config: "_config_1jcqw_18",
-	codePre: "_codePre_1jcqw_22",
-	code: "_code_1jcqw_22",
-	progress: "_progress_1jcqw_35",
-	error: "_error_1jcqw_39",
-	cancelled: "_cancelled_1jcqw_50",
-	showAllLink: "_showAllLink_1jcqw_63",
-	showAllIcon: "_showAllIcon_1jcqw_78",
-	toolConfig: "_toolConfig_1jcqw_87",
-	toolChoice: "_toolChoice_1jcqw_91",
-	fallbackBadge: "_fallbackBadge_1jcqw_101",
-	providerIds: "_providerIds_1jcqw_105",
-	providerIdRow: "_providerIdRow_1jcqw_111",
-	providerIdLabel: "_providerIdLabel_1jcqw_130",
-	providerIdValue: "_providerIdValue_1jcqw_136",
-	providerIdStatus: "_providerIdStatus_1jcqw_142",
-	providerIdFailed: "_providerIdFailed_1jcqw_147"
+	container: "_container_9gnyc_1",
+	all: "_all_9gnyc_6",
+	tableSelection: "_tableSelection_9gnyc_12",
+	config: "_config_9gnyc_18",
+	codePre: "_codePre_9gnyc_22",
+	code: "_code_9gnyc_22",
+	progress: "_progress_9gnyc_35",
+	error: "_error_9gnyc_39",
+	cancelled: "_cancelled_9gnyc_50",
+	showAllLink: "_showAllLink_9gnyc_63",
+	showAllIcon: "_showAllIcon_9gnyc_78",
+	toolConfig: "_toolConfig_9gnyc_87",
+	toolChoice: "_toolChoice_9gnyc_91",
+	fallbackBadge: "_fallbackBadge_9gnyc_101",
+	providerIds: "_providerIds_9gnyc_105",
+	providerIdRow: "_providerIdRow_9gnyc_111",
+	providerIdLabel: "_providerIdLabel_9gnyc_130",
+	providerIdValue: "_providerIdValue_9gnyc_136",
+	providerIdStatus: "_providerIdStatus_9gnyc_142",
+	providerIdFailed: "_providerIdFailed_9gnyc_147",
+	beforeSummary: "_beforeSummary_9gnyc_152",
+	afterSummary: "_afterSummary_9gnyc_156"
 };
-// ../../packages/inspect-components/src/transcript/timeline/retryGrouping.ts
-/**
-* Group consecutive failed-then-successful ModelEvent retries inside the
-* same `span_id` into a single visible event.
-*
-* Run AFTER `correctRetryTimestamps` so the success event's timestamp is
-* already past its preceding failed siblings (the stable key relies on that
-* post-correction uniqueness).
-*
-* Returns:
-* - `events` — input list with failed retry attempts removed; the success
-*    event survives unchanged.
-* - `attempts` — map keyed by the success event's stable key, holding the
-*    full ordered attempt list (failed first, success last). Single-attempt
-*    calls are not added to the map.
-*
-* When no retries are detected, returns the input array reference unchanged
-* so callers can memoize on identity.
-*
-* Identity guard: a failed event is only treated as a retry of a later
-* successful event when their `model`, `input.length`, `tools` (length +
-* names), and `tool_choice` match. Without this guard, an unrelated failure
-* (e.g. failed model A then a fallback successful call to model B in the
-* same span) would be hidden as a "retry" of an unrelated call.
-*/ var retryAttemptKey = (event) => {
-	if (event.uuid) return `uuid:${event.uuid}`;
-	const epoch = Date.parse(event.timestamp);
-	const tsPart = Number.isNaN(epoch) ? event.timestamp : String(epoch);
-	return `ts:${event.span_id ?? ""}:${tsPart}`;
-};
-function toolChoiceEqual(a, b) {
-	if (a === b) return true;
-	if (typeof a === "string" || typeof b === "string") return a === b;
-	return a.name === b.name;
-}
-function toolsEqual(a, b) {
-	if (a.length !== b.length) return false;
-	for (let i = 0; i < a.length; i++) if (a[i]?.name !== b[i]?.name) return false;
-	return true;
-}
-function isSameCall(failed, success) {
-	return failed.model === success.model && failed.input.length === success.input.length && toolsEqual(failed.tools, success.tools) && toolChoiceEqual(failed.tool_choice, success.tool_choice);
-}
-function groupRetryAttempts(events) {
-	const attempts = /* @__PURE__ */ new Map();
-	const pendingFailed = /* @__PURE__ */ new Map();
-	const dropIndices = /* @__PURE__ */ new Set();
-	for (const [i, e] of events.entries()) {
-		if (e.event !== "model") continue;
-		const m = e;
-		const key = m.span_id ?? "";
-		if (m.error != null) {
-			const run = pendingFailed.get(key) ?? [];
-			run.push({
-				event: m,
-				index: i
-			});
-			pendingFailed.set(key, run);
-			continue;
-		}
-		const run = pendingFailed.get(key);
-		if (run && run.length > 0) {
-			const matches = run.filter((p) => isSameCall(p.event, m));
-			if (matches.length > 0) {
-				attempts.set(retryAttemptKey(m), [...matches.map((p) => p.event), m]);
-				for (const p of matches) dropIndices.add(p.index);
-			}
-			pendingFailed.delete(key);
-		}
-	}
-	if (dropIndices.size === 0) return {
-		events,
-		attempts
-	};
-	return {
-		events: events.filter((_, i) => !dropIndices.has(i)),
-		attempts
-	};
-}
 // ../../packages/inspect-components/src/transcript/ModelEventView.tsx
 var ModelEventView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(124);
-	const { eventNode, showToolCalls, className, context, eventCallbacks } = t0;
+	const $ = (0, import_compiler_runtime.c)(130);
+	const { eventNode, showToolCalls, className, context, eventCallbacks, beforeSummary, afterSummary } = t0;
 	const successEvent = eventNode.event;
 	const attempts = context?.retryAttempts?.get(retryAttemptKey(successEvent));
 	let t1;
@@ -81387,8 +81448,17 @@ var ModelEventView = (t0) => {
 		$[57] = t16;
 	} else t16 = $[57];
 	let t17;
-	if ($[58] !== context?.inlineExpansionUX || $[59] !== hasHiddenMessages || $[60] !== showAllMessages) {
-		t17 = context?.inlineExpansionUX && hasHiddenMessages && !showAllMessages && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+	if ($[58] !== beforeSummary) {
+		t17 = beforeSummary ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: ModelEventView_module_default.beforeSummary,
+			children: beforeSummary
+		}) : null;
+		$[58] = beforeSummary;
+		$[59] = t17;
+	} else t17 = $[59];
+	let t18;
+	if ($[60] !== context?.inlineExpansionUX || $[61] !== hasHiddenMessages || $[62] !== showAllMessages) {
+		t18 = context?.inlineExpansionUX && hasHiddenMessages && !showAllMessages && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: clsx("text-size-small", ModelEventView_module_default.showAllLink),
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
 				type: "button",
@@ -81401,40 +81471,40 @@ var ModelEventView = (t0) => {
 				}), "Show all messages"]
 			})
 		});
-		$[58] = context?.inlineExpansionUX;
-		$[59] = hasHiddenMessages;
-		$[60] = showAllMessages;
-		$[61] = t17;
-	} else t17 = $[61];
-	const t18 = `${eventNode.id}-model-output`;
-	const t19 = context?.toolEventIds || showToolCalls ? "complete" : "omit";
-	let t20;
-	if ($[62] !== collapseSummaryToolMessages || $[63] !== t19) {
-		t20 = {
-			callStyle: t19,
+		$[60] = context?.inlineExpansionUX;
+		$[61] = hasHiddenMessages;
+		$[62] = showAllMessages;
+		$[63] = t18;
+	} else t18 = $[63];
+	const t19 = `${eventNode.id}-model-output`;
+	const t20 = context?.toolEventIds || showToolCalls ? "complete" : "omit";
+	let t21;
+	if ($[64] !== collapseSummaryToolMessages || $[65] !== t20) {
+		t21 = {
+			callStyle: t20,
 			collapseToolMessages: collapseSummaryToolMessages
 		};
-		$[62] = collapseSummaryToolMessages;
-		$[63] = t19;
-		$[64] = t20;
-	} else t20 = $[64];
-	let t21;
-	if ($[65] !== summaryLabels || $[66] !== summaryMessages || $[67] !== t18 || $[68] !== t20) {
-		t21 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChatView, {
-			id: t18,
+		$[64] = collapseSummaryToolMessages;
+		$[65] = t20;
+		$[66] = t21;
+	} else t21 = $[66];
+	let t22;
+	if ($[67] !== summaryLabels || $[68] !== summaryMessages || $[69] !== t19 || $[70] !== t21) {
+		t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChatView, {
+			id: t19,
 			messages: summaryMessages,
-			tools: t20,
+			tools: t21,
 			labels: summaryLabels
 		});
-		$[65] = summaryLabels;
-		$[66] = summaryMessages;
-		$[67] = t18;
-		$[68] = t20;
-		$[69] = t21;
-	} else t21 = $[69];
-	let t22;
-	if ($[70] !== event.error || $[71] !== event.pending || $[72] !== isCancelled) {
-		t22 = isCancelled ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[67] = summaryLabels;
+		$[68] = summaryMessages;
+		$[69] = t19;
+		$[70] = t21;
+		$[71] = t22;
+	} else t22 = $[71];
+	let t23;
+	if ($[72] !== event.error || $[73] !== event.pending || $[74] !== isCancelled) {
+		t23 = isCancelled ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: ModelEventView_module_default.cancelled,
 			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "cancel" }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { children: event.error })]
 		}) : event.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventSection, {
@@ -81447,30 +81517,43 @@ var ModelEventView = (t0) => {
 			className: clsx(ModelEventView_module_default.progress),
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(GeneratingIndicator, {})
 		}) : void 0;
-		$[70] = event.error;
-		$[71] = event.pending;
-		$[72] = isCancelled;
-		$[73] = t22;
-	} else t22 = $[73];
-	let t23;
-	if ($[74] !== t17 || $[75] !== t21 || $[76] !== t22) {
-		t23 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[72] = event.error;
+		$[73] = event.pending;
+		$[74] = isCancelled;
+		$[75] = t23;
+	} else t23 = $[75];
+	let t24;
+	if ($[76] !== afterSummary) {
+		t24 = afterSummary ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: ModelEventView_module_default.afterSummary,
+			children: afterSummary
+		}) : null;
+		$[76] = afterSummary;
+		$[77] = t24;
+	} else t24 = $[77];
+	let t25;
+	if ($[78] !== t17 || $[79] !== t18 || $[80] !== t22 || $[81] !== t23 || $[82] !== t24) {
+		t25 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			"data-name": "Summary",
 			className: ModelEventView_module_default.container,
 			children: [
 				t17,
-				t21,
-				t22
+				t18,
+				t22,
+				t23,
+				t24
 			]
 		});
-		$[74] = t17;
-		$[75] = t21;
-		$[76] = t22;
-		$[77] = t23;
-	} else t23 = $[77];
-	let t24;
-	if ($[78] !== event.completed || $[79] !== event.output.usage || $[80] !== event.timestamp || $[81] !== event.working_time) {
-		t24 = event.output.usage ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ModelUsagePanel, {
+		$[78] = t17;
+		$[79] = t18;
+		$[80] = t22;
+		$[81] = t23;
+		$[82] = t24;
+		$[83] = t25;
+	} else t25 = $[83];
+	let t26;
+	if ($[84] !== event.completed || $[85] !== event.output.usage || $[86] !== event.timestamp || $[87] !== event.working_time) {
+		t26 = event.output.usage ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ModelUsagePanel, {
 			usage: event.output.usage,
 			timing: {
 				timestamp: event.timestamp,
@@ -81478,26 +81561,26 @@ var ModelEventView = (t0) => {
 				working_time: event.working_time
 			}
 		}) : void 0;
-		$[78] = event.completed;
-		$[79] = event.output.usage;
-		$[80] = event.timestamp;
-		$[81] = event.working_time;
-		$[82] = t24;
-	} else t24 = $[82];
-	let t25;
-	if ($[83] !== firstChoice || $[84] !== showStopReason || $[85] !== stopDetails) {
-		t25 = showStopReason && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StopReasonBadge, {
+		$[84] = event.completed;
+		$[85] = event.output.usage;
+		$[86] = event.timestamp;
+		$[87] = event.working_time;
+		$[88] = t26;
+	} else t26 = $[88];
+	let t27;
+	if ($[89] !== firstChoice || $[90] !== showStopReason || $[91] !== stopDetails) {
+		t27 = showStopReason && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StopReasonBadge, {
 			reason: firstChoice.stop_reason,
 			details: stopDetails
 		});
-		$[83] = firstChoice;
-		$[84] = showStopReason;
-		$[85] = stopDetails;
-		$[86] = t25;
-	} else t25 = $[86];
-	let t26;
-	if ($[87] !== entries) {
-		t26 = Object.keys(entries).length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventSection, {
+		$[89] = firstChoice;
+		$[90] = showStopReason;
+		$[91] = stopDetails;
+		$[92] = t27;
+	} else t27 = $[92];
+	let t28;
+	if ($[93] !== entries) {
+		t28 = Object.keys(entries).length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventSection, {
 			title: "Configuration",
 			className: clsx(ModelEventView_module_default.tableSelection, ModelEventView_module_default.config),
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MetaDataGrid, {
@@ -81505,76 +81588,76 @@ var ModelEventView = (t0) => {
 				options: { plain: true }
 			})
 		});
-		$[87] = entries;
-		$[88] = t26;
-	} else t26 = $[88];
-	let t27;
-	if ($[89] !== event) {
-		t27 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ProviderIds, { event });
-		$[89] = event;
-		$[90] = t27;
-	} else t27 = $[90];
-	let t28;
-	if ($[91] !== t24 || $[92] !== t25 || $[93] !== t26 || $[94] !== t27) {
-		t28 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[93] = entries;
+		$[94] = t28;
+	} else t28 = $[94];
+	let t29;
+	if ($[95] !== event) {
+		t29 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ProviderIds, { event });
+		$[95] = event;
+		$[96] = t29;
+	} else t29 = $[96];
+	let t30;
+	if ($[97] !== t26 || $[98] !== t27 || $[99] !== t28 || $[100] !== t29) {
+		t30 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			"data-name": "Info",
 			className: ModelEventView_module_default.container,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: ModelEventView_module_default.all,
 				children: [
-					t24,
-					t25,
 					t26,
-					t27
+					t27,
+					t28,
+					t29
 				]
 			})
 		});
-		$[91] = t24;
-		$[92] = t25;
-		$[93] = t26;
-		$[94] = t27;
-		$[95] = t28;
-	} else t28 = $[95];
-	const t29 = `${eventNode.id}-model-input-full`;
-	let t30;
-	if ($[96] !== event.input || $[97] !== outputMessages) {
-		t30 = [...event.input, ...outputMessages];
-		$[96] = event.input;
-		$[97] = outputMessages;
-		$[98] = t30;
-	} else t30 = $[98];
-	const t31 = context?.hasToolEvents !== false;
+		$[97] = t26;
+		$[98] = t27;
+		$[99] = t28;
+		$[100] = t29;
+		$[101] = t30;
+	} else t30 = $[101];
+	const t31 = `${eventNode.id}-model-input-full`;
 	let t32;
-	if ($[99] !== t31) {
-		t32 = { collapseToolMessages: t31 };
-		$[99] = t31;
-		$[100] = t32;
-	} else t32 = $[100];
-	let t33;
-	if ($[101] === Symbol.for("react.memo_cache_sentinel")) {
-		t33 = { show: false };
-		$[101] = t33;
-	} else t33 = $[101];
+	if ($[102] !== event.input || $[103] !== outputMessages) {
+		t32 = [...event.input, ...outputMessages];
+		$[102] = event.input;
+		$[103] = outputMessages;
+		$[104] = t32;
+	} else t32 = $[104];
+	const t33 = context?.hasToolEvents !== false;
 	let t34;
-	if ($[102] !== t29 || $[103] !== t30 || $[104] !== t32) {
-		t34 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+	if ($[105] !== t33) {
+		t34 = { collapseToolMessages: t33 };
+		$[105] = t33;
+		$[106] = t34;
+	} else t34 = $[106];
+	let t35;
+	if ($[107] === Symbol.for("react.memo_cache_sentinel")) {
+		t35 = { show: false };
+		$[107] = t35;
+	} else t35 = $[107];
+	let t36;
+	if ($[108] !== t31 || $[109] !== t32 || $[110] !== t34) {
+		t36 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			"data-name": "Messages",
 			className: ModelEventView_module_default.container,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChatView, {
-				id: t29,
-				messages: t30,
-				tools: t32,
-				labels: t33
+				id: t31,
+				messages: t32,
+				tools: t34,
+				labels: t35
 			})
 		});
-		$[102] = t29;
-		$[103] = t30;
-		$[104] = t32;
-		$[105] = t34;
-	} else t34 = $[105];
-	let t35;
-	if ($[106] !== event.tool_choice || $[107] !== event.tools) {
-		t35 = event.tools.length > 1 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[108] = t31;
+		$[109] = t32;
+		$[110] = t34;
+		$[111] = t36;
+	} else t36 = $[111];
+	let t37;
+	if ($[112] !== event.tool_choice || $[113] !== event.tools) {
+		t37 = event.tools.length > 1 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			"data-name": "Tools",
 			className: ModelEventView_module_default.container,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolsConfig, {
@@ -81582,23 +81665,23 @@ var ModelEventView = (t0) => {
 				toolChoice: event.tool_choice
 			})
 		});
-		$[106] = event.tool_choice;
-		$[107] = event.tools;
-		$[108] = t35;
-	} else t35 = $[108];
-	let t36;
-	if ($[109] !== event.call) {
-		t36 = event.call ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(APIView, {
+		$[112] = event.tool_choice;
+		$[113] = event.tools;
+		$[114] = t37;
+	} else t37 = $[114];
+	let t38;
+	if ($[115] !== event.call) {
+		t38 = event.call ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(APIView, {
 			"data-name": "API",
 			call: event.call,
 			className: ModelEventView_module_default.container
 		}) : "";
-		$[109] = event.call;
-		$[110] = t36;
-	} else t36 = $[110];
-	let t37;
-	if ($[111] !== className || $[112] !== eventCallbacks || $[113] !== eventNode.id || $[114] !== t15 || $[115] !== t16 || $[116] !== t23 || $[117] !== t28 || $[118] !== t34 || $[119] !== t35 || $[120] !== t36 || $[121] !== titleString || $[122] !== turnNav) {
-		t37 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(EventPanel, {
+		$[115] = event.call;
+		$[116] = t38;
+	} else t38 = $[116];
+	let t39;
+	if ($[117] !== className || $[118] !== eventCallbacks || $[119] !== eventNode.id || $[120] !== t15 || $[121] !== t16 || $[122] !== t25 || $[123] !== t30 || $[124] !== t36 || $[125] !== t37 || $[126] !== t38 || $[127] !== titleString || $[128] !== turnNav) {
+		t39 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(EventPanel, {
 			eventNodeId: eventNode.id,
 			className,
 			title: titleString,
@@ -81609,28 +81692,28 @@ var ModelEventView = (t0) => {
 			eventCallbacks,
 			collapsibleContent: true,
 			children: [
-				t23,
-				t28,
-				t34,
-				t35,
-				t36
+				t25,
+				t30,
+				t36,
+				t37,
+				t38
 			]
 		});
-		$[111] = className;
-		$[112] = eventCallbacks;
-		$[113] = eventNode.id;
-		$[114] = t15;
-		$[115] = t16;
-		$[116] = t23;
-		$[117] = t28;
-		$[118] = t34;
-		$[119] = t35;
-		$[120] = t36;
-		$[121] = titleString;
-		$[122] = turnNav;
-		$[123] = t37;
-	} else t37 = $[123];
-	return t37;
+		$[117] = className;
+		$[118] = eventCallbacks;
+		$[119] = eventNode.id;
+		$[120] = t15;
+		$[121] = t16;
+		$[122] = t25;
+		$[123] = t30;
+		$[124] = t36;
+		$[125] = t37;
+		$[126] = t38;
+		$[127] = titleString;
+		$[128] = turnNav;
+		$[129] = t39;
+	} else t39 = $[129];
+	return t39;
 };
 var ProviderIds = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(11);
@@ -83177,21 +83260,22 @@ var SentinelEventView_module_default = {
 * One step's sentinel checks: a summary row naming the result that took
 * effect, expanding to the tree of every check (or a lone check's detail).
 */ var SentinelInset = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(67);
-	const { step, region, context, judged, judgedReplaced, showTime: t1 } = t0;
+	const $ = (0, import_compiler_runtime.c)(68);
+	const { step, region, context, judged, judgedReplaced, showTime: t1, showStage: t2 } = t0;
 	const showTime = t1 === void 0 ? true : t1;
+	const showStage = t2 === void 0 ? true : t2;
 	const [collapsed, setCollapsed] = useCollapsedState(`${step.id}-sentinel-checks`, true);
 	let T0;
 	let makeCiteUrl;
 	let single;
-	let t2;
 	let t3;
 	let t4;
 	let t5;
 	let t6;
+	let t7;
 	let tone;
 	let trimmed;
-	if ($[0] !== collapsed || $[1] !== context?.makeCiteUrl || $[2] !== judged || $[3] !== judgedReplaced || $[4] !== region || $[5] !== setCollapsed || $[6] !== showTime || $[7] !== step) {
+	if ($[0] !== collapsed || $[1] !== context?.makeCiteUrl || $[2] !== judged || $[3] !== judgedReplaced || $[4] !== region || $[5] !== setCollapsed || $[6] !== showStage || $[7] !== showTime || $[8] !== step) {
 		const look = lookOf(step);
 		tone = step.effective ? look.tone : "neutral";
 		single = step.rows.length === 1 ? step.rows[0] : void 0;
@@ -83199,97 +83283,98 @@ var SentinelEventView_module_default = {
 		const who = (single?.node ?? step.decider)?.event.path || void 0;
 		const modified = step.effective ? step.outcome?.event.modified : void 0;
 		makeCiteUrl = context?.makeCiteUrl;
-		let t7;
-		if ($[18] !== showTime || $[19] !== step.workingTime) {
-			t7 = showTime ? fmtShortDuration(step.workingTime) : void 0;
-			$[18] = showTime;
-			$[19] = step.workingTime;
-			$[20] = t7;
-		} else t7 = $[20];
-		const duration = t7;
+		let t8;
+		if ($[19] !== showTime || $[20] !== step.workingTime) {
+			t8 = showTime ? fmtShortDuration(step.workingTime) : void 0;
+			$[19] = showTime;
+			$[20] = step.workingTime;
+			$[21] = t8;
+		} else t8 = $[21];
+		const duration = t8;
 		const unjudged = step.verdict === "unjudged";
 		T0 = CheckInset;
-		t2 = region;
-		t3 = tone;
-		const t8 = look.icon;
-		const t9 = look.iconClass;
-		const t10 = look.word;
-		const t11 = look.textClass;
-		let t12;
-		if ($[21] !== step.remote) {
-			t12 = step.remote ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RemoteChip, { remote: step.remote }) : null;
-			$[21] = step.remote;
-			$[22] = t12;
-		} else t12 = $[22];
-		const t13 = step.scores;
-		let t14;
-		if ($[23] !== step.reason || $[24] !== unjudged) {
-			t14 = unjudged && step.reason ? `— ${unjudgedReasonText(step.reason)}` : step.reason;
-			$[23] = step.reason;
-			$[24] = unjudged;
-			$[25] = t14;
-		} else t14 = $[25];
-		const t15 = look.reasonClass;
-		let t16;
-		if ($[26] !== makeCiteUrl || $[27] !== step.reasonReferences) {
-			t16 = citeReferences(step.reasonReferences, makeCiteUrl);
-			$[26] = makeCiteUrl;
-			$[27] = step.reasonReferences;
-			$[28] = t16;
-		} else t16 = $[28];
-		const t17 = step.error;
-		const t18 = step.audit;
-		let t19;
-		if ($[29] !== step) {
-			t19 = stepTimeTitle(step);
-			$[29] = step;
-			$[30] = t19;
-		} else t19 = $[30];
+		t3 = region;
+		t4 = tone;
+		const t9 = look.icon;
+		const t10 = look.iconClass;
+		const t11 = look.word;
+		const t12 = look.textClass;
+		let t13;
+		if ($[22] !== step.remote) {
+			t13 = step.remote ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RemoteChip, { remote: step.remote }) : null;
+			$[22] = step.remote;
+			$[23] = t13;
+		} else t13 = $[23];
+		const t14 = step.scores;
+		let t15;
+		if ($[24] !== step.reason || $[25] !== unjudged) {
+			t15 = unjudged && step.reason ? `— ${unjudgedReasonText(step.reason)}` : step.reason;
+			$[24] = step.reason;
+			$[25] = unjudged;
+			$[26] = t15;
+		} else t15 = $[26];
+		const t16 = look.reasonClass;
+		let t17;
+		if ($[27] !== makeCiteUrl || $[28] !== step.reasonReferences) {
+			t17 = citeReferences(step.reasonReferences, makeCiteUrl);
+			$[27] = makeCiteUrl;
+			$[28] = step.reasonReferences;
+			$[29] = t17;
+		} else t17 = $[29];
+		const t18 = step.error;
+		const t19 = step.audit;
 		let t20;
-		if ($[31] !== collapsed || $[32] !== setCollapsed || $[33] !== single || $[34] !== step.rows.length || $[35] !== trimmed) {
-			t20 = trimmed ? void 0 : {
+		if ($[30] !== step) {
+			t20 = stepTimeTitle(step);
+			$[30] = step;
+			$[31] = t20;
+		} else t20 = $[31];
+		let t21;
+		if ($[32] !== collapsed || $[33] !== setCollapsed || $[34] !== single || $[35] !== step.rows.length || $[36] !== trimmed) {
+			t21 = trimmed ? void 0 : {
 				label: single ? "details" : `${step.rows.length} checks`,
 				open: !collapsed,
 				onToggle: () => setCollapsed(!collapsed)
 			};
-			$[31] = collapsed;
-			$[32] = setCollapsed;
-			$[33] = single;
-			$[34] = step.rows.length;
-			$[35] = trimmed;
-			$[36] = t20;
-		} else t20 = $[36];
-		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckSummary, {
-			icon: t8,
-			iconClassName: t9,
-			verdict: t10,
-			verdictClassName: t11,
-			badge: t12,
+			$[32] = collapsed;
+			$[33] = setCollapsed;
+			$[34] = single;
+			$[35] = step.rows.length;
+			$[36] = trimmed;
+			$[37] = t21;
+		} else t21 = $[37];
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckSummary, {
+			icon: t9,
+			iconClassName: t10,
+			verdict: t11,
+			verdictClassName: t12,
+			badge: t13,
 			who,
-			scores: t13,
-			reason: t14,
-			reasonClassName: t15,
-			references: t16,
-			error: t17,
-			flagged: t18,
+			scores: t14,
+			reason: t15,
+			reasonClassName: t16,
+			references: t17,
+			error: t18,
+			flagged: t19,
 			failed: single ? 0 : step.failed,
 			clampReason: collapsed,
+			stage: showStage && (trimmed || !collapsed) ? sentinelStageNames[step.stage] : void 0,
 			time: duration ? `${unjudged ? "stopped after" : "judged in"} ${duration}` : void 0,
-			timeTitle: t19,
-			toggle: t20
+			timeTitle: t20,
+			toggle: t21
 		});
-		if ($[37] !== judged || $[38] !== judgedReplaced || $[39] !== modified || $[40] !== step.verdict) {
-			t5 = step.verdict === "modify" && modified && judged && !sameArguments(judged.arguments, modified.arguments) ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ReplacedCall, {
+		if ($[38] !== judged || $[39] !== judgedReplaced || $[40] !== modified || $[41] !== step.verdict) {
+			t6 = step.verdict === "modify" && modified && judged && !sameArguments(judged.arguments, modified.arguments) ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ReplacedCall, {
 				call: judged,
 				label: judgedReplaced ? "replaced" : "proposed"
 			}) : null;
-			$[37] = judged;
-			$[38] = judgedReplaced;
-			$[39] = modified;
-			$[40] = step.verdict;
-			$[41] = t5;
-		} else t5 = $[41];
-		t6 = trimmed && step.remote ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			$[38] = judged;
+			$[39] = judgedReplaced;
+			$[40] = modified;
+			$[41] = step.verdict;
+			$[42] = t6;
+		} else t6 = $[42];
+		t7 = trimmed && step.remote ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: clsx(SentinelEventView_module_default.detail, toneDetailClass(tone)),
 			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 				className: SentinelEventView_module_default.noExplanation,
@@ -83302,95 +83387,96 @@ var SentinelEventView_module_default = {
 		$[3] = judgedReplaced;
 		$[4] = region;
 		$[5] = setCollapsed;
-		$[6] = showTime;
-		$[7] = step;
-		$[8] = T0;
-		$[9] = makeCiteUrl;
-		$[10] = single;
-		$[11] = t2;
+		$[6] = showStage;
+		$[7] = showTime;
+		$[8] = step;
+		$[9] = T0;
+		$[10] = makeCiteUrl;
+		$[11] = single;
 		$[12] = t3;
 		$[13] = t4;
 		$[14] = t5;
 		$[15] = t6;
-		$[16] = tone;
-		$[17] = trimmed;
+		$[16] = t7;
+		$[17] = tone;
+		$[18] = trimmed;
 	} else {
-		T0 = $[8];
-		makeCiteUrl = $[9];
-		single = $[10];
-		t2 = $[11];
+		T0 = $[9];
+		makeCiteUrl = $[10];
+		single = $[11];
 		t3 = $[12];
 		t4 = $[13];
 		t5 = $[14];
 		t6 = $[15];
-		tone = $[16];
-		trimmed = $[17];
+		t7 = $[16];
+		tone = $[17];
+		trimmed = $[18];
 	}
-	let t7;
-	if ($[42] !== collapsed || $[43] !== makeCiteUrl || $[44] !== single || $[45] !== trimmed) {
-		t7 = !trimmed && !collapsed && single ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckDetail, {
+	let t8;
+	if ($[43] !== collapsed || $[44] !== makeCiteUrl || $[45] !== single || $[46] !== trimmed) {
+		t8 = !trimmed && !collapsed && single ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckDetail, {
 			row: single,
 			showFunction: false,
 			makeCiteUrl
 		}) : null;
-		$[42] = collapsed;
-		$[43] = makeCiteUrl;
-		$[44] = single;
-		$[45] = trimmed;
-		$[46] = t7;
-	} else t7 = $[46];
-	let t8;
-	if ($[47] !== collapsed || $[48] !== makeCiteUrl || $[49] !== single || $[50] !== step || $[51] !== tone || $[52] !== trimmed) {
-		t8 = !trimmed && !collapsed && !single ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckTree, {
+		$[43] = collapsed;
+		$[44] = makeCiteUrl;
+		$[45] = single;
+		$[46] = trimmed;
+		$[47] = t8;
+	} else t8 = $[47];
+	let t9;
+	if ($[48] !== collapsed || $[49] !== makeCiteUrl || $[50] !== single || $[51] !== step || $[52] !== tone || $[53] !== trimmed) {
+		t9 = !trimmed && !collapsed && !single ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckTree, {
 			step,
 			tone,
 			makeCiteUrl
 		}) : null;
-		$[47] = collapsed;
-		$[48] = makeCiteUrl;
-		$[49] = single;
-		$[50] = step;
-		$[51] = tone;
-		$[52] = trimmed;
-		$[53] = t8;
-	} else t8 = $[53];
-	let t9;
-	if ($[54] !== context || $[55] !== step.modelCalls) {
-		t9 = step.modelCalls[0] ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ModelCallsNote, {
+		$[48] = collapsed;
+		$[49] = makeCiteUrl;
+		$[50] = single;
+		$[51] = step;
+		$[52] = tone;
+		$[53] = trimmed;
+		$[54] = t9;
+	} else t9 = $[54];
+	let t10;
+	if ($[55] !== context || $[56] !== step.modelCalls) {
+		t10 = step.modelCalls[0] ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ModelCallsNote, {
 			id: step.modelCalls[0].id,
 			modelCalls: step.modelCalls,
 			context
 		}) : null;
-		$[54] = context;
-		$[55] = step.modelCalls;
-		$[56] = t9;
-	} else t9 = $[56];
-	let t10;
-	if ($[57] !== T0 || $[58] !== t2 || $[59] !== t3 || $[60] !== t4 || $[61] !== t5 || $[62] !== t6 || $[63] !== t7 || $[64] !== t8 || $[65] !== t9) {
-		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T0, {
-			region: t2,
-			tone: t3,
+		$[55] = context;
+		$[56] = step.modelCalls;
+		$[57] = t10;
+	} else t10 = $[57];
+	let t11;
+	if ($[58] !== T0 || $[59] !== t10 || $[60] !== t3 || $[61] !== t4 || $[62] !== t5 || $[63] !== t6 || $[64] !== t7 || $[65] !== t8 || $[66] !== t9) {
+		t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T0, {
+			region: t3,
+			tone: t4,
 			children: [
-				t4,
 				t5,
 				t6,
 				t7,
 				t8,
-				t9
+				t9,
+				t10
 			]
 		});
-		$[57] = T0;
-		$[58] = t2;
-		$[59] = t3;
-		$[60] = t4;
-		$[61] = t5;
-		$[62] = t6;
-		$[63] = t7;
-		$[64] = t8;
-		$[65] = t9;
-		$[66] = t10;
-	} else t10 = $[66];
-	return t10;
+		$[58] = T0;
+		$[59] = t10;
+		$[60] = t3;
+		$[61] = t4;
+		$[62] = t5;
+		$[63] = t6;
+		$[64] = t7;
+		$[65] = t8;
+		$[66] = t9;
+		$[67] = t11;
+	} else t11 = $[67];
+	return t11;
 };
 /** "Started …" and "Finished …" on two lines, for a step's time. */ var stepTimeTitle = (step) => {
 	const lines = [step.started ? `Started ${fmtInstant(step.started)}` : null, step.completed ? `Finished ${fmtInstant(step.completed)}` : null].filter(Boolean);
@@ -84177,7 +84263,7 @@ var isInactive = (event) => event.status !== "reported";
 	return t11;
 };
 /** A step outside any tool panel, e.g. a model-stage step, as an event row. */ var SentinelStepRow = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(16);
+	const $ = (0, import_compiler_runtime.c)(17);
 	const { step, context, eventNodeId, className } = t0;
 	let t1;
 	if ($[0] !== step.workingTime) {
@@ -84209,40 +84295,46 @@ var isInactive = (event) => event.status !== "reported";
 			step,
 			region: "output",
 			context,
-			showTime: false
+			showTime: false,
+			showStage: false
 		});
 		$[5] = context;
 		$[6] = step;
 		$[7] = t3;
 	} else t3 = $[7];
-	const t4 = sentinelStageLabels[step.stage];
-	let t5;
-	if ($[8] !== t4) {
-		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
-			className: "text-style-secondary",
-			children: t4
-		});
+	let t4;
+	if ($[8] === Symbol.for("react.memo_cache_sentinel")) {
+		t4 = clsx("text-style-secondary", checkClasses.mono);
 		$[8] = t4;
-		$[9] = t5;
-	} else t5 = $[9];
+	} else t4 = $[8];
+	const t5 = sentinelStageNames[step.stage];
 	let t6;
-	if ($[10] !== className || $[11] !== eventNodeId || $[12] !== t2 || $[13] !== t3 || $[14] !== t5) {
-		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventRow, {
+	if ($[9] !== t5) {
+		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: t4,
+			children: t5
+		});
+		$[9] = t5;
+		$[10] = t6;
+	} else t6 = $[10];
+	let t7;
+	if ($[11] !== className || $[12] !== eventNodeId || $[13] !== t2 || $[14] !== t3 || $[15] !== t6) {
+		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventRow, {
 			eventNodeId,
 			title: t2,
 			icon: "sentinel",
 			className,
 			below: t3,
-			children: t5
+			children: t6
 		});
-		$[10] = className;
-		$[11] = eventNodeId;
-		$[12] = t2;
-		$[13] = t3;
-		$[14] = t5;
+		$[11] = className;
+		$[12] = eventNodeId;
+		$[13] = t2;
+		$[14] = t3;
 		$[15] = t6;
-	} else t6 = $[15];
-	return t6;
+		$[16] = t7;
+	} else t7 = $[16];
+	return t7;
 };
 /** A sentinel step outside any tool panel, e.g. a model-stage step. */ var SentinelEventView = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(8);
@@ -88604,7 +88696,7 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 /**
 * Renders the event based on its type.
 */ var RenderedEventNodeInner = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(178);
+	const $ = (0, import_compiler_runtime.c)(189);
 	const { node, next, className, context, renderAgentCard, eventCallbacks } = t0;
 	const selectRow = useTimelineRowSelect();
 	switch (node.event.event) {
@@ -88743,87 +88835,121 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 		}
 		case "model": {
 			let t1;
-			if ($[35] !== node) {
-				t1 = eventNodeOf(node, "model");
-				$[35] = node;
-				$[36] = t1;
-			} else t1 = $[36];
-			const t2 = next?.event.event !== "tool";
-			let t3;
-			if ($[37] !== className || $[38] !== context || $[39] !== eventCallbacks || $[40] !== t1 || $[41] !== t2) {
-				t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ModelEventView, {
-					eventNode: t1,
-					showToolCalls: t2,
+			if ($[35] !== context?.modelSentinels || $[36] !== node.id) {
+				t1 = context?.modelSentinels?.get(node.id);
+				$[35] = context?.modelSentinels;
+				$[36] = node.id;
+				$[37] = t1;
+			} else t1 = $[37];
+			const sentinels = t1;
+			let t2;
+			if ($[38] !== node) {
+				t2 = eventNodeOf(node, "model");
+				$[38] = node;
+				$[39] = t2;
+			} else t2 = $[39];
+			const t3 = next?.event.event !== "tool";
+			let t4;
+			if ($[40] !== context || $[41] !== sentinels) {
+				t4 = sentinels?.before ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelInset, {
+					step: sentinels.before,
+					region: "input",
+					context
+				}) : void 0;
+				$[40] = context;
+				$[41] = sentinels;
+				$[42] = t4;
+			} else t4 = $[42];
+			let t5;
+			if ($[43] !== context || $[44] !== sentinels) {
+				t5 = sentinels?.after ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelInset, {
+					step: sentinels.after,
+					region: "output",
+					context
+				}) : void 0;
+				$[43] = context;
+				$[44] = sentinels;
+				$[45] = t5;
+			} else t5 = $[45];
+			let t6;
+			if ($[46] !== className || $[47] !== context || $[48] !== eventCallbacks || $[49] !== t2 || $[50] !== t3 || $[51] !== t4 || $[52] !== t5) {
+				t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ModelEventView, {
+					eventNode: t2,
+					showToolCalls: t3,
 					className,
 					context,
-					eventCallbacks
+					eventCallbacks,
+					beforeSummary: t4,
+					afterSummary: t5
 				});
-				$[37] = className;
-				$[38] = context;
-				$[39] = eventCallbacks;
-				$[40] = t1;
-				$[41] = t2;
-				$[42] = t3;
-			} else t3 = $[42];
-			return t3;
+				$[46] = className;
+				$[47] = context;
+				$[48] = eventCallbacks;
+				$[49] = t2;
+				$[50] = t3;
+				$[51] = t4;
+				$[52] = t5;
+				$[53] = t6;
+			} else t6 = $[53];
+			return t6;
 		}
 		case "score": {
 			let t1;
-			if ($[43] !== node) {
+			if ($[54] !== node) {
 				t1 = eventNodeOf(node, "score");
-				$[43] = node;
-				$[44] = t1;
-			} else t1 = $[44];
+				$[54] = node;
+				$[55] = t1;
+			} else t1 = $[55];
 			let t2;
-			if ($[45] !== className || $[46] !== t1) {
+			if ($[56] !== className || $[57] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScoreEventView, {
 					eventNode: t1,
 					className
 				});
-				$[45] = className;
-				$[46] = t1;
-				$[47] = t2;
-			} else t2 = $[47];
+				$[56] = className;
+				$[57] = t1;
+				$[58] = t2;
+			} else t2 = $[58];
 			return t2;
 		}
 		case "score_edit": {
 			let t1;
-			if ($[48] !== node) {
+			if ($[59] !== node) {
 				t1 = eventNodeOf(node, "score_edit");
-				$[48] = node;
-				$[49] = t1;
-			} else t1 = $[49];
+				$[59] = node;
+				$[60] = t1;
+			} else t1 = $[60];
 			let t2;
-			if ($[50] !== className || $[51] !== t1) {
+			if ($[61] !== className || $[62] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScoreEditEventView, {
 					eventNode: t1,
 					className
 				});
-				$[50] = className;
-				$[51] = t1;
-				$[52] = t2;
-			} else t2 = $[52];
+				$[61] = className;
+				$[62] = t1;
+				$[63] = t2;
+			} else t2 = $[63];
 			return t2;
 		}
 		case "state": {
 			let t1;
-			if ($[53] !== node) {
+			if ($[64] !== node) {
 				t1 = eventNodeOf(node, "state");
-				$[53] = node;
-				$[54] = t1;
-			} else t1 = $[54];
+				$[64] = node;
+				$[65] = t1;
+			} else t1 = $[65];
 			let t2;
-			if ($[55] !== className || $[56] !== eventCallbacks || $[57] !== t1) {
+			if ($[66] !== className || $[67] !== eventCallbacks || $[68] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateEventView, {
 					eventNode: t1,
 					className,
 					eventCallbacks
 				});
-				$[55] = className;
-				$[56] = eventCallbacks;
-				$[57] = t1;
-				$[58] = t2;
-			} else t2 = $[58];
+				$[66] = className;
+				$[67] = eventCallbacks;
+				$[68] = t1;
+				$[69] = t2;
+			} else t2 = $[69];
 			return t2;
 		}
 		case "span_begin": {
@@ -88832,199 +88958,199 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 				const data = isRecord(metadata) ? metadata.fork_nav : void 0;
 				if (!isForkNavData(data)) return null;
 				let t1;
-				if ($[59] !== data) {
+				if ($[70] !== data) {
 					t1 = forkNavToBranchPointProps(data);
-					$[59] = data;
-					$[60] = t1;
-				} else t1 = $[60];
+					$[70] = data;
+					$[71] = t1;
+				} else t1 = $[71];
 				const props = t1;
 				if (!props) return null;
 				let t2;
-				if ($[61] !== data || $[62] !== selectRow) {
+				if ($[72] !== data || $[73] !== selectRow) {
 					t2 = (label, anchorEl) => {
 						const rowKey = findRowKeyForLabel(data, label);
 						if (rowKey) selectRow?.(rowKey, anchorEl);
 					};
-					$[61] = data;
-					$[62] = selectRow;
-					$[63] = t2;
-				} else t2 = $[63];
+					$[72] = data;
+					$[73] = selectRow;
+					$[74] = t2;
+				} else t2 = $[74];
 				let t3;
-				if ($[64] !== className || $[65] !== props || $[66] !== t2) {
+				if ($[75] !== className || $[76] !== props || $[77] !== t2) {
 					t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(BranchPoint, {
 						...props,
 						className,
 						onSelect: t2
 					});
-					$[64] = className;
-					$[65] = props;
-					$[66] = t2;
-					$[67] = t3;
-				} else t3 = $[67];
+					$[75] = className;
+					$[76] = props;
+					$[77] = t2;
+					$[78] = t3;
+				} else t3 = $[78];
 				return t3;
 			}
 			let t1;
-			if ($[68] !== context?.standaloneSentinels || $[69] !== node.id) {
+			if ($[79] !== context?.standaloneSentinels || $[80] !== node.id) {
 				t1 = context?.standaloneSentinels?.get(node.id);
-				$[68] = context?.standaloneSentinels;
-				$[69] = node.id;
-				$[70] = t1;
-			} else t1 = $[70];
+				$[79] = context?.standaloneSentinels;
+				$[80] = node.id;
+				$[81] = t1;
+			} else t1 = $[81];
 			const sentinelStep = t1;
 			if (sentinelStep) {
 				let t2;
-				if ($[71] !== className || $[72] !== context || $[73] !== node.id || $[74] !== sentinelStep) {
+				if ($[82] !== className || $[83] !== context || $[84] !== node.id || $[85] !== sentinelStep) {
 					t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelStepRow, {
 						step: sentinelStep,
 						eventNodeId: node.id,
 						context,
 						className
 					});
-					$[71] = className;
-					$[72] = context;
-					$[73] = node.id;
-					$[74] = sentinelStep;
-					$[75] = t2;
-				} else t2 = $[75];
+					$[82] = className;
+					$[83] = context;
+					$[84] = node.id;
+					$[85] = sentinelStep;
+					$[86] = t2;
+				} else t2 = $[86];
 				return t2;
 			}
 			if (node.event.type === "empty_branch") {
 				let t2;
-				if ($[76] !== node) {
+				if ($[87] !== node) {
 					t2 = eventNodeOf(node, "span_begin");
-					$[76] = node;
-					$[77] = t2;
-				} else t2 = $[77];
+					$[87] = node;
+					$[88] = t2;
+				} else t2 = $[88];
 				let t3;
-				if ($[78] !== className || $[79] !== t2) {
+				if ($[89] !== className || $[90] !== t2) {
 					t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EmptyBranchView, {
 						eventNode: t2,
 						className
 					});
-					$[78] = className;
-					$[79] = t2;
-					$[80] = t3;
-				} else t3 = $[80];
+					$[89] = className;
+					$[90] = t2;
+					$[91] = t3;
+				} else t3 = $[91];
 				return t3;
 			}
 			if (renderAgentCard && node.sourceSpan) {
 				const spanType = node.sourceSpan.spanType;
 				if (spanType === "agent" || spanType === "branch") {
 					let t2;
-					if ($[81] !== className || $[82] !== node || $[83] !== renderAgentCard) {
+					if ($[92] !== className || $[93] !== node || $[94] !== renderAgentCard) {
 						t2 = renderAgentCard(node, className);
-						$[81] = className;
-						$[82] = node;
-						$[83] = renderAgentCard;
-						$[84] = t2;
-					} else t2 = $[84];
+						$[92] = className;
+						$[93] = node;
+						$[94] = renderAgentCard;
+						$[95] = t2;
+					} else t2 = $[95];
 					let t3;
-					if ($[85] !== t2) {
+					if ($[96] !== t2) {
 						t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: t2 });
-						$[85] = t2;
-						$[86] = t3;
-					} else t3 = $[86];
+						$[96] = t2;
+						$[97] = t3;
+					} else t3 = $[97];
 					return t3;
 				}
 			}
 			let t2;
-			if ($[87] !== node) {
+			if ($[98] !== node) {
 				t2 = eventNodeOf(node, "span_begin");
-				$[87] = node;
-				$[88] = t2;
-			} else t2 = $[88];
+				$[98] = node;
+				$[99] = t2;
+			} else t2 = $[99];
 			let t3;
-			if ($[89] !== className || $[90] !== eventCallbacks || $[91] !== node.children || $[92] !== t2) {
+			if ($[100] !== className || $[101] !== eventCallbacks || $[102] !== node.children || $[103] !== t2) {
 				t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SpanEventView, {
 					eventNode: t2,
 					childNodes: node.children,
 					className,
 					eventCallbacks
 				});
-				$[89] = className;
-				$[90] = eventCallbacks;
-				$[91] = node.children;
-				$[92] = t2;
-				$[93] = t3;
-			} else t3 = $[93];
+				$[100] = className;
+				$[101] = eventCallbacks;
+				$[102] = node.children;
+				$[103] = t2;
+				$[104] = t3;
+			} else t3 = $[104];
 			return t3;
 		}
 		case "step": {
 			let t1;
-			if ($[94] !== node) {
+			if ($[105] !== node) {
 				t1 = eventNodeOf(node, "step");
-				$[94] = node;
-				$[95] = t1;
-			} else t1 = $[95];
+				$[105] = node;
+				$[106] = t1;
+			} else t1 = $[106];
 			let t2;
-			if ($[96] !== className || $[97] !== eventCallbacks || $[98] !== node.children || $[99] !== t1) {
+			if ($[107] !== className || $[108] !== eventCallbacks || $[109] !== node.children || $[110] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SpanEventView, {
 					eventNode: t1,
 					childNodes: node.children,
 					className,
 					eventCallbacks
 				});
-				$[96] = className;
-				$[97] = eventCallbacks;
-				$[98] = node.children;
-				$[99] = t1;
-				$[100] = t2;
-			} else t2 = $[100];
+				$[107] = className;
+				$[108] = eventCallbacks;
+				$[109] = node.children;
+				$[110] = t1;
+				$[111] = t2;
+			} else t2 = $[111];
 			return t2;
 		}
 		case "store": {
 			let t1;
-			if ($[101] !== node) {
+			if ($[112] !== node) {
 				t1 = eventNodeOf(node, "store");
-				$[101] = node;
-				$[102] = t1;
-			} else t1 = $[102];
+				$[112] = node;
+				$[113] = t1;
+			} else t1 = $[113];
 			let t2;
-			if ($[103] !== className || $[104] !== eventCallbacks || $[105] !== t1) {
+			if ($[114] !== className || $[115] !== eventCallbacks || $[116] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateEventView, {
 					eventNode: t1,
 					className,
 					eventCallbacks
 				});
-				$[103] = className;
-				$[104] = eventCallbacks;
-				$[105] = t1;
-				$[106] = t2;
-			} else t2 = $[106];
+				$[114] = className;
+				$[115] = eventCallbacks;
+				$[116] = t1;
+				$[117] = t2;
+			} else t2 = $[117];
 			return t2;
 		}
 		case "subtask": {
 			let t1;
-			if ($[107] !== node) {
+			if ($[118] !== node) {
 				t1 = eventNodeOf(node, "subtask");
-				$[107] = node;
-				$[108] = t1;
-			} else t1 = $[108];
+				$[118] = node;
+				$[119] = t1;
+			} else t1 = $[119];
 			let t2;
-			if ($[109] !== className || $[110] !== eventCallbacks || $[111] !== node.children || $[112] !== t1) {
+			if ($[120] !== className || $[121] !== eventCallbacks || $[122] !== node.children || $[123] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SubtaskEventView, {
 					eventNode: t1,
 					className,
 					childNodes: node.children,
 					eventCallbacks
 				});
-				$[109] = className;
-				$[110] = eventCallbacks;
-				$[111] = node.children;
-				$[112] = t1;
-				$[113] = t2;
-			} else t2 = $[113];
+				$[120] = className;
+				$[121] = eventCallbacks;
+				$[122] = node.children;
+				$[123] = t1;
+				$[124] = t2;
+			} else t2 = $[124];
 			return t2;
 		}
 		case "tool": {
 			let t1;
-			if ($[114] !== node) {
+			if ($[125] !== node) {
 				t1 = eventNodeOf(node, "tool");
-				$[114] = node;
-				$[115] = t1;
-			} else t1 = $[115];
+				$[125] = node;
+				$[126] = t1;
+			} else t1 = $[126];
 			let t2;
-			if ($[116] !== className || $[117] !== context || $[118] !== eventCallbacks || $[119] !== node.children || $[120] !== t1) {
+			if ($[127] !== className || $[128] !== context || $[129] !== eventCallbacks || $[130] !== node.children || $[131] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolEventView, {
 					eventNode: t1,
 					className,
@@ -89032,216 +89158,216 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 					context,
 					eventCallbacks
 				});
-				$[116] = className;
-				$[117] = context;
-				$[118] = eventCallbacks;
-				$[119] = node.children;
-				$[120] = t1;
-				$[121] = t2;
-			} else t2 = $[121];
+				$[127] = className;
+				$[128] = context;
+				$[129] = eventCallbacks;
+				$[130] = node.children;
+				$[131] = t1;
+				$[132] = t2;
+			} else t2 = $[132];
 			return t2;
 		}
 		case "input": {
 			let t1;
-			if ($[122] !== node) {
+			if ($[133] !== node) {
 				t1 = eventNodeOf(node, "input");
-				$[122] = node;
-				$[123] = t1;
-			} else t1 = $[123];
+				$[133] = node;
+				$[134] = t1;
+			} else t1 = $[134];
 			let t2;
-			if ($[124] !== className || $[125] !== t1) {
+			if ($[135] !== className || $[136] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InputEventView, {
 					eventNode: t1,
 					className
 				});
-				$[124] = className;
-				$[125] = t1;
-				$[126] = t2;
-			} else t2 = $[126];
+				$[135] = className;
+				$[136] = t1;
+				$[137] = t2;
+			} else t2 = $[137];
 			return t2;
 		}
 		case "interrupt": {
 			let t1;
-			if ($[127] !== node) {
+			if ($[138] !== node) {
 				t1 = eventNodeOf(node, "interrupt");
-				$[127] = node;
-				$[128] = t1;
-			} else t1 = $[128];
+				$[138] = node;
+				$[139] = t1;
+			} else t1 = $[139];
 			let t2;
-			if ($[129] !== className || $[130] !== t1) {
+			if ($[140] !== className || $[141] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InterruptEventView, {
 					eventNode: t1,
 					className
 				});
-				$[129] = className;
-				$[130] = t1;
-				$[131] = t2;
-			} else t2 = $[131];
+				$[140] = className;
+				$[141] = t1;
+				$[142] = t2;
+			} else t2 = $[142];
 			return t2;
 		}
 		case "error": {
 			let t1;
-			if ($[132] !== node) {
+			if ($[143] !== node) {
 				t1 = eventNodeOf(node, "error");
-				$[132] = node;
-				$[133] = t1;
-			} else t1 = $[133];
+				$[143] = node;
+				$[144] = t1;
+			} else t1 = $[144];
 			let t2;
-			if ($[134] !== className || $[135] !== t1) {
+			if ($[145] !== className || $[146] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorEventView, {
 					eventNode: t1,
 					className
 				});
-				$[134] = className;
-				$[135] = t1;
-				$[136] = t2;
-			} else t2 = $[136];
+				$[145] = className;
+				$[146] = t1;
+				$[147] = t2;
+			} else t2 = $[147];
 			return t2;
 		}
 		case "approval": {
 			let t1;
-			if ($[137] !== node) {
+			if ($[148] !== node) {
 				t1 = eventNodeOf(node, "approval");
-				$[137] = node;
-				$[138] = t1;
-			} else t1 = $[138];
+				$[148] = node;
+				$[149] = t1;
+			} else t1 = $[149];
 			let t2;
-			if ($[139] !== className || $[140] !== t1) {
+			if ($[150] !== className || $[151] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ApprovalEventView, {
 					eventNode: t1,
 					className
 				});
-				$[139] = className;
-				$[140] = t1;
-				$[141] = t2;
-			} else t2 = $[141];
+				$[150] = className;
+				$[151] = t1;
+				$[152] = t2;
+			} else t2 = $[152];
 			return t2;
 		}
 		case "review": {
 			let t1;
-			if ($[142] !== node) {
+			if ($[153] !== node) {
 				t1 = eventNodeOf(node, "review");
-				$[142] = node;
-				$[143] = t1;
-			} else t1 = $[143];
+				$[153] = node;
+				$[154] = t1;
+			} else t1 = $[154];
 			let t2;
-			if ($[144] !== className || $[145] !== t1) {
+			if ($[155] !== className || $[156] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ReviewEventView, {
 					eventNode: t1,
 					className
 				});
-				$[144] = className;
-				$[145] = t1;
-				$[146] = t2;
-			} else t2 = $[146];
+				$[155] = className;
+				$[156] = t1;
+				$[157] = t2;
+			} else t2 = $[157];
 			return t2;
 		}
 		case "sentinel": {
 			let t1;
-			if ($[147] !== node) {
+			if ($[158] !== node) {
 				t1 = eventNodeOf(node, "sentinel");
-				$[147] = node;
-				$[148] = t1;
-			} else t1 = $[148];
+				$[158] = node;
+				$[159] = t1;
+			} else t1 = $[159];
 			let t2;
-			if ($[149] !== context?.standaloneSentinels || $[150] !== node.id) {
+			if ($[160] !== context?.standaloneSentinels || $[161] !== node.id) {
 				t2 = context?.standaloneSentinels?.get(node.id);
-				$[149] = context?.standaloneSentinels;
-				$[150] = node.id;
-				$[151] = t2;
-			} else t2 = $[151];
+				$[160] = context?.standaloneSentinels;
+				$[161] = node.id;
+				$[162] = t2;
+			} else t2 = $[162];
 			let t3;
-			if ($[152] !== className || $[153] !== context || $[154] !== t1 || $[155] !== t2) {
+			if ($[163] !== className || $[164] !== context || $[165] !== t1 || $[166] !== t2) {
 				t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelEventView, {
 					eventNode: t1,
 					step: t2,
 					context,
 					className
 				});
-				$[152] = className;
-				$[153] = context;
-				$[154] = t1;
-				$[155] = t2;
-				$[156] = t3;
-			} else t3 = $[156];
+				$[163] = className;
+				$[164] = context;
+				$[165] = t1;
+				$[166] = t2;
+				$[167] = t3;
+			} else t3 = $[167];
 			return t3;
 		}
 		case "communication": {
 			let t1;
-			if ($[157] !== node) {
+			if ($[168] !== node) {
 				t1 = eventNodeOf(node, "communication");
-				$[157] = node;
-				$[158] = t1;
-			} else t1 = $[158];
+				$[168] = node;
+				$[169] = t1;
+			} else t1 = $[169];
 			let t2;
-			if ($[159] !== className || $[160] !== t1) {
+			if ($[170] !== className || $[171] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CommunicationEventView, {
 					eventNode: t1,
 					className
 				});
-				$[159] = className;
-				$[160] = t1;
-				$[161] = t2;
-			} else t2 = $[161];
+				$[170] = className;
+				$[171] = t1;
+				$[172] = t2;
+			} else t2 = $[172];
 			return t2;
 		}
 		case "swarm": {
 			let t1;
-			if ($[162] !== node) {
+			if ($[173] !== node) {
 				t1 = eventNodeOf(node, "swarm");
-				$[162] = node;
-				$[163] = t1;
-			} else t1 = $[163];
+				$[173] = node;
+				$[174] = t1;
+			} else t1 = $[174];
 			let t2;
-			if ($[164] !== className || $[165] !== t1) {
+			if ($[175] !== className || $[176] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SwarmEventView, {
 					eventNode: t1,
 					className
 				});
-				$[164] = className;
-				$[165] = t1;
-				$[166] = t2;
-			} else t2 = $[166];
+				$[175] = className;
+				$[176] = t1;
+				$[177] = t2;
+			} else t2 = $[177];
 			return t2;
 		}
 		case "sandbox": {
 			let t1;
-			if ($[167] !== node) {
+			if ($[178] !== node) {
 				t1 = eventNodeOf(node, "sandbox");
-				$[167] = node;
-				$[168] = t1;
-			} else t1 = $[168];
+				$[178] = node;
+				$[179] = t1;
+			} else t1 = $[179];
 			let t2;
-			if ($[169] !== className || $[170] !== t1) {
+			if ($[180] !== className || $[181] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SandboxEventView, {
 					eventNode: t1,
 					className
 				});
-				$[169] = className;
-				$[170] = t1;
-				$[171] = t2;
-			} else t2 = $[171];
+				$[180] = className;
+				$[181] = t1;
+				$[182] = t2;
+			} else t2 = $[182];
 			return t2;
 		}
 		case "checkpoint": {
 			let t1;
-			if ($[172] !== node) {
+			if ($[183] !== node) {
 				t1 = eventNodeOf(node, "checkpoint");
-				$[172] = node;
-				$[173] = t1;
-			} else t1 = $[173];
+				$[183] = node;
+				$[184] = t1;
+			} else t1 = $[184];
 			let t2;
-			if ($[174] !== className || $[175] !== eventCallbacks || $[176] !== t1) {
+			if ($[185] !== className || $[186] !== eventCallbacks || $[187] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckpointEventView, {
 					eventNode: t1,
 					className,
 					eventCallbacks
 				});
-				$[174] = className;
-				$[175] = eventCallbacks;
-				$[176] = t1;
-				$[177] = t2;
-			} else t2 = $[177];
+				$[185] = className;
+				$[186] = eventCallbacks;
+				$[187] = t1;
+				$[188] = t2;
+			} else t2 = $[188];
 			return t2;
 		}
 		default: return null;
@@ -89956,6 +90082,18 @@ var PRIORITY_MODEL_INPUT = 4;
 	} else t3 = $[6];
 	return t3;
 }
+// ../../packages/inspect-components/src/transcript/transform/redirects.ts
+var followRedirects = (eventId, redirects) => {
+	const seen = /* @__PURE__ */ new Set();
+	let id = eventId;
+	while (!seen.has(id)) {
+		seen.add(id);
+		const next = redirects.find((m) => m.has(id))?.get(id);
+		if (next === void 0) return id;
+		id = next;
+	}
+	return id;
+};
 // ../../packages/inspect-components/src/transcript/transform/toolApprovals.ts
 /**
 * Pairs ApprovalEvents to their ToolEvents so the tool panel can render the
@@ -90342,7 +90480,7 @@ var isAutoApprove = (node) => node.event.approver === "auto" && node.event.decis
 * → `useEventNodes`) so "turn N/M" always agrees with the transcript view of
 * that swimlane.
 */ function useFocusTurnNavigation(eventNodes, eventId, tab, setParams, defaultCollapsedIds, laneScope, options) {
-	const $ = (0, import_compiler_runtime.c)(137);
+	const $ = (0, import_compiler_runtime.c)(141);
 	const scrollRef = (0, import_react.useRef)(null);
 	const listHandle = (0, import_react.useRef)(null);
 	let t0;
@@ -90363,146 +90501,154 @@ var isAutoApprove = (node) => node.event.approver === "auto" && node.event.decis
 	} else t2 = $[5];
 	const { turnMap, anchorIds } = t2;
 	let t3;
-	if ($[6] !== anchorIds || $[7] !== eventId || $[8] !== flat || $[9] !== options?.following) {
-		t3 = () => {
-			if (options?.following && anchorIds.length > 0) return anchorIds[anchorIds.length - 1] ?? null;
-			if (!eventId) return anchorIds[0] ?? null;
-			return resolveEventTurnAnchor(flat, eventId) ?? eventId;
-		};
-		$[6] = anchorIds;
-		$[7] = eventId;
-		$[8] = flat;
-		$[9] = options?.following;
-		$[10] = t3;
-	} else t3 = $[10];
-	options?.following;
+	if ($[6] !== flat || $[7] !== options?.recordsExecutionIds) {
+		t3 = options?.recordsExecutionIds ?? treeRecordsExecutionIds(flat);
+		$[6] = flat;
+		$[7] = options?.recordsExecutionIds;
+		$[8] = t3;
+	} else t3 = $[8];
+	const recordsExecutions = t3;
+	const retryAttempts = options?.retryAttempts;
 	let t4;
-	if ($[11] !== t3) {
-		t4 = t3();
-		$[11] = t3;
-		$[12] = t4;
-	} else t4 = $[12];
-	const resolvedEventId = t4;
+	if ($[9] !== flat || $[10] !== recordsExecutions) {
+		t4 = pairToolApprovals(flat, recordsExecutions);
+		$[9] = flat;
+		$[10] = recordsExecutions;
+		$[11] = t4;
+	} else t4 = $[11];
 	let t5;
-	if ($[13] !== flat || $[14] !== options?.recordsExecutionIds) {
-		t5 = options?.recordsExecutionIds ?? treeRecordsExecutionIds(flat);
-		$[13] = flat;
-		$[14] = options?.recordsExecutionIds;
+	if ($[12] !== flat || $[13] !== recordsExecutions || $[14] !== retryAttempts) {
+		t5 = pairToolSentinels(flat, recordsExecutions, retryAttempts);
+		$[12] = flat;
+		$[13] = recordsExecutions;
+		$[14] = retryAttempts;
 		$[15] = t5;
 	} else t5 = $[15];
-	const recordsExecutions = t5;
 	let t6;
-	if ($[16] !== flat || $[17] !== recordsExecutions) {
-		t6 = pairToolApprovals(flat, recordsExecutions);
-		$[16] = flat;
-		$[17] = recordsExecutions;
+	if ($[16] !== t4 || $[17] !== t5) {
+		t6 = {
+			...t4,
+			...t5
+		};
+		$[16] = t4;
+		$[17] = t5;
 		$[18] = t6;
 	} else t6 = $[18];
+	const pairing = t6;
 	let t7;
-	if ($[19] !== flat || $[20] !== recordsExecutions) {
-		t7 = pairToolSentinels(flat, recordsExecutions);
-		$[19] = flat;
-		$[20] = recordsExecutions;
-		$[21] = t7;
-	} else t7 = $[21];
-	let t8;
-	if ($[22] !== t6 || $[23] !== t7) {
-		t8 = {
-			...t6,
-			...t7
+	if ($[19] !== anchorIds || $[20] !== eventId || $[21] !== flat || $[22] !== options?.following || $[23] !== pairing.approvalScrollRedirects || $[24] !== pairing.sentinelScrollRedirects) {
+		t7 = () => {
+			if (options?.following && anchorIds.length > 0) return anchorIds[anchorIds.length - 1] ?? null;
+			if (!eventId) return anchorIds[0] ?? null;
+			const shownId = followRedirects(eventId, [pairing.approvalScrollRedirects, pairing.sentinelScrollRedirects]);
+			return resolveEventTurnAnchor(flat, shownId) ?? shownId;
 		};
-		$[22] = t6;
-		$[23] = t7;
-		$[24] = t8;
-	} else t8 = $[24];
-	const { toolApprovals, hiddenApprovalIds, toolSentinels, standaloneSentinels, hiddenSentinelIds } = t8;
+		$[19] = anchorIds;
+		$[20] = eventId;
+		$[21] = flat;
+		$[22] = options?.following;
+		$[23] = pairing.approvalScrollRedirects;
+		$[24] = pairing.sentinelScrollRedirects;
+		$[25] = t7;
+	} else t7 = $[25];
+	options?.following;
+	let t8;
+	if ($[26] !== t7) {
+		t8 = t7();
+		$[26] = t7;
+		$[27] = t8;
+	} else t8 = $[27];
+	const resolvedEventId = t8;
+	const { toolApprovals, hiddenApprovalIds, toolSentinels, modelSentinels, standaloneSentinels, hiddenSentinelIds } = pairing;
 	let t9;
-	if ($[25] !== flat || $[26] !== hiddenApprovalIds || $[27] !== hiddenSentinelIds || $[28] !== resolvedEventId || $[29] !== standaloneSentinels) {
+	if ($[28] !== flat || $[29] !== hiddenApprovalIds || $[30] !== hiddenSentinelIds || $[31] !== resolvedEventId || $[32] !== standaloneSentinels) {
 		const nodes = resolvedEventId ? focusedTurnNodes(flat, resolvedEventId, (n) => standaloneSentinels.has(n.id)) : [];
 		let t10;
-		if ($[31] !== hiddenApprovalIds || $[32] !== hiddenSentinelIds) {
+		if ($[34] !== hiddenApprovalIds || $[35] !== hiddenSentinelIds) {
 			t10 = (n_0) => !hiddenSentinelIds.has(n_0.id) && !hiddenApprovalIds.has(n_0.id);
-			$[31] = hiddenApprovalIds;
-			$[32] = hiddenSentinelIds;
-			$[33] = t10;
-		} else t10 = $[33];
+			$[34] = hiddenApprovalIds;
+			$[35] = hiddenSentinelIds;
+			$[36] = t10;
+		} else t10 = $[36];
 		t9 = nodes.filter(t10);
-		$[25] = flat;
-		$[26] = hiddenApprovalIds;
-		$[27] = hiddenSentinelIds;
-		$[28] = resolvedEventId;
-		$[29] = standaloneSentinels;
-		$[30] = t9;
-	} else t9 = $[30];
+		$[28] = flat;
+		$[29] = hiddenApprovalIds;
+		$[30] = hiddenSentinelIds;
+		$[31] = resolvedEventId;
+		$[32] = standaloneSentinels;
+		$[33] = t9;
+	} else t9 = $[33];
 	let t10;
-	if ($[34] !== recordsExecutions || $[35] !== standaloneSentinels || $[36] !== toolApprovals || $[37] !== toolSentinels) {
+	if ($[37] !== modelSentinels || $[38] !== recordsExecutions || $[39] !== standaloneSentinels || $[40] !== toolApprovals || $[41] !== toolSentinels) {
 		t10 = {
 			toolApprovals,
 			toolSentinels,
+			modelSentinels,
 			standaloneSentinels,
 			recordsExecutionIds: recordsExecutions
 		};
-		$[34] = recordsExecutions;
-		$[35] = standaloneSentinels;
-		$[36] = toolApprovals;
-		$[37] = toolSentinels;
-		$[38] = t10;
-	} else t10 = $[38];
+		$[37] = modelSentinels;
+		$[38] = recordsExecutions;
+		$[39] = standaloneSentinels;
+		$[40] = toolApprovals;
+		$[41] = toolSentinels;
+		$[42] = t10;
+	} else t10 = $[42];
 	let t11;
-	if ($[39] !== t10 || $[40] !== t9) {
+	if ($[43] !== t10 || $[44] !== t9) {
 		t11 = {
 			slice: t9,
 			checks: t10
 		};
-		$[39] = t10;
-		$[40] = t9;
-		$[41] = t11;
-	} else t11 = $[41];
+		$[43] = t10;
+		$[44] = t9;
+		$[45] = t11;
+	} else t11 = $[45];
 	const { slice, checks } = t11;
 	let t12;
 	let turnInfo;
-	if ($[42] !== anchorIds || $[43] !== resolvedEventId || $[44] !== turnMap) {
+	if ($[46] !== anchorIds || $[47] !== resolvedEventId || $[48] !== turnMap) {
 		turnInfo = resolvedEventId ? turnMap.get(resolvedEventId) : void 0;
 		t12 = turnInfo ? anchorIndexForTurn(anchorIds, turnMap, turnInfo.turnNumber) : -1;
-		$[42] = anchorIds;
-		$[43] = resolvedEventId;
-		$[44] = turnMap;
-		$[45] = t12;
-		$[46] = turnInfo;
+		$[46] = anchorIds;
+		$[47] = resolvedEventId;
+		$[48] = turnMap;
+		$[49] = t12;
+		$[50] = turnInfo;
 	} else {
-		t12 = $[45];
-		turnInfo = $[46];
+		t12 = $[49];
+		turnInfo = $[50];
 	}
 	const turnIndex = t12;
 	let t13;
-	if ($[47] !== anchorIds[0] || $[48] !== anchorIds.length || $[49] !== turnMap) {
+	if ($[51] !== anchorIds[0] || $[52] !== anchorIds.length || $[53] !== turnMap) {
 		t13 = (anchorIds[0] ? turnMap.get(anchorIds[0])?.totalTurns : void 0) ?? anchorIds.length;
-		$[47] = anchorIds[0];
-		$[48] = anchorIds.length;
-		$[49] = turnMap;
-		$[50] = t13;
-	} else t13 = $[50];
+		$[51] = anchorIds[0];
+		$[52] = anchorIds.length;
+		$[53] = turnMap;
+		$[54] = t13;
+	} else t13 = $[54];
 	const totalTurns = t13;
 	const running = !!options?.running;
 	const following = !!options?.following;
 	const followingRef = (0, import_react.useRef)(following);
 	let t14;
 	let t15;
-	if ($[51] !== following) {
+	if ($[55] !== following) {
 		t14 = () => {
 			followingRef.current = following;
 		};
 		t15 = [following];
-		$[51] = following;
-		$[52] = t14;
-		$[53] = t15;
+		$[55] = following;
+		$[56] = t14;
+		$[57] = t15;
 	} else {
-		t14 = $[52];
-		t15 = $[53];
+		t14 = $[56];
+		t15 = $[57];
 	}
 	(0, import_react.useEffect)(t14, t15);
 	let t16;
-	if ($[54] !== anchorIds || $[55] !== running || $[56] !== setParams || $[57] !== turnIndex) {
+	if ($[58] !== anchorIds || $[59] !== running || $[60] !== setParams || $[61] !== turnIndex) {
 		t16 = (delta) => {
 			const isFollowing = followingRef.current;
 			const next = anchorIds[turnIndex + delta];
@@ -90524,31 +90670,31 @@ var isAutoApprove = (node) => node.event.approver === "auto" && node.event.decis
 				follow: null
 			} : { event: next });
 		};
-		$[54] = anchorIds;
-		$[55] = running;
-		$[56] = setParams;
-		$[57] = turnIndex;
-		$[58] = t16;
-	} else t16 = $[58];
+		$[58] = anchorIds;
+		$[59] = running;
+		$[60] = setParams;
+		$[61] = turnIndex;
+		$[62] = t16;
+	} else t16 = $[62];
 	const stepTurn = t16;
 	let t17;
-	if ($[59] !== stepTurn) {
+	if ($[63] !== stepTurn) {
 		t17 = () => stepTurn(-1);
-		$[59] = stepTurn;
-		$[60] = t17;
-	} else t17 = $[60];
+		$[63] = stepTurn;
+		$[64] = t17;
+	} else t17 = $[64];
 	const onPrev = t17;
 	let t18;
-	if ($[61] !== stepTurn) {
+	if ($[65] !== stepTurn) {
 		t18 = () => stepTurn(1);
-		$[61] = stepTurn;
-		$[62] = t18;
-	} else t18 = $[62];
+		$[65] = stepTurn;
+		$[66] = t18;
+	} else t18 = $[66];
 	const onNext = t18;
 	const canStepNext = turnIndex !== -1 && anchorIds[turnIndex + 1] !== void 0 || anchorIds[turnIndex + 1] === void 0 && running && !following;
 	const canStepPrev = turnIndex !== -1 && anchorIds[turnIndex - 1] !== void 0 || anchorIds[turnIndex - 1] === void 0 && following;
 	let t19;
-	if ($[63] !== anchorIds || $[64] !== following || $[65] !== setParams || $[66] !== turnMap) {
+	if ($[67] !== anchorIds || $[68] !== following || $[69] !== setParams || $[70] !== turnMap) {
 		t19 = (turnNumber) => {
 			if (anchorIds.length === 0) return;
 			const anchor = anchorIds[anchorIndexForTurn(anchorIds, turnMap, turnNumber)];
@@ -90558,23 +90704,23 @@ var isAutoApprove = (node) => node.event.approver === "auto" && node.event.decis
 			} : { event: anchor });
 			else if (following) setParams({ follow: null });
 		};
-		$[63] = anchorIds;
-		$[64] = following;
-		$[65] = setParams;
-		$[66] = turnMap;
-		$[67] = t19;
-	} else t19 = $[67];
+		$[67] = anchorIds;
+		$[68] = following;
+		$[69] = setParams;
+		$[70] = turnMap;
+		$[71] = t19;
+	} else t19 = $[71];
 	const goToTurn = t19;
 	let t20;
-	if ($[68] !== laneScope?.lanes) {
+	if ($[72] !== laneScope?.lanes) {
 		t20 = laneScope?.lanes ?? [];
-		$[68] = laneScope?.lanes;
-		$[69] = t20;
-	} else t20 = $[69];
+		$[72] = laneScope?.lanes;
+		$[73] = t20;
+	} else t20 = $[73];
 	const lanes = t20;
 	const laneIndex = laneScope?.laneIndex ?? 0;
 	let t21;
-	if ($[70] !== following || $[71] !== setParams) {
+	if ($[74] !== following || $[75] !== setParams) {
 		t21 = (lane) => {
 			if (!lane?.firstAnchorId) return;
 			setParams(following ? {
@@ -90582,117 +90728,117 @@ var isAutoApprove = (node) => node.event.approver === "auto" && node.event.decis
 				follow: null
 			} : { event: lane.firstAnchorId });
 		};
-		$[70] = following;
-		$[71] = setParams;
-		$[72] = t21;
-	} else t21 = $[72];
+		$[74] = following;
+		$[75] = setParams;
+		$[76] = t21;
+	} else t21 = $[76];
 	const goToLane = t21;
 	let t22;
-	if ($[73] !== laneIndex || $[74] !== lanes) {
+	if ($[77] !== laneIndex || $[78] !== lanes) {
 		t22 = (delta_0) => {
 			for (let i = laneIndex + delta_0; i >= 0 && i < lanes.length; i = i + delta_0) if (lanes[i]?.firstAnchorId) return lanes[i];
 		};
-		$[73] = laneIndex;
-		$[74] = lanes;
-		$[75] = t22;
-	} else t22 = $[75];
+		$[77] = laneIndex;
+		$[78] = lanes;
+		$[79] = t22;
+	} else t22 = $[79];
 	const nextLane = t22;
 	let t23;
-	if ($[76] !== goToLane || $[77] !== nextLane) {
+	if ($[80] !== goToLane || $[81] !== nextLane) {
 		t23 = () => goToLane(nextLane(-1));
-		$[76] = goToLane;
-		$[77] = nextLane;
-		$[78] = t23;
-	} else t23 = $[78];
+		$[80] = goToLane;
+		$[81] = nextLane;
+		$[82] = t23;
+	} else t23 = $[82];
 	const onPrevAgent = t23;
 	let t24;
-	if ($[79] !== goToLane || $[80] !== nextLane) {
+	if ($[83] !== goToLane || $[84] !== nextLane) {
 		t24 = () => goToLane(nextLane(1));
-		$[79] = goToLane;
-		$[80] = nextLane;
-		$[81] = t24;
-	} else t24 = $[81];
+		$[83] = goToLane;
+		$[84] = nextLane;
+		$[85] = t24;
+	} else t24 = $[85];
 	const onNextAgent = t24;
 	let t25;
 	bb0: {
 		let t26;
-		if ($[82] !== laneScope?.lanePath) {
+		if ($[86] !== laneScope?.lanePath) {
 			t26 = laneScope?.lanePath ?? [];
-			$[82] = laneScope?.lanePath;
-			$[83] = t26;
-		} else t26 = $[83];
+			$[86] = laneScope?.lanePath;
+			$[87] = t26;
+		} else t26 = $[87];
 		const path = t26;
 		if (path.length === 0) {
 			let t27;
-			if ($[84] === Symbol.for("react.memo_cache_sentinel")) {
+			if ($[88] === Symbol.for("react.memo_cache_sentinel")) {
 				t27 = [{ label: "main" }];
-				$[84] = t27;
-			} else t27 = $[84];
+				$[88] = t27;
+			} else t27 = $[88];
 			t25 = t27;
 			break bb0;
 		}
 		let t27;
-		if ($[85] !== goToLane || $[86] !== path) {
+		if ($[89] !== goToLane || $[90] !== path) {
 			let t28;
-			if ($[88] !== goToLane || $[89] !== path.length) {
+			if ($[92] !== goToLane || $[93] !== path.length) {
 				t28 = (lane_0, i_0) => {
 					return !(i_0 === path.length - 1) && lane_0.firstAnchorId ? {
 						label: lane_0.label,
 						onSelect: () => goToLane(lane_0)
 					} : { label: lane_0.label };
 				};
-				$[88] = goToLane;
-				$[89] = path.length;
-				$[90] = t28;
-			} else t28 = $[90];
+				$[92] = goToLane;
+				$[93] = path.length;
+				$[94] = t28;
+			} else t28 = $[94];
 			t27 = path.map(t28);
-			$[85] = goToLane;
-			$[86] = path;
-			$[87] = t27;
-		} else t27 = $[87];
+			$[89] = goToLane;
+			$[90] = path;
+			$[91] = t27;
+		} else t27 = $[91];
 		t25 = t27;
 	}
 	const laneCrumbs = t25;
 	let t26;
-	if ($[91] !== goToLane || $[92] !== lanes) {
+	if ($[95] !== goToLane || $[96] !== lanes) {
 		let t27;
-		if ($[94] !== goToLane) {
+		if ($[98] !== goToLane) {
 			t27 = (lane_2) => ({
 				label: lane_2.label,
 				depth: lane_2.depth,
 				isCurrent: lane_2.isCurrent,
 				onSelect: () => goToLane(lane_2)
 			});
-			$[94] = goToLane;
-			$[95] = t27;
-		} else t27 = $[95];
+			$[98] = goToLane;
+			$[99] = t27;
+		} else t27 = $[99];
 		t26 = lanes.filter(_temp$69).map(t27);
-		$[91] = goToLane;
-		$[92] = lanes;
-		$[93] = t26;
-	} else t26 = $[93];
+		$[95] = goToLane;
+		$[96] = lanes;
+		$[97] = t26;
+	} else t26 = $[97];
 	const laneOptions = t26;
 	let t27;
-	if ($[96] !== goToTurn) {
+	if ($[100] !== goToTurn) {
 		t27 = () => goToTurn(1);
-		$[96] = goToTurn;
-		$[97] = t27;
-	} else t27 = $[97];
+		$[100] = goToTurn;
+		$[101] = t27;
+	} else t27 = $[101];
 	const onFirst = t27;
 	let t28;
-	if ($[98] !== goToTurn || $[99] !== totalTurns) {
+	if ($[102] !== goToTurn || $[103] !== totalTurns) {
 		t28 = () => goToTurn(totalTurns);
-		$[98] = goToTurn;
-		$[99] = totalTurns;
-		$[100] = t28;
-	} else t28 = $[100];
+		$[102] = goToTurn;
+		$[103] = totalTurns;
+		$[104] = t28;
+	} else t28 = $[104];
 	const onLast = t28;
 	const t29 = lanes.length > 1 ? onPrevAgent : void 0;
 	const t30 = lanes.length > 1 ? onNextAgent : void 0;
 	const t31 = anchorIds.length > 0 ? onFirst : void 0;
 	const t32 = anchorIds.length > 0 ? onLast : void 0;
 	let t33;
-	if ($[101] !== onNext || $[102] !== onPrev || $[103] !== slice.length || $[104] !== t29 || $[105] !== t30 || $[106] !== t31 || $[107] !== t32) {
+	if ($[105] !== onNext || $[106] !== onPrev || $[107] !== slice.length || $[108] !== t29 || $[109] !== t30 || $[110] !== t31 || $[111] !== t32) {
 		t33 = {
 			listHandle,
 			scrollRef,
@@ -90704,20 +90850,20 @@ var isAutoApprove = (node) => node.event.approver === "auto" && node.event.decis
 			onFirst: t31,
 			onLast: t32
 		};
-		$[101] = onNext;
-		$[102] = onPrev;
-		$[103] = slice.length;
-		$[104] = t29;
-		$[105] = t30;
-		$[106] = t31;
-		$[107] = t32;
-		$[108] = t33;
-	} else t33 = $[108];
+		$[105] = onNext;
+		$[106] = onPrev;
+		$[107] = slice.length;
+		$[108] = t29;
+		$[109] = t30;
+		$[110] = t31;
+		$[111] = t32;
+		$[112] = t33;
+	} else t33 = $[112];
 	useTranscriptKeyboardNavigation(t33);
 	const lastAnchor = anchorIds[anchorIds.length - 1];
 	let t34;
 	let t35;
-	if ($[109] !== eventId || $[110] !== following || $[111] !== lastAnchor || $[112] !== setParams) {
+	if ($[113] !== eventId || $[114] !== following || $[115] !== lastAnchor || $[116] !== setParams) {
 		t34 = () => {
 			if (following && lastAnchor && eventId !== lastAnchor) setParams({ event: lastAnchor });
 		};
@@ -90727,37 +90873,37 @@ var isAutoApprove = (node) => node.event.approver === "auto" && node.event.decis
 			eventId,
 			setParams
 		];
-		$[109] = eventId;
-		$[110] = following;
-		$[111] = lastAnchor;
-		$[112] = setParams;
-		$[113] = t34;
-		$[114] = t35;
+		$[113] = eventId;
+		$[114] = following;
+		$[115] = lastAnchor;
+		$[116] = setParams;
+		$[117] = t34;
+		$[118] = t35;
 	} else {
-		t34 = $[113];
-		t35 = $[114];
+		t34 = $[117];
+		t35 = $[118];
 	}
 	(0, import_react.useEffect)(t34, t35);
 	const followingLatest = following && running;
 	let t36;
-	if ($[115] !== setParams) {
+	if ($[119] !== setParams) {
 		t36 = (next_0) => setParams({ tab: next_0 });
-		$[115] = setParams;
-		$[116] = t36;
-	} else t36 = $[116];
+		$[119] = setParams;
+		$[120] = t36;
+	} else t36 = $[120];
 	let t37;
-	if ($[117] !== t36 || $[118] !== tab) {
+	if ($[121] !== t36 || $[122] !== tab) {
 		t37 = {
 			tab,
 			setTab: t36
 		};
-		$[117] = t36;
-		$[118] = tab;
-		$[119] = t37;
-	} else t37 = $[119];
+		$[121] = t36;
+		$[122] = tab;
+		$[123] = t37;
+	} else t37 = $[123];
 	const focusTab = t37;
 	let t38;
-	if ($[120] !== anchorIds.length || $[121] !== canStepNext || $[122] !== canStepPrev || $[123] !== checks || $[124] !== focusTab || $[125] !== followingLatest || $[126] !== goToTurn || $[127] !== laneCrumbs || $[128] !== laneOptions || $[129] !== onNext || $[130] !== onPrev || $[131] !== resolvedEventId || $[132] !== slice || $[133] !== totalTurns || $[134] !== turnIndex || $[135] !== turnInfo) {
+	if ($[124] !== anchorIds.length || $[125] !== canStepNext || $[126] !== canStepPrev || $[127] !== checks || $[128] !== focusTab || $[129] !== followingLatest || $[130] !== goToTurn || $[131] !== laneCrumbs || $[132] !== laneOptions || $[133] !== onNext || $[134] !== onPrev || $[135] !== resolvedEventId || $[136] !== slice || $[137] !== totalTurns || $[138] !== turnIndex || $[139] !== turnInfo) {
 		t38 = {
 			scrollRef,
 			listHandle,
@@ -90778,24 +90924,24 @@ var isAutoApprove = (node) => node.event.approver === "auto" && node.event.decis
 			laneOptions,
 			focusTab
 		};
-		$[120] = anchorIds.length;
-		$[121] = canStepNext;
-		$[122] = canStepPrev;
-		$[123] = checks;
-		$[124] = focusTab;
-		$[125] = followingLatest;
-		$[126] = goToTurn;
-		$[127] = laneCrumbs;
-		$[128] = laneOptions;
-		$[129] = onNext;
-		$[130] = onPrev;
-		$[131] = resolvedEventId;
-		$[132] = slice;
-		$[133] = totalTurns;
-		$[134] = turnIndex;
-		$[135] = turnInfo;
-		$[136] = t38;
-	} else t38 = $[136];
+		$[124] = anchorIds.length;
+		$[125] = canStepNext;
+		$[126] = canStepPrev;
+		$[127] = checks;
+		$[128] = focusTab;
+		$[129] = followingLatest;
+		$[130] = goToTurn;
+		$[131] = laneCrumbs;
+		$[132] = laneOptions;
+		$[133] = onNext;
+		$[134] = onPrev;
+		$[135] = resolvedEventId;
+		$[136] = slice;
+		$[137] = totalTurns;
+		$[138] = turnIndex;
+		$[139] = turnInfo;
+		$[140] = t38;
+	} else t38 = $[140];
 	return t38;
 }
 function _temp$69(lane_1) {
@@ -97029,17 +97175,6 @@ var TranscriptLayout_module_default = {
 * collapse state, turn-map computation, keyboard navigation, and imperative
 * scroll-to-event/index. Apps provide collapse state via callback props.
 */ var escapeAttr = (id) => typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id) : id.replace(/"/g, "\\\"");
-var followRedirects = (eventId, redirects) => {
-	const seen = /* @__PURE__ */ new Set();
-	let id = eventId;
-	while (!seen.has(id)) {
-		seen.add(id);
-		const next = redirects.find((m) => m.has(id))?.get(id);
-		if (next === void 0) return id;
-		id = next;
-	}
-	return id;
-};
 var retryEachFrame = (retry) => {
 	requestAnimationFrame(() => {
 		if (retry.isCancelled()) return;
@@ -97053,7 +97188,7 @@ var retryEachFrame = (retry) => {
 	});
 };
 var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function TranscriptViewNodes(t0, ref) {
-	const $ = (0, import_compiler_runtime.c)(213);
+	const $ = (0, import_compiler_runtime.c)(215);
 	const { id, eventNodes, defaultCollapsedIds, bulkCollapse, running, backfilling, scrollToTopOnFinish, scrollRef, initialEventId, initialMessageId, followRequested, offsetTop: t1, className, renderAgentCard, getEventUrl, linkingEnabled, getEventFocusUrl, onOpenEventFocus, collapsedTranscript, onCollapseTranscript, onExpandNodes, eventNodeContext, onProgrammaticScroll, onHeadroomSetHidden, onPrevAgent, onNextAgent, onNavigatedToEvent, keyboardNavDisabled, selection } = t0;
 	const offsetTop = t1 === void 0 ? 10 : t1;
 	const listHandle = (0, import_react.useRef)(null);
@@ -97104,98 +97239,102 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 		$[16] = t7;
 	} else t7 = $[16];
 	const { toolApprovals, hiddenApprovalIds, approvalScrollRedirects } = t7;
+	const retryAttempts = eventNodeContext?.retryAttempts;
 	let t8;
-	if ($[17] !== eventNodes || $[18] !== recordsExecutions) {
-		t8 = pairToolSentinels(eventNodes, recordsExecutions);
+	if ($[17] !== eventNodes || $[18] !== recordsExecutions || $[19] !== retryAttempts) {
+		t8 = pairToolSentinels(eventNodes, recordsExecutions, retryAttempts);
 		$[17] = eventNodes;
 		$[18] = recordsExecutions;
-		$[19] = t8;
-	} else t8 = $[19];
-	const { toolSentinels, standaloneSentinels, hiddenSentinelIds, sentinelScrollRedirects } = t8;
+		$[19] = retryAttempts;
+		$[20] = t8;
+	} else t8 = $[20];
+	const { toolSentinels, modelSentinels, standaloneSentinels, hiddenSentinelIds, sentinelScrollRedirects } = t8;
 	let t9;
-	if ($[20] !== approvalScrollRedirects || $[21] !== sentinelScrollRedirects) {
+	if ($[21] !== approvalScrollRedirects || $[22] !== sentinelScrollRedirects) {
 		t9 = (eventId) => followRedirects(eventId, [approvalScrollRedirects, sentinelScrollRedirects]);
-		$[20] = approvalScrollRedirects;
-		$[21] = sentinelScrollRedirects;
-		$[22] = t9;
-	} else t9 = $[22];
+		$[21] = approvalScrollRedirects;
+		$[22] = sentinelScrollRedirects;
+		$[23] = t9;
+	} else t9 = $[23];
 	const redirectEventId = t9;
 	let t10;
-	if ($[23] !== initialEventId || $[24] !== redirectEventId) {
+	if ($[24] !== initialEventId || $[25] !== redirectEventId) {
 		t10 = initialEventId ? redirectEventId(initialEventId) : initialEventId;
-		$[23] = initialEventId;
-		$[24] = redirectEventId;
-		$[25] = t10;
-	} else t10 = $[25];
+		$[24] = initialEventId;
+		$[25] = redirectEventId;
+		$[26] = t10;
+	} else t10 = $[26];
 	const scrollEventId = t10;
 	let t11;
-	if ($[26] !== collapsedIds || $[27] !== eventNodes || $[28] !== hiddenApprovalIds || $[29] !== hiddenSentinelIds) {
+	if ($[27] !== collapsedIds || $[28] !== eventNodes || $[29] !== hiddenApprovalIds || $[30] !== hiddenSentinelIds) {
 		const all = flatTree(eventNodes, collapsedIds);
 		t11 = hiddenApprovalIds.size === 0 && hiddenSentinelIds.size === 0 ? all : all.filter((n) => !hiddenApprovalIds.has(n.id) && !hiddenSentinelIds.has(n.id));
-		$[26] = collapsedIds;
-		$[27] = eventNodes;
-		$[28] = hiddenApprovalIds;
-		$[29] = hiddenSentinelIds;
-		$[30] = t11;
-	} else t11 = $[30];
+		$[27] = collapsedIds;
+		$[28] = eventNodes;
+		$[29] = hiddenApprovalIds;
+		$[30] = hiddenSentinelIds;
+		$[31] = t11;
+	} else t11 = $[31];
 	const flattenedNodes = t11;
 	let t12;
-	if ($[31] !== eventNodeContext || $[32] !== recordsExecutions || $[33] !== standaloneSentinels || $[34] !== toolApprovals || $[35] !== toolSentinels) {
+	if ($[32] !== eventNodeContext || $[33] !== modelSentinels || $[34] !== recordsExecutions || $[35] !== standaloneSentinels || $[36] !== toolApprovals || $[37] !== toolSentinels) {
 		t12 = {
 			...eventNodeContext,
 			recordsExecutionIds: recordsExecutions,
 			toolApprovals,
 			toolSentinels,
+			modelSentinels,
 			standaloneSentinels
 		};
-		$[31] = eventNodeContext;
-		$[32] = recordsExecutions;
-		$[33] = standaloneSentinels;
-		$[34] = toolApprovals;
-		$[35] = toolSentinels;
-		$[36] = t12;
-	} else t12 = $[36];
+		$[32] = eventNodeContext;
+		$[33] = modelSentinels;
+		$[34] = recordsExecutions;
+		$[35] = standaloneSentinels;
+		$[36] = toolApprovals;
+		$[37] = toolSentinels;
+		$[38] = t12;
+	} else t12 = $[38];
 	const mergedEventNodeContext = t12;
 	let t13;
-	if ($[37] !== flattenedNodes) {
+	if ($[39] !== flattenedNodes) {
 		t13 = () => flattenedNodes.filter(_temp$59).map(_temp2$42);
-		$[37] = flattenedNodes;
-		$[38] = t13;
-	} else t13 = $[38];
+		$[39] = flattenedNodes;
+		$[40] = t13;
+	} else t13 = $[40];
 	const rowSelection = useListRowSelection(selection, t13);
 	let t14;
-	if ($[39] !== defaultCollapsedIds || $[40] !== eventNodes || $[41] !== flattenedNodes) {
+	if ($[41] !== defaultCollapsedIds || $[42] !== eventNodes || $[43] !== flattenedNodes) {
 		t14 = computeTranscriptTurns(eventNodes, flattenedNodes, defaultCollapsedIds);
-		$[39] = defaultCollapsedIds;
-		$[40] = eventNodes;
-		$[41] = flattenedNodes;
-		$[42] = t14;
-	} else t14 = $[42];
+		$[41] = defaultCollapsedIds;
+		$[42] = eventNodes;
+		$[43] = flattenedNodes;
+		$[44] = t14;
+	} else t14 = $[44];
 	const { turnMap: computedTurnMap, anchorIds: turnAnchorIds, anchorIdByTurn } = t14;
 	const flattenedNodesRef = useLatestRef(flattenedNodes);
 	let t15;
-	if ($[43] !== computedTurnMap || $[44] !== turnAnchorIds) {
+	if ($[45] !== computedTurnMap || $[46] !== turnAnchorIds) {
 		t15 = {
 			turnAnchorIds,
 			computedTurnMap
 		};
-		$[43] = computedTurnMap;
-		$[44] = turnAnchorIds;
-		$[45] = t15;
-	} else t15 = $[45];
+		$[45] = computedTurnMap;
+		$[46] = turnAnchorIds;
+		$[47] = t15;
+	} else t15 = $[47];
 	const turnLookupRef = useLatestRef(t15);
 	let t16;
-	if ($[46] !== computedTurnMap || $[47] !== scrollEventId || $[48] !== turnAnchorIds) {
+	if ($[48] !== computedTurnMap || $[49] !== scrollEventId || $[50] !== turnAnchorIds) {
 		t16 = () => anchorIndexForEvent(turnAnchorIds, computedTurnMap, scrollEventId);
-		$[46] = computedTurnMap;
-		$[47] = scrollEventId;
-		$[48] = turnAnchorIds;
-		$[49] = t16;
-	} else t16 = $[49];
+		$[48] = computedTurnMap;
+		$[49] = scrollEventId;
+		$[50] = turnAnchorIds;
+		$[51] = t16;
+	} else t16 = $[51];
 	const [seedTurnIndex] = (0, import_react.useState)(t16);
 	const currentTurnIndexRef = (0, import_react.useRef)(seedTurnIndex);
 	let t17;
-	if ($[50] !== flattenedNodesRef || $[51] !== onProgrammaticScroll || $[52] !== turnLookupRef) {
+	if ($[52] !== flattenedNodesRef || $[53] !== onProgrammaticScroll || $[54] !== turnLookupRef) {
 		t17 = (index, onDone, onAbandon) => {
 			onProgrammaticScroll?.(true);
 			const rowId = flattenedNodesRef.current[index]?.id;
@@ -97216,14 +97355,14 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				onAbandon
 			});
 		};
-		$[50] = flattenedNodesRef;
-		$[51] = onProgrammaticScroll;
-		$[52] = turnLookupRef;
-		$[53] = t17;
-	} else t17 = $[53];
+		$[52] = flattenedNodesRef;
+		$[53] = onProgrammaticScroll;
+		$[54] = turnLookupRef;
+		$[55] = t17;
+	} else t17 = $[55];
 	const scrollRowToTop = t17;
 	let t18;
-	if ($[54] !== collapsedIds || $[55] !== eventNodes || $[56] !== flattenedNodes || $[57] !== flattenedNodesRef || $[58] !== onExpandNodes || $[59] !== onHeadroomSetHidden || $[60] !== onProgrammaticScroll || $[61] !== redirectEventId || $[62] !== scrollRef || $[63] !== scrollRowToTop) {
+	if ($[56] !== collapsedIds || $[57] !== eventNodes || $[58] !== flattenedNodes || $[59] !== flattenedNodesRef || $[60] !== onExpandNodes || $[61] !== onHeadroomSetHidden || $[62] !== onProgrammaticScroll || $[63] !== redirectEventId || $[64] !== scrollRef || $[65] !== scrollRowToTop) {
 		t18 = (targetId, callbacks) => {
 			const eventId_0 = redirectEventId(targetId);
 			onHeadroomSetHidden?.(true);
@@ -97273,23 +97412,23 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			callbacks?.onDone?.();
 			return _temp6$12;
 		};
-		$[54] = collapsedIds;
-		$[55] = eventNodes;
-		$[56] = flattenedNodes;
-		$[57] = flattenedNodesRef;
-		$[58] = onExpandNodes;
-		$[59] = onHeadroomSetHidden;
-		$[60] = onProgrammaticScroll;
-		$[61] = redirectEventId;
-		$[62] = scrollRef;
-		$[63] = scrollRowToTop;
-		$[64] = t18;
-	} else t18 = $[64];
+		$[56] = collapsedIds;
+		$[57] = eventNodes;
+		$[58] = flattenedNodes;
+		$[59] = flattenedNodesRef;
+		$[60] = onExpandNodes;
+		$[61] = onHeadroomSetHidden;
+		$[62] = onProgrammaticScroll;
+		$[63] = redirectEventId;
+		$[64] = scrollRef;
+		$[65] = scrollRowToTop;
+		$[66] = t18;
+	} else t18 = $[66];
 	const scrollToEvent = t18;
 	const rootRef = (0, import_react.useRef)(null);
 	let t19;
 	let t20;
-	if ($[65] !== flattenedNodesRef || $[66] !== redirectEventId || $[67] !== scrollToEvent) {
+	if ($[67] !== flattenedNodesRef || $[68] !== redirectEventId || $[69] !== scrollToEvent) {
 		t19 = () => ({
 			scrollToEvent,
 			getFlattenedNodes: () => flattenedNodesRef.current,
@@ -97301,20 +97440,20 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			flattenedNodesRef,
 			redirectEventId
 		];
-		$[65] = flattenedNodesRef;
-		$[66] = redirectEventId;
-		$[67] = scrollToEvent;
-		$[68] = t19;
-		$[69] = t20;
+		$[67] = flattenedNodesRef;
+		$[68] = redirectEventId;
+		$[69] = scrollToEvent;
+		$[70] = t19;
+		$[71] = t20;
 	} else {
-		t19 = $[68];
-		t20 = $[69];
+		t19 = $[70];
+		t20 = $[71];
 	}
 	(0, import_react.useImperativeHandle)(ref, t19, t20);
 	const expandedForTargetRef = (0, import_react.useRef)(null);
 	let t21;
 	let t22;
-	if ($[70] !== collapsedIds || $[71] !== eventNodes || $[72] !== flattenedNodes || $[73] !== onExpandNodes || $[74] !== scrollEventId) {
+	if ($[72] !== collapsedIds || $[73] !== eventNodes || $[74] !== flattenedNodes || $[75] !== onExpandNodes || $[76] !== scrollEventId) {
 		t21 = () => {
 			if (!scrollEventId || !onExpandNodes) return;
 			if (expandedForTargetRef.current === scrollEventId) return;
@@ -97331,22 +97470,22 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			eventNodes,
 			collapsedIds
 		];
-		$[70] = collapsedIds;
-		$[71] = eventNodes;
-		$[72] = flattenedNodes;
-		$[73] = onExpandNodes;
-		$[74] = scrollEventId;
-		$[75] = t21;
-		$[76] = t22;
+		$[72] = collapsedIds;
+		$[73] = eventNodes;
+		$[74] = flattenedNodes;
+		$[75] = onExpandNodes;
+		$[76] = scrollEventId;
+		$[77] = t21;
+		$[78] = t22;
 	} else {
-		t21 = $[75];
-		t22 = $[76];
+		t21 = $[77];
+		t22 = $[78];
 	}
 	(0, import_react.useEffect)(t21, t22);
 	const lastScrolledKeyRef = (0, import_react.useRef)(null);
 	let t23;
 	let t24;
-	if ($[77] !== flattenedNodes || $[78] !== initialMessageId || $[79] !== offsetTop || $[80] !== onHeadroomSetHidden || $[81] !== scrollEventId || $[82] !== scrollRef || $[83] !== scrollRowToTop) {
+	if ($[79] !== flattenedNodes || $[80] !== initialMessageId || $[81] !== offsetTop || $[82] !== onHeadroomSetHidden || $[83] !== scrollEventId || $[84] !== scrollRef || $[85] !== scrollRowToTop) {
 		t23 = () => {
 			if (!scrollEventId) {
 				lastScrolledKeyRef.current = null;
@@ -97413,22 +97552,22 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			offsetTop,
 			onHeadroomSetHidden
 		];
-		$[77] = flattenedNodes;
-		$[78] = initialMessageId;
-		$[79] = offsetTop;
-		$[80] = onHeadroomSetHidden;
-		$[81] = scrollEventId;
-		$[82] = scrollRef;
-		$[83] = scrollRowToTop;
-		$[84] = t23;
-		$[85] = t24;
+		$[79] = flattenedNodes;
+		$[80] = initialMessageId;
+		$[81] = offsetTop;
+		$[82] = onHeadroomSetHidden;
+		$[83] = scrollEventId;
+		$[84] = scrollRef;
+		$[85] = scrollRowToTop;
+		$[86] = t23;
+		$[87] = t24;
 	} else {
-		t23 = $[84];
-		t24 = $[85];
+		t23 = $[86];
+		t24 = $[87];
 	}
 	(0, import_react.useEffect)(t23, t24);
 	let t25;
-	if ($[86] !== flattenedNodesRef || $[87] !== onHeadroomSetHidden || $[88] !== onNavigatedToEvent || $[89] !== scrollRowToTop || $[90] !== turnAnchorIds) {
+	if ($[88] !== flattenedNodesRef || $[89] !== onHeadroomSetHidden || $[90] !== onNavigatedToEvent || $[91] !== scrollRowToTop || $[92] !== turnAnchorIds) {
 		t25 = (index_0, onDone_0) => {
 			if (turnAnchorIds.length === 0) {
 				onDone_0?.();
@@ -97448,16 +97587,16 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				onNavigatedToEvent(anchorId);
 			}
 		};
-		$[86] = flattenedNodesRef;
-		$[87] = onHeadroomSetHidden;
-		$[88] = onNavigatedToEvent;
-		$[89] = scrollRowToTop;
-		$[90] = turnAnchorIds;
-		$[91] = t25;
-	} else t25 = $[91];
+		$[88] = flattenedNodesRef;
+		$[89] = onHeadroomSetHidden;
+		$[90] = onNavigatedToEvent;
+		$[91] = scrollRowToTop;
+		$[92] = turnAnchorIds;
+		$[93] = t25;
+	} else t25 = $[93];
 	const goToTurn = t25;
 	let t26;
-	if ($[92] !== onHeadroomSetHidden || $[93] !== onProgrammaticScroll) {
+	if ($[94] !== onHeadroomSetHidden || $[95] !== onProgrammaticScroll) {
 		t26 = () => {
 			onProgrammaticScroll?.(true);
 			listHandle.current?.scrollTo({
@@ -97467,13 +97606,13 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			onHeadroomSetHidden?.(false);
 			currentTurnIndexRef.current = -1;
 		};
-		$[92] = onHeadroomSetHidden;
-		$[93] = onProgrammaticScroll;
-		$[94] = t26;
-	} else t26 = $[94];
+		$[94] = onHeadroomSetHidden;
+		$[95] = onProgrammaticScroll;
+		$[96] = t26;
+	} else t26 = $[96];
 	const goToVeryTop = t26;
 	let t27;
-	if ($[95] !== goToTurn || $[96] !== running || $[97] !== setTranscriptFollow || $[98] !== transcriptFollow || $[99] !== turnAnchorIds.length) {
+	if ($[97] !== goToTurn || $[98] !== running || $[99] !== setTranscriptFollow || $[100] !== transcriptFollow || $[101] !== turnAnchorIds.length) {
 		t27 = () => {
 			const nextIndex = currentTurnIndexRef.current + 1;
 			if (running && turnAnchorIds.length > 0 && nextIndex >= turnAnchorIds.length) {
@@ -97482,16 +97621,16 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			}
 			goToTurn(nextIndex);
 		};
-		$[95] = goToTurn;
-		$[96] = running;
-		$[97] = setTranscriptFollow;
-		$[98] = transcriptFollow;
-		$[99] = turnAnchorIds.length;
-		$[100] = t27;
-	} else t27 = $[100];
+		$[97] = goToTurn;
+		$[98] = running;
+		$[99] = setTranscriptFollow;
+		$[100] = transcriptFollow;
+		$[101] = turnAnchorIds.length;
+		$[102] = t27;
+	} else t27 = $[102];
 	const onNext = t27;
 	let t28;
-	if ($[101] !== goToTurn || $[102] !== goToVeryTop) {
+	if ($[103] !== goToTurn || $[104] !== goToVeryTop) {
 		t28 = (idx_2) => {
 			if (idx_2 <= 0) {
 				goToVeryTop();
@@ -97499,104 +97638,104 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			}
 			goToTurn(idx_2 - 1);
 		};
-		$[101] = goToTurn;
-		$[102] = goToVeryTop;
-		$[103] = t28;
-	} else t28 = $[103];
+		$[103] = goToTurn;
+		$[104] = goToVeryTop;
+		$[105] = t28;
+	} else t28 = $[105];
 	const goToPrevFrom = t28;
 	let t29;
-	if ($[104] !== goToPrevFrom || $[105] !== running || $[106] !== setTranscriptFollow || $[107] !== transcriptFollow) {
+	if ($[106] !== goToPrevFrom || $[107] !== running || $[108] !== setTranscriptFollow || $[109] !== transcriptFollow) {
 		t29 = () => {
 			if (running && transcriptFollow === true) setTranscriptFollow(false);
 			goToPrevFrom(currentTurnIndexRef.current);
 		};
-		$[104] = goToPrevFrom;
-		$[105] = running;
-		$[106] = setTranscriptFollow;
-		$[107] = transcriptFollow;
-		$[108] = t29;
-	} else t29 = $[108];
+		$[106] = goToPrevFrom;
+		$[107] = running;
+		$[108] = setTranscriptFollow;
+		$[109] = transcriptFollow;
+		$[110] = t29;
+	} else t29 = $[110];
 	const onPrev = t29;
 	const goToTurnBarRef = (0, import_react.useRef)(null);
 	const [jumpTargetId, setJumpTargetId] = (0, import_react.useState)(null);
 	let t30;
-	if ($[109] !== computedTurnMap || $[110] !== goToPrevFrom || $[111] !== turnAnchorIds) {
+	if ($[111] !== computedTurnMap || $[112] !== goToPrevFrom || $[113] !== turnAnchorIds) {
 		t30 = (turnNumber) => {
 			goToPrevFrom(anchorIndexForTurn(turnAnchorIds, computedTurnMap, turnNumber));
 		};
-		$[109] = computedTurnMap;
-		$[110] = goToPrevFrom;
-		$[111] = turnAnchorIds;
-		$[112] = t30;
-	} else t30 = $[112];
+		$[111] = computedTurnMap;
+		$[112] = goToPrevFrom;
+		$[113] = turnAnchorIds;
+		$[114] = t30;
+	} else t30 = $[114];
 	const onPrevTurn = t30;
 	let t31;
-	if ($[113] !== computedTurnMap || $[114] !== goToTurn || $[115] !== turnAnchorIds) {
+	if ($[115] !== computedTurnMap || $[116] !== goToTurn || $[117] !== turnAnchorIds) {
 		t31 = (turnNumber_0) => {
 			goToTurn(anchorIndexForTurn(turnAnchorIds, computedTurnMap, turnNumber_0) + 1);
 		};
-		$[113] = computedTurnMap;
-		$[114] = goToTurn;
-		$[115] = turnAnchorIds;
-		$[116] = t31;
-	} else t31 = $[116];
+		$[115] = computedTurnMap;
+		$[116] = goToTurn;
+		$[117] = turnAnchorIds;
+		$[118] = t31;
+	} else t31 = $[118];
 	const onNextTurn = t31;
 	let t32;
-	if ($[117] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[119] === Symbol.for("react.memo_cache_sentinel")) {
 		t32 = (turnNumber_1) => {
 			goToTurnBarRef.current?.open(turnNumber_1);
 		};
-		$[117] = t32;
-	} else t32 = $[117];
+		$[119] = t32;
+	} else t32 = $[119];
 	const onTurnLabelClick = t32;
 	let t33;
-	if ($[118] !== flattenedNodesRef || $[119] !== scrollRowToTop) {
+	if ($[120] !== flattenedNodesRef || $[121] !== scrollRowToTop) {
 		t33 = (eventNodeId) => {
 			const idx_3 = flattenedNodesRef.current.findIndex((n_5) => n_5.id === eventNodeId);
 			if (idx_3 !== -1) scrollRowToTop(idx_3);
 		};
-		$[118] = flattenedNodesRef;
-		$[119] = scrollRowToTop;
-		$[120] = t33;
-	} else t33 = $[120];
+		$[120] = flattenedNodesRef;
+		$[121] = scrollRowToTop;
+		$[122] = t33;
+	} else t33 = $[122];
 	const onTabSelected = t33;
 	let t34;
-	if ($[121] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[123] === Symbol.for("react.memo_cache_sentinel")) {
 		t34 = /* @__PURE__ */ new Map();
-		$[121] = t34;
-	} else t34 = $[121];
+		$[123] = t34;
+	} else t34 = $[123];
 	const anchorTabsRef = (0, import_react.useRef)(t34);
 	let t35;
-	if ($[122] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[124] === Symbol.for("react.memo_cache_sentinel")) {
 		t35 = (eventNodeId_0, tabName) => {
 			if (tabName === void 0) anchorTabsRef.current.delete(eventNodeId_0);
 			else anchorTabsRef.current.set(eventNodeId_0, tabName);
 		};
-		$[122] = t35;
-	} else t35 = $[122];
+		$[124] = t35;
+	} else t35 = $[124];
 	const onFocusTabChange = t35;
 	const followArmed = transcriptFollow === true;
 	let t36;
-	if ($[123] !== followArmed || $[124] !== getEventFocusUrl || $[125] !== running) {
+	if ($[125] !== followArmed || $[126] !== getEventFocusUrl || $[127] !== running) {
 		t36 = getEventFocusUrl ? (eventId_1, selectedTab) => {
 			const href = getEventFocusUrl(eventId_1, selectedTab);
 			if (!href || !running || !followArmed) return href;
 			return `${href}${href.includes("?") ? "&" : "?"}follow=1`;
 		} : void 0;
-		$[123] = followArmed;
-		$[124] = getEventFocusUrl;
-		$[125] = running;
-		$[126] = t36;
-	} else t36 = $[126];
+		$[125] = followArmed;
+		$[126] = getEventFocusUrl;
+		$[127] = running;
+		$[128] = t36;
+	} else t36 = $[128];
 	const getEventFocusUrlArmed = t36;
 	let t37;
-	if ($[127] !== jumpTargetId) {
+	if ($[129] !== jumpTargetId) {
 		t37 = jumpTargetId ? (eventNodeId_1) => eventNodeId_1 === jumpTargetId : void 0;
-		$[127] = jumpTargetId;
-		$[128] = t37;
-	} else t37 = $[128];
+		$[129] = jumpTargetId;
+		$[130] = t37;
+	} else t37 = $[130];
 	let t38;
-	if ($[129] !== getCollapsed || $[130] !== getEventFocusUrlArmed || $[131] !== getEventUrl || $[132] !== linkingEnabled || $[133] !== onCollapseTranscript || $[134] !== onNextTurn || $[135] !== onOpenEventFocus || $[136] !== onPrevTurn || $[137] !== onTabSelected || $[138] !== t37) {
+	if ($[131] !== getCollapsed || $[132] !== getEventFocusUrlArmed || $[133] !== getEventUrl || $[134] !== linkingEnabled || $[135] !== onCollapseTranscript || $[136] !== onNextTurn || $[137] !== onOpenEventFocus || $[138] !== onPrevTurn || $[139] !== onTabSelected || $[140] !== t37) {
 		t38 = {
 			onCollapse: onCollapseTranscript,
 			getCollapsed,
@@ -97611,21 +97750,21 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			onOpenEventFocus,
 			isJumpTarget: t37
 		};
-		$[129] = getCollapsed;
-		$[130] = getEventFocusUrlArmed;
-		$[131] = getEventUrl;
-		$[132] = linkingEnabled;
-		$[133] = onCollapseTranscript;
-		$[134] = onNextTurn;
-		$[135] = onOpenEventFocus;
-		$[136] = onPrevTurn;
-		$[137] = onTabSelected;
-		$[138] = t37;
-		$[139] = t38;
-	} else t38 = $[139];
+		$[131] = getCollapsed;
+		$[132] = getEventFocusUrlArmed;
+		$[133] = getEventUrl;
+		$[134] = linkingEnabled;
+		$[135] = onCollapseTranscript;
+		$[136] = onNextTurn;
+		$[137] = onOpenEventFocus;
+		$[138] = onPrevTurn;
+		$[139] = onTabSelected;
+		$[140] = t37;
+		$[141] = t38;
+	} else t38 = $[141];
 	const eventCallbacks = t38;
 	let t39;
-	if ($[140] !== anchorIdByTurn || $[141] !== computedTurnMap || $[142] !== goToTurn || $[143] !== onNavigatedToEvent || $[144] !== scrollToEvent || $[145] !== turnAnchorIds) {
+	if ($[142] !== anchorIdByTurn || $[143] !== computedTurnMap || $[144] !== goToTurn || $[145] !== onNavigatedToEvent || $[146] !== scrollToEvent || $[147] !== turnAnchorIds) {
 		t39 = (n_6) => {
 			const anchorId_0 = anchorIdByTurn.get(n_6);
 			if (anchorId_0 !== void 0) {
@@ -97639,32 +97778,32 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			goToTurn(idx_4);
 			setJumpTargetId(turnAnchorIds[idx_4] ?? null);
 		};
-		$[140] = anchorIdByTurn;
-		$[141] = computedTurnMap;
-		$[142] = goToTurn;
-		$[143] = onNavigatedToEvent;
-		$[144] = scrollToEvent;
-		$[145] = turnAnchorIds;
-		$[146] = t39;
-	} else t39 = $[146];
+		$[142] = anchorIdByTurn;
+		$[143] = computedTurnMap;
+		$[144] = goToTurn;
+		$[145] = onNavigatedToEvent;
+		$[146] = scrollToEvent;
+		$[147] = turnAnchorIds;
+		$[148] = t39;
+	} else t39 = $[148];
 	const onGoToTurnJump = t39;
 	let t40;
-	if ($[147] !== goToTurn) {
+	if ($[149] !== goToTurn) {
 		t40 = () => goToTurn(0);
-		$[147] = goToTurn;
-		$[148] = t40;
-	} else t40 = $[148];
+		$[149] = goToTurn;
+		$[150] = t40;
+	} else t40 = $[150];
 	const onFirst = t40;
 	let t41;
-	if ($[149] !== goToTurn || $[150] !== turnAnchorIds.length) {
+	if ($[151] !== goToTurn || $[152] !== turnAnchorIds.length) {
 		t41 = () => goToTurn(turnAnchorIds.length - 1);
-		$[149] = goToTurn;
-		$[150] = turnAnchorIds.length;
-		$[151] = t41;
-	} else t41 = $[151];
+		$[151] = goToTurn;
+		$[152] = turnAnchorIds.length;
+		$[153] = t41;
+	} else t41 = $[153];
 	const onLast = t41;
 	let t42;
-	if ($[152] !== getEventFocusUrl || $[153] !== getEventFocusUrlArmed || $[154] !== onOpenEventFocus || $[155] !== running || $[156] !== transcriptFollow || $[157] !== turnAnchorIds) {
+	if ($[154] !== getEventFocusUrl || $[155] !== getEventFocusUrlArmed || $[156] !== onOpenEventFocus || $[157] !== running || $[158] !== transcriptFollow || $[159] !== turnAnchorIds) {
 		t42 = getEventFocusUrl && onOpenEventFocus ? () => {
 			const anchorId_1 = running && transcriptFollow === true ? turnAnchorIds[turnAnchorIds.length - 1] : turnAnchorIds[Math.max(0, currentTurnIndexRef.current)];
 			if (!anchorId_1) return;
@@ -97672,50 +97811,50 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			if (!href_0) return;
 			onOpenEventFocus(href_0);
 		} : void 0;
-		$[152] = getEventFocusUrl;
-		$[153] = getEventFocusUrlArmed;
-		$[154] = onOpenEventFocus;
-		$[155] = running;
-		$[156] = transcriptFollow;
-		$[157] = turnAnchorIds;
-		$[158] = t42;
-	} else t42 = $[158];
+		$[154] = getEventFocusUrl;
+		$[155] = getEventFocusUrlArmed;
+		$[156] = onOpenEventFocus;
+		$[157] = running;
+		$[158] = transcriptFollow;
+		$[159] = turnAnchorIds;
+		$[160] = t42;
+	} else t42 = $[160];
 	const onFocusCurrentTurn = t42;
 	let t43;
-	if ($[159] !== flattenedNodes) {
+	if ($[161] !== flattenedNodes) {
 		t43 = flattenedNodes.map(_temp7$11);
-		$[159] = flattenedNodes;
-		$[160] = t43;
-	} else t43 = $[160];
+		$[161] = flattenedNodes;
+		$[162] = t43;
+	} else t43 = $[162];
 	const trackedEventIds = t43;
 	const userScrolledRef = (0, import_react.useRef)(false);
 	let t44;
-	if ($[161] !== computedTurnMap || $[162] !== scrollRef || $[163] !== turnAnchorIds) {
+	if ($[163] !== computedTurnMap || $[164] !== scrollRef || $[165] !== turnAnchorIds) {
 		t44 = (eventId_2) => {
 			if ((scrollRef?.current?.scrollTop ?? 0) > 0) userScrolledRef.current = true;
 			if (!userScrolledRef.current) return;
 			currentTurnIndexRef.current = anchorIndexForEvent(turnAnchorIds, computedTurnMap, eventId_2);
 		};
-		$[161] = computedTurnMap;
-		$[162] = scrollRef;
-		$[163] = turnAnchorIds;
-		$[164] = t44;
-	} else t44 = $[164];
+		$[163] = computedTurnMap;
+		$[164] = scrollRef;
+		$[165] = turnAnchorIds;
+		$[166] = t44;
+	} else t44 = $[166];
 	const onTopEvent = t44;
 	let t45;
-	if ($[165] !== offsetTop) {
+	if ($[167] !== offsetTop) {
 		t45 = {
 			topOffset: offsetTop,
 			advanceDetectionPointAtEnd: false
 		};
-		$[165] = offsetTop;
-		$[166] = t45;
-	} else t45 = $[166];
+		$[167] = offsetTop;
+		$[168] = t45;
+	} else t45 = $[168];
 	useScrollTrack(trackedEventIds, onTopEvent, scrollRef, t45);
 	const t46 = turnAnchorIds.length > 0 ? onFirst : void 0;
 	const t47 = turnAnchorIds.length > 0 ? onLast : void 0;
 	let t48;
-	if ($[167] !== flattenedNodes.length || $[168] !== keyboardNavDisabled || $[169] !== onFocusCurrentTurn || $[170] !== onNext || $[171] !== onNextAgent || $[172] !== onPrev || $[173] !== onPrevAgent || $[174] !== scrollRef || $[175] !== t46 || $[176] !== t47) {
+	if ($[169] !== flattenedNodes.length || $[170] !== keyboardNavDisabled || $[171] !== onFocusCurrentTurn || $[172] !== onNext || $[173] !== onNextAgent || $[174] !== onPrev || $[175] !== onPrevAgent || $[176] !== scrollRef || $[177] !== t46 || $[178] !== t47) {
 		t48 = {
 			listHandle,
 			scrollRef,
@@ -97729,42 +97868,42 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			onLast: t47,
 			disabled: keyboardNavDisabled
 		};
-		$[167] = flattenedNodes.length;
-		$[168] = keyboardNavDisabled;
-		$[169] = onFocusCurrentTurn;
-		$[170] = onNext;
-		$[171] = onNextAgent;
-		$[172] = onPrev;
-		$[173] = onPrevAgent;
-		$[174] = scrollRef;
-		$[175] = t46;
-		$[176] = t47;
-		$[177] = t48;
-	} else t48 = $[177];
+		$[169] = flattenedNodes.length;
+		$[170] = keyboardNavDisabled;
+		$[171] = onFocusCurrentTurn;
+		$[172] = onNext;
+		$[173] = onNextAgent;
+		$[174] = onPrev;
+		$[175] = onPrevAgent;
+		$[176] = scrollRef;
+		$[177] = t46;
+		$[178] = t47;
+		$[179] = t48;
+	} else t48 = $[179];
 	useTranscriptKeyboardNavigation(t48);
 	const firstAnchorId = turnAnchorIds[0];
 	let t49;
-	if ($[178] !== computedTurnMap || $[179] !== firstAnchorId || $[180] !== turnAnchorIds.length) {
+	if ($[180] !== computedTurnMap || $[181] !== firstAnchorId || $[182] !== turnAnchorIds.length) {
 		t49 = (firstAnchorId ? computedTurnMap.get(firstAnchorId)?.totalTurns : 0) ?? turnAnchorIds.length;
-		$[178] = computedTurnMap;
-		$[179] = firstAnchorId;
-		$[180] = turnAnchorIds.length;
-		$[181] = t49;
-	} else t49 = $[181];
+		$[180] = computedTurnMap;
+		$[181] = firstAnchorId;
+		$[182] = turnAnchorIds.length;
+		$[183] = t49;
+	} else t49 = $[183];
 	const totalTurns = t49;
 	let t50;
-	if ($[182] !== offsetTop || $[183] !== scrollRef) {
+	if ($[184] !== offsetTop || $[185] !== scrollRef) {
 		t50 = {
 			stickyTop: offsetTop,
 			scrollRef
 		};
-		$[182] = offsetTop;
-		$[183] = scrollRef;
-		$[184] = t50;
-	} else t50 = $[184];
+		$[184] = offsetTop;
+		$[185] = scrollRef;
+		$[186] = t50;
+	} else t50 = $[186];
 	const stickyScroll = t50;
 	let t51;
-	if ($[185] !== keyboardNavDisabled || $[186] !== offsetTop || $[187] !== onGoToTurnJump || $[188] !== totalTurns || $[189] !== turnAnchorIds.length) {
+	if ($[187] !== keyboardNavDisabled || $[188] !== offsetTop || $[189] !== onGoToTurnJump || $[190] !== totalTurns || $[191] !== turnAnchorIds.length) {
 		t51 = turnAnchorIds.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(GoToTurnBar, {
 			ref: goToTurnBarRef,
 			totalTurns,
@@ -97772,15 +97911,15 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			disabled: keyboardNavDisabled,
 			onJump: onGoToTurnJump
 		});
-		$[185] = keyboardNavDisabled;
-		$[186] = offsetTop;
-		$[187] = onGoToTurnJump;
-		$[188] = totalTurns;
-		$[189] = turnAnchorIds.length;
-		$[190] = t51;
-	} else t51 = $[190];
+		$[187] = keyboardNavDisabled;
+		$[188] = offsetTop;
+		$[189] = onGoToTurnJump;
+		$[190] = totalTurns;
+		$[191] = turnAnchorIds.length;
+		$[192] = t51;
+	} else t51 = $[192];
 	let t52;
-	if ($[191] !== backfilling || $[192] !== className || $[193] !== computedTurnMap || $[194] !== eventCallbacks || $[195] !== flattenedNodes || $[196] !== followRequested || $[197] !== id || $[198] !== mergedEventNodeContext || $[199] !== navOwned || $[200] !== renderAgentCard || $[201] !== rowSelection || $[202] !== running || $[203] !== scrollEventId || $[204] !== scrollRef || $[205] !== scrollToTopOnFinish) {
+	if ($[193] !== backfilling || $[194] !== className || $[195] !== computedTurnMap || $[196] !== eventCallbacks || $[197] !== flattenedNodes || $[198] !== followRequested || $[199] !== id || $[200] !== mergedEventNodeContext || $[201] !== navOwned || $[202] !== renderAgentCard || $[203] !== rowSelection || $[204] !== running || $[205] !== scrollEventId || $[206] !== scrollRef || $[207] !== scrollToTopOnFinish) {
 		t52 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptVirtualList, {
 			id,
 			listHandle,
@@ -97799,43 +97938,43 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			eventNodeContext: mergedEventNodeContext,
 			selection: rowSelection
 		});
-		$[191] = backfilling;
-		$[192] = className;
-		$[193] = computedTurnMap;
-		$[194] = eventCallbacks;
-		$[195] = flattenedNodes;
-		$[196] = followRequested;
-		$[197] = id;
-		$[198] = mergedEventNodeContext;
-		$[199] = navOwned;
-		$[200] = renderAgentCard;
-		$[201] = rowSelection;
-		$[202] = running;
-		$[203] = scrollEventId;
-		$[204] = scrollRef;
-		$[205] = scrollToTopOnFinish;
-		$[206] = t52;
-	} else t52 = $[206];
+		$[193] = backfilling;
+		$[194] = className;
+		$[195] = computedTurnMap;
+		$[196] = eventCallbacks;
+		$[197] = flattenedNodes;
+		$[198] = followRequested;
+		$[199] = id;
+		$[200] = mergedEventNodeContext;
+		$[201] = navOwned;
+		$[202] = renderAgentCard;
+		$[203] = rowSelection;
+		$[204] = running;
+		$[205] = scrollEventId;
+		$[206] = scrollRef;
+		$[207] = scrollToTopOnFinish;
+		$[208] = t52;
+	} else t52 = $[208];
 	let t53;
-	if ($[207] !== t51 || $[208] !== t52) {
+	if ($[209] !== t51 || $[210] !== t52) {
 		t53 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			ref: rootRef,
 			children: [t51, t52]
 		});
-		$[207] = t51;
-		$[208] = t52;
-		$[209] = t53;
-	} else t53 = $[209];
+		$[209] = t51;
+		$[210] = t52;
+		$[211] = t53;
+	} else t53 = $[211];
 	let t54;
-	if ($[210] !== stickyScroll || $[211] !== t53) {
+	if ($[212] !== stickyScroll || $[213] !== t53) {
 		t54 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScrollProvider, {
 			value: stickyScroll,
 			children: t53
 		});
-		$[210] = stickyScroll;
-		$[211] = t53;
-		$[212] = t54;
-	} else t54 = $[212];
+		$[212] = stickyScroll;
+		$[213] = t53;
+		$[214] = t54;
+	} else t54 = $[214];
 	return t54;
 });
 function _temp$59(n_0) {
@@ -108877,6 +109016,18 @@ var useCurrentSampleHandle = () => {
 * `repr(exception)`, e.g. `RuntimeError('boom')`. Returns "Error" for any
 * other message, since inspect_ai stores `exception.message` when present.
 */ var errorType = (message) => /^([A-Za-z_][\w.]*)\(/.exec(message ?? "")?.[1] ?? "Error";
+/**
+* One-line form of an error message: `Type: detail` for a
+* `repr(exception)` message, the type alone when it carries no detail,
+* and any other message unchanged.
+*/ var errorLine = (message) => {
+	const text = (message ?? "").trim();
+	const match = /^([A-Za-z_][\w.]*)\((.*)\)$/s.exec(text);
+	if (!match) return text || "Error";
+	const [, type = "Error", args = ""] = match;
+	const detail = (/^(['"])((?:\\.|(?!\1)[^\\])*)\1$/s.exec(args)?.[2] ?? args).trim();
+	return detail ? `${type}: ${detail}` : type;
+};
 var BooleanScoreDescriptor_module_default = {
 	circle: "_circle_17gxn_1",
 	green: "_green_17gxn_10",
@@ -115499,7 +115650,7 @@ var rowHaystack$1 = (row) => [
 /** span_begin types under which model calls are scorer/grader work. */ var kScorerSpanTypes = /* @__PURE__ */ new Set(["scorer", "scorers"]);
 /** span_begin types that mean "spawned from a tool call". */ var kSpawnSpanTypes = /* @__PURE__ */ new Set(["tool", "handoff"]);
 var kRootRowId = "root";
-var truncate = (text, max = 120) => text.length > max ? `${text.slice(0, max - 1)}…` : text;
+var truncate$1 = (text, max = 120) => text.length > max ? `${text.slice(0, max - 1)}…` : text;
 /** Past-tense caption per non-approve decision (approve is never shown:
 *  with a policy active every tool call produces one — pure noise). */ var kDecisionWord = /* @__PURE__ */ new Map([
 	["approve", "approved"],
@@ -115528,7 +115679,7 @@ var valueText = (value) => typeof value === "string" ? value : JSON.stringify(va
 *  value ("rm -rf build/"), several show `key: value` pairs. */ var callArgsText = (args) => {
 	const entries = Object.entries(args);
 	const [only] = entries;
-	return truncate((entries.length === 1 && only ? valueText(only[1]) : entries.map(([key, value]) => `${key}: ${valueText(value)}`).join(", ")).replace(/\s+/g, " ").trim(), 60);
+	return truncate$1((entries.length === 1 && only ? valueText(only[1]) : entries.map(([key, value]) => `${key}: ${valueText(value)}`).join(", ")).replace(/\s+/g, " ").trim(), 60);
 };
 /** The first argument (url / cmd / path) for the tool tooltip. */ var firstArg = (args) => {
 	const first = Object.entries(args)[0];
@@ -115536,7 +115687,7 @@ var valueText = (value) => typeof value === "string" ? value : JSON.stringify(va
 	const text = valueText(first[1]).replace(/\s+/g, " ").trim();
 	return text ? {
 		key: first[0],
-		value: truncate(text, 80)
+		value: truncate$1(text, 80)
 	} : void 0;
 };
 /** Byte-ish size of a tool result (string length; content parts summed). */ var resultSize = (result) => {
@@ -116384,7 +116535,7 @@ var inertData = (inputs) => ({
 					resultBytes: resultSize(event.result),
 					firstArgKey: firstArg(event.arguments)?.key,
 					firstArg: firstArg(event.arguments)?.value,
-					errorMessage: event.error?.message ? truncate(event.error.message, 160) : void 0
+					errorMessage: event.error?.message ? truncate$1(event.error.message, 160) : void 0
 				};
 				row.spans.push(span);
 				const turn = currentTurnByRow.get(row.id) ?? newTurn(row.id, t, end);
@@ -116408,7 +116559,7 @@ var inertData = (inputs) => ({
 						lead: "Tool",
 						mono: event.function,
 						tail: "errored",
-						detail: event.error?.message ? truncate(event.error.message) : void 0,
+						detail: event.error?.message ? truncate$1(event.error.message) : void 0,
 						by: "system"
 					});
 				}
@@ -116420,7 +116571,7 @@ var inertData = (inputs) => ({
 					category: "error",
 					key,
 					uuid,
-					label: `Error · ${truncate(event.error.message, 80)}`
+					label: `Error · ${truncate$1(event.error.message, 80)}`
 				});
 				rows.push({
 					time: t,
@@ -116428,7 +116579,7 @@ var inertData = (inputs) => ({
 					key,
 					uuid,
 					lead: "Error",
-					detail: truncate(event.error.message),
+					detail: truncate$1(event.error.message),
 					by: "system"
 				});
 				break;
@@ -116447,7 +116598,7 @@ var inertData = (inputs) => ({
 					uuid,
 					lead: "Sample hit",
 					mono: `${event.type} limit`,
-					detail: event.message ? truncate(event.message) : void 0,
+					detail: event.message ? truncate$1(event.message) : void 0,
 					by: "system"
 				});
 				break;
@@ -116479,7 +116630,7 @@ var inertData = (inputs) => ({
 					lead: "Tool call",
 					mono: args ? `${event.call.function}: ${args}` : event.call.function,
 					tail: word,
-					detail: event.explanation ? `“${truncate(event.explanation)}”` : void 0,
+					detail: event.explanation ? `“${truncate$1(event.explanation)}”` : void 0,
 					by: event.approver,
 					byRole: "approver"
 				});
@@ -116517,7 +116668,7 @@ var inertData = (inputs) => ({
 					lead,
 					mono: call ? args ? `${call.function}: ${args}` : call.function : void 0,
 					tail: word,
-					detail: reason ? `“${truncate(reason)}”` : void 0,
+					detail: reason ? `“${truncate$1(reason)}”` : void 0,
 					by: instanceLabel(decider.event),
 					byRole: "sentinel"
 				});
@@ -116537,7 +116688,7 @@ var inertData = (inputs) => ({
 					key,
 					uuid,
 					lead: "Input provided",
-					detail: event.input ? `“${truncate(event.input.replace(/\s+/g, " ").trim(), 80)}”` : void 0,
+					detail: event.input ? `“${truncate$1(event.input.replace(/\s+/g, " ").trim(), 80)}”` : void 0,
 					by: "user"
 				});
 				break;
@@ -116567,7 +116718,7 @@ var inertData = (inputs) => ({
 						category: "error",
 						key,
 						uuid,
-						label: `Compaction failed · ${truncate(error, 80)}`
+						label: `Compaction failed · ${truncate$1(error, 80)}`
 					});
 					rows.push({
 						time: t,
@@ -116575,7 +116726,7 @@ var inertData = (inputs) => ({
 						key,
 						uuid,
 						lead: "Compaction failed",
-						detail: truncate(error),
+						detail: truncate$1(error),
 						by: "system"
 					});
 					break;
@@ -116631,7 +116782,7 @@ var inertData = (inputs) => ({
 					key,
 					uuid,
 					lead: event.intermediate ? "Scored (intermediate)" : "Scored",
-					mono: truncate(value, 40),
+					mono: truncate$1(value, 40),
 					detail: event.scorer ? `scorer ${event.scorer}` : void 0,
 					by: "system"
 				});
@@ -121923,13 +122074,7 @@ var SamplesPart = (t0) => {
 	} else t4 = $[13];
 	return t4;
 };
-/** The stage names the sentinel docs use. */ var kStageNames = {
-	model_input: "BeforeGenerate",
-	model_output: "AfterGenerate",
-	tool_call: "BeforeToolCall",
-	tool_result: "AfterToolCall"
-};
-var kStageOrder = Object.keys(kStageNames);
+var kStageOrder = Object.keys(sentinelStageNames);
 var kActionOrder = [
 	"reject",
 	"terminate",
@@ -121938,7 +122083,7 @@ var kActionOrder = [
 	"proceed"
 ];
 var isStage = (stage) => kStageOrder.includes(stage);
-var stageName = (stage) => isStage(stage) ? kStageNames[stage] : stage;
+var stageName = (stage) => isStage(stage) ? sentinelStageNames[stage] : stage;
 var ordered = (record, order) => {
 	const rank = (key) => {
 		const index = order.indexOf(key);
@@ -124978,6 +125123,98 @@ var SampleRetriedErrors = (t0) => {
 	} else t6 = $[18];
 	return t6;
 };
+var MessageBand_module_default = {
+	messageBand: "_messageBand_1abxg_1",
+	info: "_info_1abxg_11",
+	warning: "_warning_1abxg_15",
+	error: "_error_1abxg_20",
+	truncate: "_truncate_1abxg_25",
+	messageBandBtn: "_messageBandBtn_1abxg_32"
+};
+// src/components/MessageBand.tsx
+var typeStyles = {
+	info: MessageBand_module_default.info,
+	warning: MessageBand_module_default.warning,
+	error: MessageBand_module_default.error
+};
+var MessageBand = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(20);
+	const { id, message, type, dismissible: t1, truncate: t2 } = t0;
+	const dismissible = t1 === void 0 ? true : t1;
+	const truncate = t2 === void 0 ? false : t2;
+	const [visible, setVisible] = useMessageVisibility(id);
+	let t3;
+	if ($[0] !== setVisible) {
+		t3 = () => {
+			setVisible(false);
+		};
+		$[0] = setVisible;
+		$[1] = t3;
+	} else t3 = $[1];
+	const handleClick = t3;
+	if (!visible) return null;
+	const t4 = typeStyles[type];
+	let t5;
+	if ($[2] !== t4) {
+		t5 = clsx(MessageBand_module_default.messageBand, t4);
+		$[2] = t4;
+		$[3] = t5;
+	} else t5 = $[3];
+	let t6;
+	if ($[4] !== type) {
+		t6 = logLevelIcon(type) ?? "info";
+		$[4] = type;
+		$[5] = t6;
+	} else t6 = $[5];
+	let t7;
+	if ($[6] !== t6) {
+		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: t6 });
+		$[6] = t6;
+		$[7] = t7;
+	} else t7 = $[7];
+	let t8;
+	if ($[8] !== message || $[9] !== truncate) {
+		t8 = truncate ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: MessageBand_module_default.truncate,
+			title: message,
+			children: message
+		}) : message;
+		$[8] = message;
+		$[9] = truncate;
+		$[10] = t8;
+	} else t8 = $[10];
+	let t9;
+	if ($[11] !== dismissible || $[12] !== handleClick || $[13] !== type) {
+		t9 = dismissible ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
+			type: "button",
+			className: clsx("btn", MessageBand_module_default.messageBandBtn, typeStyles[type]),
+			title: "Close",
+			onClick: handleClick,
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "close" })
+		}) : null;
+		$[11] = dismissible;
+		$[12] = handleClick;
+		$[13] = type;
+		$[14] = t9;
+	} else t9 = $[14];
+	let t10;
+	if ($[15] !== t5 || $[16] !== t7 || $[17] !== t8 || $[18] !== t9) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t5,
+			children: [
+				t7,
+				t8,
+				t9
+			]
+		});
+		$[15] = t5;
+		$[16] = t7;
+		$[17] = t8;
+		$[18] = t9;
+		$[19] = t10;
+	} else t10 = $[19];
+	return t10;
+};
 // src/utils/evalModel.ts
 /**
 * Format the primary model first, then the named roles.
@@ -124999,78 +125236,6 @@ var modelDisplayParts = (evalSpec) => {
 		model: model && model !== "none/none" ? model : void 0,
 		roles: roles || void 0
 	};
-};
-var SampleErrorView_module_default = {
-	body: "_body_cxb1z_1",
-	safe: "_safe_cxb1z_9",
-	iconSmall: "_iconSmall_cxb1z_13",
-	message: "_message_cxb1z_19"
-};
-// src/app/samples/error/SampleErrorView.tsx
-/**
-* Component to display a styled error message.
-*/ var SampleErrorView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(15);
-	const { message } = t0;
-	let t1;
-	let t2;
-	let t3;
-	let type;
-	if ($[0] !== message) {
-		type = errorType(message);
-		t1 = clsx;
-		t2 = SampleErrorView_module_default.body;
-		t3 = isCanceledError(type) ? SampleErrorView_module_default.safe : void 0;
-		$[0] = message;
-		$[1] = t1;
-		$[2] = t2;
-		$[3] = t3;
-		$[4] = type;
-	} else {
-		t1 = $[1];
-		t2 = $[2];
-		t3 = $[3];
-		type = $[4];
-	}
-	let t4;
-	if ($[5] !== t1 || $[6] !== t2 || $[7] !== t3) {
-		t4 = t1(t2, t3);
-		$[5] = t1;
-		$[6] = t2;
-		$[7] = t3;
-		$[8] = t4;
-	} else t4 = $[8];
-	let t5;
-	if ($[9] === Symbol.for("react.memo_cache_sentinel")) {
-		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
-			name: "error",
-			className: SampleErrorView_module_default.iconSmall
-		});
-		$[9] = t5;
-	} else t5 = $[9];
-	let t6;
-	if ($[10] !== type) {
-		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-			className: SampleErrorView_module_default.message,
-			children: type
-		});
-		$[10] = type;
-		$[11] = t6;
-	} else t6 = $[11];
-	let t7;
-	if ($[12] !== t4 || $[13] !== t6) {
-		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: t4,
-			children: [t5, t6]
-		});
-		$[12] = t4;
-		$[13] = t6;
-		$[14] = t7;
-	} else t7 = $[14];
-	return t7;
-};
-var isCanceledError = (type) => {
-	return type === "CancelledError";
 };
 var ScorePanel_module_default = {
 	panel: "_panel_1052q_1",
@@ -125810,25 +125975,24 @@ function _temp3$22(s_2) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScoreChip, { score: s_2 }, s_2.key);
 }
 var SampleSummaryView_module_default = {
-	root: "_root_9lq06_1",
-	layout: "_layout_9lq06_12",
-	wideRight: "_wideRight_9lq06_17",
-	noRight: "_noRight_9lq06_21",
-	left: "_left_9lq06_25",
-	right: "_right_9lq06_34",
-	metaLine: "_metaLine_9lq06_42",
-	metaSep: "_metaSep_9lq06_52",
-	metaId: "_metaId_9lq06_56",
-	fields: "_fields_9lq06_65",
-	field: "_field_9lq06_65",
-	fieldTarget: "_fieldTarget_9lq06_75",
-	fieldLabel: "_fieldLabel_9lq06_79",
-	fieldValue: "_fieldValue_9lq06_87",
-	clamp: "_clamp_9lq06_94",
-	scoreField: "_scoreField_9lq06_106",
-	scoreFieldValue: "_scoreFieldValue_9lq06_110",
-	errorBlock: "_errorBlock_9lq06_117",
-	collapsedMeta: "_collapsedMeta_9lq06_127"
+	root: "_root_agkmk_1",
+	layout: "_layout_agkmk_12",
+	wideRight: "_wideRight_agkmk_17",
+	noRight: "_noRight_agkmk_21",
+	left: "_left_agkmk_25",
+	right: "_right_agkmk_34",
+	metaLine: "_metaLine_agkmk_42",
+	metaSep: "_metaSep_agkmk_52",
+	metaId: "_metaId_agkmk_56",
+	fields: "_fields_agkmk_65",
+	field: "_field_agkmk_65",
+	fieldTarget: "_fieldTarget_agkmk_75",
+	fieldLabel: "_fieldLabel_agkmk_79",
+	fieldValue: "_fieldValue_agkmk_87",
+	clamp: "_clamp_agkmk_94",
+	scoreField: "_scoreField_agkmk_106",
+	scoreFieldValue: "_scoreFieldValue_agkmk_110",
+	collapsedMeta: "_collapsedMeta_agkmk_122"
 };
 // src/app/samples/SampleSummaryView.tsx
 var kBodyTruncate = 360;
@@ -125902,7 +126066,7 @@ var FieldLabel = (t0) => {
 * pairs; the next stage of the V2 redesign replaces this with a
 * dedicated `ScorePanel` (chips / sortable grid + view toggle).
 */ var SampleSummaryView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(79);
+	const $ = (0, import_compiler_runtime.c)(77);
 	const { parent_id, sample, collapsed: t1 } = t0;
 	const collapsed = t1 === void 0 ? false : t1;
 	const sampleDescriptor = useSampleDescriptor();
@@ -125920,7 +126084,6 @@ var FieldLabel = (t0) => {
 	const [storedScoreView] = useScorePanelView();
 	const evalScoreView = useEvalScorePanelView();
 	if (!sampleDescriptor) return;
-	let fields;
 	let showRight;
 	let t10;
 	let t11;
@@ -125929,6 +126092,7 @@ var FieldLabel = (t0) => {
 	let t14;
 	let t15;
 	let t16;
+	let t17;
 	let t4;
 	let t5;
 	let t6;
@@ -125937,36 +126101,36 @@ var FieldLabel = (t0) => {
 	let t9;
 	let visibleScores;
 	if ($[2] !== collapsed || $[3] !== evalScoreView || $[4] !== modelText || $[5] !== parent_id || $[6] !== sample || $[7] !== sampleDescriptor || $[8] !== selectedScores || $[9] !== storedScoreView || $[10] !== taskName) {
-		t16 = Symbol.for("react.early_return_sentinel");
+		t17 = Symbol.for("react.early_return_sentinel");
 		bb0: {
-			fields = resolveSample(sample, sampleDescriptor);
-			let t17;
+			const fields = resolveSample(sample, sampleDescriptor);
+			let t18;
 			if ($[27] !== sample || $[28] !== sampleDescriptor) {
-				t17 = (scoreLabel) => {
+				t18 = (scoreLabel) => {
 					const rendered = sampleDescriptor.evalDescriptor.score(sample, scoreLabel)?.render();
 					return rendered !== void 0 && rendered !== "";
 				};
 				$[27] = sample;
 				$[28] = sampleDescriptor;
-				$[29] = t17;
-			} else t17 = $[29];
-			visibleScores = selectedScores.filter(t17);
+				$[29] = t18;
+			} else t18 = $[29];
+			visibleScores = selectedScores.filter(t18);
 			const scoreCount = visibleScores.length;
 			const wideRight = scoreCount >= 3;
 			const compactScores = scoreCount > 0 && scoreCount <= 2;
-			const t18 = String(fields.id);
-			let t19;
-			if ($[30] !== t18) {
-				t19 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			const t19 = String(fields.id);
+			let t20;
+			if ($[30] !== t19) {
+				t20 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 					className: SampleSummaryView_module_default.metaId,
-					children: t18
+					children: t19
 				});
-				$[30] = t18;
-				$[31] = t19;
-			} else t19 = $[31];
+				$[30] = t19;
+				$[31] = t20;
+			} else t20 = $[31];
 			const metaItems = [{
 				key: "id",
-				content: t19
+				content: t20
 			}, {
 				key: "epoch",
 				content: `Epoch ${fields.epoch}`
@@ -125977,17 +126141,17 @@ var FieldLabel = (t0) => {
 			});
 			const fallbackModels = [...new Set((fields.model_fallbacks ?? []).map(_temp2$27))];
 			if (modelText || fallbackModels.length > 0) {
-				const t20 = fallbackModels.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("em", { children: ` (fallback → ${fallbackModels.join(", ")})` });
-				let t21;
-				if ($[32] !== modelText || $[33] !== t20) {
-					t21 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [modelText, t20] });
+				const t21 = fallbackModels.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("em", { children: ` (fallback → ${fallbackModels.join(", ")})` });
+				let t22;
+				if ($[32] !== modelText || $[33] !== t21) {
+					t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [modelText, t21] });
 					$[32] = modelText;
-					$[33] = t20;
-					$[34] = t21;
-				} else t21 = $[34];
+					$[33] = t21;
+					$[34] = t22;
+				} else t22 = $[34];
 				metaItems.push({
 					key: "model",
-					content: t21,
+					content: t22,
 					title: fallbackModels.length > 0 ? "Requests refused by the requested model were served by a fallback model" : void 0
 				});
 			}
@@ -126010,23 +126174,23 @@ var FieldLabel = (t0) => {
 				content: "Cancelled"
 			});
 			if (collapsed) {
-				const t20 = `sample-heading-${parent_id}`;
-				const t21 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+				const t21 = `sample-heading-${parent_id}`;
+				const t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 					className: SampleSummaryView_module_default.collapsedMeta,
 					children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MetaLine, { items: metaItems })
 				});
-				let t22;
-				if ($[35] !== t20 || $[36] !== t21) {
-					t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-						id: t20,
+				let t23;
+				if ($[35] !== t21 || $[36] !== t22) {
+					t23 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+						id: t21,
 						className: SampleSummaryView_module_default.root,
-						children: t21
+						children: t22
 					});
-					$[35] = t20;
-					$[36] = t21;
-					$[37] = t22;
-				} else t22 = $[37];
-				t16 = t22;
+					$[35] = t21;
+					$[36] = t22;
+					$[37] = t23;
+				} else t23 = $[37];
+				t17 = t23;
 				break bb0;
 			}
 			const fieldTracks = ["minmax(0, 1fr)"];
@@ -126044,12 +126208,19 @@ var FieldLabel = (t0) => {
 			})() : null;
 			t14 = `sample-heading-${parent_id}`;
 			t15 = SampleSummaryView_module_default.root;
-			const t20 = wideRight && SampleSummaryView_module_default.wideRight;
-			const t21 = !showRight && SampleSummaryView_module_default.noRight;
-			if ($[38] !== t20 || $[39] !== t21) {
-				t12 = clsx(SampleSummaryView_module_default.layout, t20, t21);
-				$[38] = t20;
-				$[39] = t21;
+			t16 = fields.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageBand, {
+				id: `sample-error-${parent_id}`,
+				message: errorLine(fields.error),
+				type: fields.cancelled ? "info" : "error",
+				dismissible: false,
+				truncate: true
+			}) : null;
+			const t21 = wideRight && SampleSummaryView_module_default.wideRight;
+			const t22 = !showRight && SampleSummaryView_module_default.noRight;
+			if ($[38] !== t21 || $[39] !== t22) {
+				t12 = clsx(SampleSummaryView_module_default.layout, t21, t22);
+				$[38] = t21;
+				$[39] = t22;
 				$[40] = t12;
 			} else t12 = $[40];
 			if ($[41] !== dynamicRightMax) {
@@ -126065,30 +126236,30 @@ var FieldLabel = (t0) => {
 				$[43] = gridTemplateColumns;
 				$[44] = t5;
 			} else t5 = $[44];
-			let t22;
 			let t23;
+			let t24;
 			if ($[45] === Symbol.for("react.memo_cache_sentinel")) {
-				t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FieldLabel, { children: "Input" });
-				t23 = clsx(SampleSummaryView_module_default.fieldValue, SampleSummaryView_module_default.clamp);
-				$[45] = t22;
-				$[46] = t23;
+				t23 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FieldLabel, { children: "Input" });
+				t24 = clsx(SampleSummaryView_module_default.fieldValue, SampleSummaryView_module_default.clamp);
+				$[45] = t23;
+				$[46] = t24;
 			} else {
-				t22 = $[45];
-				t23 = $[46];
+				t23 = $[45];
+				t24 = $[46];
 			}
-			const t24 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-				className: t23,
+			const t25 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+				className: t24,
 				children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RenderedText, {
 					markdown: fields.input.join(" "),
 					truncateAt: kBodyTruncate
 				})
 			});
-			if ($[47] !== t24) {
+			if ($[47] !== t25) {
 				t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 					className: SampleSummaryView_module_default.field,
-					children: [t22, t24]
+					children: [t23, t25]
 				});
-				$[47] = t24;
+				$[47] = t25;
 				$[48] = t6;
 			} else t6 = $[48];
 			t7 = fields.target ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
@@ -126102,7 +126273,7 @@ var FieldLabel = (t0) => {
 					})
 				})]
 			}) : null;
-			if ($[49] !== fields.answer) {
+			if ($[49] !== fields) {
 				t8 = fields.answer ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 					className: SampleSummaryView_module_default.field,
 					children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(FieldLabel, { children: "Answer" }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
@@ -126114,7 +126285,7 @@ var FieldLabel = (t0) => {
 						})
 					})]
 				}) : null;
-				$[49] = fields.answer;
+				$[49] = fields;
 				$[50] = t8;
 			} else t8 = $[50];
 			t9 = compactScores ? visibleScores.map((scoreLabel_0) => {
@@ -126144,15 +126315,15 @@ var FieldLabel = (t0) => {
 		$[8] = selectedScores;
 		$[9] = storedScoreView;
 		$[10] = taskName;
-		$[11] = fields;
-		$[12] = showRight;
-		$[13] = t10;
-		$[14] = t11;
-		$[15] = t12;
-		$[16] = t13;
-		$[17] = t14;
-		$[18] = t15;
-		$[19] = t16;
+		$[11] = showRight;
+		$[12] = t10;
+		$[13] = t11;
+		$[14] = t12;
+		$[15] = t13;
+		$[16] = t14;
+		$[17] = t15;
+		$[18] = t16;
+		$[19] = t17;
 		$[20] = t4;
 		$[21] = t5;
 		$[22] = t6;
@@ -126161,15 +126332,15 @@ var FieldLabel = (t0) => {
 		$[25] = t9;
 		$[26] = visibleScores;
 	} else {
-		fields = $[11];
-		showRight = $[12];
-		t10 = $[13];
-		t11 = $[14];
-		t12 = $[15];
-		t13 = $[16];
-		t14 = $[17];
-		t15 = $[18];
-		t16 = $[19];
+		showRight = $[11];
+		t10 = $[12];
+		t11 = $[13];
+		t12 = $[14];
+		t13 = $[15];
+		t14 = $[16];
+		t15 = $[17];
+		t16 = $[18];
+		t17 = $[19];
 		t4 = $[20];
 		t5 = $[21];
 		t6 = $[22];
@@ -126178,10 +126349,10 @@ var FieldLabel = (t0) => {
 		t9 = $[25];
 		visibleScores = $[26];
 	}
-	if (t16 !== Symbol.for("react.early_return_sentinel")) return t16;
-	let t17;
+	if (t17 !== Symbol.for("react.early_return_sentinel")) return t17;
+	let t18;
 	if ($[51] !== t4 || $[52] !== t5 || $[53] !== t6 || $[54] !== t7 || $[55] !== t8 || $[56] !== t9) {
-		t17 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		t18 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: t4,
 			style: t5,
 			children: [
@@ -126197,22 +126368,22 @@ var FieldLabel = (t0) => {
 		$[54] = t7;
 		$[55] = t8;
 		$[56] = t9;
-		$[57] = t17;
-	} else t17 = $[57];
-	let t18;
-	if ($[58] !== t10 || $[59] !== t11 || $[60] !== t17) {
-		t18 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[57] = t18;
+	} else t18 = $[57];
+	let t19;
+	if ($[58] !== t10 || $[59] !== t11 || $[60] !== t18) {
+		t19 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: t10,
-			children: [t11, t17]
+			children: [t11, t18]
 		});
 		$[58] = t10;
 		$[59] = t11;
-		$[60] = t17;
-		$[61] = t18;
-	} else t18 = $[61];
-	let t19;
+		$[60] = t18;
+		$[61] = t19;
+	} else t19 = $[61];
+	let t20;
 	if ($[62] !== sample || $[63] !== sampleDescriptor || $[64] !== showRight || $[65] !== visibleScores) {
-		t19 = showRight ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		t20 = showRight ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: SampleSummaryView_module_default.right,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScorePanel, {
 				scores: visibleScores,
@@ -126224,43 +126395,34 @@ var FieldLabel = (t0) => {
 		$[63] = sampleDescriptor;
 		$[64] = showRight;
 		$[65] = visibleScores;
-		$[66] = t19;
-	} else t19 = $[66];
-	let t20;
-	if ($[67] !== t12 || $[68] !== t13 || $[69] !== t18 || $[70] !== t19) {
-		t20 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[66] = t20;
+	} else t20 = $[66];
+	let t21;
+	if ($[67] !== t12 || $[68] !== t13 || $[69] !== t19 || $[70] !== t20) {
+		t21 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: t12,
 			style: t13,
-			children: [t18, t19]
+			children: [t19, t20]
 		});
 		$[67] = t12;
 		$[68] = t13;
-		$[69] = t18;
-		$[70] = t19;
-		$[71] = t20;
-	} else t20 = $[71];
-	let t21;
-	if ($[72] !== fields.error) {
-		t21 = fields.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-			className: SampleSummaryView_module_default.errorBlock,
-			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleErrorView, { message: fields.error })
-		}) : null;
-		$[72] = fields.error;
-		$[73] = t21;
-	} else t21 = $[73];
+		$[69] = t19;
+		$[70] = t20;
+		$[71] = t21;
+	} else t21 = $[71];
 	let t22;
-	if ($[74] !== t14 || $[75] !== t15 || $[76] !== t20 || $[77] !== t21) {
+	if ($[72] !== t14 || $[73] !== t15 || $[74] !== t16 || $[75] !== t21) {
 		t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			id: t14,
 			className: t15,
-			children: [t20, t21]
+			children: [t16, t21]
 		});
-		$[74] = t14;
-		$[75] = t15;
-		$[76] = t20;
-		$[77] = t21;
-		$[78] = t22;
-	} else t22 = $[78];
+		$[72] = t14;
+		$[73] = t15;
+		$[74] = t16;
+		$[75] = t21;
+		$[76] = t22;
+	} else t22 = $[76];
 	return t22;
 };
 function _temp$37(item, idx) {
@@ -134992,95 +135154,6 @@ var ErrorTab = (t0) => {
 		$[5] = t4;
 	} else t4 = $[5];
 	return t4;
-};
-var MessageBand_module_default = {
-	messageBand: "_messageBand_wbqfi_1",
-	info: "_info_wbqfi_11",
-	warning: "_warning_wbqfi_15",
-	error: "_error_wbqfi_20",
-	messageBandBtn: "_messageBandBtn_wbqfi_25"
-};
-// src/components/MessageBand.tsx
-var typeStyles = {
-	info: MessageBand_module_default.info,
-	warning: MessageBand_module_default.warning,
-	error: MessageBand_module_default.error
-};
-var MessageBand = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(19);
-	const { id, message, type } = t0;
-	const [visible, setVisible] = useMessageVisibility(id);
-	let t1;
-	if ($[0] !== setVisible) {
-		t1 = () => {
-			setVisible(false);
-		};
-		$[0] = setVisible;
-		$[1] = t1;
-	} else t1 = $[1];
-	const handleClick = t1;
-	if (!visible) return null;
-	const t2 = typeStyles[type];
-	let t3;
-	if ($[2] !== t2) {
-		t3 = clsx(MessageBand_module_default.messageBand, t2);
-		$[2] = t2;
-		$[3] = t3;
-	} else t3 = $[3];
-	let t4;
-	if ($[4] !== type) {
-		t4 = logLevelIcon(type) ?? "info";
-		$[4] = type;
-		$[5] = t4;
-	} else t4 = $[5];
-	let t5;
-	if ($[6] !== t4) {
-		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: t4 });
-		$[6] = t4;
-		$[7] = t5;
-	} else t5 = $[7];
-	const t6 = typeStyles[type];
-	let t7;
-	if ($[8] !== t6) {
-		t7 = clsx("btn", MessageBand_module_default.messageBandBtn, t6);
-		$[8] = t6;
-		$[9] = t7;
-	} else t7 = $[9];
-	let t8;
-	if ($[10] === Symbol.for("react.memo_cache_sentinel")) {
-		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "close" });
-		$[10] = t8;
-	} else t8 = $[10];
-	let t9;
-	if ($[11] !== handleClick || $[12] !== t7) {
-		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
-			type: "button",
-			className: t7,
-			title: "Close",
-			onClick: handleClick,
-			children: t8
-		});
-		$[11] = handleClick;
-		$[12] = t7;
-		$[13] = t9;
-	} else t9 = $[13];
-	let t10;
-	if ($[14] !== message || $[15] !== t3 || $[16] !== t5 || $[17] !== t9) {
-		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: t3,
-			children: [
-				t5,
-				message,
-				t9
-			]
-		});
-		$[14] = message;
-		$[15] = t3;
-		$[16] = t5;
-		$[17] = t9;
-		$[18] = t10;
-	} else t10 = $[18];
-	return t10;
 };
 var EditButton_module_default = {
 	button: "_button_u0dz8_2",
@@ -167557,7 +167630,7 @@ var SampleEventView_module_default = {
 * (also mounted under /tasks and /samples so back/home return to the surface
 * the sample was opened from).
 */ var SampleEventView = () => {
-	const $ = (0, import_compiler_runtime.c)(64);
+	const $ = (0, import_compiler_runtime.c)(65);
 	const { logPath, id: sampleId, epoch } = useLogOrSampleRouteParams();
 	const [searchParams, setSearchParams] = useSearchParams();
 	let t0;
@@ -167594,7 +167667,7 @@ var SampleEventView_module_default = {
 	const runningEvents = sampleData.running;
 	const isRunning = !sample && runningEvents.length > 0;
 	const scope = useFocusLaneScope(sample?.events ?? runningEvents, eventId, sample?.timelines ?? void 0);
-	const { eventNodes, defaultCollapsedIds, recordsExecutionIds } = useEventNodes(scope.laneEvents, isRunning, void 0, sample?.events ?? runningEvents);
+	const { eventNodes, defaultCollapsedIds, recordsExecutionIds, retryAttempts } = useEventNodes(scope.laneEvents, isRunning, void 0, sample?.events ?? runningEvents);
 	const sampleNavigation = useLogSampleNavigationActions();
 	const setParams = useFocusSetParams(setSearchParams);
 	let t3;
@@ -167611,17 +167684,19 @@ var SampleEventView_module_default = {
 		$[10] = t4;
 	} else t4 = $[10];
 	let t5;
-	if ($[11] !== following || $[12] !== isRunning || $[13] !== recordsExecutionIds) {
+	if ($[11] !== following || $[12] !== isRunning || $[13] !== recordsExecutionIds || $[14] !== retryAttempts) {
 		t5 = {
 			running: isRunning,
 			following,
-			recordsExecutionIds
+			recordsExecutionIds,
+			retryAttempts
 		};
 		$[11] = following;
 		$[12] = isRunning;
 		$[13] = recordsExecutionIds;
-		$[14] = t5;
-	} else t5 = $[14];
+		$[14] = retryAttempts;
+		$[15] = t5;
+	} else t5 = $[15];
 	const nav = useFocusTurnNavigation(eventNodes, eventId, t4, setParams, defaultCollapsedIds, scope, t5);
 	const { singleFileMode } = useAppConfig();
 	const navigate = useNavigate();
@@ -167634,30 +167709,30 @@ var SampleEventView_module_default = {
 			break bb0;
 		}
 		let t7;
-		if ($[15] !== builder || $[16] !== epoch || $[17] !== following || $[18] !== logPath || $[19] !== resolvedEventId || $[20] !== sampleId) {
+		if ($[16] !== builder || $[17] !== epoch || $[18] !== following || $[19] !== logPath || $[20] !== resolvedEventId || $[21] !== sampleId) {
 			const base = resolvedEventId ? sampleEventUrl(builder, resolvedEventId, logPath, sampleId, epoch) : builder(logPath, sampleId, epoch, kSampleTranscriptTabId);
 			t7 = following ? `${base}${base.includes("?") ? "&" : "?"}follow=1` : base;
-			$[15] = builder;
-			$[16] = epoch;
-			$[17] = following;
-			$[18] = logPath;
-			$[19] = resolvedEventId;
-			$[20] = sampleId;
-			$[21] = t7;
-		} else t7 = $[21];
+			$[16] = builder;
+			$[17] = epoch;
+			$[18] = following;
+			$[19] = logPath;
+			$[20] = resolvedEventId;
+			$[21] = sampleId;
+			$[22] = t7;
+		} else t7 = $[22];
 		t6 = t7;
 	}
 	const exitUrl = t6;
 	let t7;
-	if ($[22] !== exitUrl || $[23] !== navigate) {
+	if ($[23] !== exitUrl || $[24] !== navigate) {
 		t7 = () => {
 			if (!exitUrl) return;
 			navigate(exitUrl);
 		};
-		$[22] = exitUrl;
-		$[23] = navigate;
-		$[24] = t7;
-	} else t7 = $[24];
+		$[23] = exitUrl;
+		$[24] = navigate;
+		$[25] = t7;
+	} else t7 = $[25];
 	const onExit = t7;
 	let t8;
 	bb1: {
@@ -167666,18 +167741,18 @@ var SampleEventView_module_default = {
 			break bb1;
 		}
 		let t9;
-		if ($[25] !== isSamplesSurface || $[26] !== logPath || $[27] !== prefix) {
+		if ($[26] !== isSamplesSurface || $[27] !== logPath || $[28] !== prefix) {
 			t9 = isSamplesSurface ? samplesUrl(logPath) : logsUrl(logPath, void 0, kLogViewSamplesTabId, prefix);
-			$[25] = isSamplesSurface;
-			$[26] = logPath;
-			$[27] = prefix;
-			$[28] = t9;
-		} else t9 = $[28];
+			$[26] = isSamplesSurface;
+			$[27] = logPath;
+			$[28] = prefix;
+			$[29] = t9;
+		} else t9 = $[29];
 		t8 = t9;
 	}
 	const homeUrl = t8;
 	let t9;
-	if ($[29] !== isSamplesSurface || $[30] !== logPath || $[31] !== prefix) {
+	if ($[30] !== isSamplesSurface || $[31] !== logPath || $[32] !== prefix) {
 		t9 = (file, log_dir) => {
 			if (isSamplesSurface) {
 				const normalizedFile = file.endsWith("/") ? file.slice(0, -1) : file;
@@ -167688,17 +167763,17 @@ var SampleEventView_module_default = {
 			if (normalizedFile_0 === logPath || normalizedFile_0 === `${logPath}/sample`) return logsUrl(logPath, log_dir, kLogViewSamplesTabId, prefix);
 			return logsUrl(file, log_dir, void 0, prefix);
 		};
-		$[29] = isSamplesSurface;
-		$[30] = logPath;
-		$[31] = prefix;
-		$[32] = t9;
-	} else t9 = $[32];
+		$[30] = isSamplesSurface;
+		$[31] = logPath;
+		$[32] = prefix;
+		$[33] = t9;
+	} else t9 = $[33];
 	const fnNavigationUrl = t9;
 	const sampleError = sample?.error;
 	const t10 = logPath ? `${logPath}/sample` : void 0;
 	const t11 = !singleFileMode;
 	let t12;
-	if ($[33] !== exitUrl || $[34] !== fnNavigationUrl || $[35] !== homeUrl || $[36] !== t10 || $[37] !== t11) {
+	if ($[34] !== exitUrl || $[35] !== fnNavigationUrl || $[36] !== homeUrl || $[37] !== t10 || $[38] !== t11) {
 		t12 = {
 			currentPath: t10,
 			fnNavigationUrl,
@@ -167707,15 +167782,15 @@ var SampleEventView_module_default = {
 			bordered: true,
 			breadcrumbsEnabled: t11
 		};
-		$[33] = exitUrl;
-		$[34] = fnNavigationUrl;
-		$[35] = homeUrl;
-		$[36] = t10;
-		$[37] = t11;
-		$[38] = t12;
-	} else t12 = $[38];
+		$[34] = exitUrl;
+		$[35] = fnNavigationUrl;
+		$[36] = homeUrl;
+		$[37] = t10;
+		$[38] = t11;
+		$[39] = t12;
+	} else t12 = $[39];
 	let t13;
-	if ($[39] !== epoch || $[40] !== sampleId || $[41] !== sampleLoading || $[42] !== sampleNavigation || $[43] !== t12) {
+	if ($[40] !== epoch || $[41] !== sampleId || $[42] !== sampleLoading || $[43] !== sampleNavigation || $[44] !== t12) {
 		t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleNavbar, {
 			sampleId,
 			epoch,
@@ -167723,73 +167798,73 @@ var SampleEventView_module_default = {
 			navbarConfig: t12,
 			loading: sampleLoading
 		});
-		$[39] = epoch;
-		$[40] = sampleId;
-		$[41] = sampleLoading;
-		$[42] = sampleNavigation;
-		$[43] = t12;
-		$[44] = t13;
-	} else t13 = $[44];
+		$[40] = epoch;
+		$[41] = sampleId;
+		$[42] = sampleLoading;
+		$[43] = sampleNavigation;
+		$[44] = t12;
+		$[45] = t13;
+	} else t13 = $[45];
 	const header = t13;
 	if (!sample && runningEvents.length === 0) {
 		let t14;
-		if ($[45] === Symbol.for("react.memo_cache_sentinel")) {
+		if ($[46] === Symbol.for("react.memo_cache_sentinel")) {
 			t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: SampleEventView_module_default.loading,
 				children: ["loading sample data", /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: SampleEventView_module_default.ellipsis })]
 			});
-			$[45] = t14;
-		} else t14 = $[45];
+			$[46] = t14;
+		} else t14 = $[46];
 		let t15;
-		if ($[46] !== header) {
+		if ($[47] !== header) {
 			t15 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: SampleEventView_module_default.root,
 				children: [header, t14]
 			});
-			$[46] = header;
-			$[47] = t15;
-		} else t15 = $[47];
+			$[47] = header;
+			$[48] = t15;
+		} else t15 = $[48];
 		return t15;
 	}
 	if (nav.slice.length === 0) {
 		let t14;
-		if ($[48] !== isRunning) {
+		if ($[49] !== isRunning) {
 			t14 = isRunning ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: SampleEventView_module_default.loading,
 				children: ["loading sample data", /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: SampleEventView_module_default.ellipsis })]
 			}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, { text: "Event not found in this sample." });
-			$[48] = isRunning;
-			$[49] = t14;
-		} else t14 = $[49];
+			$[49] = isRunning;
+			$[50] = t14;
+		} else t14 = $[50];
 		let t15;
-		if ($[50] !== header || $[51] !== t14) {
+		if ($[51] !== header || $[52] !== t14) {
 			t15 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: SampleEventView_module_default.root,
 				children: [header, t14]
 			});
-			$[50] = header;
-			$[51] = t14;
-			$[52] = t15;
-		} else t15 = $[52];
+			$[51] = header;
+			$[52] = t14;
+			$[53] = t15;
+		} else t15 = $[53];
 		return t15;
 	}
 	let t14;
-	if ($[53] !== sampleError) {
+	if ($[54] !== sampleError) {
 		t14 = sampleError ? {
 			label: "Sample error",
 			message: sampleError.message
 		} : void 0;
-		$[53] = sampleError;
-		$[54] = t14;
-	} else t14 = $[54];
+		$[54] = sampleError;
+		$[55] = t14;
+	} else t14 = $[55];
 	let t15;
-	if ($[55] !== exitUrl) {
+	if ($[56] !== exitUrl) {
 		t15 = toFullUrlMaybe(exitUrl);
-		$[55] = exitUrl;
-		$[56] = t15;
-	} else t15 = $[56];
+		$[56] = exitUrl;
+		$[57] = t15;
+	} else t15 = $[57];
 	let t16;
-	if ($[57] !== eventId || $[58] !== header || $[59] !== nav || $[60] !== onExit || $[61] !== t14 || $[62] !== t15) {
+	if ($[58] !== eventId || $[59] !== header || $[60] !== nav || $[61] !== onExit || $[62] !== t14 || $[63] !== t15) {
 		t16 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FocusTurnView, {
 			nav,
 			eventId,
@@ -167798,14 +167873,14 @@ var SampleEventView_module_default = {
 			onExit,
 			exitHref: t15
 		});
-		$[57] = eventId;
-		$[58] = header;
-		$[59] = nav;
-		$[60] = onExit;
-		$[61] = t14;
-		$[62] = t15;
-		$[63] = t16;
-	} else t16 = $[63];
+		$[58] = eventId;
+		$[59] = header;
+		$[60] = nav;
+		$[61] = onExit;
+		$[62] = t14;
+		$[63] = t15;
+		$[64] = t16;
+	} else t16 = $[64];
 	return t16;
 };
 // src/app/shared/contentTrust.tsx

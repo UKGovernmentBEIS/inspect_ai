@@ -30,6 +30,7 @@ import httpx
 from pydantic import JsonValue
 
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.redact import redact_url
 
 from .._model_data.model_data import ModelCost, ModelInfo
 
@@ -177,14 +178,15 @@ def _get_json(
 ) -> dict[str, Any] | _NoAliases | str:
     """The response body, `_NoAliases`, or a description of the failure."""
     url = f"{root}{path}"
+    shown = redact_url(url)
     try:
         response = httpx.get(
             url, headers=headers, params=params, timeout=MODEL_INFO_TIMEOUT
         )
     except httpx.TimeoutException:
-        return f"{url}: no response within {MODEL_INFO_TIMEOUT:g}s"
+        return f"{shown}: no response within {MODEL_INFO_TIMEOUT:g}s"
     except httpx.HTTPError as ex:
-        return f"{url}: {type(ex).__name__}: {ex}"
+        return f"{shown}: {type(ex).__name__}: {ex}"
     if not response.is_success:
         message = _error_message(response)
         # the master key has no key record; a proxy without a database has no
@@ -203,13 +205,13 @@ def _get_json(
             )
         ):
             return _NoAliases()
-        return f"{url}: HTTP {response.status_code}: {message:.300}"
+        return f"{shown}: HTTP {response.status_code}: {message:.300}"
     try:
         body = response.json()
     except ValueError:
-        return f"{url}: the response is not JSON: {response.text:.300}"
+        return f"{shown}: the response is not JSON: {response.text:.300}"
     if not isinstance(body, dict):
-        return f"{url}: unexpected response: {body!r:.300}"
+        return f"{shown}: unexpected response: {body!r:.300}"
     return body
 
 
@@ -397,7 +399,8 @@ def _str(value: Any) -> str | None:
 
 def _fetch_error(url: str, cause: str) -> PrerequisiteError:
     return PrerequisiteError(
-        f"Could not read model info from the LiteLLM proxy at {url} ({cause}).\n\n"
+        f"Could not read model info from the LiteLLM proxy at {redact_url(url)} "
+        f"({cause}).\n\n"
         "Inspect uses it to identify the model behind the alias. To run "
         "without it, pass -M model_info=false."
     )
