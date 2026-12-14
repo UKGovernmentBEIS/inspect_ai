@@ -123,9 +123,12 @@ def _url_problem(url: str, parts: SplitResult) -> str | None:
     if not parts.hostname.isascii():
         return "the host must be ASCII (use the punycode form of a name)"
     try:
-        _ = parts.port  # raises for a port that is not a number from 0 to 65535
+        port = parts.port  # raises for a port that is not a number from 0 to 65535
     except ValueError:
         return "the port is not valid"
+    if port == 0:
+        # a server may take 0 as "any free port"; the client would send to the scheme's default
+        return "the port must be from 1 to 65535"
     try:
         _is_loopback(parts.hostname)
     except ValueError as ex:
@@ -177,12 +180,23 @@ class HttpStore(TamperEvidentStore):
             )
         return http_client(self.url, token)
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> "_Response":
+    def _request(
+        self, method: str, path: str, read_body: bool = False, **kwargs: Any
+    ) -> "_Response":
         """``method`` with retries on a network error, a timeout or a 5xx.
 
         At most ``HTTP_MAX_ATTEMPTS`` attempts, with exponential backoff and
         jitter, all within ``HTTP_DEADLINE`` seconds: each request's timeouts
         are cut to the time left. A ``4xx`` is not retried.
+
+        The status decides once the headers arrive. The body is read only for
+        a ``200`` when ``read_body``; any other response is closed unread, so
+        a body cut off after a ``201`` or a refusal does not repeat the request.
+
+        Raises:
+           TamperEvidentStoreError: A transport failure, after any retries. Its
+              message names only the request and the exception class: httpx
+              messages can quote what the server sent.
         """
         deadline = time.monotonic() + HTTP_DEADLINE
         attempt = 0
@@ -191,12 +205,23 @@ class HttpStore(TamperEvidentStore):
             remaining = max(deadline - time.monotonic(), 0.001)
             timeout = httpx.Timeout(min(60.0, remaining), connect=min(10.0, remaining))
             try:
-                response = self._client.request(
-                    method, f"{self._base}/{path}", timeout=timeout, **kwargs
+                response = self._client.send(
+                    self._client.build_request(
+                        method, f"{self._base}/{path}", timeout=timeout, **kwargs
+                    ),
+                    stream=True,
                 )
-            except _RETRIED:
-                if not _wait_to_retry(attempt, deadline):
-                    raise
+                try:
+                    if read_body and response.status_code == 200:
+                        response.read()
+                finally:
+                    response.close()
+            except httpx.HTTPError as ex:
+                if not (isinstance(ex, _RETRIED) and _wait_to_retry(attempt, deadline)):
+                    raise TamperEvidentStoreError(
+                        f"Tamper-evident store request {method} {path} failed: "
+                        f"{type(ex).__name__}."
+                    ) from None
             else:
                 if response.status_code < 500 or not _wait_to_retry(attempt, deadline):
                     return _Response(response, attempt)
@@ -247,7 +272,7 @@ class HttpStore(TamperEvidentStore):
 
     def versions(self) -> list[RecordVersion]:
         """Every key in the store, each with no version: a key's value never changes."""
-        r = self._request("GET", "keys")
+        r = self._request("GET", "keys", read_body=True)
         if r.status != 200:
             raise TamperEvidentStoreError(
                 f"Tamper-evident store listing failed: {r.describe()}"
@@ -262,7 +287,7 @@ class HttpStore(TamperEvidentStore):
 
     def read(self, key: str, version: str | None) -> bytes:
         """The record's bytes. ``version`` is always None: ``versions()`` lists none."""
-        r = self._request("GET", "records", params={"key": key})
+        r = self._request("GET", "records", read_body=True, params={"key": key})
         if r.status != 200:
             raise TamperEvidentStoreError(
                 f"Tamper-evident store read of '{key}' failed: {r.describe()}"

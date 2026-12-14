@@ -319,9 +319,62 @@ def test_no_retry_on_4xx(
 
 def test_attempts_capped(transport: Callable[[Handler], list[str]]) -> None:
     requests = transport(_answers(*[httpx.ConnectError("refused")] * 8))
-    with pytest.raises(httpx.ConnectError):
+    with pytest.raises(TamperEvidentStoreError):
         HttpStore(STORE_URL, "t").write("e/start", b"{}")
     assert len(requests) == 8
+
+
+@pytest.mark.parametrize(
+    "error", [httpx.ConnectError("SECRET"), httpx.UnsupportedProtocol("SECRET")]
+)
+def test_transport_failure_is_store_error(
+    transport: Callable[[Handler], list[str]], error: httpx.HTTPError
+) -> None:
+    """Retried or not, it names the request and the exception class only: httpx messages can quote the server."""
+    transport(lambda request: (_ for _ in ()).throw(error))
+    with pytest.raises(TamperEvidentStoreError) as ex:
+        HttpStore(STORE_URL, "t").versions()
+    assert str(ex.value) == (
+        f"Tamper-evident store request GET keys failed: {type(error).__name__}."
+    )
+    assert ex.value.__cause__ is None and ex.value.__suppress_context__
+    assert "SECRET" not in "".join(traceback.format_exception(ex.value))
+
+
+class _CutOffBody(httpx.SyncByteStream):
+    def __iter__(self) -> Iterator[bytes]:
+        raise httpx.ReadError("cut off")
+
+
+def _cut_off(status: int) -> httpx.Response:
+    return httpx.Response(status, stream=_CutOffBody())
+
+
+def test_body_cut_off_after_201_is_a_write(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    """The ``201`` headers confirm the write: no retry, which would get ``409``."""
+    requests = transport(lambda request: _cut_off(201))
+    HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert requests == ["PUT"]
+
+
+def test_body_cut_off_after_probe_refusals(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    statuses = {"PUT": 409, "GET": 403, "DELETE": 405}
+    requests = transport(lambda request: _cut_off(statuses[request.method]))
+    HttpStore(STORE_URL, "t").probe_append_only("e/start", b"{}")
+    assert requests == ["PUT", "GET", "DELETE"]
+
+
+def test_body_cut_off_on_read_is_retried(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    answers = [_cut_off(200), httpx.Response(200, content=b"record")]
+    requests = transport(lambda request: answers.pop(0))
+    assert HttpStore(STORE_URL, "t").read("e/start", None) == b"record"
+    assert requests == ["GET", "GET"]
 
 
 def test_deadline_stops_retries(
@@ -376,6 +429,7 @@ def test_no_proxy_on_loopback(endpoint: str, monkeypatch: pytest.MonkeyPatch) ->
         "http://user:SECRET@host/evals",
         "http://host/Evals",
         "http://host:99999/evals",
+        "http://host:0/evals",
         "http://host:SECRET/evals",
         "http://127.1/evals",
         "http://0x7f000001/evals",
@@ -569,3 +623,18 @@ def test_startup_fsyncs_existing_folders(
     store_dir = root / "stores" / STORE
     assert synced == [root, *root.parents, store_dir, *store_dir.parents]
     assert {tmp_path / "a", tmp_path / "a" / "b", Path(root.anchor)} <= set(synced)
+
+
+def test_restart_with_relative_root_fsyncs_to_filesystem_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative root's walk does not stop at the working folder."""
+    monkeypatch.chdir(tmp_path)
+    make_dirs_durable(Path("a/root"))
+    synced: list[Path] = []
+    monkeypatch.setattr(
+        "inspect_ai.log._tamper_evident._server._backend._fsync_dir", synced.append
+    )
+    make_dirs_durable(Path("a/root"), mode=0o700)
+    root = (tmp_path / "a" / "root").resolve()
+    assert synced == [root, *root.parents]

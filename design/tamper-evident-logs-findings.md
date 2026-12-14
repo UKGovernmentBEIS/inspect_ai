@@ -527,7 +527,13 @@ eval with no closing record is inconclusive, also after a retry closes.
     non-canonical IP host (`127.1`) is refused, so every loopback spelling
     the client accepts skips proxies. Any `409` fails, also after a retry, as any `412` does on
     S3; after a retry the error says the record may be the eval's own
-    write.
+    write. The status decides once the headers arrive: only a `200` read
+    or listing reads the body, so a body cut off after a `201` or a
+    refusal does not repeat the request. A transport failure, after any
+    retries, is a store error that names only the request and the
+    exception class. An explicit port must be 1–65535: a server may take
+    `0` as any free port, and the client would send to the scheme's
+    default.
 27. **The folder server: `os.link` for create-once, fsync to the store
     folder.** The app collects the body under the size cap (64 MiB by
     default); the folder backend writes and fsyncs a temp file in

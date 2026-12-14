@@ -111,9 +111,11 @@ def make_dirs_durable(path: Path, mode: int = 0o777) -> None:
 
     Every one, also those that existed: a start stopped between making a
     folder and fsyncing its parent leaves the folder's entry not yet on
-    disk, at any level it created.
+    disk, at any level it created. ``path`` is resolved first, so a relative
+    one still reaches the filesystem root.
     """
     path.mkdir(mode=mode, parents=True, exist_ok=True)
+    path = path.resolve()
     for folder in [path, *path.parents]:
         _fsync_dir(folder)
 
