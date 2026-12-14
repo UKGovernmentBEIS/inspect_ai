@@ -175,11 +175,14 @@ metadata, lockfiles and `node_modules` out of the package root, where npm
 reads them when it repacks. The manifest may use only the top-level keys of
 the viewer's own manifest, and its `main`, `types` and `files` entries must be
 plain relative paths (no globs, no `!`, no `..`), since npm reads those paths
-when it repacks. A release that adds a key or a file name widens these
-lists in a reviewed PR. The check also refuses a missing manifest, a wrong
-name, and a version that is not exactly the release tag (or, for a prerelease,
-`X.Y.Z-beta.N`) in canonical form, since npm publishes the version as it
-normalizes it. Refusing `publishConfig` and `tag` keeps the registry and the
+when it repacks. New files under `lib` with plain names pass; a release that
+adds a manifest key, a package-root name or a filename character outside these
+rules needs the lists widened in a reviewed PR. The check also refuses a
+missing manifest, a wrong name, and a version that is not exactly the release
+tag (or, for a prerelease, `X.Y.Z-beta.N`) in canonical form, since npm
+publishes the version as it normalizes it. Last, it refuses a package that
+`npm pack --dry-run` would not pack whole, for example because of an ignore
+file. Refusing `publishConfig` and `tag` keeps the registry and the
 dist-tag out of the package's hands. The check guards what the registry
 receives (the files and the manifest), not how an installer's filesystem
 resolves their names. The publish step passes

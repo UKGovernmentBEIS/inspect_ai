@@ -163,15 +163,22 @@ jobs:
       # being run (or, for a prerelease, a beta version). The tarball is
       # extracted with npm's own tar module, and the publish step publishes
       # the extracted package directory, so npm uploads only what was checked.
-      # The check accepts only the manifest keys and file names the viewer
-      # package uses; a release that needs another widens the lists here.
+      # The check accepts only the manifest keys, package-root names and
+      # filename characters the viewer package uses; a release that needs
+      # another widens the lists here. New files under lib/ already pass.
       - name: Check the package
         id: package
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          fail() { echo "::error::$1"; exit 1; }
+          fail() {
+            # Escaped so a message with line breaks stays one annotation.
+            local message=${1//%/%25}
+            message=${message//$'\r'/%0D}
+            echo "::error::${message//$'\n'/%0A}"
+            exit 1
+          }
           shopt -s nullglob
           TARBALLS=(npm-package/*.tgz)
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
@@ -180,7 +187,7 @@ jobs:
           EXTRACTED="$PWD/npm-extracted"
           mkdir "$EXTRACTED"
           NPM_DIR=$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")
-          ERROR=$(node - "$NPM_DIR" "${TARBALLS[0]}" "$EXTRACTED" <<'JS'
+          OUTPUTS=$(node - "$NPM_DIR" "${TARBALLS[0]}" "$EXTRACTED" <<'JS'
           const [npmDir, tarball, cwd] = process.argv.slice(2);
           const fs = require("fs");
           const tar = require("module").createRequire(`${npmDir}/package.json`)("tar");
@@ -250,9 +257,8 @@ jobs:
                 refuse(`Package manifest sets ${JSON.stringify(key)}, which the viewer package does not use`);
               }
             }
-            // npm reads these paths when it repacks, and rewrites `files`
-            // entries (globs, a leading `!`) first: only plain relative paths,
-            // as the viewer uses, are accepted.
+            // npm reads these paths when it repacks. Only literal relative
+            // paths, as the viewer uses, are accepted: no globs or `!`.
             const paths = [["main", manifest.main], ["types", manifest.types]];
             if (manifest.files !== undefined) {
               if (!Array.isArray(manifest.files)) refuse("Package manifest files is not a list");
@@ -277,29 +283,38 @@ jobs:
             }
             // npm publishes the version as it normalizes it, so only the
             // canonical forms the build writes are accepted.
+            const prerelease = process.env.PRERELEASE === "true";
             const number = "(0|[1-9][0-9]*)";
             const release = `${number}\\.${number}\\.${number}`;
-            if (process.env.PRERELEASE === "true") {
-              if (typeof version !== "string" || !new RegExp(`^${release}-beta\\.${number}$`).test(version)) {
-                refuse(`Prerelease version ${JSON.stringify(version)} is not X.Y.Z-beta.N`);
-              }
-            } else if (typeof version !== "string" || !new RegExp(`^${release}$`).test(version)) {
-              refuse(`Package version ${JSON.stringify(version)} is not X.Y.Z`);
-            } else if (version !== process.env.TAG) {
+            const form = prerelease ? `${release}-beta\\.${number}` : release;
+            if (typeof version !== "string" || !new RegExp(`^${form}$`).test(version)) {
+              refuse(
+                `Package version ${JSON.stringify(version)} is not ${prerelease ? "X.Y.Z-beta.N" : "X.Y.Z"}`,
+              );
+            }
+            if (version.match(/[0-9]+/g).some((part) => !Number.isSafeInteger(Number(part)))) {
+              refuse(`Package version ${JSON.stringify(version)} has a number npm cannot publish`);
+            }
+            if (!prerelease && version !== process.env.TAG) {
               refuse(
                 `Package version ${JSON.stringify(version)} does not match release tag ${JSON.stringify(process.env.TAG)}`,
               );
             }
+            console.log(`directory=${cwd}/package\nname=${name}\nversion=${version}`);
           });
           fs.createReadStream(tarball).on("error", cannotExtract).pipe(unpack);
           JS
-          ) || fail "$ERROR"
+          ) || fail "$OUTPUTS"
           PACKAGE="$EXTRACTED/package"
-          {
-            echo "directory=$PACKAGE"
-            echo "name=$(jq -r .name "$PACKAGE/package.json")"
-            echo "version=$(jq -r .version "$PACKAGE/package.json")"
-          } >> "$GITHUB_OUTPUT"
+          # npm applies its own file rules when it repacks; refuse a package
+          # it would not pack whole.
+          PACKED=$(npm pack --dry-run --json --ignore-scripts "$PACKAGE" | jq -r '.[0].files[].path' | sort) ||
+            fail "npm pack --dry-run failed for the checked package"
+          CHECKED=$(cd "$PACKAGE" && find . -type f | sed 's|^\./||' | sort)
+          MISSING=$(comm -23 <(echo "$CHECKED") <(echo "$PACKED") | head -n 1)
+          [ "$PACKED" = "$CHECKED" ] ||
+            fail "npm would not pack exactly the checked files${MISSING:+; it leaves out $MISSING}"
+          echo "$OUTPUTS" >> "$GITHUB_OUTPUT"
 
       # npm never accepts a version twice, so a retried release skips the
       # publish once the version exists.

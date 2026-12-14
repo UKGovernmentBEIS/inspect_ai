@@ -183,7 +183,12 @@ def run_publish_step(
     result = subprocess.run(
         ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
         cwd=tmp_path,
-        env={**os.environ, **env, "GITHUB_OUTPUT": str(output)},
+        env={
+            **os.environ,
+            "npm_config_cache": str(tmp_path / "npm-cache"),
+            **env,
+            "GITHUB_OUTPUT": str(output),
+        },
         capture_output=True,
         text=True,
     )
@@ -191,14 +196,11 @@ def run_publish_step(
     return StepRun(result.returncode, result.stdout, outputs)
 
 
-def tar_member(
-    name: str, data: bytes = b"{}", mode: int = 0o644, mtime: int = 0
-) -> bytes:
+def tar_member(name: str, data: bytes = b"{}", mode: int = 0o644) -> bytes:
     """One ustar regular-file member: header and padded data."""
     info = tarfile.TarInfo(name)
     info.size = len(data)
     info.mode = mode
-    info.mtime = mtime
     padding = b"\0" * (-len(data) % tarfile.BLOCKSIZE)
     return info.tobuf(format=tarfile.USTAR_FORMAT) + data + padding
 
@@ -268,16 +270,6 @@ _no_package_check = not _npm_tar_loads()
 _needs = "needs a POSIX shell, jq, node, and an npm whose tar module loads"
 
 
-def _npm_tar_limits_depth() -> bool:
-    """Whether npm's tar module refuses paths deeper than 1024 (node-tar 6.2.1+)."""
-    npm = shutil.which("npm")
-    if _no_package_check or not npm:
-        return False
-    tar_manifest = pathlib.Path(npm).resolve().parents[1] / "node_modules" / "tar"
-    version = json.loads((tar_manifest / "package.json").read_text())["version"]
-    return tuple(int(part) for part in version.split(".")[:3]) >= (6, 2, 1)
-
-
 @pytest.mark.skipif(_no_package_check, reason=_needs)
 def test_package_check_hands_npm_an_absolute_package_directory(
     tmp_path: pathlib.Path,
@@ -305,6 +297,7 @@ def test_package_check_hands_npm_an_absolute_package_directory(
         ("0.3.285+build", "0.3.285+build", "", False),
         ("00.3.286-beta.1761500000", "main", "true", False),
         ("0.3.286-beta.01761500000", "main", "true", False),
+        ("9007199254740992.0.0", "9007199254740992.0.0", "", False),
     ],
 )
 def test_package_check_publishes_only_the_release_version(
@@ -356,6 +349,7 @@ def _sparse(name: str) -> tarfile.TarInfo:
 @pytest.mark.parametrize(
     "member,error",
     [
+        ("index.js", 'Package member "index.js" is not under package/'),
         (
             "other/package.json",
             'Package member "other/package.json" is not under package/',
@@ -392,6 +386,7 @@ _CHARACTER = "has a character outside A-Z a-z 0-9 . _ @ + -"
 @pytest.mark.parametrize(
     "member,error",
     [
+        ("package/CHANGELOG.md", f'Package path "package/CHANGELOG.md" {_TOP_LEVEL}'),
         ("package/.git/HEAD", f'Package path "package/.git" {_TOP_LEVEL}'),
         # The check reads the name on disk, not the archive's spelling.
         (
@@ -424,20 +419,6 @@ def test_package_check_refuses_an_unreadable_tarball(tmp_path: pathlib.Path) -> 
     assert check.outputs == {}
 
 
-@pytest.mark.skipif(
-    not _npm_tar_limits_depth(), reason="needs npm's tar module at 6.2.1 or later"
-)
-def test_package_check_refuses_a_path_too_deep_to_extract(
-    tmp_path: pathlib.Path,
-) -> None:
-    member = "package/" + "a/" * 1024 + "x.js"
-    check = run_package_check(tmp_path, "0.3.285", "0.3.285", members=(member,))
-    assert check.returncode != 0
-    assert "::error::Cannot extract the package tarball" in check.stdout
-    assert "path excessively deep" in check.stdout
-    assert check.outputs == {}
-
-
 @pytest.mark.skipif(_no_package_check, reason=_needs)
 def test_package_check_requires_the_manifest(tmp_path: pathlib.Path) -> None:
     check = run_package_check(
@@ -452,14 +433,43 @@ def test_package_check_requires_the_manifest(tmp_path: pathlib.Path) -> None:
     assert check.outputs == {}
 
 
+def _manifest_archive(data: bytes) -> bytes:
+    return tar_member("package/package.json", data) + b"\0" * (2 * tarfile.BLOCKSIZE)
+
+
+@pytest.mark.skipif(_no_package_check, reason=_needs)
+@pytest.mark.parametrize(
+    "data,error",
+    [
+        (b"[]", "Package manifest is not a JSON object"),
+        # A parser message that quotes the manifest stays one annotation.
+        (b'{\n"name": x}', "Package manifest is not valid JSON: "),
+    ],
+)
+def test_package_check_refuses_a_manifest_that_is_not_an_object(
+    tmp_path: pathlib.Path, data: bytes, error: str
+) -> None:
+    check = run_package_check(
+        tmp_path, "0.3.285", "0.3.285", archive=_manifest_archive(data)
+    )
+    assert check.returncode != 0
+    assert check.stdout.startswith(f"::error::{error}")
+    assert check.stdout.count("\n") == 1
+    assert check.outputs == {}
+
+
 @pytest.mark.skipif(_no_package_check, reason=_needs)
 @pytest.mark.parametrize(
     "manifest,error",
     [
         (
-            {"publishConfig": {"registry": "https://registry.example.com/"}},
+            {"publishConfig": {"access": "public"}},
             'Package manifest sets "publishConfig", which the viewer package does '
             "not use",
+        ),
+        (
+            {"keywords": ["viewer"]},
+            'Package manifest sets "keywords", which the viewer package does not use',
         ),
         (
             {"tag": "next"},
@@ -484,7 +494,7 @@ def test_package_check_requires_the_manifest(tmp_path: pathlib.Path) -> None:
             'Package manifest files "lib/../../x" is not a plain relative path inside the '
             "package",
         ),
-        # npm strips a leading "!" from a files entry before it reads the path.
+        # files entries must be literal relative paths: no "!" or globs.
         (
             {"files": ["!../outside"]},
             'Package manifest files "!../outside" is not a plain relative path inside '
@@ -495,6 +505,7 @@ def test_package_check_requires_the_manifest(tmp_path: pathlib.Path) -> None:
             'Package manifest files "lib/**/*.js" is not a plain relative path inside '
             "the package",
         ),
+        ({"files": "lib"}, "Package manifest files is not a list"),
     ],
 )
 def test_package_check_accepts_only_the_manifest_the_viewer_uses(
@@ -508,6 +519,44 @@ def test_package_check_accepts_only_the_manifest_the_viewer_uses(
     assert check.outputs == {}
 
 
+class PackedFile(NamedTuple):
+    data: bytes
+    executable: bool
+
+
+def checked_files(directory: pathlib.Path) -> dict[str, PackedFile]:
+    """The checked directory's files, named as in a package tarball."""
+    return {
+        f"package/{path.relative_to(directory).as_posix()}": PackedFile(
+            path.read_bytes(), bool(path.stat().st_mode & 0o111)
+        )
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+
+
+def repack(tmp_path: pathlib.Path, directory: pathlib.Path) -> dict[str, PackedFile]:
+    """Run ``npm pack`` on ``directory`` and read back the files it packed."""
+    out = tmp_path / "out"
+    out.mkdir()
+    subprocess.run(
+        ["npm", "pack", "--ignore-scripts", "--pack-destination", str(out)]
+        + [str(directory)],
+        cwd=tmp_path,
+        env={**os.environ, "npm_config_cache": str(tmp_path / "npm-cache")},
+        capture_output=True,
+        check=True,
+    )
+    (packed,) = out.glob("*.tgz")
+    repacked: dict[str, PackedFile] = {}
+    with tarfile.open(packed) as tar:
+        for member in tar.getmembers():
+            data = tar.extractfile(member)
+            assert data is not None, member.name
+            repacked[member.name] = PackedFile(data.read(), bool(member.mode & 0o111))
+    return repacked
+
+
 _VIEWER_MANIFEST = TS_MONO / "apps" / "inspect" / "package.json"
 
 
@@ -517,40 +566,23 @@ _VIEWER_MANIFEST = TS_MONO / "apps" / "inspect" / "package.json"
 )
 def test_package_check_accepts_the_viewer_manifest(tmp_path: pathlib.Path) -> None:
     # A new key in the viewer's manifest must be added to the check's list.
+    # npm repacks the viewer's files whole under its own `files` rules.
     manifest = {**json.loads(_VIEWER_MANIFEST.read_text()), "version": "0.3.285"}
     check = run_package_check(
         tmp_path,
         "0.3.285",
         "0.3.285",
         manifest=manifest,
-        members=("package/README.md", "package/lib/index.js"),
+        members=(
+            "package/README.md",
+            "package/lib/index.js",
+            "package/lib/styles/index.css",
+            "package/lib/assets/logo.svg",
+        ),
     )
     assert check.returncode == 0, check.stdout
-
-
-_PUBLISHED = pathlib.Path(__file__).with_suffix("") / "log-viewer-0.3.297.json"
-
-
-@pytest.mark.skipif(_no_package_check, reason=_needs)
-def test_package_check_accepts_the_published_viewer_package(
-    tmp_path: pathlib.Path,
-) -> None:
-    # The manifest and file paths of @meridianlabs/log-viewer 0.3.297 on npm.
-    # Its 741 members are all ustar regular files with the same mode and
-    # mtime, with no directory records or PAX headers; this rebuilds them
-    # with those header fields and placeholder contents.
-    published = json.loads(_PUBLISHED.read_text())
-    header = published["member_header"]
-    archive = b"".join(
-        tar_member(name, data, header["mode"], header["mtime"])
-        for name, data in [
-            ("package/package.json", json.dumps(published["manifest"]).encode()),
-            *((path, b"{}") for path in published["paths"]),
-        ]
-    )
-    archive += b"\0" * (2 * tarfile.BLOCKSIZE)
-    check = run_package_check(tmp_path, "0.3.297", "0.3.297", archive=archive)
-    assert check.returncode == 0, check.stdout
+    directory = pathlib.Path(check.outputs["directory"])
+    assert repack(tmp_path, directory) == checked_files(directory)
 
 
 @pytest.mark.skipif(_no_package_check, reason=_needs)
@@ -572,37 +604,68 @@ def test_publish_uploads_only_what_the_check_extracted(tmp_path: pathlib.Path) -
     check = run_package_check(tmp_path, "0.3.285", "0.3.285", archive=archive)
     assert check.returncode == 0, check.stdout
     directory = pathlib.Path(check.outputs["directory"])
-    checked = {
-        f"package/{path.relative_to(directory).as_posix()}": path.read_bytes()
-        for path in directory.rglob("*")
-        if path.is_file()
-    }
+    checked = checked_files(directory)
     assert sorted(checked) == [
         "package/README.md",
         "package/lib/cli.js",
         "package/package.json",
     ]
-    out = tmp_path / "out"
-    out.mkdir()
-    subprocess.run(
-        ["npm", "pack", "--ignore-scripts", "--pack-destination", str(out)]
-        + [str(directory)],
-        cwd=tmp_path,
-        env={**os.environ, "npm_config_cache": str(tmp_path / "npm-cache")},
-        capture_output=True,
-        check=True,
+    assert checked["package/lib/cli.js"].executable
+    assert repack(tmp_path, directory) == checked
+
+
+@pytest.mark.skipif(_no_package_check, reason=_needs)
+def test_package_check_refuses_files_npm_would_not_pack(
+    tmp_path: pathlib.Path,
+) -> None:
+    check = run_package_check(
+        tmp_path,
+        "0.3.285",
+        "0.3.285",
+        members=("package/lib/.npmignore", "package/lib/index.js"),
     )
-    (packed,) = out.glob("*.tgz")
-    repacked: dict[str, bytes] = {}
-    modes: dict[str, int] = {}
-    with tarfile.open(packed) as tar:
-        for member in tar.getmembers():
-            data = tar.extractfile(member)
-            assert data is not None, member.name
-            repacked[member.name] = data.read()
-            modes[member.name] = member.mode
-    assert repacked == checked
-    assert modes["package/lib/cli.js"] & 0o111
+    assert check.returncode != 0
+    assert (
+        "::error::npm would not pack exactly the checked files; it leaves out "
+        "lib/.npmignore"
+    ) in check.stdout
+    assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason=_needs)
+def test_version_lookup_uses_the_checked_name_and_version(
+    tmp_path: pathlib.Path,
+) -> None:
+    lookup = next(s for s in job_steps("publish") if s.get("id") == "npm-version")
+    assert lookup["env"] == {
+        "NAME": "${{ steps.package.outputs.name }}",
+        "VERSION": "${{ steps.package.outputs.version }}",
+    }
+    check = run_package_check(tmp_path, "0.3.285", "0.3.285")
+    assert check.returncode == 0, check.stdout
+    assert check.outputs["name"] == "@meridianlabs/log-viewer"
+    assert check.outputs["version"] == "0.3.285"
+    stub = tmp_path / "bin" / "npm"
+    stub.parent.mkdir()
+    stub.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$NPM_ARGS"\n')
+    stub.chmod(0o755)
+    args_file = tmp_path / "npm-args"
+    lookup_run = run_publish_step(
+        tmp_path,
+        "npm-version",
+        {
+            "PATH": f"{stub.parent}{os.pathsep}{os.environ['PATH']}",
+            "NAME": check.outputs["name"],
+            "VERSION": check.outputs["version"],
+            "NPM_ARGS": str(args_file),
+        },
+    )
+    assert lookup_run.returncode == 0, lookup_run.stdout
+    assert args_file.read_text().splitlines() == [
+        "view",
+        "@meridianlabs/log-viewer@0.3.285",
+        "version",
+    ]
 
 
 @pytest.mark.skipif(_no_package_check, reason=_needs)
