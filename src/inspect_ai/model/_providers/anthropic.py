@@ -5472,13 +5472,35 @@ def _input_has_fallback(input: list[ChatMessage]) -> bool:
 def _warn_refusal_without_fallback(
     api: "AnthropicAPI", config: GenerateConfig, output: ModelOutput
 ) -> None:
-    """Suggest fallback_models when a rescuable classifier refusal occurs.
+    """Warn on a classifier refusal, tailored by refusal category.
 
-    Fires only when fallback could actually have been used: fallback_models
-    not configured, first-party non-batch API, and a requested model that
-    accepts the `fallbacks` param (Opus 4.7/4.8 emit the same refusal
-    stop_details but cannot fall back).
+    For `reasoning_extraction` refusals, always warn (once per model) that the
+    prompt asks the model to write its reasoning in the output — Anthropic's
+    docs recommend changing the prompt rather than using a fallback model.
+    For other classifier refusals, suggest `fallback_models` only when fallback
+    could actually have been used: fallback_models not configured, first-party
+    non-batch API, and a requested model that accepts the `fallbacks` param
+    (Opus 4.7/4.8 emit the same refusal stop_details but cannot fall back).
     """
+    # classifier refusal (stop_details.type == "refusal") distinguishes
+    # safety-classifier declines from other content_filter stops
+    choice = output.choices[0] if output.choices else None
+    if choice is None or choice.stop_reason != "content_filter":
+        return
+    details = choice.stop_details
+    if details is None or details.type != "refusal":
+        return
+    if details.category == "reasoning_extraction":
+        warn_once(
+            logger,
+            f"{output.model} declined this request with a safety classifier "
+            "refusal (category: reasoning_extraction). This usually happens "
+            "when the prompt asks the model to write its reasoning in the "
+            "output; change the prompt rather than relying on a fallback "
+            "model. Learn more at "
+            "https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback.",
+        )
+        return
     if config.fallback_models:
         return
     if api.is_bedrock() or api.is_vertex() or api.is_azure():
@@ -5487,14 +5509,6 @@ def _warn_refusal_without_fallback(
         return
     fallback = api.claude_capabilities().fallback
     if fallback is None:
-        return
-    # classifier refusal (stop_details.type == "refusal") distinguishes
-    # rescuable safety-classifier declines from other content_filter stops
-    choice = output.choices[0] if output.choices else None
-    if choice is None or choice.stop_reason != "content_filter":
-        return
-    details = choice.stop_details
-    if details is None or details.type != "refusal":
         return
     category = f" (category: {details.category})" if details.category else ""
     example = f" (e.g. --fallback-models {fallback.target})" if fallback.target else ""
