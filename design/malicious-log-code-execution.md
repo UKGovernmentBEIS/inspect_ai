@@ -444,7 +444,8 @@ downloading `eval.yaml` from the Hugging Face dataset repo the name selects.
 That file chooses the dataset (loaded with `trust=False`, so no dataset script
 runs) and the arguments of the solvers and scorers it names. The names are
 `Literal` allowlists of built-in solvers and scorers, created from the
-registry by their `inspect_ai/` name (never parsed as a path, and never a
+registry under the name the built-in factory exported by `inspect_ai.solver`
+or `inspect_ai.scorer` registered (never parsed as a path, and never a
 same-name registration from another package; a registration that replaces the
 built-in entry is refused). Each name has an argument schema
 (`HF_SOLVER_ARGS`, `HF_SCORER_ARGS` in `_eval/task/hf.py`): the argument

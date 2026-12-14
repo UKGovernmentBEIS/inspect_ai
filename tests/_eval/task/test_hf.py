@@ -916,6 +916,40 @@ def test_hf_task_refuses_a_replaced_built_in(monkeypatch, tmp_path):
         _hf_tasks(monkeypatch, tmp_path, [{"name": "generate"}], [{"name": "match"}])
 
 
+def test_hf_task_uses_built_ins_registered_under_bare_names(monkeypatch, tmp_path):
+    # built-ins register without the package prefix when Inspect cannot
+    # detect its own package (e.g. a source tree first on the path)
+    import inspect_ai.scorer
+    import inspect_ai.solver
+    from inspect_ai._util.registry import (
+        REGISTRY_INFO,
+        _registry,
+        registry_info,
+        registry_key,
+    )
+
+    def not_built_in(**kwargs):
+        raise AssertionError("qualified name used")
+
+    for kind, factory in [
+        ("solver", inspect_ai.solver.generate),
+        ("scorer", inspect_ai.scorer.match),
+    ]:
+        info = registry_info(factory)
+        bare = info.name.removeprefix("inspect_ai/")
+        monkeypatch.setitem(_registry, registry_key(kind, bare), factory)
+        # nothing usable under the qualified name
+        monkeypatch.setitem(_registry, registry_key(kind, info.name), not_built_in)
+        monkeypatch.setattr(
+            factory, REGISTRY_INFO, info.model_copy(update={"name": bare})
+        )
+
+    task = _hf_tasks(
+        monkeypatch, tmp_path, [{"name": "generate"}], [{"name": "match"}]
+    )[0]
+    assert registry_info(task.scorer[0]).name == "match"
+
+
 def test_rescoring_ignores_unnamespaced_eval_yaml_metadata():
     from inspect_ai import Task, eval
     from inspect_ai._eval.score import resolve_scorers

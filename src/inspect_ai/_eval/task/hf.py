@@ -18,7 +18,6 @@ from pydantic import (
 from inspect_ai._eval.task import Task
 from inspect_ai._eval.task.epochs import Epochs
 from inspect_ai._eval.task.util import split_spec
-from inspect_ai._util.constants import PKG_NAME
 from inspect_ai._util.content import ContentImage, ContentText
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
 from inspect_ai._util.logger import warn_once
@@ -298,8 +297,8 @@ def _hf_create(
         raise _spec_error(
             f"Task '{task_name}' {kind} '{name}' is not supported in eval.yaml."
         )
-    qualified = f"{PKG_NAME}/{name}"
     factory = _hf_builtin(kind, name)
+    qualified = registry_info(factory).name
     if registry_lookup(kind, qualified) is not factory:
         raise _spec_error(
             f"Task '{task_name}' {kind} '{name}' cannot be created from eval.yaml: "
