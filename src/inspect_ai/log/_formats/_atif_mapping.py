@@ -16,7 +16,9 @@ from inspect_ai._util.constants import PKG_NAME
 from inspect_ai._util.content import Content, ContentImage, ContentText
 from inspect_ai._util.registry import registry_unqualified_name
 from inspect_ai.event._compaction import CompactionEvent, compaction_failed
+from inspect_ai.event._event import Event
 from inspect_ai.event._model import ModelEvent
+from inspect_ai.event._step import StepEvent
 from inspect_ai.event._timeline import (
     TimelineEvent,
     TimelineSpan,
@@ -120,7 +122,9 @@ def sample_trajectory(
     to the trajectory file).
     """
     version = header.eval.packages.get(PKG_NAME) or package_version(PKG_NAME)
-    built = _SpanBuilder(timeline_build(sample.events).root, version, images)
+    built = _SpanBuilder(
+        timeline_build(_without_scorer_steps(sample.events)).root, version, images
+    )
     steps = built.steps()
     if not steps:
         return None
@@ -149,6 +153,22 @@ def sample_trajectory(
             else None,
         },
     )
+
+
+def _without_scorer_steps(events: list[Event]) -> list[Event]:
+    """`events` without scorer step regions.
+
+    A log written before span events (such as Inspect 0.3.90) brackets each
+    scorer with `StepEvent`s of type `scorer` instead of a scorer span.
+    """
+    kept: list[Event] = []
+    scoring = False
+    for event in events:
+        if isinstance(event, StepEvent) and event.type == "scorer":
+            scoring = event.action == "begin"
+        elif not scoring:
+            kept.append(event)
+    return kept
 
 
 def _agent_name(header: EvalLog) -> str:

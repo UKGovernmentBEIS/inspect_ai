@@ -23,6 +23,7 @@ from inspect_ai.event import (
     ModelEvent,
     SpanBeginEvent,
     SpanEndEvent,
+    StepEvent,
     ToolEvent,
 )
 from inspect_ai.log import (
@@ -415,6 +416,26 @@ def test_atif_log_without_solvers_span(tmp_path: pathlib.Path) -> None:
                 )
             ],
         ),
+    ]
+    steps = convert(tmp_path, events)["steps"]
+    assert [s["message"] for s in steps] == [
+        "You are helpful.",
+        "What is 1+2?",
+        "answer",
+    ]
+
+
+def test_atif_log_with_scorer_steps(tmp_path: pathlib.Path) -> None:
+    """A log before span events (Inspect 0.3.90) brackets scoring with steps."""
+    events: list[Event] = [
+        StepEvent(action="begin", name="init"),
+        StepEvent(action="end", name="init"),
+        StepEvent(action="begin", type="solver", name="generate"),
+        model_event([SYSTEM, USER], assistant("answer")),
+        StepEvent(action="end", type="solver", name="generate"),
+        StepEvent(action="begin", type="scorer", name="model_graded_qa"),
+        model_event([ChatMessageUser(content="grade it")], assistant("GRADE: C")),
+        StepEvent(action="end", type="scorer", name="model_graded_qa"),
     ]
     steps = convert(tmp_path, events)["steps"]
     assert [s["message"] for s in steps] == [
