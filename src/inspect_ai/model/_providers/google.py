@@ -41,6 +41,7 @@ from google.genai.types import (
     HarmBlockThreshold,
     HarmCategory,
     HttpOptions,
+    HttpRetryOptions,
     Image,
     Language,
     Outcome,
@@ -76,6 +77,7 @@ from inspect_ai._util.content import (
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.http import (
     is_retryable_http_status,
+    is_truncated_aiohttp_payload,
     parse_retry_after_from_exception,
 )
 from inspect_ai._util.http_defaults import default_async_client
@@ -811,9 +813,17 @@ class GoogleGenAIAPI(ModelAPI):
         return "v1beta"
 
     def _http_options(self, config: GenerateConfig | None = None) -> HttpOptions:
+        """HTTP options for a client that sends requests.
+
+        `retry_options` with one attempt turns off google-genai's own retries:
+        without it, the SDK's aiohttp transport retries a failed connection
+        once, after a sleep, where Inspect's retry loop never sees it.
+        `should_retry()` handles the connection error instead.
+        """
         http_options = HttpOptions(
             base_url=self.base_url,
             api_version=self._effective_api_version(),
+            retry_options=HttpRetryOptions(attempts=1),
         )
 
         if config is not None and config.timeout is not None:
@@ -1274,7 +1284,7 @@ class GoogleGenAIAPI(ModelAPI):
         # predeployment/codename models are treated as the current frontier;
         # restricted to the dev endpoint (vertex custom endpoints/deployments
         # have arbitrary names that say nothing about the model behind them).
-        # Mirrors OpenAI's is_latest_model() / Anthropic's is_claude_latest().
+        # Mirrors OpenAI's is_latest_model() and Anthropic's unlisted releases.
         if self.is_vertex():
             return False
         return gemini_is_latest(self.model_family())
@@ -1335,8 +1345,8 @@ class GoogleGenAIAPI(ModelAPI):
             if ex.code == 503 and "RESOURCE_EXHAUSTED" in status.upper():
                 return RetryDecision.rate_limit(retry_after=retry_after)
             return RetryDecision.transient(retry_after=retry_after)
-        # genai's _async_request_once retries these exactly once inline;
-        # without this branch a second failure terminates the sample.
+        # connection errors on genai's aiohttp transport; its own retry of
+        # them is off (see _http_options), so they are retried here
         if isinstance(
             ex,
             (
@@ -1347,15 +1357,7 @@ class GoogleGenAIAPI(ModelAPI):
             ),
         ):
             return RetryDecision.transient()
-        # A ClientPayloadError means the response body was truncated mid-stream
-        # (connection reset by peer / intermediary), not a request defect. aiohttp
-        # exposes the parser cause as __cause__; PayloadEncodingError covers both
-        # the chunked (TransferEncodingError) and Content-Length (ContentLengthError)
-        # framings of a cut-off stream, while leaving a corrupt-compression
-        # DecompressionError to fall through as non-retryable.
-        if isinstance(ex, aiohttp.ClientPayloadError) and isinstance(
-            ex.__cause__, aiohttp.http_exceptions.PayloadEncodingError
-        ):
+        if is_truncated_aiohttp_payload(ex):
             return RetryDecision.transient()
         return RetryDecision.no()
 
@@ -3259,7 +3261,7 @@ def _merge_continuation_legs(
                 }
             )
         shifted_legs.append(leg)
-        text_length += len(_output_text(leg))
+        text_length += len(_output_text(leg).encode("utf-8"))
 
     merged = merge_continuation_responses(shifted_legs)
     if not merged.candidates:

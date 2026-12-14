@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import json
 import math
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -81,7 +82,7 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.model._model import ConnectionSlot
-from inspect_ai.model._model_data.model_data import ModelInfo
+from inspect_ai.model._model_data.model_data import ModelCost, ModelInfo
 from inspect_ai.model._model_info import clear_model_info_cache, set_model_info
 from inspect_ai.model._providers.anthropic import AnthropicAPI
 from inspect_ai.model._providers.util.hooks import HttpxHooks
@@ -232,6 +233,12 @@ class ReviewingSidecar(StandInSidecar):
 
     The headers arrive, including the sidecar's `x-sentinel-failed-try`. The
     connection fails before the whole body does.
+    """
+    error_cut_off_quietly: bool = False
+    """Whether a cut-off error's body ends without a connection error.
+
+    Some SDKs, such as anthropic's since 2.18, report a cut-off error response
+    this way: the error for its status, with the part of the body that arrived.
     """
     pending_reviews_lost: int = 0
     """How many "pending review" answers are lost with their connection, from the first.
@@ -527,7 +534,9 @@ class ReviewingSidecar(StandInSidecar):
             if self.error_cut_off > 0:
                 self.error_cut_off -= 1
                 return httpx2.Response(
-                    failed.status_code, headers=failed.headers, stream=_CutOff()
+                    failed.status_code,
+                    headers=failed.headers,
+                    stream=_CutOff(quietly=self.error_cut_off_quietly),
                 )
             return failed
         if (
@@ -840,10 +849,15 @@ class ReviewingSidecar(StandInSidecar):
 
 
 class _CutOff(httpx2.AsyncByteStream):
-    # a response body whose connection fails part way through
+    # a response body whose connection fails part way through, raising a
+    # connection error or, `quietly`, just ending
+    def __init__(self, quietly: bool = False) -> None:
+        self._quietly = quietly
+
     async def __aiter__(self) -> AsyncIterator[bytes]:
         yield b'{"type": "err'
-        raise httpx2.ReadError("The connection was lost.")
+        if not self._quietly:
+            raise httpx2.ReadError("The connection was lost.")
 
 
 _AT_THE_REPLY = ("tool_call", "model_output")
@@ -2183,6 +2197,72 @@ def test_a_resend_refused_for_an_unpriced_model_under_a_cost_limit_isnt_looked_u
     assert len(waited) == 1
 
 
+# the Anthropic provider returns a 400 and raises a 403
+@pytest.mark.parametrize("pending_status", [400, 403], ids=["returned", "raised"])
+def test_a_resent_reply_without_usage_fails_under_a_cost_limit(
+    pending_status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Person("approve").install(monkeypatch)
+    stand_in = ReviewingSidecar(pauses=["tool_result"], turns=[Turn(text="Sunny.")])
+
+    zeroed: list[httpx2.Request] = []
+
+    def resend_without_usage(request: httpx2.Request) -> httpx2.Response:
+        response = stand_in._handle(request)
+        if response.status_code == 400 and request in stand_in.model_calls:
+            # the sidecar's "pending review" answer, with the status asked for
+            return httpx2.Response(pending_status, content=response.content)
+        if response.status_code != 200 or request not in stand_in.model_calls:
+            return response
+        # the provider's reply to the resend, its only reply, reports usage
+        # of zero
+        zeroed.append(request)
+        body = re.sub(
+            rb'"(input|output)_tokens": ?\d+', rb'"\1_tokens": 0', response.content
+        )
+        return httpx2.Response(
+            response.status_code,
+            headers={"content-type": response.headers["content-type"]},
+            content=body,
+        )
+
+    model = get_model(
+        "anthropic/claude-haiku-4-5",
+        base_url="http://proxy.test",
+        api_key="test-key",
+        memoize=False,
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(resend_without_usage)
+        ),
+    )
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=generate(),
+        cost_limit=100.0,
+    )
+    set_model_info(
+        "anthropic/claude-haiku-4-5",
+        ModelInfo(
+            cost=ModelCost(
+                input=1.0, output=5.0, input_cache_write=1.25, input_cache_read=0.1
+            )
+        ),
+    )
+    try:
+        [log] = inspect_eval(task, model=model, display="none", sentinel_proxy="auto")
+    finally:
+        clear_model_info_cache()
+
+    # the resend's reply is the provider's, so the cost limit requires its usage
+    assert log.samples is not None
+    [sample] = log.samples
+    assert len(stand_in.model_calls) == 2
+    assert zeroed == stand_in.model_calls[1:]
+    assert sample.error is not None
+    assert "cost_limit requires usage" in sample.error.message
+    assert UnmeteredCallError.__name__ in sample.error.traceback
+
+
 def test_a_person_is_shown_a_request_and_an_approved_request_is_sent_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2501,8 +2581,11 @@ def test_the_sidecars_own_refusal_read_as_a_reply_is_not_used_as_the_result(
     assert event.output.stop_reason != "model_length"
 
 
+@pytest.mark.parametrize(
+    "quietly", [False, True], ids=["connection_error", "short_body"]
+)
 def test_a_fetch_of_the_providers_error_that_fails_part_way_is_tried_again(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, quietly: bool
 ) -> None:
     Person("approve").install(monkeypatch)
     # The provider answers the resend with a 403. Inspect's first fetch of
@@ -2513,6 +2596,7 @@ def test_a_fetch_of_the_providers_error_that_fails_part_way_is_tried_again(
         turns=[Turn(status=403)],
         error_hidden_by_pending_review=True,
         error_cut_off=1,
+        error_cut_off_quietly=quietly,
     )
 
     sample = _sample(
@@ -2525,7 +2609,32 @@ def test_a_fetch_of_the_providers_error_that_fails_part_way_is_tried_again(
     # error. So it fetches the error again, and the call fails with the
     # provider's error. The provider is not called again.
     assert sample.error is not None and "403" in sample.error.message
+    # the whole error: the cut-off copy ends before its message
+    assert "Refused." in sample.error.message
     assert len(stand_in.judged_reply_requests) >= 2
+    assert len(stand_in.model_calls) == 2
+
+
+def test_a_providers_error_cut_off_on_every_fetch_is_fetched_a_limited_number_of_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Person("approve").install(monkeypatch)
+    # Every fetch of the provider's 403 ends before its whole body, as when a
+    # proxy sends a `content-length` the body never reaches.
+    stand_in = ReviewingSidecar(
+        pauses=["tool_result"],
+        turns=[Turn(status=403)],
+        error_hidden_by_pending_review=True,
+        error_cut_off=MAX_ERROR_FETCHES + 1,
+        error_cut_off_quietly=True,
+    )
+
+    sample = _sample(_run(stand_in, solver=generate(), fail_on_error=False))
+
+    # Inspect fetches the error `MAX_ERROR_FETCHES` times, then gives up, and
+    # the sample fails. The provider is not called again.
+    assert len(stand_in.judged_reply_requests) == MAX_ERROR_FETCHES
+    assert sample.error is not None and "403" in sample.error.message
     assert len(stand_in.model_calls) == 2
 
 

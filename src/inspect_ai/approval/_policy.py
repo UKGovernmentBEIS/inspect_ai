@@ -30,7 +30,7 @@ class ApprovalPolicy:
     """Tools to use this approver for: function names or globs (a name with no glob characters also matches longer names it begins)."""
 
     arguments: dict[str, str] | None = None
-    """Arguments the call must have: each argument name maps to a glob matched against the argument's value (a string as is, any other value as JSON)."""
+    """Arguments the call must have: each argument name maps to a glob matched against the argument's value (a string as is, any other value as the JSON of the value converted to the parameter's type)."""
 
     def __post_init__(self) -> None:
         tool_call_matcher(self.tools, self.arguments)

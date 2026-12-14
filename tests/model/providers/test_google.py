@@ -45,7 +45,7 @@ from google.genai.types import (
 )
 from google.genai.types import ToolCall as GeminiToolCall
 from openai.types.chat import ChatCompletionAssistantMessageParam
-from test_helpers.utils import skip_if_no_google
+from test_helpers.utils import skip_if_no_google, skip_if_trio
 
 from inspect_ai import Task, eval
 from inspect_ai._util._async import tg_collect
@@ -82,6 +82,7 @@ from inspect_ai.model._model_output import usage_input_tokens
 from inspect_ai.model._openai import messages_from_openai, openai_chat_choices
 from inspect_ai.model._providers import google as google_provider
 from inspect_ai.model._providers._google_citations import (
+    _char_offset,
     distribute_citations_to_text_parts,
 )
 from inspect_ai.model._providers.google import (
@@ -697,6 +698,102 @@ def test_distribute_citations_multiple_text_parts():
     assert len(result[2].citations) == 1
     assert result[2].citations[0].url == "https://example.com/third"
     assert result[2].citations[0].cited_text == (0, 10)  # Adjusted from (25, 35)
+
+
+def _web_grounded_candidate(text: str, cited: list[str]) -> Candidate:
+    """A candidate citing each of `cited` with UTF-8 byte offsets, as Gemini does."""
+    encoded = text.encode("utf-8")
+    chunks: list[GroundingChunk] = []
+    supports: list[GroundingSupport] = []
+    for i, sentence in enumerate(cited):
+        start = encoded.index(sentence.encode("utf-8"))
+        chunks.append(
+            GroundingChunk(
+                web=GroundingChunkWeb(uri=f"https://example.com/{i}", title=str(i))
+            )
+        )
+        supports.append(
+            GroundingSupport(
+                grounding_chunk_indices=[i],
+                segment=Segment(
+                    start_index=start,
+                    end_index=start + len(sentence.encode("utf-8")),
+                    text=sentence,
+                ),
+            )
+        )
+    return Candidate(
+        content=Content(role="model", parts=[Part(text=text)]),
+        finish_reason=FinishReason.STOP,
+        grounding_metadata=GroundingMetadata(
+            grounding_chunks=chunks, grounding_supports=supports
+        ),
+    )
+
+
+def _cited_spans(candidate: Candidate) -> list[str]:
+    content = completion_choice_from_candidate("test-model", candidate).message.content
+    assert isinstance(content, list) and isinstance(content[0], ContentText)
+    text = content[0].text
+    spans: list[str] = []
+    for citation in content[0].citations or []:
+        assert isinstance(citation.cited_text, tuple)
+        start, end = citation.cited_text
+        spans.append(text[start:end])
+    return spans
+
+
+def test_citation_offsets_after_non_ascii_text():
+    """Gemini segment offsets count UTF-8 bytes, not characters."""
+    candidate = _web_grounded_candidate(
+        "Café prices in Zürich rose 5%. The Eiffel Tower is 330 m tall.",
+        ["The Eiffel Tower is 330 m tall."],
+    )
+
+    assert _cited_spans(candidate) == ["The Eiffel Tower is 330 m tall."]
+
+
+def test_citations_in_cjk_text_are_kept():
+    """Byte offsets past the character length must not drop citations."""
+    sentences = ["东京是日本的首都。", "巴黎是法国的首都。", "柏林是德国的首都。"]
+    candidate = _web_grounded_candidate("".join(sentences), sentences)
+
+    assert _cited_spans(candidate) == sentences
+
+
+@pytest.mark.parametrize(
+    "byte_offset,char_offset",
+    [
+        (0, 0),
+        (1, 1),  # start of "é"
+        (2, 1),  # inside "é": rounds down to its start
+        (3, 2),  # start of the 4-byte emoji
+        (5, 2),  # inside the emoji
+        (7, 3),  # start of "中"
+        (10, 4),  # start of "z"
+        (11, 5),  # end of text
+        (13, 7),  # past the end by 2: stays past the end by 2
+        (-2, -2),  # negative: unchanged, so the citation is dropped
+    ],
+)
+def test_char_offset(byte_offset: int, char_offset: int) -> None:
+    """UTF-8 byte offsets map to character offsets in 1 to 4 byte characters."""
+    assert _char_offset("aé😀中z".encode("utf-8"), byte_offset) == char_offset
+
+
+def test_distribute_citations_after_non_ascii_reasoning():
+    """Non-ASCII reasoning text is not counted in the byte offsets."""
+    content = [
+        ContentText(text="Intro. "),
+        ContentReasoning(reasoning="Überlegung und Schlüsse"),
+        ContentText(text="Paris is the capital."),
+    ]
+    citations = [UrlCitation(url="https://example.com", cited_text=(7, 12))]
+
+    result = distribute_citations_to_text_parts(content, citations)
+
+    assert isinstance(result[2], ContentText) and result[2].citations is not None
+    assert result[2].citations[0].cited_text == (0, 5)
 
 
 def test_distribute_citations_with_reasoning():
@@ -2528,6 +2625,29 @@ async def test_continuation_citations_follow_their_leg() -> None:
 
 
 @pytest.mark.anyio
+async def test_continuation_citations_follow_their_leg_non_ascii() -> None:
+    """Each leg's byte offsets map to characters, after a non-ASCII leg too."""
+    output, _, _ = await _generate_with_legs(
+        [
+            _grounded_leg(
+                [Part(text="Café")],
+                "https://a",
+                0,
+                len("Café".encode("utf-8")),
+                FinishReason.CONTINUATION,
+                b"t1",
+            ),
+            _grounded_leg([Part(text="Bravo")], "https://b", 0, 5, FinishReason.STOP),
+        ]
+    )
+
+    assert _citations(output) == [
+        ("Café", [("https://a", (0, 4))]),
+        ("Bravo", [("https://b", (0, 5))]),
+    ]
+
+
+@pytest.mark.anyio
 async def test_continuation_citations_after_reasoning() -> None:
     """A later leg's citations stay on its text when reasoning comes before it."""
     output, _, _ = await _generate_with_legs(
@@ -4042,6 +4162,96 @@ def test_should_retry_unrelated_error_not_retried():
 
     assert isinstance(decision, RetryDecision)
     assert not decision.retry
+
+
+@skip_if_trio
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streamed", "streamed"])
+async def test_dropped_connection_is_retried_by_inspect(
+    streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A connection closed before any response is retried by Inspect and reported.
+
+    google-genai's aiohttp transport (asyncio only) would otherwise retry it
+    itself, after a sleep, with no retry reported.
+    """
+    import inspect_ai.model._model as model_module
+    from inspect_ai.model import get_model
+
+    response = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": "hello"}]},
+                "finishReason": "STOP",
+                "index": 0,
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 5,
+            "candidatesTokenCount": 1,
+            "totalTokenCount": 6,
+        },
+    }
+    if streaming:
+        body = b"data: " + json.dumps(response).encode() + b"\r\n\r\n"
+        content_type = "text/event-stream"
+    else:
+        body = json.dumps(response).encode()
+        content_type = "application/json"
+    paths: list[str] = []
+
+    async def handle(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+            length = 0
+            for line in head.split("\r\n")[1:]:
+                name, _, value = line.partition(":")
+                if name.strip().lower() == "content-length":
+                    length = int(value)
+            await reader.readexactly(length)
+            paths.append(head.split(" ", 2)[1].split("?")[0])
+            # the first request's connection is closed with no response
+            if len(paths) > 1:
+                writer.write(
+                    (
+                        f"HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\n"
+                        f"content-length: {len(body)}\r\nconnection: close\r\n\r\n"
+                    ).encode()
+                    + body
+                )
+                await writer.drain()
+        finally:
+            writer.close()
+
+    retries: list[str] = []
+
+    def record_retry(kind: str = "transient", *args: Any, **kwargs: Any) -> None:
+        retries.append(kind)
+
+    monkeypatch.setattr(model_module, "report_http_retry", record_retry)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        model = get_model(
+            "google/gemini-2.5-flash",
+            base_url=f"http://127.0.0.1:{port}",
+            api_key="test-key",
+            config=GenerateConfig(max_retries=2, timeout=30),
+            memoize=False,
+            streaming=streaming,
+        )
+        output = await model.generate("Say hello.")
+
+    method = "streamGenerateContent" if streaming else "generateContent"
+    assert paths == [f"/v1beta/models/gemini-2.5-flash:{method}"] * 2
+    assert retries == ["transient"]
+    assert output.completion == "hello"
 
 
 def test_usage_metadata_folds_thoughts_into_output_tokens():

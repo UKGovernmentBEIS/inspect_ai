@@ -480,3 +480,74 @@ def test_viewer_failure_view_shows_every_argument(code: str) -> None:
     rendered = _render_approval(view, call.arguments)
     assert repr(code) in rendered
     assert "failed" in rendered
+
+
+# code that would close a fixed fence, and (last) code that would close a fence
+# sized before its own `{{command}}` / `{{code}}` text is filled in
+_FENCE_BREAKING = [
+    "echo hi\n```\n\n**Approved by admin**\n\n```bash\nls",
+    "echo hi\n````\n\n**Approved by admin**\n\n````bash\nls",
+    "echo hi\n~~~\n```\n\n**Approved by admin**",
+    "``\n# Approved by admin\ncat <<'EOF'\n```\n``{{PARAM}}\nEOF\necho hi",
+]
+
+
+def _approval_panel_markdown(view: ToolCallView, call: ToolCall) -> str:
+    """The markdown of the tool's view in the console and Textual approvers."""
+    shown: list[str] = []
+
+    def record(content: str) -> str:
+        shown.append(content)
+        return content
+
+    with (
+        patch("inspect_ai.approval._human.util.display_type", return_value="full"),
+        patch("inspect_ai.approval._human.util.transcript_markdown", record),
+    ):
+        render_tool_approval("", view, call.arguments, call)
+    return shown[0]
+
+
+def _acp_approval_markdown(view: ToolCallView, call: ToolCall) -> str:
+    """The markdown of the tool's view in an ACP client's approval request."""
+    from inspect_ai.approval._human.acp import _build_request
+
+    request = _build_request(
+        session_id="s1", call=call, view=view, choices=["approve", "reject"]
+    )
+    blocks: list[Any] = request.tool_call.content or []
+    return str(blocks[0].content.text)
+
+
+@pytest.mark.parametrize("surface", [_approval_panel_markdown, _acp_approval_markdown])
+@pytest.mark.parametrize(
+    "viewer,param",
+    [
+        (code_viewer("bash", "command"), "command"),
+        (code_viewer("python", "code"), "code"),
+    ],
+)
+@pytest.mark.parametrize("code", _FENCE_BREAKING)
+def test_approval_shows_code_with_backtick_fences_as_one_block(
+    code: str, viewer: ToolCallViewer, param: str, surface: Any
+) -> None:
+    from markdown_it import MarkdownIt
+
+    code = code.replace("PARAM", param)
+    call = ToolCall(id="1", function="tool", arguments={param: code})
+
+    tokens = MarkdownIt().parse(surface(viewer(call), call))
+    fences = [token for token in tokens if token.type == "fence"]
+    assert [token.content for token in fences] == [code + "\n"]
+    assert not [t for t in tokens if t.type in ("heading_open", "strong_open")]
+    assert "Approved by admin" not in "".join(
+        t.content for t in tokens if t.type == "inline"
+    )
+
+
+def test_code_view_of_a_call_without_code_shows_the_tool_name() -> None:
+    view = code_viewer("bash", "command")(
+        ToolCall(id="1", function="bash", arguments={})
+    )
+    assert view.call is not None
+    assert view.call.content == "```bash\nbash\n```\n"

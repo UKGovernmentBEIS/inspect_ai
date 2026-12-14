@@ -82,6 +82,7 @@ class ApprovalInputPanel(InputPanel):
         heading = self.query_one(ApprovalRequestHeading)
         content = self.query_one(ApprovalRequestContent)
         actions = self.query_one(ApprovalRequestActions)
+        previous_request = actions.approval_request
         self._approvals = human_approval_manager().approval_requests()
         if len(self._approvals) > 0:
             approval_id, approval_request = self._approvals[0]
@@ -89,7 +90,7 @@ class ApprovalInputPanel(InputPanel):
             heading.request = approval_request
             content.approval = approval_request.request
             actions.approval_request = approval_id, approval_request
-            if action == "add":
+            if action == "add" and previous_request is None:
                 self.activate()
                 actions.activate()
             self.visible = True
@@ -228,7 +229,12 @@ class ApprovalRequestActions(Horizontal):
         )
 
         def update_visible(id: str, choice: ApprovalDecision) -> None:
-            self.query_one(f"#{id}").display = choice in choices
+            button = self.query_one(f"#{id}")
+            show = choice in choices
+            if not show and self.screen.focused is button:
+                # Textual can move focus to Approve when the focused button is hidden.
+                self.screen.set_focus(None)
+            button.display = show
 
         update_visible(self.APPROVE_TOOL_CALL, "approve")
         update_visible(self.REJECT_TOOL_CALL, "reject")

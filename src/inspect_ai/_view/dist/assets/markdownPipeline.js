@@ -1437,7 +1437,7 @@ var LinkifyIt = class {
 };
 // ../../node_modules/.pnpm/punycode.js@2.3.1/node_modules/punycode.js/punycode.es6.js
 /** Highest positive signed 32-bit float value */
-var maxInt = 2147483647;
+var maxInt = 0x7fffffff;
 /** Bootstring parameters */
 var base = 36;
 var tMin = 1;
