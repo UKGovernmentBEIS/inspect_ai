@@ -535,7 +535,7 @@ def test_hf_task_valid_spec_runs_its_solvers_and_scorers(monkeypatch, tmp_path):
     )
     model = get_model(
         "mockllm/model",
-        custom_outputs=[ModelOutput.from_content("mockllm/model", "2")],
+        custom_outputs=[ModelOutput.from_content("mockllm/model", "2 is the answer")],
     )
     log = eval(tasks, model=model)[0]
     assert log.status == "success"
@@ -989,7 +989,12 @@ def test_hf_task_grader_model_without_a_grader_role_fails_at_scoring():
     hub = next(log for log in logs if log.eval.task == "hf/org/repo")
     assert hub.status == "error"
     assert "Model role 'grader' is required" in hub.error.message
-    assert not hub.samples or not hub.samples[0].scores
+    # the sample was generated before scoring failed
+    [sample] = hub.samples
+    assert [e.event for e in sample.events if e.event == "model"] == ["model"]
+    assert sample.output.completion
+    assert "Model role 'grader' is required" in sample.error.message
+    assert not sample.scores
 
 
 @pytest.mark.usefixtures("same_name_registrations")
