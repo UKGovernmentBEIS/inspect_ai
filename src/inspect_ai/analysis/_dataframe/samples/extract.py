@@ -1,7 +1,7 @@
 from typing import Any, Callable, Mapping, cast
 
-import jsonpath_ng  # type: ignore[import-untyped]
-from jsonpath_ng import (  # type: ignore[import-untyped]
+import jsonpath_ng
+from jsonpath_ng import (
     Child,
     Descendants,
     Fields,
@@ -12,7 +12,7 @@ from jsonpath_ng import (  # type: ignore[import-untyped]
     This,
     Where,
 )
-from jsonpath_ng.ext.filter import Filter  # type: ignore[import-untyped]
+from jsonpath_ng.ext.filter import Filter
 
 from inspect_ai.log._log import EvalSample, EvalSampleSummary
 

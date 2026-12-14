@@ -483,12 +483,6 @@
       "undescribed": 1
     }
   },
-  "src/inspect_ai/analysis/_dataframe/samples/extract.py": {
-    "type: ignore": {
-      "count": 1,
-      "undescribed": 1
-    }
-  },
   "src/inspect_ai/analysis/_dataframe/samples/table.py": {
     "type: ignore[arg-type]": {
       "count": 1,
