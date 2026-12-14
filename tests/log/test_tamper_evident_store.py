@@ -3375,9 +3375,9 @@ def test_rescore_without_store_has_findings(
 ) -> None:
     """`inspect score` without the store option: the rescore is not stored.
 
-    `inspect score` writes the sample's events again in span order, with the
-    new scorers span in place of the old one, so the events differ. The
-    eval's own scorer (`includes`) gives the same scores and results.
+    `inspect score` replaces the old scorers span with the new one, so the
+    events differ. The eval's own scorer (`includes`) gives the same scores and
+    results.
     """
     rescore(clean_run.location, "overwrite", store=None, scorer=scorer)
     log = read_eval_log(clean_run.location)

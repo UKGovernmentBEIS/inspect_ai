@@ -57,7 +57,6 @@ from inspect_ai.event._tree import (
     EventTreeSpan,
     event_sequence,
     event_tree,
-    walk_node_spans,
 )
 from inspect_ai.log import (
     EvalLog,
@@ -236,39 +235,70 @@ def _get_updated_scores(
 def _get_updated_events(
     sample: EvalSample, new_events: Sequence[Event], action: ScoreAction
 ) -> list[Event]:
+    """Return `sample.events` updated with `new_events` while preserving flat event order.
+
+    Edits the flat `sample.events` list around the final scorers span instead of
+    flattening `event_tree(sample.events)` back via `event_sequence()`, which
+    would reorder unrelated events whose recorded position differs from
+    depth-first span traversal (e.g. a tool event recorded inside a tool span
+    with its parent's `span_id`).
+    """
     sample_event_tree = event_tree(sample.events)
     final_scorers_node = _find_scorers_span(sample_event_tree)
 
     if final_scorers_node is None:
         return [*sample.events, *new_events]
 
-    (new_scorers_tree,) = event_tree(new_events)
-    assert isinstance(new_scorers_tree, EventTreeSpan)
     if action == "append":
-        # Add the new score nodes to the existing scorer node's children
-        for child in new_scorers_tree.children:
-            if isinstance(child, EventTreeSpan):
-                child.parent_id = final_scorers_node.id
-        final_scorers_node.children.extend(new_scorers_tree.children)
-    else:
-        # Entirely replace the existing scorer node and its children, which will
-        # also mean updating the timestamps associated with the scorers span
-        if final_scorers_node.parent_id is None:
-            siblings = sample_event_tree
+        if not new_events:
+            return list(sample.events)
+        new_scorers_node = next(
+            (
+                node
+                for node in event_tree(new_events)
+                if isinstance(node, EventTreeSpan)
+                and node.type == SCORERS_SPAN_NAME
+                and node.name == SCORERS_SPAN_NAME
+            ),
+            None,
+        )
+        if new_scorers_node is None:
+            raise ValueError("Expected a top-level 'scorers' span in new_events.")
+        new_children = [
+            ev
+            for ev in new_events
+            if ev is not new_scorers_node.begin and ev is not new_scorers_node.end
+        ]
+        if final_scorers_node.end is not None:
+            insert_idx = next(
+                i for i, ev in enumerate(sample.events) if ev is final_scorers_node.end
+            )
         else:
-            scorer_insert_point = None
-            for node in walk_node_spans(sample_event_tree):
-                if node.id == final_scorers_node.parent_id:
-                    scorer_insert_point = node
-                    break
+            scorers_event_ids = {id(ev) for ev in event_sequence(final_scorers_node)}
+            insert_idx = (
+                max(
+                    i
+                    for i, ev in enumerate(sample.events)
+                    if id(ev) in scorers_event_ids
+                )
+                + 1
+            )
+        return [
+            *sample.events[:insert_idx],
+            *new_children,
+            *sample.events[insert_idx:],
+        ]
 
-            assert scorer_insert_point is not None
-            siblings = scorer_insert_point.children
-
-        idx_scorer_event = siblings.index(final_scorers_node)
-        siblings[idx_scorer_event] = new_scorers_tree
-        new_scorers_tree.parent_id = final_scorers_node.parent_id
-    return list(event_sequence(sample_event_tree))
+    scorers_event_ids = {id(ev) for ev in event_sequence(final_scorers_node)}
+    updated: list[Event] = []
+    replaced = False
+    for ev in sample.events:
+        if ev is final_scorers_node.begin and not replaced:
+            updated.extend(new_events)
+            replaced = True
+        elif id(ev) not in scorers_event_ids:
+            updated.append(ev)
+    return updated
 
 
 async def score_async(

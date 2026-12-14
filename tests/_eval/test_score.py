@@ -23,10 +23,15 @@ from inspect_ai._eval.score import (
 from inspect_ai._sentinel._sidecar._task import MONITOR_STATE_COPY
 from inspect_ai.dataset import Sample
 from inspect_ai.event._event import Event
+from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._input import InputEvent
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._sample_init import SampleInitEvent
+from inspect_ai.event._sandbox import SandboxEvent
 from inspect_ai.event._score import ScoreEvent
+from inspect_ai.event._span import SpanBeginEvent, SpanEndEvent
+from inspect_ai.event._tool import ToolEvent
+from inspect_ai.event._tree import event_sequence, event_tree
 from inspect_ai.log import (
     EvalLog,
     EvalSample,
@@ -290,6 +295,458 @@ async def test_get_updated_events(test_case: UpdatedEventsTestCase):
     assert (
         existing_scorers_span == updated_scorers_span
     ) is not test_case.expected_new_scorer_span
+
+
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+def test_get_updated_events_preserves_interleaved_order(action: ScoreAction) -> None:
+    """Rescoring must not reorder unrelated events whose recorded order differs from span-tree flattening."""
+    react_begin = SpanBeginEvent(
+        id="react-span",
+        parent_id=None,
+        type="agent",
+        name="react",
+        span_id="react-span",
+    )
+    tool_begin = SpanBeginEvent(
+        id="tool-span",
+        parent_id="react-span",
+        type="tool",
+        name="python",
+        span_id="tool-span",
+    )
+    # Recorded inside tool-span's boundaries, but belonging to parent react-span
+    tool_ev = ToolEvent(
+        id="call-1", function="python", arguments={}, span_id="react-span"
+    )
+    sandbox_ev = SandboxEvent(action="exec", cmd="python3.13", span_id="tool-span")
+    tool_end = SpanEndEvent(id="tool-span", span_id="tool-span")
+    react_end = SpanEndEvent(id="react-span", span_id="react-span")
+
+    old_scorers_begin = SpanBeginEvent(
+        id="old-scorers",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="old-scorers",
+    )
+    old_scorer_begin = SpanBeginEvent(
+        id="old-scorer",
+        parent_id="old-scorers",
+        type="scorer",
+        name="old",
+        span_id="old-scorer",
+    )
+    old_score = ScoreEvent(score=Score(value=0.1), target="t", span_id="old-scorer")
+    old_scorer_end = SpanEndEvent(id="old-scorer", span_id="old-scorer")
+    old_scorers_end = SpanEndEvent(id="old-scorers", span_id="old-scorers")
+    trailing = InfoEvent(source="after", data="keep", span_id=None)
+
+    prefix: list[Event] = [
+        react_begin,
+        tool_begin,
+        tool_ev,
+        sandbox_ev,
+        tool_end,
+        react_end,
+    ]
+    old_scorer_block: list[Event] = [
+        old_scorers_begin,
+        old_scorer_begin,
+        old_score,
+        old_scorer_end,
+        old_scorers_end,
+    ]
+    existing_events: list[Event] = [*prefix, *old_scorer_block, trailing]
+
+    # Confirm the tree/flatten round-trip would have reordered this transcript.
+    assert list(event_sequence(event_tree(existing_events))) != existing_events
+
+    new_scorers_begin = SpanBeginEvent(
+        id="new-scorers",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="new-scorers",
+    )
+    new_scorer_begin = SpanBeginEvent(
+        id="new-scorer",
+        parent_id="new-scorers",
+        type="scorer",
+        name="new",
+        span_id="new-scorer",
+    )
+    new_score = ScoreEvent(score=Score(value=0.9), target="t", span_id="new-scorer")
+    new_scorer_end = SpanEndEvent(id="new-scorer", span_id="new-scorer")
+    new_scorers_end = SpanEndEvent(id="new-scorers", span_id="new-scorers")
+    new_events: list[Event] = [
+        new_scorers_begin,
+        new_scorer_begin,
+        new_score,
+        new_scorer_end,
+        new_scorers_end,
+    ]
+
+    sample = EvalSample(id="1", epoch=1, input="in", target="t", events=existing_events)
+    updated = _get_updated_events(sample, new_events, action=action)
+
+    if action == "append":
+        assert updated == [
+            *prefix,
+            old_scorers_begin,
+            old_scorer_begin,
+            old_score,
+            old_scorer_end,
+            new_scorer_begin,
+            new_score,
+            new_scorer_end,
+            old_scorers_end,
+            trailing,
+        ]
+    else:
+        assert updated == [*prefix, *new_events, trailing]
+
+
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+def test_get_updated_events_preserves_interleaved_in_scorers_and_new_events(
+    action: ScoreAction,
+) -> None:
+    """Unrelated events interleaved with old scorers and interleaved events inside new_events keep their order."""
+    old_scorers_begin = SpanBeginEvent(
+        id="old-scorers",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="old-scorers",
+    )
+    old_score = ScoreEvent(score=Score(value=0.1), target="t", span_id="old-scorers")
+    unrelated_mid = InfoEvent(source="mid", data="unrelated", span_id=None)
+    old_scorers_end = SpanEndEvent(id="old-scorers", span_id="old-scorers")
+    existing_events: list[Event] = [
+        old_scorers_begin,
+        old_score,
+        unrelated_mid,
+        old_scorers_end,
+    ]
+
+    new_scorers_begin = SpanBeginEvent(
+        id="new-scorers",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="new-scorers",
+    )
+    new_scorer_begin = SpanBeginEvent(
+        id="new-scorer",
+        parent_id="new-scorers",
+        type="scorer",
+        name="tool-scorer",
+        span_id="new-scorer",
+    )
+    scorer_tool_begin = SpanBeginEvent(
+        id="scorer-tool",
+        parent_id="new-scorer",
+        type="tool",
+        name="check",
+        span_id="scorer-tool",
+    )
+    scorer_tool_ev = ToolEvent(
+        id="call-2", function="check", arguments={}, span_id="new-scorer"
+    )
+    scorer_sandbox_ev = SandboxEvent(
+        action="exec", cmd="echo ok", span_id="scorer-tool"
+    )
+    scorer_tool_end = SpanEndEvent(id="scorer-tool", span_id="scorer-tool")
+    new_score = ScoreEvent(score=Score(value=1.0), target="t", span_id="new-scorer")
+    new_scorer_end = SpanEndEvent(id="new-scorer", span_id="new-scorer")
+    new_scorers_end = SpanEndEvent(id="new-scorers", span_id="new-scorers")
+    new_inner: list[Event] = [
+        new_scorer_begin,
+        scorer_tool_begin,
+        scorer_tool_ev,
+        scorer_sandbox_ev,
+        scorer_tool_end,
+        new_score,
+        new_scorer_end,
+    ]
+    new_events: list[Event] = [new_scorers_begin, *new_inner, new_scorers_end]
+
+    assert list(event_sequence(event_tree(existing_events))) != existing_events
+    assert list(event_sequence(event_tree(new_events))) != new_events
+
+    sample = EvalSample(id="1", epoch=1, input="in", target="t", events=existing_events)
+    updated = _get_updated_events(sample, new_events, action=action)
+
+    if action == "append":
+        assert updated == [
+            old_scorers_begin,
+            old_score,
+            unrelated_mid,
+            *new_inner,
+            old_scorers_end,
+        ]
+    else:
+        assert updated == [*new_events, unrelated_mid]
+
+
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+@pytest.mark.parametrize("children_kind", ["empty", "nested"])
+def test_get_updated_events_unclosed_scorers_span(
+    action: ScoreAction, children_kind: str
+) -> None:
+    """An unclosed scorers span (empty or with nested child span) updates in place before trailing events."""
+    old_scorers_begin = SpanBeginEvent(
+        id="old-scorers",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="old-scorers",
+    )
+    old_children: list[Event]
+    if children_kind == "empty":
+        old_children = []
+    else:
+        old_child_begin = SpanBeginEvent(
+            id="old-scorer",
+            parent_id="old-scorers",
+            type="scorer",
+            name="old",
+            span_id="old-scorer",
+        )
+        old_score = ScoreEvent(score=Score(value=0.1), target="t", span_id="old-scorer")
+        old_child_end = SpanEndEvent(id="old-scorer", span_id="old-scorer")
+        old_children = [old_child_begin, old_score, old_child_end]
+    trailing = InfoEvent(source="after", data="keep", span_id=None)
+    existing_events: list[Event] = [old_scorers_begin, *old_children, trailing]
+
+    new_scorers_begin = SpanBeginEvent(
+        id="new-scorers",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="new-scorers",
+    )
+    new_score = ScoreEvent(score=Score(value=0.8), target="t", span_id="new-scorers")
+    new_scorers_end = SpanEndEvent(id="new-scorers", span_id="new-scorers")
+    new_events: list[Event] = [new_scorers_begin, new_score, new_scorers_end]
+
+    sample = EvalSample(id="1", epoch=1, input="in", target="t", events=existing_events)
+    updated = _get_updated_events(sample, new_events, action=action)
+
+    if action == "append":
+        assert updated == [old_scorers_begin, *old_children, new_score, trailing]
+    else:
+        assert updated == [*new_events, trailing]
+
+
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+def test_get_updated_events_nested_and_multiple_scorers_spans(
+    action: ScoreAction,
+) -> None:
+    """Only the final scorers span is modified, including when nested inside an outer span."""
+    outer_begin = SpanBeginEvent(
+        id="outer", parent_id=None, type="wrapper", name="outer", span_id="outer"
+    )
+    first_scorers_begin = SpanBeginEvent(
+        id="scorers-1",
+        parent_id="outer",
+        type="scorers",
+        name="scorers",
+        span_id="scorers-1",
+    )
+    first_score = ScoreEvent(score=Score(value=0.2), target="t", span_id="scorers-1")
+    first_scorers_end = SpanEndEvent(id="scorers-1", span_id="scorers-1")
+    middle = InfoEvent(source="mid", data="between", span_id="outer")
+    final_scorers_begin = SpanBeginEvent(
+        id="scorers-2",
+        parent_id="outer",
+        type="scorers",
+        name="scorers",
+        span_id="scorers-2",
+    )
+    final_score = ScoreEvent(score=Score(value=0.4), target="t", span_id="scorers-2")
+    final_scorers_end = SpanEndEvent(id="scorers-2", span_id="scorers-2")
+    outer_end = SpanEndEvent(id="outer", span_id="outer")
+
+    prefix: list[Event] = [
+        outer_begin,
+        first_scorers_begin,
+        first_score,
+        first_scorers_end,
+        middle,
+    ]
+    existing_events: list[Event] = [
+        *prefix,
+        final_scorers_begin,
+        final_score,
+        final_scorers_end,
+        outer_end,
+    ]
+
+    new_scorers_begin = SpanBeginEvent(
+        id="scorers-new",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="scorers-new",
+    )
+    new_score = ScoreEvent(score=Score(value=0.9), target="t", span_id="scorers-new")
+    new_scorers_end = SpanEndEvent(id="scorers-new", span_id="scorers-new")
+    new_events: list[Event] = [new_scorers_begin, new_score, new_scorers_end]
+
+    sample = EvalSample(id="1", epoch=1, input="in", target="t", events=existing_events)
+    updated = _get_updated_events(sample, new_events, action=action)
+
+    if action == "append":
+        assert updated == [
+            *prefix,
+            final_scorers_begin,
+            final_score,
+            new_score,
+            final_scorers_end,
+            outer_end,
+        ]
+    else:
+        assert updated == [*prefix, *new_events, outer_end]
+
+
+def test_get_updated_events_consecutive_appends_preserve_chronological_order() -> None:
+    """Two consecutive append rescores stay in chronological order before the original scorers end."""
+    old_begin = SpanBeginEvent(
+        id="s0", parent_id=None, type="scorers", name="scorers", span_id="s0"
+    )
+    old_score = ScoreEvent(score=Score(value=0.1), target="t", span_id="s0")
+    old_end = SpanEndEvent(id="s0", span_id="s0")
+
+    a1_begin = SpanBeginEvent(
+        id="s1", parent_id=None, type="scorers", name="scorers", span_id="s1"
+    )
+    a1_score = ScoreEvent(score=Score(value=0.5), target="t", span_id="s1")
+    a1_end = SpanEndEvent(id="s1", span_id="s1")
+
+    a2_begin = SpanBeginEvent(
+        id="s2", parent_id=None, type="scorers", name="scorers", span_id="s2"
+    )
+    a2_score = ScoreEvent(score=Score(value=0.9), target="t", span_id="s2")
+    a2_end = SpanEndEvent(id="s2", span_id="s2")
+
+    sample = EvalSample(
+        id="1", epoch=1, input="in", target="t", events=[old_begin, old_score, old_end]
+    )
+    after_first = _get_updated_events(
+        sample, [a1_begin, a1_score, a1_end], action="append"
+    )
+    sample_after_first = sample.model_copy(update={"events": after_first})
+    after_second = _get_updated_events(
+        sample_after_first, [a2_begin, a2_score, a2_end], action="append"
+    )
+    assert after_second == [old_begin, old_score, a1_score, a2_score, old_end]
+
+
+def test_get_updated_events_append_empty_and_missing_wrapper() -> None:
+    """Appending empty new_events is a no-op; missing scorers wrapper raises ValueError."""
+    old_begin = SpanBeginEvent(
+        id="s0", parent_id=None, type="scorers", name="scorers", span_id="s0"
+    )
+    old_end = SpanEndEvent(id="s0", span_id="s0")
+    sample = EvalSample(
+        id="1", epoch=1, input="in", target="t", events=[old_begin, old_end]
+    )
+    assert _get_updated_events(sample, [], action="append") == [old_begin, old_end]
+    with pytest.raises(ValueError, match="scorers"):
+        _get_updated_events(
+            sample,
+            [InfoEvent(source="bad", data="no-span", span_id=None)],
+            action="append",
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+async def test_score_preserves_interleaved_event_order(
+    action: ScoreAction, tmp_path: pathlib.Path
+) -> None:
+    """End-to-end eval_async with a real tool call followed by score_async preserves pre-scorer order."""
+    from inspect_ai.model import get_model
+    from inspect_ai.solver import generate, use_tools
+    from inspect_ai.tool import tool
+
+    @tool
+    def ping() -> Any:
+        async def execute(label: str) -> str:
+            """Return pong with a nested event inside the tool span.
+
+            Args:
+                label: Label to echo.
+            """
+            from inspect_ai.log._transcript import transcript
+
+            transcript().info(f"inside-{label}")
+            return f"pong:{label}"
+
+        return execute
+
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[
+            ModelOutput.for_tool_call(
+                model="mockllm/model",
+                tool_name="ping",
+                tool_arguments={"label": "ok"},
+            ),
+            ModelOutput.from_content(model="mockllm/model", content="a"),
+        ],
+    )
+    task = Task(
+        dataset=[Sample(id="1", input="q", target="a")],
+        solver=[use_tools(ping()), generate()],
+        scorer=exact(),
+    )
+    (log,) = await eval_async(
+        task, model=model, log_samples=True, log_dir=str(tmp_path)
+    )
+    assert log.samples is not None
+    orig_events = list(log.samples[0].events)
+
+    # Confirm the real tool execution produced an event order that span-tree flattening would alter.
+    assert list(event_sequence(event_tree(orig_events))) != orig_events
+
+    orig_scorers_idx = next(
+        i
+        for i, ev in enumerate(orig_events)
+        if isinstance(ev, SpanBeginEvent)
+        and ev.type == "scorers"
+        and ev.name == "scorers"
+    )
+    orig_scorers_span = orig_events[orig_scorers_idx]
+    assert isinstance(orig_scorers_span, SpanBeginEvent)
+    pre_scorer_events = orig_events[:orig_scorers_idx]
+
+    scored = await score_async(
+        log=log, scorers=[match()], action=action, model="mockllm/model"
+    )
+    assert scored.samples is not None
+    scored_events = scored.samples[0].events
+
+    # Every pre-scorer event must remain untouched in exact recorded order.
+    assert [e.uuid for e in scored_events[:orig_scorers_idx]] == [
+        e.uuid for e in pre_scorer_events
+    ]
+
+    tail = scored_events[orig_scorers_idx:]
+    tail_scores = [e for e in tail if isinstance(e, ScoreEvent)]
+    if action == "append":
+        assert isinstance(tail[0], SpanBeginEvent)
+        assert tail[0].id == orig_scorers_span.id
+        assert isinstance(tail[-1], SpanEndEvent)
+        assert tail[-1].id == orig_scorers_span.id
+        assert [s.scorer for s in tail_scores] == ["exact", "match"]
+    else:
+        assert isinstance(tail[0], SpanBeginEvent)
+        assert tail[0].type == "scorers" and tail[0].name == "scorers"
+        assert tail[0].id != orig_scorers_span.id
+        assert isinstance(tail[-1], SpanEndEvent)
+        assert tail[-1].id == tail[0].id
+        assert [s.scorer for s in tail_scores] == ["match"]
 
 
 LOGS_DIR = pathlib.Path(__file__).parents[1] / "scorer/logs"
