@@ -471,6 +471,24 @@ def test_eval_transient_retry_flag_overrides_config_file(tmp_path: Path) -> None
     assert log.plan.config.max_transient_retries == 0
 
 
+@pytest.mark.parametrize("invalid", ["primary", "role", "role-list"])
+def test_eval_refuses_assigned_negative_transient_retry_limit(
+    tmp_path: Path, invalid: str
+) -> None:
+    """A negative limit assigned after construction is refused before the log records it."""
+    model = get_model("mockllm/model", memoize=False)
+    grader = get_model("mockllm/grader", memoize=False)
+    (model if invalid == "primary" else grader).config.max_transient_retries = -1
+    with pytest.raises(ValueError, match="must be non-negative, got -1"):
+        eval(
+            Task(dataset=[Sample(input="hi")]),
+            model=model,
+            model_roles={"grader": [grader] if invalid == "role-list" else grader},
+            log_dir=tmp_path.as_posix(),
+        )
+    assert list_eval_logs(tmp_path.as_posix()) == []
+
+
 def test_eval_refuses_enqueued_task_with_transient_retry_limit_and_batch() -> None:
     @solver
     def enqueue_batched() -> Solver:

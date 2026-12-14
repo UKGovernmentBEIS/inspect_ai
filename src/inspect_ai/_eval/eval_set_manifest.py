@@ -28,7 +28,7 @@ from inspect_ai._eval.task.resolved import ResolvedTask, resolved_task_names
 from inspect_ai._eval.task.run import plan_agent_name, resolve_plan
 from inspect_ai._eval.task.task import resolve_epochs, resolve_task_epochs
 from inspect_ai._eval.task.util import resolve_task_sample_ids, sample_id_filter
-from inspect_ai._util.registry import redact_model_dicts
+from inspect_ai._util.registry import is_model_dict, redact_model_dicts
 from inspect_ai.dataset import Dataset
 from inspect_ai.model._model import ModelName
 from inspect_ai.model._model_config import model_args_for_log
@@ -172,7 +172,8 @@ def task_args_hash(task_args: dict[str, Any]) -> str:
     """Stable hash of task args (the hash used within `task_identifier`).
 
     A model passed as an argument is hashed as logs record it now, so the args
-    of a log written before credentials were redacted hash as its task's do.
+    of a log written before credentials were redacted hash as its task's do,
+    and without its `max_transient_retries`, which task identity ignores.
 
     Args:
         task_args: Task arguments as passed (no defaults applied).
@@ -182,11 +183,32 @@ def task_args_hash(task_args: dict[str, Any]) -> str:
     """
     return hashlib.sha256(
         to_json(
-            redact_model_dicts(task_args),
+            model_dicts_without_transient_retry_limit(redact_model_dicts(task_args)),
             exclude_none=True,
             fallback=lambda _x: None,
         )
     ).hexdigest()
+
+
+def model_dicts_without_transient_retry_limit(value: Any) -> Any:
+    """Copy of `value` with `max_transient_retries` dropped from its model dicts.
+
+    Task identity ignores the limit, like other runtime settings. Only this
+    field is dropped, so identifiers that predate it are unchanged.
+    """
+    if is_model_dict(value):
+        config = value["config"]
+        if isinstance(config, dict):
+            config = {k: v for k, v in config.items() if k != "max_transient_retries"}
+        return {**value, "config": config}
+    elif isinstance(value, dict):
+        return {
+            k: model_dicts_without_transient_retry_limit(v) for k, v in value.items()
+        }
+    elif isinstance(value, list):
+        return [model_dicts_without_transient_retry_limit(v) for v in value]
+    else:
+        return value
 
 
 def samples_for_limit(count: int, limit: int | tuple[int, int] | None) -> int:

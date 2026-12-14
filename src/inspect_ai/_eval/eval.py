@@ -92,6 +92,7 @@ from inspect_ai.model import (
     Model,
     ModelRoles,
 )
+from inspect_ai.model._generate_config import refuse_negative_transient_retries
 from inspect_ai.model._model import (
     get_model,
     init_active_model,
@@ -1869,6 +1870,9 @@ async def eval_retry_async(
     Returns:
         List of EvalLog (one for each task)
     """
+    # before recovery, which can finalize a log without running the eval
+    refuse_negative_transient_retries(max_transient_retries)
+
     # resolve into a list of eval logs
     if isinstance(tasks, EvalLogInfo):
         tasks = [tasks]

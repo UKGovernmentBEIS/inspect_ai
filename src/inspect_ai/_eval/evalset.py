@@ -87,7 +87,7 @@ from inspect_ai._util.file import (
 from inspect_ai._util.json import to_json_safe
 from inspect_ai._util.log_layout import _SHARDS_SUFFIX
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
-from inspect_ai._util.registry import is_model_dict, redact_model_dicts
+from inspect_ai._util.registry import redact_model_dicts
 from inspect_ai.agent._agent import Agent, is_agent
 from inspect_ai.agent._as_solver import as_solver
 from inspect_ai.approval._policy import ApprovalPolicy, ApprovalPolicyConfig
@@ -140,6 +140,7 @@ from .eval_set_manifest import (
     TaskLogVerdict,
     build_eval_set_capture,
     eval_set_capture_requested,
+    model_dicts_without_transient_retry_limit,
     samples_selected,
     task_args_hash,
 )
@@ -2510,23 +2511,7 @@ def _without_transient_retry_limit(
     """
     if solver == "generate":
         params = {k: v for k, v in params.items() if k != "max_transient_retries"}
-    return cast(dict[str, Any], _model_dicts_without_transient_retry_limit(params))
-
-
-def _model_dicts_without_transient_retry_limit(value: Any) -> Any:
-    if is_model_dict(value):
-        config = value["config"]
-        if isinstance(config, dict):
-            config = {k: v for k, v in config.items() if k != "max_transient_retries"}
-        return {**value, "config": config}
-    elif isinstance(value, dict):
-        return {
-            k: _model_dicts_without_transient_retry_limit(v) for k, v in value.items()
-        }
-    elif isinstance(value, list):
-        return [_model_dicts_without_transient_retry_limit(v) for v in value]
-    else:
-        return value
+    return cast(dict[str, Any], model_dicts_without_transient_retry_limit(params))
 
 
 def resolve_solver(

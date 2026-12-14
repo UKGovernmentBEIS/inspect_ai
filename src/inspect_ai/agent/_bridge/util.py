@@ -2159,10 +2159,13 @@ def resolve_generate_config(
 
     # apply active model config if appropriate
     is_active_model = model is active_model()
+    active_config = active_generate_config()
     if is_active_model:
-        active_config = active_generate_config()
         config = config.merge(active_config)
         extra_headers = merge_extra_headers(extra_headers, active_config.extra_headers)
+    elif active_config.max_transient_retries is not None:
+        # a role takes the eval's limit over its own, as Model._resolve_config() does
+        config.max_transient_retries = active_config.max_transient_retries
 
     config.extra_headers = extra_headers
     return config

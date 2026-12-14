@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Generator, Literal, cast
 
 import pytest
+from test_eval_set_capture import crash_log
 from test_helpers.utils import (
     failing_task,
     failing_task_deterministic,
@@ -814,6 +815,27 @@ def test_eval_retry_honors_zero_max_retries(
         max_transient_retries if max_transient_retries is not None else logged_transient
     )
     assert attempts == 1
+
+
+def test_eval_retry_refuses_negative_transient_retry_limit_before_recovery(
+    tmp_path: Path,
+) -> None:
+    """Recovery can finalize a crashed log without running the eval that checks it."""
+    task = Task(
+        dataset=[
+            Sample(id=1, input="Say hello", target="hello"),
+            Sample(id=2, input="Say hello", target="hello"),
+        ],
+        name="crashed",
+    )
+    buffer = crash_log(task, tmp_path)
+    try:
+        [log_file] = tmp_path.glob("*.eval")
+        with pytest.raises(ValueError, match="must be non-negative, got -1"):
+            eval_retry(str(log_file), max_transient_retries=-1)
+        assert read_eval_log(str(log_file), header_only=True).status == "started"
+    finally:
+        buffer.cleanup()
 
 
 def test_transient_retry_limit_round_trips_in_the_log(tmp_path: Path) -> None:

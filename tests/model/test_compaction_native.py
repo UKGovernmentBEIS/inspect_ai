@@ -423,16 +423,27 @@ async def test_native_compaction_transient_retry_limit(
         assert len(calls) == 2
 
 
-@pytest.mark.parametrize("max_transient_retries", [None, 0, 1])
+@pytest.mark.parametrize(
+    ("max_retries", "max_transient_retries", "calls"),
+    [
+        # without a transient limit, the model's three retries apply
+        (0, None, 2),
+        # with one, the eval's total of zero wins over the model's three
+        (0, 0, 1),
+        (0, 1, 1),
+        # the role has no transient limit of its own and inherits the eval's
+        (None, 0, 1),
+        (None, 1, 2),
+    ],
+)
 def test_native_compaction_takes_the_eval_transient_retry_limit(
-    monkeypatch: pytest.MonkeyPatch, max_transient_retries: int | None
+    monkeypatch: pytest.MonkeyPatch,
+    max_retries: int | None,
+    max_transient_retries: int | None,
+    calls: int,
 ) -> None:
-    """With a transient limit, compaction takes its limits from the eval, not the model.
-
-    The model allows three retries and the eval none. Without a transient
-    limit, compaction keeps the model's limits and retries.
-    """
-    calls = patch_compact(
+    """With a transient limit, compaction takes its limits from the eval, not the model."""
+    compact_calls = patch_compact(
         monkeypatch,
         [ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)],
         fail=[CompactRetryError("server error")],
@@ -454,16 +465,12 @@ def test_native_compaction_takes_the_eval_transient_retry_limit(
                 "mockllm/model", config=GenerateConfig(max_retries=3), memoize=False
             )
         },
-        max_retries=0,
+        max_retries=max_retries,
         max_transient_retries=max_transient_retries,
     )[0]
 
-    if max_transient_retries is None:
-        assert log.status == "success"
-        assert len(calls) == 2
-    else:
-        assert log.status == "error"
-        assert len(calls) == 1
+    assert len(compact_calls) == calls
+    assert log.status == ("success" if calls == 2 else "error")
 
 
 async def test_native_compaction_failure_records_error_event(

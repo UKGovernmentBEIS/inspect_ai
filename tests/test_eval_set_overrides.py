@@ -319,9 +319,12 @@ def test_capture_records_a_transient_retry_limit_override(
     assert document["version"] == 5
     assert document["overrides"]["generate_config"] == {"max_transient_retries": 0}
     # a version 4 capture, which can't carry the field, still reads
-    del document["overrides"]
+    document["overrides"] = {"generate_config": {"timeout": 60}}
     document["version"] = 4
-    assert EvalSetCapture.model_validate(document).version == 4
+    older = EvalSetCapture.model_validate(document)
+    assert older.version == 4
+    assert older.overrides is not None and older.overrides.generate_config is not None
+    assert older.overrides.generate_config.timeout == 60
 
 
 def test_capture_counts_the_samples_a_sample_id_selects(

@@ -1942,6 +1942,29 @@ def test_eval_set_resumes_when_only_a_solver_transient_retry_limit_changes(
     assert len(list_eval_logs(log_dir)) == 1
 
 
+@task
+def graded_by(grader: Model | None = None) -> Task:
+    return Task(dataset=[Sample(input="hi")], solver=[self_critique(model=grader)])
+
+
+def test_eval_set_resumes_when_only_a_task_argument_model_limit_changes(
+    tmp_path: Path,
+) -> None:
+    """The limit in a model passed to a task factory leaves task identity alone."""
+    log_dir = tmp_path.as_posix()
+    for limit in (None, 1, 0):
+        grader = get_model(
+            "mockllm/model",
+            config=GenerateConfig(max_transient_retries=limit),
+            memoize=False,
+        )
+        success, _ = eval_set(
+            graded_by(grader=grader), model="mockllm/model", log_dir=log_dir
+        )
+        assert success
+    assert len(list_eval_logs(log_dir)) == 1
+
+
 def test_task_identifier_ignores_role_base_url():
     # base_url is not part of the primary model's identifier, and several
     # providers populate it from env vars during init — so it must not be

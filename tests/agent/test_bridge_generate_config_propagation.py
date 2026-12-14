@@ -111,6 +111,20 @@ def test_model_role_is_not_redirected_to_the_eval_model() -> None:
     assert config.max_tokens == 7
 
 
+def test_model_role_takes_the_eval_transient_retry_limit() -> None:
+    """A role's own limit gives way to the eval's, as it does in Model.generate()."""
+    init_active_model(
+        get_model("mockllm/model"), GenerateConfig(max_transient_retries=0)
+    )
+    role_model = get_model(
+        "mockllm/grader", config=GenerateConfig(max_transient_retries=2)
+    )
+    init_model_roles({"grader": role_model})
+
+    config = resolve_generate_config(_resolve_in_process("grader"), GenerateConfig())
+    assert config.max_transient_retries == 0
+
+
 def test_alias_is_not_redirected_to_the_eval_model() -> None:
     """An explicit alias target wins over the active model."""
     _make_active()
