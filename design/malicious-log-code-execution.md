@@ -476,8 +476,11 @@ keeping a recorded required `grader` role (exactly
 (a log cannot use the marker to loosen them). A spec cannot build
 `multi_scorer()` or `cascade()`, so a Hub scorer that the user's own Python
 nests in one is rescored like any other Python scorer (decision: Ransom,
-2026-12-14). The file is read only up to 1 MiB, and
-YAML aliases are refused (decision: Ransom, 2026-12-11).
+2026-12-14). `hf_hub_download()` may download and cache a larger file; Inspect
+reads only the first 1 MiB of the cached copy and refuses a larger one before
+parsing it, and YAML aliases are refused (decision: Ransom, 2026-12-11). If the
+scorer header is missing and only the results carry the marker, rescoring
+refuses to rebuild the scorers rather than rebuild them by name.
 
 ### What the docs say
 

@@ -1362,3 +1362,40 @@ async def test_hf_task_refused_when_queued_from_a_sample_is_recorded_once(
         "Task 'hf/org/repo' solver 'generate' argument 'x' is not supported"
         in errors[1].message
     )
+
+
+def test_hf_task_passes_an_explicit_null_revision_to_the_dataset(monkeypatch, tmp_path):
+    from inspect_ai._eval.task import hf
+    from inspect_ai.dataset import MemoryDataset, Sample
+
+    _hf_spec(monkeypatch, tmp_path, [{"name": "generate"}], [{"name": "match"}])
+    revisions = []
+
+    def dataset(path, sample_fields, **kwargs):
+        revisions.append(kwargs["revision"])
+        return MemoryDataset([Sample(input="x", target="y")])
+
+    monkeypatch.setattr(hf, "hf_dataset", dataset)
+    hf.task_create_from_hf("hf/org/repo", revision=None)
+    hf.task_create_from_hf("hf/org/repo")
+    assert revisions == [None, "main"]
+
+
+def test_rescoring_refuses_hub_scorers_recorded_only_in_results(monkeypatch, tmp_path):
+    # without the scorer header, a Hub scorer cannot be rebuilt with its rules
+    from inspect_ai import eval
+    from inspect_ai._eval.score import resolve_scorers
+    from inspect_ai._util.error import PrerequisiteError
+
+    _hf_spec(monkeypatch, tmp_path, [{"name": "generate"}], [{"name": "match"}])
+    log = eval(
+        "hf/org/repo",
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log.results is not None
+    assert log.results.scores[0].metadata == {"inspect_ai/eval_yaml": True}
+    log.eval.scorers = None
+    with pytest.raises(PrerequisiteError, match="header does not record them"):
+        resolve_scorers(log)

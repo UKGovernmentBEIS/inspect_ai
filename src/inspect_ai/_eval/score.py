@@ -35,6 +35,7 @@ from inspect_ai._eval.loader import (
 from inspect_ai._eval.task.task import resolve_scorer, resolve_scorer_metrics
 from inspect_ai._sentinel._scope import sentinel_scope
 from inspect_ai._util._async import configured_async_backend, run_coroutine, tg_collect
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.platform import platform_init, running_in_notebook
 from inspect_ai._util.redact import redact_url
 from inspect_ai._util.registry import (
@@ -1125,6 +1126,10 @@ def resolve_scorers(
 
     Returns:
         list[Scorer]: List of initialized scorers
+
+    Raises:
+        PrerequisiteError: The log's results mark scorers as built from an
+            `eval.yaml`, but its header does not record the scorers.
     """
     # resolve the scorer path
     task_path = Path(log.eval.task_file) if log.eval.task_file else None
@@ -1148,6 +1153,15 @@ def resolve_scorers(
         ]
 
     # Otherwise, perhaps we can re-create them from the results
+    if log.results and any(
+        (score.metadata or {}).get(HF_SCORER_METADATA) is True
+        for score in log.results.scores
+    ):
+        raise PrerequisiteError(
+            "This log's scorers were built from a Hugging Face eval.yaml, but its "
+            "header does not record them, so they cannot be rebuilt. Pass a scorer "
+            "explicitly to score it."
+        )
     return (
         [
             scorer_from_log_name(score.name, task_path, **score.params)
