@@ -671,6 +671,7 @@ def test_claude_read_timeout(
         ("meta.llama3-8b-instruct-v1:0", 2048),
         ("mistral.mistral-large-2402-v1:0", 8192),
         ("mistral.mistral-large-2407-v1:0", 8192),
+        ("mistral.mistral-large-3-675b-instruct", 32_768),
         ("amazon.nova-lite-v1:0", 10_000),
         ("us.amazon.nova-2-lite-v1:0", 32_000),
         # a Nova name that doesn't say which model it is may be a first Nova
@@ -689,8 +690,6 @@ def test_claude_read_timeout(
         ("mistral.mistral-small-2402-v1:0", None),
         ("us.deepseek.r1-v1:0", None),
         ("writer.palmyra-vision-7b", None),
-        # Mistral Large 3 accepts far more than the 2024 models' 8,192 tokens
-        ("mistral.mistral-large-3-675b-instruct", None),
     ],
 )
 def test_default_max_tokens_by_family(model_name: str, expected: int | None) -> None:

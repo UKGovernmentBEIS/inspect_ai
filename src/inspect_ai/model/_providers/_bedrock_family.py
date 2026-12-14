@@ -185,9 +185,12 @@ LLAMA_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=4096)
 LLAMA_3_8B_70B = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=2048)
 # Bedrock accepts 8,192 for Llama 3.1 8B and 70B and Llama 3.3 70B
 LLAMA_3_1_AND_3_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
-# Mistral Large 2402 and 2407 can output no more than 8,192 tokens. Mistral
-# Large 3 accepts far more, so it is not listed and gets Bedrock's default.
+# Mistral Large 2402 and 2407 can output no more than 8,192 tokens
 MISTRAL_LARGE_2024 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
+# Mistral Large 3 accepts 262,144. Requests are not streamed, so an uncapped
+# answer can pass the read timeout and be sent again. AWS's model card
+# lists 32K.
+MISTRAL_LARGE_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=32_768)
 # AWS documents a default of 512 tokens for Llama 4, Mistral 7B and Mixtral,
 # and of 16 for Writer Palmyra X4 and X5. None could be tested, so each is
 # sent the most it can output.
@@ -245,6 +248,8 @@ def bedrock_family(name: str) -> BedrockFamily:
         return LLAMA_4
     if _MISTRAL_LARGE_2024.search(name):
         return MISTRAL_LARGE_2024
+    if "mistral-large-3" in name:
+        return MISTRAL_LARGE_3
     if "mistral-7b" in name:
         return MISTRAL_7B
     if "mixtral" in name:
