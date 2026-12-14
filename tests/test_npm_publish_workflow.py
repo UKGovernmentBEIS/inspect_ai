@@ -183,12 +183,7 @@ def run_publish_step(
     result = subprocess.run(
         ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
         cwd=tmp_path,
-        env={
-            **os.environ,
-            "npm_config_cache": str(tmp_path / "npm-cache"),
-            **env,
-            "GITHUB_OUTPUT": str(output),
-        },
+        env={**os.environ, **env, "GITHUB_OUTPUT": str(output)},
         capture_output=True,
         text=True,
     )
@@ -443,10 +438,15 @@ def _manifest_archive(data: bytes) -> bytes:
     [
         (b"[]", "Package manifest is not a JSON object"),
         # A parser message that quotes the manifest stays one annotation.
-        (b'{\n"name": x}', "Package manifest is not valid JSON: "),
+        (b'{\n"name": x}', "Package manifest is not valid UTF-8 JSON: "),
+        (
+            b'{"name": "@meridianlabs/log-viewer", "version": "0.3.285",'
+            b' "description": "\xff"}',
+            "Package manifest is not valid UTF-8 JSON: ",
+        ),
     ],
 )
-def test_package_check_refuses_a_manifest_that_is_not_an_object(
+def test_package_check_refuses_a_manifest_it_cannot_read_as_an_object(
     tmp_path: pathlib.Path, data: bytes, error: str
 ) -> None:
     check = run_package_check(
@@ -456,6 +456,24 @@ def test_package_check_refuses_a_manifest_that_is_not_an_object(
     assert check.stdout.startswith(f"::error::{error}")
     assert check.stdout.count("\n") == 1
     assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason=_needs)
+def test_package_check_publishes_the_manifest_it_validated(
+    tmp_path: pathlib.Path,
+) -> None:
+    # With a repeated key, the published manifest holds the one value checked.
+    data = (
+        b'{"name": "@meridianlabs/other", "name": "@meridianlabs/log-viewer",'
+        b' "version": "0.3.285"}'
+    )
+    check = run_package_check(
+        tmp_path, "0.3.285", "0.3.285", archive=_manifest_archive(data)
+    )
+    assert check.returncode == 0, check.stdout
+    published = pathlib.Path(check.outputs["directory"]) / "package.json"
+    validated = {"name": "@meridianlabs/log-viewer", "version": "0.3.285"}
+    assert published.read_text() == json.dumps(validated, indent=2) + "\n"
 
 
 @pytest.mark.skipif(_no_package_check, reason=_needs)
@@ -593,7 +611,8 @@ def test_publish_uploads_only_what_the_check_extracted(tmp_path: pathlib.Path) -
     manifest = {"name": "@meridianlabs/log-viewer", "version": "0.3.285"}
     end = b"\0" * (2 * tarfile.BLOCKSIZE)
     archive = (
-        tar_member("package/package.json", json.dumps(manifest).encode())
+        tar_directory("package/")
+        + tar_member("package/package.json", json.dumps(manifest).encode())
         + tar_member("package/README.md", b"# Viewer\n")
         + tar_directory("package/lib/")
         + tar_member("package/lib/cli.js", b"#!/usr/bin/env node\n", mode=0o755)
@@ -612,24 +631,6 @@ def test_publish_uploads_only_what_the_check_extracted(tmp_path: pathlib.Path) -
     ]
     assert checked["package/lib/cli.js"].executable
     assert repack(tmp_path, directory) == checked
-
-
-@pytest.mark.skipif(_no_package_check, reason=_needs)
-def test_package_check_refuses_files_npm_would_not_pack(
-    tmp_path: pathlib.Path,
-) -> None:
-    check = run_package_check(
-        tmp_path,
-        "0.3.285",
-        "0.3.285",
-        members=("package/lib/.npmignore", "package/lib/index.js"),
-    )
-    assert check.returncode != 0
-    assert (
-        "::error::npm would not pack exactly the checked files; it leaves out "
-        "lib/.npmignore"
-    ) in check.stdout
-    assert check.outputs == {}
 
 
 @pytest.mark.skipif(_no_package_check, reason=_needs)

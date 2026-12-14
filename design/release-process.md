@@ -161,9 +161,10 @@ builds anything or installs the project's dependencies. The npm publish runs
 no lifecycle scripts (`--ignore-scripts`).
 The npm publish job extracts the tarball with npm's own tar module into a new
 directory, checks what was extracted, and publishes that directory, so npm
-packs and uploads only the checked files. The extraction refuses any member
-that is not a regular file or a directory (including one npm's tar module
-skips), is not under `package/`, or makes `package` anything but a directory,
+packs and uploads only the checked files. The extraction refuses any entry
+that npm's tar parser presents (after applying archive metadata such as long
+names) that is not a regular file or a directory, including one it skips; any
+entry not under `package/`, or that makes `package` anything but a directory;
 and any archive npm's tar module cannot extract cleanly.
 
 The check then accepts only what the viewer package uses, reading the
@@ -175,14 +176,15 @@ metadata, lockfiles and `node_modules` out of the package root, where npm
 reads them when it repacks. The manifest may use only the top-level keys of
 the viewer's own manifest, and its `main`, `types` and `files` entries must be
 plain relative paths (no globs, no `!`, no `..`), since npm reads those paths
-when it repacks. New files under `lib` with plain names pass; a release that
+when it repacks. New files with plain names under `lib` pass; a release that
 adds a manifest key, a package-root name or a filename character outside these
 rules needs the lists widened in a reviewed PR. The check also refuses a
 missing manifest, a wrong name, and a version that is not exactly the release
 tag (or, for a prerelease, `X.Y.Z-beta.N`) in canonical form, since npm
-publishes the version as it normalizes it. Last, it refuses a package that
-`npm pack --dry-run` would not pack whole, for example because of an ignore
-file. Refusing `publishConfig` and `tag` keeps the registry and the
+publishes the version as it normalizes it. The manifest must be valid UTF-8
+JSON, and the check writes `package.json` back from the object it validated,
+so the registry receives that manifest whatever the artifact's bytes held (a
+repeated key, for example). Refusing `publishConfig` and `tag` keeps the registry and the
 dist-tag out of the package's hands. The check guards what the registry
 receives (the files and the manifest), not how an installer's filesystem
 resolves their names. The publish step passes

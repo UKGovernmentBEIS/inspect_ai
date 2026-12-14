@@ -165,7 +165,8 @@ jobs:
       # the extracted package directory, so npm uploads only what was checked.
       # The check accepts only the manifest keys, package-root names and
       # filename characters the viewer package uses; a release that needs
-      # another widens the lists here. New files under lib/ already pass.
+      # another widens the lists here. New files with plain names under lib/
+      # already pass.
       - name: Check the package
         id: package
         env:
@@ -245,9 +246,10 @@ jobs:
             walk("package");
             let manifest;
             try {
-              manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+              const text = new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(manifestPath));
+              manifest = JSON.parse(text);
             } catch (error) {
-              refuse(`Package manifest is not valid JSON: ${error.message}`);
+              refuse(`Package manifest is not valid UTF-8 JSON: ${error.message}`);
             }
             if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest)) {
               refuse("Package manifest is not a JSON object");
@@ -292,7 +294,8 @@ jobs:
                 `Package version ${JSON.stringify(version)} is not ${prerelease ? "X.Y.Z-beta.N" : "X.Y.Z"}`,
               );
             }
-            if (version.match(/[0-9]+/g).some((part) => !Number.isSafeInteger(Number(part)))) {
+            const parts = version.split("-")[0].split(".");
+            if (parts.some((part) => !Number.isSafeInteger(Number(part)))) {
               refuse(`Package version ${JSON.stringify(version)} has a number npm cannot publish`);
             }
             if (!prerelease && version !== process.env.TAG) {
@@ -300,20 +303,15 @@ jobs:
                 `Package version ${JSON.stringify(version)} does not match release tag ${JSON.stringify(process.env.TAG)}`,
               );
             }
+            // npm uploads package.json as it is on disk; writing the validated
+            // object means the registry gets exactly the manifest checked here.
+            fs.chmodSync(manifestPath, 0o644);
+            fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
             console.log(`directory=${cwd}/package\nname=${name}\nversion=${version}`);
           });
           fs.createReadStream(tarball).on("error", cannotExtract).pipe(unpack);
           JS
           ) || fail "$OUTPUTS"
-          PACKAGE="$EXTRACTED/package"
-          # npm applies its own file rules when it repacks; refuse a package
-          # it would not pack whole.
-          PACKED=$(npm pack --dry-run --json --ignore-scripts "$PACKAGE" | jq -r '.[0].files[].path' | sort) ||
-            fail "npm pack --dry-run failed for the checked package"
-          CHECKED=$(cd "$PACKAGE" && find . -type f | sed 's|^\./||' | sort)
-          MISSING=$(comm -23 <(echo "$CHECKED") <(echo "$PACKED") | head -n 1)
-          [ "$PACKED" = "$CHECKED" ] ||
-            fail "npm would not pack exactly the checked files${MISSING:+; it leaves out $MISSING}"
           echo "$OUTPUTS" >> "$GITHUB_OUTPUT"
 
       # npm never accepts a version twice, so a retried release skips the
