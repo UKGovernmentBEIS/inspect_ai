@@ -461,9 +461,8 @@ eval's grader role or model. When a spec names a grader `model` (which must be
 a valid Unicode string), the argument is dropped with a warning and the scorer is built with
 `ModelRole("grader", required=True)`, so it fails at scoring when no
 `grader` role is bound rather than grading with the evaluated model (decision:
-Ransom, 2026-12-14). They also leave out every `generate` setting that changes where or with what headers a request is sent;
-`generate` takes only sampling settings. A spec cannot supply headers, header
-values or routing configuration. A provider can still derive a header from an
+Ransom, 2026-12-14). `generate` takes only sampling settings, so a spec cannot supply headers,
+header values or routing configuration. A provider can still derive a header from an
 allowed sampling setting, such as Anthropic's output-length beta header from
 `max_tokens` when the eval enables thinking (decision: Ransom, 2026-12-14). The checked arguments are created
 with `create_registry_object(..., allowed_types=frozenset())`, so a model or

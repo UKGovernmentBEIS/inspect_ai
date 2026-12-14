@@ -10,6 +10,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    FiniteFloat,
     StringConstraints,
     TypeAdapter,
     ValidationError,
@@ -85,13 +86,13 @@ HF_SOLVER_ARGS: dict[str, dict[str, Any]] = {
     "use_tools": {},
     "generate": {
         "max_tokens": int,
-        "temperature": float,
-        "top_p": float,
+        "temperature": FiniteFloat,
+        "top_p": FiniteFloat,
         "top_k": int,
         "seed": int,
         "stop_seqs": list[str],
-        "frequency_penalty": float,
-        "presence_penalty": float,
+        "frequency_penalty": FiniteFloat,
+        "presence_penalty": FiniteFloat,
     },
     "self_critique": {"critique_template": str, "completion_template": str},
     "multiple_choice": {
@@ -230,11 +231,17 @@ def _hf_spec_args(
     """Check `eval.yaml` arguments for a solver or scorer against its schema.
 
     Raises:
-        PrerequisiteError: An argument is not in the schema, its value
-            does not have the schema's type, or a string in it is not valid
-            Unicode (an unpaired surrogate from a YAML escape).
+        PrerequisiteError: An argument name is not a string, an argument is
+            not in the schema, its value does not have the schema's type, or
+            a string in it is not valid Unicode (an unpaired surrogate from a
+            YAML escape).
     """
     for arg, value in args.items():
+        if not isinstance(arg, str):
+            raise _spec_error(
+                f"Task '{task_name}' {kind} '{name}' has an argument name "
+                "that is not a string."
+            )
         context = f"Task '{task_name}' {kind} '{name}' argument '{arg}'"
         if arg not in schema:
             supported = ", ".join(f"'{a}'" for a in schema) or "none"
@@ -421,10 +428,10 @@ def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
         ) from None
 
     # see if there is a revision in the repo_id (otherwise use task arg)
-    task_spec, chosen_revision = split_spec(task_name.replace("hf/", ""))
-    if chosen_revision is None:
-        chosen_revision = kwargs.get("revision")
-    revision = chosen_revision if chosen_revision is not None else "main"
+    task_spec, spec_revision = split_spec(task_name.replace("hf/", ""))
+    revision = (
+        spec_revision if spec_revision is not None else kwargs.get("revision", "main")
+    )
 
     # see if there is a name in the spec or just a repo id
     # (if there is a name we'll use it to filter the task list)
@@ -475,8 +482,8 @@ def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
         label = f"hf/{repo_id}"
         if hf_task.id is not None and (name is not None or len(task_configs) > 1):
             label += f"/{hf_task.id}"
-        if chosen_revision is not None:
-            label += f"@{chosen_revision}"
+        if revision is not None and (spec_revision is not None or "revision" in kwargs):
+            label += f"@{revision}"
 
         # Build solvers and scorers
         solvers = [

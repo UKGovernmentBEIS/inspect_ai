@@ -636,7 +636,8 @@ def test_hf_task_valid_spec_runs_its_solvers_and_scorers(monkeypatch, tmp_path):
         (
             "solver",
             {"name": "prompt_template", "args": {1: "x"}},
-            "Task 'hf/org/repo' solver 'prompt_template' argument '1' is not supported",
+            "Task 'hf/org/repo' solver 'prompt_template' has an argument name that "
+            "is not a string",
         ),
     ],
 )
@@ -780,24 +781,54 @@ def test_eval_yaml_refuses_aliases(tmp_path):
         _load_eval_yaml(yaml_path)
 
 
-@pytest.mark.parametrize("kind", ["solver", "scorer"])
-def test_hf_task_refuses_args_before_loading_the_dataset(monkeypatch, tmp_path, kind):
+@pytest.mark.parametrize(
+    "solver_args,scorer_args,match",
+    [
+        ({"x": 1}, {}, "solver 'generate' argument 'x' is not supported"),
+        ({}, {"x": 1}, "scorer 'match' argument 'x' is not supported"),
+        (
+            {"temperature": float("inf")},
+            {},
+            "solver 'generate' argument 'temperature' is not a valid value: "
+            "Input should be a finite number",
+        ),
+        (
+            {"top_p": float("nan")},
+            {},
+            "solver 'generate' argument 'top_p' is not a valid value: "
+            "Input should be a finite number",
+        ),
+    ],
+)
+def test_hf_task_refuses_args_before_loading_the_dataset(
+    monkeypatch, tmp_path, solver_args, scorer_args, match
+):
     from inspect_ai._eval.task import hf
     from inspect_ai._util.error import PrerequisiteError
 
     _hf_spec(
         monkeypatch,
         tmp_path,
-        [{"name": "generate", "args": {"x": 1} if kind == "solver" else {}}],
-        [{"name": "match", "args": {"x": 1} if kind == "scorer" else {}}],
+        [{"name": "generate", "args": solver_args}],
+        [{"name": "match", "args": scorer_args}],
     )
 
     def no_dataset(*args, **kwargs):
         raise AssertionError("dataset loaded")
 
     monkeypatch.setattr(hf, "hf_dataset", no_dataset)
-    with pytest.raises(PrerequisiteError, match="argument 'x' is not supported"):
+    with pytest.raises(PrerequisiteError, match=match):
         hf.task_create_from_hf("hf/org/repo")
+
+
+def test_hf_task_refuses_an_argument_name_too_long_to_print():
+    # an integer key past Python's int-to-str digit limit is refused without
+    # being formatted
+    from inspect_ai._eval.task.hf import _hf_create
+    from inspect_ai._util.error import PrerequisiteError
+
+    with pytest.raises(PrerequisiteError, match="argument name that is not a string"):
+        _hf_create("hf/org/repo", "solver", "generate", {10**5000: 1})
 
 
 @pytest.fixture
@@ -913,6 +944,23 @@ def test_hf_task_grader_model_gives_way_to_the_grader_role(caplog):
         "model_role": {"name": "grader", "required": True}
     }
     assert "argument 'model' in eval.yaml is ignored" in caplog.text
+
+
+@pytest.mark.usefixtures("hf_grader_spec")
+def test_hf_task_built_before_the_grader_role_is_bound_uses_it():
+    # a task built with no grader bound, then run where the eval binds one
+    from inspect_ai import eval
+    from inspect_ai._eval.task import hf
+
+    tasks = hf.task_create_from_hf("hf/org/repo")
+    log = eval(
+        tasks,
+        model="mockllm/model",
+        model_roles={"grader": _grader("GRADE: C")},
+        display="none",
+    )[0]
+    assert log.status == "success"
+    assert log.samples[0].scores["model_graded_qa"].value == "C"
 
 
 @pytest.mark.usefixtures("hf_grader_spec")
@@ -1115,13 +1163,16 @@ def test_hf_spec_errors_keep_hub_names_on_one_line():
 
     with pytest.raises(PrerequisiteError) as ex:
         _hf_create(
-            "hf/org/repo/a\nb\u2028c", "solver", "generate", {"x\x1b[2Jy\u2029z": 1}
+            "hf/org/repo/a\nb\u2028c",
+            "solver",
+            "generate",
+            {"x\x1b[2Jy\u2029z\ud800": 1},
         )
     message = str(ex.value)
     for separator in ["\n", "\x1b", "\u2028", "\u2029"]:
         assert separator not in message
     assert "hf/org/repo/a\\nb\\u2028c" in message
-    assert "x\\x1b[2Jy\\u2029z" in message
+    assert "x\\x1b[2Jy\\u2029z\\ud800" in message
 
 
 def test_hf_spec_errors_name_the_selected_task(monkeypatch, tmp_path):
@@ -1151,15 +1202,18 @@ def test_hf_spec_errors_name_the_selected_task(monkeypatch, tmp_path):
         return str(yaml_path)
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
-    # a revision in the task name, a 'revision' task arg, and the name winning
+    # a revision in the task name, a 'revision' task arg, the name winning,
+    # an explicit null revision (passed on as None), and none given
     for task_name, kwargs, label in [
         ("hf/org/repo/b@v1", {}, "hf/org/repo/b@v1"),
         ("hf/org/repo/b", {"revision": "v2"}, "hf/org/repo/b@v2"),
         ("hf/org/repo/b@v1", {"revision": "v2"}, "hf/org/repo/b@v1"),
+        ("hf/org/repo/b", {"revision": None}, "hf/org/repo/b"),
+        ("hf/org/repo/b", {}, "hf/org/repo/b"),
     ]:
         with pytest.raises(PrerequisiteError, match=f"^Task '{label}' solver"):
             hf.task_create_from_hf(task_name, **kwargs)
-    assert downloads == ["v1", "v2", "v1"]
+    assert downloads == ["v1", "v2", "v1", None, "main"]
 
 
 @pytest.mark.parametrize(
