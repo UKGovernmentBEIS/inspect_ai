@@ -39,5 +39,10 @@ async def write_atif_async(
     from ._atif_mapping import convert_atif
 
     log = local_path(log)
+    return await convert_atif(log, atif_dir(log, output_dir), overwrite)
+
+
+def atif_dir(log: str, output_dir: str) -> str:
+    """The directory under `output_dir` that a log's ATIF files go to, named from its stem."""
     stem = posixpath.splitext(posixpath.basename(log.replace("\\", "/")))[0]
-    return await convert_atif(log, output_path(output_dir, stem), overwrite)
+    return output_path(output_dir, stem)

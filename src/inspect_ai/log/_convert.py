@@ -22,7 +22,7 @@ from inspect_ai.log._file import (
     write_eval_log,
 )
 from inspect_ai.log._formats._common import UnsupportedLogStatus
-from inspect_ai.log._formats.atif import write_atif_async
+from inspect_ai.log._formats.atif import atif_dir, write_atif_async
 from inspect_ai.log._formats.eee import EEEOptions, write_eee_async
 from inspect_ai.log._recorders import create_recorder_for_location
 from inspect_ai.log._recorders.create import recorder_type_for_location
@@ -168,6 +168,9 @@ def _convert_to_format(
         else [path]
     )
 
+    if to == "atif":
+        _check_atif_dirs(logs, output_dir)
+
     async def convert(log: str) -> None:
         try:
             if isinstance(to, EEEOptions):
@@ -184,6 +187,23 @@ def _convert_to_format(
         for log in logs:
             run_coroutine(convert(log))
             p.update()
+
+
+def _check_atif_dirs(logs: list[str], output_dir: str) -> None:
+    """Raise when two logs would write to one ATIF directory (logs with one stem)."""
+    by_dir: dict[str, list[str]] = {}
+    for log in logs:
+        by_dir.setdefault(atif_dir(log, output_dir), []).append(log)
+    shared = {target: names for target, names in by_dir.items() if len(names) > 1}
+    if shared:
+        raise ValueError(
+            "These logs would write to one ATIF directory, since a log's ATIF "
+            "directory is named from its file name: "
+            + "; ".join(
+                f"{target}: {', '.join(names)}" for target, names in shared.items()
+            )
+            + ". Convert them separately, to different output directories."
+        )
 
 
 async def _stream_convert_file(
