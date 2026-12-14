@@ -237,27 +237,56 @@ async def test_copy_resume_payloads_refuses_non_regular_file(tmp_path: Path) -> 
         )
 
 
-@pytest.mark.parametrize("existing", ["eval_dir", "eval_dir_link"])
-async def test_copy_resume_payloads_refuses_existing_destination(
-    tmp_path: Path, existing: str
+@pytest.mark.parametrize("level", ["eval", "sample"])
+@pytest.mark.parametrize("existing", ["link", "file", "other_owner"])
+async def test_copy_resume_payloads_refuses_unsafe_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str, existing: str
 ) -> None:
-    """The destination eval dir is created by the copy, never adopted."""
+    """An existing destination eval or sample dir must be a directory of this user."""
     source_eval = tmp_path / "old.checkpoints"
     _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
     outside = tmp_path / "outside"
     outside.mkdir()
     dest_eval = tmp_path / "new.checkpoints"
-    if existing == "eval_dir":
+    if level == "sample":
         dest_eval.mkdir()
+    target = dest_eval if level == "eval" else dest_eval / "s1__1"
+    if existing == "link":
+        _symlink(target, outside)
+        match = "it is a link"
+    elif existing == "file":
+        target.write_text("")
+        match = "not a directory"
     else:
-        _symlink(dest_eval, outside)
+        if os.name != "posix":
+            pytest.skip("owners are checked on POSIX")
+        target.mkdir()
+        monkeypatch.setattr(os, "geteuid", lambda: target.stat().st_uid + 1)
+        match = "owned by another user"
 
-    with pytest.raises(UnsafePathError, match="already exists"):
+    with pytest.raises(UnsafePathError, match=match):
         await copy_resume_payloads(
             source_eval_dir=str(source_eval),
             destination_eval_dir=str(dest_eval),
         )
     assert list(outside.iterdir()) == []
+
+
+async def test_copy_resume_payloads_adopts_existing_empty_dirs(tmp_path: Path) -> None:
+    """Existing destination dirs of this user are used, and empty source dirs copied."""
+    source_eval = tmp_path / "old.checkpoints"
+    _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
+    (source_eval / "s2__1").mkdir()
+    dest_eval = tmp_path / "new.checkpoints"
+    (dest_eval / "s1__1").mkdir(parents=True)
+
+    await copy_resume_payloads(
+        source_eval_dir=str(source_eval), destination_eval_dir=str(dest_eval)
+    )
+
+    assert (dest_eval / "s1__1" / "ckpt-00001.json").is_file()
+    assert (dest_eval / "s2__1").is_dir()
+    assert list((dest_eval / "s2__1").iterdir()) == []
 
 
 async def test_copy_payload_files_refuses_existing_entry_in_destination(

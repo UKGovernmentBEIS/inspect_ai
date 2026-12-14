@@ -29,6 +29,9 @@ _DIR_FD = os.name == "posix"
 
 _BINARY = getattr(os, "O_BINARY", 0)
 
+_WINDOWS_NAMES = os.name == "nt"
+"""Refuse names Windows would not keep inside their directory (see ``leaves_dir_on_windows``)."""
+
 TEMP_PREFIX = ".inspect-"
 TEMP_SUFFIX = ".tmp"
 
@@ -105,11 +108,12 @@ def write_via_temp(dir_fd: int, name: str, data: bytes, mode: int = 0o666) -> No
         raise
 
 
-def ensure_dir(path: str | Path, *, private: bool = False) -> None:
+def ensure_dir(path: str | Path, *, private: bool = False, owned: bool = False) -> None:
     """Create the directory ``path`` if absent, and refuse a link there.
 
     Missing parents are created as usual. An existing entry at ``path`` must
-    be a directory, not a link. With ``private``, ``path`` is created with
+    be a directory, not a link. With ``owned``, on POSIX it must also be
+    owned by the current user. With ``private``, ``path`` is created with
     mode ``0700`` and, on POSIX, must be owned by the current user and give
     no access to group or others. Anything else raises
     :class:`UnsafePathError`; nothing is repaired.
@@ -123,16 +127,13 @@ def ensure_dir(path: str | Path, *, private: bool = False) -> None:
             os.mkdir(path)
     with Directory(path) as directory:
         st = directory.stat
-    if private and os.name == "posix":
-        if st.st_uid != os.geteuid():
-            raise UnsafePathError(
-                f"Refusing to use {path}: it is owned by another user."
-            )
-        if stat.S_IMODE(st.st_mode) & 0o077:
-            raise UnsafePathError(
-                f"Refusing to use {path}: its mode is "
-                f"{stat.S_IMODE(st.st_mode):04o}, expected 0700."
-            )
+    if (private or owned) and os.name == "posix" and st.st_uid != os.geteuid():
+        raise UnsafePathError(f"Refusing to use {path}: it is owned by another user.")
+    if private and os.name == "posix" and stat.S_IMODE(st.st_mode) & 0o077:
+        raise UnsafePathError(
+            f"Refusing to use {path}: its mode is "
+            f"{stat.S_IMODE(st.st_mode):04o}, expected 0700."
+        )
 
 
 class Directory:
@@ -218,7 +219,8 @@ class Directory:
         try:
             fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._fd)
         except OSError as ex:
-            if ex.errno == errno.ELOOP:
+            # a link, or a special file that cannot be opened (a socket)
+            if ex.errno == errno.ELOOP or not _is_regular(self._fd, name):
                 raise _refused(path, "regular file") from ex
             raise
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -335,6 +337,15 @@ class Directory:
             raise UnsafePathError(f"{self.path} was removed or replaced.")
 
 
+def _is_regular(dir_fd: int, name: str) -> bool:
+    """Whether ``name`` in ``dir_fd`` is a regular file; true when it cannot be checked."""
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return True
+    return stat.S_ISREG(st.st_mode)
+
+
 def _refused(path: Path, expected: str) -> UnsafePathError:
     try:
         link = is_link(os.lstat(path))
@@ -344,8 +355,23 @@ def _refused(path: Path, expected: str) -> UnsafePathError:
     return UnsafePathError(f"Refusing to use {path}: it is {what}.")
 
 
+def leaves_dir_on_windows(name: str) -> bool:
+    """Whether, on Windows, joining ``name`` to a directory can leave it.
+
+    A ``:`` makes a drive-qualified name (``C:x``), which a join resolves
+    against that drive instead of the directory, or names an alternate data
+    stream of another file. A backslash is a separator. Always false elsewhere.
+    """
+    return _WINDOWS_NAMES and (":" in name or "\\" in name)
+
+
 def _check_name(name: str) -> None:
-    if name in ("", ".", "..") or "/" in name or os.sep in name:
+    if (
+        name in ("", ".", "..")
+        or "/" in name
+        or os.sep in name
+        or leaves_dir_on_windows(name)
+    ):
         raise ValueError(f"Invalid file name: {name!r}")
 
 

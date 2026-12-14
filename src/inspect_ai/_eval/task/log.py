@@ -361,6 +361,9 @@ class TaskLogger:
         self._location: str | None = None
         # the prior log's `eval.created`, which this attempt's must follow
         self._prior_created = prior_created
+        # the earliest second generated sample ids may take their token from
+        # (see `id_token_created`); set by `_bump_created_past_prior`
+        self._id_token_floor: int | None = None
         self._tamper_evident_store = (
             store_from_url(tamper_evident_store)
             if tamper_evident_store is not None
@@ -493,8 +496,9 @@ class TaskLogger:
             # holds the seeded prior set plus this attempt's flushed
             # completions, and the dispatcher makes it the retry's source
             await self.discard(keep_destination=True)
-        # the retry reads this attempt's log, or an older one when it wrote none
-        self._prior_created = self.eval.created
+        # the retry reads this attempt's log, or an older one when it wrote
+        # none; its ids must follow this attempt's token
+        self._prior_created = self.id_token_created
         self.eval = self.eval.model_copy(update=dict(eval_id=uuid(), created=iso_now()))
         self._samples_completed = 0
         self.tamper_evident = None
@@ -520,27 +524,42 @@ class TaskLogger:
     def _bump_created_past_prior(self) -> None:
         """Make `eval.created` at least a second later than the prior log's.
 
-        Generated sample ids take their token from `created`, to the second
-        (see `dynamic_id_token`), so a retry's ids then never repeat one in
-        its prior log. Unlike the existing-log walk below, this holds in any
-        log directory and without a log file. A prior `created` later than
-        now (read from the prior log) counts as now, so the new log name is
-        never moved into the future.
+        Generated sample ids take their token from a time later than the
+        prior log's `created` (see `id_token_created`), so a retry's ids
+        never repeat one in its prior log. A prior `created` later than now
+        (read from the prior log) counts as now for the log name, so the
+        name is never moved into the future; the id token still goes past
+        it.
         """
         if self._prior_created is None:
+            self._id_token_floor = None
             return
-        prior = int(
-            min(
-                datetime_from_iso_format_safe(self._prior_created).timestamp(),
-                datetime.now(timezone.utc).timestamp(),
-            )
-        )
+        prior_ts = datetime_from_iso_format_safe(self._prior_created).timestamp()
+        self._id_token_floor = int(prior_ts) + 1
+        prior = int(min(prior_ts, datetime.now(timezone.utc).timestamp()))
         created = int(datetime_from_iso_format_safe(self.eval.created).timestamp())
         if created <= prior:
             bumped = datetime.fromtimestamp(prior + 1, timezone.utc)
             self.eval = self.eval.model_copy(
                 update=dict(created=bumped.isoformat(timespec="seconds"))
             )
+
+    @property
+    def id_token_created(self) -> str:
+        """The time this attempt's generated sample ids take their token from.
+
+        `eval.created`, or a second past the prior log's `created` when that
+        is later (a prior log dated in the future, whose time the log name
+        does not follow). See `dynamic_id_token`.
+        """
+        created = self.eval.created
+        if self._id_token_floor is not None and self._id_token_floor > int(
+            datetime_from_iso_format_safe(created).timestamp()
+        ):
+            return datetime.fromtimestamp(self._id_token_floor, timezone.utc).isoformat(
+                timespec="seconds"
+            )
+        return created
 
     def _bump_created_past_existing_logs(
         self, checkpoints_dir: Callable[[str], str | None] | None

@@ -18,6 +18,7 @@ from uuid import uuid4
 import pytest
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.nofollow import UnsafePathError
 from inspect_ai.util._checkpoint._host_egress import (
     MANIFEST_FILENAME,
     host_egress,
@@ -541,3 +542,87 @@ async def test_delete_eval_checkpoints_dir_on_s3(mock_s3: None) -> None:
         f"{eval_dir}/s1__1/ckpt-00001.json",
         f"{eval_dir}/s2__1/ckpt-00001.json",
     ]
+
+
+async def test_copy_payload_files_s3_to_local_keeps_empty_and_multipart_files(
+    tmp_path: Path, mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A download keeps zero-byte objects and uses the managed parallel transfer."""
+    from boto3.s3.transfer import TransferConfig
+
+    from inspect_ai._util import asyncfiles
+
+    monkeypatch.setattr(
+        asyncfiles,
+        "_s3_transfer_config",
+        lambda: TransferConfig(
+            multipart_threshold=4, multipart_chunksize=4, max_concurrency=2
+        ),
+    )
+    downloads: list[str] = []
+    get_file = AsyncFilesystem.get_file
+
+    async def spy(self: AsyncFilesystem, remote: str, local: str) -> None:
+        downloads.append(remote)
+        await get_file(self, remote, local)
+
+    monkeypatch.setattr(AsyncFilesystem, "get_file", spy)
+    src = f"{S3_BUCKET}/old-eval.checkpoints/s__0"
+    new = tmp_path / "staging"
+    new.mkdir()
+
+    async with AsyncFilesystem() as fs:
+        await _put(fs, f"{src}/restic/host/locks/empty", b"")
+        await _put(fs, f"{src}/restic/host/data/ab/pack", b"0123456789abc")
+        await _put(fs, f"{src}/ckpt-00001.json", _checkpoint_bytes(1))
+        await copy_payload_files(src, str(new))
+
+    assert (new / "restic" / "host" / "locks" / "empty").read_bytes() == b""
+    assert (new / "restic" / "host" / "data" / "ab" / "pack").read_bytes() == (
+        b"0123456789abc"
+    )
+    assert (new / "ckpt-00001.json").read_bytes() == _checkpoint_bytes(1)
+    assert sorted(downloads) == sorted(
+        f"{src}/{rel}"
+        for rel in (
+            "restic/host/locks/empty",
+            "restic/host/data/ab/pack",
+            "ckpt-00001.json",
+        )
+    )
+
+
+async def test_copy_resume_payloads_local_to_s3(tmp_path: Path, mock_s3: None) -> None:
+    """A local source eval dir is copied to an S3 destination, links refused."""
+    source_eval = tmp_path / "old.checkpoints"
+    (source_eval / "s__0" / "restic" / "host").mkdir(parents=True)
+    (source_eval / "s__0" / "restic" / "host" / "config").write_bytes(b"cfg")
+    (source_eval / "s__0" / "restic" / "host" / "empty").write_bytes(b"")
+    (source_eval / "s__0" / "ckpt-00001.json").write_bytes(_checkpoint_bytes(1))
+    (source_eval / "s__0" / "context").mkdir()
+    (source_eval / "s__0" / "context" / "events.json").write_bytes(b"[]")
+    dest_eval = f"{S3_BUCKET}/new-{uuid4().hex}.checkpoints"
+
+    async with AsyncFilesystem() as fs:
+        await copy_resume_payloads(
+            source_eval_dir=str(source_eval), destination_eval_dir=dest_eval
+        )
+        assert await fs.read_file(f"{dest_eval}/s__0/restic/host/config") == b"cfg"
+        assert await fs.read_file(f"{dest_eval}/s__0/restic/host/empty") == b""
+        assert await fs.read_file(
+            f"{dest_eval}/s__0/ckpt-00001.json"
+        ) == _checkpoint_bytes(1)
+        copied = [uri async for uri in fs.iter_files(dest_eval, recursive=True)]
+        assert not any("/context/" in uri for uri in copied)
+
+        outside = tmp_path / "outside"
+        outside.write_bytes(b"outside")
+        try:
+            (source_eval / "s__0" / "restic" / "host" / "linked").symlink_to(outside)
+        except OSError as ex:
+            pytest.skip(f"cannot create symbolic links here: {ex}")
+        with pytest.raises(UnsafePathError, match="link"):
+            await copy_resume_payloads(
+                source_eval_dir=str(source_eval),
+                destination_eval_dir=f"{S3_BUCKET}/again.checkpoints",
+            )

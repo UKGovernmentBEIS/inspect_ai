@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 
 from inspect_ai._util.file import safe_filename
+from inspect_ai._util.nofollow import leaves_dir_on_windows
 
 _MAX_PASSTHROUGH_BYTES = 200
 """Longest id (UTF-8 bytes) that passes through unchanged.
@@ -47,7 +48,8 @@ def contained_component(name: str) -> str:
     Accepts a non-empty string that is not ``.`` or ``..`` and contains
     no path separator (forward slash, or backslash, which a Windows host
     would honor as one and which ``basename`` folds to a slash, so a
-    name holding one would be mis-derived) and no NUL. Returns ``name``
+    name holding one would be mis-derived) and no NUL. On Windows it also
+    has no ``:``, which would make it drive-qualified. Returns ``name``
     unchanged.
 
     Raises:
@@ -61,6 +63,8 @@ def contained_component(name: str) -> str:
         raise ValueError(f"path component {name!r} contains a separator")
     if "\x00" in name:
         raise ValueError(f"path component {name!r} contains NUL")
+    if leaves_dir_on_windows(name):
+        raise ValueError(f"path component {name!r} contains ':' (Windows)")
     return name
 
 

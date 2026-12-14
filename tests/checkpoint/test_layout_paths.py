@@ -7,6 +7,7 @@ import re
 
 import pytest
 
+from inspect_ai._util import nofollow
 from inspect_ai.util._checkpoint._layout._paths import (
     contained_component,
     contained_relative,
@@ -73,6 +74,21 @@ def test_contained_component_accepts_single_segment(name: str) -> None:
 def test_contained_component_rejects_non_segments(name: str) -> None:
     with pytest.raises(ValueError):
         contained_component(name)
+
+
+@pytest.mark.parametrize("name", ["C:x", "C:", "x:stream"])
+def test_contained_component_rejects_colon_on_windows(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """A drive-qualified name would leave its parent when joined on Windows."""
+    monkeypatch.setattr(nofollow, "_WINDOWS_NAMES", True)
+    with pytest.raises(ValueError, match="Windows"):
+        contained_component(name)
+    with pytest.raises(ValueError, match="Windows"):
+        contained_relative(f"restic/{name}")
+    assert ":" not in sample_dir_segment(name)
+    monkeypatch.setattr(nofollow, "_WINDOWS_NAMES", False)
+    assert contained_component(name) == name
 
 
 # --- sample_dir_segment -----------------------------------------------------

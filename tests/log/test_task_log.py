@@ -1252,7 +1252,7 @@ async def test_task_logger_init_skips_name_with_existing_checkpoints_dir(
 
 
 def test_task_logger_clamps_prior_created_to_now() -> None:
-    """A prior log's `created` in the future does not move the new log name there."""
+    """A prior log's `created` in the future moves the id token, not the log name."""
     from datetime import datetime, timedelta, timezone
 
     logger = _seed_logger(EvalRecorder("unused"))
@@ -1260,12 +1260,15 @@ def test_task_logger_clamps_prior_created_to_now() -> None:
     logger.eval = logger.eval.model_copy(
         update={"created": now.isoformat(timespec="seconds")}
     )
-    logger._prior_created = (now + timedelta(days=365)).isoformat()
+    prior = now + timedelta(days=365)
+    logger._prior_created = prior.isoformat()
 
     logger._bump_created_past_prior()
 
     created = datetime.fromisoformat(logger.eval.created)
     assert now < created <= now + timedelta(seconds=2)
+    # generated sample ids still take a token later than the prior log's
+    assert datetime.fromisoformat(logger.id_token_created) > prior
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX shared buffer lifecycle")

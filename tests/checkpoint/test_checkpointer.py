@@ -586,14 +586,12 @@ def _checkpoint_resume_events_with_failed_fires(
     return _wrap_prior_run(events, parent_span_id="current")
 
 
-def test_synthesize_trailing_checkpoint_event(tmp_path: Path) -> None:
-    """Hydrate reconstructs the trailing CheckpointEvent from a checkpoint file."""
+def test_synthesize_trailing_checkpoint_event() -> None:
+    """Hydrate reconstructs the trailing CheckpointEvent from a parsed checkpoint."""
     from inspect_ai.util._checkpoint.hydrate import (
         _synthesize_trailing_checkpoint_event,
     )
 
-    sample_dir = tmp_path / "1__0"
-    sample_dir.mkdir()
     checkpoint = Checkpoint(
         checkpoint_id=7,
         trigger="turn",
@@ -604,9 +602,7 @@ def test_synthesize_trailing_checkpoint_event(tmp_path: Path) -> None:
         host=SnapshotDetails(snapshot_id="abc", size_bytes=456, duration_ms=100),
         sandboxes={},
     )
-    (sample_dir / "ckpt-00007.json").write_text(checkpoint.model_dump_json())
-
-    event = _synthesize_trailing_checkpoint_event(str(sample_dir), 7)
+    event = _synthesize_trailing_checkpoint_event(checkpoint)
 
     assert isinstance(event, CheckpointEvent)
     assert event.checkpoint_id == 7
@@ -2153,6 +2149,8 @@ async def test_setup_aenter_defers_io_setup(tmp_path: Path) -> None:
     )
     fake_sample_state = MagicMock(restic_password="pwd")
     sample_ckpt_path = str(tmp_path / "ckpts" / "s__0")
+    # the dir the mocked ensure_sample_checkpoints_dir would have created
+    Path(sample_ckpt_path).mkdir(parents=True)
 
     # Live-sandbox set drives hydration; "web" has an explicit config entry.
     from inspect_ai.util._sandbox.context import sandbox_environments_context_var
@@ -3023,7 +3021,7 @@ async def test_resume_delivers_restored_events_with_attachments_resolved(
     monkeypatch.setattr(session, "publish", published.append)
     _AcpEventRouter(session).attach()
 
-    host = _load_host_state(str(context_dir), str(sample_root), 1, None)
+    host = _load_host_state(str(context_dir), _make_checkpoint(1), None)
     with patch(
         "inspect_ai.util._checkpoint.hydrate.sample_state",
         return_value=SimpleNamespace(store=Store()),
@@ -3172,7 +3170,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
     token = _transcript.set(None)
     try:
         init_transcript(resumed)
-        host = _load_host_state(str(context_dir), str(sample_root), 1, None)
+        host = _load_host_state(str(context_dir), _make_checkpoint(1), None)
         with patch(
             "inspect_ai.util._checkpoint.hydrate.sample_state",
             return_value=SimpleNamespace(store=Store()),

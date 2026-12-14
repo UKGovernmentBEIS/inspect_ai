@@ -437,9 +437,9 @@ def dynamic_sample_id(token: str, counter: int) -> str:
 def dynamic_id_token(created: str) -> str:
     """The attempt's token for generated sample ids: its ``eval.created`` second in base 36.
 
-    ``created`` is the timestamp the log file name is built from, to the
-    second. A retry attempt's ``created`` is always later than its prior
-    log's (see ``TaskLogger``), and every generated id in the prior log or
+    ``created`` is ``TaskLogger.id_token_created``: the timestamp the log
+    file name is built from, to the second, unless a prior log is dated in
+    the future. It is always later than its prior log's ``created``, and every generated id in the prior log or
     its checkpoints, including those carried from earlier attempts, has a
     token at or below the prior's ``created``. A generated id therefore
     never repeats in a later attempt, so retry reuse and checkpoint resume
@@ -1356,7 +1356,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
         if task_retry_abandoned(logger.eval.task_id):
             raise TaskRetryAbandonedError()
 
-    dynamic_token = dynamic_id_token(logger.eval.created)
+    dynamic_token = dynamic_id_token(logger.id_token_created)
 
     # before `log_start` (see `_resume_copy`), and before the dataset is
     # paged to disk so a failed copy has no temp file to leak

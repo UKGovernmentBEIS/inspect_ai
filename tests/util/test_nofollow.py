@@ -314,6 +314,51 @@ def test_ensure_dir_refuses_link(
     assert not (tmp_path / "missing").exists()
 
 
+def test_drive_qualified_names_refused_on_windows(
+    handles: str, monkeypatch: pytest.MonkeyPatch, work: Path
+) -> None:
+    monkeypatch.setattr(nofollow, "_WINDOWS_NAMES", True)
+    with Directory(work) as directory:
+        for name in ("C:x", "a\\b"):
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.mkdir(name)
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.create_file(name)
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.open_file(f"sub/{name}")
+    assert os.listdir(work) == []
+
+
+@posix_only
+def test_ensure_dir_owned_refuses_other_owner(
+    handles: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "owned"
+    path.mkdir()
+    ensure_dir(path, owned=True)
+    monkeypatch.setattr(os, "geteuid", lambda: path.stat().st_uid + 1)
+    with pytest.raises(UnsafePathError, match="owned by another user"):
+        ensure_dir(path, owned=True)
+    ensure_dir(path)
+
+
+@posix_only
+def test_open_file_refuses_socket(work: Path) -> None:
+    import socket
+
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.bind(str(work / "sock"))
+    except OSError as ex:
+        pytest.skip(f"cannot bind a socket here: {ex}")
+    try:
+        with Directory(work) as directory:
+            with pytest.raises(UnsafePathError, match="not a regular file"):
+                directory.open_file("sock")
+    finally:
+        sock.close()
+
+
 def test_is_link_detects_reparse_points() -> None:
     """Junctions pass ``islink()``; the reparse-point attribute identifies them."""
 

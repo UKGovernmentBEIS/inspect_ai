@@ -61,7 +61,6 @@ from inspect_ai._util.nofollow import Directory, UnsafePathError, ensure_dir, is
 from inspect_ai._util.trace import trace_action
 
 from ._async_fs import async_mkdir, is_local_path
-from ._layout._owned_dirs import create_eval_dir, create_sample_dir
 from ._layout._paths import contained_component, contained_relative
 
 logger = getLogger(__name__)
@@ -101,9 +100,9 @@ async def copy_resume_payloads(
     as ``%2e%2e`` joined onto a URI would reach the OS as ``..``. The
     string containment validated must be the string the OS receives.
 
-    A local destination eval dir and each sample dir in it are created
-    exclusively: an existing entry at either name (a link, or a directory
-    this copy did not create) raises ``UnsafePathError``.
+    A local destination eval dir and each sample dir in it are created if
+    absent. An existing one is used only if it is a directory owned by the
+    current user, not a link; anything else raises ``UnsafePathError``.
     """
     source_eval_dir = local_path(source_eval_dir)
     destination_eval_dir = local_path(destination_eval_dir)
@@ -114,7 +113,7 @@ async def copy_resume_payloads(
         "Checkpoint Resume Copy",
         f"eval {source_eval_dir} -> {destination_eval_dir}",
     ):
-        await create_eval_dir(destination_eval_dir, exclusive=True)
+        await _ensure_owned_dir(destination_eval_dir)
         sample_dirs = await _dir_names(source_eval_dir)
         if sample_dirs:
             logger.info(
@@ -143,10 +142,15 @@ async def _copy_sample_dir(
     limiter: anyio.CapacityLimiter,
 ) -> None:
     async with limiter:
-        await create_sample_dir(destination_eval_dir, name, exclusive=True)
+        await _ensure_owned_dir(f"{destination_eval_dir}/{name}")
         await copy_payload_files(
             f"{source_eval_dir}/{name}", f"{destination_eval_dir}/{name}"
         )
+
+
+async def _ensure_owned_dir(path: str) -> None:
+    if is_local_path(path):
+        await anyio.to_thread.run_sync(partial(ensure_dir, path, owned=True))
 
 
 async def _dir_names(base: str) -> list[str]:
@@ -358,11 +362,8 @@ async def _copy_payload_data(
     source_local = is_local_path(source_dir)
     destination_local = is_local_path(destination_dir)
     with trace_action(logger, "Checkpoint Resume Copy", "fs-copy payload"):
-        root: os.stat_result | None = None
         if destination_local:
-            root = await anyio.to_thread.run_sync(
-                _create_local_dirs, destination_dir, rels
-            )
+            await anyio.to_thread.run_sync(_create_local_dirs, destination_dir, rels)
         else:
             for parent in {dirname(f"{destination_dir}/{rel}") for rel in rels}:
                 await async_mkdir(parent)
@@ -371,7 +372,12 @@ async def _copy_payload_data(
         async def copy_one(rel: str) -> None:
             async with limiter:
                 await _copy_file(
-                    async_fs, source_dir, destination_dir, rel, source_local, root
+                    async_fs,
+                    source_dir,
+                    destination_dir,
+                    rel,
+                    source_local,
+                    destination_local,
                 )
 
         await tg_collect([partial(copy_one, rel) for rel in rels])
@@ -383,26 +389,29 @@ async def _copy_file(
     destination_dir: str,
     rel: str,
     source_local: bool,
-    root: os.stat_result | None,
+    destination_local: bool,
 ) -> None:
     """Copy ``rel``; a local side is opened without following links.
 
-    ``root`` is the local destination dir's status when the copy created
-    its subdirectories, or ``None`` for a remote destination.
+    A local-to-local copy creates the destination file exclusively. A
+    remote-to-local copy downloads to a temporary file beside the
+    destination and renames it into place, so a link at the name is
+    replaced, not followed.
     """
-    if root is None:
-        if not source_local:
-            await async_fs.copy_file(f"{source_dir}/{rel}", f"{destination_dir}/{rel}")
-            return
-        with await anyio.to_thread.run_sync(_open_source, source_dir, rel) as src:
-            await async_fs.write_file_streaming(f"{destination_dir}/{rel}", src)
-        return
-    dst = await anyio.to_thread.run_sync(_create_file, destination_dir, root, rel)
-    with dst:
+    source = f"{source_dir}/{rel}"
+    destination = f"{destination_dir}/{rel}"
+    if destination_local:
         if source_local:
-            await anyio.to_thread.run_sync(_copy_local, source_dir, rel, dst)
+            await anyio.to_thread.run_sync(
+                _copy_local, source_dir, destination_dir, rel
+            )
         else:
-            await async_fs.read_file_into(f"{source_dir}/{rel}", dst)
+            await async_fs.get_file(source, destination)
+    elif source_local:
+        with await anyio.to_thread.run_sync(_open_source, source_dir, rel) as src:
+            await async_fs.write_file_streaming(destination, src)
+    else:
+        await async_fs.copy_file(source, destination)
 
 
 def _open_source(source_dir: str, rel: str) -> BinaryIO:
@@ -410,13 +419,16 @@ def _open_source(source_dir: str, rel: str) -> BinaryIO:
         return directory.open_file(rel)
 
 
-def _copy_local(source_dir: str, rel: str, dst: BinaryIO) -> None:
-    with _open_source(source_dir, rel) as src:
+def _copy_local(source_dir: str, destination_dir: str, rel: str) -> None:
+    with (
+        _open_source(source_dir, rel) as src,
+        _create_file(destination_dir, rel) as dst,
+    ):
         shutil.copyfileobj(src, dst)
 
 
-def _create_local_dirs(root: str, rels: list[str]) -> os.stat_result:
-    """Create the directories ``rels`` need under ``root``; return ``root``'s status.
+def _create_local_dirs(root: str, rels: list[str]) -> None:
+    """Create the directories ``rels`` need under ``root``.
 
     ``root`` is created if absent and must not be a link. Every directory
     under it is created exclusively through a handle to its parent, so an
@@ -445,14 +457,11 @@ def _create_local_dirs(root: str, rels: list[str]) -> os.stat_result:
                     f"resume copy: refusing to copy into {root}/{rel_dir}: it "
                     "already exists."
                 ) from None
-        return top.stat
 
 
-def _create_file(root: str, root_stat: os.stat_result, rel: str) -> BinaryIO:
+def _create_file(root: str, rel: str) -> BinaryIO:
     """Create ``rel`` under ``root`` exclusively, without following links."""
     with Directory(root) as top:
-        if not os.path.samestat(top.stat, root_stat):
-            raise UnsafePathError(f"{root} was replaced during the resume copy.")
         parent, _, name = rel.rpartition("/")
         if not parent:
             return top.create_file(name)

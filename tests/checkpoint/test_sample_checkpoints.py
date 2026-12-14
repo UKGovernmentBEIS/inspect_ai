@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -28,6 +29,10 @@ from inspect_ai.util._checkpoint._layout.schemas import (
     Checkpoint,
     ResticConfig,
     SnapshotDetails,
+)
+from inspect_ai.util._checkpoint._snapshot.pin import (
+    read_strategy_pin,
+    write_strategy_pin,
 )
 from inspect_ai.util._checkpoint._triggers import CheckpointTriggerKind
 
@@ -323,10 +328,10 @@ async def test_scan_committed_checkpoints_propagates_read_errors(
     )
     real_read = module.read_bytes
 
-    async def flaky_read(path: str) -> bytes:
-        if path.endswith("ckpt-00003.json"):
+    async def flaky_read(sample_dir: str, rel: str) -> bytes:
+        if rel == "ckpt-00003.json":
             raise error_type("checkpoint read failed")
-        return await real_read(path)
+        return await real_read(sample_dir, rel)
 
     # Resolve the submodule explicitly: the `_layout` package re-exports a
     # *function* named `sample_checkpoints_dir`, so a dotted `patch` target
@@ -566,30 +571,46 @@ def _tree(root: Path) -> dict[str, bytes | None]:
     }
 
 
-@pytest.mark.parametrize(
-    "existing", ["eval_dir", "eval_dir_link", "sample_dir", "sample_dir_link"]
-)
-async def test_ensure_refuses_existing_dir_not_created_by_eval(
-    tmp_path: Path, existing: str
+@pytest.mark.parametrize("level", ["eval", "sample"])
+@pytest.mark.parametrize("existing", ["link", "file", "other_owner"])
+async def test_ensure_refuses_unsafe_existing_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str, existing: str
 ) -> None:
-    """An existing eval or sample dir is used only if this process created it."""
+    """An existing eval or sample dir must be a directory of this user, not a link."""
     outside = tmp_path / "outside"
     outside.mkdir()
     eval_dir = tmp_path / "a.checkpoints"
-    if existing == "eval_dir":
+    if level == "sample":
         eval_dir.mkdir()
-    elif existing == "eval_dir_link":
-        _symlink(eval_dir, outside)
+    target = eval_dir if level == "eval" else eval_dir / "s__0"
+    if existing == "link":
+        _symlink(target, outside)
+        match = "it is a link"
+    elif existing == "file":
+        target.write_text("")
+        match = "not a directory"
     else:
-        await ensure_sample_checkpoints_dir(str(eval_dir), "other", 0)
-        if existing == "sample_dir":
-            (eval_dir / "s__0").mkdir()
-        else:
-            _symlink(eval_dir / "s__0", outside)
+        if os.name != "posix":
+            pytest.skip("owners are checked on POSIX")
+        target.mkdir()
+        monkeypatch.setattr(os, "geteuid", lambda: target.stat().st_uid + 1)
+        match = "owned by another user"
 
-    with pytest.raises(UnsafePathError, match="Refusing to use"):
+    with pytest.raises(UnsafePathError, match=match):
         await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0)
     assert list(outside.iterdir()) == []
+
+
+async def test_ensure_adopts_existing_dirs(tmp_path: Path) -> None:
+    """Existing eval and sample dirs of this user are used as they are."""
+    eval_dir = tmp_path / "a.checkpoints"
+    (eval_dir / "s__0").mkdir(parents=True)
+    (eval_dir / "s__0" / "keep").write_text("keep")
+
+    sample_dir = await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0)
+
+    assert Path(sample_dir) == eval_dir / "s__0"
+    assert (eval_dir / "s__0" / "keep").read_text() == "keep"
 
 
 async def test_ensure_after_delete_recreates_sample_dir(tmp_path: Path) -> None:
@@ -676,7 +697,103 @@ async def test_delete_sample_checkpoints_dir_refuses_link(tmp_path: Path) -> Non
     assert (outside / "ckpt-00001.json").exists()
 
 
-@pytest.mark.parametrize("sample_id", ["%2e%2e%2fvictim", "a#b?c", "50%", "%41"])
+async def test_delete_sample_checkpoints_dir_refuses_linked_eval_dir(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    (outside / "s__0").mkdir(parents=True)
+    (outside / "s__0" / "ckpt-00001.json").write_text("{}")
+    eval_dir = tmp_path / "a.checkpoints"
+    _symlink(eval_dir, outside)
+
+    with pytest.raises(UnsafePathError, match="Refusing to delete"):
+        await delete_sample_checkpoints_dir(
+            str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
+        )
+    with pytest.raises(UnsafePathError, match="Refusing to delete"):
+        await delete_eval_checkpoints_dir(str(eval_dir))
+    assert (outside / "s__0" / "ckpt-00001.json").exists()
+
+
+async def test_delete_removes_inner_links_not_their_targets(tmp_path: Path) -> None:
+    eval_dir = tmp_path / "a.checkpoints"
+    sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "ckpt-00001.json").write_text("{}")
+    _symlink(sample_dir / "ckpt-00001.json", outside / "ckpt-00001.json")
+    _symlink(sample_dir / "restic", outside)
+
+    await delete_sample_checkpoints_dir(
+        str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
+    )
+
+    assert not sample_dir.exists()
+    assert (outside / "ckpt-00001.json").read_text() == "{}"
+
+
+@pytest.mark.parametrize("linked", ["eval", "sample", "restic"])
+async def test_metadata_refuses_linked_ancestor(tmp_path: Path, linked: str) -> None:
+    """Checkpoint, config and pin files are reached without following a link above them."""
+    outside = tmp_path / "outside"
+    (outside / "s__0" / "restic").mkdir(parents=True)
+    (outside / "s__0" / "ckpt-00001.json").write_text(
+        _checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ).model_dump_json()
+    )
+    (outside / "s__0" / "restic" / "restic-config.json").write_text(
+        '{"restic_password": "pw"}'
+    )
+    (outside / "s__0" / "restic" / "snapshot-strategies.json").write_text(
+        '{"strategies": {}}'
+    )
+    before = _tree(outside)
+    eval_dir = tmp_path / "a.checkpoints"
+    if linked == "eval":
+        _symlink(eval_dir, outside)
+    else:
+        eval_dir.mkdir()
+        if linked == "sample":
+            _symlink(eval_dir / "s__0", outside / "s__0")
+        else:
+            (eval_dir / "s__0").mkdir()
+            _symlink(eval_dir / "s__0" / "restic", outside / "s__0" / "restic")
+    sample_dir = sample_checkpoints_dir(str(eval_dir), "s", 0)
+
+    with pytest.raises(UnsafePathError, match="link"):
+        await ensure_restic_config(sample_dir)
+    with pytest.raises(UnsafePathError, match="link"):
+        await read_strategy_pin(sample_dir)
+    with pytest.raises(UnsafePathError, match="link"):
+        await write_strategy_pin(sample_dir, {"default": "restic-incremental"})
+    if linked != "restic":
+        with pytest.raises(UnsafePathError, match="link"):
+            await scan_committed_checkpoints(sample_dir)
+        with pytest.raises(UnsafePathError, match="link"):
+            await write_checkpoint_file(
+                sample_checkpoints_dir=sample_dir,
+                checkpoint=_checkpoint(
+                    checkpoint_id=2, trigger="turn", turn=2, host=_info("snap-2")
+                ),
+            )
+    assert _tree(outside) == before
+
+
+@pytest.mark.parametrize(
+    "sample_id",
+    [
+        "%2e%2e%2fvictim",
+        pytest.param(
+            "a#b?c",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="Windows file names cannot hold '?'"
+            ),
+        ),
+        "50%",
+        "%41",
+    ],
+)
 async def test_file_uri_eval_dir_keeps_sample_id_literal(
     tmp_path: Path, sample_id: str
 ) -> None:
@@ -694,8 +811,8 @@ async def test_file_uri_eval_dir_keeps_sample_id_literal(
     literal = eval_path / f"{sample_id}__1"
 
     sample_dir = await ensure_sample_checkpoints_dir(eval_uri, sample_id, 1)
-    assert sample_dir == str(literal)
-    assert sample_checkpoints_dir(eval_uri, sample_id, 1) == str(literal)
+    assert Path(sample_dir) == literal
+    assert Path(sample_checkpoints_dir(eval_uri, sample_id, 1)) == literal
     await write_checkpoint_file(
         sample_checkpoints_dir=sample_dir,
         checkpoint=_checkpoint(
@@ -718,3 +835,23 @@ async def test_file_uri_eval_dir_keeps_sample_id_literal(
     assert {k: v for k, v in before.items() if not k.startswith("log dir/a.")} == {
         k: v for k, v in after.items() if not k.startswith("log dir/a.")
     }
+
+
+@pytest.mark.parametrize("linked", ["restic", "restic/host"])
+def test_resume_refuses_linked_host_repo(tmp_path: Path, linked: str) -> None:
+    """A same-log resume checks the host restic repo before restic uses it."""
+    from inspect_ai.util._checkpoint.hydrate import _check_host_repo_dir
+
+    outside = tmp_path / "outside"
+    (outside / "host").mkdir(parents=True)
+    sample_dir = tmp_path / "a.checkpoints" / "s__0"
+    sample_dir.mkdir(parents=True)
+    _check_host_repo_dir(str(sample_dir))  # no repo yet: left to restic
+    if linked == "restic":
+        _symlink(sample_dir / "restic", outside)
+    else:
+        (sample_dir / "restic").mkdir()
+        _symlink(sample_dir / "restic" / "host", outside / "host")
+
+    with pytest.raises(UnsafePathError, match="link"):
+        _check_host_repo_dir(str(sample_dir))

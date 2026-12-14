@@ -35,17 +35,13 @@ class SnapshotStrategiesPin(BaseModel):
     """Sandbox name → strategy name, fixed at fresh-sample hydration."""
 
 
-def strategy_pin_path(sample_root: str) -> str:
-    return f"{sample_root}/{STRATEGY_PIN_SUBPATH}"
-
-
 async def read_strategy_pin(sample_root: str) -> dict[str, str] | None:
     """Read the pin, or ``None`` when the file is absent (pre-pin dir).
 
     A local pin is read without following links (see ``read_bytes``).
     """
     try:
-        raw = await read_bytes(strategy_pin_path(sample_root))
+        raw = await read_bytes(sample_root, STRATEGY_PIN_SUBPATH)
     except FileNotFoundError:
         return None
     return SnapshotStrategiesPin.model_validate_json(raw).strategies
@@ -53,7 +49,8 @@ async def read_strategy_pin(sample_root: str) -> dict[str, str] | None:
 
 async def write_strategy_pin(sample_root: str, strategies: dict[str, str]) -> None:
     await write_bytes(
-        strategy_pin_path(sample_root),
+        sample_root,
+        STRATEGY_PIN_SUBPATH,
         SnapshotStrategiesPin(strategies=strategies).model_dump_json(indent=2).encode(),
     )
 

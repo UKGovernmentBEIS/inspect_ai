@@ -19,5 +19,6 @@ class TaskLoggerShim(TaskLogger):
         self._init_stale_flush_state()
         self._finished = False
         self._prior_seeded = False
+        self._id_token_floor: int | None = None
         self._prior_read_limit = anyio.Semaphore(4)
         self._seeded_pending = set()
