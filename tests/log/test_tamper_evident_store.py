@@ -2494,20 +2494,24 @@ def test_eval_set_retry_without_cleanup_has_no_findings(
     assert "prior_without_file " not in result.output
 
 
+@pytest.mark.parametrize("bad_key", ["s0.1/9/1", "s1.1/9/closing"])
 def test_unreadable_retry_keeps_retry_chain(
     evalhost_env: MotoStore,
     tmp_path: Path,
     tamper_check_cli: TamperCheckCli,
     failures: Path,
+    bad_key: str,
 ) -> None:
     """An unreadable record in the middle retry of an eval_set keeps the retries linked.
 
     s0 fails twice, so eval_set runs the eval and two retries, and its
     retry cleanup leaves only the last retry's .eval file. s1 is reused
     from the first eval through the middle retry. With a record of the
-    middle retry unreadable, the report differs only by its finding: the
-    deleted .eval files are still listed as ``prior_without_file``, s1 is
-    still compared, and no sample turns inconclusive.
+    middle retry unreadable, the deleted .eval files are still listed as
+    ``prior_without_file``, and no sample turns inconclusive. s1 is still
+    compared with the first eval's attempt, unless the middle retry has a
+    closing key for s1: then it closed s1 itself, its copy cannot be
+    checked, and the last retry's s1 is ``unstored_sample``.
     """
     failures.write_text(json.dumps({"s0": 2}))
     log_dir = tmp_path / "logs"
@@ -2539,6 +2543,7 @@ def test_unreadable_retry_keeps_retry_chain(
     (middle,) = [e for e, prior in priors.items() if prior == first]
     assert sorted(clean.prior_without_file) == sorted([first, middle])
 
+    (last,) = [e for e, prior in priors.items() if prior == middle]
     record = json.loads(
         SampleRecord(
             eval_id=middle,
@@ -2549,7 +2554,7 @@ def test_unreadable_retry_keeps_retry_chain(
         ).model_dump_json()
     )
     record["version"] = STORE_VERSION + 1
-    key = f"{middle}/s0.1/9/1"
+    key = f"{middle}/{bad_key}"
     evalhost_env.client(evalhost_env.evalhost).put_object(
         Bucket=BUCKET,
         Key=f"{evalhost_env.prefix}/{key}",
@@ -2558,13 +2563,20 @@ def test_unreadable_retry_keeps_retry_chain(
     )
 
     report = tamper_check(evalhost_env, log_dir)
-    assert [(f.kind, f.key) for f in report.findings] == [("unreadable_record", key)]
-    assert report.samples_compared == clean.samples_compared == 2
+    closed_by_middle = bad_key.startswith("s1.1/")
+    assert [(f.kind, f.key) for f in report.findings] == [
+        ("unreadable_record", key),
+        *([("unstored_sample", f"{last}/s1.1")] if closed_by_middle else []),
+    ]
+    assert clean.samples_compared == 2
+    assert report.samples_compared == (1 if closed_by_middle else 2)
     assert report.prior_without_file == clean.prior_without_file
     assert report.inconclusive_samples == clean.inconclusive_samples
     assert report.inconclusive_evals == clean.inconclusive_evals
     result = tamper_check_cli(evalhost_env, log_dir)
-    assert_fails_with(result, "unreadable_record")
+    assert_fails_with(
+        result, "unreadable_record", *(["unstored_sample"] if closed_by_middle else [])
+    )
 
 
 @pytest.mark.parametrize(

@@ -178,6 +178,9 @@ class _StoredEval(NamedTuple):
     """The eval a retry reuses samples from (the start record's)."""
     nonce: str | None
     """The start record's nonce (None without a start record)."""
+    unchecked_closed: frozenset[str] = frozenset()
+    """For an eval whose records are not checked: the samples with a sample
+    closing key, which the eval closed itself (not reused)."""
 
 
 class _StoredRescore(NamedTuple):
@@ -455,10 +458,10 @@ def _read_eval(
     assert start is None or isinstance(start, StartRecord)
     prior_eval_id = start.prior_eval_id if start else None
     if any(f.kind == "unreadable_record" for f in findings):
-        return _unchecked_eval(findings, prior_eval_id)
+        return _unchecked_eval(findings, prior_eval_id, keys)
     if start is None:
         finding("missing_start", "No start record.")
-        return _unchecked_eval(findings, None)
+        return _unchecked_eval(findings, None, keys)
     nonce = start.nonce
 
     # attempts: "<eval>/<sample>.<epoch>/<attempt>/<seq|closing>"
@@ -503,7 +506,7 @@ def _read_eval(
                 f"Cannot rebuild the events of {prefix} from its records: {ex}",
                 prefix,
             )
-            return _unchecked_eval(findings, prior_eval_id)
+            return _unchecked_eval(findings, prior_eval_id, keys)
         closing = records.get(CLOSING)
         if closing is None:
             stopped.append(prefix)
@@ -540,9 +543,28 @@ def _read_eval(
     )
 
 
-def _unchecked_eval(findings: list[Finding], prior_eval_id: str | None) -> _StoredEval:
-    """An eval whose records are not checked further, with the findings that say why."""
-    return _StoredEval(findings, [], set(), None, {}, prior_eval_id, None)
+def _unchecked_eval(
+    findings: list[Finding], prior_eval_id: str | None, keys: list[str]
+) -> _StoredEval:
+    """An eval whose records are not checked further, with the findings that say why.
+
+    Its retry lineage stays, and its sample closing keys (listed, even if
+    unreadable) say which samples it closed itself.
+    """
+    return _StoredEval(
+        findings,
+        [],
+        set(),
+        None,
+        {},
+        prior_eval_id,
+        None,
+        frozenset(
+            key.split("/")[1]
+            for key in keys
+            if _record_type(key) is SampleClosingRecord
+        ),
+    )
 
 
 class _NotLogged(NamedTuple):
@@ -895,15 +917,22 @@ def _earlier_attempt(
 
     A retry of a retry reuses the sample from the first retry, which reused
     it in turn. A retry that stopped running the sample keeps the copy it
-    reused, so the search goes past it.
+    reused, so the search goes past it. It stops (None) at an eval whose
+    records are not checked and that closed the sample itself.
     """
-    return next(
+    found = next(
         (
-            (prior_id, evals[prior_id].final_attempts[sample_part])
+            prior_id
             for prior_id in _prior_evals(evals, eval_id)
             if sample_part in evals[prior_id].final_attempts
+            or sample_part in evals[prior_id].unchecked_closed
         ),
         None,
+    )
+    return (
+        (found, evals[found].final_attempts[sample_part])
+        if found is not None and sample_part in evals[found].final_attempts
+        else None
     )
 
 
