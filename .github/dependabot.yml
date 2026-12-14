@@ -70,6 +70,14 @@ updates:
       # pyproject.toml caps fsspec at 2026.6.0. Raise this with the cap.
       - dependency-name: "fsspec"
         versions: [">2026.6.0"]
+      # pyproject.toml caps pytest-textual-snapshot below 1.1.0, which needs
+      # pytest<9. Raise this with the cap.
+      - dependency-name: "pytest-textual-snapshot"
+        versions: [">=1.1.0"]
+      # pyproject.toml constrains watchdog below 7, which breaks
+      # pytest-watcher's default patterns. Remove this with the constraint.
+      - dependency-name: "watchdog"
+        versions: [">=7.0.0"]
   # Bumps the release build toolchain pinned in
   # scripts/build-dist/requirements.txt.
   - package-ecosystem: uv

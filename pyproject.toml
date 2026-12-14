@@ -263,7 +263,9 @@ dev = [
   "pytest-mock",
   # --report-log records per-worker test order for scripts/pytest_bisect.py
   "pytest-reportlog",
-  "pytest-textual-snapshot",
+  # 1.1.0 pins syrupy==4.8.0, which needs pytest<9 (CVE-2025-71176 is fixed
+  # in pytest 9.0.3). Lift the cap when a release allows pytest 9.
+  "pytest-textual-snapshot<1.1.0",
   "pytest-timeout",
   "pytest-watcher",
   "pytest-xdist",
@@ -349,6 +351,10 @@ environments = ["python_full_version >= '3.11.5'"]
 # - xai-sdk caps packaging<26; it only uses `version.parse(...).major`, unchanged
 #   in 26.x. Remove the packaging entry when xai-sdk lifts packaging<26.
 override-dependencies = ["filelock>=4.3.0", "packaging>=26.3"]
+# watchdog 7 matches patterns against the whole path, so pytest-watcher's
+# default `*.py` pattern no longer matches files in subdirectories. Remove this
+# when pytest-watcher supports watchdog 7.
+constraint-dependencies = ["watchdog<7"]
 
 # Direct dependencies only: 6 hours for model provider SDKs, no cooldown (false)
 # for Inspect packages; see CONTRIBUTING.md.
