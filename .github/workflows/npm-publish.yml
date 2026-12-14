@@ -173,15 +173,17 @@ jobs:
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
           # npm drops each member's first path component when it reads the
           # tarball, so package/package.json must be the only manifest in it.
-          MEMBERS=$(tar -tzf "${TARBALLS[0]}")
-          BAD=$(grep -v '^package/' <<< "$MEMBERS" || true)
-          [ -z "$BAD" ] || fail "Tarball member outside package/: $(head -n1 <<< "$BAD")"
-          BAD=$(grep -E '(^|/)\.\.(/|$)' <<< "$MEMBERS" || true)
-          [ -z "$BAD" ] || fail "Tarball member with a .. component: $(head -n1 <<< "$BAD")"
-          BAD=$(sort <<< "$MEMBERS" | uniq -d)
-          [ -z "$BAD" ] || fail "Duplicate tarball member: $(head -n1 <<< "$BAD")"
-          BAD=$(grep -E '(^|/)package\.json$' <<< "$MEMBERS" | grep -vx 'package/package.json' || true)
-          [ -z "$BAD" ] || fail "Unexpected package.json in tarball: $(head -n1 <<< "$BAD")"
+          # A file, not $(...), keeps an empty last member name.
+          MEMBERS=$(mktemp)
+          tar -tzf "${TARBALLS[0]}" > "$MEMBERS"
+          BAD=$(awk '
+            !/^package\// { print "Tarball member outside package/: " $0; exit }
+            /(^|\/)\.\.(\/|$)/ { print "Tarball member with a .. component: " $0; exit }
+            seen[$0]++ { print "Duplicate tarball member: " $0; exit }
+            /(^|\/)package\.json\/?$/ && $0 != "package/package.json" {
+              print "Unexpected package.json in tarball: " $0; exit
+            }' "$MEMBERS")
+          [ -z "$BAD" ] || fail "$BAD"
           MANIFEST=$(tar -xOzf "${TARBALLS[0]}" package/package.json)
           # Only the workflow chooses the registry and dist-tag.
           if jq -e 'has("publishConfig") or has("tag")' <<< "$MANIFEST" > /dev/null; then

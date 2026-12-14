@@ -184,7 +184,9 @@ def run_package_check(
 ) -> PackageCheck:
     """Run the publish job's "Check the package" script on packed tarballs.
 
-    ``manifest`` adds keys to package.json; ``members`` adds files by name.
+    ``manifest`` adds keys to package.json; ``members`` adds files by name, or
+    directories for names ending in ``/``. Runs under the default ``bash -e``
+    shell of a GitHub Actions step without ``shell:``.
     """
     package = tmp_path / "package"
     package.mkdir()
@@ -197,14 +199,18 @@ def run_package_check(
             tar.add(package, arcname="package")
             for member in members:
                 info = tarfile.TarInfo(member)
-                info.size = 2
-                tar.addfile(info, io.BytesIO(b"{}"))
+                if member.endswith("/"):
+                    info.type = tarfile.DIRTYPE
+                    tar.addfile(info)
+                else:
+                    info.size = 2
+                    tar.addfile(info, io.BytesIO(b"{}"))
     output = tmp_path / "github_output"
     output.touch()
 
     script = next(s for s in job_steps("publish") if s.get("id") == "package")["run"]
     result = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        ["bash", "-e", "-c", script],
         cwd=tmp_path,
         env={
             **os.environ,
@@ -227,7 +233,9 @@ def test_package_check_hands_npm_an_absolute_tarball_path(
     tmp_path: pathlib.Path,
 ) -> None:
     # npm reads a relative `dir/file.tgz` as a GitHub `user/repo` shorthand.
-    check = run_package_check(tmp_path, "0.3.285", "0.3.285")
+    check = run_package_check(
+        tmp_path, "0.3.285", "0.3.285", members=("package/lib/", "package/lib/a.js")
+    )
     assert check.returncode == 0, check.stdout
     assert pathlib.Path(check.outputs["tarball"]).is_absolute()
     assert check.outputs["version"] == "0.3.285"
@@ -274,17 +282,19 @@ def test_package_check_rejects_anything_but_one_log_viewer_tarball(
 @pytest.mark.parametrize(
     "manifest,members,error",
     [
-        ({}, ("other/index.js",), "Tarball member outside package/: other/index.js"),
+        ({}, ("packages/a.js",), "Tarball member outside package/: packages/a.js"),
         ({}, ("/package/x.js",), "Tarball member outside package/: /package/x.js"),
         ({}, ("package/../x.js",), "Tarball member with a .. component"),
         (
             {},
-            ("package/package.json",),
-            "Duplicate tarball member: package/package.json",
+            ("package/a.js", "package/a.js"),
+            "Duplicate tarball member: package/a.js",
         ),
         ({}, ("package/lib/package.json",), "Unexpected package.json in tarball"),
-        ({"publishConfig": {}}, (), "package.json must not set publishConfig or tag"),
-        ({"tag": "latest"}, (), "package.json must not set publishConfig or tag"),
+        ({}, ("package/lib/package.json/",), "Unexpected package.json in tarball"),
+        ({}, ("",), "Tarball member outside package/: "),
+        ({"publishConfig": None}, (), "package.json must not set publishConfig or tag"),
+        ({"tag": None}, (), "package.json must not set publishConfig or tag"),
     ],
 )
 def test_package_check_rejects_other_manifests_and_publish_settings(
@@ -301,9 +311,24 @@ def test_package_check_rejects_other_manifests_and_publish_settings(
     assert check.outputs == {}
 
 
-def test_publish_sets_the_registry_and_tags_only_prereleases() -> None:
+def option_values(args: list[str], option: str) -> list[str]:
+    """Values of ``option`` in ``args``, given as ``option value`` or ``option=value``."""
+    return [
+        arg.removeprefix(f"{option}=") if arg != option else args[i + 1]
+        for i, arg in enumerate(args)
+        if arg == option or arg.startswith(f"{option}=")
+    ]
+
+
+@pytest.mark.parametrize("prerelease,tags", [(False, []), (True, ["beta"])])
+def test_publish_sets_the_registry_and_tags_only_prereleases(
+    prerelease: bool, tags: list[str]
+) -> None:
     publish = next(s for s in job_steps("publish") if s.get("name") == "Publish to NPM")
-    command = shlex.split(re.sub(r"\$\{\{.*?\}\}", "", publish["run"]))
-    assert command[command.index("--registry") + 1] == "https://registry.npmjs.org/"
-    assert "--tag" not in command
-    assert publish["run"].endswith("${{ inputs.prerelease && '--tag beta' || '' }}")
+    expression = "${{ inputs.prerelease && '--tag beta' || '' }}"
+    assert expression in publish["run"]
+    rendered = publish["run"].replace(expression, "--tag beta" if prerelease else "")
+    assert "${{" not in rendered
+    args = shlex.split(rendered)
+    assert option_values(args, "--registry") == ["https://registry.npmjs.org/"]
+    assert option_values(args, "--tag") == tags
