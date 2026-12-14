@@ -63,8 +63,9 @@ def resolve_log_convert(
     (a `log_dir` of `<name>.shards/<k>/`), whose logs cover only their own
     samples: it gets one warning here and no output.
 
-    A local `log_convert_dir` is made absolute here. No filesystem is opened: a destination that cannot be used gives a warning when each
-    task converts (see `convert_task_log()`), not an error before the run.
+    A local `log_convert_dir` is made absolute here. No filesystem is opened:
+    a destination that cannot be used gives a warning when each task converts
+    (see `convert_task_log()`), not an error before the run.
     """
     check_log_convert(log_convert, log_convert_dir, log_samples)
     if not log_convert or log_convert_dir is None:

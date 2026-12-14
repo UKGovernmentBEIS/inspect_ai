@@ -76,7 +76,7 @@ async def convert_eee(
                 rows, skipped = 0, 0
                 missing: Counter[str] = Counter()
                 async for sample in log_samples(log, fs):
-                    missing.update(missing_fields(sample, row_results))
+                    missing.update(_missing_fields(sample, row_results))
                     sample_rows = instance_rows(
                         sample, row_results, evaluation_id, model.id, task
                     )
@@ -437,7 +437,7 @@ def _entry_value(score: Score | None, field: str) -> Value | None:
     return score.value
 
 
-def missing_fields(sample: EvalSample, results: list[Result]) -> list[str]:
+def _missing_fields(sample: EvalSample, results: list[Result]) -> list[str]:
     """Ids of the given results whose field the sample's dict-valued score lacks."""
     return [
         result.id
