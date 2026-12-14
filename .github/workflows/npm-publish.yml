@@ -171,7 +171,22 @@ jobs:
           # Absolute: npm reads a bare `dir/file.tgz` as a GitHub shorthand.
           TARBALLS=("$PWD"/npm-package/*.tgz)
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
+          # npm drops each member's first path component when it reads the
+          # tarball, so package/package.json must be the only manifest in it.
+          MEMBERS=$(tar -tzf "${TARBALLS[0]}")
+          BAD=$(grep -v '^package/' <<< "$MEMBERS" || true)
+          [ -z "$BAD" ] || fail "Tarball member outside package/: $(head -n1 <<< "$BAD")"
+          BAD=$(grep -E '(^|/)\.\.(/|$)' <<< "$MEMBERS" || true)
+          [ -z "$BAD" ] || fail "Tarball member with a .. component: $(head -n1 <<< "$BAD")"
+          BAD=$(sort <<< "$MEMBERS" | uniq -d)
+          [ -z "$BAD" ] || fail "Duplicate tarball member: $(head -n1 <<< "$BAD")"
+          BAD=$(grep -E '(^|/)package\.json$' <<< "$MEMBERS" | grep -vx 'package/package.json' || true)
+          [ -z "$BAD" ] || fail "Unexpected package.json in tarball: $(head -n1 <<< "$BAD")"
           MANIFEST=$(tar -xOzf "${TARBALLS[0]}" package/package.json)
+          # Only the workflow chooses the registry and dist-tag.
+          if jq -e 'has("publishConfig") or has("tag")' <<< "$MANIFEST" > /dev/null; then
+            fail "package.json must not set publishConfig or tag"
+          fi
           NAME=$(jq -r .name <<< "$MANIFEST")
           VERSION=$(jq -r .version <<< "$MANIFEST")
           [ "$NAME" = "@meridianlabs/log-viewer" ] || fail "Unexpected package name '$NAME'"
@@ -205,4 +220,4 @@ jobs:
         if: ${{ steps.npm-version.outputs.published != 'true' }}
         env:
           TARBALL: ${{ steps.package.outputs.tarball }}
-        run: npm publish "$TARBALL" --ignore-scripts --access public ${{ inputs.prerelease && '--tag beta' || '' }}
+        run: npm publish "$TARBALL" --ignore-scripts --access public --registry https://registry.npmjs.org/ ${{ inputs.prerelease && '--tag beta' || '' }}
