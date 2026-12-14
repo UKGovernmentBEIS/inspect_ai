@@ -445,18 +445,29 @@ def test_package_check_requires_the_manifest(tmp_path: pathlib.Path) -> None:
         ),
         (
             {"main": "/etc/index.js"},
-            'Package manifest main "/etc/index.js" is not a relative path inside the '
+            'Package manifest main "/etc/index.js" is not a plain relative path inside the '
             "package",
         ),
         (
             {"types": "../index.d.ts"},
-            'Package manifest types "../index.d.ts" is not a relative path inside the '
+            'Package manifest types "../index.d.ts" is not a plain relative path inside the '
             "package",
         ),
         (
             {"files": ["lib", "lib/../../x"]},
-            'Package manifest files "lib/../../x" is not a relative path inside the '
+            'Package manifest files "lib/../../x" is not a plain relative path inside the '
             "package",
+        ),
+        # npm strips a leading "!" from a files entry before it reads the path.
+        (
+            {"files": ["!../outside"]},
+            'Package manifest files "!../outside" is not a plain relative path inside '
+            "the package",
+        ),
+        (
+            {"files": ["lib/**/*.js"]},
+            'Package manifest files "lib/**/*.js" is not a plain relative path inside '
+            "the package",
         ),
     ],
 )
@@ -487,6 +498,25 @@ def test_package_check_accepts_the_viewer_manifest(tmp_path: pathlib.Path) -> No
         "0.3.285",
         manifest=manifest,
         members=("package/README.md", "package/lib/index.js"),
+    )
+    assert check.returncode == 0, check.stdout
+
+
+_PUBLISHED = pathlib.Path(__file__).with_suffix("") / "log-viewer-0.3.297.json"
+
+
+@pytest.mark.skipif(_no_package_check, reason=_needs)
+def test_package_check_accepts_the_published_viewer_package(
+    tmp_path: pathlib.Path,
+) -> None:
+    # The manifest and file paths of @meridianlabs/log-viewer 0.3.297 on npm.
+    published = json.loads(_PUBLISHED.read_text())
+    check = run_package_check(
+        tmp_path,
+        "0.3.297",
+        "0.3.297",
+        manifest=published["manifest"],
+        members=tuple(published["paths"]),
     )
     assert check.returncode == 0, check.stdout
 

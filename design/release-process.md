@@ -169,11 +169,13 @@ and any archive npm's tar module cannot extract cleanly.
 The check then accepts only what the viewer package uses, reading the
 extracted files on disk rather than the archive's spelling. Every path
 component must match `[A-Za-z0-9._@+-]+`, and the package's top level may hold
-only `package.json`, `README.md` and `lib`. This keeps out names npm's repack
-may not write back unchanged, Git metadata, lockfiles and `node_modules`,
-which npm reads when it repacks. The manifest may use only the top-level keys
-of the viewer's own manifest, and its `main`, `types` and `files` paths must
-stay inside the package. A release that adds a key or a file name widens these
+only `package.json`, `README.md` and `lib`. The character rule keeps out names
+npm's repack may not write back unchanged. The top-level list keeps Git
+metadata, lockfiles and `node_modules` out of the package root, where npm
+reads them when it repacks. The manifest may use only the top-level keys of
+the viewer's own manifest, and its `main`, `types` and `files` entries must be
+plain relative paths (no globs, no `!`, no `..`), since npm reads those paths
+when it repacks. A release that adds a key or a file name widens these
 lists in a reviewed PR. The check also refuses a missing manifest or a wrong
 name or version. Refusing `publishConfig` and `tag` keeps the registry and the
 dist-tag out of the package's hands. The check guards what the registry

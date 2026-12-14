@@ -194,6 +194,7 @@ jobs:
             "devDependencies", "peerDependencies",
           ];
           const TOP_LEVEL = ["package.json", "README.md", "lib"];
+          const PLAIN_NAME = /^[A-Za-z0-9._@+-]+$/;
           const cannotExtract = (error) =>
             refuse(`Cannot extract the package tarball: ${error.message}`);
           const notFile = (entry) =>
@@ -223,7 +224,7 @@ jobs:
             const walk = (dir) => {
               for (const name of fs.readdirSync(`${cwd}/${dir}`)) {
                 const path = `${dir}/${name}`;
-                if (!/^[A-Za-z0-9._@+-]+$/.test(name)) {
+                if (!PLAIN_NAME.test(name)) {
                   refuse(`Package path ${JSON.stringify(path)} has a character outside A-Z a-z 0-9 . _ @ + -`);
                 }
                 if (dir === "package" && !TOP_LEVEL.includes(name)) {
@@ -249,21 +250,24 @@ jobs:
                 refuse(`Package manifest sets ${JSON.stringify(key)}, which the viewer package does not use`);
               }
             }
-            // npm reads these paths when it repacks.
+            // npm reads these paths when it repacks, and rewrites `files`
+            // entries (globs, a leading `!`) first: only plain relative paths,
+            // as the viewer uses, are accepted.
             const paths = [["main", manifest.main], ["types", manifest.types]];
             if (manifest.files !== undefined) {
               if (!Array.isArray(manifest.files)) refuse("Package manifest files is not a list");
               for (const file of manifest.files) paths.push(["files", file]);
             }
             for (const [field, value] of paths) {
-              if (
-                value !== undefined &&
-                (typeof value !== "string" ||
-                  /^([\\/]|[A-Za-z]:)/.test(value) ||
-                  value.split(/[\\/]/).includes(".."))
-              ) {
+              const plain =
+                typeof value === "string" &&
+                value
+                  .replace(/^\.\//, "")
+                  .split("/")
+                  .every((part) => PLAIN_NAME.test(part) && part !== "." && part !== "..");
+              if (value !== undefined && !plain) {
                 refuse(
-                  `Package manifest ${field} ${JSON.stringify(value)} is not a relative path inside the package`,
+                  `Package manifest ${field} ${JSON.stringify(value)} is not a plain relative path inside the package`,
                 );
               }
             }
