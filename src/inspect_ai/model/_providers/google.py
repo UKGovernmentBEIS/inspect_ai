@@ -940,7 +940,7 @@ class GoogleGenAIAPI(ModelAPI):
                     tool_calling_attempts = 0
                     while tool_calling_attempts < MAX_TOOL_CALLING_ATTEMPTS:
                         legs = await self._generate_with_continuations(
-                            client, gemini_contents, parameters, chain
+                            client, gemini_contents, parameters, chain, config
                         )
                         response = _merge_continuation_legs(legs)
                         # retry for MALFORMED_FUNCTION_CALL
@@ -1035,6 +1035,7 @@ class GoogleGenAIAPI(ModelAPI):
         contents: list[Content],
         parameters: GenerateContentConfig,
         chain: _ContinuationChain,
+        config: GenerateConfig,
     ) -> list[GenerateContentResponse]:
         """Send a request, then a continuation for as long as Gemini asks for one.
 
@@ -1060,7 +1061,8 @@ class GoogleGenAIAPI(ModelAPI):
         while True:
             if self._batcher:
                 response = await self._batcher.generate_for_request(
-                    batch_request_dict(leg_parameters, contents)
+                    batch_request_dict(leg_parameters, contents),
+                    config.max_transient_retries,
                 )
             else:
                 response = await client.aio.models.generate_content(

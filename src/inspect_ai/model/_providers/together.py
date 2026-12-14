@@ -207,7 +207,9 @@ class TogetherAIAPI(OpenAICompatibleAPI):
     ) -> ChatCompletion:
         self._resolve_batcher(config)
         if self._batcher:
-            return await self._batcher.generate_for_request(request)
+            return await self._batcher.generate_for_request(
+                request, config.max_transient_retries
+            )
         if self.resolve_stream(config):
             async with await self.client.chat.completions.create(**request) as stream:
                 return await openai_chat_completion_stream_final(stream)

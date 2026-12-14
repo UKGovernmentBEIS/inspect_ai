@@ -50,6 +50,89 @@ async def _sample_wait_sleep(seconds: float) -> None:
         await _sleep(seconds)
 
 
+_TRANSIENT_FAILURES = "transient_failures"
+
+
+class _RetryPredicate:
+    """Tenacity retry predicate that counts the call's transient failures.
+
+    Rate limits count only toward the overall limit. Tenacity gives each call
+    its own statistics, even for concurrent calls of one decorated function.
+    """
+
+    def __init__(
+        self,
+        should_retry: "Callable[[BaseException], bool | RetryDecision]",
+        qualified_model_name: str | None,
+    ) -> None:
+        self._should_retry = should_retry
+        self._qualified_model_name = qualified_model_name
+
+    def __call__(self, rs: RetryCallState) -> bool:
+        from inspect_ai.model._model import RetryDecision
+
+        ex = rs.outcome.exception() if rs.outcome else None
+        if ex is None:
+            return False
+        result = self._should_retry(ex)
+        if not result:
+            return False
+        if isinstance(result, RetryDecision):
+            result._report(self._qualified_model_name)
+            if result.kind == "rate_limit":
+                return True
+        stats = rs.retry_object.statistics
+        stats[_TRANSIENT_FAILURES] = stats.get(_TRANSIENT_FAILURES, 0) + 1
+        return True
+
+    def is_transient(self, ex: BaseException) -> bool:
+        """Whether the policy retries `ex` as a transient failure, without reporting it."""
+        from inspect_ai.model._model import RetryDecision
+
+        result = self._should_retry(ex)
+        if not result:
+            return False
+        return not (isinstance(result, RetryDecision) and result.kind == "rate_limit")
+
+
+def with_transient_retry_limit(
+    config: ModelRetryConfig, max_transient_retries: int | None
+) -> ModelRetryConfig:
+    """Add a limit on transient retries to a config from `model_retry_config`.
+
+    Args:
+        config: Retry config built by `model_retry_config`.
+        max_transient_retries: Maximum retries for transient failures, or
+            `None` for no limit.
+
+    Returns:
+        The config, with a stop condition that also ends the call once its
+        transient failures exceed the limit.
+    """
+    if max_transient_retries is None:
+        return config
+    limit = max_transient_retries
+    base_stop = config["stop"]
+
+    def stop(retry_state: RetryCallState) -> bool:
+        transient = retry_state.retry_object.statistics.get(_TRANSIENT_FAILURES, 0)
+        return transient > limit or base_stop(retry_state)
+
+    return {**config, "stop": stop}
+
+
+def is_transient_failure(config: ModelRetryConfig, ex: BaseException) -> bool:
+    """Whether the config's retry policy classifies `ex` as a transient failure.
+
+    Raises:
+        TypeError: If the config was not built by `model_retry_config`.
+    """
+    predicate = config["retry"]
+    if not isinstance(predicate, _RetryPredicate):
+        raise TypeError("The retry config was not built by model_retry_config().")
+    return predicate.is_transient(ex)
+
+
 def model_retry_config(
     model_name: str,
     max_retries: int | None,
@@ -164,26 +247,6 @@ def model_retry_config(
 
         wait = default_wait
 
-    def _retry_predicate(rs: RetryCallState) -> bool:
-        from inspect_ai.model._model import RetryDecision
-
-        ex = rs.outcome.exception() if rs.outcome else None
-        if ex is None:
-            return False
-        result = should_retry(ex)
-        if not result:
-            return False
-        if isinstance(result, RetryDecision):
-            result._report(qualified_model_name)
-            if result.kind == "rate_limit":
-                return True
-        if max_transient_retries is not None:
-            # Batch operations share this config. Tenacity gives each call its
-            # own statistics, even for concurrent calls to the same function.
-            stats = rs.retry_object.statistics
-            stats["transient_failures"] = stats.get("transient_failures", 0) + 1
-        return True
-
     # The stop condition reads the live `inspect ctl config` overrides on
     # every post-attempt check (not just at decoration time) so a mid-flight
     # retune of max_retries/timeout reaches generate calls already inside
@@ -200,12 +263,6 @@ def model_retry_config(
         if (
             effective_max_retries is not None
             and retry_state.attempt_number > effective_max_retries
-        ):
-            return True
-        if (
-            max_transient_retries is not None
-            and retry_state.retry_object.statistics.get("transient_failures", 0)
-            > max_transient_retries
         ):
             return True
         if (
@@ -232,7 +289,7 @@ def model_retry_config(
 
     config: ModelRetryConfig = {
         "wait": wait,
-        "retry": _retry_predicate,
+        "retry": _RetryPredicate(should_retry, qualified_model_name),
         "before_sleep": on_before_sleep,
         "stop": stop,
     }
@@ -257,7 +314,7 @@ def model_retry_config(
         config["after"] = after_retryable_attempt
         config["sleep"] = _sample_wait_sleep
 
-    return config
+    return with_transient_retry_limit(config, max_transient_retries)
 
 
 def batch_admin_retry_config(
@@ -282,6 +339,10 @@ def batch_admin_retry_config(
     (``report_retry_wait=False``): the batch worker inherits an arbitrary
     sample's context, and an admin-op backoff is not that sample's wait
     (see the gate comment in :func:`model_retry_config`).
+
+    Leaves out ``config.max_transient_retries``: a batcher outlives the
+    config it was built with, so it applies each batch's own limit with
+    :func:`with_transient_retry_limit`.
     """
     from functools import partial
 
@@ -297,5 +358,4 @@ def batch_admin_retry_config(
         live_overrides=False,
         report_retry_wait=False,
         qualified_model_name=qualified_model_name,
-        max_transient_retries=config.max_transient_retries,
     )

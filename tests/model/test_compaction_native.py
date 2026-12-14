@@ -397,6 +397,44 @@ async def test_native_compaction_retry_records_each_attempt(
     assert succeeded.output.usage == usage
 
 
+@pytest.mark.parametrize("max_transient_retries", [None, 0])
+def test_native_compaction_takes_the_eval_transient_retry_limit(
+    monkeypatch: pytest.MonkeyPatch, max_transient_retries: int | None
+) -> None:
+    """An eval-level transient limit stops compaction although the model's config retries."""
+    calls = patch_compact(
+        monkeypatch,
+        [ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)],
+        fail=[CompactRetryError("server error")],
+    )
+
+    @solver
+    def compact() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await get_model(role="compactor").compact(state.messages, [])
+            return state
+
+        return solve
+
+    log = eval(
+        Task(dataset=[Sample(input="hi")], solver=compact()),
+        model="mockllm/model",
+        model_roles={
+            "compactor": get_model(
+                "mockllm/model", config=GenerateConfig(max_retries=3), memoize=False
+            )
+        },
+        max_transient_retries=max_transient_retries,
+    )[0]
+
+    if max_transient_retries is None:
+        assert log.status == "success"
+        assert len(calls) == 2
+    else:
+        assert log.status == "error"
+        assert len(calls) == 1
+
+
 async def test_native_compaction_failure_records_error_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

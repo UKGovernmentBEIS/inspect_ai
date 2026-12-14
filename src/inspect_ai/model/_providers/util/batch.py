@@ -17,7 +17,11 @@ from inspect_ai._util.constants import DEFAULT_BATCH_SIZE, DEFAULT_MAX_CONNECTIO
 from inspect_ai._util.notgiven import sanitize_notgiven
 from inspect_ai._util.working import SampleWait
 from inspect_ai.model._generate_config import BatchConfig
-from inspect_ai.model._retry import ModelRetryConfig
+from inspect_ai.model._retry import (
+    ModelRetryConfig,
+    is_transient_failure,
+    with_transient_retry_limit,
+)
 
 from .batch_log import BatchStatus, emit_batch_status, log_batch
 from .hooks import HttpxHooks
@@ -41,6 +45,9 @@ Not all model providers need this
 BatchHeadersKey = tuple[tuple[str, str], ...]
 """Hashable form of the headers a request needs at batch level."""
 
+BatchKey = tuple[BatchHeadersKey, int | None]
+"""Requests that share a batch: their batch-level headers and transient retry limit."""
+
 
 @dataclasses.dataclass
 class BatchRequest(Generic[ResponseT]):
@@ -57,6 +64,8 @@ class BatchRequest(Generic[ResponseT]):
     """
     on_submitted: Callable[[], None] | None = None
     """Called when the request's batch is submitted, or before it gets a result."""
+    max_transient_retries: int | None = None
+    """The request's limit on transient retries, applied to its batch's operations."""
 
     def __post_init__(self) -> None:
         self.headers = {
@@ -74,7 +83,9 @@ class BatchRequest(Generic[ResponseT]):
 class Batch(Generic[ResponseT]):
     id: str
     requests: dict[str, BatchRequest[ResponseT]]
+    max_transient_retries: int | None = None
     consecutive_check_failure_count: int = 0
+    consecutive_transient_check_failure_count: int = 0
     completed_count: int = 0
     failed_count: int = 0
     created_at: int = dataclasses.field(default_factory=lambda: int(time.time()))
@@ -120,7 +131,7 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
         )
         self._retry_config = retry_config
         self._intake_queue: list[BatchRequest[ResponseT]] = []
-        self._next_batches: dict[BatchHeadersKey, PendingBatch[ResponseT]] = {}
+        self._next_batches: dict[BatchKey, PendingBatch[ResponseT]] = {}
         self._last_sent_at: float | None = None
         self._inflight_batches: dict[str, Batch[ResponseT]] = {}
         self._is_batch_worker_running: bool = False
@@ -128,14 +139,27 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
     async def generate_for_request(
         self,
         request: dict[str, Any],
+        max_transient_retries: int | None = None,
     ) -> ResponseT:
+        """Queue a request for the next batch and wait for its result.
+
+        Args:
+            request: The provider request.
+            max_transient_retries: The request's `GenerateConfig.max_transient_retries`.
+                Only requests with the same limit share a batch, and the limit
+                applies to that batch's creation, status checks and result
+                retrieval.
+        """
         send_stream, receive_stream = anyio.create_memory_object_stream[
             ResponseT | Exception
         ](1)
         # the sample waits while the request sits in the local queue
         queued = SampleWait()
         batch_request = BatchRequest[ResponseT](
-            request=request, result_stream=send_stream, on_submitted=queued.close
+            request=request,
+            result_stream=send_stream,
+            on_submitted=queued.close,
+            max_transient_retries=max_transient_retries,
         )
         self._intake_queue.append(batch_request)
 
@@ -237,22 +261,22 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
         """Process intake queue and send next batch if conditions are met.
 
         A provider batch carries one set of headers, so requests are gathered
-        into a separate pending batch for each set of batch-level headers, each
-        with its own send timeout. A pending batch exists only while it holds
+        into a separate pending batch for each set of batch-level headers and
+        transient retry limit, each with its own send timeout. A pending batch exists only while it holds
         requests. Its timeout runs from when the last batch was sent, or from
         its creation if no batch has been sent yet. When several are ready to
         send, the one with the earliest timeout is sent first, so no header
         set waits behind another for a batch slot.
         """
-        intake_by_key: dict[BatchHeadersKey, list[BatchRequest[ResponseT]]] = {}
+        intake_by_key: dict[BatchKey, list[BatchRequest[ResponseT]]] = {}
         for request in self._intake_queue:
-            intake_by_key.setdefault(_batch_headers_key(request), []).append(request)
+            intake_by_key.setdefault(_batch_key(request), []).append(request)
         for key in intake_by_key:
             if key not in self._next_batches:
                 self._next_batches[key] = self._new_pending_batch()
 
         self._intake_queue = []
-        ready_keys: list[BatchHeadersKey] = []
+        ready_keys: list[BatchKey] = []
         for key, next_batch in sorted(
             self._next_batches.items(), key=lambda item: item[1].timeout
         ):
@@ -285,6 +309,7 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
             self._inflight_batches[batch_id] = Batch(
                 id=batch_id,
                 requests={request.custom_id: request for request in batch_requests},
+                max_transient_retries=key[1],
             )
             self._last_sent_at = time.time()
             return True
@@ -304,7 +329,13 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
     # Any exception that escapes a _wrapped_* method will bring down the eval.
 
     async def _wrapped_create_batch(self, batch: list[BatchRequest[ResponseT]]) -> str:
-        @retry(**_with_retry_logging(self._retry_config, "_create_batch"))
+        @retry(
+            **_with_retry_logging(
+                self._retry_config,
+                "_create_batch",
+                batch[0].max_transient_retries if batch else None,
+            )
+        )
         async def _create() -> str:
             return await self._create_batch(batch)
 
@@ -326,9 +357,16 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
         try:
             result = await self._check_batch(batch)
             batch.consecutive_check_failure_count = 0
+            batch.consecutive_transient_check_failure_count = 0
             return result
         except Exception as e:
             batch.consecutive_check_failure_count += 1
+            # a status check is retried on the next tick, so the batch's
+            # transient limit bounds its consecutive transient failures
+            if batch.max_transient_retries is not None and is_transient_failure(
+                self._retry_config, e
+            ):
+                batch.consecutive_transient_check_failure_count += 1
             log_batch(
                 f"Error {batch.consecutive_check_failure_count} checking batch {batch.id}. Error: {e}"
             )
@@ -341,6 +379,16 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
                     batch,
                     e,
                 )
+            elif (
+                batch.max_transient_retries is not None
+                and batch.consecutive_transient_check_failure_count
+                > batch.max_transient_retries
+            ):
+                await self._fail_and_cleanup_inflight_batch(
+                    f"{batch.consecutive_transient_check_failure_count} consecutive transient check failures",
+                    batch,
+                    e,
+                )
             return None
 
     async def _wrapped_handle_batch_result(
@@ -350,7 +398,9 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
     ) -> None:
         @retry(
             **_with_retry_logging(
-                self._retry_config, f"_handle_batch_result({batch.id})"
+                self._retry_config,
+                f"_handle_batch_result({batch.id})",
+                batch.max_transient_retries,
             )
         )
         async def _handle() -> dict[str, ResponseT | Exception]:
@@ -505,8 +555,8 @@ def pop_batch_headers(batch: list[BatchRequest[ResponseT]]) -> dict[str, str]:
     return dict(batch[0].headers) if batch else {}
 
 
-def _batch_headers_key(request: BatchRequest[ResponseT]) -> BatchHeadersKey:
-    return tuple(sorted(request.headers.items()))
+def _batch_key(request: BatchRequest[ResponseT]) -> BatchKey:
+    return tuple(sorted(request.headers.items())), request.max_transient_retries
 
 
 def _assess_intake_queue(
@@ -604,7 +654,10 @@ def _log_retry(operation: str, retry_state: RetryCallState) -> None:
     )
 
 
-def _with_retry_logging(config: ModelRetryConfig, operation: str) -> ModelRetryConfig:
-    tweaked_retry_config: ModelRetryConfig = config.copy()
+def _with_retry_logging(
+    config: ModelRetryConfig, operation: str, max_transient_retries: int | None
+) -> ModelRetryConfig:
+    tweaked_retry_config = with_transient_retry_limit(config, max_transient_retries)
+    tweaked_retry_config = tweaked_retry_config.copy()
     tweaked_retry_config["before_sleep"] = functools.partial(_log_retry, operation)
     return tweaked_retry_config

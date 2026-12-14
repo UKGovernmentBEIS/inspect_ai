@@ -13,7 +13,11 @@ from inspect_ai.model._generate_overrides import (
     reset_generate_config_overrides,
     set_generate_config_override,
 )
-from inspect_ai.model._retry import batch_admin_retry_config, model_retry_config
+from inspect_ai.model._retry import (
+    batch_admin_retry_config,
+    model_retry_config,
+    with_transient_retry_limit,
+)
 
 
 @pytest.mark.parametrize(
@@ -101,8 +105,9 @@ async def test_model_retry_override(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def test_batch_retry_limits_per_operation() -> None:
-    config = batch_admin_retry_config(
-        "m", GenerateConfig(max_retries=3, max_transient_retries=1), lambda ex: True
+    config = with_transient_retry_limit(
+        batch_admin_retry_config("m", GenerateConfig(max_retries=3), lambda ex: True),
+        1,
     )
 
     @retry(**config)

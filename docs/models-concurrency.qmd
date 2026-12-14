@@ -147,6 +147,8 @@ Inspect uses the provider's retry classification. Providers that return only `Tr
 
 When you set a transient limit, token counting and native compaction use both retry limits and the timeout from the effective request configuration. Without it, those operations keep the limits and timeout set on the model.
 
+With [batch processing](models-batch.qmd), requests with different transient limits go in separate batches. A batch's limit applies to its creation and result retrieval, and to consecutive transient failures of its status checks. OpenAI background response polling uses a separate retry policy.
+
 You can put a limit on the total time for retries using the `--timeout` option:
 
 ``` bash
