@@ -59,6 +59,8 @@ from inspect_ai.model._providers._bedrock_family import (
         ("meta.llama3-8b-instruct-v1:0", LLAMA_3_8B_70B),
         ("mistral.mistral-large-2402-v1:0", MISTRAL_LARGE_2024),
         ("mistral.mistral-large-2407-v1:0", MISTRAL_LARGE_2024),
+        # a family registered for an ARN, in the model's own spelling
+        ("mistralai/Mistral-Large-Instruct-2407", MISTRAL_LARGE_2024),
         # Mistral Large 3 takes far more than the 2024 models' 8,192 tokens
         ("mistral.mistral-large-3-675b-instruct", UNRECOGNIZED),
         ("mistral.mistral-7b-instruct-v0:2", MISTRAL_7B),

@@ -214,7 +214,7 @@ _CLAUDE_WITHOUT_PROMPT_CACHE = (
 _NOVA_1 = re.compile(r"(?:^|[./])amazon\.nova-(?:micro|lite|pro|premier)-v1(?::|$)")
 _LLAMA_3_8B_70B = ("llama3-70", "llama3-8", "llama-3-70", "llama-3-8")
 _LLAMA_3_1_AND_3_3 = re.compile(r"llama-?3[-.](?:1-(?:8|70)b|3-70b)")
-_MISTRAL_LARGE_2024 = ("mistral-large-2402", "mistral-large-2407")
+_MISTRAL_LARGE_2024 = re.compile(r"mistral-large-(?:instruct-)?24(?:02|07)")
 
 
 def bedrock_family(name: str) -> BedrockFamily:
@@ -243,7 +243,7 @@ def bedrock_family(name: str) -> BedrockFamily:
         return LLAMA_3
     if "llama4" in name or "llama-4" in name:
         return LLAMA_4
-    if any(model in name for model in _MISTRAL_LARGE_2024):
+    if _MISTRAL_LARGE_2024.search(name):
         return MISTRAL_LARGE_2024
     if "mistral-7b" in name:
         return MISTRAL_7B
