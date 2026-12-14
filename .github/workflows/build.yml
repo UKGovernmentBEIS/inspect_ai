@@ -152,6 +152,7 @@ jobs:
     outputs:
       sandbox_tools: ${{ steps.areas.outputs.sandbox_tools }}
       docs: ${{ steps.areas.outputs.docs }}
+      log_formats: ${{ steps.areas.outputs.log_formats }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
@@ -162,6 +163,11 @@ jobs:
               - 'src/inspect_sandbox_tools/**'
             docs:
               - 'docs/**'
+              - 'uv.lock'
+            log_formats:
+              - 'src/inspect_ai/log/**'
+              - 'src/inspect_ai/event/**'
+              - 'scripts/log-formats/**'
               - 'uv.lock'
 
   # Validate the Quarto docs site whenever docs change — on docs-only PRs
@@ -377,6 +383,47 @@ jobs:
 
       - name: Test with pytest
         run: uv run --no-sync pytest src/inspect_sandbox_tools/tests/ -ra --color=yes
+
+      - name: Minimize uv cache
+        if: ${{ !cancelled() }}
+        run: uv cache prune --ci
+
+  # Check EEE and ATIF conversion output with EEE's and Harbor's own
+  # validators, at the schema versions Inspect pins (design/log-extras.md,
+  # "Schema versions"). The validators need Python 3.12+ and are not Inspect
+  # dependencies, so they run in their own venv from a hashed lock
+  # (scripts/log-formats/requirements.txt; its header is the command that
+  # regenerates it).
+  log-formats:
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.log_formats == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          filter: "blob:none"
+
+      - name: Install Python dependencies
+        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        with:
+          versions: locked
+          python-version: "3.12"
+
+      - name: Convert fixture logs
+        run: uv run --no-sync python scripts/log-formats/convert_fixtures.py "$RUNNER_TEMP/log-formats"
+
+      - name: Install validators
+        run: |-
+          uv venv --python 3.12 "$RUNNER_TEMP/validators"
+          uv pip sync --python "$RUNNER_TEMP/validators/bin/python" --require-hashes scripts/log-formats/requirements.txt
+
+      - name: Validate
+        run: |-
+          PATH="$RUNNER_TEMP/validators/bin:$PATH" "$RUNNER_TEMP/validators/bin/python" scripts/log-formats/validate.py "$RUNNER_TEMP/log-formats"
 
       - name: Minimize uv cache
         if: ${{ !cancelled() }}
