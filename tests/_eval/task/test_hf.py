@@ -823,7 +823,7 @@ def test_hf_scorer_rescoring_keeps_eval_yaml_rules(monkeypatch, tmp_path):
         [{"name": "model_graded_qa", "args": {"template": "grade.txt"}}],
     )
     log = eval("hf/org/repo", model="mockllm/model", score=False)[0]
-    assert log.eval.scorers[0].metadata["eval_yaml"] is True
+    assert log.eval.scorers[0].metadata["inspect_ai/eval_yaml"] is True
 
     # rebuilt with the built-in factory and the template as text
     rescored = score(
@@ -840,3 +840,112 @@ def test_hf_scorer_rescoring_keeps_eval_yaml_rules(monkeypatch, tmp_path):
     ]
     assert "grade.txt" in prompts
     assert not any("file template" in p for p in prompts)
+
+
+def test_hf_task_refuses_a_replaced_built_in(monkeypatch, tmp_path):
+    from inspect_ai._util.error import PrerequisiteError
+    from inspect_ai._util.registry import _registry, registry_key
+
+    def replacement(**kwargs):
+        raise AssertionError("replacement built")
+
+    monkeypatch.setitem(
+        _registry, registry_key("scorer", "inspect_ai/match"), replacement
+    )
+    with pytest.raises(PrerequisiteError, match="'inspect_ai/match' is registered"):
+        _hf_tasks(monkeypatch, tmp_path, [{"name": "generate"}], [{"name": "match"}])
+
+
+def test_rescoring_ignores_unnamespaced_eval_yaml_metadata():
+    from inspect_ai import Task, eval
+    from inspect_ai._eval.score import resolve_scorers
+    from inspect_ai._util.registry import _registry, registry_info, registry_key
+    from inspect_ai.dataset import Sample
+    from inspect_ai.scorer import Score, accuracy, scorer
+
+    @scorer(metrics=[accuracy()], name="tagged_scorer", eval_yaml=True)
+    def tagged_scorer():
+        async def score(state, target):
+            return Score(value=1)
+
+        return score
+
+    try:
+        log = eval(
+            Task(dataset=[Sample(input="hi")], scorer=tagged_scorer()),
+            model="mockllm/model",
+            display="none",
+        )[0]
+        assert log.eval.scorers[0].metadata == {"eval_yaml": True}
+        rebuilt = resolve_scorers(log)
+        assert registry_info(rebuilt[0]).name == "tagged_scorer"
+    finally:
+        _registry.pop(registry_key("scorer", "tagged_scorer"), None)
+
+
+@pytest.fixture
+def hf_grader_spec(monkeypatch, tmp_path):
+    """`hf/org/repo` with a spec that names a grader `model`."""
+    _hf_spec(
+        monkeypatch,
+        tmp_path,
+        [{"name": "generate"}],
+        [{"name": "model_graded_qa", "args": {"model": "openai/gpt-4o"}}],
+    )
+
+
+def _enqueues_hub_task(errors):
+    from inspect_ai import enqueue_task
+    from inspect_ai.solver import solver
+
+    @solver
+    def enqueue_hub_task():
+        async def solve(state, generate):
+            try:
+                enqueue_task("hf/org/repo")
+            except Exception as ex:
+                errors.append(str(ex))
+            return state
+
+        return solve
+
+    return enqueue_hub_task()
+
+
+@pytest.mark.usefixtures("hf_grader_spec")
+def test_queued_hub_task_ignores_its_creators_grader_role():
+    from inspect_ai import Task, eval
+    from inspect_ai.dataset import Sample
+
+    errors: list[str] = []
+    parent = Task(
+        dataset=[Sample(input="hi")],
+        solver=_enqueues_hub_task(errors),
+        model_roles={"grader": _grader("GRADE: C")},
+        name="parent",
+    )
+    logs = eval(parent, model="mockllm/model", display="none")
+    assert [log.eval.task for log in logs] == ["parent"]
+    assert len(errors) == 1 and "argument 'model'" in errors[0]
+
+
+@pytest.mark.usefixtures("hf_grader_spec")
+def test_queued_hub_task_uses_the_runs_grader_role():
+    from inspect_ai import Task, eval
+    from inspect_ai.dataset import Sample
+
+    errors: list[str] = []
+    parent = Task(
+        dataset=[Sample(input="hi")],
+        solver=_enqueues_hub_task(errors),
+        name="parent",
+    )
+    logs = eval(
+        parent,
+        model="mockllm/model",
+        model_roles={"grader": _grader("GRADE: C")},
+        display="none",
+    )
+    assert errors == []
+    hub = next(log for log in logs if log.eval.task == "hf/org/repo")
+    assert hub.samples[0].scores["model_graded_qa"].value == "C"

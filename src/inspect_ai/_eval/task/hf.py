@@ -25,6 +25,7 @@ from inspect_ai._util.registry import (
     DisallowedRegistryArg,
     create_registry_object,
     registry_info,
+    registry_lookup,
     set_registry_info,
 )
 from inspect_ai._util.version import verify_required_version
@@ -126,8 +127,8 @@ HF_SCORER_ARGS: dict[str, dict[str, Any]] = {
 }
 """Arguments an `eval.yaml` may pass to each scorer, with their types."""
 
-HF_SCORER_METADATA = "eval_yaml"
-"""Registry metadata key that marks a scorer built from an `eval.yaml`."""
+HF_SCORER_METADATA = "inspect_ai/eval_yaml"
+"""Registry metadata key that marks a scorer built from an `eval.yaml` (value `True`)."""
 
 
 @dataclass
@@ -214,8 +215,9 @@ def _hf_spec_args(
         if arg not in schema:
             supported = ", ".join(f"'{a}'" for a in schema) or "none"
             advice = (
-                " The grader model is set by the eval (for example "
-                "`--model-role grader=<model>`), not by eval.yaml."
+                " eval.yaml cannot choose the grader model. Start a new eval "
+                "with a grader role (`inspect eval --model-role grader=<model>`, "
+                "or `model_roles` in Python); `inspect eval-retry` cannot add one."
                 if arg == "model" and name.startswith("model_graded")
                 else ""
             )
@@ -251,6 +253,14 @@ def _hf_grader_args(task_name: str, name: str, args: dict[Any, Any]) -> dict[Any
     return args
 
 
+def _hf_builtin(kind: Literal["solver", "scorer"], name: str) -> object:
+    """The built-in solver or scorer factory exported under `name`."""
+    import inspect_ai.scorer
+    import inspect_ai.solver
+
+    return getattr(inspect_ai.solver if kind == "solver" else inspect_ai.scorer, name)
+
+
 def _hf_create(
     task_name: str,
     kind: Literal["solver", "scorer"],
@@ -259,7 +269,8 @@ def _hf_create(
 ) -> object:
     """Create a built-in solver or scorer from `eval.yaml` arguments.
 
-    `name` always selects the built-in factory, not a same-name registration.
+    `name` always selects the built-in factory: a same-name registration is
+    not used, and a registration that replaces the built-in is refused.
     No model or registry object is built from the arguments, and template
     arguments are used as literal text, never read as a file or URL.
     Scorers are marked with `HF_SCORER_METADATA` so that rescoring a log
@@ -270,13 +281,19 @@ def _hf_create(
         raise PrerequisiteError(
             f"Task '{task_name}' {kind} '{name}' is not supported in eval.yaml."
         )
+    qualified = f"{PKG_NAME}/{name}"
+    if registry_lookup(kind, qualified) is not _hf_builtin(kind, name):
+        raise PrerequisiteError(
+            f"Task '{task_name}' {kind} '{name}' cannot be created from eval.yaml: "
+            f"'{qualified}' is registered by code other than Inspect."
+        )
     if kind == "scorer":
         args = _hf_grader_args(task_name, name, args)
     _hf_spec_args(task_name, kind, name, args, schema)
     try:
         with literal_resources():
             created = create_registry_object(
-                kind, f"{PKG_NAME}/{name}", args, allowed_types=frozenset()
+                kind, qualified, args, allowed_types=frozenset()
             )
     except DisallowedRegistryArg as ex:
         raise PrerequisiteError(

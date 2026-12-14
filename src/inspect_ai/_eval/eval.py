@@ -1308,6 +1308,9 @@ def _resolve_enqueued_tasks(
 
     def resolve() -> list[ResolvedTask]:
         resolved_roles = resolve_model_roles(model_roles)
+        # as in eval_resolve_tasks(), task construction sees the run's roles,
+        # not those of the task that called enqueue_task()
+        init_model_roles(resolved_roles or {})
         resolved: list[ResolvedTask] = []
         for m in models:
             init_active_model(m, config)
@@ -1330,9 +1333,9 @@ def _resolve_enqueued_tasks(
     # fork), this runs synchronously wherever enqueue_task() is called — which
     # may be inside a running solver / scorer / tool, or a sample/task_complete
     # callback. init_active_model() mutates the active-model and active
-    # generate-config ContextVars, so running it in the caller's context would
-    # swap that sample's active model out from under it; the copy keeps those
-    # mutations local to resolution.
+    # generate-config ContextVars (and init_model_roles() the roles), so
+    # running it in the caller's context would swap that sample's active model
+    # out from under it; the copy keeps those mutations local to resolution.
     resolved = [
         replace(resolved_task, input_media_policy="inline_only")
         for resolved_task in copy_context().run(resolve)

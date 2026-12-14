@@ -1142,7 +1142,7 @@ def resolve_scorers(
     elif log.eval.scorers is not None:
         return [
             hf_scorer_from_log(log.eval.task, score.name, score.options or {})
-            if (score.metadata or {}).get(HF_SCORER_METADATA)
+            if (score.metadata or {}).get(HF_SCORER_METADATA) is True
             else scorer_from_log_name(score.name, task_path, **(score.options or {}))
             for score in log.eval.scorers
         ]

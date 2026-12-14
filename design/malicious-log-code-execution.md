@@ -445,7 +445,8 @@ That file chooses the dataset (loaded with `trust=False`, so no dataset script
 runs) and the arguments of the solvers and scorers it names. The names are
 `Literal` allowlists of built-in solvers and scorers, created from the
 registry by their `inspect_ai/` name (never parsed as a path, and never a
-same-name registration from another package). Each name has an argument schema
+same-name registration from another package; a registration that replaces the
+built-in entry is refused). Each name has an argument schema
 (`HF_SOLVER_ARGS`, `HF_SCORER_ARGS` in `_eval/task/hf.py`): the argument
 names it accepts, each a plain value (string, number, boolean or list of
 strings), checked with Pydantic strict validation. An unknown name or a value
@@ -453,7 +454,9 @@ of the wrong type is refused with a `PrerequisiteError` naming the task, the
 solver or scorer and the argument. The schemas leave out `model`: a
 model-graded scorer uses the eval's grader role or model. When a spec names a
 grader `model` and the eval binds a `grader` role, the argument is dropped
-with a warning; otherwise it is refused (decision: Ransom, 2026-12-14). They
+with a warning; otherwise it is refused (decision: Ransom, 2026-12-14). A task
+added with `enqueue_task()` is built with the run's roles, not those of the
+task that added it. They
 also leave out every
 `generate` setting that changes where or with what headers a request is sent;
 `generate` takes only sampling settings. The checked arguments are created
@@ -461,8 +464,8 @@ with `create_registry_object(..., allowed_types=frozenset())`, so a model or
 registry dict cannot be built even if a schema admitted a dict, and inside
 `literal_resources()`, so `resource()` returns template arguments as literal
 text instead of reading a file or URL they name. These scorers carry
-`eval_yaml: true` in their recorded metadata, and `resolve_scorers()` rebuilds
-a scorer so marked with the same rules when a log is scored again (a log
+`inspect_ai/eval_yaml: true` in their recorded metadata, and `resolve_scorers()`
+rebuilds a scorer so marked with the same rules when a log is scored again (a log
 cannot use the marker to loosen them). The file is read only up to 1 MiB, and
 YAML aliases are refused (decision: Ransom, 2026-12-11).
 
