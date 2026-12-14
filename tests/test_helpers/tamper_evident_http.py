@@ -70,7 +70,6 @@ class HttpServerStore:
     """The store ``STORE`` on a running server, as the tests of evals use a store."""
 
     endpoint: str
-    root: Path
 
     @property
     def url(self) -> str:

@@ -1,7 +1,6 @@
 """Where the server keeps records: the ``Backend`` interface and the folder backend."""
 
 import abc
-import errno
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,19 +31,11 @@ class Backend(abc.ABC):
         """Create the record from the file at ``temp_path``, durably. False: the key exists.
 
         The app removes ``temp_path`` afterwards.
-
-        Raises:
-           ValueError: The backend can never store this key (the app answers
-              ``400``, which the client does not retry).
         """
 
     @abc.abstractmethod
     def read(self, store: str, key: str) -> bytes | None:
-        """The record's bytes, or None if there is no record at ``key``.
-
-        Raises:
-           ValueError: The backend can never hold this key (``400``).
-        """
+        """The record's bytes, or None if there is no record at ``key``."""
 
     @abc.abstractmethod
     def list(self, store: str) -> list[Entry]:
@@ -81,12 +72,8 @@ class FolderBackend(Backend):
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             os.link(temp_path, path)
-        except (FileExistsError, NotADirectoryError):
-            # the key, or a folder or record on its path, exists
+        except FileExistsError:
             return False
-        except OSError as ex:
-            _raise_if_name_too_long(ex)
-            raise
         folder = path.parent
         while True:
             _fsync_dir(folder)
@@ -98,11 +85,8 @@ class FolderBackend(Backend):
         path = self.store_dir(store) / key
         try:
             return path.read_bytes()
-        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        except FileNotFoundError:
             return None
-        except OSError as ex:
-            _raise_if_name_too_long(ex)
-            raise
 
     def list(self, store: str) -> list[Entry]:
         """Every record; raises ``OSError`` if any folder cannot be read, never a partial list."""
@@ -127,14 +111,6 @@ def make_dirs_durable(path: Path, mode: int = 0o777) -> None:
 
 def _raise(ex: OSError) -> None:
     raise ex
-
-
-def _raise_if_name_too_long(ex: OSError) -> None:
-    """A key the filesystem can never hold is the caller's error (``ValueError``), not the server's."""
-    if ex.errno == errno.ENAMETOOLONG:
-        raise ValueError(
-            "A key segment is longer than the server's filesystem allows."
-        ) from ex
 
 
 def _fsync_dir(path: Path) -> None:

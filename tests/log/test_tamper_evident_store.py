@@ -227,7 +227,7 @@ def any_store_env(
         return
     root = tmp_path_factory.mktemp("store")
     with http_tamper_evident_server(root) as endpoint:
-        store = HttpServerStore(endpoint, root)
+        store = HttpServerStore(endpoint)
         for key, value in store.host_env().items():
             monkeypatch.setenv(key, value)
         yield store
@@ -282,11 +282,7 @@ class CleanRun(NamedTuple):
         ).records
 
     def read(self, key: str) -> bytes:
-        s3 = self.store.client(self.store.admin)
-        body: bytes = s3.get_object(Bucket=BUCKET, Key=f"{self.store.prefix}/{key}")[
-            "Body"
-        ].read()
-        return body
+        return self.store.read(key)
 
     def put(self, key: str, body: str | bytes, if_none_match: bool = True) -> None:
         """Put as the eval host: it can add keys, never read or delete them."""

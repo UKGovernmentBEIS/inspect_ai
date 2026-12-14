@@ -535,8 +535,9 @@ eval with no closing record is inconclusive, also after a retry closes.
     every ancestor up to the store folder are fsynced before `201`. Temp
     files are outside the record tree, so a key segment that starts with a
     dot works. `serve` takes an exclusive lock on `ROOT/lock` before it
-    empties `ROOT/tmp`. Key segments must match `[A-Za-z0-9_.~%-]+` (the
-    output alphabet of `quote(safe="")`) and not be `.` or `..`.
+    empties `ROOT/tmp`. Key segments must match `[A-Za-z0-9_.~%-]{1,255}` (the
+    output alphabet of `quote(safe="")`, within the usual file name
+    limit) and not be `.` or `..`.
 28. **One `Backend` and `create_app(backend, tokens)` for relays.** Auth,
     key rules and the size cap are in the app; a backend has `temp_dir`
     (where the app streams the body), `create(store, key, temp_path)`,
@@ -796,9 +797,9 @@ HTTP store:
   file, can change any record. The server has no equivalent of COMPLIANCE
   retention, and no versions, so the checker cannot report an overwrite or
   a delete there.
-- Each key segment is a file name: a segment over the filesystem's limit
-  (often 255 bytes, about 29 CJK characters of sample id) fails the write
-  and stops the eval. On a case-insensitive filesystem, two sample ids that
+- Each key segment is a file name: the server refuses a segment over 255
+  bytes (about 29 CJK characters of sample id), which fails the write and
+  stops the eval. On a case-insensitive filesystem, two sample ids that
   differ only in case map to one file, and the second write gets `409`.
   On Windows, a sample id that is a reserved device name (`con`, `nul`,
   ...) cannot be stored.

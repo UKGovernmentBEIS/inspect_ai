@@ -135,8 +135,9 @@ class HttpStore(TamperEvidentStore):
             raise ValueError(
                 f"Tamper-evident store URL must be http(s)://host[:port]/<store>: {problem}."
             )
-        self.store = parts.path.removeprefix("/")
-        self._base = f"{parts.scheme}://{parts.netloc}/v1/stores/{self.store}"
+        self._base = (
+            f"{parts.scheme}://{parts.netloc}/v1/stores/{parts.path.removeprefix('/')}"
+        )
         self._token = token
 
     @cached_property
@@ -184,7 +185,6 @@ class HttpStore(TamperEvidentStore):
             "records",
             params={"key": key},
             content=body,
-            headers={"Content-Type": "application/octet-stream"},
         )
         if r.status == 201:
             return

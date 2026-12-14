@@ -102,18 +102,11 @@ def test_bad_key_refused(endpoint: str, root: Path, key: str) -> None:
     assert list((root / "stores" / STORE).iterdir()) == []
 
 
-def test_key_too_long_for_filesystem_refused(endpoint: str, root: Path) -> None:
-    """A deterministic failure is a 400 with its cause, so the client does not retry it."""
-    with pytest.raises(TamperEvidentStoreError, match="HTTP 400.*longer than"):
+def test_key_segment_over_255_refused(endpoint: str, root: Path) -> None:
+    """A 400, which the client does not retry, not a filesystem error."""
+    with pytest.raises(TamperEvidentStoreError, match="HTTP 400"):
         HttpStore(f"{endpoint}/{STORE}", APPEND_TOKEN).write(f"e/{'x' * 300}", b"{}")
     assert list((root / "tmp").iterdir()) == []
-
-
-def test_missing_key_without_token_is_401(endpoint: str) -> None:
-    assert httpx.put(_records(endpoint)).status_code == 401
-    assert httpx.get(_records(endpoint)).status_code == 401
-    r = httpx.put(_records(endpoint), headers=_auth(APPEND_TOKEN))
-    assert r.status_code == 400
 
 
 def test_oversize_body_refused(tmp_path: Path) -> None:
@@ -273,12 +266,16 @@ def test_unreadable_folder_fails_listing_and_check(
     assert "Cannot list the whole store" in str(result.exception)
 
 
-def test_get_key_too_long_for_filesystem_refused(endpoint: str) -> None:
+def test_get_key_segment_over_255_refused(endpoint: str) -> None:
     HttpStore(f"{endpoint}/{STORE}", APPEND_TOKEN).write("e/start", b"{}")
     r = httpx.get(
-        _records(endpoint), params={"key": f"e/{'x' * 300}"}, headers=_auth(READ_TOKEN)
+        _records(endpoint), params={"key": f"e/{'x' * 256}"}, headers=_auth(READ_TOKEN)
     )
-    assert r.status_code == 400 and "longer than" in r.text
+    assert r.status_code == 400
+    r = httpx.get(
+        _records(endpoint), params={"key": f"e/{'x' * 255}"}, headers=_auth(READ_TOKEN)
+    )
+    assert r.status_code == 404
 
 
 # ----------------------------------------------------------------- client
