@@ -3979,6 +3979,61 @@ def test_eval_retry_of_rescored_log_has_no_findings(
     assert "2 eval(s), 4 sample(s) compared, 0 finding(s)." in result.output
 
 
+def test_unreadable_eval_rescore_nonce_and_retry(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    tamper_check_cli: TamperCheckCli,
+    failures: Path,
+) -> None:
+    """A retry of a rescored eval whose records are then unreadable.
+
+    The first eval is rescored with a wrong nonce, retried from its
+    rescored .eval file (the retry reuses s1), and gets an unreadable
+    record. Its start record is readable, so the rescore's records are
+    still checked against its nonce. The retry's s1, which the first eval
+    closed, is not compared, and its finding names the first eval.
+    """
+    log = retried_task_run(evalhost_env, tmp_path, failures, s0_failures=1)
+    first = log.eval.eval_id
+    rescore(Path(log.location), "append", store=evalhost_env, nonce=FORGED_NONCE)
+    retry = eval_retry(
+        log.location,
+        log_dir=str(tmp_path),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )[0]
+    assert retry.status == "success", retry.error
+    record = json.loads(
+        SampleRecord(
+            eval_id=first,
+            nonce=FORGED_NONCE,
+            sample=SampleAttemptRef(sample_id="s0", epoch=1, attempt=9),
+            seq=1,
+            rows=BufferRows(),
+        ).model_dump_json()
+    )
+    record["version"] = STORE_VERSION + 1
+    evalhost_env.client(evalhost_env.evalhost).put_object(
+        Bucket=BUCKET,
+        Key=f"{evalhost_env.prefix}/{first}/s0.1/9/1",
+        Body=json.dumps(record),
+        IfNoneMatch="*",
+    )
+
+    result = tamper_check_cli(evalhost_env, tmp_path)
+    assert_fails_with(result, "unreadable_record", "nonce", "unstored_sample")
+    assert sorted(
+        rest.partition(":")[0].rpartition("/")[2]
+        for kind, rest in result.findings()
+        if kind == "nonce"
+    ) == ["closing", "s0.1", "s1.1", "start"], result.output
+    assert (
+        f"unstored_sample {retry.eval.eval_id}/s1.1: In the .eval file, reused "
+        f"from {first}/s1.1, which is not compared: the records of {first} are "
+        "not checked (see its unreadable_record or missing_start finding)."
+    ) in result.output
+
+
 def stored_rescore_record(
     store: MotoStore, eval_id: str, sample_part: str
 ) -> RescoreSampleRecord:

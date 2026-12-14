@@ -456,12 +456,12 @@ def _read_eval(
 
     start = stored.get(f"{eval_id}/{START}")
     assert start is None or isinstance(start, StartRecord)
-    prior_eval_id = start.prior_eval_id if start else None
     if any(f.kind == "unreadable_record" for f in findings):
-        return _unchecked_eval(findings, prior_eval_id, keys)
+        return _unchecked_eval(findings, start, keys)
     if start is None:
         finding("missing_start", "No start record.")
         return _unchecked_eval(findings, None, keys)
+    prior_eval_id = start.prior_eval_id
     nonce = start.nonce
 
     # attempts: "<eval>/<sample>.<epoch>/<attempt>/<seq|closing>"
@@ -506,7 +506,7 @@ def _read_eval(
                 f"Cannot rebuild the events of {prefix} from its records: {ex}",
                 prefix,
             )
-            return _unchecked_eval(findings, prior_eval_id, keys)
+            return _unchecked_eval(findings, start, keys)
         closing = records.get(CLOSING)
         if closing is None:
             stopped.append(prefix)
@@ -544,12 +544,14 @@ def _read_eval(
 
 
 def _unchecked_eval(
-    findings: list[Finding], prior_eval_id: str | None, keys: list[str]
+    findings: list[Finding], start: StartRecord | None, keys: list[str]
 ) -> _StoredEval:
     """An eval whose records are not checked further, with the findings that say why.
 
-    Its retry lineage stays, and its sample closing keys (listed, even if
-    unreadable) say which samples it closed itself.
+    A readable start record's prior eval id and nonce stay: the retry
+    lineage, and the nonce its rescores are checked against. Its sample
+    closing keys (listed, even if unreadable) say which samples it closed
+    itself.
     """
     return _StoredEval(
         findings,
@@ -557,8 +559,8 @@ def _unchecked_eval(
         set(),
         None,
         {},
-        prior_eval_id,
-        None,
+        start.prior_eval_id if start else None,
+        start.nonce if start else None,
         frozenset(
             key.split("/")[1]
             for key in keys
@@ -625,7 +627,7 @@ def _compare_eval_file(
                 "missing_eval_file", "No .eval file in the log dir has this eval id."
             )
         return _Compared(findings, 0, named_by)
-    if stored.nonce is None:
+    if _unchecked(stored):
         return _Compared(findings, 0)
 
     # a sample closed in the store may stop before it is logged (a cancel,
@@ -661,11 +663,12 @@ def _compare_eval_file(
     unstored: set[str] = set()
     for sample_part in sorted(eval_file_samples - stored.final_attempts.keys()):
         earlier = _earlier_attempt(evals, stored.prior_eval_id, sample_part)
-        if earlier is None:
+        if earlier is None or isinstance(earlier, str):
             unstored.add(sample_part)
             finding(
                 "unstored_sample",
-                "In the .eval file, with no closed attempt in the store"
+                earlier
+                or "In the .eval file, with no closed attempt in the store"
                 + (
                     f" for this eval, the prior eval {stored.prior_eval_id} "
                     "or the evals it reused from."
@@ -912,13 +915,14 @@ def _rescored(sample: EvalSample, step: _RescoreStep) -> EvalSample:
 
 def _earlier_attempt(
     evals: Mapping[str, _StoredEval], eval_id: str | None, sample_part: str
-) -> tuple[str, _FinalAttempt] | None:
+) -> tuple[str, _FinalAttempt] | str | None:
     """The nearest earlier eval that closed a reused sample, and its last closed attempt.
 
     A retry of a retry reuses the sample from the first retry, which reused
     it in turn. A retry that stopped running the sample keeps the copy it
-    reused, so the search goes past it. It stops (None) at an eval whose
-    records are not checked and that closed the sample itself.
+    reused, so the search goes past it. It stops at an eval whose records
+    are not checked and that closed the sample itself, and returns why the
+    sample cannot be compared. None: no earlier eval closed the sample.
     """
     found = next(
         (
@@ -929,10 +933,21 @@ def _earlier_attempt(
         ),
         None,
     )
-    return (
-        (found, evals[found].final_attempts[sample_part])
-        if found is not None and sample_part in evals[found].final_attempts
-        else None
+    if found is None:
+        return None
+    if sample_part not in evals[found].final_attempts:
+        return (
+            f"In the .eval file, reused from {found}/{sample_part}, which is not "
+            f"compared: the records of {found} are not checked (see its "
+            "unreadable_record or missing_start finding)."
+        )
+    return found, evals[found].final_attempts[sample_part]
+
+
+def _unchecked(stored: _StoredEval) -> bool:
+    """Whether the eval's records are not checked (``_unchecked_eval``)."""
+    return any(
+        f.kind in ("unreadable_record", "missing_start") for f in stored.findings
     )
 
 

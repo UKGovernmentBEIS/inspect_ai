@@ -315,9 +315,11 @@ Store checks:
   rescore gets `missing_rescore`), and goes on with the other evals, so
   one record added with eval-host keys (for example in an archive storage
   class or under another KMS key) does not leave the other evals under the
-  prefix unchecked. A readable start record's `prior_eval_id` is kept, so
-  the eval's retries stay linked (`prior_without_file`, reused samples,
-  settled samples). The docs' bucket policy has a statement
+  prefix unchecked. A readable start record's `prior_eval_id` and nonce
+  are kept, so the eval's retries stay linked (`prior_without_file`,
+  reused samples, settled samples) and its rescores are checked against
+  the nonce. A later retry's copy of a sample that the eval closed itself
+  (it has a sample closing key) is `unstored_sample`, naming the eval. The docs' bucket policy has a statement
   (`DenyEncryptionHeaders`) that refuses a put naming SSE-S3, SSE-KMS or
   DSSE-KMS encryption, so each record gets the bucket's default
   encryption.
