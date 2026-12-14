@@ -473,7 +473,9 @@ Re-running the Release workflow is safe at any point.
   publish a tag that is not on `main`. It runs the workflow and actions as
   they are at the tag, so it cannot publish a tag whose publish steps are
   broken (such as 0.3.279); use the recovery dispatch of `release.yml`. Dispatch `npm-publish.yml` on the tag
-  with dry-run unchecked.
+  with dry-run unchecked. A dry run applies npm's publish checks to the build
+  tarball only; the extraction, manifest checks and repack run in the publish
+  job, which a dry run skips.
 
 None of these deploy the docs; the next release's deploy includes their
 changes.

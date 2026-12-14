@@ -253,7 +253,7 @@ def run_package_check(
 def _npm_tar_loads() -> bool:
     """Whether the step script can load tar from the npm on PATH."""
     node, npm = shutil.which("node"), shutil.which("npm")
-    if sys.platform == "win32" or shutil.which("jq") is None or not node or not npm:
+    if sys.platform == "win32" or not node or not npm:
         return False
     npm_dir = pathlib.Path(npm).resolve().parents[1]
     script = 'require("module").createRequire(process.argv[1] + "/package.json")("tar")'
@@ -262,7 +262,7 @@ def _npm_tar_loads() -> bool:
 
 
 _no_package_check = not _npm_tar_loads()
-_needs = "needs a POSIX shell, jq, node, and an npm whose tar module loads"
+_needs = "needs a POSIX shell, node, and an npm whose tar module loads"
 
 
 @pytest.mark.skipif(_no_package_check, reason=_needs)
@@ -293,6 +293,7 @@ def test_package_check_hands_npm_an_absolute_package_directory(
         ("00.3.286-beta.1761500000", "main", "true", False),
         ("0.3.286-beta.01761500000", "main", "true", False),
         ("9007199254740992.0.0", "9007199254740992.0.0", "", False),
+        ("0.3.286-beta." + "1" * 300, "main", "true", False),
     ],
 )
 def test_package_check_publishes_only_the_release_version(
@@ -524,6 +525,10 @@ def test_package_check_publishes_the_manifest_it_validated(
             "the package",
         ),
         ({"files": "lib"}, "Package manifest files is not a list"),
+        (
+            {"repository": {"directory": 1}},
+            "Package manifest has a number, which the viewer manifest does not use",
+        ),
     ],
 )
 def test_package_check_accepts_only_the_manifest_the_viewer_uses(
@@ -600,6 +605,7 @@ def test_package_check_accepts_the_viewer_manifest(tmp_path: pathlib.Path) -> No
     )
     assert check.returncode == 0, check.stdout
     directory = pathlib.Path(check.outputs["directory"])
+    assert json.loads((directory / "package.json").read_text()) == manifest
     assert repack(tmp_path, directory) == checked_files(directory)
 
 

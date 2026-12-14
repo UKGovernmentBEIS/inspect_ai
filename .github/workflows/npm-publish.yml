@@ -254,6 +254,14 @@ jobs:
             if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest)) {
               refuse("Package manifest is not a JSON object");
             }
+            // A JSON number may not survive the rewrite below unchanged (1e400,
+            // -0, a large integer), and the viewer manifest has none.
+            const hasNumber = (value) =>
+              typeof value === "number" ||
+              (value !== null && typeof value === "object" && Object.values(value).some(hasNumber));
+            if (hasNumber(manifest)) {
+              refuse("Package manifest has a number, which the viewer manifest does not use");
+            }
             for (const key of Object.keys(manifest)) {
               if (!MANIFEST_KEYS.includes(key)) {
                 refuse(`Package manifest sets ${JSON.stringify(key)}, which the viewer package does not use`);
@@ -295,8 +303,8 @@ jobs:
               );
             }
             const parts = version.split("-")[0].split(".");
-            if (parts.some((part) => !Number.isSafeInteger(Number(part)))) {
-              refuse(`Package version ${JSON.stringify(version)} has a number npm cannot publish`);
+            if (version.length > 256 || parts.some((part) => !Number.isSafeInteger(Number(part)))) {
+              refuse(`Package version ${JSON.stringify(version)} is not one npm can publish`);
             }
             if (!prerelease && version !== process.env.TAG) {
               refuse(
