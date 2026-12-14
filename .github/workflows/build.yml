@@ -990,6 +990,15 @@ jobs:
           "$RUNNER_TEMP/build-env/bin/python" -m build --no-isolation --sdist --wheel
           ls -l dist
 
+      # Apache 2.0 (section 4(a)) requires a copy of Harbor's license with the
+      # ATIF models vendored from it.
+      - name: Check the sdist and wheel carry vendored licenses
+        if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.filter.outputs.package_readme == 'true'
+        run: |
+          license=inspect_ai/log/_formats/LICENSE-harbor
+          unzip -l dist/*.whl | grep -q "$license"
+          tar -tzf dist/*.tar.gz | grep -q "src/$license"
+
       # conda-forge and --no-binary installs build from the sdist, so check that
       # it still builds a wheel. The output stays out of dist/.
       - name: Build a wheel from the sdist
