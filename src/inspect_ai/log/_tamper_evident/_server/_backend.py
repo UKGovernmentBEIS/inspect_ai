@@ -107,15 +107,14 @@ class FolderBackend(Backend):
 
 
 def make_dirs_durable(path: Path, mode: int = 0o777) -> None:
-    """``mkdir -p``, then fsync ``path``, each folder it created, and the parent of the highest.
+    """``mkdir -p``, then fsync ``path`` and every folder above it, up to the filesystem root.
 
-    ``path`` and its parent are fsynced also when they exist: a server
-    stopped between making a folder and fsyncing its parent leaves the
-    folder's entry not yet on disk.
+    Every one, also those that existed: a start stopped between making a
+    folder and fsyncing its parent leaves the folder's entry not yet on
+    disk, at any level it created.
     """
-    chain = [p for p in [path, *path.parents] if not p.exists()] or [path]
     path.mkdir(mode=mode, parents=True, exist_ok=True)
-    for folder in [*chain, chain[-1].parent]:
+    for folder in [path, *path.parents]:
         _fsync_dir(folder)
 
 

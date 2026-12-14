@@ -219,14 +219,8 @@ def test_new_folders_made_durable_at_start(
     root = tmp_path / "new" / "root"
     make_dirs_durable(root, mode=0o700)
     prepare_root(root, TOKENS)
-    assert synced == [
-        root,
-        tmp_path / "new",
-        tmp_path,
-        root / "stores" / STORE,
-        root / "stores",
-        root,
-    ]
+    store_dir = root / "stores" / STORE
+    assert synced == [root, *root.parents, store_dir, *store_dir.parents]
 
 
 @pytest.mark.skipif(
@@ -538,11 +532,32 @@ def test_error_body_not_in_message(
     assert "SECRET" not in str(ex.value)
 
 
+@pytest.mark.parametrize("status", [403, 500, 599])
+def test_reason_phrase_not_in_message(
+    transport: Callable[[Handler], list[str]], status: int
+) -> None:
+    """The server's reason phrase can echo the request too: only the standard phrase is shown."""
+    transport(
+        lambda request: httpx.Response(
+            status, extensions={"reason_phrase": b"Bearer SECRET"}
+        )
+    )
+    with pytest.raises(TamperEvidentStoreError) as ex:
+        HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert "SECRET" not in str(ex.value)
+    standard = {403: " (Forbidden)", 500: " (Internal Server Error)", 599: ""}[status]
+    assert f"HTTP {status}{standard}" in str(ex.value)
+
+
 def test_startup_fsyncs_existing_folders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """On a restart, the root and store folders are fsynced again: an earlier start may have stopped before it did."""
-    root = tmp_path / "root"
+    """On a restart, every folder from the store folders and the root up to ``/`` is fsynced again.
+
+    An earlier start may have stopped after making several new levels above
+    the root and before fsyncing their parents.
+    """
+    root = tmp_path / "a" / "b" / "c" / "root"
     make_dirs_durable(root)
     prepare_root(root, TOKENS)
     synced: list[Path] = []
@@ -551,4 +566,6 @@ def test_startup_fsyncs_existing_folders(
     )
     make_dirs_durable(root, mode=0o700)
     prepare_root(root, TOKENS)
-    assert synced == [root, tmp_path, root / "stores" / STORE, root / "stores"]
+    store_dir = root / "stores" / STORE
+    assert synced == [root, *root.parents, store_dir, *store_dir.parents]
+    assert {tmp_path / "a", tmp_path / "a" / "b", Path(root.anchor)} <= set(synced)

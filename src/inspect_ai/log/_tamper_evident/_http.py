@@ -12,6 +12,7 @@ import re
 import time
 from datetime import datetime
 from functools import cached_property
+from http import HTTPStatus
 from typing import Any, NamedTuple
 from urllib.parse import SplitResult, urlsplit
 
@@ -278,12 +279,15 @@ class _Response(NamedTuple):
         return self.response.status_code
 
     def describe(self) -> str:
-        """The status and its standard reason, never the body.
+        """The status and its standard phrase, never anything the server sent.
 
         A record's body holds the nonce, and a server's or gateway's error
-        body can echo the request, token included.
+        body or reason phrase can echo the request, token included.
         """
-        return f"HTTP {self.status} ({self.response.reason_phrase})"
+        try:
+            return f"HTTP {self.status} ({HTTPStatus(self.status).phrase})"
+        except ValueError:
+            return f"HTTP {self.status}"
 
 
 class _ListedKey(BaseModel):
