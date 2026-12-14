@@ -177,7 +177,7 @@ class _StoredEval(NamedTuple):
     prior_eval_id: str | None
     """The eval a retry reuses samples from (the start record's)."""
     nonce: str | None
-    """The start record's nonce (None without a start record)."""
+    """The start record's nonce (None without a readable start record)."""
     unchecked_closed: frozenset[str] = frozenset()
     """For an eval whose records are not checked: the samples with a sample
     closing key, which the eval closed itself (not reused)."""
@@ -433,8 +433,9 @@ def _read_eval(
     With an ``unreadable_record`` (a record that cannot be read or parsed,
     or an attempt whose records cannot be rebuilt) or ``missing_start``
     finding, nothing else of the eval is checked and its .eval file is not
-    compared. A readable start record's prior eval id is kept, so retries
-    before and after the eval are still linked through it.
+    compared. A readable start record's prior eval id and nonce are kept:
+    retries before and after the eval are still linked through it, and its
+    rescores are checked against the nonce.
     """
     findings: list[Finding] = []
     stopped: list[str] = []
@@ -814,7 +815,8 @@ def _read_rescore(
     """Read and check one rescore's records (``lasts``: the last key parts).
 
     Each record must have the eval's nonce (``eval_nonce``; None when the
-    store has no start record of the eval, and then it is not checked).
+    store has no readable start record of the eval, and then it is not
+    checked).
     With an ``unreadable_record`` finding, nothing else of the rescore is
     checked, and samples that name it get ``missing_rescore``.
     """

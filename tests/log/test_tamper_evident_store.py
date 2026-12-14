@@ -4027,11 +4027,12 @@ def test_unreadable_eval_rescore_nonce_and_retry(
         for kind, rest in result.findings()
         if kind == "nonce"
     ) == ["closing", "s0.1", "s1.1", "start"], result.output
-    assert (
-        f"unstored_sample {retry.eval.eval_id}/s1.1: In the .eval file, reused "
-        f"from {first}/s1.1, which is not compared: the records of {first} are "
-        "not checked (see its unreadable_record or missing_start finding)."
-    ) in result.output
+    # the first eval's own .eval file is not compared, so this is the only one
+    assert [rest for kind, rest in result.findings() if kind == "unstored_sample"] == [
+        f"{retry.eval.eval_id}/s1.1: In the .eval file, reused from {first}/s1.1, "
+        f"which is not compared: the records of {first} are not checked (see its "
+        "unreadable_record or missing_start finding)."
+    ], result.output
 
 
 def stored_rescore_record(
