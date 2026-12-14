@@ -311,10 +311,13 @@ Store checks:
   wrong type or with no valid or a later `version`), or an attempt whose
   events cannot be rebuilt from its records. The finding names the key or
   the attempt, and the reason. The checker checks nothing else of that eval
-  or rescore (its `.eval` file is not compared), and goes on with the other
-  evals, so one record added with eval-host keys (for example in an
-  archive storage class or under another KMS key) does not leave the
-  other evals under the prefix unchecked. The docs' bucket policy has a statement
+  or rescore (its `.eval` file is not compared; a sample that names the
+  rescore gets `missing_rescore`), and goes on with the other evals, so
+  one record added with eval-host keys (for example in an archive storage
+  class or under another KMS key) does not leave the other evals under the
+  prefix unchecked. A readable start record's `prior_eval_id` is kept, so
+  the eval's retries stay linked (`prior_without_file`, reused samples,
+  settled samples). The docs' bucket policy has a statement
   (`DenyEncryptionHeaders`) that refuses a put naming SSE-S3, SSE-KMS or
   DSSE-KMS encryption, so each record gets the bucket's default
   encryption.

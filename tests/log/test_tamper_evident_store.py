@@ -2494,6 +2494,79 @@ def test_eval_set_retry_without_cleanup_has_no_findings(
     assert "prior_without_file " not in result.output
 
 
+def test_unreadable_retry_keeps_retry_chain(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    tamper_check_cli: TamperCheckCli,
+    failures: Path,
+) -> None:
+    """An unreadable record in the middle retry of an eval_set keeps the retries linked.
+
+    s0 fails twice, so eval_set runs the eval and two retries, and its
+    retry cleanup leaves only the last retry's .eval file. s1 is reused
+    from the first eval through the middle retry. With a record of the
+    middle retry unreadable, the report differs only by its finding: the
+    deleted .eval files are still listed as ``prior_without_file``, s1 is
+    still compared, and no sample turns inconclusive.
+    """
+    failures.write_text(json.dumps({"s0": 2}))
+    log_dir = tmp_path / "logs"
+    success, logs = eval_set(
+        retried_task(str(failures)),
+        log_dir=str(log_dir),
+        model="mockllm/model",
+        display="none",
+        max_samples=2,
+        retry_attempts=2,
+        tamper_evident_store=evalhost_env.url,
+    )
+    assert success, logs[0].error
+    assert len(list(log_dir.glob("*.eval"))) == 1
+    clean = tamper_check(evalhost_env, log_dir)
+    assert clean.findings == []
+    assert len(clean.evals) == 3
+    priors = {
+        eval_id: StartRecord.model_validate_json(
+            evalhost_env.client(evalhost_env.admin)
+            .get_object(Bucket=BUCKET, Key=f"{evalhost_env.prefix}/{eval_id}/{START}")[
+                "Body"
+            ]
+            .read()
+        ).prior_eval_id
+        for eval_id in clean.evals
+    }
+    (first,) = [e for e, prior in priors.items() if prior is None]
+    (middle,) = [e for e, prior in priors.items() if prior == first]
+    assert sorted(clean.prior_without_file) == sorted([first, middle])
+
+    record = json.loads(
+        SampleRecord(
+            eval_id=middle,
+            nonce=FORGED_NONCE,
+            sample=SampleAttemptRef(sample_id="s0", epoch=1, attempt=9),
+            seq=1,
+            rows=BufferRows(),
+        ).model_dump_json()
+    )
+    record["version"] = STORE_VERSION + 1
+    key = f"{middle}/s0.1/9/1"
+    evalhost_env.client(evalhost_env.evalhost).put_object(
+        Bucket=BUCKET,
+        Key=f"{evalhost_env.prefix}/{key}",
+        Body=json.dumps(record),
+        IfNoneMatch="*",
+    )
+
+    report = tamper_check(evalhost_env, log_dir)
+    assert [(f.kind, f.key) for f in report.findings] == [("unreadable_record", key)]
+    assert report.samples_compared == clean.samples_compared == 2
+    assert report.prior_without_file == clean.prior_without_file
+    assert report.inconclusive_samples == clean.inconclusive_samples
+    assert report.inconclusive_evals == clean.inconclusive_evals
+    result = tamper_check_cli(evalhost_env, log_dir)
+    assert_fails_with(result, "unreadable_record")
+
+
 @pytest.mark.parametrize(
     "first,retry",
     [({}, {"sample_id": ["s0"]}), ({"epochs": 2}, {"epochs": 1})],
@@ -3728,6 +3801,26 @@ def test_rescore_with_wrong_nonce(
     assert sorted(
         rest.partition(":")[0].rpartition("/")[2] for _, rest in result.findings()
     ) == ["closing", "s0.1", "start"]
+
+
+def test_unreadable_rescore_record(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
+) -> None:
+    """An unreadable record of a rescore: the rescore is not checked, and the sample that names it gets missing_rescore."""
+    rescore(clean_run.location, "append", store=clean_run.store)
+    (info,) = tamper_check(clean_run.store, clean_run.log_dir).rescores
+    name = f"{RESCORES}/{clean_run.eval_id}/{info.rescore_id}"
+    data = json.loads(clean_run.read(f"{name}/{START}"))
+    data["version"] = STORE_VERSION + 1
+    clean_run.put(f"{name}/s9.1", json.dumps(data))
+
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
+    assert_fails_with(result, "unreadable_record", "missing_rescore")
+    assert f"unreadable_record {name}/s9.1: " in result.output
+    assert (
+        f"missing_rescore {clean_run.eval_id}/s0.1/1: The sample names rescore "
+        f"{name}, which has no readable start record." in result.output
+    )
 
 
 def test_rescore_without_nonce_fails_before_scoring(

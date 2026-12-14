@@ -430,7 +430,8 @@ def _read_eval(
     With an ``unreadable_record`` (a record that cannot be read or parsed,
     or an attempt whose records cannot be rebuilt) or ``missing_start``
     finding, nothing else of the eval is checked and its .eval file is not
-    compared.
+    compared. A readable start record's prior eval id is kept, so retries
+    before and after the eval are still linked through it.
     """
     findings: list[Finding] = []
     stopped: list[str] = []
@@ -449,14 +450,15 @@ def _read_eval(
             stored[key] = _parse_record(record_type, key, read(key))
         except UnreadableRecordError as ex:
             finding("unreadable_record", str(ex), key)
-    if any(f.kind == "unreadable_record" for f in findings):
-        return _unchecked_eval(findings)
 
     start = stored.get(f"{eval_id}/{START}")
+    assert start is None or isinstance(start, StartRecord)
+    prior_eval_id = start.prior_eval_id if start else None
+    if any(f.kind == "unreadable_record" for f in findings):
+        return _unchecked_eval(findings, prior_eval_id)
     if start is None:
         finding("missing_start", "No start record.")
-        return _unchecked_eval(findings)
-    assert isinstance(start, StartRecord)
+        return _unchecked_eval(findings, None)
     nonce = start.nonce
 
     # attempts: "<eval>/<sample>.<epoch>/<attempt>/<seq|closing>"
@@ -501,7 +503,7 @@ def _read_eval(
                 f"Cannot rebuild the events of {prefix} from its records: {ex}",
                 prefix,
             )
-            return _unchecked_eval(findings)
+            return _unchecked_eval(findings, prior_eval_id)
         closing = records.get(CLOSING)
         if closing is None:
             stopped.append(prefix)
@@ -533,14 +535,14 @@ def _read_eval(
         },
         eval_closing,
         final_attempts,
-        start.prior_eval_id,
+        prior_eval_id,
         nonce,
     )
 
 
-def _unchecked_eval(findings: list[Finding]) -> _StoredEval:
+def _unchecked_eval(findings: list[Finding], prior_eval_id: str | None) -> _StoredEval:
     """An eval whose records are not checked further, with the findings that say why."""
-    return _StoredEval(findings, [], set(), None, {}, None, None)
+    return _StoredEval(findings, [], set(), None, {}, prior_eval_id, None)
 
 
 class _NotLogged(NamedTuple):
@@ -586,8 +588,6 @@ def _compare_eval_file(
         )
 
     stored = evals[eval_id]
-    if stored.nonce is None:
-        return _Compared(findings, 0)
     if eval_file is None:
         # eval_set's retry_cleanup deletes a retried eval's .eval file; the
         # retry's own .eval holds the samples it reused from it
@@ -603,6 +603,8 @@ def _compare_eval_file(
                 "missing_eval_file", "No .eval file in the log dir has this eval id."
             )
         return _Compared(findings, 0, named_by)
+    if stored.nonce is None:
+        return _Compared(findings, 0)
 
     # a sample closed in the store may stop before it is logged (a cancel,
     # or a lost reply to its closing put); only one the eval closing record
@@ -860,8 +862,12 @@ def _rescore_chain(
                 "sample did not come through."
             )
         rescore = rescores.get((ref.eval_id, ref.rescore_id))
-        if rescore is None or rescore.start is None:
+        if rescore is None:
             return f"The sample names rescore {name}, which is not in the store."
+        if rescore.start is None:
+            return (
+                f"The sample names rescore {name}, which has no readable start record."
+            )
         record = rescore.samples.get(sample_part)
         if record is None:
             return f"The sample names rescore {name}, which has no record of it."
