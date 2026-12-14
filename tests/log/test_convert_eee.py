@@ -46,6 +46,7 @@ from inspect_ai.scorer import (
     Score,
     Target,
     accuracy,
+    grouped,
     includes,
     mean,
     scorer,
@@ -296,18 +297,39 @@ def test_eee_reducers_give_per_epoch_rows(tmp_path: pathlib.Path) -> None:
     ]
 
 
-def test_eee_is_correct_reads_binary_entries(tmp_path: pathlib.Path) -> None:
-    binary = run_log(tmp_path / "binary", scorers=[number([1, 0])])
-    _, rows = read_files(write_eee(binary.location, str(tmp_path / "a"), OPTIONS))
+def test_eee_is_correct(tmp_path: pathlib.Path) -> None:
+    log = run_log(tmp_path, scorers=[number([1, 0.5])])
+    _, rows = read_files(write_eee(log.location, str(tmp_path / "eee"), OPTIONS))
     assert sorted(
         (r["evaluation"]["score"], r["evaluation"]["is_correct"]) for r in rows
     ) == [
-        (0.0, False),
+        (0.5, False),
         (1.0, True),
     ]
-    graded = run_log(tmp_path / "graded", scorers=[number([1, 0.5])])
-    _, rows = read_files(write_eee(graded.location, str(tmp_path / "b"), OPTIONS))
-    assert all(not r["evaluation"]["is_correct"] for r in rows)
+
+
+def test_eee_grouped_metric_rows(tmp_path: pathlib.Path) -> None:
+    log = run_log(
+        tmp_path,
+        samples=3,
+        outputs=["1", "1", "1"],
+        metrics=[grouped(accuracy(), "n"), stderr()],
+    )
+    aggregate, rows = read_files(
+        write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
+    )
+    assert [r["evaluation_result_id"] for r in aggregate["evaluation_results"]] == [
+        "letter/all",
+        "letter/1",
+        "letter/2",
+        "letter/3",
+        "letter/stderr",
+    ]
+    assert sorted((r["sample_id"], r["evaluation_result_id"]) for r in rows) == [
+        ("s1", "letter/all"),
+        ("s2", "letter/all"),
+        ("s3", "letter/all"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -351,6 +373,11 @@ def test_eee_score_float(value: Any, expected: float | None) -> None:
         ),
         (
             "openai-api/deepseek/deepseek-chat",
+            "DeepSeek",
+            ("deepseek/deepseek-chat", "DeepSeek"),
+        ),
+        (
+            "openai-api-completions/deepseek/deepseek-chat",
             "DeepSeek",
             ("deepseek/deepseek-chat", "DeepSeek"),
         ),
@@ -422,20 +449,11 @@ def test_eee_duplicate_result_ids_raise(tmp_path: pathlib.Path) -> None:
         write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
 
 
-def test_eee_lower_is_better(
-    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_eee_lower_is_better(tmp_path: pathlib.Path) -> None:
     log = run_log(tmp_path)
-    options = OPTIONS.model_copy(
-        update={"lower_is_better": ["letter/accuracy", "letter/typo"]}
-    )
-    with caplog.at_level(logging.WARNING):
-        aggregate, _ = read_files(
-            write_eee(log.location, str(tmp_path / "eee"), options)
-        )
+    options = OPTIONS.model_copy(update={"lower_is_better": ["letter/accuracy"]})
+    aggregate, _ = read_files(write_eee(log.location, str(tmp_path / "eee"), options))
     assert aggregate["evaluation_results"][0]["metric_config"]["lower_is_better"]
-    assert "names no evaluation_result_id of this log: letter/typo" in caplog.text
-    assert "letter/accuracy" not in caplog.text
 
 
 def test_eee_without_instances(
@@ -512,17 +530,6 @@ def test_eee_overwrite(tmp_path: pathlib.Path) -> None:
         write_eee(log.location, out, OPTIONS)
     assert write_eee(log.location, out, OPTIONS, overwrite=True) == first
 
-    # an aggregate-only overwrite refuses while the old samples file exists
-    options = OPTIONS.model_copy(update={"instances": False})
-    with pytest.raises(FileExistsError, match="Samples file"):
-        write_eee(log.location, out, options, overwrite=True)
-
-
-def test_eee_refuses_output_dir_in_shards_dir(tmp_path: pathlib.Path) -> None:
-    log = run_log(tmp_path)
-    with pytest.raises(ValueError, match="shards"):
-        write_eee(log.location, str(tmp_path / "x.shards" / "out"), OPTIONS)
-
 
 def test_eee_convert_refuses_stream_and_attachments(tmp_path: pathlib.Path) -> None:
     log = run_log(tmp_path)
@@ -555,8 +562,7 @@ def _rows(sample: EvalSample, log: EvalLog) -> list[dict[str, Any]]:
     results = evaluation_results(log, "task", OPTIONS)
     return [
         row.model_dump(mode="json", exclude_none=True)
-        for row in instance_rows(sample, results, set(), "e", "m/m", "task")
-        if row is not None
+        for row in instance_rows(sample, results, "e", "m/m", "task")
     ]
 
 

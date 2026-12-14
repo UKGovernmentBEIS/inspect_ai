@@ -2,7 +2,6 @@
 
 import base64
 import hashlib
-import math
 import posixpath
 import re
 from collections.abc import Sequence
@@ -17,7 +16,6 @@ from inspect_ai._util.content import Content, ContentImage, ContentText
 from inspect_ai._util.registry import registry_unqualified_name
 from inspect_ai.event._compaction import CompactionEvent, compaction_failed
 from inspect_ai.event._model import ModelEvent
-from inspect_ai.event._span import SpanBeginEvent, SpanEndEvent
 from inspect_ai.event._timeline import (
     TimelineEvent,
     TimelineSpan,
@@ -28,7 +26,6 @@ from inspect_ai.log._file import is_log_file
 from inspect_ai.log._log import EvalLog, EvalSample
 from inspect_ai.model._chat_message import (
     ChatMessage,
-    ChatMessageAssistant,
     ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
@@ -38,12 +35,12 @@ from inspect_ai.tool._tool_info import ToolInfo
 
 from . import _atif_types as atif
 from ._common import (
+    UnsupportedLogStatus,
     check_writable,
     open_log_samples,
     write_file,
 )
 from ._reasoning import readable_reasoning
-from .atif import check_atif_status
 
 logger = getLogger(__name__)
 
@@ -51,21 +48,16 @@ ATIF_SCHEMA_VERSION: Literal["ATIF-v1.8"] = "ATIF-v1.8"
 
 _SAFE_UUID = re.compile(r"^[A-Za-z0-9_-]+$")
 
+_ATIF_STATUSES = ("success", "error", "cancelled")
+
 
 async def convert_atif(log: str, log_dir: str, overwrite: bool) -> list[str]:
     """Write a log's ATIF files into `log_dir` (see `write_atif()`)."""
     written: list[str] = []
     async with open_log_samples(log) as log_samples:
         header = log_samples.header
-        check_atif_status(header, log)
-        for summary in log_samples.summaries:
-            _check_uuid(summary.uuid, summary.id, summary.epoch, log)
+        _check_status(header, log)
         async with AsyncFilesystem() as fs:
-            await check_writable(
-                fs,
-                [f"{log_dir}/{s.uuid}.json" for s in log_samples.summaries],
-                overwrite,
-            )
             images_written: set[str] = set()
             async for sample in log_samples.samples():
                 uuid = _check_uuid(sample.uuid, sample.id, sample.epoch, log)
@@ -96,6 +88,14 @@ async def convert_atif(log: str, log_dir: str, overwrite: bool) -> list[str]:
     return written
 
 
+def _check_status(header: EvalLog, log: str) -> None:
+    if header.status not in _ATIF_STATUSES:
+        raise UnsupportedLogStatus(
+            f"Log {log} has status '{header.status}': ATIF converts only "
+            "'success', 'error' and 'cancelled' logs."
+        )
+
+
 def _check_uuid(uuid: str | None, id: int | str, epoch: int, log: str) -> str:
     if uuid is None:
         raise ValueError(
@@ -122,17 +122,8 @@ def sample_trajectory(
     to the trajectory file).
     """
     version = header.eval.packages.get(PKG_NAME) or package_version(PKG_NAME)
-    notes: str | None = None
-    if sample.events:
-        built = _SpanBuilder(timeline_build(sample.events).root, version, images)
-        steps = built.steps()
-        subagents, tools = built.subagents, built.tools
-    else:
-        steps, subagents, tools = _message_steps(sample.messages, images), [], {}
-        notes = (
-            "The sample has no events: steps are built from its messages, "
-            "without per-call metrics or timestamps."
-        )
+    built = _SpanBuilder(timeline_build(sample.events).root, version, images)
+    steps = built.steps()
     if not steps:
         return None
     return atif.Trajectory(
@@ -143,25 +134,22 @@ def sample_trajectory(
             name=_agent_name(header),
             version=version,
             model_name=header.eval.model,
-            tool_definitions=_tool_definitions(tools),
+            tool_definitions=_tool_definitions(built.tools),
         ),
         steps=steps,
-        notes=notes,
-        subagent_trajectories=subagents or None,
-        extra=_null_non_finite(
-            {
-                "sample_id": sample.id,
-                "epoch": sample.epoch,
-                "eval_id": header.eval.eval_id,
-                "scores": {
-                    name: score.value for name, score in (sample.scores or {}).items()
-                },
-                "error": sample.error.message if sample.error else None,
-                "limit": sample.limit.model_dump(exclude_none=True)
-                if sample.limit
-                else None,
-            }
-        ),
+        subagent_trajectories=built.subagents or None,
+        extra={
+            "sample_id": sample.id,
+            "epoch": sample.epoch,
+            "eval_id": header.eval.eval_id,
+            "scores": {
+                name: score.value for name, score in (sample.scores or {}).items()
+            },
+            "error": sample.error.message if sample.error else None,
+            "limit": sample.limit.model_dump(exclude_none=True)
+            if sample.limit
+            else None,
+        },
     )
 
 
@@ -208,13 +196,12 @@ class _SpanBuilder:
         self.tools: dict[str, ToolInfo] = {}
         self.subagents: list[atif.Trajectory] = []
         self.subagent_ids: set[str] = set()
-        for item, _ in self.items:
+        for item in self.items:
             if isinstance(item, TimelineSpan):
                 trajectory = self._subagent(item)
                 if trajectory is not None:
                     self.subagents.append(trajectory)
                     self.subagent_ids.add(item.id)
-        self.handoffs = _handoffs(self.items)
 
     def _subagent(self, span: TimelineSpan) -> atif.Trajectory | None:
         built = _SpanBuilder(span, self.version, self.images)
@@ -237,7 +224,7 @@ class _SpanBuilder:
         drafts: list[_Draft] = []
         seen: set[str] = set()
         pending: dict[str, _Draft] = {}
-        for index, (item, _) in enumerate(self.items):
+        for index, item in enumerate(self.items):
             if isinstance(item, TimelineSpan):
                 ref = (
                     [atif.SubagentTrajectoryRef(trajectory_id=item.id)]
@@ -266,10 +253,9 @@ class _SpanBuilder:
             if isinstance(event, ModelEvent) and _is_turn(event):
                 self._turn(event, drafts, seen, pending)
             elif isinstance(event, ToolEvent):
-                subagent = event.agent_span_id or self.handoffs.get(event.id)
                 subagent_ref = (
-                    [atif.SubagentTrajectoryRef(trajectory_id=subagent)]
-                    if subagent in self.subagent_ids
+                    [atif.SubagentTrajectoryRef(trajectory_id=event.agent_span_id)]
+                    if event.agent_span_id in self.subagent_ids
                     else None
                 )
                 content = (
@@ -280,7 +266,7 @@ class _SpanBuilder:
                 later = next(
                     (
                         later.event
-                        for later, _ in self.items[index + 1 :]
+                        for later in self.items[index + 1 :]
                         if isinstance(later, TimelineEvent)
                         and isinstance(later.event, ModelEvent)
                         and _is_turn(later.event)
@@ -329,9 +315,7 @@ class _SpanBuilder:
                     atif.ToolCall(
                         tool_call_id=ids.agent,
                         function_name=call.function,
-                        arguments=call.arguments
-                        if isinstance(call.arguments, dict)
-                        else {"input": call.arguments},
+                        arguments=call.arguments,
                     )
                     for call, ids in zip(message.tool_calls or [], calls)
                 ]
@@ -365,6 +349,7 @@ class _SpanBuilder:
             return
         matches = [ids.agent for ids in draft.calls if call_id in ids]
         if len(matches) != 1:
+            pending.pop(call_id, None)
             return
         pending.pop(matches[0], None)
         draft.results.append(
@@ -405,65 +390,24 @@ class _SpanBuilder:
 
 def _flatten(
     content: Sequence[TimelineEvent | TimelineSpan],
-) -> list[tuple[TimelineEvent | TimelineSpan, str | None]]:
-    """The agent's own items in order, each with the name of the tool span holding it.
+) -> list[TimelineEvent | TimelineSpan]:
+    """The agent's own items in order.
 
     Utility spans, init and scoring spans and branches give no steps. Other
     spans that are not agent spans are flattened into the agent.
     """
-    items: list[tuple[TimelineEvent | TimelineSpan, str | None]] = []
-    tool_spans: list[tuple[str, str]] = []
+    items: list[TimelineEvent | TimelineSpan] = []
     for item in content:
         if isinstance(item, TimelineSpan):
             if item.utility or item.span_type in ("init", "scorers", "branch"):
                 continue
             if item.span_type == "agent":
-                items.append((item, tool_spans[-1][1] if tool_spans else None))
+                items.append(item)
             else:
                 items.extend(_flatten(item.content))
             continue
-        event = item.event
-        if isinstance(event, SpanBeginEvent) and event.type == "tool":
-            tool_spans.append((event.id, event.name))
-        elif (
-            isinstance(event, SpanEndEvent)
-            and tool_spans
-            and event.id == tool_spans[-1][0]
-        ):
-            tool_spans.pop()
-        items.append((item, tool_spans[-1][1] if tool_spans else None))
+        items.append(item)
     return items
-
-
-def _handoffs(
-    items: list[tuple[TimelineEvent | TimelineSpan, str | None]],
-) -> dict[str, str]:
-    """Map each handoff's tool call id to the agent span it started.
-
-    A handoff's `ToolEvent` sits in the calling agent's span, and the agent
-    span it started sits in a tool span named for the call's function. They
-    are paired in order by that name.
-    """
-    calls: list[ToolEvent] = [
-        item.event
-        for item, _ in items
-        if isinstance(item, TimelineEvent)
-        and isinstance(item.event, ToolEvent)
-        and item.event.agent is not None
-        and item.event.agent_span_id is None
-    ]
-    spans = [
-        (item.id, tool_span)
-        for item, tool_span in items
-        if isinstance(item, TimelineSpan) and tool_span is not None
-    ]
-    handoffs: dict[str, str] = {}
-    for call in calls:
-        match = next((span for span in spans if span[1] == call.function), None)
-        if match is not None:
-            spans.remove(match)
-            handoffs[call.id] = match[0]
-    return handoffs
 
 
 def _is_turn(event: Any) -> bool:
@@ -501,62 +445,6 @@ def _input_steps(
             )
         )
     return drafts
-
-
-def _message_steps(
-    messages: list[ChatMessage], images: dict[str, bytes]
-) -> list[atif.Step]:
-    """Steps from a sample's messages, for a sample without events."""
-    drafts: list[_Draft] = []
-    for message in messages:
-        if isinstance(message, ChatMessageAssistant):
-            calls = [_CallIds(call.id, call.id) for call in message.tool_calls or []]
-            drafts.append(
-                _Draft(
-                    {
-                        "source": "agent",
-                        "model_name": message.model,
-                        "message": _content(message.content, images),
-                        "reasoning_content": readable_reasoning(message),
-                        "tool_calls": [
-                            atif.ToolCall(
-                                tool_call_id=call.id,
-                                function_name=call.function,
-                                arguments=call.arguments,
-                            )
-                            for call in message.tool_calls or []
-                        ]
-                        or None,
-                    },
-                    calls=calls,
-                )
-            )
-        elif isinstance(message, ChatMessageTool):
-            draft = next(
-                (
-                    d
-                    for d in reversed(drafts)
-                    if any(message.tool_call_id == ids.agent for ids in d.calls)
-                ),
-                None,
-            )
-            if draft is not None:
-                draft.results.append(
-                    atif.ObservationResult(
-                        source_call_id=message.tool_call_id,
-                        content=_content(message.content, images),
-                    )
-                )
-        else:
-            drafts.append(
-                _Draft(
-                    {
-                        "source": message.role,
-                        "message": _content(message.content, images),
-                    }
-                )
-            )
-    return _to_steps(drafts)
 
 
 def _to_steps(drafts: list[_Draft]) -> list[atif.Step]:
@@ -665,14 +553,3 @@ def _image_source(image: str, images: dict[str, bytes]) -> atif.ImageSource | No
         if extension in _URL_EXTENSIONS:
             return atif.ImageSource(media_type=_URL_EXTENSIONS[extension], path=image)
     return None
-
-
-def _null_non_finite(value: Any) -> Any:
-    """`value` with NaN and infinite floats replaced by None."""
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {k: _null_non_finite(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_null_non_finite(v) for v in value]
-    return value

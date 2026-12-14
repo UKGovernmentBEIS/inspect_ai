@@ -167,7 +167,12 @@ jobs:
             log_formats:
               - 'src/inspect_ai/log/**'
               - 'src/inspect_ai/event/**'
+              - 'src/inspect_ai/model/**'
+              - 'src/inspect_ai/scorer/**'
+              - 'src/inspect_ai/tool/**'
+              - 'src/inspect_ai/_eval/task/run.py'
               - 'scripts/log-formats/**'
+              - '.github/workflows/build.yml'
               - 'uv.lock'
 
   # Validate the Quarto docs site whenever docs change — on docs-only PRs

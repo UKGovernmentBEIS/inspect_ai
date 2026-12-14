@@ -105,19 +105,6 @@ def test_unknown_target(tmp_path: pathlib.Path) -> None:
         )
 
 
-def test_log_convert_dir_in_shards_dir_raises(tmp_path: pathlib.Path) -> None:
-    logs = tmp_path / "logs"
-    with pytest.raises(ValueError, match="shards"):
-        eval(
-            convert_task(),
-            model="mockllm/model",
-            log_dir=str(logs),
-            log_convert=["atif"],
-            log_convert_dir=str(tmp_path / "x.shards" / "converted"),
-        )
-    assert not logs.exists() or not list_eval_logs(str(logs))
-
-
 def test_shard_run_warns_once_and_converts_nothing(
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -248,22 +235,6 @@ def test_conversion_error_warns_and_keeps_log(
     assert "conversion failed" in caplog.text
     assert log.location
     assert [p.name for p in out.iterdir()] == [stem(log.location)]
-
-
-def test_eee_model_developer_checked_before_run(tmp_path: pathlib.Path) -> None:
-    logs = tmp_path / "logs"
-    no_developer = EEEOptions(
-        organization_name="Acme Labs", evaluator_relationship="third_party"
-    )
-    with pytest.raises(ValueError, match="model_developer"):
-        eval(
-            convert_task(),
-            model="mockllm/model",
-            log_dir=str(logs),
-            log_convert=[no_developer],
-            log_convert_dir=str(tmp_path / "out"),
-        )
-    assert not logs.exists() or not list_eval_logs(str(logs))
 
 
 async def test_existing_output_warns(
@@ -434,7 +405,7 @@ def test_cli(tmp_path: pathlib.Path) -> None:
         [str(task_file), "--model", "mockllm/model", "--log-convert", "atif"],
     )
     assert result.exit_code != 0
-    assert "must be given together" in result.output
+    assert "log_convert requires log_convert_dir" in str(result.exception)
 
     result = CliRunner().invoke(
         eval_command,
@@ -452,30 +423,6 @@ def test_cli(tmp_path: pathlib.Path) -> None:
     )
     assert result.exit_code != 0
     assert "apply only to the eee target" in result.output
-
-    # a repeated target converts once
-    out = tmp_path / "out-repeated"
-    result = CliRunner().invoke(
-        eval_command,
-        [
-            str(task_file),
-            "--model",
-            "mockllm/model",
-            "--log-dir",
-            str(tmp_path / "logs-repeated"),
-            "--display",
-            "none",
-            "--log-convert",
-            "atif",
-            "--log-convert",
-            "atif",
-            "--log-convert-dir",
-            str(out),
-        ],
-    )
-    assert result.exit_code == 0, f"{result.output}\n{result.exception}"
-    assert "already exists" not in result.output
-    assert len(list(out.iterdir())) == 1
 
     (log,) = list_eval_logs(str(tmp_path / "logs-eval"))
     out = tmp_path / "out-retry"

@@ -15,10 +15,8 @@ from inspect_ai.log._file import (
     read_eval_log_sample_async,
     resolve_local_path,
 )
-from inspect_ai.log._log import EvalLog, EvalSample, EvalSampleSummary
+from inspect_ai.log._log import EvalLog, EvalSample
 from inspect_ai.log._recorders.create import recorder_type_for_location
-
-_SHARDS_SUFFIX = ".shards"
 
 
 class UnsupportedLogStatus(ValueError):
@@ -26,26 +24,14 @@ class UnsupportedLogStatus(ValueError):
 
 
 def resolve_output_dir(output_dir: str) -> str:
-    """Resolve `output_dir` and refuse one inside a `<name>.shards/` directory.
-
-    `inspect log merge-shards --delete-shards` deletes everything in a
-    `<name>.shards/` directory, converted files included.
-    """
-    resolved = resolve_local_path(output_dir).rstrip("/\\")
-    components = resolved.replace("\\", "/").split("/")
-    if any(c.endswith(_SHARDS_SUFFIX) and c != _SHARDS_SUFFIX for c in components):
-        raise ValueError(
-            f"Output directory '{output_dir}' is inside a '<name>{_SHARDS_SUFFIX}' "
-            "directory, which 'inspect log merge-shards --delete-shards' deletes."
-        )
-    return resolved
+    """Resolve `output_dir` to the absolute path writers use, without a trailing separator."""
+    return resolve_local_path(output_dir).rstrip("/\\")
 
 
 class LogSamples(NamedTuple):
-    """A log's header, the summaries of its stored samples, and its samples."""
+    """A log's header and its samples."""
 
     header: EvalLog
-    summaries: list[EvalSampleSummary]
     samples: Callable[[], AsyncIterator[EvalSample]]
 
 
@@ -64,16 +50,11 @@ async def open_log_samples(log: str) -> AsyncIterator[LogSamples]:
             for sample in stored:
                 yield sample
 
-        yield LogSamples(
-            full.model_copy(update={"samples": None}),
-            [sample.summary() for sample in stored],
-            json_samples,
-        )
+        yield LogSamples(full.model_copy(update={"samples": None}), json_samples)
         return
 
     recorder = recorder_type_for_location(log)
     header = await read_eval_log_async(log, header_only=True)
-    summaries = await recorder.read_log_sample_summaries(log)
     keys = await recorder.read_log_sample_keys(log)
     async with AsyncFilesystem() as fs:
         reader = AsyncZipReader(fs, log)
@@ -88,7 +69,7 @@ async def open_log_samples(log: str) -> AsyncIterator[LogSamples]:
                     reader=reader,
                 )
 
-        yield LogSamples(header, summaries, eval_samples)
+        yield LogSamples(header, eval_samples)
 
 
 def json_string(value: Any) -> str:

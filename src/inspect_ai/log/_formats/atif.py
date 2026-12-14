@@ -3,11 +3,8 @@
 import posixpath
 
 from inspect_ai._util._async import run_coroutine
-from inspect_ai.log._log import EvalLog
 
-from ._common import UnsupportedLogStatus, resolve_output_dir
-
-_ATIF_STATUSES = ("success", "error", "cancelled")
+from ._common import resolve_output_dir
 
 
 def write_atif(
@@ -38,23 +35,9 @@ async def write_atif_async(
     overwrite: bool = False,
 ) -> list[str]:
     """`write_atif()` for use on an event loop."""
-    stem = posixpath.splitext(posixpath.basename(log.replace("\\", "/")))[0]
-    return await write_atif_log(
-        log, f"{resolve_output_dir(output_dir)}/{stem}", overwrite
-    )
-
-
-async def write_atif_log(log: str, log_dir: str, overwrite: bool) -> list[str]:
-    """Write a log's ATIF files into `log_dir`."""
     from ._atif_mapping import convert_atif
 
-    return await convert_atif(log, log_dir, overwrite)
-
-
-def check_atif_status(header: EvalLog, log: str) -> None:
-    """Raise unless the log has `success`, `error` or `cancelled` status."""
-    if header.status not in _ATIF_STATUSES:
-        raise UnsupportedLogStatus(
-            f"Log {log} has status '{header.status}': ATIF converts only "
-            "'success', 'error' and 'cancelled' logs."
-        )
+    stem = posixpath.splitext(posixpath.basename(log.replace("\\", "/")))[0]
+    return await convert_atif(
+        log, f"{resolve_output_dir(output_dir)}/{stem}", overwrite
+    )

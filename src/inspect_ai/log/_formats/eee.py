@@ -5,9 +5,6 @@ from typing import Literal, NamedTuple
 from pydantic import BaseModel, Field
 
 from inspect_ai._util._async import run_coroutine
-from inspect_ai.log._log import EvalLog
-
-from ._common import UnsupportedLogStatus
 
 EEEEvaluatorRelationship = Literal[
     "first_party", "third_party", "collaborative", "other"
@@ -81,15 +78,3 @@ async def write_eee_async(
     from ._eee_mapping import convert_eee
 
     return await convert_eee(log, output_dir, options, overwrite)
-
-
-def check_eee_status(header: EvalLog, log: str) -> None:
-    """Raise unless the log is a `success` log with results that is not invalidated."""
-    if header.status != "success" or header.results is None or header.invalidated:
-        state = "invalidated" if header.invalidated else f"status '{header.status}'"
-        if header.status == "success" and header.results is None:
-            state = "no results"
-        raise UnsupportedLogStatus(
-            f"Log {log} has {state}: EEE converts only a 'success' log that has "
-            "results and is not invalidated."
-        )

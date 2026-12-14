@@ -125,7 +125,7 @@ from inspect_ai.util._notify import build_apprise, init_apprise
 from .context import init_eval_context
 from .eval_set_pruning import is_placeholder
 from .loader import resolve_task_file_sandbox, resolve_task_source, resolve_tasks
-from .log_convert import check_log_convert, resolve_log_convert
+from .log_convert import resolve_log_convert
 from .run import eval_run
 from .task import Epochs, PreviousTask, Task, TaskSource
 from .task.enqueue import (
@@ -997,11 +997,7 @@ async def _eval_async_inner(
                 f"ERROR: You do not have write permission for the log_dir '{log_dir}'"
             )
         resolved_log_convert = resolve_log_convert(
-            log_convert,
-            log_convert_dir,
-            log_dir,
-            log_samples,
-            resolved_model_names(resolved_tasks),
+            log_convert, log_convert_dir, log_dir, log_samples
         )
 
         # resolve log_shared
@@ -1931,13 +1927,6 @@ async def eval_retry_async(
     ]
     for eval_log in retry_eval_logs:
         _check_merged_log_retry(eval_log)
-        check_log_convert(
-            log_convert,
-            log_convert_dir,
-            log_samples
-            if log_samples is not None
-            else eval_log.eval.config.log_samples,
-        )
     # opportunistically recover crashed logs before retrying
     from inspect_ai.log._recover import (
         RecoveryNotAvailable,

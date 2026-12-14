@@ -23,6 +23,7 @@ from inspect_ai.scorer._metric import Score, Value
 from . import _eee_instance_types as eee_rows
 from . import _eee_types as eee
 from ._common import (
+    UnsupportedLogStatus,
     check_writable,
     finite,
     json_string,
@@ -32,7 +33,7 @@ from ._common import (
     write_file_streaming,
 )
 from ._reasoning import readable_reasoning
-from .eee import EEEFiles, EEEOptions, check_eee_status
+from .eee import EEEFiles, EEEOptions
 
 logger = getLogger(__name__)
 
@@ -49,7 +50,7 @@ async def convert_eee(
     output_dir = resolve_output_dir(output_dir)
     async with open_log_samples(log) as log_samples:
         header = log_samples.header
-        check_eee_status(header, log)
+        _check_status(header, log)
         model = model_identity(header.eval.model, options.model_developer)
         task = registry_unqualified_name(header.eval.task)
         evaluation_id = f"{task}/{model.id.replace('/', '_')}/{header.eval.eval_id}"
@@ -62,6 +63,7 @@ async def convert_eee(
         samples_path = f"{output_dir}/{samples_repo_path}"
 
         results = evaluation_results(header, task, options)
+        row_results = _row_results(results)
 
         async with AsyncFilesystem() as fs:
             await check_writable(fs, [aggregate_path, samples_path], overwrite)
@@ -71,16 +73,12 @@ async def convert_eee(
                 with tempfile.TemporaryFile() as rows_file:
                     hasher = hashlib.sha256()
                     rows, skipped = 0, 0
-                    binary = _binary_entries(
-                        [s.scores for s in log_samples.summaries], results
-                    )
                     async for sample in log_samples.samples():
-                        for row in instance_rows(
-                            sample, results, binary, evaluation_id, model.id, task
-                        ):
-                            if row is None:
-                                skipped += 1
-                                continue
+                        sample_rows = instance_rows(
+                            sample, row_results, evaluation_id, model.id, task
+                        )
+                        skipped += len(row_results) - len(sample_rows)
+                        for row in sample_rows:
                             line = (
                                 row.model_dump_json(exclude_none=True) + "\n"
                             ).encode()
@@ -97,16 +95,10 @@ async def convert_eee(
                             total_rows=rows,
                             additional_details={"skipped_rows": str(skipped)},
                         )
-            if detailed is None:
-                if options.instances:
-                    logger.warning(
-                        f"No EEE instance rows for log {log}: writing the aggregate only."
-                    )
-                if await fs.exists(samples_path):
-                    raise FileExistsError(
-                        f"Samples file {samples_path} exists, and this conversion writes "
-                        "no samples file to replace it. Remove it before converting."
-                    )
+            if detailed is None and options.instances:
+                logger.warning(
+                    f"No EEE instance rows for log {log}: writing the aggregate only."
+                )
 
             aggregate = eee.EvaluationLog(
                 schema_version=EEE_SCHEMA_VERSION,
@@ -142,6 +134,17 @@ async def convert_eee(
     return EEEFiles(aggregate_path, samples_path if detailed else None)
 
 
+def _check_status(header: EvalLog, log: str) -> None:
+    if header.status != "success" or header.results is None or header.invalidated:
+        state = "invalidated" if header.invalidated else f"status '{header.status}'"
+        if header.status == "success" and header.results is None:
+            state = "no results"
+        raise UnsupportedLogStatus(
+            f"Log {log} has {state}: EEE converts only a 'success' log that has "
+            "results and is not invalidated."
+        )
+
+
 # Model identity ---------------------------------------------------------------
 
 # Providers that are their models' developer.
@@ -172,7 +175,7 @@ def model_identity(model: str, model_developer: str | None) -> ModelIdentity:
     provider, _, name = model.partition("/")
     if not name:
         provider, name = "", model
-    if provider == "openai-api":
+    if provider in ("openai-api", "openai-api-completions"):
         name = name.partition("/")[2] or name
     elif provider == "fireworks":
         name = _FIREWORKS_PREFIX.sub("", name)
@@ -316,13 +319,21 @@ def evaluation_results(header: EvalLog, task: str, options: EEEOptions) -> list[
                     entry,
                 )
             )
-    unmatched = set(options.lower_is_better) - {r.id for r in results}
-    if unmatched:
-        logger.warning(
-            f"lower_is_better names no evaluation_result_id of this log: "
-            f"{', '.join(sorted(unmatched))}."
-        )
     return results
+
+
+def _row_results(results: list[Result]) -> list[Result]:
+    """The result that each scores entry's instance rows go under: its first one.
+
+    A sample has one score per entry, so it gets one row per entry, not one per
+    metric. For `grouped()` the first result is `all`, so no sample gets a row
+    under a group it is not in.
+    """
+    return [
+        result
+        for index, result in enumerate(results)
+        if all(earlier.entry is not result.entry for earlier in results[:index])
+    ]
 
 
 def _uncertainty(metrics: dict[str, Any]) -> eee.Uncertainty | None:
@@ -374,43 +385,26 @@ def score_float(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _binary_entries(
-    sample_scores: list[dict[str, Score] | None], results: list[Result]
-) -> set[str]:
-    """Ids of the results whose entry's score values are all 0 or 1."""
-    binary: set[str] = set()
-    for result in results:
-        values = [
-            score_float(
-                _entry_value((scores or {}).get(result.entry.scorer), result.entry)
-            )
-            for scores in sample_scores
-        ]
-        if all(v in (0.0, 1.0) for v in values if v is not None):
-            binary.add(result.id)
-    return binary
-
-
-def _is_correct(value: Value | None, binary: bool) -> bool:
-    if value == "C" or value is True:
-        return True
+def _is_correct(value: Value | None) -> bool:
     return (
-        binary
-        and isinstance(value, int | float)
-        and not isinstance(value, bool)
-        and value == 1
+        value == "C"
+        or value is True
+        or (
+            isinstance(value, int | float)
+            and not isinstance(value, bool)
+            and value == 1
+        )
     )
 
 
 def instance_rows(
     sample: EvalSample,
     results: list[Result],
-    binary: set[str],
     evaluation_id: str,
     model_id: str,
     task: str,
-) -> list[eee_rows.InstanceLevelEvaluationLog | None]:
-    """A sample's rows, one per evaluation result (None for a row that is skipped)."""
+) -> list[eee_rows.InstanceLevelEvaluationLog]:
+    """A sample's rows: one per given result that has a usable score."""
     assistant = [m for m in sample.messages if isinstance(m, ChatMessageAssistant)]
     interaction = (
         eee_rows.InteractionType.agentic
@@ -441,13 +435,12 @@ def instance_rows(
     metadata = {key: json_string(value) for key, value in sample.metadata.items()}
     metadata["epoch"] = str(sample.epoch)
 
-    rows: list[eee_rows.InstanceLevelEvaluationLog | None] = []
+    rows: list[eee_rows.InstanceLevelEvaluationLog] = []
     for result in results:
         score = (sample.scores or {}).get(result.entry.scorer)
         raw = _entry_value(score, result.entry)
         value = score_float(raw)
         if score is None or value is None:
-            rows.append(None)
             continue
         rows.append(
             eee_rows.InstanceLevelEvaluationLog(
@@ -465,7 +458,7 @@ def instance_rows(
                     score.answer, result.entry.scorer, sample, single_turn
                 ),
                 evaluation=eee_rows.Evaluation(
-                    score=value, is_correct=_is_correct(raw, result.id in binary)
+                    score=value, is_correct=_is_correct(raw)
                 ),
                 error=sample.error.message if sample.error else None,
                 metadata=metadata,

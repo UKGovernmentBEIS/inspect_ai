@@ -1,5 +1,4 @@
 import os
-import posixpath
 from logging import getLogger
 from typing import Literal
 
@@ -21,7 +20,7 @@ from inspect_ai.log._file import (
     write_eval_log,
 )
 from inspect_ai.log._formats._common import UnsupportedLogStatus, resolve_output_dir
-from inspect_ai.log._formats.atif import write_atif_log
+from inspect_ai.log._formats.atif import write_atif_async
 from inspect_ai.log._formats.eee import EEEOptions, write_eee_async
 from inspect_ai.log._recorders import create_recorder_for_location
 from inspect_ai.log._recorders.create import recorder_type_for_location
@@ -160,28 +159,21 @@ def _convert_to_format(
         raise PrerequisiteError(f"Error: path '{path}' does not exist.")
     output_dir = resolve_output_dir(output_dir)
 
-    # (log, its ATIF directory); EEE writes every log into the output_dir root
-    if fs.info(path).type == "file":
-        stem = posixpath.splitext(posixpath.basename(path.replace("\\", "/")))[0]
-        logs = [(path, f"{output_dir}/{stem}")]
-        is_dir = False
-    else:
-        root_dir = fs.info(path).name
-        files = without_excluded_dirs(fs.ls(path, recursive=True), path, fs)
-        logs = [
-            (
-                info.name,
-                posixpath.splitext(
-                    contained_log_destination(
-                        info.name, root_dir, output_dir
-                    ).destination
-                )[0],
+    is_dir = fs.info(path).type != "file"
+    logs = (
+        [
+            info.name
+            for info in log_files_from_ls(
+                without_excluded_dirs(fs.ls(path, recursive=True), path, fs),
+                None,
+                True,
             )
-            for info in log_files_from_ls(files, None, True)
         ]
-        is_dir = True
+        if is_dir
+        else [path]
+    )
 
-    async def convert(log: str, atif_dir: str) -> None:
+    async def convert(log: str) -> None:
         if is_dir and merged_log_for_shard(log) is not None:
             logger.warning(
                 f"Skipping shard log {log}: a shard log covers only its own "
@@ -192,7 +184,7 @@ def _convert_to_format(
             if isinstance(to, EEEOptions):
                 await write_eee_async(log, output_dir, to, overwrite)
             else:
-                await write_atif_log(log, atif_dir, overwrite)
+                await write_atif_async(log, output_dir, overwrite)
         except UnsupportedLogStatus as ex:
             if not is_dir:
                 raise
@@ -200,8 +192,8 @@ def _convert_to_format(
 
     display().print("Converting log files...")
     with display().progress(total=len(logs)) as p:
-        for log, atif_dir in logs:
-            run_coroutine(convert(log, atif_dir))
+        for log in logs:
+            run_coroutine(convert(log))
             p.update()
 
 

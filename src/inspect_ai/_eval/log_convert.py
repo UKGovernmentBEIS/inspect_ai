@@ -25,7 +25,6 @@ def resolve_log_convert(
     log_convert_dir: str | None,
     log_dir: str,
     log_samples: bool | None,
-    models: list[str],
 ) -> LogConvert | None:
     """Check a run's `log_convert` options before any task runs.
 
@@ -34,41 +33,9 @@ def resolve_log_convert(
     samples: it gets one warning here and no output.
 
     Raises:
-        ValueError: As for `check_log_convert()`, or an `eee` target has no
-            developer for one of `models` (the run's model names).
-    """
-    output_dir = check_log_convert(log_convert, log_convert_dir, log_samples)
-    if not log_convert or output_dir is None:
-        return None
-    if merged_log_for_shard(f"{log_dir.rstrip('/')}/log") is not None:
-        logger.warning(
-            f"Not converting logs: '{log_dir}' is a shard directory, and a shard "
-            "log covers only its own samples. Convert the merged log after "
-            "'inspect log merge-shards'."
-        )
-        return None
-    eee_targets = [t for t in log_convert if isinstance(t, EEEOptions)]
-    if eee_targets:
-        from inspect_ai.log._formats._eee_mapping import model_identity
-
-        for target in eee_targets:
-            for model in models:
-                model_identity(model, target.model_developer)
-    return LogConvert(targets=list(log_convert), output_dir=output_dir)
-
-
-def check_log_convert(
-    log_convert: list[LogConvertTarget] | None,
-    log_convert_dir: str | None,
-    log_samples: bool | None,
-) -> str | None:
-    """Check `log_convert` options; return the resolved `log_convert_dir`.
-
-    Raises:
         ValueError: `log_convert` and `log_convert_dir` are not given together,
-            `log_convert_dir` is inside a `<name>.shards/` directory, a target
-            is unknown, or `atif` is asked for when the log will hold no
-            samples (`log_samples=False`).
+            a target is unknown, or `atif` is asked for when the log will hold
+            no samples (`log_samples=False`).
     """
     if not log_convert:
         if log_convert_dir is not None:
@@ -86,7 +53,16 @@ def check_log_convert(
         raise ValueError(
             "log_convert 'atif' needs the log's samples, and log_samples is False."
         )
-    return resolve_output_dir(log_convert_dir)
+    if merged_log_for_shard(f"{log_dir.rstrip('/')}/log") is not None:
+        logger.warning(
+            f"Not converting logs: '{log_dir}' is a shard directory, and a shard "
+            "log covers only its own samples. Convert the merged log after "
+            "'inspect log merge-shards'."
+        )
+        return None
+    return LogConvert(
+        targets=list(log_convert), output_dir=resolve_output_dir(log_convert_dir)
+    )
 
 
 async def convert_task_log(log: EvalLog, log_convert: LogConvert) -> None:

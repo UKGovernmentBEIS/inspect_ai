@@ -257,9 +257,15 @@ def test_atif_basic_trajectory(tmp_path: pathlib.Path) -> None:
 
 
 def test_atif_ambiguous_call_id_gives_no_result(tmp_path: pathlib.Path) -> None:
+    calls = assistant("", [("c1", "f"), ("c1", "g")])
+    tool_messages: list[ChatMessage] = [
+        ChatMessageTool(content="which?", tool_call_id="c1"),
+        ChatMessageTool(content="other", tool_call_id="c1"),
+    ]
     events: list[Event] = [
-        model_event([SYSTEM, USER], assistant("", [("c1", "f"), ("c1", "g")])),
+        model_event([SYSTEM, USER], calls),
         tool_event("c1", "which?"),
+        model_event([SYSTEM, USER, calls, *tool_messages], assistant("done")),
     ]
     trajectory = convert(tmp_path, events)
     assert results(trajectory["steps"][2]) == []
@@ -407,9 +413,14 @@ def test_atif_as_tool_and_handoff_subagents(tmp_path: pathlib.Path) -> None:
             call("mockllm/model", "submit", {"answer": "3"}),
         ],
     )
-    for path, function, content in [
-        (as_tool_path, "helper", "3"),
-        (handoff_path, "transfer_to_helper", "Successfully transferred to helper."),
+    for path, function, content, referenced in [
+        (as_tool_path, "helper", "3", True),
+        (
+            handoff_path,
+            "transfer_to_helper",
+            "Successfully transferred to helper.",
+            False,
+        ),
     ]:
         trajectory = read_trajectory(path)
         assert trajectory["agent"]["name"] == "react"
@@ -422,9 +433,9 @@ def test_atif_as_tool_and_handoff_subagents(tmp_path: pathlib.Path) -> None:
         )
         [result] = results(step)
         assert content in result["content"]
-        assert result["subagent_trajectory_ref"] == [
-            {"trajectory_id": subagent["trajectory_id"]}
-        ]
+        assert result.get("subagent_trajectory_ref") == (
+            [{"trajectory_id": subagent["trajectory_id"]}] if referenced else None
+        )
 
 
 def test_atif_agent_span_no_tool_started(tmp_path: pathlib.Path) -> None:
@@ -608,25 +619,11 @@ def test_atif_images(tmp_path: pathlib.Path) -> None:
     ]
 
 
-def test_atif_messages_fallback(tmp_path: pathlib.Path) -> None:
-    messages: list[ChatMessage] = [
-        SYSTEM,
-        USER,
-        assistant("", [("c1", "f")]),
-        ChatMessageTool(content="3", tool_call_id="c1"),
-        assistant("3"),
-    ]
-    trajectory = convert(tmp_path, [], messages=messages)
-    assert "no events" in trajectory["notes"]
-    steps = trajectory["steps"]
-    assert [s["source"] for s in steps] == ["system", "user", "agent", "agent"]
-    assert results(steps[2]) == [{"source_call_id": "c1", "content": "3"}]
-
-
 def test_atif_sample_with_no_step(
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    log = write_log(tmp_path / "logs" / "log.eval", [sample([])])
+    messages: list[ChatMessage] = [SYSTEM, USER, assistant("3")]
+    log = write_log(tmp_path / "logs" / "log.eval", [sample([], messages=messages)])
     with caplog.at_level(logging.WARNING):
         assert write_atif(log, str(tmp_path / "out")) == []
     assert "no ATIF step" in caplog.text
@@ -677,7 +674,7 @@ def test_atif_directory_conversion(
     assert sorted(
         p.relative_to(tmp_path / "out").as_posix()
         for p in (tmp_path / "out").rglob("*.json")
-    ) == ["a/sampleuuid.json", "nested/b/sampleuuid.json"]
+    ) == ["a/sampleuuid.json", "b/sampleuuid.json"]
 
 
 def test_atif_directory_conversion_skips_shards(
