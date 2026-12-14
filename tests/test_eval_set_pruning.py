@@ -217,6 +217,8 @@ def capture(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     tasks: Callable[[], list[Task]] = default_tasks,
+    *,
+    model: str | list[str] = MODEL,
 ) -> EvalSetCapture:
     manifest = tmp_path / "manifest.json"
     monkeypatch.setenv(INSPECT_EVAL_SET_CAPTURE, str(manifest))
@@ -224,7 +226,7 @@ def capture(
         with pytest.raises(SystemExit):
             eval_set(
                 tasks=tasks(),
-                model=MODEL,
+                model=model,
                 log_dir=str(tmp_path / "capture-logs"),
                 display="plain",
             )
@@ -265,6 +267,7 @@ def run(
     *,
     name: str = "selection",
     tasks: Callable[[], list[Task]] = default_tasks,
+    model: str | list[str] = MODEL,
 ) -> tuple[bool, list[Any]]:
     path = tmp_path / f"{name}.json"
     path.write_text(selection.model_dump_json())
@@ -273,7 +276,7 @@ def run(
     try:
         return eval_set(
             tasks=tasks(),
-            model=MODEL,
+            model=model,
             log_dir=str(tmp_path / "logs" / name),
             display="plain",
         )
@@ -518,6 +521,85 @@ def test_partial_facets_prune_nothing(
     assert success
     assert sorted(log.eval.task for log in logs) == ["prune_one", "prune_two"]
     assert sorted(CONSTRUCTED) == ["prune_one(hard)", "prune_renamed", "prune_two"]
+
+
+def test_shared_facets_across_models_still_prune_at_task_construction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Multiple entries sharing one `(registry_name, args_hash)` must still prune."""
+    args_hash = task_args_hash({"difficulty": "hard"})
+    selection = EvalSetSelection(
+        version=EVAL_SET_SELECTION_VERSION,
+        eval_set_id="multi-model-shared-facets",
+        tasks=[
+            EvalSetSelectionTask(
+                identifier="prune_one#h/mockllm/a/y",
+                registry_name="prune_one",
+                args_hash=args_hash,
+            ),
+            EvalSetSelectionTask(
+                identifier="prune_one#h/mockllm/b/y",
+                registry_name="prune_one",
+                args_hash=args_hash,
+            ),
+        ],
+    )
+    path = tmp_path / "shared-facets.json"
+    path.write_text(selection.model_dump_json())
+    monkeypatch.setenv(INSPECT_EVAL_SET_SELECTION, str(path))
+    reset_pruning()
+
+    resolved = [prune_one(difficulty="hard"), prune_two()]
+    assert [is_placeholder(t) for t in resolved] == [False, True]
+    assert CONSTRUCTED == ["prune_one(hard)"]
+
+    # Partial facets still disable pruning when repeated entries exist, including
+    # single-sided missing facets (e.g. an ad-hoc Task with registry_name=None).
+    selection.tasks.append(
+        EvalSetSelectionTask(
+            identifier="prune_two#h/mockllm/a/y",
+            registry_name=None,
+            args_hash=task_args_hash({}),
+        )
+    )
+    partial_path = tmp_path / "partial-shared-facets.json"
+    partial_path.write_text(selection.model_dump_json())
+    monkeypatch.setenv(INSPECT_EVAL_SET_SELECTION, str(partial_path))
+    CONSTRUCTED.clear()
+    reset_pruning()
+
+    unpruned = [prune_one(difficulty="hard"), prune_two()]
+    assert [is_placeholder(t) for t in unpruned] == [False, False]
+    assert CONSTRUCTED == ["prune_one(hard)", "prune_two"]
+
+
+def test_selecting_one_task_for_multiple_models_prunes_unselected_tasks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Selecting one task across several models prunes unselected tasks in eval_set()."""
+    models = [MODEL, "mockllm/other"]
+    manifest = capture(monkeypatch, tmp_path, model=models)
+    chosen = [t for t in manifest.tasks if t.registry_name == "prune_two"]
+    assert len(chosen) == 2
+    selection = EvalSetSelection(
+        version=EVAL_SET_SELECTION_VERSION,
+        eval_set_id="multi-model-selection",
+        tasks=[
+            EvalSetSelectionTask(
+                identifier=t.identifier,
+                registry_name=t.registry_name,
+                args_hash=t.args_hash,
+            )
+            for t in chosen
+        ],
+    )
+
+    success, logs = run(monkeypatch, tmp_path, selection, model=models)
+
+    assert success
+    assert [log.eval.task for log in logs] == ["prune_two", "prune_two"]
+    assert sorted(log.eval.model for log in logs) == sorted(models)
+    assert CONSTRUCTED == ["prune_two"]
 
 
 def test_the_kill_switch_disables_pruning(

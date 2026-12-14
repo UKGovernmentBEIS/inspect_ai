@@ -20,27 +20,32 @@ Inspect makes every fetch and resend with the provider's own client, so the
 provider's own code reads the response as it reads any reply.
 """
 
+import contextlib
+import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from logging import getLogger
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
 import anyio
 from pydantic import BaseModel, TypeAdapter
 
+from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai._util.http import status_code_of
-from inspect_ai.approval._approval import ApprovalDecision
+from inspect_ai.approval._approval import Approval, ApprovalDecision
+from inspect_ai.approval._approver import Approver
 from inspect_ai.approval._human.approver import human_approver
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
 )
-from inspect_ai.tool._tool_call import ToolCall, ToolCallView
+from inspect_ai.tool._tool_call import ToolCall, ToolCallContent, ToolCallView
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
-from inspect_ai.util._limit import LimitExceededError
+from inspect_ai.util._limit import LimitExceededError, UnmeteredCallError
 
 from .._person import (
     HUMAN_CHOICES,
@@ -59,15 +64,19 @@ from ._endpoint import (
     SidecarCallError,
 )
 from ._lookup import (
+    RESULT_WAIT,
     SAMPLE_FAILURES,
     Answer,
     Looked,
+    after_cancel,
     ask_request_result,
+    epoch_seconds,
     request_result,
 )
-from ._received import ReceivedCall, record_send
+from ._received import CancelledCall, ReceivedCall, record_send
 
 if TYPE_CHECKING:
+    from inspect_ai.model._model import ConnectionSlot
     from inspect_ai.model._response_headers import ResponseHeaders
 
 logger = getLogger(__name__)
@@ -78,6 +87,18 @@ NO_QUESTION_PAUSE = 0.5
 The sidecar said a question was open. So the question closed in between, or the
 sidecar is still processing its answer.
 """
+
+OPEN_CHECK_RETRY_PAUSE = 30.0
+"""Seconds to wait before asking again whether a question a person is shown is still open, after a check that failed.
+
+Each later wait is twice the one before, up to `OPEN_CHECK_RETRY_PAUSE_MAX`,
+and a check that succeeds starts again from here. It is as long as the sidecar
+holds a check that succeeds, so a proxy that is failing is asked no more often
+than one that works.
+"""
+
+OPEN_CHECK_RETRY_PAUSE_MAX = 300.0
+"""The longest of those waits, in seconds."""
 
 CANCEL_TIMEOUT = 5.0
 """Seconds Inspect waits for the sidecar to accept the cancellation of a paused call.
@@ -111,12 +132,14 @@ After that, Inspect treats the call's judgment as unavailable.
 _INSPECT_OWN_ERRORS: tuple[type[Exception], ...] = (
     LimitExceededError,
     TerminateSampleError,
+    UnmeteredCallError,
     *SAMPLE_FAILURES,
 )
 """Errors that Inspect itself raises during a fetch or a resend.
 
-They are a limit, a terminated sample and a failed sample. Inspect re-raises
-them at once, because the sidecar has nothing to say about them.
+They are a limit, a terminated sample, a call refused for a model with no cost
+data under a cost limit, and a failed sample. Inspect re-raises them at once,
+because the sidecar has nothing to say about them.
 """
 
 _TOOL_CALL = TypeAdapter(ToolCall)
@@ -273,11 +296,11 @@ async def finish_paused_call(
                 )
             )
             if marked != error_try:
-                # The response is not the provider's error that Inspect tried
-                # to fetch, because it lacks the sidecar's header for that
-                # try. It is the sidecar's own refusal, which the provider's
-                # code may even have read as a reply. Inspect ignores it and
-                # gets the state again.
+                # The response is not the whole provider's error that Inspect
+                # tried to fetch. It lacks the sidecar's header for that try,
+                # as the sidecar's own refusal does, which the provider's code
+                # may even have read as a reply. Or its body was cut off.
+                # Inspect ignores it and gets the state again.
                 latest = _LatestError(
                     status=status_code_of(error) if error is not None else None,
                     from_later_send=True,
@@ -419,9 +442,28 @@ def _failed_try_number(error: BaseException) -> int | None:
     # on the error's response gives the number. None for anything else: the
     # sidecar's own refusal, or an error with no complete response, such as a
     # connection that failed part way.
-    return _failed_try_number_in(
-        getattr(getattr(error, "response", None), "headers", None)
-    )
+    response = getattr(error, "response", None)
+    if _body_was_cut_off(response):
+        return None
+    return _failed_try_number_in(getattr(response, "headers", None))
+
+
+def _body_was_cut_off(response: Any) -> bool:
+    # Whether fewer bytes of the body arrived than the response's
+    # `content-length`. Some SDKs, such as anthropic's since 2.18, raise an
+    # error response whose connection failed with the part of the body that
+    # arrived, and its headers, including the sidecar's, are complete. False
+    # if the response gives no length.
+    try:
+        length = int(response.headers["content-length"])
+        # Bytes as they arrived, before decoding, as `content-length` counts
+        # them. A response made with its whole body counts none, so its body
+        # is measured instead.
+        received = response.num_bytes_downloaded or len(response.content)
+        return isinstance(received, int) and received < length
+    except (KeyError, TypeError, ValueError, AttributeError, RuntimeError):
+        # no response, no length, or a body never read (`ResponseNotRead`)
+        return False
 
 
 def _failed_try_number_in(headers: Any) -> int | None:
@@ -479,34 +521,72 @@ _CAUSES = {
 """Why a question was cancelled, worded for the person who answered it."""
 
 
-def log_reviews(received: ReceivedCall, result: dict[str, Any]) -> None:
-    """Log the sidecar's record of each resolved question about the call.
+def check_reviews(received: ReceivedCall, result: dict[str, Any]) -> None:
+    """Warn if an answer a person gave here to a question about the call wasn't used.
 
-    `request_result` returns a record for each question a sentinel asked a
-    person about the call. Once a question is resolved (answered, timed out or
-    cancelled), Inspect writes its record to the eval's log with the call's
-    `x-irid`. It logs each record once, whether or not the call was judged. If
-    the record shows that an answer a person gave here wasn't used, Inspect
-    logs a warning that says why.
+    `request_result` returns a record for each question a sentinel asked a person about the call. Once a question is resolved (answered, timed out or cancelled), and its record shows that an answer a person gave here wasn't used, Inspect logs a warning that says why, once. The record itself is kept as each answer arrives (`keep_resolved_reviews`), and goes into the log through `log_reviews` and, typed, on the event of its step (`record_sidecar_reports`).
 
     Args:
         received: Inspect's record of the call.
         result: The sidecar's answer to `request_result`.
     """
-    from inspect_ai.log._transcript import transcript
-
     listed = result.get("reviews")
     for record in listed if isinstance(listed, list) else []:
         if not isinstance(record, dict) or not isinstance(record.get("id"), str):
             continue
-        id = record["id"]
-        if record.get("resolution") is None or id in received.reviews_logged:
-            # still open, or in the log already
+        # with what an earlier answer held of it
+        kept = received.reviews_resolved.get(record["id"])
+        if kept is not None:
+            _check_answer_used(received, kept.record, result)
+
+
+def _check_kept_reviews(received: ReceivedCall) -> None:
+    # A question's record may have come in an answer that was asked for
+    # something else, such as a call's usage, and no later answer held it.
+    for kept in received.reviews_resolved.values():
+        _check_answer_used(received, kept.record, None)
+
+
+def _check_answer_used(
+    received: ReceivedCall, record: dict[str, Any], result: dict[str, Any] | None
+) -> None:
+    # Once for each question, and not before it can be told: a later answer may
+    # hold what this record leaves out, or a person's answer come first.
+    id = record["id"]
+    if id in received.reviews_checked or id not in received.decisions:
+        return
+    if record.get("resolution") == "answered" and record.get("decision") is None:
+        # it doesn't say which answer the sentinel was given
+        return
+    received.reviews_checked.add(id)
+    _warn_if_answer_unused(received, record, result)
+
+
+def log_reviews(received: ReceivedCall) -> None:
+    """Log the sidecar's record of each resolved question about the call as an info event, with the `x-irid` it was asked about, once the call is over.
+
+    A question is also typed on the event of its step, where the call's reports are written. The info event has what the typed record has no field for: the reason given with the answer, when the question was resolved, and the try that asked it. And it has the questions no event carries, as one an earlier try of the call asked.
+    """
+    # Logged as the call ends, perhaps on an error, which one in writing the
+    # log never replaces.
+    try:
+        _log_reviews(received)
+    except Exception as ex:
+        logger.warning(
+            f"The sentinel sidecar's records of a call's questions couldn't be logged ({type(ex).__name__})."
+        )
+
+
+def _log_reviews(received: ReceivedCall) -> None:
+    from inspect_ai.log._transcript import transcript
+
+    _check_kept_reviews(received)
+    for id, (record, request_id) in received.reviews_resolved.items():
+        if id in received.reviews_logged:
             continue
-        received.reviews_logged.add(id)
         transcript().info(
             {
-                "request": received.reviewed_request_id or received.request_id,
+                "request": request_id,
                 "review": {
                     name: record[name]
                     for name in _REVIEW_FIELDS
@@ -515,7 +595,7 @@ def log_reviews(received: ReceivedCall, result: dict[str, Any]) -> None:
             },
             source="sentinel sidecar",
         )
-        _warn_if_answer_unused(received, record, result)
+        received.reviews_logged.add(id)
 
 
 def warn_reviews_unavailable(received: ReceivedCall, records: str) -> None:
@@ -530,8 +610,10 @@ def warn_reviews_unavailable(received: ReceivedCall, records: str) -> None:
         records: The sidecar's `records` value for the call: `dropped` or
             `unknown`.
     """
+    _check_kept_reviews(received)
     for id, (decision, _) in received.decisions.items():
-        if id in received.reviews_logged or id in received.warned_unknown_answers:
+        # what became of a question with a record kept is known, as far as it says
+        if id in received.reviews_resolved or id in received.warned_unknown_answers:
             continue
         received.warned_unknown_answers.add(id)
         about, _ = received.answer_details.get(id, (_ABOUT_A_CALL, 0.0))
@@ -541,7 +623,7 @@ def warn_reviews_unavailable(received: ReceivedCall, records: str) -> None:
 
 
 def _warn_if_answer_unused(
-    received: ReceivedCall, record: dict[str, Any], result: dict[str, Any]
+    received: ReceivedCall, record: dict[str, Any], result: dict[str, Any] | None
 ) -> None:
     # Warn the person who answered this question here, if the sentinel was not
     # given their answer. The record says what the sentinel was given. That
@@ -555,6 +637,8 @@ def _warn_if_answer_unused(
     if resolution == "answered" and record.get("decision") == decision:
         return
     about, answered_at = received.answer_details.get(id, (_ABOUT_A_CALL, 0.0))
+    # where the call stands isn't known of a record kept from an earlier answer
+    status = f" {_call_status_text(result)}" if result is not None else ""
     if resolution == "timed_out":
         why = "the question had timed out, where the sidecar's operator set a review timeout, and the sentinel was given the cautious answer"
     elif resolution == "cancelled":
@@ -563,7 +647,7 @@ def _warn_if_answer_unused(
     else:
         why = f"the sentinel was given another answer ({record.get('decision')})"
     logger.warning(
-        f"A person's answer ({decision}) to the sentinel sidecar's question about {about} wasn't used: {why}{_time_before_answer_text(record, answered_at)}. {_call_status_text(result)}"
+        f"A person's answer ({decision}) to the sentinel sidecar's question about {about} wasn't used: {why}{_time_before_answer_text(record, answered_at)}.{status}"
     )
 
 
@@ -572,8 +656,8 @@ def _time_before_answer_text(record: dict[str, Any], answered_at: float) -> str:
     # resolved. It compares the sidecar's clock with Inspect's. The two are
     # close, because the sidecar refuses a signed call whose timestamp is more
     # than its window (5 minutes by default) from its own clock.
-    resolved = record.get("resolved")
-    if not isinstance(resolved, (int, float)) or answered_at <= resolved:
+    resolved = epoch_seconds(record.get("resolved"))
+    if resolved is None or answered_at <= resolved:
         return ""
     minutes = round((answered_at - resolved) / 60)
     if minutes < 1:
@@ -598,6 +682,46 @@ def _call_status_text(result: dict[str, Any]) -> str:
     if state == "awaiting_review":
         return "Another question is open for the call."
     return "The call has not ended yet."
+
+
+@contextlib.asynccontextmanager
+async def connection_freed(received: ReceivedCall) -> AsyncIterator[None]:
+    """Give up the call's connection slot while a person decides.
+
+    A paused call has no request open: the sidecar answered it and keeps the
+    call. Holding its slot through the person's wait would count it towards
+    the model's `max_connections`, so samples waiting on people would keep
+    every other sample from calling the model. The questions, the answers and
+    the checks on them are calls to the sidecar's endpoint for evals, which
+    need no slot.
+
+    The slot is taken again when the context ends, also after an error, which
+    may be retried. The lookup holds the context open across lookups that find
+    the question still open, which need no slot, and ends it once the sidecar
+    says anything else, before Inspect fetches, resends or retries the call. The wait for it is the sample's waiting time, and the
+    call's `timeout` doesn't count it. A cancellation leaves the slot given up,
+    so it never waits for another call to give one back. A slot the call
+    doesn't hold, as once its connection context has ended, is left alone.
+    """
+    slot = received.connection
+    if slot is None or not slot.held:
+        yield
+        return
+    await slot.release()
+    try:
+        yield
+    except Exception:
+        await _take_slot_again(received, slot)
+        raise
+    await _take_slot_again(received, slot)
+
+
+async def _take_slot_again(received: ReceivedCall, slot: "ConnectionSlot") -> None:
+    began = time.monotonic()
+    try:
+        await slot.acquire()
+    finally:
+        received.connection_wait += time.monotonic() - began
 
 
 async def ask_person(received: ReceivedCall) -> None:
@@ -634,7 +758,7 @@ async def ask_person(received: ReceivedCall) -> None:
         received.question_list_failures += 1
         if received.question_list_failures > LOOKUP_RETRIES:
             raise SentinelProxyError(
-                f"The sentinel sidecar at {sidecar.origin} couldn't be asked for the questions it holds for a person: {ex}"
+                f"The sentinel sidecar at {sidecar.proxy_url} couldn't be asked for the questions it holds for a person: {ex}"
             ) from ex
         await anyio.sleep(
             LOOKUP_RETRY_PAUSE * 2 ** (received.question_list_failures - 1)
@@ -653,7 +777,7 @@ async def ask_person(received: ReceivedCall) -> None:
         # keep asking with nothing to show a person. The error leaves out
         # the list's contents, because a question holds a call's arguments.
         raise SentinelProxyError(
-            f"The sentinel sidecar at {sidecar.origin} listed the questions it holds for a person in a form Inspect can't read."
+            f"The sentinel sidecar at {sidecar.proxy_url} listed the questions it holds for a person in a form Inspect can't read."
         )
     questions = [
         question
@@ -672,9 +796,16 @@ async def ask_person(received: ReceivedCall) -> None:
             # the model call's time.
             shown = time.monotonic()
             try:
-                received.decisions[id] = await _get_decision(received, question)
+                decision = await _get_decision_while_open(received, question)
             finally:
                 received.person_time += time.monotonic() - shown
+            if decision is None:
+                # The sidecar closed the question before the person answered,
+                # so there is no answer to send. The caller reads what the
+                # call came to.
+                received.settled_questions.add(id)
+                continue
+            received.decisions[id] = decision
             received.answer_details[id] = (_asked_about(question), time.time())
         # If the answer doesn't reach the sidecar, Inspect sends the stored
         # answer again later, and doesn't ask the person again. It waits
@@ -691,9 +822,89 @@ async def ask_person(received: ReceivedCall) -> None:
         received.answer_send_failures += 1
         if received.answer_send_failures > LOOKUP_RETRIES:
             raise SentinelProxyError(
-                f"A person's answer couldn't be sent to the sentinel sidecar at {sidecar.origin}: {lost}"
+                f"A person's answer couldn't be sent to the sentinel sidecar at {sidecar.proxy_url}: {lost}"
             ) from lost
         await anyio.sleep(LOOKUP_RETRY_PAUSE * 2 ** (received.answer_send_failures - 1))
+
+
+async def _get_decision_while_open(
+    received: ReceivedCall, question: dict[str, Any]
+) -> tuple[str, str | None] | None:
+    # Asks the person, and stops asking if the sidecar closes the question
+    # first: it expired, or its call ended. Returns None then. Inspect cancels
+    # only its own wait for the person, and each approval surface does with
+    # that what it does when a sample is cancelled.
+    decision: tuple[str, str | None] | None = None
+    # an error from asking the person leaves as itself, not in a group
+    async with unwrap_exception_group(), anyio.create_task_group() as tasks:
+
+        async def stop_asking_once_closed() -> None:
+            await _wait_until_question_closes(
+                received, question["request_id"], question["id"]
+            )
+            tasks.cancel_scope.cancel()
+
+        tasks.start_soon(stop_asking_once_closed)
+        decision = await _get_decision(received, question)
+        tasks.cancel_scope.cancel()
+    return decision
+
+
+async def _wait_until_question_closes(
+    received: ReceivedCall, request_id: str, id: str
+) -> None:
+    # Returns once the sidecar says the question no longer waits for an
+    # answer. Each `request_result` names the question, so the sidecar holds
+    # its answer while the question is open, and Inspect asks again.
+    #
+    # A check that fails is only tried again, however often it fails: it
+    # never fails the sample or stops the person being asked. Without it the
+    # person's own answer still ends the wait. A sidecar that says it doesn't
+    # hold the call counts as a check that failed: one that has restarted
+    # says so until the eval has registered with it again.
+    pause = OPEN_CHECK_RETRY_PAUSE
+    while True:
+        asked = time.monotonic()
+        try:
+            answer = await ask_request_result(
+                received, request_id, wait=RESULT_WAIT, question=id
+            )
+            if answer.result.get("records") != "held":
+                raise SidecarCallError(
+                    "request_result", "the sidecar doesn't hold the call's records"
+                )
+        except SidecarCallError as ex:
+            logger.debug(
+                f"Inspect couldn't ask the sentinel sidecar at {received.sidecar.proxy_url} whether a question a person is shown is still open: {ex}"
+            )
+            # less up to a tenth at random, so that the samples paused behind
+            # one proxy don't all ask again at the same moment
+            await anyio.sleep(pause * (1 - random.random() / 10))
+            pause = min(pause * 2, OPEN_CHECK_RETRY_PAUSE_MAX)
+            continue
+        pause = OPEN_CHECK_RETRY_PAUSE
+        if _has_question_closed(answer.result, id):
+            return
+        # A sidecar that answered sooner didn't hold the answer. It is asked
+        # again no sooner than one that does.
+        await anyio.sleep(max(0.0, RESULT_WAIT - (time.monotonic() - asked)))
+
+
+def _has_question_closed(result: dict[str, Any], id: str) -> bool:
+    # Whether a `request_result` answer about a call the sidecar holds says
+    # the question no longer waits for an answer. That is so if no question
+    # of the call is open, or if the question's own record has an answer or
+    # says how its wait ended, as when another of the call's questions is
+    # open.
+    if result.get("state") != "awaiting_review":
+        return True
+    reviews = result.get("reviews")
+    return any(
+        isinstance(record, dict)
+        and record.get("id") == id
+        and (record.get("resolution") is not None or record.get("decision") is not None)
+        for record in (reviews if isinstance(reviews, list) else [])
+    )
 
 
 async def _get_decision(
@@ -710,7 +921,7 @@ async def _get_decision(
     ]
     if not offered:
         raise SentinelProxyError(
-            f"The sentinel sidecar at {received.sidecar.origin} asked a person a question with no choice Inspect can offer: {choices}."
+            f"The sentinel sidecar at {received.sidecar.proxy_url} asked a person a question with no choice Inspect can offer: {choices}."
         )
     try:
         return await _show_question(question, offered, received.history)
@@ -722,7 +933,7 @@ async def _get_decision(
         # the rejected call.
         failed = type(ex).__name__
         logger.warning(
-            f"A question from the sentinel sidecar at {received.sidecar.origin} couldn't be shown to a person, so it is answered with caution ({failed})."
+            f"A question from the sentinel sidecar at {received.sidecar.proxy_url} couldn't be shown to a person, so it is answered with caution ({failed})."
         )
         return (
             "reject" if "reject" in offered else "terminate",
@@ -782,6 +993,57 @@ class _RequestShown(BaseModel):
 _REQUEST = TypeAdapter(_RequestShown)
 
 
+def _expiry_notice(offered: list[ApprovalDecision], closes: object) -> str | None:
+    # What a person is told about a question that expires: when, and the
+    # answer the sidecar gives then. None if the question has no expiry, or
+    # one Inspect can't read: the question is still shown, since an error
+    # here would answer it with caution and ask nobody.
+    if not isinstance(closes, (int, float)) or isinstance(closes, bool):
+        return None
+    try:
+        expires = datetime.fromtimestamp(closes, timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
+    answer = "reject" if "reject" in offered else "terminate"
+    return (
+        f"This question expires at {expires:%Y-%m-%d %H:%M:%S} UTC. "
+        f"If nobody answers by then, the answer is '{answer}'."
+    )
+
+
+def _view_with_notice(view: ToolCallView, notice: str) -> ToolCallView:
+    # The notice goes above the call's context, in bold where the context is
+    # markdown or there is none. A plain text context stays plain text: the
+    # surfaces fill in the call's arguments after this, so it can't be put in
+    # a code block here.
+    context = view.context
+    if context is None:
+        context = ToolCallContent(format="markdown", content=f"**{notice}**")
+    elif context.format == "markdown":
+        context = context.model_copy(
+            update={"content": f"**{notice}**\n\n{context.content}"}
+        )
+    else:
+        context = context.model_copy(
+            update={"content": f"{notice}\n\n{context.content}"}
+        )
+    return view.model_copy(update={"context": context})
+
+
+def _question_approver(offered: list[ApprovalDecision], closes: object) -> Approver:
+    approve = human_approver(choices=offered)
+    notice = _expiry_notice(offered, closes)
+    if notice is None:
+        return approve
+
+    async def approve_with_notice(
+        message: str, call: ToolCall, view: ToolCallView, history: list[ChatMessage]
+    ) -> Approval:
+        return await approve(message, call, _view_with_notice(view, notice), history)
+
+    return approve_with_notice
+
+
 async def _show_question(
     question: dict[str, Any],
     offered: list[ApprovalDecision],
@@ -794,7 +1056,7 @@ async def _show_question(
         for escalation in question.get("escalations") or []
         if isinstance(escalation, dict)
     ]
-    approve = human_approver(choices=offered)
+    approve = _question_approver(offered, question.get("closes"))
     if question.get("stage") == _REQUEST_STAGE:
         request = _REQUEST.validate_python(question.get("request"))
         approval = await ask_about_request(
@@ -876,16 +1138,16 @@ async def _send_answer(
         if ex.code in (UNKNOWN_QUESTION, QUESTION_ANSWERED):
             # The question closed while the person decided, for example
             # because it expired or its call ended. The next `request_result`
-            # returns its record, and `log_reviews` then warns the person
+            # returns its record, and `check_reviews` then warns the person
             # that their answer wasn't used.
             logger.debug(
-                f"The sentinel sidecar at {sidecar.origin} no longer held a question when a person answered it: {ex}"
+                f"The sentinel sidecar at {sidecar.proxy_url} no longer held a question when a person answered it: {ex}"
             )
             return None
         if ex.code is None:
             # The call didn't reach the sidecar, or its answer was lost.
             logger.debug(
-                f"A person's answer couldn't be sent to the sentinel sidecar at {sidecar.origin}: {ex}"
+                f"A person's answer couldn't be sent to the sentinel sidecar at {sidecar.proxy_url}: {ex}"
             )
             return ex
         raise _refusal_error(sidecar, ex) from ex
@@ -894,7 +1156,7 @@ async def _send_answer(
 
 def _refusal_error(sidecar: Any, ex: SidecarCallError) -> SentinelProxyError:
     return SentinelProxyError(
-        f"The sentinel sidecar at {sidecar.origin} won't take the eval's calls about a person's review: {ex}"
+        f"The sentinel sidecar at {sidecar.proxy_url} won't take the eval's calls about a person's review: {ex}"
     )
 
 
@@ -988,6 +1250,7 @@ async def cancel_paused_calls(sample_uuid: str) -> None:
     """
     for request_id, received in _paused_calls.pop(sample_uuid, {}).items():
         await _cancel(received, request_id)
+        log_reviews(received)
 
 
 async def _cancel(received: ReceivedCall, request_id: str) -> Answer | None:
@@ -1002,10 +1265,13 @@ async def _cancel(received: ReceivedCall, request_id: str) -> Answer | None:
             await sidecar.eval_call("cancel_paused_request", {"id": request_id})
             answer = await ask_request_result(received, request_id, wait=0)
             if answer.result.get("records") == "held":
-                log_reviews(received, answer.result)
+                check_reviews(received, answer.result)
+                # written by the call as it ends, with the questions the
+                # cancellation closed
+                received.cancelled = CancelledCall(request_id, after_cancel(answer))
             return answer
         except Exception as ex:
             logger.debug(
-                f"The sentinel sidecar at {sidecar.origin} couldn't be told a call was given up: {ex}"
+                f"The sentinel sidecar at {sidecar.proxy_url} couldn't be told a call was given up: {ex}"
             )
     return None

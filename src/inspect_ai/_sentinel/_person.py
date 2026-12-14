@@ -23,7 +23,11 @@ from inspect_ai._util.format import (
     markdown_escaped,
     safe_code_fence,
 )
-from inspect_ai.approval._approval import Approval, ApprovalDecision
+from inspect_ai.approval._approval import (
+    Approval,
+    ApprovalDecision,
+    approval_cancelled,
+)
 from inspect_ai.approval._approver import Approver
 from inspect_ai.approval._human.util import arguments_view
 from inspect_ai.model._chat_message import (
@@ -182,6 +186,8 @@ def chosen_decision(
     If the prompt closed without one of the offered choices, the answer fails
     closed: `reject` if it was offered, otherwise `terminate`.
     """
+    if approval_cancelled(approval):
+        return "reject" if "reject" in offered else "terminate", approval.explanation
     if approval.decision in offered:
         return approval.decision, approval.explanation
     # the reason says the person did not choose, since later steps read
@@ -191,6 +197,14 @@ def chosen_decision(
         "The person closed the prompt without choosing; failing closed "
         f"(the surface answered {approval.decision}: {approval.explanation}).",
     )
+
+
+def person_answered(approval: Approval, offered: list[ApprovalDecision]) -> bool:
+    """Whether the person chose one of the choices they were offered.
+
+    A surface answers for a person who didn't choose, so that the step fails closed: with a decision that wasn't offered (see `chosen_decision`), or with an approval it marks as cancelled.
+    """
+    return approval.decision in offered and not approval_cancelled(approval)
 
 
 async def ask_about_turn(
@@ -284,7 +298,7 @@ async def _ask_with(
             approval = await approve(
                 prompt.message, prompt.call, prompt.view, conversation
             )
-        if approval.decision in offered:
+        if person_answered(approval, offered):
             status = "completed"
         return approval
     finally:

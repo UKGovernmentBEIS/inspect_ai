@@ -14,10 +14,11 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from inspect_ai._util.content import Content
 from inspect_ai._util.json import json_equal, jsonable_python
 from inspect_ai.event._approval import ApprovalEvent
-from inspect_ai.event._compaction import CompactionEvent
+from inspect_ai.event._compaction import CompactionEvent, compaction_failed
 from inspect_ai.event._event import Event
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._pool import _build_msg_index, condense_model_event_inputs
+from inspect_ai.event._review import ReviewEvent
 from inspect_ai.event._sentinel import SentinelEvent, SentinelStage
 from inspect_ai.event._span import SpanBeginEvent, SpanEndEvent
 from inspect_ai.event._step import StepEvent
@@ -27,6 +28,7 @@ from inspect_ai.event._timeline import (
     TimelineSpan,
     _call_failed,
     _timeline_build,
+    is_utility_wrapper,
 )
 from inspect_ai.event._tool import ToolEvent
 from inspect_ai.model._chat_message import (
@@ -42,6 +44,13 @@ from inspect_ai.tool._tool_call import (
 from inspect_ai.util._span import AGENT_SPAN_TYPE
 
 from ._conversation import SpanConversations
+from ._provenance import (
+    BridgedReviews,
+    completes,
+    keep_reviews,
+    model_visible,
+    tool_event_call,
+)
 from ._scope import BRIDGE_CHECK_SPAN, is_agent_turn
 from ._steps import (
     ConversationRecord,
@@ -121,11 +130,13 @@ def steps_from_events(
 
     For an agent run through an agent bridge, replay shows each tool call as the model wrote it, and each result as the model next received it. The bridge's model calls are those that record the model its agent requested (`ModelEvent.requested_model`, since Inspect 0.3.277):
 
-    - `tool_call`: a call from such a model call's output, as written (no approver's or sentinel's modify, and a host tool under the name the model used), with that model call's input, tools, tool_choice and output message (`assistant_message`; for a call under the reused id of an earlier, different call, live's is the message the bridge handed over, with a new call id and message id), right after its `model_output` step.
-    - `tool_result`: the tool message under the call's id in the first later bridged request of the same conversation that carries it, as that request's input has it (a rejection or placeholder included), right before that request's `model_input` step. In a log written before Inspect 0.3.292, a call the Google bridge handed over without a sentinel has no `tool_result` step: the bridge recorded its result under an id rebuilt from the call, which no call has. A call no later request answers has none, as a call in a response the agent discarded. A call has none where the model calls of its conversation proposed more than one call under its id, as a provider that reuses one call id does (Mistral gives the id `"null"` to every call whose id the model omitted), as a retry the model cache answers does, or as two concurrent tool loops of one agent can: the log does not record which call a result under the id answers, and the bridge can have handed one of them over under a new id. A later release may pair these exactly. A tool message the conversation's starting history holds (messages the agent started with) counts as a call proposed under its id. History a conversation takes up later is not counted: where an agent run without its own agent span continues the messages of one that had its own, after other bridged calls outside any agent span, a call under an id from those messages can take that id's earlier result.
+    - `tool_call`: a call from such a model call's output, as written (no approver's or sentinel's modify, and a host tool under the name the model used) but under the id the agent received it under: the id the bridge recorded where it gave the call a new one (`ModelEvent.agent_tool_call_ids`, since Inspect 0.3.292), else the model's. Its step has that model call's input, tools and tool_choice, and its output message as the agent received it (`assistant_message`: where the bridge gave calls new ids, the message it handed over, with those call ids, its reasoning anchors renamed to match and its own message id), right after its `model_output` step.
+    - `tool_result`: the tool message under the id the agent received the call under in the first later bridged request of the same conversation that carries it, as that request's input has it (a rejection or placeholder included), right before that request's `model_input` step. In a log written before Inspect 0.3.292, a call the Google bridge handed over without a sentinel has no `tool_result` step: the bridge recorded its result under an id rebuilt from the call, which no call has. A call no later request answers has none, as a call in a response the agent discarded. A call the agent received under the model's id has none where the model calls of its conversation proposed another call under that id, as a provider that reuses one call id does (Mistral gives the id `"null"` to every call whose id the model omitted, including a call the bridge then handed over under a new id), as a retry the model cache answers does, or as two concurrent tool loops of one agent can: the log does not record which call a result under the id answers. A tool message the conversation's starting history holds (messages the agent started with) counts as a call proposed under its id. A call the bridge handed over under a new id has none where another call in the log is under that id, proposed under it by any model call or handed over under it, or where its conversation's starting history holds it: the bridge made the id for that call alone, so another call under it is one whose model reused the id, and that call's result can reach this conversation through history it takes up later. A log that does not record the ids the agent received is read by the model's ids. History a conversation takes up later is not counted: where an agent run without its own agent span continues the messages of one that had its own, after other bridged calls outside any agent span, a call under an id from those messages can take that id's earlier result.
     - Both are named `<model call uuid>/<call id>`, by the model call whose output has the call: after a retried generate, its last attempt, where the model steps take the first attempt's `uuid`.
 
     A bridge's recorded checks (in spans named `sentinel_bridge`), approvals and host `ToolEvent`s are not paired with these steps, so a check's recorded `human()` answers are not attached to them. A `human()` decision at such a check, and a person's approval, still reach the later steps of the conversation, as live; that includes the `tool_result` step of the checked result, which comes after its check. A call a native `ToolEvent` ran (a request filter's own agent generates under the bridge's request) keeps its native steps. Calls sharing an id in one bridged response are skipped, with a warning.
+
+    Where the installed inspect_sentinel's steps have `reviewed_results`, each step gets the results the published `human()` decisions cover (`ReviewedResult`), rebuilt as live built them: a `tool_result` decision when its step settles, from the decision's `SentinelEvent` (`execution_id`, `call_digest`, `result_digest`) and the step's result, which must be the result the decision judged; a `tool_call` decision, or a `model_output` decision about the turn proposing the call (taken by the first `ToolEvent` attempting the call, whatever its outcome; a call whose approver raised logs none), when the execution's `ToolEvent` completes (it ran and returned: not a call a fail-fast turn did not run, a cancelled call or a timeout, which is how a log records an operator's cancellation) and its call has the decided call's digest; and an agent bridge's decision after the steps of the first later bridged request whose input holds its result, unless the host ran another call for it: for a `tool_result` decision, a tool message naming the execution (`ChatMessageTool.execution_id`) with the judged result's id and content; for a `tool_call` decision, the one tool message naming the execution. A log without `call_digest` (written before these records) has none, and one without `result_digest` has no `tool_result` records. In a sentinel log whose native `ToolEvent`s record where they ran (`origin`), a checked call's result message records its `ToolEvent`'s execution, and a logged copy under the event's message id that names another is not taken for it.
 
     A transcript Scout imported from another source (`eval_info` is None) replays from its events where Scout records which model calls its messages come from (`messages_from`): its turns are inferred as for a log without origins, and its tool steps come from its messages, each assistant message joined by its id to the turn whose output it is, which gives the steps that turn's input, tools and conversation; a message no one turn made is placed after the last message before it that one did, with no input. A call under an id an earlier call in the messages has is skipped, with a warning, as step ids are unique in a sample. Its tool events are not read: importers record them without the model's call ids.
 
@@ -169,7 +180,7 @@ def steps_from_events(
             "steps_from_events requires an Inspect log written by inspect_ai "
             "0.3.100 or later. Replay this transcript from its messages instead."
         )
-    conversations = _timeline_conversations(timeline) if timeline else None
+    conversations = _timeline_conversations(timeline, events) if timeline else None
     pool: list[ChatMessage] | Sequence[ChatMessage] = message_pool
     if any(isinstance(e, ModelEvent) and e.input_refs is None for e in events):
         condensed, pool = _condensed(events, message_pool)
@@ -232,12 +243,14 @@ def _has_spanless_native_tool(events: Sequence[Event]) -> bool:
 def _tool_spans(events: Sequence[Event]) -> dict[int, str]:
     """The `tool` span of each `ToolEvent` that has one, by event index.
 
-    `call_tool` records the event, which names the span that called the tool, first in the tool's span (under a `handoff` span for a handoff), so the span is the event's previous sibling in the span tree. Rescoring rebuilds the events from that tree, which moves the event after the span's end. A handoff span's tool span is its last child span, since the handoff ends with the `StoreEvent` of an agent that changes the store. An event that names the tool span itself is paired with it when it is the span's first child.
+    `call_tool` records the event, which names the span that called the tool, first in the tool's span (under a `handoff` span for a handoff), so the span is the event's previous sibling in the span tree. Rescoring rebuilds the events from that tree, which moves the event after the span's end. A handoff span's tool span is its last child span, since the handoff ends with the `StoreEvent` of an agent that changes the store. An event that names the tool span itself is paired with it when it is the span's first child, unless another event is paired with the span as its sibling: a call refused after a sentinel failure is logged without a span of its own, which a tool that makes the call leaves inside its own span.
     """
     begins: dict[str, SpanBeginEvent] = {}
     last_child: dict[str | None, Event] = {}
     last_span: dict[str | None, SpanBeginEvent] = {}
     spans: dict[int, str] = {}
+    # the events paired with the span they name, by event index
+    named: dict[int, str] = {}
     for index, event in enumerate(events):
         if isinstance(event, SpanEndEvent):
             continue
@@ -248,7 +261,8 @@ def _tool_spans(events: Sequence[Event]) -> dict[int, str]:
             parent = event.span_id
         if isinstance(event, ToolEvent):
             own = begins.get(parent) if parent is not None else None
-            if own is not None and parent not in last_child:
+            names_own = own is not None and parent not in last_child
+            if names_own:
                 candidate: Event | None = own
             else:
                 candidate = last_child.get(parent)
@@ -262,10 +276,12 @@ def _tool_spans(events: Sequence[Event]) -> dict[int, str]:
                 and candidate.type == "tool"
                 and candidate.name == event.function
             ):
-                spans[index] = candidate.id
+                (named if names_own else spans)[index] = candidate.id
         last_child[parent] = event
         if isinstance(event, SpanBeginEvent):
             last_span[parent] = event
+    taken = set(spans.values())
+    spans.update((index, span) for index, span in named.items() if span not in taken)
     return spans
 
 
@@ -520,6 +536,15 @@ def _new_tool_results(
     return dict(sorted(results.items(), key=lambda item: item[1]))
 
 
+def _with_agent_tool_call_ids(
+    message: ChatMessageAssistant, ids: Sequence[str]
+) -> ChatMessageAssistant:
+    """A bridged model call's output message as the agent received it, under the ids the bridge recorded (`ModelEvent.agent_tool_call_ids`), rebuilt as the bridge built it, without touching provider state."""
+    from inspect_ai.agent._bridge.util import with_agent_tool_call_ids
+
+    return with_agent_tool_call_ids(message, ids, keep_provider_state=False)
+
+
 def _history_ids(current: _PooledInput, tool_rows: _ToolRows) -> set[str]:
     """The ids of the tool messages `current` holds, read from the tool rows its ranges hold (`held_from`).
 
@@ -718,7 +743,12 @@ class _BridgedCall(NamedTuple):
     """The model call's event index."""
 
     event: ModelEvent
+    message: ChatMessageAssistant
+    """The model call's output message as the agent received it: with the ids the bridge gave its calls (`ModelEvent.agent_tool_call_ids`), else the logged message."""
+
     call: ToolCall
+    """The call under the id the agent received it under."""
+
     seq: int
     """The sequence of its `tool_call` step; its `tool_result` step's follows."""
 
@@ -776,6 +806,9 @@ class _Driver:
         self.timeline = conversations
         self.begins: dict[str, tuple[int, SpanBeginEvent]] = {}
         self.ends: dict[str, int] = {}
+        # execution id -> the indexes of the `ReviewEvent`s of the ordinary
+        # review of its result, in log order
+        self.result_reviews: dict[str, list[int]] = {}
         self.sentinel_span_of: dict[str, str | None] = {}
         # (stage, step id) -> the sentinel span of the step, for generate steps
         self.step_spans: dict[tuple[SentinelStage, str], str] = {}
@@ -791,6 +824,10 @@ class _Driver:
         # the sentinel spans whose invocation raised or was cancelled
         self.failed: set[str] = set()
         self.records: dict[str, ConversationRecord] = {}
+        # the bridge's human() decisions awaiting their results, and its host
+        # tools' runs (`BridgedReviews`)
+        self.bridged_reviews = BridgedReviews(follow_log=True)
+        # whether the log's tool messages record their execution
         self.compactions: dict[str, int] = {}
         self.actions: list[_Action] = []
         self.seq = 0
@@ -880,6 +917,9 @@ class _Driver:
                 self.begins[event.id] = (index, event)
             elif isinstance(event, SpanEndEvent):
                 self.ends[event.id] = index
+            elif isinstance(event, ReviewEvent):
+                if event.execution_id is not None:
+                    self.result_reviews.setdefault(event.execution_id, []).append(index)
             elif isinstance(event, SentinelEvent):
                 self._sentinel_event(event)
             elif isinstance(event, ModelEvent):
@@ -941,6 +981,8 @@ class _Driver:
                         (index, event, owner.conversation if owner else own)
                     )
             elif isinstance(event, CompactionEvent):
+                if compaction_failed(event):
+                    continue
                 conversation = self._conversation(event)
                 self._at(index, 2, partial(self._count_compaction, conversation))
             elif isinstance(event, ToolEvent):
@@ -1124,6 +1166,10 @@ class _Driver:
             },
         )
         self._settle_unbuilt_checks()
+        for entry in calls:
+            self._completed(entry)
+        for index, event in bridged:
+            self._place_bridged_reviews(index, event)
 
         # the second pass: in log order, each step at its cut
         for action in sorted(self.actions, key=lambda a: (a.position, a.phase, a.seq)):
@@ -1136,7 +1182,13 @@ class _Driver:
             return
         events = self.span_events.setdefault(span, [])
         events.append(event)
-        if event.path == "" and event.status in ("error", "cancelled"):
+        # any other root status, `unjudged` or one added later, is a step
+        # whose judging didn't finish
+        if event.path == "" and event.status not in (
+            "reported",
+            "bypassed",
+            "superseded",
+        ):
             self.failed.add(span)
         if len(events) > 1:
             return
@@ -1554,10 +1606,13 @@ class _Driver:
         if not checked:
             return
         step_id = self._tool_step_id(event)
+        # the result's step, which live reaches once the result's ordinary
+        # review returns: never where that review was cancelled before it
         ran = after_span is not None or (
             (event.error is None or event.error.type not in ("parsing", "approval"))
             and not event.failed
             and not event.pending
+            and not event.review_cancelled
         )
 
         modify = self._sentinel_modify(before_span, event)
@@ -1666,34 +1721,73 @@ class _Driver:
 
         A call is taken from the output of a model call the bridge made for its agent, unless a native `ToolEvent` ran it (`native`, by the model call's event index and the call id). Its result is in the first later bridged request of its conversation whose new messages, against the conversation's previous bridged request (`_PooledInput.new_positions`), include a tool message under its id: the last such message, since a call's result follows every earlier message under its id (`_new_tool_results`). A call whose id no tool message in the log has, as in a log the Google bridge wrote without a sentinel before Inspect 0.3.292, never awaits one.
 
-        A call awaits a result only if the model calls of its conversation proposed no other call under its id, counted over all of them first. The log does not record the id the bridge handed each call over under, and a tool message under a shared id can answer any of its calls: one the bridge handed over under a new id, a lost response's or its cached retry's, or a concurrent loop's. Each tool message id of the conversation's starting history counts as one more call, as the bridge hands a call under such an id over under a new one (`_history_ids`). History the conversation takes up later is not read (`steps_from_events`).
+        Each call is taken under the id the agent received it under: the id the bridge recorded for it where it gave the call a new one (`ModelEvent.agent_tool_call_ids`), else the model's. That id names its steps, its result is the tool message under it, and the step's message is the output message as the agent received it, rebuilt as the bridge built it (`with_agent_tool_call_ids`). A log written before Inspect recorded these ids is read by the model's ids. A model call whose recorded ids don't match its calls in number has its calls' steps skipped, with a warning.
+
+        A call the agent received under the model's id awaits a result only if the model calls of its conversation proposed no other call under that id, counted by the model's ids over all of them first, as a tool message under a shared id can answer any of its calls: the same call proposed again (a lost response's or its cached retry's, or a concurrent loop's), or a call the bridge handed over under a new id. Each tool message id of the conversation's starting history counts as one more call, as the bridge hands a call under such an id over under a new one (`_history_ids`). This is the count of a log without the recorded ids: for such a call the recorded id is the model's, so the record adds nothing to it, and a stricter count would withhold results it pairs.
+
+        A call the bridge handed over under a new id awaits a result only if no other call in the log is under that id, and its conversation's starting history doesn't hold it. Each model call's output in the log counts, by the model's ids, and each call the bridge handed over under the id. The bridge makes the id for that one call (`_fresh_call_ids`), so another call under it is one whose model reused the id: in this conversation, the same call proposed again, which the bridge hands over under the id again (`_Handouts.reused`), and in any other, a call whose result this conversation can take up later. Read without the recorded ids, such a call never takes its own result: it awaits one under the model's id, which the agent never answers under. History the conversation takes up later is not read (`steps_from_events`).
 
         A request is compared with the conversation's previous bridged request, whichever history that continued. After a request with its own history, the next request shows the earlier results it carries as new. They go to no call, since their calls no longer await one.
         """
         made: dict[int, list[_BridgedCall]] = {}
         repeated: list[str] = []
-        # the calls proposed under each id in each conversation, and the ids
-        # its starting history holds (`_history_ids`)
+        # the calls the model proposed under each id in each conversation, and
+        # the ids its starting history holds (`_history_ids`)
         proposals: Counter[tuple[str, str]] = Counter()
+        # the calls the bridge handed over under a new id, by that id, then
+        # also each model call's proposal under such an id; and the calls made
+        # under such an id, by event index and id
+        fresh: Counter[str] = Counter()
+        renamed: set[tuple[int, str]] = set()
         proposing: set[int] = set()
+        misaligned: list[str] = []
         for index, event in bridged:
             if producing_message_id(event) is None:
                 continue
-            calls = event.output.choices[0].message.tool_calls or []
+            output = event.output.choices[0].message
+            calls = output.tool_calls or []
+            ids = [call.id for call in calls]
+            recorded = event.agent_tool_call_ids
+            aligned = recorded is None or len(recorded) == len(calls)
+            if recorded is not None and aligned:
+                ids = recorded
             conversation = self._conversation(event)
-            proposals.update((conversation, call.id) for call in calls)
+            for call, id in zip(calls, ids):
+                proposals[(conversation, call.id)] += 1
+                if call.id != id:
+                    fresh[id] += 1
             if calls:
                 proposing.add(index)
             if not self._checks_calls_of(event):
                 continue
-            ids = Counter(call.id for call in calls)
-            for call in calls:
-                if ids[call.id] > 1:
+            if not aligned:
+                misaligned.append(event.uuid or str(index))
+                continue
+            received = (
+                output
+                if recorded is None
+                else _with_agent_tool_call_ids(output, recorded)
+            )
+            counts = Counter(ids)
+            for model_call, call in zip(calls, received.tool_calls or []):
+                if counts[call.id] > 1:
                     repeated.append(call.id)
-                elif (index, call.id) not in native:
-                    entry = _BridgedCall(index, event, call, self._next_seq(2))
+                elif (index, model_call.id) not in native:
+                    entry = _BridgedCall(
+                        index, event, received, call, self._next_seq(2)
+                    )
                     made.setdefault(index, []).append(entry)
+                    if call.id != model_call.id:
+                        renamed.add((index, call.id))
                     self._bridged_call(entry)
+
+        if renamed:
+            for logged in self.events:
+                if producing_message_id(logged) is not None:
+                    assert isinstance(logged, ModelEvent)
+                    for call in logged.output.choices[0].message.tool_calls or []:
+                        if call.id in fresh:
+                            fresh[call.id] += 1
 
         tool_rows = _ToolRows({}, [], [])
         for row, message in enumerate(self.keys.pool if made else []):
@@ -1738,10 +1832,10 @@ class _Driver:
                     self._bridged_result(waiting.pop(call_id), index, event, message)
             previous[conversation] = current
             for entry in made.get(index, []):
-                if (
-                    proposals[(conversation, entry.call.id)] == 1
-                    and entry.call.id in tool_rows.by_id
-                ):
+                count = proposals[(conversation, entry.call.id)]
+                if (entry.position, entry.call.id) in renamed:
+                    count += fresh[entry.call.id]
+                if count == 1 and entry.call.id in tool_rows.by_id:
                     waiting[entry.call.id] = entry
                     heappush(floor, (tool_rows.by_id[entry.call.id][0], entry.call.id))
 
@@ -1751,12 +1845,26 @@ class _Driver:
                 "response proposed several calls under each id.",
                 ", ".join(repr(id) for id in dict.fromkeys(repeated)),
             )
+        if misaligned:
+            logging.getLogger(__name__).warning(
+                "Replay skipped the tool steps of the bridged calls of model "
+                "call(s) %s: each records a different number of agent tool call "
+                "ids (`agent_tool_call_ids`) than its output has tool calls.",
+                ", ".join(repr(id) for id in misaligned),
+            )
+
+    def _bridged_producer(self, entry: _BridgedCall) -> Producer | None:
+        """A bridged call's producer, with the message as the agent received it (`_BridgedCall.message`), as live's (`Produced.message`)."""
+        producer = self._producer(entry.event)
+        if producer is None or producer.message is entry.message:
+            return producer
+        return producer._replace(message=entry.message)
 
     def _bridged_call(self, entry: _BridgedCall) -> None:
         """A bridged call's `tool_call` step, right after its model call's `model_output` step, once that step settled (`_bridged_tool_steps`)."""
-        message = entry.event.output.choices[0].message
+        message = entry.message
         conversation = self._conversation(entry.event)
-        producer = self._producer(entry.event)
+        producer = self._bridged_producer(entry)
         text = self._text(message)
         call = entry.call
 
@@ -1792,9 +1900,9 @@ class _Driver:
         """A bridged call's `tool_result` step, right before the `model_input` step of the request at `index` that carries its result (`_bridged_tool_steps`)."""
         from inspect_ai.agent._bridge._sentinel import _output
 
-        message = entry.event.output.choices[0].message
+        message = entry.message
         conversation = self._conversation(entry.event)
-        producer = self._producer(entry.event)
+        producer = self._bridged_producer(entry)
         text = self._text(message)
         call = entry.call
 
@@ -2058,10 +2166,12 @@ class _Driver:
             )
 
     def _checks_tool_calls(self, event: ToolEvent, producer: ModelEvent | None) -> bool:
-        """Whether live checked the calls a model call produced, inferred from the region the model call was made in.
+        """Whether live checked a call, and counted its execution for a person's earlier decisions.
 
-        Live decides by the region that runs the call (`checks_tool_calls()` in `call_tool`), which the log does not record, so a call run in a region other than the one its producer was made in is replayed by its producer's. For a producer without a recorded origin, continuity may reject its model turn but cannot cancel tool checks that already ran in an agent, tool, or setup region. A call no model call produced (a pre-filled message) is taken as checked, unless it ran in the scorers' phase, whose scope is final live.
+        Live decides by the region that runs the call (`checks_tool_calls()` in `call_tool`): outside every final scope. Where the log records that region (`ToolEvent.origin`), replay reads it, so a call an approver or reviewer ran on the agent's own message is not checked, as live. Otherwise it is inferred from the region the producing model call was made in, so a call run in a region other than its producer's is replayed by its producer's. For a producer without a recorded origin, continuity may reject its model turn but cannot cancel tool checks that already ran in an agent, tool, or setup region. A call no model call produced (a pre-filled message) is taken as checked, unless it ran in the scorers' phase, whose scope is final live.
         """
+        if event.origin is not None:
+            return event.origin in _NON_FINAL
         if producer is None:
             return not self._scoring(event)
         return self._checks_calls_of(producer)
@@ -2224,7 +2334,7 @@ class _Driver:
             conversation = built.conversation
         else:
             conversation = self._skipped_conversation(span, events)
-        kept: list["HumanDecision"] = []
+        kept: list[tuple["HumanDecision", SentinelEvent]] = []
         for event in events:
             if event.kind != "decision" or event.action is None:
                 continue
@@ -2237,11 +2347,99 @@ class _Driver:
                 else:
                     decision = _unbuilt_tool_decision(event, reported)
                 if decision is not None:
-                    kept.append(decision)
+                    kept.append((decision, event))
             elif event.status == "superseded":
-                kept = [k for k in kept if not supersedes(event.path, reported, k)]
+                kept = [k for k in kept if not supersedes(event.path, reported, k[0])]
         if kept:
-            self._record(conversation).publish(kept)
+            record = self._record(conversation)
+            record.publish([decision for decision, _ in kept])
+            keep_reviews(
+                kept,
+                built,
+                conversation,
+                record.reviews,
+                bridged=self.bridged_reviews
+                if self.begins[span][1].name == BRIDGE_CHECK_SPAN
+                else None,
+                modified=self._modify_reported(span),
+            )
+
+    def _completed(self, call: _Call) -> None:
+        """A native execution's attempt where its `ToolEvent` was logged, as live notes it whatever the outcome (`Reviews.attempt`), and its completion, after its `tool_result` step settled, as live publishes the results its earlier decisions cover (`Reviews.complete`); for a bridge's host tool, its run (`BridgedReviews.ran`).
+
+        Live completes an execution whose tool ran and returned without raising and whose own review did not fail or get cancelled. Its `ToolEvent` shows that (`completes()`, the same check live makes), and its `tool_result` check span did not fail.
+
+        Only a call whose result records its execution (`_tags_result`) records all of that; in an earlier log, `ToolEvent.execution_id` has no records to complete.
+        """
+        event = call.event
+        tool_span = call.tool_span
+        end = self.ends.get(tool_span) if tool_span is not None else None
+        point = end if end is not None else call.index
+        if _bridged(event):
+            self._at(point, 3, partial(self.bridged_reviews.ran, event))
+            return
+        execution_id = event.execution_id
+        if (
+            execution_id is None
+            or not self._tags_result(event)
+            # live counts only a call it checks (`_log_tool_event`)
+            or not self._checks_tool_calls(event, call.producer)
+        ):
+            return
+        reviews = self._record(call.conversation).reviews
+        # where live logged the event, inside its tool span: rescoring rebuilds
+        # the events with each `ToolEvent` after its span's end, which the
+        # attempt must not follow, as the completion can be placed there
+        self._at(
+            min(call.index, point),
+            2,
+            partial(reviews.attempt, execution_id, event.id, event.call_message_id),
+        )
+        if not completes(event) or call.after_span in self.failed:
+            return
+        after_span = call.after_span
+        if after_span is not None and after_span in self.ends:
+            # the result's check runs after its ordinary review
+            position, phase = self.ends[after_span], 2
+        elif (review := self._result_review(execution_id, point)) is not None:
+            # with no check of the result, live completes it once its ordinary
+            # review returns, as its last reviewer logs its decision
+            position, phase = review, 3
+        else:
+            position, phase = point, 3
+        ran = tool_event_call(event)
+
+        def complete() -> None:
+            reviews.complete(execution_id, ran, self._result(event))
+
+        self._at(position, phase, complete)
+
+    def _result_review(self, execution_id: str, after: int) -> int | None:
+        """The index of the last `ReviewEvent` of the ordinary review of a native execution's result, or `None` where no review policy reviewed it.
+
+        Live reviews a result once its tool's span ends (`after`), and each reviewer logs its decision, with the execution (`ReviewEvent.execution_id`), as it returns.
+        """
+        reviews = self.result_reviews.get(execution_id)
+        if not reviews or reviews[-1] < after:
+            return None
+        return reviews[-1]
+
+    def _place_bridged_reviews(self, index: int, event: ModelEvent) -> None:
+        """Publish the bridge's held decisions whose results a bridged request carries, after its results' steps and before its `model_input` step, as live does after the request's checks (`BridgedReviews.place`)."""
+        input_span = (
+            self.step_spans.get(("model_input", event.uuid))
+            if event.uuid is not None
+            else None
+        )
+        at = (self.begins[input_span][0], 0) if input_span is not None else (index, 0)
+        input = self._input(event)
+        self._at_point(
+            at,
+            self._next_seq(),
+            lambda: self.bridged_reviews.place(
+                input, lambda conversation: self._record(conversation).reviews
+            ),
+        )
 
     # ---- helpers
 
@@ -2294,22 +2492,48 @@ class _Driver:
         return False if self.eval_info.inspect_ai_version is not None else None
 
     def _result(self, event: ToolEvent) -> ChatMessageTool:
+        """The result message the call produced, as its `tool_result` step showed it live.
+
+        Code can edit a tool message in place or replace it under its id, also before it is first sent, so the log may hold no copy with the event's result (its content, error or function, which a provider can send the model). Then the message is rebuilt from the event under the event's message id, never taken from an edited copy. In a log whose tool messages record their execution, a copy must record the event's, and a rebuilt message records it.
+        """
+        execution_id = event.execution_id if self._tags_result(event) else None
         if event.message_id is not None:
-            # code can edit a tool message in place, keeping its id: the copy
-            # holding the event's result is what the call produced
-            copies = [
-                message
-                for message in self._messages_by_id_all().get(event.message_id, [])
-                if isinstance(message, ChatMessageTool)
-            ]
             result = jsonable_python(event.result)
             found = next(
                 (
                     message
-                    for message in copies
-                    if json_equal(jsonable_python(message.content), result)
+                    for message in self._messages_by_id_all().get(event.message_id, [])
+                    if isinstance(message, ChatMessageTool)
+                    and message.tool_call_id == event.id
+                    and message.function == event.function
+                    and (
+                        message.error == event.error
+                        # an operator's turn cancel is stamped on the event
+                        # (`cancelled`, `failed`) while its tool kept running
+                        # and returned this result, or raised this error,
+                        # which the model got
+                        or (
+                            event.failed is True
+                            and event.error is not None
+                            and event.error.type == "cancelled"
+                        )
+                    )
+                    and message.execution_id == execution_id
+                    and json_equal(jsonable_python(message.content), result)
+                    # as the provider sends it: a text part's `internal`
+                    # exactly, which JSON equality reads loosely (1 and 1.0,
+                    # key order)
+                    and model_visible(message)
+                    == model_visible(
+                        ChatMessageTool(
+                            content=cast(str | list[Content], event.result),
+                            tool_call_id=message.tool_call_id,
+                            function=message.function,
+                            error=message.error,
+                        )
+                    )
                 ),
-                copies[0] if copies else None,
+                None,
             )
             if found is not None:
                 return found
@@ -2319,7 +2543,12 @@ class _Driver:
             tool_call_id=event.id,
             function=event.function,
             error=event.error,
+            execution_id=execution_id,
         )
+
+    def _tags_result(self, event: ToolEvent) -> bool:
+        """Whether a native call's result message records its execution (`ChatMessageTool.execution_id`), as Inspect tags it while a sentinel checks the call: a sentinel log, and a `ToolEvent` that records where it ran (`origin`, written with the tags) outside every final scope."""
+        return self.eval_info.sentinel and event.origin in _NON_FINAL
 
     def _prefilled_by_id(
         self, event: ToolEvent
@@ -2588,14 +2817,43 @@ def _event_key(event: Event) -> object:
     return event.uuid if event.uuid is not None else id(event)
 
 
-def _timeline_conversations(timeline: Timeline) -> dict[object, str]:
-    """The conversation of each event a stored timeline holds."""
+def _timeline_conversations(
+    timeline: Timeline, events: Sequence[Event]
+) -> dict[object, str]:
+    """The conversation of each event a stored timeline holds.
+
+    A call the timeline wrapped (a warm-up, a helper under another system prompt) stays in the conversation of the agent span holding it when it was recorded in that span, as live it was made there. One recorded outside the span (a solver's warm-up beside the sole agent the timeline made its root) keeps the wrapper's conversation.
+    """
     conversations: dict[object, str] = {}
+    parents = {e.id: e.parent_id for e in events if isinstance(e, SpanBeginEvent)}
+
+    def recorded_in(event: Event, conversation: str) -> bool:
+        """Whether `event` was recorded in the span `conversation` names; True when it names no recorded span (a root or branch the timeline made)."""
+        if conversation not in parents:
+            return True
+        span_id = event.span_id
+        seen: set[str] = set()
+        while span_id is not None and span_id not in seen:
+            if span_id == conversation:
+                return True
+            seen.add(span_id)
+            span_id = parents.get(span_id)
+        return False
+
+    def wrapper_conversation(wrapper: TimelineSpan, conversation: str) -> str:
+        wrapped = wrapper.content[0]
+        if isinstance(wrapped, TimelineEvent) and recorded_in(
+            wrapped.event, conversation
+        ):
+            return conversation
+        return wrapper.id
 
     def walk(span: TimelineSpan, conversation: str) -> None:
         for item in span.content:
             if isinstance(item, TimelineEvent):
                 conversations[_event_key(item.event)] = conversation
+            elif is_utility_wrapper(item):
+                walk(item, wrapper_conversation(item, conversation))
             else:
                 walk(
                     item,

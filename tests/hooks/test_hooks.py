@@ -1,13 +1,14 @@
 import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, Generator, Type, TypeVar
+from typing import Any, ClassVar, Generator, Type, TypeVar
 from unittest.mock import patch
 
 import anyio
 import anyio.lowlevel
 import pytest
 from pydantic import JsonValue
+from typing_extensions import override
 
 import inspect_ai.hooks._startup as hooks_startup_module
 from inspect_ai import SampleSource, TaskSource, eval, eval_async
@@ -55,7 +56,14 @@ from inspect_ai.model import ModelOutput, get_model
 from inspect_ai.scorer import Metric, SampleScore, match, metric
 from inspect_ai.solver._solver import Generate, Solver, generate, solver
 from inspect_ai.solver._task_state import TaskState
-from inspect_ai.util import EarlyStop, LimitExceededError
+from inspect_ai.util import (
+    EarlyStop,
+    LimitExceededError,
+    SandboxEnvironment,
+    SandboxEnvironmentConfigType,
+    sandboxenv,
+)
+from inspect_ai.util._sandbox.local import LocalSandboxEnvironment
 
 
 class MockHooks(Hooks):
@@ -299,6 +307,123 @@ def test_can_subscribe_to_events_with_multiple_hooks(
         assert len(h.sample_end_events) == 1
         assert len(h.model_usage_events) == 1
         assert len(h.before_model_generate_events) == 1
+
+
+def test_model_usage_hook_reports_http_retries(mock_hooks: MockHooks) -> None:
+    from inspect_ai._util.retry import report_http_retry
+    from inspect_ai.model import (
+        ChatMessage,
+        GenerateConfig,
+        ModelOutput,
+        ModelUsage,
+        get_model,
+    )
+    from inspect_ai.tool import ToolChoice, ToolInfo
+
+    def custom_output(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        # real providers report retries from inside generate()
+        report_http_retry()
+        report_http_retry()
+        output = ModelOutput.from_content(model="mockllm", content="ok")
+        output.usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+        return output
+
+    eval(
+        Task(dataset=[Sample("sample_1")]),
+        model=get_model("mockllm/model", custom_outputs=custom_output),
+    )
+
+    assert [event.retries for event in mock_hooks.model_usage_events] == [2]
+
+
+def test_model_usage_hook_counts_only_its_attempt_http_retries(
+    mock_hooks: MockHooks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai._util.retry import report_http_retry
+    from inspect_ai.model import ChatMessage, GenerateConfig, ModelOutput, get_model
+    from inspect_ai.model._providers.mockllm import MockLLM
+    from inspect_ai.tool import ToolChoice, ToolInfo
+
+    attempts = 0
+
+    def custom_output(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            report_http_retry()
+            report_http_retry()
+            raise TimeoutError("transient")
+        report_http_retry()
+        return ModelOutput.from_content(model="mockllm", content="ok")
+
+    monkeypatch.setattr(
+        MockLLM, "should_retry", lambda self, ex: isinstance(ex, TimeoutError)
+    )
+
+    eval(
+        Task(dataset=[Sample("sample_1")]),
+        model=get_model("mockllm/model", custom_outputs=custom_output),
+    )
+
+    # not the failed attempt's two, nor the outer loop's retry between the attempts
+    assert [event.retries for event in mock_hooks.model_usage_events] == [1]
+
+
+@pytest.mark.parametrize("applied", [True, False])
+def test_model_usage_hook_reports_compaction_http_retries(
+    mock_hooks: MockHooks, monkeypatch: pytest.MonkeyPatch, applied: bool
+) -> None:
+    from inspect_ai._util.retry import report_http_retry
+    from inspect_ai.model import ChatMessage, GenerateConfig, ModelUsage
+    from inspect_ai.model._model import CompactionNotApplied
+    from inspect_ai.model._providers.mockllm import MockLLM
+    from inspect_ai.tool import ToolInfo
+
+    usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+
+    async def compact(
+        self: MockLLM,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        config: GenerateConfig,
+        instructions: str | None = None,
+    ) -> tuple[list[ChatMessage], ModelUsage | None]:
+        # real providers report retries from inside compact()
+        report_http_retry()
+        report_http_retry()
+        if not applied:
+            # billed, but nothing compacted: its usage still reaches the hook
+            raise CompactionNotApplied("nothing compacted", usage)
+        return input, usage
+
+    monkeypatch.setattr(MockLLM, "compact", compact)
+
+    @solver
+    def compact_only() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with nullcontext() if applied else pytest.raises(CompactionNotApplied):
+                await get_model().compact(state.messages, [])
+            return state
+
+        return solve
+
+    log = eval(
+        Task(dataset=[Sample("sample_1")], solver=compact_only()),
+        model="mockllm/model",
+    )[0]
+
+    assert log.status == "success"
+    assert [event.retries for event in mock_hooks.model_usage_events] == [2]
 
 
 def test_model_retry_hook(mock_hooks: MockHooks) -> None:
@@ -562,6 +687,138 @@ def test_hooks_with_error_and_no_retries(mock_hooks: MockHooks) -> None:
     assert end.attempt == 1
     assert end.error is not None
     assert end.will_retry is False
+
+
+@sandboxenv(name="test_hooks_failing_init")
+class _FailingInitSandbox(LocalSandboxEnvironment):
+    """Local sandbox whose `sample_init` fails the first `failures` times."""
+
+    failures: ClassVar[int] = 0
+    calls: ClassVar[int] = 0
+
+    @override
+    @classmethod
+    async def sample_init(
+        cls,
+        task_name: str,
+        config: SandboxEnvironmentConfigType | None,
+        metadata: dict[str, str],
+    ) -> dict[str, SandboxEnvironment]:
+        cls.calls += 1
+        if cls.calls <= cls.failures:
+            raise RuntimeError(f"sandbox init failure {cls.calls}")
+        return await super().sample_init(task_name, config, metadata)
+
+
+@contextmanager
+def _failing_sandbox_init(failures: int) -> Generator[None, None, None]:
+    _FailingInitSandbox.failures = failures
+    _FailingInitSandbox.calls = 0
+    try:
+        yield
+    finally:
+        _FailingInitSandbox.failures = 0
+        _FailingInitSandbox.calls = 0
+
+
+class OrderedSampleHooks(Hooks):
+    """Records sample lifecycle callbacks in the order they fire."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int | None]] = []
+
+    async def on_sample_init(self, data: SampleInit) -> None:
+        self.calls.append(("init", None))
+
+    async def on_sample_start(self, data: SampleStart) -> None:
+        self.calls.append(("start", None))
+
+    async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
+        self.calls.append(("attempt_start", data.attempt))
+
+    async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
+        self.calls.append(("attempt_end", data.attempt))
+
+    async def on_sample_end(self, data: SampleEnd) -> None:
+        self.calls.append(("end", None))
+
+
+@pytest.fixture
+def ordered_sample_hooks() -> Generator[OrderedSampleHooks, None, None]:
+    yield from _create_mock_hooks("test_ordered_sample_hooks", OrderedSampleHooks)
+
+
+def test_sample_start_fires_on_first_attempt_that_starts(
+    mock_hooks: MockHooks,
+    ordered_sample_hooks: OrderedSampleHooks,
+) -> None:
+    with _failing_sandbox_init(failures=1):
+        log = eval(
+            Task(
+                dataset=[Sample("sample_1")],
+                solver=_fail_n_times_solver(2),
+                sandbox="test_hooks_failing_init",
+            ),
+            model="mockllm/model",
+            retry_on_error=2,
+        )[0]
+
+    # attempt 1 fails in sandbox init, attempt 2 starts and fails in the
+    # solver, attempt 3 succeeds: sample start fires once, on attempt 2
+    assert log.samples is not None
+    assert log.samples[0].error is None
+    assert len(log.samples[0].error_retries or []) == 2
+    assert len(mock_hooks.sample_init_events) == 1
+    assert len(mock_hooks.sample_start_events) == 1
+    assert [e.attempt for e in mock_hooks.sample_attempt_start_events] == [2, 3]
+    assert len(mock_hooks.sample_end_events) == 1
+    sample_uuid = mock_hooks.sample_init_events[0].sample_id
+    assert mock_hooks.sample_start_events[0].sample_id == sample_uuid
+    assert ordered_sample_hooks.calls == [
+        ("init", None),
+        ("start", None),
+        ("attempt_start", 2),
+        ("attempt_end", 2),
+        ("attempt_start", 3),
+        ("attempt_end", 3),
+        ("end", None),
+    ]
+
+
+def test_sample_failing_before_start_is_not_scored_or_cleaned_up(
+    mock_hooks: MockHooks,
+) -> None:
+    cleaned_up: list[TaskState] = []
+
+    async def cleanup(state: TaskState) -> None:
+        cleaned_up.append(state)
+
+    with _failing_sandbox_init(failures=1):
+        log = eval(
+            Task(
+                dataset=[Sample("sample_1", target="sample_1")],
+                scorer=match(),
+                cleanup=cleanup,
+                sandbox="test_hooks_failing_init",
+            ),
+            model="mockllm/model",
+            score_on_error=True,
+            fail_on_error=False,
+        )[0]
+
+    # a sample that fails before it starts is never scored, skips the start
+    # and attempt hooks and Task.cleanup, and still reaches sample end
+    assert log.samples is not None
+    sample = log.samples[0]
+    assert sample.error is not None
+    assert "sandbox init failure 1" in sample.error.message
+    assert not sample.scores
+    assert cleaned_up == []
+    assert len(mock_hooks.sample_init_events) == 1
+    assert mock_hooks.sample_start_events == []
+    assert mock_hooks.sample_attempt_start_events == []
+    assert mock_hooks.sample_attempt_end_events == []
+    assert len(mock_hooks.sample_end_events) == 1
 
 
 def test_hooks_with_error_passes_exception_to_run_end(mock_hooks: MockHooks) -> None:
@@ -911,9 +1168,8 @@ async def test_task_end_hook_error_does_not_replace_aborted_task_log(
 async def test_task_end_hook_runs_when_cancel_results_fail(
     mock_hooks: MockHooks,
 ) -> None:
-    # a metric that fails on the partial scores of an aborted task makes the
-    # cancel handler raise before its log is written; the hook still gets the
-    # errored log eval returns
+    # a metric that fails on the partial scores of an aborted task leaves the
+    # results out; the aborted log is still written and the hook gets it
     @metric
     def failing_metric() -> Metric:
         def compute(scores: list[SampleScore]) -> float:
@@ -939,7 +1195,8 @@ async def test_task_end_hook_runs_when_cancel_results_fail(
 
     assert log.status == "error"
     assert log.error is not None
-    assert "metric failed" in log.error.message
+    assert "Task cancelled by user (abort)" in log.error.message
+    assert log.results is None
     (task_end,) = mock_hooks.task_end_events
     assert task_end.log.status == "error"
     assert task_end.log.error is not None

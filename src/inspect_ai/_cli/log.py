@@ -11,6 +11,7 @@ from typing_extensions import Unpack
 
 from inspect_ai._cli.common import CommonOptions, common_options, process_common_options
 from inspect_ai._cli.log_merge_shards import merge_shards_command
+from inspect_ai._cli.log_tamper_check import tamper_check_command
 from inspect_ai._cli.util import int_or_bool_flag_callback
 from inspect_ai._util.constants import PKG_PATH
 from inspect_ai.log import (
@@ -23,7 +24,7 @@ from inspect_ai.log import (
 )
 from inspect_ai.log._convert import convert_eval_logs
 from inspect_ai.log._file import (
-    eval_log_json_str,
+    eval_log_json,
     read_eval_log,
     read_eval_log_headers,
 )
@@ -168,7 +169,7 @@ def dump_command(
     log = read_eval_log(
         path, header_only=header_only, resolve_attachments=resolve_attachments
     )
-    print(eval_log_json_str(log))
+    click.echo(eval_log_json(log))
 
 
 @log_command.command("convert")
@@ -706,6 +707,7 @@ def _run_disposition(
 
 
 log_command.add_command(merge_shards_command)
+log_command.add_command(tamper_check_command)
 
 
 _TS_MONO_APP = PKG_PATH / "_view" / "ts-mono" / "apps" / "inspect"

@@ -25,7 +25,7 @@ import os
 import signal
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 
@@ -99,6 +99,15 @@ STRATEGY_ENV = "INSPECT_TEST_RESUME_STRATEGY"
 
 def snapshot_strategy() -> str:
     return os.environ.get(STRATEGY_ENV, "restic")
+
+
+# Checkpoint retention for the *fresh* attempt ("retain" unless set to
+# "delete"); resumes reconstruct it from the log's recorded task args.
+RETENTION_ENV = "INSPECT_TEST_RESUME_RETENTION"
+
+
+def checkpoint_retention() -> Literal["delete", "retain"]:
+    return "delete" if os.environ.get(RETENTION_ENV) == "delete" else "retain"
 
 
 # Which signal the `crash` tool sends itself: SIGKILL (unanticipated death, no
@@ -328,7 +337,9 @@ def _scripteddecode_provider() -> type[MockLLM]:
 
 
 @task
-def resume_decode_task(strategy: str = "restic") -> Task:
+def resume_decode_task(
+    strategy: str = "restic", retention: Literal["delete", "retain"] = "retain"
+) -> Task:
     return Task(
         dataset=[Sample(id="resume", input="decode the layers", target=LAYER1_CONTENT)],
         solver=react(tools=[bash(timeout=60), remember(), crash()]),
@@ -348,7 +359,7 @@ def resume_decode_task(strategy: str = "restic") -> Task:
                 if strategy == "archive"
                 else None
             ),
-            retention="retain",
+            retention=retention,
         ),
     )
 
@@ -395,7 +406,9 @@ def run_eval(log_dir: str, retry_from: str | None = None) -> None:
             )
         else:
             eval(
-                resume_decode_task(strategy=snapshot_strategy()),
+                resume_decode_task(
+                    strategy=snapshot_strategy(), retention=checkpoint_retention()
+                ),
                 model=SCRIPTED_MODEL,
                 log_dir=log_dir,
                 turn_limit=turn_limit(),

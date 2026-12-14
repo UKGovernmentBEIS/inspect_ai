@@ -13,7 +13,9 @@ generated and removed for real (in an isolated auto-compose directory).
 """
 
 import functools
+import json
 import os
+import re
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -47,6 +49,7 @@ from inspect_ai.util import (
 )
 from inspect_ai.util._display import init_display_type
 from inspect_ai.util._sandbox.docker import cleanup as cleanup_module
+from inspect_ai.util._sandbox.docker import compose as compose_module
 from inspect_ai.util._sandbox.docker import config as config_module
 from inspect_ai.util._sandbox.docker import docker as docker_module
 from inspect_ai.util._sandbox.docker.cleanup import cleanup_state
@@ -196,12 +199,16 @@ class FakeDocker:
 
 
 @pytest.fixture
-def fake_docker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeDocker:
+def fake_docker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fresh_display: None
+) -> FakeDocker:
     # a working directory with no compose file or Dockerfile, so a bare
     # `sandbox="docker"` resolves to the generated generic compose file
     work = tmp_path / "work"
     work.mkdir()
     monkeypatch.chdir(work)
+    # with no cached display, the eval builds a "none" display, which quiets
+    # the console even if an earlier test un-quieted it
     init_display_type("none")
     return FakeDocker(monkeypatch, tmp_path)
 
@@ -833,6 +840,98 @@ async def test_cli_cleanup_removes_orphaned_auto_compose_config(
     await DockerSandboxEnvironment.cli_cleanup(None)
 
     assert fake_docker.generated_files() == []
+
+
+@pytest.mark.parametrize("kind", ["compose_config", "compose_file"])
+async def test_project_prefix_names_projects_and_cli_cleanup_finds_them(
+    fake_docker: FakeDocker,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    kind: str,
+) -> None:
+    """A `project_prefix` replaces "inspect-<task>" in the project name.
+
+    `inspect sandbox cleanup docker` still finds such a project through the
+    Compose file `docker compose ls` reports for it, and leaves alone a project
+    with the same name shape whose Compose file does not declare the prefix.
+    """
+    settings = {"x-inspect_docker_sandbox": {"project_prefix": "ws"}}
+    config: SandboxEnvironmentConfigType
+    if kind == "compose_config":
+        config = ComposeConfig.model_validate(
+            {**settings, **compose_config().model_dump(exclude_none=True)}
+        )
+    else:
+        compose_file = tmp_path / "task" / "compose.yaml"
+        write_compose_file(compose_file)
+        data = yaml.safe_load(compose_file.read_text())
+        compose_file.write_text(yaml.safe_dump({**settings, **data}))
+        config = compose_file.as_posix()
+
+    with sandbox_lifecycle_scope():
+        await run_lifecycle(fake_docker, config, cleanup=False, interrupted=True)
+
+    (project_name,) = fake_docker.running
+    assert re.fullmatch(r"ws-i[0-9a-z]{16}", project_name)
+    if kind == "compose_config":
+        config_file = (auto_compose_dir() / f"{project_name}.yaml").as_posix()
+        # Inspect removes its generated file after a failed `down`; the
+        # project must stay recoverable
+        os.unlink(config_file)
+    else:
+        config_file = str(config)
+
+    foreign_name = "ws-iaaaaaaaaaaaaaaaa"
+    foreign_config = write_compose_file(tmp_path / "foreign" / "compose.yaml")
+    listed = [
+        # Compose lists every file of a project, comma separated
+        {
+            "Name": project_name,
+            "Status": "running(1)",
+            "ConfigFiles": f"{foreign_config},{config_file}",
+        },
+        {"Name": foreign_name, "Status": "running(1)", "ConfigFiles": foreign_config},
+        {"Name": "ws-ibbbbbbbbbbbbbbbb", "Status": "running(1)", "ConfigFiles": ""},
+    ]
+
+    async def docker_compose_ls(args: list[str], **kwargs: Any) -> ExecResult[str]:
+        assert args[:3] == ["docker", "compose", "ls"]
+        return ExecResult(
+            success=True, returncode=0, stdout=json.dumps(listed), stderr=""
+        )
+
+    downed: list[str] = []
+
+    async def compose_down(project: ComposeProject, quiet: bool = True) -> None:
+        downed.append(project.name)
+
+    monkeypatch.setattr(compose_module, "subprocess", docker_compose_ls)
+    monkeypatch.setattr(cleanup_module, "compose_down", compose_down)
+
+    await DockerSandboxEnvironment.cli_cleanup(None)
+
+    assert downed == [project_name]
+
+
+async def test_cli_cleanup_reports_a_project_it_cannot_find(
+    fake_docker: FakeDocker,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    console = Console(width=80, force_terminal=False)
+    monkeypatch.setattr(cleanup_module, "print", console.print)
+
+    async def fake_compose_ls() -> list[Project]:
+        return []
+
+    monkeypatch.setattr(cleanup_module, "compose_ls", fake_compose_ls)
+
+    await DockerSandboxEnvironment.cli_cleanup("ws-i0123456789abcdef")
+
+    assert (
+        "No Inspect Docker project named 'ws-i0123456789abcdef' was found."
+        in capsys.readouterr().out
+    )
 
 
 # -- eval level -----------------------------------------------------------------

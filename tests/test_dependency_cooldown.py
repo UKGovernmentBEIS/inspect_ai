@@ -43,6 +43,7 @@ INSTALL_CALLS = {
         {"versions": "locked", "also-install-without-deps": "./tests/test_package"}
     ],
     ("build.yml", "slow-tests"): [{"versions": "locked"}],
+    ("build.yml", "litellm-proxy-tests"): [{"versions": "locked"}],
     ("build.yml", "slow-tool-tests-dev"): [{"versions": "locked"}],
     ("build.yml", "slow-tool-tests-release"): [{"versions": "locked"}],
     ("build.yml", "docs"): [

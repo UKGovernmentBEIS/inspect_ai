@@ -4643,3 +4643,56 @@ def suffix_scanner():
     assert "--scanner scanner.py" in suffix
     assert "--scan-model mockllm/scan-model" in suffix
     assert "--scan-tags x,y" in suffix
+
+
+# --- `_scan_one` contract across scout versions -----------------------------
+
+
+async def test_scan_job_awaits_coroutine_scan_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scout 0.6's `_scan_one` returns the job's reports."""
+    from inspect_ai._eval.task.scan import _scan_job
+
+    reports = [object(), object()]
+
+    async def scan_one(job: Any) -> list[Any]:
+        return reports
+
+    monkeypatch.setattr("inspect_scout._scan._scan_one", scan_one)
+    job: Any = object()
+    assert await _scan_job(job) == reports
+
+
+async def test_scan_job_scans_items_of_async_generator_scan_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scout 0.7's `_scan_one` yields items whose `scan` builds a report or None."""
+    from collections.abc import Awaitable, Callable
+    from typing import NamedTuple
+
+    from inspect_ai._eval.task.scan import _scan_job
+
+    class LoaderItemJob(NamedTuple):
+        scanner_job: Any
+        scan: Callable[[], Awaitable[Any]]
+
+    reports = [object(), None, object()]
+    closed = False
+
+    async def scan_one(job: Any) -> Any:
+        nonlocal closed
+        try:
+            for report in reports:
+
+                async def scan(report: Any = report) -> Any:
+                    return report
+
+                yield LoaderItemJob(job, scan)
+        finally:
+            closed = True
+
+    monkeypatch.setattr("inspect_scout._scan._scan_one", scan_one)
+    job: Any = object()
+    assert await _scan_job(job) == [reports[0], reports[2]]
+    assert closed

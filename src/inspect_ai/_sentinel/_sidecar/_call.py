@@ -158,7 +158,7 @@ async def ensure_registration(request_id: str) -> None:
     # registration was just made sure of. A provider's request that names no
     # sample to the sidecar never comes this far, and the sidecar judges
     # nothing of the attempt from it.
-    received.registration.record_request(received.sidecar)
+    received.registration.record_request(received.sidecar, request_id)
 
 
 def sign_context(headers: MutableMapping[str, str], url: str) -> None:

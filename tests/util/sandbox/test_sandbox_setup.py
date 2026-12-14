@@ -15,7 +15,6 @@ from inspect_ai._eval.loader import resolve_task_sandbox
 from inspect_ai._eval.run import SandboxManager
 from inspect_ai._eval.task.constants import TASK_RUN_DIR_ATTR
 from inspect_ai._eval.task.sandbox import TaskSandboxEnvironment
-from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalConfig, EvalSample
 from inspect_ai.model import ModelOutput
@@ -612,9 +611,13 @@ async def test_non_docker_task_init_environment_is_refused(dirs: Dirs) -> None:
     )
 
     with anyio.fail_after(60):
-        with pytest.raises(PrerequisiteError, match="task_init_environment"):
-            await eval_async(task, model="mockllm/model")
+        [log] = await eval_async(task, model="mockllm/model")
 
+    # setup runs in the task's attempt, so the refusal ends that task
+    assert log.status == "error"
+    assert log.error is not None
+    assert "PrerequisiteError" in log.error.traceback
+    assert "task_init_environment" in log.error.message
     assert ProbeState.hooks("task_init") == []
     assert PROBE_VAR not in os.environ
 
@@ -937,7 +940,10 @@ class _BindingsSandbox(SandboxEnvironment):
             _manager.set(_SharedManager())
         _running.set([])
         _run_id.set(config.name)
-        if config.fail:
+        if config.fail or (
+            config.name.endswith("FailsOnce")
+            and len(_calls("task_init", config.name)) == 1
+        ):
             raise RuntimeError(f"task_init failed for {config.name}")
         if config.name in _bindings_events:
             # a test waiting for this setup to return
@@ -1116,6 +1122,39 @@ async def test_setup_bindings_failed_task_init(tmp_path: Path) -> None:
     assert _run_id.get(None) is None
 
 
+async def test_failed_added_setup_is_not_set_up_again(tmp_path: Path) -> None:
+    """A config that failed for an added sample fails a later seed without a second task_init."""
+    _bindings_calls.clear()
+    added = TaskSandboxEnvironment(_bindings_spec("FailsOnce"), str(tmp_path), ())
+    seed = TaskSandboxEnvironment(_bindings_spec("SeedFailsOnce"), str(tmp_path), ())
+    manager = SandboxManager(EvalConfig(), cleanup=True, launch_dir=str(tmp_path))
+    manager.open()
+    try:
+        # an added sample's failure is kept for the run
+        await manager._start_sandboxenvs({added}, isolate_failures=True)
+        failed = manager._failed[added]
+        # a later task's seed gets that error, not a second task_init
+        with pytest.raises(RuntimeError, match="task_init failed for FailsOnce") as ex:
+            await manager._start_sandboxenvs({added})
+        assert "Sandbox setup failed" in str(ex.value)
+        assert ex.value.__cause__ is failed
+        # and so does a later addition
+        await manager._start_sandboxenvs({added}, isolate_failures=True)
+        assert added not in manager._started
+        assert manager._failed[added] is failed
+
+        # a seed's own failure is not kept: a task retry sets it up again
+        with pytest.raises(RuntimeError, match="task_init failed for SeedFailsOnce"):
+            await manager._start_sandboxenvs({seed})
+        await manager._start_sandboxenvs({seed})
+        assert seed in manager._started
+    finally:
+        await manager.shutdown()
+
+    assert len(_calls("task_init", "FailsOnce")) == 1
+    assert len(_calls("task_init", "SeedFailsOnce")) == 2
+
+
 @skip_if_trio
 async def test_setup_bindings_cancellation_inside_task_init_raises(
     tmp_path: Path,
@@ -1208,6 +1247,13 @@ def test_setup_bindings_sample_starts_during_other_task_setup(tmp_path: Path) ->
             if self._produced:
                 return None
             self._produced = True
+            # each task sets up its sandboxes in its own attempt: wait for the
+            # other task's setup of A (A's task_init records its call and
+            # returns with no await between), so this setup, which blocks
+            # until a sample of A starts, cannot take the setup lock first
+            if not _calls("task_init", "A"):
+                with anyio.fail_after(10):
+                    await _bindings_event("A").wait()
             return [Sample(input="blocked")]
 
     later = Task(

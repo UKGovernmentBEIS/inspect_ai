@@ -1,13 +1,20 @@
-"""Cache safety for the shared-action call sites.
+"""Cache safety for the workflows' jobs.
 
-Jobs that hold credentials restore no cache, and every job that does not save
-to the Actions cache declares a cache-mode.
+Jobs that hold credentials, and the jobs that check the viewer bundle, restore
+no cache. Every job that does not save to the Actions cache declares a
+cache-mode.
 
 A malicious package installed by any job can write to the shared Actions
 cache, so a job holding secrets, an id-token or write permissions must not
 restore one. The shared install actions move the uv setup behind a call, so a
 call counts as a restore from the Actions cache unless it sets
 actions-cache: none.
+
+The viewer bundle check compares the committed bundle with a fresh build, in
+dist-validation and in the viewer job that each job building the distributions
+needs (the check-viewer-dist action). An earlier revision of a PR can write
+that PR's cache, so a restored package store could make the build emit the
+committed bundle.
 
 cache-mode, which the Actions cache enforces, is the only setting that stops a
 write by any step holding the Actions cache token (save-cache: false stops only
@@ -44,6 +51,20 @@ CREDENTIAL_JOBS = [
     ("sandbox-tools-build.yml", "build"),
     ("sandbox-tools-build.yml", "attest"),
     ("sandbox-tools-build.yml", "validate"),
+    # Verifies the build the publish job uploads.
+    ("sandbox-tools-publish.yml", "check"),
+    # Holds the S3 upload credentials.
+    ("sandbox-tools-publish.yml", "publish"),
+]
+
+# The jobs that tie the committed viewer bundle, which the wheel ships, to the
+# pinned ts-mono source: dist-validation and the callers of check-viewer-dist.
+INTEGRITY_GATE_JOBS = [
+    ("log_viewer.yml", "dist-validation"),
+    ("release.yml", "viewer"),
+    ("publish.yml", "viewer"),
+    ("release-pr-checks.yml", "viewer"),
+    ("publish-parity.yml", "viewer"),
 ]
 
 # The cache-mode each job that does not save to the Actions cache must declare.
@@ -56,6 +77,11 @@ CACHE_MODE_JOBS = {
     ("suppressions.yml", "suppressions"): "none",
     ("suppressions-comment.yml", "comment"): "none",
     ("build.yml", "slow-tool-tests-dev"): "read",
+    ("log_viewer.yml", "dist-validation"): "none",
+    ("release.yml", "viewer"): "none",
+    ("publish.yml", "viewer"): "none",
+    ("release-pr-checks.yml", "viewer"): "none",
+    ("publish-parity.yml", "viewer"): "none",
 }
 NO_CACHE_MODE_JOBS = {("build.yml", "docs")}
 
@@ -76,7 +102,7 @@ def job_steps(workflow: str, job: str) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     for step in config["jobs"][job]["steps"]:
         steps.append(step)
-        # The build-dist and publish-dist composite actions (in this repo).
+        # The composite actions in this repo (build-dist, for example).
         if ".github/actions/" in step.get("uses", ""):
             action = REPO / ".github" / "actions" / step["uses"].split("/")[-1]
             steps += yaml.safe_load((action / "action.yml").read_text())["runs"][
@@ -101,6 +127,8 @@ def assert_restores_no_cache(steps: list[dict[str, Any]]) -> None:
         if action == "actions/setup-node":
             assert "cache" not in inputs
             assert inputs.get("package-manager-cache") is False
+        if action == "pnpm/action-setup":
+            assert not inputs.get("cache")
         if action == "docker/setup-qemu-action":
             assert inputs.get("cache-image") is False
         if action == "docker/setup-buildx-action":
@@ -111,6 +139,11 @@ def assert_restores_no_cache(steps: list[dict[str, Any]]) -> None:
 
 @pytest.mark.parametrize("workflow,job", CREDENTIAL_JOBS)
 def test_credential_holding_jobs_restore_no_cache(workflow: str, job: str) -> None:
+    assert_restores_no_cache(job_steps(workflow, job))
+
+
+@pytest.mark.parametrize("workflow,job", INTEGRITY_GATE_JOBS)
+def test_integrity_gate_jobs_restore_no_cache(workflow: str, job: str) -> None:
     assert_restores_no_cache(job_steps(workflow, job))
 
 

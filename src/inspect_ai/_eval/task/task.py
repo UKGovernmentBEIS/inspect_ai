@@ -7,6 +7,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    Mapping,
     NamedTuple,
     Sequence,
     cast,
@@ -67,7 +68,7 @@ from inspect_ai.util._sandbox.environment import (
 from inspect_ai.viewer import ViewerConfig
 
 from .epochs import Epochs
-from .sample_source import SampleSource
+from .sample_source import HANDLE_DATASET_NAME, HandleChannel, SampleSource
 
 logger = getLogger(__name__)
 
@@ -137,7 +138,8 @@ class Task:
             solver: Solver or list of solvers. Defaults to generate(), a normal call to the model.
             cleanup: Optional cleanup function for task. Called after
                 all solvers and scorers have run for each sample (including if an
-                exception occurs during the run)
+                exception occurs during the run). Not called for an attempt that
+                fails during setup (see https://inspect.aisi.org.uk/handling-errors.html).
             scorer: Scorer used to evaluate model output.
             metrics: Alternative metrics (overrides the metrics provided by the specified scorer).
             model: Default model for task (Optional, defaults to eval model).
@@ -157,8 +159,10 @@ class Task:
                 checkpoint on clean completion); must be idempotent.
             on_resume: Callback invoked after a sample is restored on resume,
                 before the agent resumes. Receives the TaskState and the resume
-                ``attempt`` ('resume' or 'resume_for_scoring'). At call time
-                ``state.store``, the transcript, and the sandbox are restored,
+                ``attempt`` ('resume', or 'resume_for_scoring' when the agent will
+                not run: it had finished, or the restored usage already exceeds
+                a limit). At call time ``state.store``, the transcript, and the
+                sandbox are restored,
                 but ``state.messages``/``state.output`` are NOT yet restored
                 (the agent restores those itself) — use ``state.store``/sandbox,
                 not ``state.messages``. May return a ``ResumeReport`` (or a
@@ -384,7 +388,8 @@ def task_with(
         solver: Solver or list of solvers. Defaults to generate(), a normal call to the model.
         cleanup: Optional cleanup function for task. Called after
             all solvers and scorers have run for each sample (including if an
-            exception occurs during the run)
+            exception occurs during the run). Not called for an attempt that
+            fails during setup (see https://inspect.aisi.org.uk/handling-errors.html).
         scorer: Scorer used to evaluate model output.
         metrics: Alternative metrics (overrides the metrics provided by the specified scorer).
         model: Default model for task (Optional, defaults to eval model).
@@ -404,8 +409,10 @@ def task_with(
             checkpoint on clean completion); must be idempotent.
         on_resume: Callback invoked after a sample is restored on resume,
             before the agent resumes. Receives the TaskState and the resume
-            ``attempt`` ('resume' or 'resume_for_scoring'). At call time
-            ``state.store``, the transcript, and the sandbox are restored,
+            ``attempt`` ('resume', or 'resume_for_scoring' when the agent will
+            not run: it had finished, or the restored usage already exceeds
+            a limit). At call time ``state.store``, the transcript, and the
+            sandbox are restored,
             but ``state.messages``/``state.output`` are NOT yet restored
             (the agent restores those itself) — use ``state.store``/sandbox,
             not ``state.messages``. May return a ``ResumeReport`` (or a
@@ -667,7 +674,18 @@ def resolve_dataset_or_source(
     a dataset as the complete sample set (e.g. `slice_dataset` validating
     `--sample-id`) learn that more samples may be produced at runtime via
     their `dynamic` flag, passed by callers that hold the task.
+
+    A task fed through its handle (`samples_from_handle()`) gets an empty
+    dataset with the reserved name `samples_from_handle`, which its log
+    records; any other dataset with that name is refused.
     """
+    if isinstance(dataset, HandleChannel):
+        return ResolvedDataset(MemoryDataset([], name=HANDLE_DATASET_NAME), dataset)
+    if isinstance(dataset, Dataset) and dataset.name == HANDLE_DATASET_NAME:
+        raise ValueError(
+            f"The dataset name '{HANDLE_DATASET_NAME}' is reserved for tasks fed "
+            "through a handle."
+        )
     if isinstance(dataset, SampleSource):
         return ResolvedDataset(MemoryDataset(list(dataset.initial_samples())), dataset)
     else:
@@ -711,6 +729,11 @@ def resolve_scorer(
 ) -> list[Scorer] | None:
     if scorer is None:
         return scorer
+    if isinstance(scorer, Mapping):
+        raise TypeError(
+            "A dict of scorers is only supported by score() and score_async(); "
+            "pass a scorer or a list of scorers."
+        )
 
     scorers = list(scorer) if isinstance(scorer, Sequence) else [scorer]
     return [to_scorer(s) for s in scorers]

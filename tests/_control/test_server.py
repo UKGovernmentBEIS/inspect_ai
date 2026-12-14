@@ -112,6 +112,9 @@ def test_stop_reraises_cancellation_without_warning(
             await stop_task
         # the cancellation must have propagated (stop did not swallow it)...
         assert stop_task.cancelled()
+        # ...and stop() dropped the uvicorn server, whose listeners hold the
+        # run's context on Python 3.15+
+        assert server._uvicorn_server is None
         return cleaned_up
 
     with caplog.at_level(logging.WARNING, logger="inspect_ai._control.server"):
@@ -1373,6 +1376,51 @@ def test_eval_honours_ctl_server_env(
     assert published == [1]
 
 
+@pytest.mark.real_ctl_server
+def test_eval_logs_freed_after_control_server_stops(short_data_dir: Path) -> None:
+    """The logs ``eval()`` returns are freed once the caller drops them.
+
+    The process-wide app keeps the last control server after it stops, so the
+    server must not keep the run's context (the run queue and its logs).
+    """
+    import gc
+    import time
+    import weakref
+
+    from inspect_ai import Task, eval
+    from inspect_ai._control.discovery import list_discovered_servers
+    from inspect_ai.dataset import Sample
+    from inspect_ai.solver import Generate, Solver, TaskState, solver
+
+    published: list[int] = []
+
+    @solver
+    def probe() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            published.append(len(list_discovered_servers()))
+            return state
+
+        return solve
+
+    logs = eval(
+        Task(dataset=[Sample(input="hi")], solver=probe()),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(short_data_dir),
+    )
+    assert published == [1]
+    log_ref = weakref.ref(logs[0])
+    del logs
+    # anyio's worker thread holds the root task's result (the eval() logs)
+    # until it exits, which can lag on a busy machine
+    for _ in range(100):
+        gc.collect()
+        if log_ref() is None:
+            break
+        time.sleep(0.01)
+    assert log_ref() is None
+
+
 def test_eval_set_honours_ctl_server_env_from_dotenv(
     monkeypatch: pytest.MonkeyPatch, short_data_dir: Path, tmp_path: Path
 ) -> None:
@@ -1535,10 +1583,20 @@ def test_uvicorn_shutdown_mirror_is_current() -> None:
     assert not isinstance(
         inspect.getattr_static(uvicorn.server.Server, "should_exit", None), property
     )
-    assert {name: digest(name) for name in ("shutdown", "main_loop")} == {
-        "shutdown": "248c7bf71a637115",
-        "main_loop": "c50e6ef76aa27676",
-    }, "uvicorn changed a method PromptExitServer mirrors — re-check it"
+    accepted = {
+        # uvicorn 0.54.0, 0.55.0 (asyncio.timeout in place of wait_for)
+        "shutdown": {"248c7bf71a637115", "2ce3eb89b04d05a7"},
+        "main_loop": {"c50e6ef76aa27676"},
+    }
+    changed = {
+        name: digest(name)
+        for name, digests in accepted.items()
+        if digest(name) not in digests
+    }
+    assert not changed, (
+        f"uvicorn {uvicorn.__version__} changed {changed}, which PromptExitServer"
+        " mirrors. Re-check it, then add the new digest."
+    )
 
 
 def test_stop_drains_an_open_connection(short_data_dir: Path) -> None:

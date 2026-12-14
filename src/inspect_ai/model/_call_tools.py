@@ -37,6 +37,7 @@ from typing import (
 if TYPE_CHECKING:
     from inspect_ai.approval import ApprovalPolicy
     from inspect_ai.approval._approval import Approval
+    from inspect_ai.event._tool import ToolEvent
     from inspect_ai.review import ReviewPolicy
 
 import anyio
@@ -88,8 +89,14 @@ from inspect_ai.tool._tool_def import ToolDef, tool_def_fields, tool_defs
 from inspect_ai.tool._tool_info import parse_docstring
 from inspect_ai.tool._tool_params import ToolParams
 from inspect_ai.util import OutputLimitExceededError
-from inspect_ai.util._json import dataclass_fields
-from inspect_ai.util._limit import LimitExceededError, apply_limits
+from inspect_ai.util._json import dataclass_fields, without_extra_fields
+from inspect_ai.util._limit import (
+    LimitExceededError,
+    apply_limits,
+    combined_limit_error,
+    entered_inside,
+    limit_scope_marker,
+)
 from inspect_ai.util._sandbox.environment import (
     SandboxTimeoutError,
     SandboxUnavailableError,
@@ -162,6 +169,18 @@ def repeated_call_ids(calls: Sequence[ToolCall]) -> set[str]:
     for call in calls:
         (repeated if call.id in seen else seen).add(call.id)
     return repeated
+
+
+def _publish_completion(result: "ExecuteToolsResult", event: "ToolEvent") -> None:
+    """Publish the results a native execution's earlier `human()` decisions cover (`sentinel_tool_completed`), once the executor has its outcome and has finalised `event`, the call's logged `ToolEvent`: a call that ran, returned a result whose error `completes()` accepts, and whose review returned, unless an operator cancelled it meanwhile."""
+    from inspect_ai._sentinel._dispatch import sentinel_tool_completed
+    from inspect_ai._sentinel._provenance import completes, tool_event_call
+
+    if event.execution_id is None or not completes(event):
+        return
+    message = result.messages[0] if result.messages else None
+    if isinstance(message, ChatMessageTool):
+        sentinel_tool_completed(event.execution_id, tool_event_call(event), message)
 
 
 def _fail_fast_tools(message: ChatMessageAssistant) -> set[str]:
@@ -268,12 +287,16 @@ async def _execute_tools_impl(
     message = messages[-1]
     if isinstance(message, ChatMessageAssistant) and message.tool_calls:
         from inspect_ai.event._tool import ToolEvent
+        from inspect_ai.log._tamper_evident import store_boundary
         from inspect_ai.log._transcript import transcript
 
         tool_calls = message.tool_calls
         tdefs = await tool_defs(tools)
         if watch is not None:
             _report_handoffs(watch, tool_calls, tdefs)
+        # while a sentinel checks the calls, each result names its execution
+        # (`ChatMessageTool.execution_id`)
+        tag_results = checks_tool_calls()
 
         async def call_tool_task(
             call: ToolCall,
@@ -283,6 +306,9 @@ async def _execute_tools_impl(
                 tuple[ExecuteToolsResult, ToolEvent, Exception | None]
             ],
             on_review_cancelled: Callable[[ExecuteToolsResult, ToolEvent], None],
+            on_result_cancelled: Callable[
+                [tuple[ExecuteToolsResult, ToolEvent, Exception | None]], None
+            ],
         ) -> None:
             result: ToolResult = ""
             messages: list[ChatMessage] = []
@@ -316,41 +342,50 @@ async def _execute_tools_impl(
                 else null_execution_observer()
             )
 
-            try:
+            # the limits entered in this call (its body's and its approver's) are
+            # the call's own (`owned_by_call()`)
+            with limit_scope_marker() as call_marker:
                 try:
-                    with _observer.track_tool_call(call.id, event), known_work():
-                        called = await call_tool(
-                            tdefs,
-                            message.text,
-                            message.id,
-                            call,
-                            event,
-                            conversation,
-                            on_execute=note_executed_call,
-                        )
-                        result = called.result
-                        messages = called.messages
-                        output = called.output
-                        agent = called.agent
-                        agent_span_id = called.agent_span_id
-                # unwrap exception group
-                except Exception as ex:
-                    raise_unwrapped(ex, decisive_tool_exception(ex))
+                    try:
+                        with _observer.track_tool_call(call.id, event), known_work():
+                            called = await call_tool(
+                                tdefs,
+                                message.text,
+                                message.id,
+                                call,
+                                event,
+                                conversation,
+                                on_execute=note_executed_call,
+                            )
+                            result = called.result
+                            messages = called.messages
+                            output = called.output
+                            agent = called.agent
+                            agent_span_id = called.agent_span_id
+                    # unwrap exception group
+                    except Exception as ex:
+                        raise_unwrapped(ex, decisive_tool_exception(ex))
 
-            except SentinelFailure as ex:
-                tool_exception = _sentinel_exception(ex)
-            except Exception as ex:
-                mapped = tool_call_error(ex, call.function)
-                if mapped is not None:
-                    tool_error = mapped.error
-                    if mapped.result is not None:
-                        result = mapped.result
-                elif isinstance(ex, ValueError):
-                    # pre-existing: a ValueError other than the null-byte case
-                    # escapes the per-call handler rather than being captured
-                    raise
-                else:
-                    tool_exception = ex
+                except SentinelFailure as ex:
+                    tool_exception = _sentinel_exception(ex)
+                except Exception as ex:
+                    mapped = (
+                        tool_call_error(ex, call.function)
+                        # a limit the call does not own propagates, as a termination does
+                        if not isinstance(ex, LimitExceededError)
+                        or owned_by_call(ex, call_marker)
+                        else None
+                    )
+                    if mapped is not None:
+                        tool_error = mapped.error
+                        if mapped.result is not None:
+                            result = mapped.result
+                    elif isinstance(ex, ValueError):
+                        # pre-existing: a ValueError other than the null-byte case
+                        # escapes the per-call handler rather than being captured
+                        raise
+                    else:
+                        tool_exception = ex
 
             content, truncated = resolve_tool_content(
                 result,
@@ -379,6 +414,7 @@ async def _execute_tools_impl(
                 tool_call_id=call.id,
                 function=call.function,
                 error=tool_error,
+                execution_id=event.execution_id if tag_results else None,
             )
             execution_result = ExecuteToolsResult(
                 messages=[tool_message] + messages,
@@ -406,15 +442,19 @@ async def _execute_tools_impl(
                 except Exception as ex:
                     tool_exception = ex
 
-            # yield message and event
+            # yield message and event (`run_one` publishes the execution's
+            # completion once it has the outcome, which a cancellation can't
+            # change from then on)
+            item = (execution_result, result_event, tool_exception)
             async with send_stream:
-                await send_stream.send(
-                    (
-                        execution_result,
-                        result_event,
-                        tool_exception,
-                    )
-                )
+                try:
+                    await send_stream.send(item)
+                except anyio.get_cancelled_exc_class():
+                    # a sentinel failure cancels the sample where it is raised
+                    # (`fail_sample`), before its call's result is handed over
+                    if isinstance(tool_exception, SentinelFailure):
+                        on_result_cancelled(item)
+                    raise
 
         StreamItem = tuple[ExecuteToolsResult, ToolEvent, Exception | None]
 
@@ -500,6 +540,7 @@ async def _execute_tools_impl(
                         f"Not executed: an earlier {call.function} action in "
                         "this turn failed.",
                     ),
+                    execution_id=event.execution_id if tag_results else None,
                 )
                 skipped_event = ToolEvent(
                     id=call.id,
@@ -525,7 +566,7 @@ async def _execute_tools_impl(
                     failed=None,
                     message_id=tool_message.id,
                 )
-                transcript()._event(event)
+                _log_tool_event(event)
                 transcript().info(
                     f"Tool call '{call.function}' was not executed because an "
                     "earlier call to it in this turn failed."
@@ -568,11 +609,40 @@ async def _execute_tools_impl(
                         message_id=result.messages[0].id,
                         agent_span_id=result_event.agent_span_id,
                     )
+                    # replay reads this to publish no sentinel record for the
+                    # execution, as live publishes none
+                    event.review_cancelled = True
                     transcript()._event_updated(event)
                     transcript().info(
                         f"Review of tool call '{call.function}' ({call.id}) was "
                         "cancelled before a decision; its result was preserved."
                     )
+
+                def record_result(item: StreamItem) -> None:
+                    """Finalise this call's event with its result.
+
+                    Done when the call finishes, so its `completed` and
+                    `working_time` reflect when *this* call finished, not when
+                    the whole stage exits. Fast siblings of slow tools would
+                    otherwise look as slow as the slowest call.
+                    """
+                    results[idx] = item
+                    result, result_event, call_exception = item
+                    event._set_result(
+                        result=result_event.result,
+                        truncated=result_event.truncated,
+                        error=result_event.error,
+                        working_time=sample_working_time_since(waiting_start),
+                        agent=result_event.agent,
+                        failed=True if call_exception else None,
+                        message_id=(
+                            result.messages[0].id
+                            if result and result.messages
+                            else None
+                        ),
+                        agent_span_id=result_event.agent_span_id,
+                    )
+                    transcript()._event_updated(event)
 
                 send_stream, receive_stream = anyio.create_memory_object_stream[
                     StreamItem
@@ -590,33 +660,18 @@ async def _execute_tools_impl(
                             messages,
                             send_stream,
                             record_review_cancellation,
+                            record_result,
                         )
                         event._set_cancel_fn(tg.cancel_scope.cancel)
                         async with receive_stream:
                             item = await receive_stream.receive()
-                            results[idx] = item
-                            result, result_event, call_exception = item
-
-                            # Finalise this call's event now so its
-                            # `completed`/`working_time` reflect when *this*
-                            # call actually finished, not when the whole
-                            # stage exits. Fast siblings of slow tools would
-                            # otherwise look as slow as the slowest call.
-                            event._set_result(
-                                result=result_event.result,
-                                truncated=result_event.truncated,
-                                error=result_event.error,
-                                working_time=sample_working_time_since(waiting_start),
-                                agent=result_event.agent,
-                                failed=True if call_exception else None,
-                                message_id=(
-                                    result.messages[0].id
-                                    if result and result.messages
-                                    else None
-                                ),
-                                agent_span_id=result_event.agent_span_id,
-                            )
-                            transcript()._event_updated(event)
+                            record_result(item)
+                            result, _, call_exception = item
+                            # from the logged event, which keeps a cancel an
+                            # operator's transport stamped on it while the
+                            # tool ran (`_set_result`), as replay reads it
+                            if call_exception is None and tag_results:
+                                _publish_completion(result, event)
 
                             # An unhandled exception captured by call_tool_task
                             # needs to be re-raised here so the surrounding
@@ -662,6 +717,7 @@ async def _execute_tools_impl(
                         error=ToolCallError(
                             "timeout", "Command timed out before completing."
                         ),
+                        execution_id=event.execution_id if tag_results else None,
                     )
                     op_result_event = ToolEvent(
                         id=call.id,
@@ -697,12 +753,16 @@ async def _execute_tools_impl(
                     # subscribers via _process_event, so we do one or
                     # the other — never both).
                     if event not in transcript().events:
-                        transcript()._event(event)
+                        _log_tool_event(event)
                     else:
                         transcript()._event_updated(event)
                     transcript().info(
                         f"Tool call '{call.function}' was cancelled by operator."
                     )
+
+            # a tool can compromise the process, so store the response that
+            # requested this stage (and every earlier stage's output) first
+            await store_boundary()
 
             stage_exception: Exception | None = None
             try:
@@ -782,6 +842,7 @@ async def _execute_tools_impl(
                             "Tool call cancelled because a parallel sibling "
                             "tool call raised an exception.",
                         ),
+                        execution_id=event.execution_id if tag_results else None,
                     )
                     cancellation_event = ToolEvent(
                         id=call.id,
@@ -815,7 +876,7 @@ async def _execute_tools_impl(
                     # notify subscribers via _process_event, so we do
                     # one or the other — never both).
                     if event not in transcript().events:
-                        transcript()._event(event)
+                        _log_tool_event(event)
                     else:
                         transcript()._event_updated(event)
                 else:
@@ -883,6 +944,23 @@ def _report_handoffs(
             watch.called = True
 
 
+def _log_tool_event(event: "ToolEvent") -> None:
+    """Log a native call's `ToolEvent` for the first time.
+
+    While a sentinel checks tool calls, a logged execution is an attempt at its call (`sentinel_tool_attempted`), whatever its outcome, so replay finds every attempt live counted. A call whose approver raised is not logged here, so it is no attempt.
+    """
+    from inspect_ai._sentinel._scope import current_origin
+    from inspect_ai.log._transcript import transcript
+
+    # where the call runs, which decides whether it is checked (replay reads it)
+    event.origin = current_origin()
+    transcript()._event(event)
+    if event.execution_id is not None and checks_tool_calls():
+        from inspect_ai._sentinel._dispatch import sentinel_tool_attempted
+
+        sentinel_tool_attempted(event.execution_id, event.id, event.call_message_id)
+
+
 async def call_tool(
     tools: list[ToolDef],
     message: str,
@@ -894,7 +972,6 @@ async def call_tool(
 ) -> CalledTool:
     from inspect_ai.agent._handoff import AgentTool
     from inspect_ai.event._tool import ToolEvent
-    from inspect_ai.log._transcript import transcript
 
     # dodge circular import
     assert isinstance(event, ToolEvent)
@@ -902,9 +979,13 @@ async def call_tool(
     # this function is responsible for transcript events so that it can
     # put them in the right enclosure (e.g. handoff/agent/tool). This
     # means that if we throw early we need to do the enclosure when raising.
+    pending_logged = False
+
     async def record_pending_tool_event() -> None:
+        nonlocal pending_logged
         async with span(name=call.function, type="tool"):
-            transcript()._event(event)
+            _log_tool_event(event)
+            pending_logged = True
 
     async def record_tool_parsing_error(error: str) -> Exception:
         await record_pending_tool_event()
@@ -1057,8 +1138,23 @@ async def call_tool(
             selected = decision is not None and decision.action == "modify"
             if not selected and _changed_in_place(call, shown):
                 raise ToolApprovalError(_CHANGED_IN_PLACE)
-        except (SentinelFailure, ToolApprovalError, TerminateSampleError):
-            await record_pending_tool_event()
+        except (SentinelFailure, ToolApprovalError, TerminateSampleError) as ex:
+            if isinstance(ex, SentinelFailure) and ex.refused:
+                # logged without the tool span replay reads as a checked
+                # call's: a check that ran has its own span
+                _log_tool_event(event)
+                raise
+            try:
+                await record_pending_tool_event()
+            except anyio.get_cancelled_exc_class():
+                if not isinstance(ex, SentinelFailure):
+                    raise
+                # the failure cancelled the sample (`fail_sample`), which
+                # interrupted the tool span's id allocation: the failed call
+                # is logged without its span, and its failure still raised
+                if not pending_logged:
+                    _log_tool_event(event)
+                raise ex from None
             raise
         if selected:
             if modified.function != shown.function:
@@ -1090,7 +1186,7 @@ async def call_tool(
         if isinstance(tool_def.tool, AgentTool):
             async with span(tool_def.tool.name, type="handoff"):
                 async with span(name=call.function, type="tool"):
-                    transcript()._event(event)
+                    _log_tool_event(event)
                     if on_execute is not None:
                         on_execute(call)
                     handoff_result = await agent_handoff(
@@ -1101,7 +1197,7 @@ async def call_tool(
         # normal tool call
         else:
             async with span(name=call.function, type="tool"):
-                transcript()._event(event)
+                _log_tool_event(event)
                 if on_execute is not None:
                     on_execute(call)
                 with sentinel_scope("tool"):
@@ -1311,14 +1407,17 @@ async def agent_handoff(
     # run the agent with limits
     limit_error: LimitExceededError | None = None
     agent_state = AgentState(messages=copy(agent_conversation))
-    try:
-        # The agent_tool's limits will be applied multiple times if the agent is handed
-        # off to multiple times which is not supported, so create a copy of each limit.
-        with apply_limits(deepcopy(agent_tool.limits)):
-            async with span(name=agent_name, type=AGENT_SPAN_TYPE):
-                agent_state = await agent_tool.agent(agent_state, **arguments)
-    except LimitExceededError as ex:
-        limit_error = ex
+    with limit_scope_marker() as call_marker:
+        try:
+            # The agent_tool's limits will be applied multiple times if the agent is handed
+            # off to multiple times which is not supported, so create a copy of each limit.
+            with apply_limits(deepcopy(agent_tool.limits)):
+                async with span(name=agent_name, type=AGENT_SPAN_TYPE):
+                    agent_state = await agent_tool.agent(agent_state, **arguments)
+        except LimitExceededError as ex:
+            if not owned_by_call(ex, call_marker):
+                raise
+            limit_error = ex
 
     # find the demaraction line of 'new' messages
     agent_conversation_boundary_indices = [
@@ -2062,10 +2161,12 @@ def decisive_tool_exception(ex: Exception) -> Exception:
     behind an expected tool error, so every leaf is considered, in group order
     (the group structure only, not causes or context): the first sample
     termination wins, then the first unexpected exception (one
-    `tool_call_error()` does not map), then the first `LimitExceededError`
-    (an output limit is the tool's own, an expected error); otherwise the
-    first leaf, as every leaf is an expected tool error. A non-group exception
-    is returned as is.
+    `tool_call_error()` does not map), then the group's limits: its only
+    `LimitExceededError`, or the combined error of all of them (see
+    `LimitExceededError.limits`), so that the caller's ownership test
+    (`owned_by_call()`) sees every limit (an output limit is the tool's own,
+    an expected error); otherwise the first leaf, as every leaf is an
+    expected tool error. A non-group exception is returned as is.
 
     Callers classify the result and apply the disposition the exception would
     get if raised bare.
@@ -2074,7 +2175,8 @@ def decisive_tool_exception(ex: Exception) -> Exception:
         ex: The exception raised by tool execution.
 
     Returns:
-        The decisive leaf (`ex` itself if it is not a group).
+        The decisive leaf, or the combined error of the group's limits (`ex`
+        itself if it is not a group).
     """
     leaves = _group_leaves(ex)
     for leaf in leaves:
@@ -2084,10 +2186,37 @@ def decisive_tool_exception(ex: Exception) -> Exception:
         # the function name only shapes messages, not the classification
         if tool_call_error(leaf, "") is None:
             return leaf
-    for leaf in leaves:
-        if isinstance(leaf, LimitExceededError):
-            return leaf
+    limits = [leaf for leaf in leaves if isinstance(leaf, LimitExceededError)]
+    if len(limits) == 1:
+        return limits[0]
+    if limits:
+        combined = combined_limit_error(ex)
+        assert combined is not None
+        return combined
     return leaves[0]
+
+
+def owned_by_call(error: LimitExceededError, marker: object) -> bool:
+    """Whether a tool call, handoff or bridged host tool owns every limit in `error`.
+
+    The call turns an error it owns into a tool error (or a handoff's limit
+    message), and lets any other propagate whole to an owner of all of it.
+    A limit is the call's own when it was entered inside the call (its node
+    carries the call's scope `marker`, see `limit_scope_marker()`), when it
+    is a message limit, which measured the call's own conversation, or when
+    it has no source (it has no node, so it keeps the mapping a tool gives
+    any limit error).
+
+    Args:
+        error: A limit error, bare or combined.
+        marker: The call's scope marker.
+    """
+    return all(
+        member.source is None
+        or member.type == "message"
+        or entered_inside(member.source, marker)
+        for member in error.limits
+    )
 
 
 def _group_leaves(ex: Exception) -> list[Exception]:
@@ -2210,7 +2339,7 @@ def tool_call_view(call: ToolCall, tdefs: list[ToolDef]) -> ToolCallContent | No
 def validate_tool_input(input: dict[str, Any], parameters: ToolParams) -> str | None:
     from jsonschema import Draft7Validator
 
-    schema = parameters.model_dump(exclude_none=True)
+    schema = without_extra_fields(parameters).model_dump(exclude_none=True)
     validator = Draft7Validator(schema)
     errors = list(validator.iter_errors(input))
     if errors:

@@ -12,8 +12,9 @@ from inspect_ai._eval.task.util import split_spec
 from inspect_ai._util.content import ContentImage, ContentText
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
 from inspect_ai._util.version import verify_required_version
-from inspect_ai.dataset import FieldSpec, Sample, hf_dataset
+from inspect_ai.dataset import Dataset, FieldSpec, Sample, hf_dataset
 from inspect_ai.dataset._dataset import DatasetRecord
+from inspect_ai.dataset._sources.util import check_sample_input_media
 from inspect_ai.dataset._util import read_description
 from inspect_ai.model import ChatMessageUser
 from inspect_ai.scorer._scorer import Scorer, ScorerSpec
@@ -157,19 +158,8 @@ def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
         if name is not None and hf_task.id != name:
             continue
 
-        def record_to_sample_hf(
-            record: DatasetRecord, field_spec: HFFieldSpec = hf_task.field_spec
-        ) -> Sample:
-            return _record_to_sample_hf(record, field_spec)
-
         # create dataset
-        dataset = hf_dataset(
-            path=repo_id,
-            revision=revision,
-            name=hf_task.config,
-            split=hf_task.split,
-            sample_fields=record_to_sample_hf,
-        )
+        dataset = _hf_task_dataset(repo_id, revision, hf_task)
 
         # shuffle choides if requested
         if hf_task.shuffle_choices:
@@ -258,6 +248,28 @@ def _sanitize_choices(
         return [record[choice] for choice in choices]
     else:
         return record[choices]
+
+
+def _hf_task_dataset(repo_id: str, revision: str, hf_task: HFTask) -> Dataset:
+    def record_to_sample_hf(
+        record: DatasetRecord, field_spec: HFFieldSpec = hf_task.field_spec
+    ) -> Sample:
+        return _record_to_sample_hf(record, field_spec)
+
+    dataset = hf_dataset(
+        path=repo_id,
+        revision=revision,
+        name=hf_task.config,
+        split=hf_task.split,
+        sample_fields=record_to_sample_hf,
+    )
+
+    # The input is copied from the Hub dataset by Inspect, not built by task
+    # code, so media in it may not name files on the host: only data URIs and
+    # http(s) URLs are allowed.
+    check_sample_input_media(dataset, None)
+
+    return dataset
 
 
 def _record_to_sample_hf(record: DatasetRecord, field_spec: HFFieldSpec) -> Sample:

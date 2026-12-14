@@ -51,6 +51,7 @@ from acp.schema import (
     PermissionOptionKind,
     RequestPermissionRequest,
     RequestPermissionResponse,
+    ToolCallProgress,
     ToolCallStatus,
     ToolCallUpdate,
 )
@@ -63,7 +64,7 @@ from inspect_ai.tool._tool_call import (
     substitute_tool_call_content,
 )
 
-from .._approval import Approval, ApprovalDecision
+from .._approval import Approval, ApprovalDecision, cancelled_approval
 from .util import arguments_view
 
 if TYPE_CHECKING:
@@ -151,18 +152,17 @@ def _approval_from_response(
     outcome = response.outcome
     # The discriminator is ``outcome.outcome`` ("selected" | "cancelled").
     if outcome.outcome == "cancelled":
-        return Approval(
-            decision="reject",
-            explanation="ACP client cancelled the permission request.",
+        return cancelled_approval(
+            "reject", "ACP client cancelled the permission request."
         )
     option_id = outcome.option_id  # AllowedOutcome
     if option_id in choices:
         # Safe cast: option_id is one of the literal-string members.
         decision: ApprovalDecision = option_id  # type: ignore[assignment]
         return Approval(decision=decision)
-    return Approval(
-        decision="reject",
-        explanation=(
+    return cancelled_approval(
+        "reject",
+        (
             f"ACP client returned an unknown optionId {option_id!r}; "
             f"valid options were {choices!r}."
         ),
@@ -618,10 +618,7 @@ def finish_approval_card(
     like the rest of this shim: a failure is logged, never raised.
     """
     with acp_guard("ACP approval card completion raised; the card stays pending"):
-        from inspect_ai.agent._acp._schema_builders import (
-            session_notification,
-            update_tool_call,
-        )
+        from inspect_ai.agent._acp._schema_builders import session_notification
         from inspect_ai.agent._acp.server import acp_server_accepting_clients
         from inspect_ai.log._samples import sample_active
 
@@ -635,7 +632,8 @@ def finish_approval_card(
         session.publish(
             session_notification(
                 session.session_id,
-                update_tool_call(
+                ToolCallProgress(
+                    session_update="tool_call_update",
                     tool_call_id=card.tool_call_id,
                     title=card.title,
                     status=card.status,

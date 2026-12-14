@@ -4,13 +4,24 @@ import socket
 import subprocess
 import sys
 import textwrap
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
+from test_eval_set_capture import crash_log
 
-from inspect_ai import Task, TaskSource, enqueue_task, eval_set, task
+from inspect_ai import (
+    Task,
+    TaskEndedError,
+    TaskSource,
+    enqueue_task,
+    eval,
+    eval_set,
+    samples_from_handle,
+    task,
+    task_with,
+)
 from inspect_ai._control.eval_state import get_eval_states
 from inspect_ai._eval.eval_set_manifest import (
     INSPECT_EVAL_SET_CAPTURE,
@@ -40,7 +51,17 @@ from inspect_ai.log import (
 )
 from inspect_ai.model._cache import CachePolicy
 from inspect_ai.model._generate_config import GenerateConfig
-from inspect_ai.scorer import Score, Scorer, Target, exact, includes, scorer
+from inspect_ai.scorer import (
+    Metric,
+    SampleScore,
+    Score,
+    Scorer,
+    Target,
+    exact,
+    includes,
+    metric,
+    scorer,
+)
 from inspect_ai.scorer._metrics import accuracy
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
 from inspect_ai.util._checkpoint import CheckpointConfig
@@ -605,7 +626,8 @@ def test_eval_set_selection_forces_fail_on_error_off(
 
     `fail_on_error=True` (the default) would mark the log `error` on the first
     sample error. Worker mode overrides it so the errored sample becomes an
-    entry in the runner's adjudication queue rather than a failed task.
+    entry in the runner's adjudication queue rather than a failed task. This is
+    the default, `completion="runner"`.
     """
 
     @solver
@@ -676,6 +698,201 @@ def test_eval_set_selection_forces_fail_on_error_off(
     assert logs[0].results.completed_samples == 1
 
 
+def run_with_completion(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    task: Callable[[], Task],
+    *,
+    completion: Literal["runner", "definition"] = "definition",
+    acp_transport: Literal["default", "definition"] | None = None,
+    **kwargs: Any,
+) -> tuple[bool, list[EvalLog]]:
+    """Capture a one-task eval set, then run its task as a worker with `completion`, resuming the log the capture names."""
+    manifest_path = tmp_path / "manifest.json"
+    eval_set_kwargs: dict[str, Any] = dict(
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        display="plain",
+        **kwargs,
+    )
+    monkeypatch.setenv(INSPECT_EVAL_SET_CAPTURE, str(manifest_path))
+    try:
+        with pytest.raises(SystemExit):
+            eval_set(tasks=[task()], **eval_set_kwargs)
+    finally:
+        monkeypatch.delenv(INSPECT_EVAL_SET_CAPTURE)
+    capture = EvalSetCapture.model_validate_json(manifest_path.read_bytes())
+
+    selection = EvalSetSelection(
+        version=EVAL_SET_SELECTION_VERSION,
+        eval_set_id="worker-test",
+        tasks=[
+            EvalSetSelectionTask(
+                identifier=capture.tasks[0].identifier, resume=capture.tasks[0].log
+            )
+        ],
+        completion=completion,
+        acp_transport=acp_transport,
+    )
+    selection_path = tmp_path / "selection.json"
+    selection_path.write_text(selection.model_dump_json())
+    monkeypatch.setenv(INSPECT_EVAL_SET_SELECTION, str(selection_path))
+    try:
+        return eval_set(tasks=[task()], **eval_set_kwargs)
+    finally:
+        monkeypatch.delenv(INSPECT_EVAL_SET_SELECTION)
+
+
+@solver
+def always_fails(attempts: list[str]) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        attempts.append(str(state.sample_id))
+        raise ValueError("always fails")
+
+    return solve
+
+
+@pytest.mark.parametrize("retry_immediate", [True, False], ids=["immediate", "batch"])
+def test_eval_set_selection_definition_completion_attempts_match_eval_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, retry_immediate: bool
+) -> None:
+    """A failing task gets as many attempts under `completion="definition"` as under `eval_set()`."""
+    attempts: list[str] = []
+
+    def failing() -> Task:
+        return Task(
+            dataset=[Sample(id="bad", input="bad")],
+            solver=always_fails(attempts),
+            scorer=exact(),
+            name="failing",
+        )
+
+    kwargs: dict[str, Any] = dict(
+        retry_attempts=2, retry_immediate=retry_immediate, retry_wait=0.01
+    )
+    success, _ = eval_set(
+        tasks=[failing()],
+        model="mockllm/model",
+        log_dir=str(tmp_path / "stock"),
+        display="plain",
+        **kwargs,
+    )
+    assert not success
+    stock_attempts = len(attempts)
+    attempts.clear()
+
+    success, _ = run_with_completion(
+        monkeypatch, _mkdir(tmp_path / "selection"), failing, **kwargs
+    )
+
+    assert not success
+    assert len(attempts) == stock_attempts
+
+
+def test_eval_set_selection_runner_completion_does_no_task_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Under `completion="runner"` a task that errors is not retried, whatever retry budget the definition sets."""
+
+    @metric
+    def failing_metric() -> Metric:
+        def compute(scores: list[SampleScore]) -> float:
+            raise ValueError("metric fails")
+
+        return compute
+
+    @scorer(metrics=[failing_metric()])
+    def unscorable() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            return Score(value="C")
+
+        return score
+
+    def errors() -> Task:
+        return Task(
+            dataset=[Sample(id="a", input="a")], scorer=unscorable(), name="errors"
+        )
+
+    success, _ = run_with_completion(
+        monkeypatch,
+        tmp_path,
+        errors,
+        completion="runner",
+        retry_attempts=2,
+        retry_immediate=True,
+    )
+
+    assert not success
+    assert len(list((tmp_path / "logs").glob("*.eval"))) == 1
+
+
+def test_eval_set_selection_definition_completion_refuses_incomplete_action_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`completion="definition"` refuses an eval set with `incomplete_action="error"`, which no worker applies; `completion="runner"` runs it."""
+
+    def one_sample() -> Task:
+        return Task(dataset=[Sample(id="a", input="a")], name="one_sample")
+
+    success, _ = run_with_completion(
+        monkeypatch,
+        _mkdir(tmp_path / "runner"),
+        one_sample,
+        completion="runner",
+        incomplete_action="error",
+    )
+    assert success
+
+    with pytest.raises(PrerequisiteError, match="incomplete_action"):
+        run_with_completion(
+            monkeypatch,
+            _mkdir(tmp_path / "definition"),
+            one_sample,
+            incomplete_action="error",
+        )
+
+
+@solver
+def record_generate(calls: list[str]) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        calls.append(str(state.sample_id))
+        return await generate(state)
+
+    return solve
+
+
+@pytest.mark.parametrize("completion", ["definition", "runner"])
+def test_eval_set_selection_resume_of_a_crashed_log_reruns_its_unfinished_sample(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    completion: Literal["runner", "definition"],
+) -> None:
+    """Under either `completion` a worker recovers a crashed `resume` log and resumes it: only the sample in progress at the crash reruns."""
+    calls: list[str] = []
+
+    def crashed() -> Task:
+        return Task(
+            dataset=[
+                Sample(id=1, input="Say hello", target="hello"),
+                Sample(id=2, input="Say hello", target="hello"),
+            ],
+            solver=record_generate(calls),
+            name="crashed",
+        )
+
+    buffer = crash_log(crashed(), tmp_path / "logs")
+    try:
+        success, logs = run_with_completion(
+            monkeypatch, tmp_path, crashed, completion=completion
+        )
+    finally:
+        buffer.cleanup()
+
+    assert success
+    assert [log.status for log in logs] == ["success"]
+    assert calls == ["2"]
+
+
 def _acp_probe_tasks(
     observed: list[bool], discovered: list[tuple[int, str]] | None = None
 ) -> list[Task]:
@@ -690,7 +907,7 @@ def _acp_probe_tasks(
             observed.append(acp_server_accepting_clients())
             if discovered is not None:
                 discovered.extend(
-                    (e.pid, str(e.target.socket_path)) for e in list_discovered_evals()
+                    (e.pid, e.target.describe()) for e in list_discovered_evals()
                 )
             return state
 
@@ -737,15 +954,20 @@ def short_acp_dir(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 @pytest.mark.skipif(
     not hasattr(socket, "AF_UNIX"), reason="AF_UNIX sockets not available."
 )
+@pytest.mark.parametrize("acp_server", [None, 0])
 def test_eval_set_selection_binds_an_acp_server(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, short_acp_dir: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    short_acp_dir: Path,
+    acp_server: int | None,
 ) -> None:
     """A selection-mode worker is reachable over ACP without being asked.
 
     Detached, the human-input chain is ACP -> Textual panel -> console, and a
     worker has neither of the last two. Binding the server is what turns
     `approver: human` and `ask_user()` from an errored sample in a successful
-    log into a sample that parks for someone to attach to.
+    log into a sample that parks for someone to attach to. A definition cannot
+    turn it off.
     """
     observed: list[bool] = []
     discovered: list[tuple[int, str]] = []
@@ -754,6 +976,7 @@ def test_eval_set_selection_binds_an_acp_server(
         model="mockllm/model",
         log_dir=str(tmp_path / "logs"),
         display="plain",
+        acp_server=acp_server,
     )
     manifest_path = tmp_path / "manifest.json"
     monkeypatch.setenv(INSPECT_EVAL_SET_CAPTURE, str(manifest_path))
@@ -833,6 +1056,43 @@ def test_eval_set_selection_fails_on_an_unbindable_acp_path(
 
     # it failed before running a sample rather than while pretending to work
     assert observed == []
+
+
+@pytest.mark.parametrize(
+    "acp_transport",
+    [
+        "definition",
+        pytest.param(
+            None,
+            marks=pytest.mark.skipif(
+                not hasattr(socket, "AF_UNIX"), reason="AF_UNIX sockets not available."
+            ),
+        ),
+    ],
+)
+def test_eval_set_selection_keeps_an_explicit_acp_port(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    short_acp_dir: Path,
+    acp_transport: Literal["definition"] | None,
+) -> None:
+    """A worker binds the TCP port its definition passes, which a runner can reach by port-forward, under `acp_transport="definition"`; otherwise it binds the default socket."""
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    discovered: list[tuple[int, str]] = []
+
+    run_with_completion(
+        monkeypatch,
+        tmp_path,
+        lambda: _acp_probe_tasks([], discovered)[0],
+        acp_transport=acp_transport,
+        acp_server=port,
+    )
+
+    default_socket = (short_acp_dir / "acp" / f"{os.getpid()}.sock").resolve()
+    expected = f"127.0.0.1:{port}" if acp_transport else str(default_socket)
+    assert discovered == [(os.getpid(), expected)]
 
 
 def _mkdir(path: Path) -> Path:
@@ -1686,6 +1946,22 @@ _EXPECTED_SELECTION_FIELDS[8] = {
     "overrides": _EXPECTED_SELECTION_FIELDS[7]["overrides"],
 }
 
+# v9 added `completion`: "definition" keeps the definition's failure and retry
+# policy, "runner" (the default) the behaviour without the field.
+_EXPECTED_SELECTION_FIELDS[9] = {
+    "selection": _EXPECTED_SELECTION_FIELDS[8]["selection"] | {"completion"},
+    "task": _EXPECTED_SELECTION_FIELDS[8]["task"],
+    "overrides": _EXPECTED_SELECTION_FIELDS[8]["overrides"],
+}
+
+# v10 added `acp_transport`: "definition" keeps the `acp_server` transport the
+# definition passes.
+_EXPECTED_SELECTION_FIELDS[10] = {
+    "selection": _EXPECTED_SELECTION_FIELDS[9]["selection"] | {"acp_transport"},
+    "task": _EXPECTED_SELECTION_FIELDS[9]["task"],
+    "overrides": _EXPECTED_SELECTION_FIELDS[9]["overrides"],
+}
+
 
 def test_eval_set_selection_schema_stability() -> None:
     assert EVAL_SET_SELECTION_VERSION in _EXPECTED_SELECTION_FIELDS
@@ -1824,6 +2100,44 @@ def test_selection_empty_attempt_is_gated_at_version_8(
             read_eval_set_selection(str(path))
 
 
+@pytest.mark.parametrize(
+    "field,value,version",
+    [("completion", "runner", 8), ("acp_transport", "definition", 9)],
+)
+def test_selection_field_is_gated_at_its_version(
+    tmp_path: Path, field: str, value: str, version: int
+) -> None:
+    """A field is refused under a version older than its own, which an older inspect would refuse as an unknown field."""
+    path = tmp_path / "selection.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": version,
+                "eval_set_id": "probe",
+                "tasks": [{"identifier": "a"}],
+                field: value,
+            }
+        )
+    )
+
+    with pytest.raises(
+        PrerequisiteError, match=f"schema version {version} but sets {field}"
+    ):
+        read_eval_set_selection(str(path))
+
+
+def test_selection_dumped_for_an_older_version_reads_back(tmp_path: Path) -> None:
+    """A writer pinned to an older version can dump the whole model: every newer field is null."""
+    path = tmp_path / "selection.json"
+    path.write_text(
+        EvalSetSelection(
+            version=6, eval_set_id="probe", tasks=[EvalSetSelectionTask(identifier="a")]
+        ).model_dump_json()
+    )
+
+    assert read_eval_set_selection(str(path)).version == 6
+
+
 def test_selection_with_empty_scanners_mapping_is_refused(tmp_path: Path) -> None:
     """An empty mapping says "inject scanners" and names none — a runner bug, reported rather than read as no injection."""
     path = tmp_path / "selection.json"
@@ -1869,3 +2183,152 @@ def test_a_whole_selection_survives_being_written_and_read_back(
     assert back == selection
     assert back.overrides is not None and selection.overrides is not None
     assert back.overrides.checkpoint == selection.overrides.checkpoint
+
+
+@solver
+def selection_rollout_solver() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if state.metadata.get("raise"):
+            raise ValueError("rollout failed")
+        return state
+
+    return solve
+
+
+@task
+def selection_rollout() -> Task:
+    CONSTRUCTED_ROLLOUTS.append(1)
+    # its own fail_on_error wins over the worker's forced False
+    return Task(
+        dataset=samples_from_handle(),
+        solver=[selection_rollout_solver()],
+        fail_on_error=True,
+    )
+
+
+CONSTRUCTED_ROLLOUTS: list[int] = []
+
+
+@solver
+def feed_selection_rollout() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        # the first rollout task fails on its first sample; the creator
+        # replaces it
+        [failing] = enqueue_task(selection_rollout())
+        run = await failing.enqueue_sample(Sample(input="x", metadata={"raise": True}))
+        assert run.error is not None
+        try:
+            await failing.enqueue_sample(Sample(input="y"))
+        except TaskEndedError:
+            pass
+        [fresh] = enqueue_task(selection_rollout())
+        async with fresh:
+            run = await fresh.enqueue_sample(Sample(input="z"))
+        state.metadata["fed_run"] = str(run.id)
+        return state
+
+    return solve
+
+
+@task
+def selection_feeding_task() -> Task:
+    return Task(dataset=[Sample(input="hello")], solver=[feed_selection_rollout()])
+
+
+def test_eval_set_selection_creator_feeds_a_rollout_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A selected creator builds, adds and feeds a task the worker did not select."""
+    reset_pruning()
+    CONSTRUCTED_ROLLOUTS.clear()
+    tasks = [selection_feeding_task(), selection_task_two()]
+    capture = enumerate_eval_set(monkeypatch, tmp_path, tasks=tasks)
+    selection = faceted_selection(
+        EvalSetCapture(
+            **(
+                capture.model_dump()
+                | {
+                    "tasks": [
+                        t
+                        for t in capture.tasks
+                        if t.registry_name is not None
+                        and t.registry_name.endswith("selection_feeding_task")
+                    ]
+                }
+            )
+        ),
+        "mockllm/model",
+    )
+    CONSTRUCTED_ROLLOUTS.clear()
+    try:
+        success, logs = run_selection(
+            monkeypatch,
+            tmp_path,
+            selection,
+            tmp_path / "logs",
+            tasks=[selection_feeding_task(), selection_task_two()],
+        )
+    finally:
+        reset_pruning()
+
+    # the factory body ran for both rollout tasks: they were not pruned
+    assert len(CONSTRUCTED_ROLLOUTS) == 2
+    rollouts = [log for log in logs if log.eval.task == "selection_rollout"]
+    assert sorted(log.status for log in rollouts) == ["error", "success"]
+    assert all(log.eval.model == "mockllm/model" for log in rollouts)
+    creator = [log for log in logs if log.eval.task == "selection_feeding_task"]
+    assert [log.status for log in creator] == ["success"]
+    # the worker's own task list was still pruned at resolution
+    assert not any(log.eval.task == "selection_task_two" for log in logs)
+    # the failed rollout does not decide the worker's result
+    assert success
+
+
+@solver
+def feed_selection_task_one() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        [handle] = enqueue_task(
+            task_with(selection_task_one(), dataset=samples_from_handle())
+        )
+        async with handle:
+            await handle.enqueue_sample(Sample(input="1+1", target="2"))
+        return state
+
+    return solve
+
+
+def test_eval_set_selection_refuses_a_fed_log_as_resume(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A fed task's log is another task's log, even for its factory's identifier."""
+    capture = enumerate_eval_set(monkeypatch, tmp_path)
+    identifier = next(
+        t.identifier
+        for t in capture.tasks
+        if t.name == "selection_task_one" and t.model == MODELS[0]
+    )
+
+    # run A adds selection_task_one fed through its handle
+    logs = eval(
+        Task(dataset=[Sample(input="x")], solver=[feed_selection_task_one()]),
+        model=MODELS[0],
+        log_dir=str(tmp_path / "run-a"),
+        display="none",
+    )
+    [fed] = [log for log in logs if log.eval.task == "selection_task_one"]
+    assert fed.eval.dataset.name == "samples_from_handle" and fed.location
+
+    with pytest.raises(PrerequisiteError, match="belongs to a different task"):
+        run_selection(
+            monkeypatch,
+            tmp_path,
+            EvalSetSelection(
+                version=EVAL_SET_SELECTION_VERSION,
+                eval_set_id="worker-test",
+                tasks=[
+                    EvalSetSelectionTask(identifier=identifier, resume=fed.location)
+                ],
+            ),
+            tmp_path / "logs",
+            name="fed-resume",
+        )
