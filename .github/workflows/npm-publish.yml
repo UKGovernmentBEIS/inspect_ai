@@ -254,13 +254,19 @@ jobs:
             if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest)) {
               refuse("Package manifest is not a JSON object");
             }
-            // A JSON number may not survive the rewrite below unchanged (1e400,
-            // -0, a large integer), and the viewer manifest has none.
-            const hasNumber = (value) =>
-              typeof value === "number" ||
-              (value !== null && typeof value === "object" && Object.values(value).some(hasNumber));
-            if (hasNumber(manifest)) {
+            // A JSON number (1e400, -0, a large integer) or an unpaired
+            // surrogate may not survive the rewrite below unchanged, and the
+            // viewer manifest has neither.
+            const items = (value) =>
+              value !== null && typeof value === "object"
+                ? Object.entries(value).flatMap(([key, item]) => [key, ...items(item)])
+                : [value];
+            const all = items(manifest);
+            if (all.some((item) => typeof item === "number")) {
               refuse("Package manifest has a number, which the viewer manifest does not use");
+            }
+            if (all.some((item) => typeof item === "string" && !item.isWellFormed())) {
+              refuse("Package manifest has a string that is not valid Unicode");
             }
             for (const key of Object.keys(manifest)) {
               if (!MANIFEST_KEYS.includes(key)) {

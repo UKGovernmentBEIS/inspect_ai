@@ -181,10 +181,13 @@ adds a manifest key, a package-root name or a filename character outside these
 rules needs the lists widened in a reviewed PR. The check also refuses a
 missing manifest, a wrong name, and a version that is not exactly the release
 tag (or, for a prerelease, `X.Y.Z-beta.N`) in canonical form, since npm
-publishes the version as it normalizes it. The manifest must be valid UTF-8
-JSON, and the check writes `package.json` back from the object it validated,
-so the registry receives that manifest whatever the artifact's bytes held (a
-repeated key, for example). Refusing `publishConfig` and `tag` keeps the registry and the
+publishes the version as it normalizes it. The version must also fit npm's
+limits: at most 256 characters, and `X.Y.Z` parts that are safe integers. The
+manifest must be valid UTF-8 JSON with no numbers and no unpaired surrogates
+at any depth, and the check writes `package.json` back from the object it
+validated, so the `package.json` in the uploaded tarball is that manifest
+whatever the artifact's bytes held (a repeated key, for example). npm also
+sends registry metadata it derives from the package, such as the README. Refusing `publishConfig` and `tag` keeps the registry and the
 dist-tag out of the package's hands. The check guards what the registry
 receives (the files and the manifest), not how an installer's filesystem
 resolves their names. The publish step passes

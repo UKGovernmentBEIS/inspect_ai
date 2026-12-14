@@ -178,7 +178,7 @@ def run_publish_step(
 ) -> StepRun:
     """Run a publish job step's script in ``tmp_path`` with ``env`` added."""
     output = tmp_path / "github_output"
-    output.touch()
+    output.write_text("")
     script = next(s for s in job_steps("publish") if s.get("id") == step_id)["run"]
     result = subprocess.run(
         ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
@@ -529,6 +529,10 @@ def test_package_check_publishes_the_manifest_it_validated(
             {"repository": {"directory": 1}},
             "Package manifest has a number, which the viewer manifest does not use",
         ),
+        (
+            {"description": "\ud800"},
+            "Package manifest has a string that is not valid Unicode",
+        ),
     ],
 )
 def test_package_check_accepts_only_the_manifest_the_viewer_uses(
@@ -563,7 +567,8 @@ def repack(tmp_path: pathlib.Path, directory: pathlib.Path) -> dict[str, PackedF
     out = tmp_path / "out"
     out.mkdir()
     subprocess.run(
-        ["npm", "pack", "--ignore-scripts", "--pack-destination", str(out)]
+        ["npm", "pack", "--ignore-scripts", "--dry-run=false"]
+        + ["--pack-destination", str(out)]
         + [str(directory)],
         cwd=tmp_path,
         env={**os.environ, "npm_config_cache": str(tmp_path / "npm-cache")},
@@ -601,6 +606,7 @@ def test_package_check_accepts_the_viewer_manifest(tmp_path: pathlib.Path) -> No
             "package/lib/index.js",
             "package/lib/styles/index.css",
             "package/lib/assets/logo.svg",
+            "package/lib/src/@types/extraInspect.d.ts",
         ),
     )
     assert check.returncode == 0, check.stdout
@@ -668,6 +674,7 @@ def test_version_lookup_uses_the_checked_name_and_version(
         },
     )
     assert lookup_run.returncode == 0, lookup_run.stdout
+    assert lookup_run.outputs == {}
     assert args_file.read_text().splitlines() == [
         "view",
         "@meridianlabs/log-viewer@0.3.285",
