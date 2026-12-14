@@ -157,19 +157,20 @@ job. `npm-publish.yml`'s `build` job installs the ts-mono
 workspace, runs the viewer's checks and `prepublishOnly`, and uploads the
 packed tarball. Each publish job only checks the downloaded files against the
 release tag and uploads them; neither builds anything or installs the
-project's dependencies. A tarball publish runs no npm lifecycle scripts.
-The npm publish job reads the tarball with npm's own tar parser, so its check
-sees what npm publishes. It refuses any member that is not a regular file at a
-plain path under `package/` (no absolute path, `.` or `..` component, or empty
-component), a member npm's parser skips, a duplicate member, two members whose
-paths differ only in case, any `package.json` other than
-`package/package.json`, and a `.gitignore` (which npm renames). It also
-refuses a manifest with a `publishConfig` or a top-level `tag`, which keeps
-the registry and the dist-tag out of the package's hands. The publish step
-passes `--registry` itself, and `--tag beta` for a prerelease. A normal
-release takes npm's default `latest` tag, so npm still refuses to give
-`latest` to a prerelease version or to a version below a release already on
-npm.
+project's dependencies. The npm publish runs no lifecycle scripts (`--ignore-scripts`).
+The npm publish job extracts the tarball with npm's own tar module into a new
+directory, checks what was extracted, and publishes that directory, so npm
+packs and uploads only the checked files. The extraction refuses any member
+that is not a regular file or a directory, or is not under `package/`, and any
+archive npm's tar module cannot extract cleanly. The check then refuses an
+extracted `package/package.json` that is missing, has the wrong name or
+version, or sets `publishConfig` or a top-level `tag`, which keeps the
+registry and the dist-tag out of the package's hands. The publish step passes
+`--registry` itself, and `--tag beta` for a prerelease. A normal release takes
+npm's default `latest` tag, so npm still refuses to give `latest` to a
+prerelease version, or to a version below the highest stable, non-deprecated
+release it can read from the registry. The uploaded tarball is npm's pack of
+the checked directory, not the build job's tarball.
 
 Trusted publishers: PyPI matches the workflow file that runs the publishing
 job, so `release.yml` and `publish.yml` each need a PyPI publisher. npm matches

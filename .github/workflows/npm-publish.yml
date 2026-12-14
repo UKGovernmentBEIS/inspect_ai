@@ -102,9 +102,9 @@ jobs:
         working-directory: src/inspect_ai/_view/ts-mono
         run: pnpm --filter @meridianlabs/log-viewer --fail-if-no-match check-all
 
-      # The publish job uploads a tarball, which runs no lifecycle scripts,
-      # so the package's prepublishOnly (publishability check and library
-      # build) runs here instead.
+      # The publish job runs no lifecycle scripts (--ignore-scripts), so the
+      # package's prepublishOnly (publishability check and library build)
+      # runs here instead.
       - name: Build library
         working-directory: src/inspect_ai/_view/ts-mono
         run: pnpm --filter @meridianlabs/log-viewer --fail-if-no-match run prepublishOnly
@@ -160,10 +160,9 @@ jobs:
           path: npm-package/
 
       # The build job chose the name and version; publish only the release
-      # being run (or, for a prerelease, a beta version). The tarball is read
-      # with npm's own tar parser, so the check sees the members and manifest
-      # npm publishes: one file per plain path under package/, no two paths
-      # that differ only in case, and one package.json.
+      # being run (or, for a prerelease, a beta version). The tarball is
+      # extracted with npm's own tar module, and the publish step publishes
+      # the extracted package directory, so npm uploads only what was checked.
       - name: Check the package
         id: package
         env:
@@ -172,83 +171,49 @@ jobs:
         run: |
           fail() { echo "::error::$1"; exit 1; }
           shopt -s nullglob
-          # Absolute: npm reads a bare `dir/file.tgz` as a GitHub shorthand.
-          TARBALLS=("$PWD"/npm-package/*.tgz)
+          TARBALLS=(npm-package/*.tgz)
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
+          # A new directory, so nothing but the extracted files is published.
+          # Absolute: npm reads a bare `dir/package` as a GitHub shorthand.
+          EXTRACTED="$PWD/npm-extracted"
+          mkdir "$EXTRACTED"
           NPM_DIR=$(dirname "$(dirname "$(readlink -f "$(command -v npm)")")")
-          MANIFEST=$(node - "$NPM_DIR" "${TARBALLS[0]}" <<'JS'
-          const [npmDir, tarball] = process.argv.slice(2);
+          ERROR=$(node - "$NPM_DIR" "${TARBALLS[0]}" "$EXTRACTED" <<'JS'
+          const [npmDir, tarball, cwd] = process.argv.slice(2);
           const tar = require("module").createRequire(`${npmDir}/package.json`)("tar");
           const refuse = (message) => {
             console.log(message);
             process.exit(1);
           };
-          const cannotRead = (error) =>
-            refuse(`Cannot read the package tarball: ${error.message}`);
-          // Paths seen so far, keyed with case ignored.
-          const seen = new Map();
-          let manifest;
-          const parser = tar.t({
-            strict: true,
-            onentry: (entry) => {
-              const member = JSON.stringify(entry.path);
-              const parts = entry.path.split("/");
-              const plain = parts.every(
-                (p) => /^[A-Za-z0-9._@+-]+$/.test(p) && p !== "." && p !== "..",
-              );
-              if (parts[0] !== "package" || parts.length < 2 || !plain) {
-                refuse(`Package member ${member} is not a plain path under package/`);
-              }
-              if (entry.type !== "File") {
-                refuse(`Package member ${member} is a ${entry.type}, not a file`);
-              }
-              if (
-                parts.at(-1).toLowerCase() === "package.json" &&
-                entry.path !== "package/package.json"
-              ) {
-                refuse(
-                  `Package member ${member} is a package.json other than package/package.json`,
-                );
-              }
-              const other = seen.get(entry.path.toLowerCase());
-              if (other === entry.path) {
-                refuse(`Package member ${member} appears more than once`);
-              } else if (other !== undefined) {
-                refuse(
-                  `Package members ${JSON.stringify(other)} and ${member} differ only in case`,
-                );
-              }
-              seen.set(entry.path.toLowerCase(), entry.path);
-              if (parts.at(-1) === ".gitignore") {
-                refuse(`Package member ${member} is a .gitignore, which npm renames`);
-              }
-              if (entry.path === "package/package.json") {
-                const chunks = [];
-                entry.on("data", (chunk) => chunks.push(chunk));
-                entry.on("end", () => (manifest = Buffer.concat(chunks).toString()));
-              }
-            },
-          });
-          parser.on("ignoredEntry", (entry) =>
-            refuse(
-              `Package member ${JSON.stringify(entry.path)} is a ${entry.type} entry, which npm skips`,
-            ),
-          );
-          parser.on("error", cannotRead);
-          parser.on("end", () => {
-            if (manifest === undefined) refuse("Package has no package/package.json");
-            process.stdout.write(manifest);
-          });
-          require("fs").createReadStream(tarball).on("error", cannotRead).pipe(parser);
+          tar
+            .x({
+              file: tarball,
+              cwd,
+              strict: true,
+              filter: (path, entry) => {
+                const member = JSON.stringify(path);
+                const parts = path.split("/");
+                if (parts[0] !== "package" || parts.includes("..")) {
+                  refuse(`Package member ${member} is not under package/`);
+                }
+                if (entry.type !== "File" && entry.type !== "Directory") {
+                  refuse(`Package member ${member} is a ${entry.type}, not a file or directory`);
+                }
+                return true;
+              },
+            })
+            .catch((error) => refuse(`Cannot extract the package tarball: ${error.message}`));
           JS
-          ) || fail "$MANIFEST"
+          ) || fail "$ERROR"
+          PACKAGE="$EXTRACTED/package"
+          [ -f "$PACKAGE/package.json" ] || fail "Package has no package/package.json"
           # The manifest must not choose the registry or the dist-tag.
           for FIELD in publishConfig tag; do
-            [ "$(jq --arg field "$FIELD" 'has($field)' <<< "$MANIFEST")" = false ] ||
+            [ "$(jq --arg field "$FIELD" 'has($field)' "$PACKAGE/package.json")" = false ] ||
               fail "Package manifest sets $FIELD"
           done
-          NAME=$(jq -r .name <<< "$MANIFEST")
-          VERSION=$(jq -r .version <<< "$MANIFEST")
+          NAME=$(jq -r .name "$PACKAGE/package.json")
+          VERSION=$(jq -r .version "$PACKAGE/package.json")
           [ "$NAME" = "@meridianlabs/log-viewer" ] || fail "Unexpected package name '$NAME'"
           if [ "$PRERELEASE" = "true" ]; then
             [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] ||
@@ -257,7 +222,7 @@ jobs:
             [ "$VERSION" = "$TAG" ] || fail "Package version '$VERSION' does not match release tag '$TAG'"
           fi
           {
-            echo "tarball=${TARBALLS[0]}"
+            echo "directory=$PACKAGE"
             echo "name=$NAME"
             echo "version=$VERSION"
           } >> "$GITHUB_OUTPUT"
@@ -276,10 +241,12 @@ jobs:
             echo "published=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # A normal release takes npm's default latest tag, so npm still refuses
-      # to give latest to a prerelease or to a version below a published one.
+      # npm packs the checked directory again and uploads that. A normal
+      # release takes npm's default latest tag, so npm still refuses to give
+      # latest to a prerelease, or to a version below the highest stable,
+      # non-deprecated release it can read from the registry.
       - name: Publish to NPM
         if: ${{ steps.npm-version.outputs.published != 'true' }}
         env:
-          TARBALL: ${{ steps.package.outputs.tarball }}
-        run: npm publish "$TARBALL" --ignore-scripts --access public --registry https://registry.npmjs.org/ ${{ inputs.prerelease && '--tag beta' || '' }}
+          PACKAGE: ${{ steps.package.outputs.directory }}
+        run: npm publish "$PACKAGE" --ignore-scripts --access public --registry https://registry.npmjs.org/ ${{ inputs.prerelease && '--tag beta' || '' }}
