@@ -61,6 +61,8 @@ When you evaluate an adversarial model, the sandbox is the security boundary. Wi
 
 ## Disclosure
 
-We publish fixes as a GitHub security advisory on this repository and request a CVE where one applies. We will credit you by name unless you ask us not to.
+We fix most reports with an ordinary pull request and release, usually within days. The pull request and release notes describe the corrected behavior, not how to exploit it. When a vulnerability is serious enough that users need to upgrade urgently, we also publish a GitHub security advisory on this repository and request a CVE where one applies.
 
-Please keep the details private until the advisory is published.
+If you would like credit, tell us the name or handle to use and we will credit you in the pull request that fixes the issue.
+
+Please keep the details private until the fix is released.
