@@ -184,9 +184,7 @@ def run_package_check(
 ) -> PackageCheck:
     """Run the publish job's "Check the package" script on packed tarballs.
 
-    ``manifest`` adds keys to package.json; ``members`` adds files by name, or
-    directories for names ending in ``/``. Runs under the default ``bash -e``
-    shell of a GitHub Actions step without ``shell:``.
+    ``members`` names extra files, or directories when ending in ``/``.
     """
     package = tmp_path / "package"
     package.mkdir()
@@ -319,25 +317,14 @@ def test_package_check_rejects_other_manifests_and_publish_settings(
     assert check.outputs == {}
 
 
-def option_values(args: list[str], option: str) -> list[str]:
-    """Values of ``option`` in ``args``, given as ``option value`` or ``option=value``."""
-    return [
-        arg.removeprefix(f"{option}=") if arg != option else args[i + 1]
-        for i, arg in enumerate(args)
-        if arg == option or arg.startswith(f"{option}=")
-    ]
-
-
-@pytest.mark.parametrize("prerelease,tags", [(False, []), (True, ["beta"])])
+@pytest.mark.parametrize("prerelease,tag", [(False, []), (True, ["--tag", "beta"])])
 def test_publish_sets_the_registry_and_tags_only_prereleases(
-    prerelease: bool, tags: list[str]
+    prerelease: bool, tag: list[str]
 ) -> None:
     publish = next(s for s in job_steps("publish") if s.get("name") == "Publish to NPM")
     expression = "${{ inputs.prerelease && '--tag beta' || '' }}"
-    assert expression in publish["run"]
     rendered = publish["run"].replace(expression, "--tag beta" if prerelease else "")
-    assert "${{" not in rendered
     assert "\n" not in rendered.strip()
-    args = shlex.split(rendered)
-    assert option_values(args, "--registry") == ["https://registry.npmjs.org/"]
-    assert option_values(args, "--tag") == tags
+    expected = "npm publish $TARBALL --ignore-scripts --access public"
+    expected += " --registry https://registry.npmjs.org/"
+    assert shlex.split(rendered) == expected.split() + tag
