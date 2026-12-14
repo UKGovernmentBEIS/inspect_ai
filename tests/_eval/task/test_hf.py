@@ -535,7 +535,9 @@ def test_hf_task_valid_spec_runs_its_solvers_and_scorers(monkeypatch, tmp_path):
     )
     model = get_model(
         "mockllm/model",
-        custom_outputs=[ModelOutput.from_content("mockllm/model", "2 is the answer")],
+        custom_outputs=[
+            ModelOutput.from_content("mockllm/model", "The answer is 2, as expected")
+        ],
     )
     log = eval(tasks, model=model)[0]
     assert log.status == "success"
