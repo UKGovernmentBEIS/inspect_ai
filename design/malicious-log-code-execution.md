@@ -453,8 +453,9 @@ names it accepts, each a plain value (string, number, boolean or list of
 strings), checked with Pydantic strict validation. An unknown name or a value
 of the wrong type, or a missing required argument, is refused with a
 `PrerequisiteError` naming the task, the solver or scorer and the argument,
-with control characters and unpaired surrogates in those names escaped and
-Rich markup shown literally, so the CLI prints them as plain text.
+with control characters, line separators and unpaired surrogates in those
+names escaped. The message is a Rich `Text`, so the CLI prints markup and emoji
+codes in it as written, and `str()` of the error is the plain text.
 The schemas leave out `model` and `model_role`: a model-graded scorer uses the
 eval's grader role or model. When a spec names a grader `model` (which must be
 a valid Unicode string), the argument is dropped with a warning and the scorer is built with

@@ -14,7 +14,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
 )
-from rich.markup import escape as escape_markup
+from rich.text import Text
 
 from inspect_ai._eval.task import Task
 from inspect_ai._eval.task.epochs import Epochs
@@ -212,16 +212,18 @@ def _valid_unicode(text: str) -> bool:
 def _printable(text: str) -> str:
     """`text` on one line, with unpaired surrogates shown as escapes."""
     text = text.encode("utf-8", "backslashreplace").decode("utf-8")
+    text = text.translate({0x2028: "\\u2028", 0x2029: "\\u2029"})
     return escape_control_characters(text)
 
 
 def _spec_error(message: str) -> PrerequisiteError:
     """An error that shows Hub-supplied task and argument names as plain text.
 
-    The names stay on one line, and the CLI prints Rich markup in them
-    literally.
+    The names stay on one line. The message is a Rich `Text`, so the CLI
+    prints markup and emoji codes in them literally, and `str()` of the
+    error is the plain text.
     """
-    return PrerequisiteError(escape_markup(_printable(message)))
+    return PrerequisiteError(Text(_printable(message)))
 
 
 def _hf_spec_args(
@@ -425,10 +427,10 @@ def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
         ) from None
 
     # see if there is a revision in the repo_id (otherwise use task arg)
-    task_spec, revision = split_spec(task_name.replace("hf/", ""))
-    spec_revision = revision
-    if revision is None:
-        revision = kwargs.get("revision", "main")
+    task_spec, chosen_revision = split_spec(task_name.replace("hf/", ""))
+    if chosen_revision is None:
+        chosen_revision = kwargs.get("revision")
+    revision = chosen_revision if chosen_revision is not None else "main"
 
     # see if there is a name in the spec or just a repo id
     # (if there is a name we'll use it to filter the task list)
@@ -479,8 +481,8 @@ def task_create_from_hf(task_name: str, **kwargs: Any) -> list[Task]:
         label = f"hf/{repo_id}"
         if hf_task.id is not None and (name is not None or len(task_configs) > 1):
             label += f"/{hf_task.id}"
-        if spec_revision is not None:
-            label += f"@{spec_revision}"
+        if chosen_revision is not None:
+            label += f"@{chosen_revision}"
 
         # Build solvers and scorers
         solvers = [

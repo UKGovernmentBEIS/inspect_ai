@@ -7,6 +7,7 @@ from typing import Callable
 from pydantic import BaseModel
 from rich import get_console, print
 from rich.console import RenderableType
+from rich.text import Text
 
 
 class EvalError(BaseModel):
@@ -94,6 +95,9 @@ def exception_hook() -> Callable[..., None]:
         if isinstance(exception, PrerequisiteError):
             if get_console().quiet:
                 sys.stderr.write(f"\n{exception.message}\n\n")
+            elif isinstance(exception.message, Text):
+                # a Text message is printed as written, without markup or emoji
+                print(Text.assemble("\n", exception.message, "\n"))
             else:
                 print(f"\n{exception.message}\n")
         elif isinstance(exception, (CancelledError, KeyboardInterrupt)):

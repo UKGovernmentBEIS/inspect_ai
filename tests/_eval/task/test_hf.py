@@ -1055,9 +1055,14 @@ def test_hf_spec_errors_keep_hub_names_on_one_line():
     from inspect_ai._util.error import PrerequisiteError
 
     with pytest.raises(PrerequisiteError) as ex:
-        _hf_create("hf/org/repo/a\nb", "solver", "generate", {"x\x1b[2Jy": 1})
-    assert "\n" not in ex.value.message and "\x1b" not in ex.value.message
-    assert "hf/org/repo/a\\nb" in ex.value.message
+        _hf_create(
+            "hf/org/repo/a\nb\u2028c", "solver", "generate", {"x\x1b[2Jy\u2029z": 1}
+        )
+    message = str(ex.value)
+    for separator in ["\n", "\x1b", "\u2028", "\u2029"]:
+        assert separator not in message
+    assert "hf/org/repo/a\\nb\\u2028c" in message
+    assert "x\\x1b[2Jy\\u2029z" in message
 
 
 def test_hf_spec_errors_name_the_selected_task(monkeypatch, tmp_path):
@@ -1080,11 +1085,22 @@ def test_hf_spec_errors_name_the_selected_task(monkeypatch, tmp_path):
         yaml.safe_dump({"tasks": [spec_task("a", {}), spec_task("b", {"x": 1})]}),
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        huggingface_hub, "hf_hub_download", lambda **kwargs: str(yaml_path)
-    )
-    with pytest.raises(PrerequisiteError, match="^Task 'hf/org/repo/b@v1' solver"):
-        hf.task_create_from_hf("hf/org/repo/b@v1")
+    downloads = []
+
+    def download(**kwargs):
+        downloads.append(kwargs["revision"])
+        return str(yaml_path)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    # a revision in the task name, a 'revision' task arg, and the name winning
+    for task_name, kwargs, label in [
+        ("hf/org/repo/b@v1", {}, "hf/org/repo/b@v1"),
+        ("hf/org/repo/b", {"revision": "v2"}, "hf/org/repo/b@v2"),
+        ("hf/org/repo/b@v1", {"revision": "v2"}, "hf/org/repo/b@v1"),
+    ]:
+        with pytest.raises(PrerequisiteError, match=f"^Task '{label}' solver"):
+            hf.task_create_from_hf(task_name, **kwargs)
+    assert downloads == ["v1", "v2", "v1"]
 
 
 @pytest.mark.parametrize(
@@ -1134,22 +1150,51 @@ def test_hf_task_refuses_strings_that_are_not_valid_unicode(monkeypatch, tmp_pat
         hf.task_create_from_hf("hf/org/repo")
 
 
-def test_hf_spec_errors_print_as_plain_text(monkeypatch):
-    # a surrogate and Rich markup in Hub-supplied names print literally
+def test_hf_spec_errors_print_as_plain_text(monkeypatch, capsys):
+    # a surrogate, Rich markup and an emoji code in Hub-supplied names print
+    # as written in the default, quiet and --json output paths
     from rich import get_console
 
+    from inspect_ai._cli.eval import _json_prerequisite_errors_to_stderr
     from inspect_ai._eval.task.hf import _hf_create
-    from inspect_ai._util.error import PrerequisiteError, exception_hook
+    from inspect_ai._util.error import (
+        PrerequisiteError,
+        SilentException,
+        exception_hook,
+    )
 
     with pytest.raises(PrerequisiteError) as ex:
-        _hf_create("hf/org/repo/a[/b]", "solver", "generate", {"x\ud800[bold]y": 1})
+        _hf_create(
+            "hf/org/repo/a[/b]:smile:", "solver", "generate", {"x\ud800[bold]y": 1}
+        )
+    expected = [
+        "Task 'hf/org/repo/a[/b]:smile:' solver 'generate'",
+        "argument 'x\\ud800[bold]y' is not supported",
+    ]
+
+    def assert_plain(out: str) -> None:
+        out = " ".join(out.split())
+        for text in expected:
+            assert text in out
+
+    assert_plain(str(ex.value))
+
     console = get_console()
     monkeypatch.setattr(console, "quiet", False)
     with console.capture() as capture:
         exception_hook()(PrerequisiteError, ex.value, None)
-    out = " ".join(capture.get().split())
-    assert "Task 'hf/org/repo/a[/b]' solver 'generate'" in out
-    assert "argument 'x\\ud800[bold]y' is not supported" in out
+    assert_plain(capture.get())
+
+    monkeypatch.setattr(console, "quiet", True)
+    exception_hook()(PrerequisiteError, ex.value, None)
+    assert_plain(capsys.readouterr().err)
+
+    with pytest.raises(SilentException):
+        with _json_prerequisite_errors_to_stderr(True):
+            raise ex.value
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert_plain(captured.err)
 
 
 def test_hf_task_refuses_a_grader_model_that_is_not_valid_unicode(
