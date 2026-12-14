@@ -354,7 +354,7 @@ class TestVLLMAPIClose:
 
         # First resolve — simulate the server starting.
         api._server.base_url = "http://localhost:9000/v1"
-        api._server.api_key = "inspectai"
+        api._server.api_key = "test-key"
         self._simulate_resolved(api)
 
         api.close()

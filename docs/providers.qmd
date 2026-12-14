@@ -1238,7 +1238,7 @@ The following environment variables are supported by the vLLM provider:
 | Variable | Description |
 |----------------------------|--------------------------------------------|
 | `VLLM_BASE_URL` | Base URL for requests (optional, defaults to the server started by Inspect) |
-| `VLLM_API_KEY` | API key for the vLLM server (optional, defaults to "local") |
+| `VLLM_API_KEY` | API key for the vLLM server (optional, a server Inspect starts gets a generated key by default) |
 | `VLLM_DEFAULT_SERVER_ARGS` | JSON string of default server args (e.g., '{"tensor_parallel_size": 4, "max_model_len": 8192}') |
 
 You can also access models from ModelScope rather than Hugging Face, see the [vLLM documentation](https://docs.vllm.ai/en/stable/getting_started/quickstart.html) for details on this.
@@ -1246,6 +1246,19 @@ You can also access models from ModelScope rather than Hugging Face, see the [vL
 vLLM is generally much faster than the Hugging Face provider as the library is designed entirely for inference speed whereas the Hugging Face library is more general purpose.
 
 The `vllm` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). It takes no `stream` model arg, so to avoid streaming, don't pass `on_stream` and leave `stream_idle_timeout` unset.
+
+### Server Access {#vllm-server-access}
+
+A vLLM server that Inspect starts accepts connections only from the machine it runs on, and only with an API key that Inspect generates for it. Inspect uses that key for its own requests, so you don't need to configure anything.
+
+If you want other machines to reach the server (e.g. to share it across a cluster), set the `host` to bind to and an API key of your own:
+
+``` bash
+inspect eval arc.py --model vllm/meta-llama/Meta-Llama-3-8B-Instruct \
+    -M host=0.0.0.0 -M api_key=<your-server-api-key>
+```
+
+Clients on other machines then send that key, as described in [vLLM Server](#vllm-server) below. You can also set the key with the `VLLM_API_KEY` environment variable. Only expose a server on a network you trust.
 
 ### Multiple Servers
 
@@ -1502,7 +1515,7 @@ The following environment variables are supported by the SGLang provider:
 | Variable | Description |
 |----------------------------|--------------------------------------------|
 | `SGLANG_BASE_URL` | Base URL for requests (optional, defaults to the server started by Inspect) |
-| `SGLANG_API_KEY` | API key for the SGLang server (optional, defaults to "local") |
+| `SGLANG_API_KEY` | API key for the SGLang server (optional, a server Inspect starts gets a generated key by default) |
 | `SGLANG_DEFAULT_SERVER_ARGS` | JSON string of default server args (e.g., '{"tp": 4, "context_length": 8192}') |
 
 SGLang is a fast and efficient language model server that supports a variety of model architectures and configurations. Its usage in Inspect is almost identical to the [vLLM provider](#vllm). You can either let Inspect start and stop the server for you, or start the server manually and then connect to it:
@@ -1518,6 +1531,8 @@ or
 ``` bash
 $ inspect eval arc.py --model sglang/meta-llama/Meta-Llama-3-8B-Instruct --model-base-url http://localhost:8080/v1 -M api_key=<your-server-api-key>
 ```
+
+As with vLLM, a server that Inspect starts accepts connections only from the machine it runs on, and only with an API key that Inspect generates for it. To let other machines reach it, set `host` and an API key of your own (e.g. `-M host=0.0.0.0 -M api_key=<your-server-api-key>`). See [Server Access](#vllm-server-access) for details.
 
 ### Tool Use and Reasoning
 

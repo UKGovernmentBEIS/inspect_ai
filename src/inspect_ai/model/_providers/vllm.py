@@ -21,6 +21,7 @@ from inspect_ai._util.error import pip_dependency_error
 from inspect_ai._util.local_server import (
     DEFAULT_RETRY_DELAY,
     configure_devices,
+    generate_api_key,
     merge_env_server_args,
     start_local_server,
     terminate_process,
@@ -55,6 +56,13 @@ from .openai_compatible import OpenAICompatibleAPI
 
 VLLM_DEFAULT_SERVER_ARGS = "VLLM_DEFAULT_SERVER_ARGS"
 VLLM_CONFIGURE_LOGGING = "VLLM_CONFIGURE_LOGGING"
+
+EXISTING_SERVER_DEFAULT_API_KEY = "inspectai"
+"""Key sent to an existing server when no key is configured.
+
+A server started without `--api-key` accepts any key. A server Inspect starts
+never uses this value: it gets a generated key instead.
+"""
 
 CONTEXT_WINDOW_TIMEOUT = 30.0
 """Timeout for the /v1/models fetch that resolves the served context window."""
@@ -119,7 +127,9 @@ class VLLMAPI(OpenAICompatibleAPI):
         port (int | None): Port of an existing vLLM server on localhost.
             If not provided, a free port is chosen automatically.
         api_key (str | None): API key for the vLLM server. Defaults to
-            the ``VLLM_API_KEY`` env var, or ``"inspectai"`` if unset.
+            the ``VLLM_API_KEY`` env var. If neither is set, a server that
+            Inspect starts gets a randomly generated key, which Inspect
+            uses for its own requests.
         config (GenerateConfig): Configuration for generation. Defaults
             to ``GenerateConfig()``.
         is_mistral (bool): Whether the model is a Mistral model. If
@@ -140,7 +150,9 @@ class VLLMAPI(OpenAICompatibleAPI):
             - ``timeout`` (int): Server startup timeout in seconds
               (default: 10 minutes).
             - ``host`` (str): Host to bind the server to (default:
-              ``"0.0.0.0"``).
+              ``"127.0.0.1"``, so only this machine can connect). Set
+              it (e.g. ``"0.0.0.0"``) together with ``api_key`` to
+              expose the server to other machines.
             - ``configure_logging`` (bool): Enable fine-grained vLLM
               logging (default: ``False``).
             - ``device`` / ``devices`` (str): GPU device(s) to run the
@@ -178,7 +190,8 @@ class VLLMAPI(OpenAICompatibleAPI):
         if base_url and port:
             raise ValueError("base_url and port cannot both be provided.")
 
-        self.api_key = api_key or os.environ.get("VLLM_API_KEY", "inspectai")
+        self._configured_api_key = api_key or os.environ.get("VLLM_API_KEY")
+        self.api_key = self._configured_api_key
         self.api_key_vars = ["VLLM_API_KEY"]
         self.model_name = model_name
         self.base_url: str | None = None
@@ -236,13 +249,15 @@ class VLLMAPI(OpenAICompatibleAPI):
             return
 
         server = self._server
+        # start from the configured key: one adopted from a server that close()
+        # stopped must not carry over to its replacement
+        self.api_key = self._configured_api_key
 
         if server.base_url is None:
             external_url = self._init_base_url or os.environ.get("VLLM_BASE_URL")
-            if not external_url:
-                self._apply_api_key_overrides()
-            server.api_key = self.api_key
             if external_url:
+                self.api_key = self.api_key or EXISTING_SERVER_DEFAULT_API_KEY
+                server.api_key = self.api_key
                 server.base_url = external_url
                 if self._use_chat_template is False:
                     logger.warning(
@@ -251,12 +266,19 @@ class VLLMAPI(OpenAICompatibleAPI):
                         "starting the server instead."
                     )
             else:
+                self._apply_api_key_overrides()
+                # the key belongs to the server this instance is about to
+                # start; other instances adopt it in _apply_api_key_overrides()
+                self.api_key = self.api_key or generate_api_key()
+                server.api_key = self.api_key
                 base_url, process, port = self._start_server(self.base_model, self.port)
                 logger.info(f"vLLM server started at {base_url}")
 
                 server.base_url = base_url
                 server.process = process
                 server.port = port
+        elif server.process is None:
+            self.api_key = self.api_key or EXISTING_SERVER_DEFAULT_API_KEY
 
         super().__init__(
             model_name=self.base_model,
@@ -276,8 +298,9 @@ class VLLMAPI(OpenAICompatibleAPI):
 
     @override
     def _apply_api_key_overrides(self) -> None:
-        # Managed servers accept the fixed key passed at launch. Reuse it
-        # across clients and refreshes until that server is restarted.
+        # A server Inspect started accepts only the key it was launched with.
+        # Every instance sharing it uses that key, across client rebuilds and
+        # credential refreshes, until close() stops the server.
         if self._server.process is not None:
             assert self._server.api_key is not None
             self.api_key = self._server.api_key
@@ -492,7 +515,7 @@ class VLLMAPI(OpenAICompatibleAPI):
         )
 
         timeout = server_args.pop("timeout", None)
-        host = server_args.pop("host", "0.0.0.0")
+        host = server_args.pop("host", "127.0.0.1")
 
         cmd = [
             "vllm",
@@ -626,8 +649,10 @@ class VLLMAPI(OpenAICompatibleAPI):
         Override the OpenAI-compatible default (which keys by api_key) since
         vLLM is a local server: the rate-limit boundary is the endpoint URL,
         not the credential. Multiple vLLM servers on different hosts/ports
-        are independent concurrency scopes, but all default to the same
-        api_key (`"inspectai"`) and would otherwise collapse to one slot.
+        are independent concurrency scopes, but servers someone started
+        often share a key (or have none), so keying by it would collapse
+        them to one slot. The key is also a credential, which this scope
+        must not contain.
 
         Keys on construction-time identity rather than the live ``base_url``,
         which resolves lazily on the first generate — a connection key that

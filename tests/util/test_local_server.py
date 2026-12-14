@@ -2,6 +2,7 @@ import io
 import itertools
 import json
 import logging
+import secrets
 import subprocess
 import time
 from typing import Any, cast
@@ -219,9 +220,45 @@ def test_secret_containing_another_secret_masked_whole() -> None:
     assert redact("key abcdefghXYZ") == "key ***"
 
 
-def test_default_api_key_masked_in_output() -> None:
-    redact = local_server._output_redactor(["inspectai"])
-    assert redact("api_key=inspectai") == "api_key=***"
+def test_generated_api_key_masked_in_command_and_output() -> None:
+    key = local_server.generate_api_key()
+    command = ["vllm", "serve", "m", "--host", "127.0.0.1", "--api-key", key]
+    assert key not in local_server.redact_command(command)
+    redact = local_server._output_redactor(local_server._command_secrets(command))
+    assert redact(f"non-default args: {{'api_key': '{key}'}}") == (
+        "non-default args: {'api_key': '***'}"
+    )
+    assert redact(f"api_key={key}") == "api_key=***"
+
+
+def test_generated_api_key_is_random_and_not_a_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = {local_server.generate_api_key() for _ in range(100)}
+    assert len(keys) == 100
+    assert all(len(key) >= 32 for key in keys)
+
+    # a key beginning with "-" would be read by the server as another flag
+    tokens = iter(["-starts-with-dash", "--also-a-dash", "valid-key"])
+    monkeypatch.setattr(secrets, "token_urlsafe", lambda n: next(tokens))
+    assert local_server.generate_api_key() == "valid-key"
+
+
+def test_launch_binds_loopback_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    reserved: list[str] = []
+
+    def fake_reserve(host: str) -> tuple[int, Any]:
+        reserved.append(host)
+        return 31234, None
+
+    monkeypatch.setattr(local_server, "reserve_port", fake_reserve)
+    monkeypatch.setattr(
+        local_server, "execute_shell_command", lambda command, env=None: _FakeProcess()
+    )
+
+    local_server.launch_server_cmd(["vllm", "serve", "m"])
+
+    assert reserved == ["127.0.0.1"]
 
 
 def test_env_server_args_log_does_not_expose_secrets(

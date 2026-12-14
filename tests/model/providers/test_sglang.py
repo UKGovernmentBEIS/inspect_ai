@@ -1,4 +1,5 @@
 import json
+import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -579,3 +580,123 @@ async def test_sglang_empty_base_url_returns_without_latching(
     assert client.calls == 0
     assert api._context_window_registered is False
     assert api._context_window_attempts == 0
+
+
+# -- servers Inspect starts ---------------------------------------------------
+
+
+class _LaunchRecorder:
+    """Stands in for ``start_local_server``, recording each launch."""
+
+    def __init__(self) -> None:
+        self.launches: list[dict[str, Any]] = []
+
+    def __call__(
+        self, cmd: list[str], *, host: str, api_key: str, **_: Any
+    ) -> tuple[str, Any, int]:
+        self.launches.append({"cmd": list(cmd), "host": host, "api_key": api_key})
+        process = Mock(spec=Popen)
+        process.poll.return_value = None
+        return "http://localhost:31001/v1", process, 31001
+
+    def flag(self, name: str) -> str:
+        cmd = self.launches[-1]["cmd"]
+        return cmd[cmd.index(name) + 1]
+
+
+@pytest.fixture
+def sglang_launcher(monkeypatch: pytest.MonkeyPatch) -> _LaunchRecorder:
+    for var in (
+        "SGLANG_API_KEY",
+        "SGLANG_BASE_URL",
+        "SGLANG_DEFAULT_SERVER_ARGS",
+        "INSPECT_EVAL_MODEL_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setitem(sys.modules, "sglang", Mock())
+    launcher = _LaunchRecorder()
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.sglang.start_local_server", launcher
+    )
+    monkeypatch.setattr("inspect_ai.model._providers.sglang.atexit.register", Mock())
+    return launcher
+
+
+def test_sglang_started_server_is_local_with_generated_key(
+    sglang_launcher: _LaunchRecorder,
+) -> None:
+    api = SGLangAPI(model_name="my/model")
+
+    assert api.server_found is False
+    assert sglang_launcher.flag("--host") == "127.0.0.1"
+    assert sglang_launcher.launches[0]["host"] == "127.0.0.1"
+    key = sglang_launcher.flag("--api-key")
+    assert key not in ("inspectai", "dummy") and len(key) >= 32
+    assert sglang_launcher.launches[0]["api_key"] == key
+    assert api.client.api_key == key
+    assert key not in api.connection_key()
+
+    SGLangAPI(model_name="my/model")
+    assert sglang_launcher.flag("--api-key") != key
+
+
+@pytest.mark.parametrize(
+    "server_args,env_args",
+    [
+        pytest.param({"host": "0.0.0.0"}, None, id="model-arg"),
+        pytest.param({}, '{"host": "0.0.0.0"}', id="env-default-args"),
+    ],
+)
+def test_sglang_started_server_honors_explicit_host(
+    sglang_launcher: _LaunchRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    server_args: dict[str, Any],
+    env_args: str | None,
+) -> None:
+    if env_args is not None:
+        monkeypatch.setenv("SGLANG_DEFAULT_SERVER_ARGS", env_args)
+    SGLangAPI(model_name="my/model", **server_args)
+
+    assert sglang_launcher.flag("--host") == "0.0.0.0"
+    assert sglang_launcher.launches[0]["host"] == "0.0.0.0"
+
+
+@pytest.mark.parametrize("source", ["model-arg", "env"])
+def test_sglang_started_server_uses_configured_key(
+    sglang_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    if source == "env":
+        monkeypatch.setenv("SGLANG_API_KEY", "configured-key")
+        api = SGLangAPI(model_name="my/model")
+    else:
+        api = SGLangAPI(model_name="my/model", api_key="configured-key")
+
+    assert api.server_found is False
+    assert sglang_launcher.flag("--api-key") == "configured-key"
+    assert api.client.api_key == "configured-key"
+
+
+@pytest.mark.parametrize(
+    "model_args,env",
+    [
+        pytest.param({"base_url": "http://gpu1:30000/v1"}, {}, id="base-url"),
+        pytest.param({"port": 30000}, {}, id="port"),
+        pytest.param({}, {"SGLANG_BASE_URL": "http://gpu1:30000/v1"}, id="env"),
+    ],
+)
+def test_sglang_existing_server_key_is_unchanged(
+    sglang_launcher: _LaunchRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    model_args: dict[str, Any],
+    env: dict[str, str],
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    api = SGLangAPI(model_name="my/model", **model_args)
+
+    assert api.server_found is True
+    assert sglang_launcher.launches == []
+    assert api.client.api_key == "dummy"
+
+    configured = SGLangAPI(model_name="my/model", api_key="their-key", **model_args)
+    assert configured.client.api_key == "their-key"

@@ -13,6 +13,7 @@ from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
 from inspect_ai._util.local_server import (
     DEFAULT_RETRY_DELAY,
     configure_devices,
+    generate_api_key,
     merge_env_server_args,
     start_local_server,
     terminate_process,
@@ -67,12 +68,12 @@ class SGLangAPI(OpenAICompatibleAPI):
 
     Additional server_args:
         timeout (int): Timeout for the server (default: 10 minutes)
-        host (str): Host to bind the server to (default: "0.0.0.0")
+        host (str): Host to bind the server to (default: "127.0.0.1", so only this machine can connect). Set it (e.g. "0.0.0.0") together with api_key to expose the server to other machines.
         device (str): Devices to run the server on. Can be a single device or a list of devices as used in CUDA_VISIBLE_DEVICES. If tp is not provided, the server will use the number of devices as the tensor parallel size.
 
     Environment variables:
         SGLANG_BASE_URL: Base URL for an existing SGLang server
-        SGLANG_API_KEY: API key for the SGLang server
+        SGLANG_API_KEY: API key for the SGLang server. If neither this nor api_key is set, a server that Inspect starts gets a randomly generated key, which Inspect uses for its own requests.
         SGLANG_DEFAULT_SERVER_ARGS: JSON string of default server args, e.g. '{"tp": 4, "max_model_len": 8192}'
     """
 
@@ -137,7 +138,9 @@ class SGLangAPI(OpenAICompatibleAPI):
             )
 
             # Start the server
-            base_url, api_key = self._start_server(model_name, api_key=api_key)
+            base_url, api_key = self._start_server(
+                model_name, api_key=api_key or os.environ.get("SGLANG_API_KEY")
+            )
             logger.warning(f"SGLang server started at {base_url}")
 
             # Initialize with new server
@@ -168,7 +171,8 @@ class SGLangAPI(OpenAICompatibleAPI):
 
         Args:
             model_path: Path to the model to use
-            api_key: API key for the server
+            api_key: API key for the server. If not provided, a random key is generated.
+
         Returns:
             tuple[str, str]: The base URL for the server and the API key
         """
@@ -179,7 +183,7 @@ class SGLangAPI(OpenAICompatibleAPI):
             raise pip_dependency_error("SGLang Server", ["sglang"])
 
         if not api_key:
-            api_key = "inspectai"  # Create a default API key if not provided
+            api_key = generate_api_key()
 
         # Handle device configuration
         self.server_args, env_vars = configure_devices(
@@ -187,7 +191,7 @@ class SGLangAPI(OpenAICompatibleAPI):
         )
 
         timeout = self.server_args.pop("timeout", None)
-        host = self.server_args.pop("host", "0.0.0.0")
+        host = self.server_args.pop("host", "127.0.0.1")
 
         # Create server command as a list instead of a string
         cmd = [
@@ -231,8 +235,8 @@ class SGLangAPI(OpenAICompatibleAPI):
 
         Override the OpenAI-compatible default (which keys by api_key) since
         SGLang is a local server: the rate-limit boundary is the endpoint
-        URL, not the credential (which defaults to the literal `"inspectai"`
-        for all instances). Without this override two SGLang servers on
+        URL, not the credential (servers someone started often share a key,
+        or have none). Without this override two SGLang servers on
         different hosts/ports would collapse to one concurrency slot.
         """
         return self.base_url or "sglang"

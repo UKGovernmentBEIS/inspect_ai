@@ -4,6 +4,7 @@ import os
 import platform
 import random
 import re
+import secrets
 import socket
 import subprocess
 import time
@@ -145,6 +146,18 @@ def _command_secrets(command: list[str]) -> list[str]:
         for arg, shown in zip(command, redact_command(command))
         if arg != shown
     ]
+
+
+def generate_api_key() -> str:
+    """Generate a random API key for a server Inspect starts.
+
+    The key never begins with "-", so the server's argument parser reads it
+    as the value of `--api-key` rather than as another flag.
+    """
+    while True:
+        key = secrets.token_urlsafe(32)
+        if not key.startswith("-"):
+            return key
 
 
 def reserve_port(
@@ -289,7 +302,7 @@ def kill_process_tree(pid: int) -> None:
 
 def launch_server_cmd(
     command: list[str],
-    host: str = "0.0.0.0",
+    host: str = "127.0.0.1",
     port: Optional[int] = None,
     env: Optional[dict[str, str]] = None,
 ) -> Tuple[subprocess.Popen[str], int, list[str]]:

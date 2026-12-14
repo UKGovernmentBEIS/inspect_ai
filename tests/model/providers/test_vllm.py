@@ -1,13 +1,18 @@
 import json
+import sys
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from subprocess import Popen
 from threading import Thread
 from typing import Any
+from unittest.mock import Mock
 
 import anyio
 import pytest
 from anyio.abc import TaskStatus
 from test_helpers.utils import skip_if_github_action, skip_if_no_vllm
 
+from inspect_ai._util._async import tg_collect
 from inspect_ai.model import (
     ChatMessageUser,
     GenerateConfig,
@@ -18,6 +23,7 @@ from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import _get_model_info_direct, set_model_info
 from inspect_ai.model._providers.vllm import (
     CONTEXT_WINDOW_MAX_ATTEMPTS,
+    EXISTING_SERVER_DEFAULT_API_KEY,
     VLLMAPI,
     _server_context_length,
 )
@@ -503,3 +509,177 @@ def test_redacted_base_url_is_kept_for_the_log(
         "vllm/org/model", base_url=base_url, lazy_init=lazy_init, memoize=False
     )
     assert model_to_model_config(model).base_url == base_url
+
+
+# -- servers Inspect starts ---------------------------------------------------
+
+
+class _LaunchRecorder:
+    """Stands in for ``start_local_server``, recording each launch."""
+
+    def __init__(self) -> None:
+        self.launches: list[dict[str, Any]] = []
+
+    def __call__(
+        self, cmd: list[str], *, host: str, port: int | None, api_key: str, **_: Any
+    ) -> tuple[str, Any, int]:
+        # widen the window in which a second resolve could start another server
+        time.sleep(0.01)
+        self.launches.append({"cmd": list(cmd), "host": host, "api_key": api_key})
+        process = Mock(spec=Popen)
+        process.poll.return_value = None
+        found_port = 31000 + len(self.launches)
+        return f"http://localhost:{found_port}/v1", process, found_port
+
+    def flag(self, launch: int, name: str) -> str:
+        cmd = self.launches[launch]["cmd"]
+        return cmd[cmd.index(name) + 1]
+
+
+@pytest.fixture
+def vllm_launcher(monkeypatch: pytest.MonkeyPatch) -> _LaunchRecorder:
+    for var in (
+        "VLLM_API_KEY",
+        "VLLM_BASE_URL",
+        "VLLM_DEFAULT_SERVER_ARGS",
+        "INSPECT_EVAL_MODEL_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    monkeypatch.setitem(sys.modules, "vllm", Mock())
+    launcher = _LaunchRecorder()
+    monkeypatch.setattr("inspect_ai.model._providers.vllm.start_local_server", launcher)
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.vllm.terminate_process", lambda p: None
+    )
+    return launcher
+
+
+def test_started_server_is_local_with_generated_key(
+    vllm_launcher: _LaunchRecorder,
+) -> None:
+    api = VLLMAPI("org/model", lazy_init=False)
+
+    assert len(vllm_launcher.launches) == 1
+    assert vllm_launcher.flag(0, "--host") == "127.0.0.1"
+    assert vllm_launcher.launches[0]["host"] == "127.0.0.1"
+    key = vllm_launcher.flag(0, "--api-key")
+    assert key != EXISTING_SERVER_DEFAULT_API_KEY and len(key) >= 32
+    assert vllm_launcher.launches[0]["api_key"] == key
+    assert api.api_key == key
+    assert api.client.api_key == key
+    assert key not in api.connection_key()
+
+
+def test_started_server_key_differs_per_server(
+    vllm_launcher: _LaunchRecorder,
+) -> None:
+    VLLMAPI("org/model-a", lazy_init=False)
+    VLLMAPI("org/model-b", lazy_init=False)
+
+    assert vllm_launcher.flag(0, "--api-key") != vllm_launcher.flag(1, "--api-key")
+
+
+async def test_instances_sharing_a_server_share_its_key(
+    vllm_launcher: _LaunchRecorder,
+) -> None:
+    api1 = VLLMAPI("org/model")
+    api2 = VLLMAPI("org/model")
+
+    await tg_collect([api1._resolve_server_off_loop, api2._resolve_server_off_loop])
+
+    assert len(vllm_launcher.launches) == 1
+    key = vllm_launcher.flag(0, "--api-key")
+    assert api1.client.api_key == key
+    assert api2.client.api_key == key
+
+    # an instance created once the server is running adopts its key
+    api3 = VLLMAPI("org/model")
+    await api3._resolve_server_off_loop()
+    assert len(vllm_launcher.launches) == 1
+    assert api3.client.api_key == key
+
+
+async def test_restart_after_close_generates_a_new_key(
+    vllm_launcher: _LaunchRecorder,
+) -> None:
+    api1 = VLLMAPI("org/model")
+    api2 = VLLMAPI("org/model")
+    await api1._resolve_server_off_loop()
+    await api2._resolve_server_off_loop()
+    first_key = vllm_launcher.flag(0, "--api-key")
+
+    api1.close()
+    await api2._resolve_server_off_loop()
+    await api1._resolve_server_off_loop()
+
+    assert len(vllm_launcher.launches) == 2
+    second_key = vllm_launcher.flag(1, "--api-key")
+    assert second_key != first_key
+    assert api1.client.api_key == second_key
+    assert api2.client.api_key == second_key
+
+
+@pytest.mark.parametrize(
+    "server_args,env_args",
+    [
+        pytest.param({"host": "0.0.0.0"}, None, id="model-arg"),
+        pytest.param({}, '{"host": "0.0.0.0"}', id="env-default-args"),
+    ],
+)
+def test_started_server_honors_explicit_host(
+    vllm_launcher: _LaunchRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    server_args: dict[str, Any],
+    env_args: str | None,
+) -> None:
+    if env_args is not None:
+        monkeypatch.setenv("VLLM_DEFAULT_SERVER_ARGS", env_args)
+    VLLMAPI("org/model", lazy_init=False, **server_args)
+
+    assert vllm_launcher.flag(0, "--host") == "0.0.0.0"
+    assert vllm_launcher.launches[0]["host"] == "0.0.0.0"
+
+
+@pytest.mark.parametrize("source", ["model-arg", "env"])
+def test_started_server_uses_configured_key(
+    vllm_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    if source == "env":
+        monkeypatch.setenv("VLLM_API_KEY", "configured-key")
+        api = VLLMAPI("org/model", lazy_init=False)
+    else:
+        api = VLLMAPI("org/model", api_key="configured-key", lazy_init=False)
+
+    assert vllm_launcher.flag(0, "--api-key") == "configured-key"
+    assert api.client.api_key == "configured-key"
+
+
+@pytest.mark.parametrize(
+    "model_args,env",
+    [
+        pytest.param({"base_url": "http://gpu1:8000/v1"}, {}, id="base-url"),
+        pytest.param({"port": 8000}, {}, id="port"),
+        pytest.param({}, {"VLLM_BASE_URL": "http://gpu1:8000/v1"}, id="env"),
+    ],
+)
+async def test_existing_server_key_is_unchanged(
+    vllm_launcher: _LaunchRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    model_args: dict[str, Any],
+    env: dict[str, str],
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    api1 = VLLMAPI("org/model", **model_args)
+    api2 = VLLMAPI("org/model", **model_args)
+    await api1._resolve_server_off_loop()
+    await api2._resolve_server_off_loop()
+
+    assert vllm_launcher.launches == []
+    assert api1.client.api_key == EXISTING_SERVER_DEFAULT_API_KEY == "inspectai"
+    assert api2.client.api_key == EXISTING_SERVER_DEFAULT_API_KEY
+
+    configured = VLLMAPI("org/other", api_key="their-key", **model_args)
+    await configured._resolve_server_off_loop()
+    assert configured.client.api_key == "their-key"
