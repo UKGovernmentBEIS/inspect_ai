@@ -161,12 +161,15 @@ project's dependencies. A tarball publish runs no npm lifecycle scripts.
 The npm publish job reads the tarball with npm's own tar parser, so its check
 sees what npm publishes. It refuses any member that is not a regular file at a
 plain path under `package/` (no absolute path, `.` or `..` component, or empty
-component), a duplicate member, a second `package.json` and a `.gitignore`
-(which npm renames), and a manifest with a `publishConfig` or a top-level
-`tag`. It passes `--tag` (`latest`, or `beta` for a prerelease) and
-`--registry` itself, so neither comes from the manifest. Because `--tag latest`
-turns off npm's own refusal, the job refuses a release below the highest
-release on npm, which would move `latest` back.
+component), a member npm's parser skips, a duplicate member, two members whose
+paths differ only in case, any `package.json` other than
+`package/package.json`, and a `.gitignore` (which npm renames). It also
+refuses a manifest with a `publishConfig` or a top-level `tag`, which keeps
+the registry and the dist-tag out of the package's hands. The publish step
+passes `--registry` itself, and `--tag beta` for a prerelease. A normal
+release takes npm's default `latest` tag, so npm still refuses to give
+`latest` to a prerelease version or to a version below a release already on
+npm.
 
 Trusted publishers: PyPI matches the workflow file that runs the publishing
 job, so `release.yml` and `publish.yml` each need a PyPI publisher. npm matches
@@ -428,8 +431,7 @@ Re-running the Release workflow is safe at any point.
   (`compare_archives`, which ignores only the sdist's recorded checkout
   branch and the wheel's build tool: the `Generator` line in WHEEL and
   WHEEL's hash and size in RECORD). A same-named file with different contents fails the job, since
-  PyPI never replaces a file. npm skips a version it already has, and
-  refuses a missing release below its highest one.
+  PyPI never replaces a file. npm skips a version it already has.
 - **A queued Release run can be replaced by a newer push**, so the run that
   creates a release may be on a later commit than the release PR merge. If
   that run fails after creating the release, *Re-run all jobs* cannot find

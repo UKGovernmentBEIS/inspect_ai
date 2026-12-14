@@ -241,8 +241,9 @@ def run_package_check(
     return run_publish_step(tmp_path, "package", {"TAG": tag, "PRERELEASE": prerelease})
 
 
-_no_jq = sys.platform == "win32" or shutil.which("jq") is None
-_no_package_check = _no_jq or any(shutil.which(t) is None for t in ("node", "npm"))
+_no_package_check = sys.platform == "win32" or any(
+    shutil.which(t) is None for t in ("jq", "node", "npm")
+)
 _needs = "needs a POSIX shell, jq, node and npm"
 
 
@@ -301,6 +302,12 @@ def _symlink(name: str) -> tarfile.TarInfo:
     return info
 
 
+def _sparse(name: str) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.GNUTYPE_SPARSE
+    return info
+
+
 @pytest.mark.skipif(_no_package_check, reason=_needs)
 @pytest.mark.parametrize(
     "members,error",
@@ -332,11 +339,22 @@ def _symlink(name: str) -> tarfile.TarInfo:
         ),
         (
             ("package/lib/package.json",),
-            'Package member "package/lib/package.json" is a second package.json',
+            'Package member "package/lib/package.json" is a package.json other '
+            "than package/package.json",
+        ),
+        (
+            ("package/Package.json",),
+            'Package member "package/Package.json" is a package.json other '
+            "than package/package.json",
         ),
         (
             ("package/package.json",),
             'Package member "package/package.json" appears more than once',
+        ),
+        (
+            ("package/index.js", "package/INDEX.js"),
+            'Package members "package/index.js" and "package/INDEX.js" differ only '
+            "in case",
         ),
         (
             (_symlink("package/link.js"),),
@@ -345,6 +363,10 @@ def _symlink(name: str) -> tarfile.TarInfo:
         (
             ("package/.gitignore",),
             'Package member "package/.gitignore" is a .gitignore, which npm renames',
+        ),
+        (
+            (_sparse("package/index.js"),),
+            'Package member "package/index.js" is a SparseFile entry, which npm skips',
         ),
     ],
 )
@@ -358,9 +380,9 @@ def test_package_check_refuses_members_npm_would_not_pack(
 
 
 @pytest.mark.skipif(_no_package_check, reason=_needs)
-def test_package_check_reads_past_a_lone_zero_block(tmp_path: pathlib.Path) -> None:
-    # GNU tar and Python's tarfile stop at one zero block; npm's tar parser
-    # needs two, so it reads the member after it.
+def test_package_check_refuses_a_manifest_after_a_zero_block(
+    tmp_path: pathlib.Path,
+) -> None:
     manifest = {"name": "@meridianlabs/log-viewer", "version": "0.3.285"}
     archive = (
         tar_member("package/package.json", json.dumps(manifest).encode())
@@ -424,77 +446,11 @@ def test_package_check_refuses_manifest_publish_settings(
     assert check.outputs == {}
 
 
-def test_publish_sets_the_dist_tag_and_registry() -> None:
+def test_publish_sets_the_registry_and_only_the_beta_tag() -> None:
     publish = next(s for s in job_steps("publish") if s.get("name") == "Publish to NPM")
-    command = shlex.split(publish["run"])
-    assert command[command.index("--tag") + 1] == "$DIST_TAG"
-    assert command[command.index("--registry") + 1] == "https://registry.npmjs.org/"
-    # latest for a normal release (inputs.prerelease unset or false), beta
-    # for a prerelease.
-    assert (
-        publish["env"]["DIST_TAG"] == "${{ inputs.prerelease && 'beta' || 'latest' }}"
-    )
-
-
-def run_version_check(
-    tmp_path: pathlib.Path, version: str, published: str, versions: str
-) -> StepRun:
-    """Run "Check npm for this version" against a stub npm.
-
-    The stub prints ``published`` for ``npm view NAME@VERSION version`` and
-    ``versions`` for ``npm view NAME versions --json``.
-    """
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    npm = bin_dir / "npm"
-    npm.write_text(
-        '#!/bin/sh\nif [ "$3" = versions ]; then printf %s "$STUB_VERSIONS"; '
-        'else printf %s "$STUB_PUBLISHED"; fi\n'
-    )
-    npm.chmod(0o755)
-    return run_publish_step(
-        tmp_path,
-        "npm-version",
-        {
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "NAME": "@meridianlabs/log-viewer",
-            "VERSION": version,
-            "STUB_PUBLISHED": published,
-            "STUB_VERSIONS": versions,
-        },
-    )
-
-
-@pytest.mark.skipif(_no_jq, reason="needs a POSIX shell and jq")
-@pytest.mark.parametrize(
-    "version,published,versions,outputs",
-    [
-        # a retried release
-        ("0.3.297", "0.3.297", '["0.3.296", "0.3.297"]', {"published": "true"}),
-        ("0.3.298", "", '["0.3.297", "0.3.299-beta.1"]', {}),
-        ("0.3.10", "", '["0.3.8", "0.3.9"]', {}),
-        # npm prints a string for a single version
-        ("0.3.298", "", '"0.3.297"', {}),
-    ],
-)
-def test_version_check_allows_a_new_highest_release(
-    tmp_path: pathlib.Path,
-    version: str,
-    published: str,
-    versions: str,
-    outputs: dict[str, str],
-) -> None:
-    check = run_version_check(tmp_path, version, published, versions)
-    assert check.returncode == 0, check.stdout
-    assert check.outputs == outputs
-
-
-@pytest.mark.skipif(_no_jq, reason="needs a POSIX shell and jq")
-def test_version_check_refuses_to_move_latest_back(tmp_path: pathlib.Path) -> None:
-    check = run_version_check(tmp_path, "0.3.296", "", '["0.3.295", "0.3.297"]')
-    assert check.returncode != 0
-    assert (
-        "::error::npm has @meridianlabs/log-viewer@0.3.297, which is higher than "
-        "0.3.296; publishing 0.3.296 would move the latest tag back" in check.stdout
-    )
-    assert check.outputs == {}
+    command = publish["run"]
+    assert "--registry https://registry.npmjs.org/" in command
+    # A normal release takes npm's default tag, so npm's own checks on
+    # latest apply; a prerelease publishes under beta.
+    assert command.count("--tag") == 1
+    assert "${{ inputs.prerelease && '--tag beta' || '' }}" in command
