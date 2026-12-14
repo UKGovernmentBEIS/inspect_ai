@@ -1264,12 +1264,15 @@ async def dispatch_tasks(
                                 )
 
                         # a final log, outside the attempt's cancel scope; ahead
-                        # of release() so the run can't end while it converts
+                        # of release() so the run can't end while it converts.
+                        # The record holds the log first, so a run cancellation
+                        # during conversion still ends the record with it.
                         if (
                             retry_options is None
                             and result is not None
                             and log_convert is not None
                         ):
+                            record.log = result
                             await convert_task_log(result, log_convert)
 
                         # finalize atomically (no awaits below) so the dispatcher sees

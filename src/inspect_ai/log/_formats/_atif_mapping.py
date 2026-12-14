@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import version as package_version
 from logging import getLogger
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import PKG_NAME
@@ -172,13 +172,23 @@ def _agent_name(header: EvalLog) -> str:
     return eval_plan_agent_name(header.plan) or PKG_NAME
 
 
+class _CallIds(NamedTuple):
+    """The ids of a tool call."""
+
+    model: str
+    """The id the model gave."""
+
+    agent: str
+    """The id the agent received."""
+
+
 @dataclass
 class _Draft:
     """A step under construction."""
 
     fields: dict[str, Any]
-    calls: list[tuple[str, str]] = field(default_factory=list)
-    """(model's id, id the agent received) of each tool call."""
+    calls: list[_CallIds] = field(default_factory=list)
+    """The ids of each tool call."""
     results: list[atif.ObservationResult] = field(default_factory=list)
 
 
@@ -308,7 +318,7 @@ class _SpanBuilder:
         message = event.output.message
         agent_ids = event.agent_tool_call_ids or []
         calls = [
-            (call.id, agent_ids[i] if i < len(agent_ids) else call.id)
+            _CallIds(call.id, agent_ids[i] if i < len(agent_ids) else call.id)
             for i, call in enumerate(message.tool_calls or [])
         ]
         for tool in event.tools:
@@ -323,13 +333,13 @@ class _SpanBuilder:
                 "reasoning_effort": event.config.reasoning_effort,
                 "tool_calls": [
                     atif.ToolCall(
-                        tool_call_id=agent_id,
+                        tool_call_id=ids.agent,
                         function_name=call.function,
                         arguments=call.arguments
                         if isinstance(call.arguments, dict)
                         else {"input": call.arguments},
                     )
-                    for call, (_, agent_id) in zip(message.tool_calls or [], calls)
+                    for call, ids in zip(message.tool_calls or [], calls)
                 ]
                 or None,
                 "metrics": _metrics(event),
@@ -337,7 +347,7 @@ class _SpanBuilder:
             calls=calls,
         )
         drafts.append(draft)
-        pending.update({agent_id: draft for _, agent_id in calls})
+        pending.update({ids.agent: draft for ids in calls})
 
     def _join(
         self,
@@ -359,7 +369,7 @@ class _SpanBuilder:
         )
         if draft is None:
             return
-        matches = [agent for model, agent in draft.calls if call_id in (model, agent)]
+        matches = [ids.agent for ids in draft.calls if call_id in ids]
         if len(matches) != 1:
             return
         pending.pop(matches[0], None)
@@ -506,7 +516,7 @@ def _message_steps(
     drafts: list[_Draft] = []
     for message in messages:
         if isinstance(message, ChatMessageAssistant):
-            calls = [(call.id, call.id) for call in message.tool_calls or []]
+            calls = [_CallIds(call.id, call.id) for call in message.tool_calls or []]
             drafts.append(
                 _Draft(
                     {
@@ -532,7 +542,7 @@ def _message_steps(
                 (
                     d
                     for d in reversed(drafts)
-                    if any(message.tool_call_id == c[1] for c in d.calls)
+                    if any(message.tool_call_id == ids.agent for ids in d.calls)
                 ),
                 None,
             )

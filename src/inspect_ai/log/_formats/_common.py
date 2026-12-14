@@ -106,7 +106,7 @@ async def check_writable(
     for path in paths:
         if await fs.exists(path):
             raise FileExistsError(
-                f"Output file {path} already exists (use --overwrite to overwrite existing files)"
+                f"Output file {path} already exists (convert with overwrite to replace it)"
             )
 
 
