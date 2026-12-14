@@ -20,9 +20,9 @@ from inspect_ai.log._file import (
     without_excluded_dirs,
     write_eval_log,
 )
-from inspect_ai.log._formats._common import resolve_output_dir
-from inspect_ai.log._formats.atif import check_atif_status, write_atif_log
-from inspect_ai.log._formats.eee import EEEOptions, check_eee_status, write_eee_async
+from inspect_ai.log._formats._common import UnsupportedLogStatus, resolve_output_dir
+from inspect_ai.log._formats.atif import write_atif_log
+from inspect_ai.log._formats.eee import EEEOptions, write_eee_async
 from inspect_ai.log._recorders import create_recorder_for_location
 from inspect_ai.log._recorders.create import recorder_type_for_location
 from inspect_ai.log._resolve import resolve_sample_events_data
@@ -182,26 +182,21 @@ def _convert_to_format(
         is_dir = True
 
     async def convert(log: str, atif_dir: str) -> None:
-        if is_dir:
-            if merged_log_for_shard(log) is not None:
-                logger.warning(
-                    f"Skipping shard log {log}: a shard log covers only its own "
-                    "samples. Convert the merged log."
-                )
-                return
-            header = await read_eval_log_async(log, header_only=True)
-            try:
-                if isinstance(to, EEEOptions):
-                    check_eee_status(header, log)
-                else:
-                    check_atif_status(header, log)
-            except ValueError as ex:
-                logger.warning(f"Skipping log: {ex}")
-                return
-        if isinstance(to, EEEOptions):
-            await write_eee_async(log, output_dir, to, overwrite)
-        else:
-            await write_atif_log(log, atif_dir, overwrite)
+        if is_dir and merged_log_for_shard(log) is not None:
+            logger.warning(
+                f"Skipping shard log {log}: a shard log covers only its own "
+                "samples. Convert the merged log."
+            )
+            return
+        try:
+            if isinstance(to, EEEOptions):
+                await write_eee_async(log, output_dir, to, overwrite)
+            else:
+                await write_atif_log(log, atif_dir, overwrite)
+        except UnsupportedLogStatus as ex:
+            if not is_dir:
+                raise
+            logger.warning(f"Skipping log: {ex}")
 
     display().print("Converting log files...")
     with display().progress(total=len(logs)) as p:

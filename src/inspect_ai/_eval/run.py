@@ -1263,24 +1263,24 @@ async def dispatch_tasks(
                                     keep_destination=True, keep_buffer=True
                                 )
 
+                        # held before conversion, so a run cancellation during
+                        # conversion still ends the record with this log
+                        if result is not None:
+                            record.log = result
+
                         # a final log, outside the attempt's cancel scope; ahead
-                        # of release() so the run can't end while it converts.
-                        # The record holds the log first, so a run cancellation
-                        # during conversion still ends the record with it.
+                        # of release() so the run can't end while it converts
                         if (
                             retry_options is None
                             and result is not None
                             and log_convert is not None
                         ):
-                            record.log = result
                             await convert_task_log(result, log_convert)
 
                         # finalize atomically (no awaits below) so the dispatcher sees
                         # a consistent (in_flight, pending) snapshot
                         release()
                         attempt.end()
-                        if result is not None:
-                            record.log = result
                         if retry_options is not None:
                             record.options = retry_options
                             record.retries_remaining -= 1

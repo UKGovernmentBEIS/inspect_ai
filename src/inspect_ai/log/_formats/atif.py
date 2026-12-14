@@ -5,7 +5,7 @@ import posixpath
 from inspect_ai._util._async import run_coroutine
 from inspect_ai.log._log import EvalLog
 
-from ._common import resolve_output_dir
+from ._common import UnsupportedLogStatus, resolve_output_dir
 
 _ATIF_STATUSES = ("success", "error", "cancelled")
 
@@ -54,7 +54,7 @@ async def write_atif_log(log: str, log_dir: str, overwrite: bool) -> list[str]:
 def check_atif_status(header: EvalLog, log: str) -> None:
     """Raise unless the log has `success`, `error` or `cancelled` status."""
     if header.status not in _ATIF_STATUSES:
-        raise ValueError(
+        raise UnsupportedLogStatus(
             f"Log {log} has status '{header.status}': ATIF converts only "
             "'success', 'error' and 'cancelled' logs."
         )

@@ -7,6 +7,8 @@ from pydantic import BaseModel, Field
 from inspect_ai._util._async import run_coroutine
 from inspect_ai.log._log import EvalLog
 
+from ._common import UnsupportedLogStatus
+
 EEEEvaluatorRelationship = Literal[
     "first_party", "third_party", "collaborative", "other"
 ]
@@ -87,7 +89,7 @@ def check_eee_status(header: EvalLog, log: str) -> None:
         state = "invalidated" if header.invalidated else f"status '{header.status}'"
         if header.status == "success" and header.results is None:
             state = "no results"
-        raise ValueError(
+        raise UnsupportedLogStatus(
             f"Log {log} has {state}: EEE converts only a 'success' log that has "
             "results and is not invalidated."
         )

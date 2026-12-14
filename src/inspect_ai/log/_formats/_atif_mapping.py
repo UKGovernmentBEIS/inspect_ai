@@ -125,7 +125,8 @@ def sample_trajectory(
     notes: str | None = None
     if sample.events:
         built = _SpanBuilder(timeline_build(sample.events).root, version, images)
-        steps, subagents, tools = built.steps(), built.subagents, built.tools
+        steps = built.steps()
+        subagents, tools = built.subagents, built.tools
     else:
         steps, subagents, tools = _message_steps(sample.messages, images), [], {}
         notes = (
@@ -140,7 +141,7 @@ def sample_trajectory(
         trajectory_id=sample.uuid,
         agent=atif.Agent(
             name=_agent_name(header),
-            version=version or "unknown",
+            version=version,
             model_name=header.eval.model,
             tool_definitions=_tool_definitions(tools),
         ),
@@ -199,7 +200,7 @@ class _SpanBuilder:
     """The steps and subagents of one agent span of a timeline."""
 
     def __init__(
-        self, span: TimelineSpan, version: str | None, images: dict[str, bytes]
+        self, span: TimelineSpan, version: str, images: dict[str, bytes]
     ) -> None:
         self.version = version
         self.images = images
@@ -225,7 +226,7 @@ class _SpanBuilder:
             trajectory_id=span.id,
             agent=atif.Agent(
                 name=span.name,
-                version=self.version or "unknown",
+                version=self.version,
                 tool_definitions=_tool_definitions(built.tools),
             ),
             steps=steps,
@@ -236,11 +237,6 @@ class _SpanBuilder:
         drafts: list[_Draft] = []
         seen: set[str] = set()
         pending: dict[str, _Draft] = {}
-        turns = [
-            index
-            for index, (item, _) in enumerate(self.items)
-            if isinstance(item, TimelineEvent) and _is_turn(item.event)
-        ]
         for index, (item, _) in enumerate(self.items):
             if isinstance(item, TimelineSpan):
                 ref = (
@@ -283,13 +279,11 @@ class _SpanBuilder:
             elif isinstance(event, CompactionEvent) and not compaction_failed(event):
                 later = next(
                     (
-                        later_item.event
-                        for later_index in turns
-                        if later_index > index
-                        and isinstance(
-                            later_item := self.items[later_index][0], TimelineEvent
-                        )
-                        and isinstance(later_item.event, ModelEvent)
+                        later.event
+                        for later, _ in self.items[index + 1 :]
+                        if isinstance(later, TimelineEvent)
+                        and isinstance(later.event, ModelEvent)
+                        and _is_turn(later.event)
                     ),
                     None,
                 )

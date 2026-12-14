@@ -21,6 +21,10 @@ from inspect_ai.log._recorders.create import recorder_type_for_location
 _SHARDS_SUFFIX = ".shards"
 
 
+class UnsupportedLogStatus(ValueError):
+    """A log's status is one the target cannot convert; raised before any write."""
+
+
 def resolve_output_dir(output_dir: str) -> str:
     """Resolve `output_dir` and refuse one inside a `<name>.shards/` directory.
 
