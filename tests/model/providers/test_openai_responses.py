@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import pytest
-from test_helpers.utils import skip_if_no_openai
+from test_helpers.utils import no_flaky_retry, skip_if_no_openai
 
 from inspect_ai import Task, eval
 from inspect_ai._util.constants import NO_CONTENT
@@ -68,19 +68,42 @@ def test_openai_responses_assistant_messages():
     assert log.status == "success"
 
 
+@no_flaky_retry
 @skip_if_no_openai
 def test_openai_responses_pro_mode():
-    # Pro mode polls a background response until OpenAI finishes it. Bound the
-    # one attempt well under the 900 s pytest timeout, so a response that never
-    # finishes fails the test and is cancelled instead of killing the worker.
+    # Pro mode polls a background response until OpenAI finishes it. Run one
+    # eval with one attempt that ends before the 600 s hang dump and the 900 s
+    # pytest timeout, so a response that never finishes fails the test and is
+    # cancelled instead of killing the worker.
     log = eval(
         Task(dataset=[Sample(input="Please tell me your favorite color")]),
         model="openai/gpt-6.1-sol",
         reasoning_mode="pro",
-        attempt_timeout=600,
+        attempt_timeout=540,
         max_retries=0,
     )[0]
-    assert log.status == "success", log.error
+    # the traceback names the attempt timeout, which the message does not
+    assert log.status == "success", log.error.traceback if log.error else None
+
+
+def test_openai_responses_pro_mode_is_bounded(monkeypatch: pytest.MonkeyPatch):
+    """The live pro-mode test runs one eval with one bounded attempt.
+
+    A pytest retry after a timed-out attempt would run past the pytest timeout.
+    """
+    import sys
+
+    seen: dict[str, Any] = {}
+
+    def fake_eval(*args: Any, **kwargs: Any) -> list[Any]:
+        seen.update(kwargs)
+        return [SimpleNamespace(status="success", error=None)]
+
+    monkeypatch.setattr(sys.modules[__name__], "eval", fake_eval)
+    test_openai_responses_pro_mode()
+    assert seen["attempt_timeout"] == 540
+    assert seen["max_retries"] == 0
+    assert test_openai_responses_pro_mode.__dict__["_needs_flaky_retry"] is False
 
 
 @skip_if_no_openai
@@ -968,6 +991,7 @@ async def test_background_response_attempt_timeout_cancels_job(
     """
     from unittest.mock import AsyncMock
 
+    import anyio
     import tenacity
 
     from inspect_ai.model._model import AttemptTimeoutError
@@ -975,6 +999,25 @@ async def test_background_response_attempt_timeout_cancels_job(
 
     queued = _completed_mock_response().model_copy(update={"status": "queued"})
     in_progress = queued.model_copy(update={"status": "in_progress"})
+    polled: list[str] = []
+    cancelled: list[str] = []
+
+    async def retrieve(response_id: str) -> Any:
+        polled.append(response_id)
+        if len(polled) > 1:
+            # still pending when the attempt times out
+            await anyio.Event().wait()
+        return in_progress
+
+    async def cancel(response_id: str) -> None:
+        # completes only if the cancel request is shielded from the timeout
+        await anyio.lowlevel.checkpoint()
+        cancelled.append(response_id)
+
+    real_sleep = anyio.sleep
+
+    async def short_sleep(delay: float) -> None:
+        await real_sleep(min(delay, 0.01))
 
     model = get_model(
         "openai/gpt-6.1-sol", api_key="test", memoize=False, responses_api=True
@@ -982,11 +1025,12 @@ async def test_background_response_attempt_timeout_cancels_job(
     assert isinstance(model.api, OpenAIAPI)
     responses = model.api.client.responses
     create = AsyncMock(return_value=queued)
-    retrieve = AsyncMock(return_value=in_progress)
-    cancel = AsyncMock()
     monkeypatch.setattr(responses, "create", create)
     monkeypatch.setattr(responses, "retrieve", retrieve)
     monkeypatch.setattr(responses, "cancel", cancel)
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.openai_responses.anyio.sleep", short_sleep
+    )
     try:
         with pytest.raises(tenacity.RetryError) as exc_info:
             await model.generate(
@@ -1000,7 +1044,8 @@ async def test_background_response_attempt_timeout_cancels_job(
 
     assert isinstance(exc_info.value.last_attempt.exception(), AttemptTimeoutError)
     assert create.call_args.kwargs["background"] is True
-    cancel.assert_awaited_once_with(queued.id)
+    assert polled == [queued.id, queued.id]
+    assert cancelled == [queued.id]
 
 
 def test_fix_function_tool_parameters_string_to_dict():
