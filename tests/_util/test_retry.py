@@ -198,6 +198,31 @@ async def test_model_retry_override_counts_transient_retries(
     assert generate.await_count == len(errors) + int(succeeds)
 
 
+async def test_transient_retry_limit_refuses_a_failing_classifier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = get_model("mockllm/model", memoize=False)
+    generate = AsyncMock(
+        side_effect=[
+            ConnectionError("dropped"),
+            ModelOutput.from_content("mockllm/model", "ok"),
+        ]
+    )
+    monkeypatch.setattr(model.api, "generate", generate)
+
+    def classify(ex: BaseException) -> RetryDecision:
+        raise ValueError("classifier failed")
+
+    monkeypatch.setattr(model.api, "should_retry", classify)
+    # the custom policy retries, but the cap can't tell what kind of retry
+    monkeypatch.setattr(model, "should_retry", lambda ex: True)
+    config = GenerateConfig(max_transient_retries=1)
+    with pytest.raises(RuntimeError, match="max_transient_retries needs") as exc:
+        await model.generate("hello", config=config)
+    assert isinstance(exc.value.__cause__, ValueError)
+    assert generate.await_count == 1
+
+
 async def test_transient_retry_limit_refuses_try_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1078,7 +1078,14 @@ class _RetryCredentialRefresh:
     def is_rate_limit(self, ex: BaseException) -> bool:
         # The public should_retry() returns only a bool, so ask the model's own
         # classifier which kind of retry it was.
-        return self._model._retry_decision(ex).kind == "rate_limit"
+        try:
+            decision = self._model._retry_decision(ex)
+        except Exception as classify_error:
+            raise RuntimeError(
+                "max_transient_retries needs the model API's should_retry() to "
+                "classify each retried error, but it raised an error."
+            ) from classify_error
+        return decision.kind == "rate_limit"
 
     async def refresh(self) -> None:
         error, self._retry_error = self._retry_error, None

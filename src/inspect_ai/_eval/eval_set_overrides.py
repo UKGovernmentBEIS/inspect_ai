@@ -76,7 +76,10 @@ ignoring it — which is the whole of what a version gate would buy for a
 container whose fields are all optional. The selection document *does* carry a
 version, and `overrides` is gated within it as a container
 (`EVAL_SET_SELECTION_VERSION`); adding a field here bumps that version so a
-selection carrying it is refused wholesale by an older reader.
+selection carrying it is refused wholesale by an older reader. A new
+`GenerateConfig` field inside `generate_config` doesn't bump it: an older
+reader refuses that key by name when a document sets it, so a document that
+sets `max_transient_retries` needs a reader that knows it.
 
 This module is deliberately not part of the public API: the models here are a
 wire format written by external runners (currently inspect_steward, which
