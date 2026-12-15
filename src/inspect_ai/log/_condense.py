@@ -835,6 +835,10 @@ def existing_attachments_content_fn(
     return fn
 
 
+class AttachmentKeyConflictError(ValueError):
+    """An attachment key is already stored with different content."""
+
+
 def attachment_fn(
     attachments: MutableMapping[str, str],
     existing_keys: Mapping[str, str] | None = None,
@@ -846,10 +850,20 @@ def attachment_fn(
         existing_keys: Keys of existing attachments by their content. Content
             already stored keeps its key, which in older logs is not a
             `content_key`.
+
+    Raises:
+        AttachmentKeyConflictError: The key is already stored in
+            `attachments` with different content (possible when the map
+            holds keys made by an earlier Inspect version).
     """
 
     def create_attachment(text: str) -> str:
         hash = (existing_keys or {}).get(text) or content_key(text)
+        stored = attachments.get(hash)
+        if stored is not None and stored != text:
+            raise AttachmentKeyConflictError(
+                f"Attachment key {hash} is already stored with different content."
+            )
         attachments[hash] = text
         return f"{ATTACHMENT_PROTOCOL}{hash}"
 

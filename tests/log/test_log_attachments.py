@@ -41,6 +41,7 @@ from inspect_ai.log import EvalRetryError, EvalSample
 from inspect_ai.log import _condense as condense_module
 from inspect_ai.log._condense import (
     ATTACHMENT_PROTOCOL,
+    AttachmentKeyConflictError,
     attachment_refs_from_object,
     attachment_refs_from_value,
     condense_event,
@@ -2564,3 +2565,20 @@ def test_log_with_mm3_keys_reads_and_condenses_unchanged() -> None:
         assert rewritten.model_dump(exclude={"attachments"}) == resolved.model_dump(
             exclude={"attachments"}
         )
+
+
+def test_condense_refuses_key_stored_with_other_content() -> None:
+    """Condensing does not replace an existing attachment that shares a new key."""
+    text = "new long text " * 10
+    key = content_key(text)
+    sample = EvalSample(
+        id="sample",
+        epoch=1,
+        input="input",
+        target="target",
+        events=[InfoEvent(data=text)],
+        attachments={key: "existing body"},
+    )
+
+    with pytest.raises(AttachmentKeyConflictError):
+        condense_sample(sample)
