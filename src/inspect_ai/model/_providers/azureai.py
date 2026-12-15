@@ -404,7 +404,7 @@ class AzureAIAPI(ModelAPI):
             await client.close()
 
     def completion_params(self, config: GenerateConfig) -> dict[str, Any]:
-        params: dict[str, str | int | float | list[str]] = {}
+        params: dict[str, Any] = {}
         if config.frequency_penalty is not None:
             params["frequency_penalty"] = config.frequency_penalty
         if config.presence_penalty is not None:
@@ -415,7 +415,11 @@ class AzureAIAPI(ModelAPI):
             params["top_p"] = config.top_p
         if config.max_tokens is not None:
             if needs_max_completion_tokens(self.model_family()):
-                params["max_completion_tokens"] = config.max_tokens
+                # complete() has no max_completion_tokens argument, so it goes in
+                # the body via model_extras (which replaces the client's)
+                params["model_extras"] = self.model_args | {
+                    "max_completion_tokens": config.max_tokens
+                }
             else:
                 params["max_tokens"] = config.max_tokens
         if config.stop_seqs is not None:
