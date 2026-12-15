@@ -669,7 +669,7 @@ async def test_resume_lookup_refuses_link(tmp_path: Path, linked: str) -> None:
             rel = "restic" if linked == "restic" else "ckpt-00001.json"
             _symlink(eval_dir / "s__0" / rel, outside / "s__0" / rel)
 
-    with pytest.raises(UnsafePathError, match="link"):
+    with pytest.raises(UnsafePathError, match="it is a link"):
         await resolve_resume_checkpoint(str(eval_dir), "s", 0)
     assert _tree(outside) == before
 
@@ -683,7 +683,7 @@ async def test_write_checkpoint_file_refuses_linked_sample_dir(
     eval_dir.mkdir()
     _symlink(eval_dir / "s__0", outside)
 
-    with pytest.raises(UnsafePathError, match="link"):
+    with pytest.raises(UnsafePathError, match="it is a link"):
         await write_checkpoint_file(
             sample_checkpoints_dir=sample_checkpoints_dir(str(eval_dir), "s", 0),
             checkpoint=_checkpoint(

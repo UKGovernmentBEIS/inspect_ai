@@ -218,7 +218,7 @@ async def test_copy_resume_payloads_refuses_links_in_source(
             at.unlink()
         _symlink(at, outside.joinpath(*Path(link).parts[1:]))
 
-    with pytest.raises(UnsafePathError, match="link"):
+    with pytest.raises(UnsafePathError, match="it is a link"):
         await copy_resume_payloads(
             source_eval_dir=str(source_eval),
             destination_eval_dir=str(tmp_path / "new.checkpoints"),

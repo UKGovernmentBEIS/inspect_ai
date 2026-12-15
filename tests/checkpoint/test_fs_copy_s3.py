@@ -573,7 +573,7 @@ async def test_copy_resume_payloads_local_to_s3(tmp_path: Path, mock_s3: None) -
             (source_eval / "s__0" / "restic" / "host" / "linked").symlink_to(outside)
         except OSError as ex:
             pytest.skip(f"cannot create symbolic links here: {ex}")
-        with pytest.raises(UnsafePathError, match="link"):
+        with pytest.raises(UnsafePathError, match="it is a link"):
             await copy_resume_payloads(
                 source_eval_dir=str(source_eval),
                 destination_eval_dir=f"{S3_BUCKET}/again-{uuid4().hex}.checkpoints",

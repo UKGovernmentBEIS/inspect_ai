@@ -252,11 +252,11 @@ async def test_staging_refuses_link_at_eval_staging_dir(
     """Nothing is cleared or created through a link at the eval staging dir."""
     sample_dir = Path(sample_staging_dir("/logs/foo.eval", "s1", 0))
     sample_dir.parent.parent.mkdir(parents=True, exist_ok=True)
-    (outside / "s1__0").mkdir()
+    (outside / "s1__0").mkdir(mode=0o700)
     (outside / "s1__0" / "kept").write_text("kept")
     _symlink(sample_dir.parent, outside)
 
-    with pytest.raises(UnsafePathError, match="link"):
+    with pytest.raises(UnsafePathError, match="is a link"):
         if operation == "clear":
             await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
         else:
