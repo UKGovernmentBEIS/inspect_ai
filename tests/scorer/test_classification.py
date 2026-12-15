@@ -141,8 +141,8 @@ def test_max_score_empty_target_no_index_error():
 
 def test_max_score_blank_after_normalization_target():
     # Targets made only of articles or punctuation normalize to the empty
-    # string and are skipped like empty targets: an answer that also
-    # normalizes to nothing must not score as a perfect match.
+    # string: an answer with no content at all must not score as a perfect
+    # match against them.
     for target in ["a", "an", "the", "-"]:
         assert max_exact_score("", [target]) == 0.0
         assert max_f1_score("", [target]) == 0.0
@@ -156,6 +156,46 @@ def test_max_score_blank_after_normalization_target():
     assert max_exact_score("", ["a", "blue"]) == 0.0
     assert max_f1_score("", ["a", "blue"]) == 0.0
     assert max_f1_score("blue", ["a", "blue"]) == 1.0
+
+
+def test_max_score_article_only_answer_matches_same_target():
+    # A target that is only an article still names an answer (the letter "A"
+    # of a multiple-choice key, a grade, a blood type). An answer that is
+    # only articles too is compared with it with the articles kept.
+    assert max_exact_score("A", ["A"]) == 1.0
+    assert max_f1_score("A", ["A"]) == 1.0
+    assert max_exact_score("a.", ["A"]) == 1.0
+    assert max_exact_score("A", ["(A)"]) == 1.0
+    assert max_f1_score("(A)", ["A"]) == 1.0
+    assert max_exact_score("The", ["the"]) == 1.0
+    assert max_f1_score("An", ["an"]) == 1.0
+    assert max_exact_score("A", ["B", "A"]) == 1.0
+    assert max_f1_score("A", ["B", "A"]) == 1.0
+    # An article configured as a stop word is still dropped from both sides.
+    assert max_f1_score("the A", ["A"], stop_words=["the"]) == 1.0
+
+
+def test_max_score_article_only_target_needs_that_answer():
+    # No answer, or another answer, still scores 0 against such a target.
+    for answer in ["", "   ", "-", "B", "the", "an", "A cat"]:
+        assert max_exact_score(answer, ["A"]) == 0.0
+    for answer in ["", "\n\t ", "-", "B", "the", "an"]:
+        assert max_f1_score(answer, ["A"]) == 0.0
+    # Exact match still compares order and count.
+    assert max_exact_score("a the", ["The A"]) == 0.0
+    assert max_exact_score("A A", ["A"]) == 0.0
+    # An answer with other words gets no credit for containing the article.
+    assert max_f1_score("A cat", ["A"]) == 0.0
+    assert max_f1_score("It is a dog", ["A"]) == 0.0
+    assert max_f1_score("a red car", ["a", "blue"]) == 0.0
+    # A target emptied by configured stop words is still skipped.
+    assert max_f1_score("A", ["A"], stop_words=["a"]) == 0.0
+    assert max_f1_score("apple", ["apple"], stop_words=["an apple"]) == 0.0
+    assert max_f1_score("the", ["The Paris"], stop_words=["paris"]) == 0.0
+    assert max_f1_score("a", ["A cat"], stop_words=["cat"]) == 0.0
+    # Known limit: an extra article counts here, unlike "The B" against "B".
+    assert max_exact_score("The A", ["A"]) == 0.0
+    assert max_f1_score("The A", ["A"]) == 0.67
 
 
 def test_max_f1_score_stop_words_only_target():
@@ -184,6 +224,24 @@ async def test_f1_blank_normalized_target_scores_zero():
     result = await scorer(state, Target(["the"]))
 
     assert result.text == "0.0"
+
+
+@pytest.mark.anyio
+async def test_exact_letter_a_target_scores_correct():
+    scorer = exact()
+    state = simple_task_state(model_output="A")
+    result = await scorer(state, Target(["A"]))
+
+    assert result.text == CORRECT
+
+
+@pytest.mark.anyio
+async def test_f1_letter_a_target_scores_one():
+    scorer = f1()
+    state = simple_task_state(model_output="A")
+    result = await scorer(state, Target(["A"]))
+
+    assert result.text == "1.0"
 
 
 def test_f1_duplicate_tokens_pay_precision_cost():
