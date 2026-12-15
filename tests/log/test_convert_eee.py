@@ -54,6 +54,7 @@ from inspect_ai.scorer import (
     mean,
     metric,
     perplexity_per_seq,
+    perplexity_per_token,
     scorer,
     stderr,
 )
@@ -384,6 +385,10 @@ def test_eee_is_correct_reads_the_row_s_own_field(
     [
         [aggregate("quality", perplexity_per_seq())],
         [grouped(aggregate("quality", perplexity_per_seq()), "n")],
+        [aggregate("quality", grouped(perplexity_per_seq(), "n"))],
+        [aggregate("quality", perplexity_per_token())],
+        [grouped(aggregate("quality", perplexity_per_token()), "n")],
+        [aggregate("quality", grouped(perplexity_per_token(), "n"))],
     ],
 )
 def test_eee_lower_is_better_under_aggregate(
@@ -474,6 +479,34 @@ def test_eee_rows_read_the_field_the_metric_records(
     assert [(r["evaluation_result_id"], r["evaluation"]["score"]) for r in rows] == [
         (result_id, 0.25)
     ]
+
+
+@pytest.mark.parametrize("aggregate_outside", [True, False])
+@pytest.mark.parametrize(
+    "grouping,label",
+    [({}, "all"), ({"all_label": "overall"}, "overall"), ({"all": False}, None)],
+)
+def test_eee_rows_under_aggregate_and_grouped(
+    tmp_path: pathlib.Path,
+    aggregate_outside: bool,
+    grouping: dict[str, Any],
+    label: str | None,
+) -> None:
+    """Either wrapper order: rows go under the overall result, never a group's."""
+    metric = (
+        aggregate("quality", grouped(accuracy(), "n", **grouping))
+        if aggregate_outside
+        else grouped(aggregate("quality", accuracy()), "n", **grouping)
+    )
+    log = run_log(tmp_path, scorers=[dict_number([1, 0])], metrics=[metric], samples=2)
+    files = write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
+    if label is None:
+        assert files.instances is None
+    else:
+        _, rows = read_files(files)
+        assert sorted(
+            (r["evaluation_result_id"], r["evaluation"]["is_correct"]) for r in rows
+        ) == [(f"dict_number/{label}", False), (f"dict_number/{label}", True)]
 
 
 @pytest.mark.parametrize(

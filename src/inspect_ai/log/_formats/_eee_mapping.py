@@ -357,40 +357,38 @@ def evaluation_results(header: EvalLog, task: str) -> list[Result]:
     return results
 
 
-class MetricIdentity(NamedTuple):
-    name: str | None
-    params: dict[str, Any]
+_WRAPPED_METRIC = {"grouped": "metric", "aggregate": "agg"}
 
 
-def _metric_identity(metric: EvalMetric) -> MetricIdentity:
-    """The name and params of the metric that computed a result.
+def _metric_layers(metric: EvalMetric) -> list[tuple[str | None, dict[str, Any]]]:
+    """The name and params of each metric in a result, outermost first.
 
-    For a `grouped()` result, that is the metric it wraps: the result's name
-    is a group's label, not a metric name.
+    `grouped()` and `aggregate()` wrap another metric (`params["metric"]`
+    and `params["agg"]`), in either order. A result of a metric that returns
+    a dict, such as `grouped()`, is named by its label: its metric is `group`.
     """
-    if metric.group == "grouped":
-        wrapped = metric.params.get("metric")
+    layers: list[tuple[str | None, dict[str, Any]]] = [
+        (metric.group or metric.name, metric.params)
+    ]
+    while (key := _WRAPPED_METRIC.get(layers[-1][0] or "")) is not None:
+        wrapped = layers[-1][1].get(key)
         if not isinstance(wrapped, dict):
-            return MetricIdentity(None, {})
+            return [*layers, (None, {})]
         params = wrapped.get("params")
-        return MetricIdentity(
-            wrapped.get("name"), params if isinstance(params, dict) else {}
-        )
-    return MetricIdentity(metric.group or metric.name, metric.params)
+        layers.append((wrapped.get("name"), params if isinstance(params, dict) else {}))
+    return layers
+
+
+def _layer_params(metric: EvalMetric, name: str) -> dict[str, Any] | None:
+    """The params of the result's `name` wrapper (see `_metric_layers()`), if any."""
+    return next(
+        (params for layer, params in _metric_layers(metric) if layer == name), None
+    )
 
 
 def _computed_metric(metric: EvalMetric) -> str | None:
-    """The name of the metric that computes a result's value.
-
-    That is the metric `aggregate()` applies (`params["agg"]`), alone or
-    wrapped by `grouped()`, else the result's metric (see `_metric_identity()`).
-    """
-    identity = _metric_identity(metric)
-    agg = identity.params.get("agg")
-    if identity.name == "aggregate" and isinstance(agg, dict):
-        name = agg.get("name")
-        return name if isinstance(name, str) else None
-    return identity.name
+    """The name of the metric that computes a result's value, inside any wrappers."""
+    return _metric_layers(metric)[-1][0]
 
 
 def _score_field(entry: EvalScore, metric: EvalMetric) -> str:
@@ -399,22 +397,22 @@ def _score_field(entry: EvalScore, metric: EvalMetric) -> str:
     The key that `aggregate()` records, alone or wrapped, else the entry name
     (the key of a dict of metrics).
     """
-    identity = _metric_identity(metric)
-    key = identity.params.get("key")
-    return key if identity.name == "aggregate" and isinstance(key, str) else entry.name
+    key = (_layer_params(metric, "aggregate") or {}).get("key")
+    return key if isinstance(key, str) else entry.name
 
 
 def _covers_entry(metric: EvalMetric) -> bool:
     """A metric over all of the entry's samples, other than an uncertainty (alone or wrapped).
 
-    A `grouped()` metric covers them only in its aggregate (`all`), which it
-    leaves out for `all=False`.
+    A `grouped()` metric, inside or outside `aggregate()`, covers them only in
+    its aggregate (`all`), which it leaves out for `all=False`.
     """
     if _computed_metric(metric) in _UNCERTAINTY_METRICS:
         return False
-    if metric.group == "grouped":
-        return metric.params.get("all", "samples") is not False and (
-            metric.name == metric.params.get("all_label", "all")
+    grouping = _layer_params(metric, "grouped")
+    if grouping is not None:
+        return grouping.get("all", "samples") is not False and (
+            metric.name == grouping.get("all_label", "all")
         )
     return metric.group is None
 
