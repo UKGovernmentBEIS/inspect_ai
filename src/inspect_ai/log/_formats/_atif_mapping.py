@@ -427,12 +427,17 @@ def _take_call(
     """Close the open call a result answers.
 
     The call that `message_id` (the result's proposing message) proposed with
-    `call_id` when the log records it, else the latest open call with `call_id`.
+    `call_id` when the log records it. Else the latest open call with `call_id`,
+    and the earlier ones with it are closed too, since a reused id names one
+    open call at a time.
     """
     key = _CallKey(message_id, call_id)
-    if message_id is None or key not in open_calls:
-        key = next((key for key in reversed(open_calls) if key.call_id == call_id), key)
-    return open_calls.pop(key, None)
+    if message_id is not None and key in open_calls:
+        return open_calls.pop(key)
+    matching = [key for key in open_calls if key.call_id == call_id]
+    for key in matching[:-1]:
+        del open_calls[key]
+    return open_calls.pop(matching[-1]) if matching else None
 
 
 def _flatten(
