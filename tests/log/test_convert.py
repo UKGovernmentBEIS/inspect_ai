@@ -1483,7 +1483,10 @@ def test_s3_destination_whose_key_changes_is_refused(
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 @pytest.mark.parametrize("converter", ["atif", "eee"])
 def test_s3_source_whose_key_changes_is_refused(
-    tmp_path: pathlib.Path, mock_s3: None, converter: str, log_format: str
+    tmp_path: pathlib.Path,
+    mock_s3: None,
+    converter: str,
+    log_format: Literal["eval", "json"],
 ) -> None:
     """S3 would read `run.eval#copy.eval` as the other object, `run.eval`."""
     logs = inspect_eval(
