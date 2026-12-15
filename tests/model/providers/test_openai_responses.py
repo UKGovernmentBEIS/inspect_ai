@@ -89,20 +89,29 @@ def test_openai_responses_pro_mode():
 def test_openai_responses_pro_mode_is_bounded(monkeypatch: pytest.MonkeyPatch):
     """The live pro-mode test runs one eval with one bounded attempt.
 
-    A pytest retry after a timed-out attempt would run past the pytest timeout.
+    A timed-out attempt fails it with the timeout in the message. A pytest
+    retry after that would run past the pytest timeout.
     """
     import sys
 
-    seen: dict[str, Any] = {}
+    from inspect_ai._util.error import EvalError
+
+    calls: list[dict[str, Any]] = []
+    traceback = "AttemptTimeoutError: attempt_timeout '540' exceeded."
 
     def fake_eval(*args: Any, **kwargs: Any) -> list[Any]:
-        seen.update(kwargs)
-        return [SimpleNamespace(status="success", error=None)]
+        calls.append(kwargs)
+        error = EvalError(
+            message="RetryError(...)", traceback=traceback, traceback_ansi=traceback
+        )
+        return [SimpleNamespace(status="error", error=error)]
 
     monkeypatch.setattr(sys.modules[__name__], "eval", fake_eval)
-    test_openai_responses_pro_mode()
-    assert seen["attempt_timeout"] == 540
-    assert seen["max_retries"] == 0
+    with pytest.raises(AssertionError, match="attempt_timeout '540' exceeded"):
+        test_openai_responses_pro_mode()
+    assert len(calls) == 1
+    assert calls[0]["attempt_timeout"] == 540
+    assert calls[0]["max_retries"] == 0
     assert test_openai_responses_pro_mode.__dict__["_needs_flaky_retry"] is False
 
 
@@ -1002,10 +1011,24 @@ async def test_background_response_attempt_timeout_cancels_job(
     polled: list[str] = []
     cancelled: list[str] = []
 
+    # the attempt's timeout scope, found by its distinct duration, so the test
+    # can expire it at a set point rather than race the wall clock
+    attempt_timeout = 3600
+    attempt_scopes: list[anyio.CancelScope] = []
+    real_move_on_after = anyio.move_on_after
+
+    def move_on_after(delay: float | None, shield: bool = False) -> anyio.CancelScope:
+        scope = real_move_on_after(delay, shield=shield)
+        if delay == attempt_timeout:
+            attempt_scopes.append(scope)
+        return scope
+
     async def retrieve(response_id: str) -> Any:
         polled.append(response_id)
         if len(polled) > 1:
             # still pending when the attempt times out
+            (scope,) = attempt_scopes
+            scope.deadline = anyio.current_time()
             await anyio.Event().wait()
         return in_progress
 
@@ -1028,15 +1051,19 @@ async def test_background_response_attempt_timeout_cancels_job(
     monkeypatch.setattr(responses, "create", create)
     monkeypatch.setattr(responses, "retrieve", retrieve)
     monkeypatch.setattr(responses, "cancel", cancel)
+    monkeypatch.setattr("inspect_ai.model._model.anyio.move_on_after", move_on_after)
     monkeypatch.setattr(
         "inspect_ai.model._providers.openai_responses.anyio.sleep", short_sleep
     )
     try:
-        with pytest.raises(tenacity.RetryError) as exc_info:
+        # backstop in case the attempt timeout stops interrupting the poll
+        with anyio.fail_after(10), pytest.raises(tenacity.RetryError) as exc_info:
             await model.generate(
                 "Please tell me your favorite color",
                 config=GenerateConfig(
-                    reasoning_mode="pro", attempt_timeout=1, max_retries=0
+                    reasoning_mode="pro",
+                    attempt_timeout=attempt_timeout,
+                    max_retries=0,
                 ),
             )
     finally:
