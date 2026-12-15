@@ -787,7 +787,12 @@ def registry_value(o: object) -> Any:
             )
         )
     elif isinstance(o, GenerateConfig):
-        return generate_config_for_log(o)
+        # an unset max_transient_retries is left out, so a config argument
+        # records (and identifies its task) as it did before the field existed
+        config = _param_as_plain(generate_config_for_log(o))
+        if config.get("max_transient_retries") is None:
+            del config["max_transient_retries"]
+        return config
     else:
         return o
 

@@ -30,6 +30,7 @@ from inspect_ai._eval.task.task import resolve_epochs, resolve_task_epochs
 from inspect_ai._eval.task.util import resolve_task_sample_ids, sample_id_filter
 from inspect_ai._util.registry import is_model_dict, redact_model_dicts
 from inspect_ai.dataset import Dataset
+from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model import ModelName
 from inspect_ai.model._model_config import model_args_for_log
 
@@ -190,16 +191,33 @@ def task_args_hash(task_args: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+def _is_recorded_model(value: Any) -> bool:
+    """Whether `value` has the exact shape logs record for a model argument.
+
+    A task or solver argument that only shares a model dict's keys is task
+    input, so it keeps its `max_transient_retries`.
+    """
+    return (
+        is_model_dict(value)
+        and value.keys() == {"model", "config", "base_url", "model_args"}
+        and isinstance(value["model"], str)
+        and isinstance(value["config"], dict)
+        and value["config"].keys() <= GenerateConfig.model_fields.keys()
+        and (value["base_url"] is None or isinstance(value["base_url"], str))
+        and isinstance(value["model_args"], dict)
+    )
+
+
 def model_dicts_without_transient_retry_limit(value: Any) -> Any:
     """Copy of `value` with `max_transient_retries` dropped from its model dicts.
 
     Task identity ignores the limit, like other runtime settings. Only this
     field is dropped, so identifiers that predate it are unchanged.
     """
-    if is_model_dict(value):
-        config = value["config"]
-        if isinstance(config, dict):
-            config = {k: v for k, v in config.items() if k != "max_transient_retries"}
+    if _is_recorded_model(value):
+        config = {
+            k: v for k, v in value["config"].items() if k != "max_transient_retries"
+        }
         return {**value, "config": config}
     elif isinstance(value, dict):
         return {

@@ -424,22 +424,25 @@ async def test_native_compaction_transient_retry_limit(
 
 
 @pytest.mark.parametrize(
-    ("max_retries", "max_transient_retries", "calls"),
+    ("max_retries", "max_transient_retries", "timeout", "calls"),
     [
         # without a transient limit, the model's three retries apply
-        (0, None, 2),
+        (0, None, None, 2),
         # with one, the eval's total of zero wins over the model's three
-        (0, 0, 1),
-        (0, 1, 1),
+        (0, 0, None, 1),
+        (0, 1, None, 1),
         # the role has no transient limit of its own and inherits the eval's
-        (None, 0, 1),
-        (None, 1, 2),
+        (None, 0, None, 1),
+        (None, 1, None, 2),
+        # the eval's timeout of zero wins over the model's, with retries left
+        (None, 5, 0, 1),
     ],
 )
 def test_native_compaction_takes_the_eval_transient_retry_limit(
     monkeypatch: pytest.MonkeyPatch,
     max_retries: int | None,
     max_transient_retries: int | None,
+    timeout: int | None,
     calls: int,
 ) -> None:
     """With a transient limit, compaction takes its limits from the eval, not the model."""
@@ -462,11 +465,14 @@ def test_native_compaction_takes_the_eval_transient_retry_limit(
         model="mockllm/model",
         model_roles={
             "compactor": get_model(
-                "mockllm/model", config=GenerateConfig(max_retries=3), memoize=False
+                "mockllm/model",
+                config=GenerateConfig(max_retries=3, timeout=600),
+                memoize=False,
             )
         },
         max_retries=max_retries,
         max_transient_retries=max_transient_retries,
+        timeout=timeout,
     )[0]
 
     assert len(compact_calls) == calls

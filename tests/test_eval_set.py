@@ -41,6 +41,7 @@ from inspect_ai import (
     samples_from_handle,
     task,
 )
+from inspect_ai._eval.eval_set_manifest import task_args_hash
 from inspect_ai._eval.evalset import (
     GENERATE_CONFIG_FIELDS_TO_EXCLUDE,
     EvalSet,
@@ -1978,6 +1979,87 @@ def test_eval_set_resumes_when_only_a_task_argument_model_limit_changes(
         )
         assert success
     assert len(list_eval_logs(log_dir)) == 1
+
+
+@solver
+def configured_generate(config: GenerateConfig) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        return await generate(state)
+
+    return solve
+
+
+@task
+def typed_config(config: GenerateConfig = GenerateConfig()) -> Task:
+    return Task(
+        dataset=[Sample(input="hi")],
+        solver=[configured_generate(GenerateConfig(temperature=0.5))],
+    )
+
+
+@pytest.mark.parametrize("argument", ["task", "solver"])
+def test_eval_set_resumes_a_log_with_config_arguments_from_before_the_limit(
+    tmp_path: Path, argument: str
+) -> None:
+    """An unset limit is not recorded, so a typed config argument keeps its identity."""
+
+    def without_limit(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                k: without_limit(v)
+                for k, v in value.items()
+                if k != "max_transient_retries"
+            }
+        return value
+
+    log_dir = tmp_path.as_posix()
+
+    def run() -> bool:
+        success, _ = eval_set(
+            typed_config(config=GenerateConfig(temperature=0.1)),
+            model="mockllm/model",
+            log_dir=log_dir,
+        )
+        return success
+
+    assert run()
+    (info,) = list_eval_logs(log_dir)
+    log = read_eval_log(info)
+    # write the log as Inspect did before max_transient_retries existed
+    if argument == "task":
+        log.eval.task_args = without_limit(log.eval.task_args)
+        log.eval.task_args_passed = without_limit(log.eval.task_args_passed)
+    else:
+        for step in log.plan.steps:
+            step.params = without_limit(step.params)
+            step.params_passed = without_limit(step.params_passed)
+    write_eval_log(log, info.name)
+
+    assert run()
+    assert len(list_eval_logs(log_dir)) == 1
+
+
+def test_task_args_hash_keeps_the_limit_in_ordinary_task_input() -> None:
+    """Only a recorded model's config drops the limit from the args hash."""
+
+    def model_like(model: object, limit: int) -> dict[str, Any]:
+        return {
+            "model": model,
+            "config": {"max_transient_retries": limit},
+            "base_url": None,
+            "model_args": {},
+        }
+
+    assert task_args_hash({"grader": model_like("mockllm/model", 1)}) == (
+        task_args_hash({"grader": model_like("mockllm/model", 2)})
+    )
+    assert task_args_hash({"input": model_like(["a"], 1)}) != (
+        task_args_hash({"input": model_like(["a"], 2)})
+    )
+    extra = model_like("mockllm/model", 1) | {"note": "x"}
+    assert task_args_hash({"input": extra}) != task_args_hash(
+        {"input": extra | {"config": {"max_transient_retries": 2}}}
+    )
 
 
 def test_task_identifier_ignores_role_base_url():

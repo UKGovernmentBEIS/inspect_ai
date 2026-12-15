@@ -2104,7 +2104,8 @@ class Model:
         # the last response received (served or from the cache), whose model
         # fallback is recorded once below, also when the check after it raises
         received: list[ModelOutput] = []
-        retry_refresh = _RetryCredentialRefresh(self, config.max_transient_retries)
+        transient_cap = config.max_transient_retries
+        retry_refresh = _RetryCredentialRefresh(self, transient_cap)
 
         @retry(
             **model_retry_config(
@@ -2124,7 +2125,7 @@ class Model:
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
-                max_transient_retries=config.max_transient_retries,
+                max_transient_retries=transient_cap,
             )
         )
         async def generate() -> tuple[ModelOutput, BaseModel]:
@@ -2146,6 +2147,9 @@ class Model:
                 config=config,
                 cache=cache_mode,
             )
+            # the retry policy was built from the entry value, so the event
+            # records that value rather than a hook's change to it
+            config.max_transient_retries = transient_cap
             _validate_model_input_media(input)
 
             event_tools = (
