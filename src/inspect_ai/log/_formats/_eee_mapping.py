@@ -479,11 +479,12 @@ def score_float(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _is_correct(value: Value | None, entry: EvalScore) -> bool:
-    """`C` or `True`, or the number 1 in an entry with an `accuracy` metric.
+def _is_correct(value: Value | None, entry: EvalScore, field: str) -> bool:
+    """`C` or `True`, or the number 1 when an `accuracy` metric reads `field`.
 
     Binary scorers use `accuracy`. A graded scorer (for example 1 to 10 with
-    `mean()`) does not, so its lowest grade is not correct.
+    `mean()`) does not, so its lowest grade is not correct, even when an
+    `accuracy` metric reads another field of the same score.
     """
     if value == "C" or value is True:
         return True
@@ -491,7 +492,10 @@ def _is_correct(value: Value | None, entry: EvalScore) -> bool:
         isinstance(value, int | float)
         and not isinstance(value, bool)
         and value == 1
-        and any(_is_accuracy(metric) for metric in entry.metrics.values())
+        and any(
+            _is_accuracy(metric) and _score_field(entry, metric) == field
+            for metric in entry.metrics.values()
+        )
     )
 
 
@@ -574,7 +578,7 @@ def instance_rows(
                     score.answer, result.entry.scorer, sample, single_turn
                 ),
                 evaluation=eee_rows.Evaluation(
-                    score=value, is_correct=_is_correct(raw, result.entry)
+                    score=value, is_correct=_is_correct(raw, result.entry, result.field)
                 ),
                 error=sample.error.message if sample.error else None,
                 metadata=metadata,

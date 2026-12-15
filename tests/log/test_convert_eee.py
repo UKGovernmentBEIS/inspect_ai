@@ -355,6 +355,30 @@ def test_eee_is_correct_under_aggregate(
     ) == [(0.5, False), (1.0, True)]
 
 
+@scorer(metrics=[mean()])
+def grade_and_verdict() -> Any:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value={"grade": 1, "verdict": 0})
+
+    return score
+
+
+@pytest.mark.parametrize(
+    "metrics,correct",
+    [
+        # accuracy of another field does not make the row's grade binary
+        ([aggregate("grade", mean()), aggregate("verdict", accuracy())], False),
+        ([aggregate("grade", accuracy()), aggregate("verdict", mean())], True),
+    ],
+)
+def test_eee_is_correct_reads_the_row_s_own_field(
+    tmp_path: pathlib.Path, metrics: list[Any], correct: bool
+) -> None:
+    log = run_log(tmp_path, scorers=[grade_and_verdict()], samples=1, metrics=metrics)
+    _, [row] = read_files(write_eee(log.location, str(tmp_path / "eee"), OPTIONS))
+    assert row["evaluation"] == {"score": 1.0, "is_correct": correct}
+
+
 @pytest.mark.parametrize(
     "metrics",
     [
