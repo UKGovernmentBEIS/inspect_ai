@@ -1813,3 +1813,49 @@ def test_a_failed_compaction_does_not_settle_the_call_before_it(failed: bool) ->
     ]
     root = _timeline_build(events, continuity=True).root
     assert _utility(root) == ([] if failed else ["m1"])
+
+
+def test_a_rescored_legacy_log_keeps_its_scorer_steps_out_of_the_agent() -> None:
+    """A pre-span log rescored later has scorer steps and a `scorers` span."""
+    from inspect_ai.event import (
+        ModelEvent,
+        ScoreEvent,
+        SpanBeginEvent,
+        SpanEndEvent,
+        StepEvent,
+    )
+    from inspect_ai.model import (
+        ChatMessageAssistant,
+        ChatMessageUser,
+        GenerateConfig,
+        ModelOutput,
+    )
+    from inspect_ai.scorer import Score
+
+    def call(prompt: str, answer: str) -> ModelEvent:
+        return ModelEvent(
+            model="mockllm/model",
+            input=[ChatMessageUser(content=prompt)],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(),
+            output=ModelOutput.from_message(
+                ChatMessageAssistant(content=answer, model="mockllm/model")
+            ),
+        )
+
+    agent, grader = call("What is 1+2?", "3"), call("grade it", "GRADE: C")
+    events: list[Any] = [
+        StepEvent(action="begin", type="solver", name="generate"),
+        agent,
+        StepEvent(action="end", type="solver", name="generate"),
+        StepEvent(action="begin", type="scorer", name="model_graded_qa"),
+        grader,
+        StepEvent(action="end", type="scorer", name="model_graded_qa"),
+        SpanBeginEvent(id="scorers", name="scorers", type="scorers", span_id="scorers"),
+        ScoreEvent(score=Score(value="C"), span_id="scorers"),
+        SpanEndEvent(id="scorers", span_id="scorers"),
+    ]
+    model_events = _model_events(timeline_build(events).root)
+    assert agent in model_events
+    assert grader not in model_events
