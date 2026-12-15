@@ -185,8 +185,9 @@ LLAMA_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=4096)
 LLAMA_3_8B_70B = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=2048)
 # Bedrock accepts 8,192 for Llama 3.1 8B and 70B and Llama 3.3 70B
 LLAMA_3_1_AND_3_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
-# Mistral Large 2402 and 2407 can output no more than 8,192 tokens
-MISTRAL_LARGE_2024 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
+# Mistral Large 2402 and 2407 can output no more than 8,192 tokens. Other
+# Mistral Large names keep that limit, since they may name either model.
+MISTRAL_LARGE = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
 # Mistral Large 3 accepts 262,144. Requests are not streamed by default, so
 # an uncapped answer can pass the read timeout and be sent again. AWS's model
 # card lists 32K.
@@ -217,7 +218,6 @@ _CLAUDE_WITHOUT_PROMPT_CACHE = (
 _NOVA_1 = re.compile(r"(?:^|[./])amazon\.nova-(?:micro|lite|pro|premier)-v1(?::|$)")
 _LLAMA_3_8B_70B = ("llama3-70", "llama3-8", "llama-3-70", "llama-3-8")
 _LLAMA_3_1_AND_3_3 = re.compile(r"llama-?3[-.](?:1-(?:8|70)b|3-70b)")
-_MISTRAL_LARGE_2024 = re.compile(r"mistral-large-(?:instruct-)?24(?:02|07)")
 _MISTRAL_LARGE_3 = re.compile(r"mistral-large-(?:3|2512)")
 
 
@@ -247,10 +247,10 @@ def bedrock_family(name: str) -> BedrockFamily:
         return LLAMA_3
     if "llama4" in name or "llama-4" in name:
         return LLAMA_4
-    if _MISTRAL_LARGE_2024.search(name):
-        return MISTRAL_LARGE_2024
     if _MISTRAL_LARGE_3.search(name):
         return MISTRAL_LARGE_3
+    if "mistral-large" in name:
+        return MISTRAL_LARGE
     if "mistral-7b" in name:
         return MISTRAL_7B
     if "mixtral" in name:

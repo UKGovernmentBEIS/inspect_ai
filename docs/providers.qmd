@@ -686,7 +686,7 @@ For other model families, the default `max_tokens` on the `bedrock` provider is:
 | Mistral Large 3 | 32,768 |
 | Llama 3.1 8B and 70B, Llama 3.3 70B | 8,192 |
 | Other Llama 3 models | 4,096 (2,048 for Llama 3 8B and 70B) |
-| Llama 4, Mistral Large 2402 and 2407, Mistral 7B | 8,192 |
+| Llama 4, other Mistral Large models, Mistral 7B | 8,192 |
 | Mixtral | 4,096 |
 | Writer Palmyra X4, X5 | 8,192 |
 | Any other family | no limit sent |
