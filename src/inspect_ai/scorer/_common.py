@@ -1,6 +1,7 @@
 import math
 import re
 import string
+import unicodedata
 from typing import Callable, Literal
 
 from inspect_ai._util.text import (
@@ -183,10 +184,14 @@ _MINUS_TO_ASCII = str.maketrans(dict.fromkeys(_MINUS_CHARS - {"-"}, "-"))
 def _strip_punctuation_keep_sign(s: str) -> str:
     """Trim enclosing punctuation without splitting a signed or decimal number."""
     s = s.translate(_MINUS_TO_ASCII)
-    # Strip currency prefixes and thousands separators only within amounts.
-    # Deleting arbitrary punctuation would turn "2*3 meters" into "23 meters".
-    s = re.sub(r"(?<=-)(?:\*\*?|__?)(?=(?:\\?[$£€¥￥])?\.?\d)", "", s)
-    s = re.sub(r"(?<!\d)\\?[$£€¥￥](?=\.?\d)", "", s)
+    # Remove the currency symbol and its spacing before handling emphasis.
+    # Otherwise "-₹5,000" can leave an unsigned "5000" after comma removal.
+    s = re.sub(
+        r"(?<!\d)\\?([^\w\s])[^\S\r\n]*(?=\.?\d)",
+        lambda m: "" if unicodedata.category(m[1]) == "Sc" else m[0],
+        s,
+    )
+    s = re.sub(r"(?<=-)(?:\*\*?|__?)(?=\.?\d)", "", s)
     s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
     stripped = strip_punctuation(s)
     if stripped[:1].isdigit():
