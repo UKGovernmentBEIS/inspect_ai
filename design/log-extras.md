@@ -84,11 +84,6 @@ Rules for the `eee` and `atif` targets:
   The converter iterates the samples stored in the log, not `dataset.sample_ids`.
 - **Paths.** Output goes only under `--output-dir`, a local path or an fsspec
   URL that Inspect can write. EEE writes every log into that one datastore root (see [Layout](#layout)).
-  For ATIF, a directory conversion places each log's output with
-  `contained_log_destination()`, so logs in subdirectories keep their relative
-  paths and no log's destination leaves the output directory. An output
-  directory inside a `<name>.shards/` directory raises, since `inspect log
-  merge-shards --delete-shards` deletes everything there.
 - **Failures.** In a directory conversion the first log that fails raises,
   as `convert_eval_logs()` does today. A failed log's output may be
   incomplete or partly written.
@@ -227,7 +222,7 @@ warning.
 | `score_details.uncertainty` | `stderr` (method `analytic`), else `bootstrap_stderr` (method `bootstrap`), as `standard_error`, and `std` as `standard_deviation`, of the entry's `accuracy` or `mean` result. An entry with neither gives them as their own results |
 | `evaluation_results[].source_data` | `source_type: "other"`; `dataset_name` is `eval.dataset.name`, else the task name; the dataset location in `additional_details` |
 | `metric_config` | `metric_name` is the Inspect metric name. `lower_is_better` is required by EEE, but Inspect metrics carry no direction. How each metric gets one is open (see [EvalEval open questions](#evaleval-eee), 3) |
-| Instance row | One per sample, epoch and evaluation result: that epoch's own score for the entry's scorer, its transcript, and `metadata.epoch`. For a dict value, the row takes the key that the result's `aggregate()` metric records (alone or wrapped by `grouped()`), else the entry's key; a sample whose score lacks that key gets no row for the result, with a warning that names the result. Each row carries `schema_version`, the aggregate's `evaluation_id` and `model_info.id` (as `model_id`), the result's `evaluation_result_id` and `evaluation_name`, and the sample id as a string. Rows are per epoch and need not average to the aggregate |
+| Instance row | One per sample, epoch and `results.scores` entry, under the entry's first result that covers all of its samples (an entry with no such result gives no rows): that epoch's own score for the entry's scorer, its transcript, and `metadata.epoch`. For a dict value, the row takes the key that the result's `aggregate()` metric records (alone or wrapped by `grouped()`), else the entry's key; a sample whose score lacks that key gets no row for the result, with a warning that names the result. Each row carries `schema_version`, the aggregate's `evaluation_id` and `model_info.id` (as `model_id`), the result's `evaluation_result_id` and `evaluation_name`, and the sample id as a string. Rows are per epoch and need not average to the aggregate |
 | `evaluation.score` | The value as a float: `C`/`I`/`P`/`N`, a bool, a number, or a numeric string. Other values (dicts with no entry key, lists, NaN, other strings) give no row |
 | `evaluation.is_correct` | `true` only for `C`, `True`, or the number 1 in a binary entry; else `false`. The binary test reads the entry's score values first |
 | `interaction_type` | `agentic` when the sample has tool calls, `multi_turn` with more than one assistant message, else `single_turn` |
@@ -281,8 +276,7 @@ One directory per log, named from the log stem, with one file per sample and
 epoch. Files are named by sample uuid, not sample id: ids can contain `/` or
 other characters unsafe in paths, and a timestamp-shaped id could produce a
 name that matches Inspect's log file rule. A sample without a uuid (logs
-before Inspect 0.3.70), or whose uuid is not `[A-Za-z0-9_-]+` or gives a
-file name that `is_log_file()` matches, raises. A
+before Inspect 0.3.70), or whose uuid is not `[A-Za-z0-9_-]+`, raises. A
 sample that gives no step (ATIF requires at least one) gets no file, with a
 warning. The sample id and epoch are in the trajectory's root `extra`.
 
@@ -313,7 +307,7 @@ the viewer does). A utility call that neither detects becomes an agent step.
 | `ModelEvent` in an agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `reasoning_effort`, `tool_calls`, `model_name`, `metrics` |
 | `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd` |
 | Tool call ids | The id the agent received: `ModelEvent.agent_tool_call_ids` where the bridge set it, else the model's |
-| `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. Parallel calls share a proposing message id, so a result joins its call by `ToolEvent.call_message_id` and the call id together, else (older logs, no `call_message_id`) by the call id alone on the proposing turn where that match is unambiguous, by `agent_span_id` for `as_tool()`, and by the enclosing tool span for a handoff; an ambiguous match gives no result |
+| `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. A result joins the call that its `ToolEvent.call_message_id` proposed with its call id, else the latest open call with its call id |
 | A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input; none if no later call has it |
 | `ModelEvent.tools` | `agent.tool_definitions` (OpenAI function schema), by tool name; the last definition of a name wins |
 | An agent span a tool started (`as_tool()`, `handoff()`) | A `subagent_trajectories` entry; the call's result is its `ToolEvent` result (for a handoff, the transfer acknowledgment), with `subagent_trajectory_ref` from the span; an old nested `ToolEvent` gives the span's `agent_result` |
@@ -380,8 +374,6 @@ whether readable text is the full reasoning or a provider's summary
 - An input rewrite that no compaction explains (later steps do not show it),
   and, in logs before Inspect 0.3.290, where a message can change id between
   calls, steps repeated for those messages.
-- A sample without events falls back to `sample.messages`, losing per-call
-  metrics and timestamps; the trajectory's `notes` field says so.
 
 Known limits (EEE and ATIF): paths below a log's destination, and symlinks
 under the output directory, are not checked for containment, and replacing
@@ -471,8 +463,7 @@ stays private.
 - **Shards.** A shard log (in `<name>.shards/<k>/`, as `inspect log
   merge-shards` defines it) gets no output, with one warning at the start,
   since its results cover only its own samples. Convert the merged log after
-  `merge-shards`. As in phase 1, a `log_convert_dir` inside a
-  `<name>.shards/` directory raises.
+  `merge-shards`.
 - **`log_samples=False`.** `atif` raises before any task runs when the
   effective `log_samples` (a retry inherits it) is `False`, because the log
   will hold no samples. `eee` writes the aggregate only, as for any log that

@@ -821,10 +821,9 @@ def test_eee_aggregate_only_refuses_beside_a_samples_file(
         for sample in log.samples or []:
             sample.scores = None
         write_eval_log(log, log.location)
-    companion = overwrite or "instances" in second
     with pytest.raises(
         FileExistsError,
-        match="choose a fresh output" if companion else "already exists",
+        match="choose a fresh output" if overwrite else "already exists",
     ):
         write_eee(
             log.location,

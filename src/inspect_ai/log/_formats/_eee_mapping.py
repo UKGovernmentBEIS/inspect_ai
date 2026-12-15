@@ -66,8 +66,6 @@ async def convert_eee(
 
     async with AsyncFilesystem() as fs:
         with tempfile.TemporaryFile() as rows_file:
-            if not options.instances:
-                await _check_no_companion(fs, samples_path)
             await check_writable(fs, [aggregate_path, samples_path], overwrite)
 
             detailed: eee.DetailedEvaluationResults | None = None
@@ -96,11 +94,12 @@ async def convert_eee(
                         total_rows=rows,
                         additional_details={"skipped_rows": str(skipped)},
                     )
-            if detailed is None and options.instances:
+            if detailed is None:
                 await _check_no_companion(fs, samples_path)
-                logger.warning(
-                    f"No EEE instance rows for log {log}: writing the aggregate only."
-                )
+                if options.instances:
+                    logger.warning(
+                        f"No EEE instance rows for log {log}: writing the aggregate only."
+                    )
 
             aggregate = eee.EvaluationLog(
                 schema_version=EEE_SCHEMA_VERSION,
