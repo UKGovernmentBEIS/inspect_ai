@@ -108,7 +108,7 @@ def atomic_write(
     *,
     mode: int | None = None,
     make_parents: bool = True,
-    data_from_target: bool = True,
+    replace_link: bool = False,
 ) -> Iterator[BinaryIO]:
     """Context manager for atomic local-file writes with durability guarantees.
 
@@ -128,13 +128,12 @@ def atomic_write(
             in place of the umask default or an existing target's mode.
         make_parents: Whether to create missing parent directories. When
             ``False``, a missing parent raises ``FileNotFoundError``.
-        data_from_target: Whether the data may have been read from
-            ``target_path``, as when a log is read and written back. A
-            symbolic link at ``target_path`` is then refused: the new file
-            would hold what was read through the link, and could be readable
-            more widely than the linked file. Pass ``False`` for content
-            made without reading ``target_path``; the file then replaces a
-            link.
+        replace_link: Whether the file replaces a symbolic link at
+            ``target_path``. By default the link is refused: data read from
+            ``target_path``, as when a log is read and written back, would
+            be put in a new file that could be readable more widely than
+            the linked file. Pass ``True`` only for content made without
+            reading ``target_path``.
 
     Yields:
         A binary file handle (opened ``"wb"``). Writes go to the temporary
@@ -144,7 +143,7 @@ def atomic_write(
         ValueError: If ``target_path`` does not resolve to a local
             filesystem.
         OSError: If the temp write or the atomic rename fails, or
-            ``target_path`` is a symbolic link and ``data_from_target`` is
+            ``target_path`` is a symbolic link and ``replace_link`` is not
             set.
 
     Example:
@@ -166,8 +165,8 @@ def atomic_write(
           itself is crash-durable.
         - A symbolic link at ``target_path`` is never written through, so
           the write stays in the directory ``target_path`` names. The write
-          is refused when ``data_from_target`` is set; otherwise the file
-          replaces the link. The link is looked for by name when the write
+          is refused unless ``replace_link`` is set; the file then replaces
+          the link. The link is looked for by name when the write
           starts: one made after that is replaced, and one removed after the
           data was read is not detected. A link at a parent directory is
           followed.
@@ -203,7 +202,7 @@ def atomic_write(
         entry = os.lstat(target_path)
     except FileNotFoundError:
         entry = None
-    if data_from_target and entry is not None and stat.S_ISLNK(entry.st_mode):
+    if not replace_link and entry is not None and stat.S_ISLNK(entry.st_mode):
         raise OSError(
             f"{target_path} is a symbolic link, which Inspect does not write "
             "through. Write to the path it points to, or remove the link."
@@ -225,7 +224,8 @@ def atomic_write(
     # The temp file is created with the mode it is to have, so the data is
     # never readable more widely than that, and the kernel applies the current
     # process umask atomically at creation — no thread-unsafe
-    # `os.umask(0); os.umask(prev)` mutation.
+    # `os.umask(0); os.umask(prev)` mutation. What the umask removes from an
+    # existing mode is restored once the data is written.
     if target_mode_existing is not None:
         create_mode = target_mode_existing
     else:
@@ -234,16 +234,16 @@ def atomic_write(
 
     try:
         with os.fdopen(fd, "wb") as tmp_file:
-            # Restore what the umask removed from the existing mode: on the
-            # open file, since the temp name could by now be a link.
-            if target_mode_existing is not None:
-                os.fchmod(fd, target_mode_existing)
-
             yield cast(BinaryIO, tmp_file)
 
             if fsync:
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
+
+            # Restore what the umask removed from the existing mode: on the
+            # open file, since the temp name could by now be a link.
+            if target_mode_existing is not None:
+                os.fchmod(fd, target_mode_existing)
 
         # Atomic rename: POSIX rename() / Windows MoveFileEx.
         os.replace(temp_path, target_path)
@@ -279,7 +279,7 @@ def atomic_write_bytes(
     *,
     mode: int | None = None,
     make_parents: bool = True,
-    data_from_target: bool = True,
+    replace_link: bool = False,
 ) -> None:
     """Atomically write bytes to a local file.
 
@@ -293,7 +293,7 @@ def atomic_write_bytes(
         fsync: Whether to ``fsync()`` before renaming.
         mode: As for :func:`atomic_write`.
         make_parents: As for :func:`atomic_write`.
-        data_from_target: As for :func:`atomic_write`.
+        replace_link: As for :func:`atomic_write`.
 
     Raises:
         ValueError: If ``target_path`` does not resolve to a local
@@ -309,6 +309,6 @@ def atomic_write_bytes(
         fsync=fsync,
         mode=mode,
         make_parents=make_parents,
-        data_from_target=data_from_target,
+        replace_link=replace_link,
     ) as f:
         f.write(data)

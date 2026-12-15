@@ -3,13 +3,14 @@ import pathlib
 import pytest
 import rich
 from rich.prompt import Prompt
-from test_helpers.utils import skip_if_no_openai
+from test_helpers.utils import skip_if_no_openai, symlink_or_skip
 
 from inspect_ai._cli import score as score_cli
 from inspect_ai._cli.score import print_results, score
 from inspect_ai._display import display
 from inspect_ai._display.core.results import sample_coverage_messages
 from inspect_ai._eval.score import ScoreAction, score_async
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.log import EvalLog, read_eval_log_async, write_eval_log_async
 from inspect_ai.log._edit import (
     MetadataEdit,
@@ -354,6 +355,44 @@ async def test_score_stream_in_place_failure_leaves_the_log_unchanged(
     finally:
         # score() does not discard the write recorder when scoring fails
         await recorders[-1].log_discard(log.eval, keep_destination=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_score_refuses_a_linked_output_before_scoring(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    log = await read_eval_log_async(str(LOG_SCORED))
+    real = tmp_path / "real.eval"
+    await write_eval_log_async(log, str(real))
+    original = real.read_bytes()
+    link = tmp_path / "latest.eval"
+    symlink_or_skip(link, real)
+
+    async def score_async_not_reached(**kwargs: object) -> None:
+        raise AssertionError("scoring ran before the output file was refused")
+
+    monkeypatch.setattr(score_cli, "score_async", score_async_not_reached)
+
+    with pytest.raises(PrerequisiteError) as refused:
+        await score(
+            log_dir="",
+            log_file=str(link),
+            action="overwrite",
+            log_level=None,
+            overwrite=True,
+            scorer="match",
+            s=(),
+            metric=None,
+            stream=stream,
+        )
+
+    assert "symbolic link" in str(refused.value.message)
+    assert link.is_symlink() and real.read_bytes() == original
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "latest.eval",
+        "real.eval",
+    ]
 
 
 def early_stops(count: int) -> EarlyStoppingSummary:

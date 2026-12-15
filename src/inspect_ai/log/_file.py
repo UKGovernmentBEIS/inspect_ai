@@ -596,7 +596,7 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
                 fsync=False,
                 mode=0o666,
                 make_parents=fs_options.get("auto_mkdir", True),
-                data_from_target=False,
+                replace_link=True,
             )
             return
         except PermissionError:

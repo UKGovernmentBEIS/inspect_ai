@@ -263,6 +263,25 @@ class TestAtomicWriteFileMode:
 
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
+    def test_mode_the_umask_removes_is_restored_after_the_write(
+        self, tmp_path: Path
+    ) -> None:
+        """Until its data is written the temp file has the umask applied."""
+        target = tmp_path / "existing.dat"
+        target.write_bytes(b"old")
+        os.chmod(target, 0o644)
+        umask = os.umask(0o077)
+        try:
+            with atomic_write(str(target)) as f:
+                (temp,) = tmp_path.glob(".inspect_tmp_*")
+                f.write(b"new")
+                f.flush()
+                assert stat.S_IMODE(temp.stat().st_mode) == 0o600
+        finally:
+            os.umask(umask)
+
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
     def test_error_reading_the_existing_mode_is_raised(self, tmp_path: Path) -> None:
         target = tmp_path / "existing.dat"
         target.write_bytes(b"old")
@@ -422,12 +441,12 @@ class TestAtomicWriteSymlinks:
         _assert_replaced_not_followed(link, referent, referent_exists)
 
     @pytest.mark.parametrize("referent_exists", [True, False])
-    def test_link_is_replaced_when_the_data_is_not_from_the_target(
+    def test_link_is_replaced_when_asked(
         self, tmp_path: Path, referent_exists: bool
     ) -> None:
         link, referent = _link_outside(tmp_path, "link.json", referent_exists)
 
-        atomic_write_bytes(str(link), b"new", data_from_target=False)
+        atomic_write_bytes(str(link), b"new", replace_link=True)
 
         assert link.read_bytes() == b"new"
         _assert_replaced_not_followed(link, referent, referent_exists)
@@ -455,14 +474,14 @@ class TestAtomicWriteSymlinks:
         link = tmp_path / "link.json"
         link.symlink_to(directory if referent == "directory" else link)
 
-        atomic_write_bytes(str(link), b"new", data_from_target=False)
+        atomic_write_bytes(str(link), b"new", replace_link=True)
 
         assert not link.is_symlink() and link.read_bytes() == b"new"
         assert list(directory.iterdir()) == []
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
     @pytest.mark.parametrize("referent_exists", [True, False])
-    def test_file_not_read_from_the_target_gets_the_default_mode_at_a_link(
+    def test_file_that_replaces_a_link_gets_the_default_mode(
         self, tmp_path: Path, referent_exists: bool
     ) -> None:
         link, referent = _link_outside(tmp_path, "link.json", referent_exists)
@@ -471,7 +490,7 @@ class TestAtomicWriteSymlinks:
         try:
             if referent_exists:
                 os.chmod(referent, 0o600)
-            atomic_write_bytes(str(link), b"new", data_from_target=False)
+            atomic_write_bytes(str(link), b"new", replace_link=True)
             plain.write_bytes(b"new")
         finally:
             os.umask(umask)

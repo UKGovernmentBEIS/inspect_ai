@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 from typing import AsyncGenerator
 
 import anyio
@@ -30,6 +31,7 @@ from inspect_ai._eval.score import (
 )
 from inspect_ai._util._async import configured_async_backend
 from inspect_ai._util.config import parse_cli_args
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import filesystem, local_path
 from inspect_ai._util.platform import platform_init
 from inspect_ai.log._log import EvalLog, EvalResults, EvalSample
@@ -235,6 +237,15 @@ async def score(
     output_file = _resolve_output_file(
         log_file, output_file=output_file, overwrite=overwrite
     )
+    # The write refuses a symbolic link at the output file. This earlier check
+    # only saves running the scoring first: a link made after it is still
+    # refused by the write.
+    if filesystem(output_file).is_local() and os.path.islink(local_path(output_file)):
+        raise PrerequisiteError(
+            f"{output_file} is a symbolic link, which Inspect does not write "
+            "through. Score the log at the path it points to, or use "
+            "--output-file to write the scored log to another file."
+        )
     write_recorder = create_recorder_for_location(output_file, log_dir)
 
     read_sample = None
