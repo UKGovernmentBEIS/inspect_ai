@@ -2500,20 +2500,6 @@ GENERATE_CONFIG_FIELDS_TO_EXCLUDE = {
 }
 
 
-def _without_transient_retry_limit(
-    solver: str, params: dict[str, Any]
-) -> dict[str, Any]:
-    """Solver params without `max_transient_retries`, which task identity ignores.
-
-    The built-in `generate()` solver takes it as an argument, and a model passed
-    to a solver records it in its config. Only this field is dropped, so the
-    other runtime fields keep the identity they had before it was added.
-    """
-    if solver == "generate":
-        params = {k: v for k, v in params.items() if k != "max_transient_retries"}
-    return cast(dict[str, Any], model_dicts_without_transient_retry_limit(params))
-
-
 def resolve_solver(
     solver: Solver | SolverSpec | Agent | Sequence[Solver] | None,
 ) -> Solver | None:
@@ -2683,8 +2669,8 @@ def task_identifier(
                 step.model_copy(
                     update={
                         "params": None,
-                        "params_passed": _without_transient_retry_limit(
-                            step.solver, redact_model_dicts(step.params_passed)
+                        "params_passed": model_dicts_without_transient_retry_limit(
+                            redact_model_dicts(step.params_passed)
                         ),
                     }
                 )

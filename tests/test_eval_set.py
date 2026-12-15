@@ -1915,10 +1915,10 @@ def test_task_identifier_ignores_runtime_config(field: str, value: object):
     assert ident(role_list_cfg=semantic) != baseline
 
 
-def test_eval_set_resumes_when_only_a_solver_transient_retry_limit_changes(
+def test_eval_set_resumes_when_only_a_solver_model_transient_retry_limit_changes(
     tmp_path: Path,
 ) -> None:
-    """The limit in generate() arguments or a solver's model leaves task identity alone."""
+    """The limit in a solver's model leaves task identity alone."""
 
     def capped(limit: int | None) -> Task:
         grader = get_model(
@@ -1929,10 +1929,7 @@ def test_eval_set_resumes_when_only_a_solver_transient_retry_limit_changes(
         return Task(
             name="capped",
             dataset=[Sample(input="hi")],
-            solver=[
-                generate(max_transient_retries=limit),
-                self_critique(model=grader),
-            ],
+            solver=[generate(), self_critique(model=grader)],
         )
 
     log_dir = tmp_path.as_posix()
@@ -1940,6 +1937,24 @@ def test_eval_set_resumes_when_only_a_solver_transient_retry_limit_changes(
         success, _ = eval_set(capped(limit), model="mockllm/model", log_dir=log_dir)
         assert success
     assert len(list_eval_logs(log_dir)) == 1
+
+
+def test_task_identifier_counts_a_generate_transient_retry_limit() -> None:
+    """A limit passed to generate() is a solver argument, so it changes identity."""
+
+    def ident(limit: int | None) -> str:
+        t = Task(
+            name="capped",
+            dataset=[Sample(input="hi")],
+            solver=[generate(max_transient_retries=limit)],
+        )
+        p = get_model("mockllm/model")
+        (resolved,) = resolve_tasks([t], {}, p, None, None, None)
+        return task_identifier(
+            resolved, EvalSetArgsInTaskIdentifier(config=GenerateConfig())
+        )
+
+    assert len({ident(None), ident(1), ident(0)}) == 3
 
 
 @task
