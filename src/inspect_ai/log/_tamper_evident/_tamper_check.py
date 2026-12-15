@@ -181,6 +181,10 @@ class _StoredEval(NamedTuple):
     unchecked_closed: frozenset[str] = frozenset()
     """For an eval whose records are not checked: the samples with a sample
     closing key, which the eval closed itself (not reused)."""
+    unchecked_settled: frozenset[str] = frozenset()
+    """For an eval whose records are not checked: the samples with a
+    readable sample closing record with the start record's nonce. They
+    settle a stopped sample of an earlier eval (``_closed_by_retry``)."""
 
 
 class _StoredRescore(NamedTuple):
@@ -458,10 +462,10 @@ def _read_eval(
     start = stored.get(f"{eval_id}/{START}")
     assert start is None or isinstance(start, StartRecord)
     if any(f.kind == "unreadable_record" for f in findings):
-        return _unchecked_eval(findings, start, keys)
+        return _unchecked_eval(findings, start, keys, stored)
     if start is None:
         finding("missing_start", "No start record.")
-        return _unchecked_eval(findings, None, keys)
+        return _unchecked_eval(findings, None, keys, stored)
     prior_eval_id = start.prior_eval_id
     nonce = start.nonce
 
@@ -507,7 +511,7 @@ def _read_eval(
                 f"Cannot rebuild the events of {prefix} from its records: {ex}",
                 prefix,
             )
-            return _unchecked_eval(findings, start, keys)
+            return _unchecked_eval(findings, start, keys, stored)
         closing = records.get(CLOSING)
         if closing is None:
             stopped.append(prefix)
@@ -545,14 +549,18 @@ def _read_eval(
 
 
 def _unchecked_eval(
-    findings: list[Finding], start: StartRecord | None, keys: list[str]
+    findings: list[Finding],
+    start: StartRecord | None,
+    keys: list[str],
+    records: Mapping[str, _EvalRecord],
 ) -> _StoredEval:
     """An eval whose records are not checked further, with the findings that say why.
 
     A readable start record's prior eval id and nonce stay: the retry
     lineage, and the nonce its rescores are checked against. Its sample
     closing keys (listed, even if unreadable) say which samples it closed
-    itself.
+    itself. Its readable sample closing records with that nonce still
+    settle stopped samples of earlier evals.
     """
     return _StoredEval(
         findings,
@@ -566,6 +574,13 @@ def _unchecked_eval(
             key.split("/")[1]
             for key in keys
             if _record_type(key) is SampleClosingRecord
+        ),
+        frozenset(
+            key.split("/")[1]
+            for key, record in records.items()
+            if isinstance(record, SampleClosingRecord)
+            and start is not None
+            and record.nonce == start.nonce
         ),
     )
 
@@ -791,7 +806,7 @@ def _closed_by_retry(
 ) -> bool:
     """Whether a later eval whose prior-eval chain includes ``eval_id`` closed the sample."""
     return any(
-        sample_part in e.final_attempts
+        (sample_part in e.final_attempts or sample_part in e.unchecked_settled)
         and eval_id in _prior_evals(evals, e.prior_eval_id)
         for e in evals.values()
     )

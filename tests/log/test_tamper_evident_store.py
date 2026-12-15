@@ -1481,7 +1481,12 @@ def test_retry_stops_reused_sample_not_logged(
 def test_eval_set_retry_settles_stopped_sample(
     evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
-    """s1 writes a record and the host dies: eval_set's retry closes s1, and the crashed eval stays inconclusive."""
+    """s1 writes a record and the host dies: eval_set's retry closes s1, and the crashed eval stays inconclusive.
+
+    s1 stays settled when the retry has an unreadable record of another
+    sample: the retry's events are not compared, but its readable closing
+    record of s1, with its nonce, still settles s1.
+    """
     task_file = tmp_path / "crash_task.py"
     task_file.write_text(
         CRASH_TASK.replace(
@@ -1533,6 +1538,29 @@ def test_eval_set_retry_settles_stopped_sample(
     assert [crashed_id, f"{crashed_id}/s1.1/1"] == result.stopped(), result.output
     assert result.listed("inconclusive") == [], result.output
     assert "\nNo evidence of tampering, but 1 eval inconclusive.\n" in result.output
+
+    (retry_id,) = set(tamper_check(evalhost_env, log_dir).evals) - {crashed_id}
+    record = json.loads(
+        SampleRecord(
+            eval_id=retry_id,
+            nonce=FORGED_NONCE,
+            sample=SampleAttemptRef(sample_id="s0", epoch=1, attempt=1),
+            seq=1,
+            rows=BufferRows(),
+        ).model_dump_json()
+    )
+    record["version"] = STORE_VERSION + 1
+    key = f"{retry_id}/s0.1/1/1"
+    evalhost_env.client(evalhost_env.evalhost).put_object(
+        Bucket=BUCKET,
+        Key=f"{evalhost_env.prefix}/{key}",
+        Body=json.dumps(record),
+        IfNoneMatch="*",
+    )
+    result = tamper_check_cli(evalhost_env, log_dir)
+    assert_fails_with(result, "unreadable_record")
+    assert result.listed("unreadable_record") == [key], result.output
+    assert result.listed("inconclusive") == [], result.output
 
 
 @solver

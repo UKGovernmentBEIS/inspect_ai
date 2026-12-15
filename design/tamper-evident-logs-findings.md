@@ -318,8 +318,10 @@ Store checks:
   prefix unchecked. A readable start record's `prior_eval_id` and nonce
   are kept, so the eval's retries stay linked (`prior_without_file`,
   reused samples, settled samples) and its rescores are checked against
-  the nonce. A later retry's copy of a sample that the eval closed itself
-  (it has a sample closing key) is `unstored_sample`, naming the eval.
+  the nonce. Its readable sample closing records with that nonce still
+  settle stopped samples of earlier evals. A later retry's copy of a
+  sample that the eval closed itself (it has a sample closing key) is
+  `unstored_sample`, naming the eval.
   The docs' bucket policy has a statement (`DenyEncryptionHeaders`) that
   refuses a put naming SSE-S3, SSE-KMS or DSSE-KMS encryption, so each
   record gets the bucket's default encryption.
