@@ -91,8 +91,7 @@ class FolderBackend(Backend):
         path = self.store_dir(store) / key
         try:
             return path.read_bytes()
-        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
-            # a valid key with no record can name a folder, or pass through a record
+        except FileNotFoundError:
             return None
 
     def list(self, store: str) -> list[Entry]:

@@ -23,7 +23,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from ._backend import Backend
-from ._tokens import Token, check_one_store_per_token
+from ._tokens import Token
 
 DEFAULT_MAX_RECORD_BYTES = 64 * 1024 * 1024
 
@@ -55,7 +55,10 @@ def create_app(
     Raises:
        ValueError: A token has entries for more than one store.
     """
-    check_one_store_per_token(tokens)
+    stores: dict[str, str] = {}
+    for t in tokens:
+        if stores.setdefault(t.token, t.store) != t.store:
+            raise ValueError(f"entry '{t.name}' has a token of another store")
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
     def authorize(
