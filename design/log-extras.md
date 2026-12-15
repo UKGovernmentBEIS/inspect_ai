@@ -470,7 +470,9 @@ stays private.
   `log_convert_dir` whose filesystem cannot be opened (such as `gs://` without
   `gcsfs`), gives a warning that names the log, the target and the error. Conversion never
   changes the log, its status, whether the task is retried or what `eval()`
-  returns. A run cancellation during conversion still cancels the run.
+  returns. A run cancellation during conversion still cancels the run; a
+  cancellation that only the conversion raised gives a warning, and the run
+  goes on.
   `inspect log convert --overwrite` writes the output again.
 - **Partial writes.** A failed or cancelled conversion can leave partial
   output. An EEE aggregate without its declared samples file shows it (see

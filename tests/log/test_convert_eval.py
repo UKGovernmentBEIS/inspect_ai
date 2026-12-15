@@ -1,5 +1,6 @@
 """Converting each task's log when the task ends (`log_convert` on `eval()`)."""
 
+import asyncio
 import importlib
 import inspect
 import logging
@@ -297,6 +298,84 @@ async def test_cancellation_during_conversion_propagates(
             tg.cancel_scope.cancel()
     assert calls == 1
     assert "Could not convert" not in caplog.text
+
+
+def two_tasks() -> list[Task]:
+    return [
+        Task(dataset=[Sample(input="hi", target="x")], scorer=match(), name=name)
+        for name in ("first", "second")
+    ]
+
+
+@pytest.mark.parametrize("target", ["atif", "eee"])
+@pytest.mark.parametrize("runner", ["eval", "eval_set"])
+def test_a_conversion_cancelled_on_its_own_warns_and_the_run_goes_on(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    target: str,
+    runner: str,
+) -> None:
+    """A cancellation that no cancellation of the run caused (eval() runs asyncio)."""
+
+    async def cancelled(*args: Any, **kwargs: Any) -> None:
+        future = asyncio.get_running_loop().create_future()
+        future.cancel()
+        await future
+
+    monkeypatch.setattr(log_convert_module, f"write_{target}_async", cancelled)
+    options: dict[str, Any] = dict(
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        max_tasks=1,
+        log_convert=[EEE if target == "eee" else "atif"],
+        log_convert_dir=str(tmp_path / "out"),
+    )
+    with caplog.at_level(logging.WARNING):
+        if runner == "eval":
+            logs = eval(two_tasks(), **options)
+        else:
+            success, logs = eval_set(two_tasks(), **options)
+            assert success
+    assert sorted((log.eval.task, log.status) for log in logs) == [
+        ("first", "success"),
+        ("second", "success"),
+    ]
+    assert caplog.text.count(f"to {target} was cancelled") == 2
+
+
+async def test_a_run_cancelled_during_conversion_starts_no_other_task(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = anyio.Event()
+
+    async def hang(*args: Any, **kwargs: Any) -> list[str]:
+        started.set()
+        await anyio.sleep_forever()
+        return []
+
+    monkeypatch.setattr(log_convert_module, "write_atif_async", hang)
+    logs: list[Any] = []
+
+    async def run() -> None:
+        logs.extend(
+            await eval_async(
+                two_tasks(),
+                model="mockllm/model",
+                log_dir=str(tmp_path / "logs"),
+                max_tasks=1,
+                log_convert=["atif"],
+                log_convert_dir=str(tmp_path / "out"),
+            )
+        )
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run)
+        await started.wait()
+        tg.cancel_scope.cancel()
+    # the run ends with the converting task's log, and the next task never starts
+    assert [log.eval.task for log in logs] == ["first"]
+    assert len(list_eval_logs(str(tmp_path / "logs"))) == 1
 
 
 def test_eval_retry_converts_retried_log(tmp_path: pathlib.Path) -> None:

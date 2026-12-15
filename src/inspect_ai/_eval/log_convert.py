@@ -2,6 +2,9 @@ import os
 from logging import getLogger
 from typing import Literal, NamedTuple, TypeAlias
 
+import anyio
+
+from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai._util.file import url_protocol
 from inspect_ai._util.log_layout import merged_log_for_shard
 from inspect_ai.log._formats.atif import write_atif_async
@@ -78,7 +81,8 @@ async def convert_task_log(log: EvalLog, log_convert: LogConvert) -> None:
 
     Converts only a written `success` log; other logs get a warning. A
     conversion error, or an output file that exists, gives a warning: it never
-    changes the log or the run. Cancellation is not caught.
+    changes the log or the run. A cancellation of the run propagates; one that
+    only the conversion raised gives a warning (see `_convert_target()`).
     """
     if log.status != "success" or not log.location:
         logger.warning(
@@ -88,11 +92,42 @@ async def convert_task_log(log: EvalLog, log_convert: LogConvert) -> None:
         )
         return
     for target in log_convert.targets:
-        name = "atif" if target == "atif" else "eee"
+        if not await _convert_target(log.location, target, log_convert.output_dir):
+            logger.warning(
+                f"Conversion of log {log.location} to {_target_name(target)} "
+                "was cancelled."
+            )
+
+
+async def _convert_target(
+    location: str, target: LogConvertTarget, output_dir: str
+) -> bool:
+    """Convert a log to `target` in a child task: `False` if it was cancelled.
+
+    A cancellation that no cancellation of the run caused would otherwise
+    reach the dispatcher's task screen, which absorbs it and ends the run (as
+    `_next_tasks()` in `run.py` guards against). A cancellation of the run
+    still propagates when the task group exits.
+    """
+    returned = False
+
+    async def convert() -> None:
+        nonlocal returned
         try:
             if target == "atif":
-                await write_atif_async(log.location, log_convert.output_dir)
+                await write_atif_async(location, output_dir)
             else:
-                await write_eee_async(log.location, log_convert.output_dir, target)
+                await write_eee_async(location, output_dir, target)
         except Exception as ex:
-            logger.warning(f"Could not convert log {log.location} to {name}: {ex}")
+            logger.warning(
+                f"Could not convert log {location} to {_target_name(target)}: {ex}"
+            )
+        returned = True
+
+    async with unwrap_exception_group(), anyio.create_task_group() as tg:
+        tg.start_soon(convert)
+    return returned
+
+
+def _target_name(target: LogConvertTarget) -> str:
+    return "atif" if target == "atif" else "eee"
