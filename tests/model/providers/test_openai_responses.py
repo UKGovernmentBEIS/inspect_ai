@@ -70,12 +70,17 @@ def test_openai_responses_assistant_messages():
 
 @skip_if_no_openai
 def test_openai_responses_pro_mode():
+    # Pro mode polls a background response until OpenAI finishes it. Bound the
+    # one attempt well under the 900 s pytest timeout, so a response that never
+    # finishes fails the test and is cancelled instead of killing the worker.
     log = eval(
         Task(dataset=[Sample(input="Please tell me your favorite color")]),
         model="openai/gpt-6.1-sol",
         reasoning_mode="pro",
+        attempt_timeout=600,
+        max_retries=0,
     )[0]
-    assert log.status == "success"
+    assert log.status == "success", log.error
 
 
 @skip_if_no_openai
@@ -951,6 +956,51 @@ async def test_background_response_reraises_connection_error_on_exhaustion() -> 
 
     assert exc_info.value is connection_error
     assert client.responses.retrieve.await_count == 5
+
+
+async def test_background_response_attempt_timeout_cancels_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """attempt_timeout ends a background response that never finishes.
+
+    It also cancels the job with OpenAI. `test_openai_responses_pro_mode`
+    relies on this to fail before the pytest timeout.
+    """
+    from unittest.mock import AsyncMock
+
+    import tenacity
+
+    from inspect_ai.model._model import AttemptTimeoutError
+    from inspect_ai.model._providers.openai import OpenAIAPI
+
+    queued = _completed_mock_response().model_copy(update={"status": "queued"})
+    in_progress = queued.model_copy(update={"status": "in_progress"})
+
+    model = get_model(
+        "openai/gpt-6.1-sol", api_key="test", memoize=False, responses_api=True
+    )
+    assert isinstance(model.api, OpenAIAPI)
+    responses = model.api.client.responses
+    create = AsyncMock(return_value=queued)
+    retrieve = AsyncMock(return_value=in_progress)
+    cancel = AsyncMock()
+    monkeypatch.setattr(responses, "create", create)
+    monkeypatch.setattr(responses, "retrieve", retrieve)
+    monkeypatch.setattr(responses, "cancel", cancel)
+    try:
+        with pytest.raises(tenacity.RetryError) as exc_info:
+            await model.generate(
+                "Please tell me your favorite color",
+                config=GenerateConfig(
+                    reasoning_mode="pro", attempt_timeout=1, max_retries=0
+                ),
+            )
+    finally:
+        await model.api.aclose()
+
+    assert isinstance(exc_info.value.last_attempt.exception(), AttemptTimeoutError)
+    assert create.call_args.kwargs["background"] is True
+    cancel.assert_awaited_once_with(queued.id)
 
 
 def test_fix_function_tool_parameters_string_to_dict():
