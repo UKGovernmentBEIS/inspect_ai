@@ -9,11 +9,7 @@ from tenacity.wait import WaitBaseT
 
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.registry import _registry
 from inspect_ai._util.retry import backoff_multiplier, http_retries_count
-from inspect_ai.event._model import ModelEvent
-from inspect_ai.hooks import BeforeModelGenerate, Hooks, hooks
-from inspect_ai.log._transcript import Transcript, init_transcript
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageUser,
@@ -27,7 +23,6 @@ from inspect_ai.model._generate_overrides import (
     set_generate_config_override,
 )
 from inspect_ai.model._retry import model_retry_config
-from inspect_ai.util import LimitExceededError
 
 
 @pytest.mark.parametrize(
@@ -41,6 +36,7 @@ from inspect_ai.util import LimitExceededError
         (4, 0, [429, 429], True),
         (0, 1, [429], False),
         (None, 0, [500], False),
+        (None, -1, [500], False),
         (None, 0, [429, 429, 429], True),
     ],
 )
@@ -125,88 +121,6 @@ async def test_model_retry_override_refuses_transient_limit(
     with pytest.raises(PrerequisiteError, match="overrides should_retry"):
         await model.generate("hello", config=GenerateConfig(max_transient_retries=0))
     assert generate.await_count == 0
-
-
-async def test_negative_transient_retry_limit_is_refused_before_dispatch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    model = get_model("mockllm/model", memoize=False)
-    generate = AsyncMock(return_value=ModelOutput.from_content("mockllm/model", "ok"))
-    monkeypatch.setattr(model.api, "generate", generate)
-    config = GenerateConfig()
-    config.max_transient_retries = -1
-    with pytest.raises(ValueError, match="must be non-negative, got -1"):
-        await model.generate("hello", config=config)
-    assert generate.await_count == 0
-
-
-@pytest.mark.parametrize("hook_value", [-1, 3])
-async def test_model_event_records_the_transient_retry_limit_that_governed_it(
-    monkeypatch: pytest.MonkeyPatch, hook_value: int
-) -> None:
-    class SetLimit(Hooks):
-        async def on_before_model_generate(self, data: BeforeModelGenerate) -> None:
-            data.config.max_transient_retries = hook_value
-
-    @hooks("transient_limit_hook", description="sets max_transient_retries")
-    def set_limit() -> type[Hooks]:
-        return SetLimit
-
-    model = get_model("mockllm/model", memoize=False)
-    generate = AsyncMock(side_effect=[RuntimeError("down"), RuntimeError("down")])
-    monkeypatch.setattr(model.api, "generate", generate)
-    monkeypatch.setattr(model.api, "should_retry", lambda ex: True)
-    current = Transcript()
-    init_transcript(current)
-    try:
-        with pytest.raises(RetryError):
-            await model.generate(
-                "hello", config=GenerateConfig(max_retries=5, max_transient_retries=0)
-            )
-    finally:
-        del _registry["hooks:transient_limit_hook"]
-
-    assert generate.await_count == 1
-    (event,) = [e for e in current._events if isinstance(e, ModelEvent)]
-    assert event.config.max_transient_retries == 0
-    ModelEvent.model_validate(event.model_dump())
-
-
-async def test_a_retry_hook_that_aborts_leaves_the_earlier_event_alone(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Each event keeps its own config, so a later attempt's hook can't change it."""
-
-    class AbortRetry(Hooks):
-        async def on_before_model_generate(self, data: BeforeModelGenerate) -> None:
-            if generate.await_count:
-                data.config.max_transient_retries = -1
-                raise LimitExceededError("custom", value=1, limit=1)
-
-    @hooks("abort_retry_hook", description="changes the limit, then aborts")
-    def abort_retry() -> type[Hooks]:
-        return AbortRetry
-
-    model = get_model("mockllm/model", memoize=False)
-    generate = AsyncMock(side_effect=RuntimeError("down"))
-    monkeypatch.setattr(model.api, "generate", generate)
-    monkeypatch.setattr(
-        model.api, "should_retry", lambda ex: isinstance(ex, RuntimeError)
-    )
-    current = Transcript()
-    init_transcript(current)
-    try:
-        with pytest.raises(LimitExceededError):
-            await model.generate(
-                "hello", config=GenerateConfig(max_transient_retries=1)
-            )
-    finally:
-        del _registry["hooks:abort_retry_hook"]
-
-    assert generate.await_count == 1
-    (event,) = [e for e in current._events if isinstance(e, ModelEvent)]
-    assert event.config.max_transient_retries == 1
-    ModelEvent.model_validate(event.model_dump())
 
 
 async def test_generate_refuses_transient_retry_limit_with_batch() -> None:

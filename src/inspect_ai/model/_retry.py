@@ -69,10 +69,6 @@ def model_retry_config(
     is_auth_failure: Callable[[Exception], bool] | None = None,
     max_transient_retries: int | None = None,
 ) -> ModelRetryConfig:
-    from inspect_ai.model._generate_config import refuse_negative_transient_retries
-
-    refuse_negative_transient_retries(max_transient_retries)
-
     # `model_name` is the bare provider model name and is display-oriented
     # (trace retry lines, the ctl retry_wait activity view keep showing it);
     # `qualified_model_name` is the full `provider/model` string that keys

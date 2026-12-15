@@ -441,13 +441,6 @@ def test_a_generate_config_file_cannot_smuggle_in_an_identity_bearing_field(
         resolve_eval_env({"INSPECT_EVAL_GENERATE_CONFIG": config.as_posix()})
 
 
-def test_negative_transient_limit_in_generate_config_file(tmp_path: Path) -> None:
-    config = tmp_path / "generate.yaml"
-    config.write_text("max_transient_retries: -1\n")
-    with pytest.raises(PrerequisiteError, match="max_transient_retries"):
-        resolve_eval_env({"INSPECT_EVAL_GENERATE_CONFIG": config.as_posix()})
-
-
 def test_a_generate_config_variable_beats_the_file(tmp_path: Path) -> None:
     config = tmp_path / "generate.yaml"
     config.write_text("max_connections: 10\n")
@@ -702,9 +695,8 @@ def test_a_choice_the_cli_refuses_is_refused_here() -> None:
 # --- the option's constraints, not only its conversion -----------------------
 
 CONSTRAINED: list[tuple[str, str]] = [
-    # These options use `IntRange(min=0)`.
+    # `--max-dataset-memory` is an `IntRange(min=0)`
     ("INSPECT_EVAL_MAX_DATASET_MEMORY", "-1"),
-    ("INSPECT_EVAL_MAX_TRANSIENT_RETRIES", "-1"),
     # and the concurrency ceilings are refused below one
     ("INSPECT_EVAL_MAX_SAMPLES", "0"),
     ("INSPECT_EVAL_MAX_TASKS", "-2"),

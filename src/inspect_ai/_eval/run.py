@@ -76,7 +76,6 @@ from inspect_ai.model import GenerateConfigArgs
 from inspect_ai.model._generate_config import (
     GenerateConfig,
     refuse_batch_transient_retries,
-    refuse_negative_transient_retries,
 )
 from inspect_ai.model._model import (
     Model,
@@ -572,8 +571,7 @@ def refuse_task_batch_transient_retries(
 
     Checks the task's model and its role models, each with the config it
     generates with: a role model inherits the task's limit as
-    `Model._resolve_config()` does. Also refuses a negative limit in any of
-    those configs, before the log records them.
+    `Model._resolve_config()` does.
 
     Args:
         resolved_task: The task to check.
@@ -581,17 +579,13 @@ def refuse_task_batch_transient_retries(
 
     Raises:
         PrerequisiteError: If a model would batch requests under the limit.
-        ValueError: If a config has a negative limit.
     """
-    refuse_negative_transient_retries(config.max_transient_retries)
-    refuse_negative_transient_retries(resolved_task.model.config.max_transient_retries)
     refuse_batch_transient_retries(resolved_task.model.config.merge(config))
     inherited = GenerateConfig(max_transient_retries=config.max_transient_retries)
     for role_models in (resolved_task.model_roles or {}).values():
         for role_model in (
             role_models if isinstance(role_models, list) else [role_models]
         ):
-            refuse_negative_transient_retries(role_model.config.max_transient_retries)
             refuse_batch_transient_retries(role_model.config.merge(inherited))
 
 

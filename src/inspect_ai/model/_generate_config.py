@@ -213,7 +213,7 @@ class GenerateConfig(BaseModel):
     max_retries: int | None = Field(default=None)
     """Maximum number of times to retry request, so e.g. 1 allows two attempts total (defaults to unlimited)."""
 
-    max_transient_retries: int | None = Field(default=None, ge=0)
+    max_transient_retries: int | None = Field(default=None)
     """Maximum retries per request for transient failures, excluding rate limits. The overall `max_retries` limit still applies."""
 
     timeout: int | None = Field(default=None)
@@ -508,16 +508,3 @@ def refuse_batch_transient_retries(config: GenerateConfig) -> None:
         raise PrerequisiteError(
             "max_transient_retries doesn't apply to batch mode. Use one or the other."
         )
-
-
-def refuse_negative_transient_retries(limit: int | None) -> None:
-    """Refuse a negative transient retry limit.
-
-    The field's bound applies when a config is built, not when the field is
-    assigned, and a log with a negative value can't be read back.
-
-    Raises:
-        ValueError: If the limit is negative.
-    """
-    if limit is not None and limit < 0:
-        raise ValueError(f"max_transient_retries must be non-negative, got {limit}.")

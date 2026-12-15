@@ -641,7 +641,7 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
     )
     @click.option(
         "--max-transient-retries",
-        type=click.IntRange(min=0),
+        type=int,
         help=MAX_TRANSIENT_RETRIES_HELP,
         envvar="INSPECT_EVAL_MAX_TRANSIENT_RETRIES",
     )
@@ -2807,7 +2807,7 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
 )
 @click.option(
     "--max-transient-retries",
-    type=click.IntRange(min=0),
+    type=int,
     help=MAX_TRANSIENT_RETRIES_HELP,
     envvar="INSPECT_EVAL_MAX_TRANSIENT_RETRIES",
 )

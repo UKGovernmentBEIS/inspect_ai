@@ -423,10 +423,10 @@ async def test_native_compaction_transient_retry_limit(
         assert len(calls) == 2
 
 
-async def test_native_compaction_keeps_the_limit_it_had_at_entry(
+async def test_native_compaction_takes_only_the_transient_limit_at_entry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A change to the model's config while compaction waits for a connection doesn't apply."""
+    """While compaction waits for a connection, a new total limit applies and a new transient limit doesn't."""
     calls = patch_compact(
         monkeypatch,
         [ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)],
@@ -444,11 +444,12 @@ async def test_native_compaction_keeps_the_limit_it_had_at_entry(
     monkeypatch.setattr(_concurrency, "get_or_create_semaphore", delayed)
     init_transcript(Transcript())
     model = get_model(
-        "mockllm/model", config=GenerateConfig(max_retries=1), memoize=False
+        "mockllm/model", config=GenerateConfig(max_retries=0), memoize=False
     )
     async with anyio.create_task_group() as tg:
         tg.start_soon(model.compact, _sample_messages(), [])
         await waiting.wait()
+        model.config.max_retries = 1
         model.config.max_transient_retries = 0
         proceed.set()
 

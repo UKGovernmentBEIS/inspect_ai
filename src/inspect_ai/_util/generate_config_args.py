@@ -139,13 +139,6 @@ def config_from_locals(locals: dict[str, Any]) -> GenerateConfigArgs:
                 value = parse_modalities(value)
 
             config[key] = value  # type: ignore
-
-    # a file's value skips the option's own bound
-    limit = config.get("max_transient_retries")
-    if limit is not None and limit < 0:
-        raise click.UsageError(
-            f"max_transient_retries must be non-negative, got {limit}."
-        )
     return config
 
 

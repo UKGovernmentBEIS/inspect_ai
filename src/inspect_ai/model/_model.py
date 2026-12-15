@@ -1809,9 +1809,6 @@ class Model:
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
         refuse_batch_transient_retries(config)
-        # copied at entry, so a change to the model's config while the call
-        # waits for a connection can't change the limits it retries under
-        retry_config = self._auxiliary_retry_config(config).model_copy()
 
         if not self.api._native_compaction_available():
             # raises the provider's NotImplementedError
@@ -1859,10 +1856,11 @@ class Model:
             f"{model_name}_compact", 10, key, False
         )
         async with _held_connection_slot(compact_sem.semaphore) as slot:
+            retry_config = self._auxiliary_retry_config(config)
             attempts = ModelAttempts()
-            retry_refresh = _RetryCredentialRefresh(
-                self, retry_config.max_transient_retries
-            )
+            # the request config's cap, which the event records: the model's
+            # own config can change while the call waits for a connection
+            retry_refresh = _RetryCredentialRefresh(self, config.max_transient_retries)
 
             @retry(
                 **model_retry_config(
@@ -1882,7 +1880,7 @@ class Model:
                     qualified_model_name=self.api.qualified_model_name,
                     attempts=attempts,
                     record_attempt_wait=retry_refresh.record_retry_wait,
-                    max_transient_retries=retry_config.max_transient_retries,
+                    max_transient_retries=config.max_transient_retries,
                 )
             )
             async def _compact(
@@ -2106,8 +2104,7 @@ class Model:
         # the last response received (served or from the cache), whose model
         # fallback is recorded once below, also when the check after it raises
         received: list[ModelOutput] = []
-        transient_cap = config.max_transient_retries
-        retry_refresh = _RetryCredentialRefresh(self, transient_cap)
+        retry_refresh = _RetryCredentialRefresh(self, config.max_transient_retries)
 
         @retry(
             **model_retry_config(
@@ -2127,7 +2124,7 @@ class Model:
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
-                max_transient_retries=transient_cap,
+                max_transient_retries=config.max_transient_retries,
             )
         )
         async def generate() -> tuple[ModelOutput, BaseModel]:
@@ -2149,9 +2146,6 @@ class Model:
                 config=config,
                 cache=cache_mode,
             )
-            # the retry policy was built from the entry value, so the event
-            # records that value rather than a hook's change to it
-            config.max_transient_retries = transient_cap
             _validate_model_input_media(input)
 
             event_tools = (
@@ -2922,8 +2916,7 @@ class Model:
             input=snapshot,
             tools=tools,
             tool_choice=tool_choice,
-            # a copy, so a later attempt's hook can't change this event's config
-            config=config.model_copy(),
+            config=config,
             output=output or pending_output or ModelOutput.from_content(model, ""),
             cache=cache,
             call=call,
