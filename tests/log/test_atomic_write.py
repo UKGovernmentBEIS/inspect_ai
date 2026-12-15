@@ -4,7 +4,7 @@ import os
 import stat
 import sys
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 from unittest import mock
 
 import pytest
@@ -243,6 +243,21 @@ class TestAtomicWriteFileMode:
         assert stat.S_IMODE(target.stat().st_mode) == 0o664
         assert target.read_bytes() == b"new"
 
+    def test_mode_of_a_replaced_entry_that_is_not_a_file_is_kept(
+        self, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "log.eval"
+        os.mkfifo(target, 0o600)
+
+        umask = os.umask(0o022)
+        try:
+            atomic_write_bytes(str(target), b"new")
+        finally:
+            os.umask(umask)
+
+        assert target.read_bytes() == b"new"
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
     def test_existing_mode_applies_before_anything_is_written(
         self, tmp_path: Path
     ) -> None:
@@ -387,9 +402,12 @@ class TestAtomicWriteInterruption:
         assert len(temp_files) == 0, "Ctrl-C should not leak a temp file"
 
 
-def _link_outside(
-    tmp_path: Path, name: str, referent_exists: bool
-) -> tuple[Path, Path]:
+class _Link(NamedTuple):
+    link: Path
+    referent: Path
+
+
+def _link_outside(tmp_path: Path, name: str, referent_exists: bool) -> _Link:
     """Link `name` in a log directory to a file outside it.
 
     Skips where the platform does not let this user create links.
@@ -404,7 +422,7 @@ def _link_outside(
     link = log_dir / name
     link.unlink(missing_ok=True)
     symlink_or_skip(link, referent)
-    return link, referent
+    return _Link(link=link, referent=referent)
 
 
 def _assert_not_followed(link: Path, referent: Path, referent_exists: bool) -> None:

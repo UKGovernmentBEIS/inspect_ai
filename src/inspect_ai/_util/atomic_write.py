@@ -110,6 +110,46 @@ def link_refused(path: str) -> OSError:
 
 
 @contextmanager
+def write_in_place(path: str, *, make_parents: bool = True) -> Iterator[BinaryIO]:
+    """Open a local file for writing as a plain open does, refusing a link.
+
+    For files that are overwritten in place and not replaced: an existing
+    file keeps its owner, group, mode and ACL, and the write is not atomic.
+    A symbolic link at ``path`` is refused by the open itself
+    (``O_NOFOLLOW``), so no link made before the open is written through.
+
+    Windows has no such open. There the file is written with
+    :func:`atomic_write`, which refuses a link it finds and replaces one made
+    after its check, so the file is a new file after each write.
+
+    Args:
+        path: Absolute local path of the file.
+        make_parents: Create missing parent directories.
+
+    Raises:
+        OSError: ``path`` is a symbolic link.
+    """
+    if not hasattr(os, "O_NOFOLLOW"):
+        with atomic_write(path, fsync=False, make_parents=make_parents) as f:
+            yield f
+        return
+
+    if make_parents:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    # the flags of a plain open for writing, and no link followed at the name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o666)
+    except OSError as ex:
+        # the check after the failed open only chooses the message
+        if os.path.islink(path):
+            raise link_refused(path) from ex
+        raise
+    with os.fdopen(fd, "wb") as f:
+        yield cast(BinaryIO, f)
+
+
+@contextmanager
 def atomic_write(
     target_path: str,
     fsync: bool = True,
@@ -206,18 +246,13 @@ def atomic_write(
     if entry is not None and stat.S_ISLNK(entry.st_mode):
         raise link_refused(target_path)
 
-    # A rewrite keeps the mode of the regular file it replaces (the umask
-    # default would otherwise reset the file's previous permissions). For new
-    # targets the umask default is what `open(..., "wb")` would have produced
-    # via the previous fsspec local path.
+    # A rewrite keeps the mode of the entry it replaces (the umask default
+    # would otherwise reset the file's previous permissions). For new targets
+    # the umask default is what `open(..., "wb")` would have produced via the
+    # previous fsspec local path.
     target_mode_existing: int | None = None
-    if (
-        mode is None
-        and _KEEPS_MODE
-        and entry is not None
-        and stat.S_ISREG(entry.st_mode)
-    ):
-        target_mode_existing = entry.st_mode & 0o777
+    if mode is None and _KEEPS_MODE and entry is not None:
+        target_mode_existing = stat.S_IMODE(entry.st_mode)
 
     # The temp file is created with the mode it is to have, so the data is
     # never readable more widely than that, and the kernel applies the current

@@ -838,9 +838,12 @@ def test_log_dir_file_rewrite_keeps_the_file(
     target = tmp_path / "logs.json"
     write_log_dir_file(str(target), b"{}")
     os.chmod(target, previous_mode)
-    other_groups = [gid for gid in os.getgroups() if gid != os.getegid()]
-    if other_groups:
-        os.chown(target, -1, other_groups[0])
+    # a second group, where this user has one it can give the file
+    for gid in os.getgroups():
+        if gid != os.getegid():
+            with contextlib.suppress(OSError):
+                os.chown(target, -1, gid)
+                break
     os.link(target, tmp_path / "hard-link")
     before = target.stat()
 
@@ -873,7 +876,7 @@ def test_log_dir_file_rewrite_keeps_an_acl(tmp_path: Path) -> None:
         struct.pack("<HHI", tag, perm, qualifier)
         for tag, perm, qualifier in [
             (1, 6, 0xFFFFFFFF),
-            (2, 4, os.getuid() + 1),
+            (2, 4, os.getuid()),
             (4, 0, 0xFFFFFFFF),
             (16, 4, 0xFFFFFFFF),
             (32, 0, 0xFFFFFFFF),

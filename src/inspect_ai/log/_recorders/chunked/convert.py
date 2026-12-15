@@ -18,7 +18,7 @@ from pydantic import BaseModel, JsonValue
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
-from inspect_ai._util.atomic_write import atomic_write
+from inspect_ai._util.atomic_write import write_in_place
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import exists, file, filesystem, local_path
 from inspect_ai._util.json import to_json_safe
@@ -202,9 +202,8 @@ async def _convert_log_file(
 
             temp.seek(0)
             if filesystem(output_file).is_local():
-                # not `file()`, which follows a link at the name; no fsync, as
-                # before
-                with atomic_write(local_path(output_file), fsync=False) as output:
+                # not `file()`, which follows a link at the name
+                with write_in_place(local_path(output_file)) as output:
                     shutil.copyfileobj(temp, output)
             else:
                 with file(output_file, "wb") as output:

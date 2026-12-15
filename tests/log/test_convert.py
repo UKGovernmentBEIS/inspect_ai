@@ -2,6 +2,7 @@ import json
 import pathlib
 import re
 import shutil
+import sys
 import zipfile
 from typing import Any, Callable, Literal, NamedTuple
 
@@ -177,6 +178,26 @@ def test_convert_file_refuses_a_link_at_the_output(
     assert link.is_symlink()
     assert list(outside.iterdir()) == []
     assert not list(output_dir.glob(".inspect_tmp_*"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX inode and mode")
+def test_chunked_convert_in_place_keeps_the_file(tmp_path: pathlib.Path):
+    source = (
+        _TESTS_DIR
+        / "test_list_logs/2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
+    )
+    log_file = tmp_path / source.name
+    shutil.copyfile(source, log_file)
+    log_file.chmod(0o640)
+    before = log_file.stat()
+    original = log_file.read_bytes()
+
+    convert_eval_logs_to_chunked(str(log_file), str(tmp_path), overwrite=True)
+
+    after = log_file.stat()
+    assert log_file.read_bytes() != original
+    assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+    assert [path.name for path in tmp_path.iterdir()] == [log_file.name]
 
 
 def _nested_log_dir(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
