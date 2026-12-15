@@ -6304,7 +6304,6 @@
           "max_transient_retries": {
             "anyOf": [
               {
-                "minimum": 0.0,
                 "type": "integer"
               },
               {

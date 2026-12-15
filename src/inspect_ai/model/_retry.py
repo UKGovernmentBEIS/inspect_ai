@@ -69,6 +69,11 @@ def model_retry_config(
     is_auth_failure: Callable[[Exception], bool] | None = None,
     max_transient_retries: int | None = None,
 ) -> ModelRetryConfig:
+    # like max_retries the field has no lower bound: a negative cap allows no
+    # transient retries, as 0 does
+    if max_transient_retries is not None:
+        max_transient_retries = max(max_transient_retries, 0)
+
     # `model_name` is the bare provider model name and is display-oriented
     # (trace retry lines, the ctl retry_wait activity view keep showing it);
     # `qualified_model_name` is the full `provider/model` string that keys

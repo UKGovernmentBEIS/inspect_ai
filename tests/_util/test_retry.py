@@ -37,6 +37,7 @@ from inspect_ai.model._retry import model_retry_config
         (0, 1, [429], False),
         (None, 0, [500], False),
         (None, -1, [500], False),
+        (None, -1, [429], True),
         (None, 0, [429, 429, 429], True),
     ],
 )
