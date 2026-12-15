@@ -11,7 +11,7 @@ from pathlib import Path
 import uvicorn
 
 from inspect_ai.log._tamper_evident._http import TOKEN_ENV, HttpStore
-from inspect_ai.log._tamper_evident._server import Token, create_app
+from inspect_ai.log._tamper_evident._server import Backend, Token, create_app
 from inspect_ai.log._tamper_evident._server._app import DEFAULT_MAX_RECORD_BYTES
 from inspect_ai.log._tamper_evident._server._serve import prepare_root
 from inspect_ai.log._tamper_evident._tamper_check import (
@@ -45,10 +45,11 @@ def http_tamper_evident_server(
     root: Path,
     tokens: Sequence[Token] = TOKENS,
     max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
+    backend: Backend | None = None,
 ) -> Iterator[str]:
-    """Serve ``root`` on a free loopback port; yields the endpoint (``http://127.0.0.1:<port>``)."""
+    """Serve ``root`` (or ``backend``) on a free loopback port; yields the endpoint (``http://127.0.0.1:<port>``)."""
     port = _free_port()
-    app = create_app(prepare_root(root, tokens), tokens, max_record_bytes)
+    app = create_app(backend or prepare_root(root, tokens), tokens, max_record_bytes)
     server = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
     )

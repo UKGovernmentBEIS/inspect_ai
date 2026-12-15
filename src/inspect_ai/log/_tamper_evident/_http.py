@@ -154,6 +154,8 @@ def _url_problem(url: str, parts: SplitResult) -> str | None:
         port = parts.port  # raises for a port that is not a number from 0 to 65535
     except ValueError:
         return "the port is not valid"
+    if port is None and parts.netloc.endswith(":"):
+        return "the port is empty"
     if port == 0:
         # a server may take 0 as "any free port"; the client would send to the scheme's default
         return "the port must be from 1 to 65535"
@@ -181,7 +183,8 @@ class HttpStore(TamperEvidentStore):
         url_format = "Tamper-evident store URL must be http(s)://host[:port]/<store>"
         try:
             parts = urlsplit(url)
-        except ValueError:
+            httpx.URL(url)
+        except (ValueError, httpx.InvalidURL):
             # never the parser's message: it may quote the URL's credentials
             raise ValueError(f"{url_format}: it cannot be parsed.") from None
         problem = _url_problem(url, parts)
@@ -198,7 +201,7 @@ class HttpStore(TamperEvidentStore):
         token = self._token if self._token is not None else os.environ.get(TOKEN_ENV)
         if not token:
             raise TamperEvidentStoreError(
-                f"The tamper-evident store {self.url} needs a token in {TOKEN_ENV}."
+                f"The tamper-evident store needs a token in {TOKEN_ENV}."
             )
         if not TOKEN_CHARS.fullmatch(token):
             raise TamperEvidentStoreError(

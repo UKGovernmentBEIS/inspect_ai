@@ -23,7 +23,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from ._backend import Backend
-from ._tokens import Token
+from ._tokens import Token, check_one_store_per_token
 
 DEFAULT_MAX_RECORD_BYTES = 64 * 1024 * 1024
 
@@ -45,7 +45,11 @@ def create_app(
        backend: Keeps the records.
        tokens: Which token may append to or read which store.
        max_record_bytes: Largest record a write may send.
+
+    Raises:
+       ValueError: A token has entries for more than one store.
     """
+    check_one_store_per_token(tokens)
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
     def authorize(
@@ -85,9 +89,9 @@ def create_app(
                     413, f"Records are at most {max_record_bytes} bytes."
                 )
             chunks.append(chunk)
-        created = await anyio.to_thread.run_sync(
-            backend.create, store, key, b"".join(chunks)
-        )
+        body = b"".join(chunks)
+        chunks.clear()
+        created = await anyio.to_thread.run_sync(backend.create, store, key, body)
         if not created:
             raise HTTPException(409, "The key exists.")
         return Response(status_code=201)

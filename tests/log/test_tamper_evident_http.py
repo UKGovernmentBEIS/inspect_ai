@@ -9,6 +9,7 @@ import ssl
 import sys
 import threading
 import traceback
+import tracemalloc
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from test_helpers.tamper_evident_http import (
 
 from inspect_ai._cli.log import log_command
 from inspect_ai.log._tamper_evident._http import TOKEN_ENV, HttpStore, http_client
-from inspect_ai.log._tamper_evident._server import Token
+from inspect_ai.log._tamper_evident._server import Backend, Entry, Token, create_app
 from inspect_ai.log._tamper_evident._server._backend import make_dirs_durable
 from inspect_ai.log._tamper_evident._server._serve import prepare_root
 from inspect_ai.log._tamper_evident._server._tokens import read_tokens
@@ -222,6 +223,58 @@ def test_token_in_two_stores_refused_without_token(tmp_path: Path) -> None:
         read_tokens(tokens)
     assert "more than one store: entry 0 (store a), entry 2 (store b)" in str(ex.value)
     assert "SECRET" not in "".join(traceback.format_exception(ex.value))
+
+
+def test_create_app_refuses_token_in_two_stores(tmp_path: Path) -> None:
+    """A relay passes tokens to ``create_app`` without the token file."""
+    tokens = [
+        Token(name="a", token="SECRET-1", role="append", store="a"),
+        Token(name="b", token="SECRET-1", role="read", store="b"),
+    ]
+    with pytest.raises(ValueError) as ex:
+        create_app(prepare_root(tmp_path / "root", TOKENS), tokens)
+    assert "entry 0 (store a), entry 1 (store b)" in str(ex.value)
+    assert "SECRET" not in "".join(traceback.format_exception(ex.value))
+
+
+class _MemoryAtCreate(Backend):
+    """Records the traced memory in use when ``create`` is called."""
+
+    def __init__(self) -> None:
+        self.in_use = 0
+
+    def create(self, store: str, key: str, body: bytes) -> bool:
+        self.in_use = tracemalloc.get_traced_memory()[0]
+        return True
+
+    def read(self, store: str, key: str) -> bytes | None:
+        return None
+
+    def list(self, store: str) -> list[Entry]:
+        return []
+
+
+def test_put_chunks_released_before_backend(tmp_path: Path) -> None:
+    """During the backend's write the app holds the body once, not also its chunks.
+
+    The client streams small chunks, so only the server holds the body.
+    """
+    size = 8 * 1024 * 1024
+    backend = _MemoryAtCreate()
+    with http_tamper_evident_server(tmp_path, backend=backend) as endpoint:
+        tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            response = httpx.put(
+                _records(endpoint),
+                params={"key": "e/start"},
+                content=(b"x" * 65536 for _ in range(size // 65536)),
+                headers=_auth(APPEND_TOKEN),
+            )
+        finally:
+            tracemalloc.stop()
+    assert response.status_code == 201
+    assert backend.in_use - before < 1.5 * size
 
 
 @pytest.mark.skipif(
@@ -488,6 +541,8 @@ def test_no_proxy_on_loopback(endpoint: str, monkeypatch: pytest.MonkeyPatch) ->
         "http://host/Evals",
         "http://host:99999/evals",
         "http://host:0/evals",
+        "http://host:/evals",
+        "http://[::1]:/evals",
         "http://host:SECRET/evals",
         "http://127.1/evals",
         "http://0x7f000001/evals",
@@ -515,6 +570,7 @@ def test_bad_url_refused(url: str) -> None:
         "http://user:SECRET@[v1.SECRET]/evals",
         "http://user:SECRET@[::1/evals",
         "http://user:SECRET@[SECRET]/evals?q=SECRET",
+        "http://[v1.SECRET]/evals",
     ],
 )
 def test_unparseable_url_refused_without_echo(url: str) -> None:
@@ -589,8 +645,9 @@ def test_store_from_url_does_no_io(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_missing_token_fails_on_first_write(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(TOKEN_ENV, raising=False)
-    with pytest.raises(TamperEvidentStoreError, match=TOKEN_ENV):
+    with pytest.raises(TamperEvidentStoreError, match=TOKEN_ENV) as ex:
         HttpStore(STORE_URL).write("e/start", b"{}")
+    assert "store.example" not in str(ex.value)
 
 
 def test_probe_error_has_no_record_body(

@@ -822,7 +822,8 @@ HTTP store:
   starts receives the tokens sent to it. `https` on loopback prevents this.
 - One maximum record size; no quotas. A full disk fails writes and stops
   evals. The app holds each body in memory, so server memory can reach the
-  maximum record size times the number of writes at once.
+  maximum record size times the number of writes at once, and briefly
+  twice that for a write while it joins the received chunks.
 - A key segment is a file or a folder: an append-token holder can create a
   record where a later key (a rescore's, say) needs a folder, and that
   write fails. Denial of service within one store, like creating another
