@@ -497,8 +497,9 @@ def _read_samples_df_serial(
 def sample_messages_from_events(
     events: list[Event], filter: Callable[[ChatMessage], bool] | None
 ) -> list[ChatMessage]:
-    # don't yield the same event twice
-    ids: set[str] = set()
+    # don't yield the same message twice: messages with an id are the same when
+    # their ids are, others when their text is (tagged so the two never match)
+    keys: set[tuple[str, str]] = set()
 
     # we need to look at the full input to every model event and add
     # messages we haven't seen before
@@ -509,10 +510,14 @@ def sample_messages_from_events(
                 [event.output.message] if not event.output.empty else []
             )
             for message in event_messages:
-                id = message.id or message_as_str(message)
-                if id not in ids:
+                key = (
+                    ("id", message.id)
+                    if message.id
+                    else ("text", message_as_str(message))
+                )
+                if key not in keys:
                     messages.append(message)
-                    ids.add(id)
+                    keys.add(key)
 
     # remove duplicated assistant messages (can happen in agent bridge or any other
     # time that the message list is fully re-constituted)

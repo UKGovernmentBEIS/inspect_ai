@@ -1013,3 +1013,25 @@ def test_messages_without_ids_are_told_apart_by_their_text() -> None:
     listed = sample_messages_from_events([event], None)
 
     assert [m.text for m in listed] == [USER_TURN, OTHER_USER_TURN]
+
+
+def test_message_id_equal_to_another_messages_text_is_kept() -> None:
+    """A message whose id equals the text of a message without an id is listed too."""
+    from inspect_ai.analysis._dataframe.samples.table import (
+        sample_messages_from_events,
+    )
+
+    without_id = ChatMessageUser(content="hello").model_copy(update={"id": None})
+    with_id = ChatMessageUser(content="other", id=extract.message_as_str(without_id))
+    event = ModelEvent(
+        model="mockllm/model",
+        input=[without_id, with_id],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=ModelOutput(),
+    )
+
+    listed = sample_messages_from_events([event], None)
+
+    assert [m.text for m in listed] == ["hello", "other"]

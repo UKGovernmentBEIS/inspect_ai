@@ -758,13 +758,13 @@ def test_condense_event_preserves_sample_attachments():
     # Condense again (simulating what happens during eval)
     condensed = condense_sample(sample, log_images=True)
 
-    # Verify the content of every original attachment is still present (the
-    # log's keys predate content_key, so condensing may store it under a new
-    # key) and that the sample resolves as before
-    assert set(sample.attachments.values()) <= set(condensed.attachments.values())
-    assert resolve_sample_attachments(condensed, "full").model_dump(
-        exclude={"attachments"}
-    ) == resolve_sample_attachments(sample, "full").model_dump(exclude={"attachments"})
+    # Verify attachments are preserved and possibly extended
+    assert len(condensed.attachments) >= initial_attachment_count
+
+    # Verify all original attachments are still present
+    for key, value in sample.attachments.items():
+        assert key in condensed.attachments
+        assert condensed.attachments[key] == value
 
 
 def test_condense_event_function() -> None:
@@ -2538,9 +2538,7 @@ def test_surrogate_and_its_escape_text_are_kept_apart() -> None:
 def test_log_with_mm3_keys_reads_and_condenses_unchanged() -> None:
     """A log whose attachments are keyed by mm3 hash reads, and condenses again, as before.
 
-    Condensing it again stores its content under content keys. The completion
-    of each model event, which logs before 0.3.123 copied from the first
-    choice's text (a reference), follows that text to its new key.
+    Condensing it again keeps each attachment under its existing key.
     """
     log_file = (
         Path(__file__).parent
@@ -2560,68 +2558,9 @@ def test_log_with_mm3_keys_reads_and_condenses_unchanged() -> None:
             assert not event.output.completion.startswith(ATTACHMENT_PROTOCOL)
             assert event.output.completion == event.output.choices[0].message.text
 
-        rewritten = resolve_sample_attachments(condense_sample(sample), "full")
+        condensed = condense_sample(sample)
+        assert condensed.attachments == sample.attachments
+        rewritten = resolve_sample_attachments(condensed, "full")
         assert rewritten.model_dump(exclude={"attachments"}) == resolved.model_dump(
             exclude={"attachments"}
         )
-
-
-def test_rewrite_follows_legacy_completion_joined_from_parts() -> None:
-    """A legacy completion joined from several text parts follows each part's new key.
-
-    Logs before 0.3.123 copied the completion from the first choice's text,
-    which joins the message's text parts, here an inline part and two parts
-    held as attachments under mm3 keys.
-    """
-    inline = "inline part"
-    first = "first attached part " + ("a" * 200)
-    second = "second attached part " + ("b" * 200)
-    attachments = {mm3_hash(first): first, mm3_hash(second): second}
-    output = ModelOutput.model_validate(
-        {
-            "model": "test-model",
-            "choices": [
-                ChatCompletionChoice(
-                    message=ChatMessageAssistant(
-                        content=[
-                            ContentText(text=inline),
-                            *(
-                                ContentText(text=f"{ATTACHMENT_PROTOCOL}{key}")
-                                for key in attachments
-                            ),
-                        ]
-                    )
-                )
-            ],
-        }
-    )
-    assert output.completion == output.message.text
-    sample = EvalSample(
-        id="sample",
-        epoch=1,
-        input="input",
-        target="target",
-        events=[
-            ModelEvent(
-                model="test-model",
-                input=[ChatMessageUser(content="hello")],
-                tools=[],
-                tool_choice="auto",
-                config=GenerateConfig(),
-                output=output,
-            )
-        ],
-        attachments=attachments,
-    )
-    joined = "\n".join([inline, first, second])
-
-    rewritten = condense_sample(sample)
-
-    [event] = rewritten.events
-    assert isinstance(event, ModelEvent)
-    assert event.output.completion == event.output.message.text
-    assert set(rewritten.attachments) == {content_key(first), content_key(second)}
-    [resolved] = resolve_sample_attachments(rewritten, "full").events
-    assert isinstance(resolved, ModelEvent)
-    assert resolved.output.completion == joined
-    assert resolved.output.message.text == joined

@@ -409,7 +409,7 @@ class AgentBridge:
         # restores to the original input on checkpoint resume).
         initial_messages = [m for m in self._compaction_prefix if m.role != "system"]
         self._initial_fps = [_message_fingerprint(m) for m in initial_messages]
-        self._initial_refs = [_condensed_refs(m) for m in initial_messages]
+        self._initial_refs = [_condensed_ref(m) for m in initial_messages]
         self._initial_texts = [shown_text(m.content).strip() for m in initial_messages]
         self._tracked_fps: list[_MessageFingerprint] | None = None
         self._tracked_calls = 0
@@ -1467,13 +1467,13 @@ class AgentBridge:
             return _Descent.NO
         quoted = False
         contained = False
-        for (message, fp), initial, refs, initial_text in zip(
+        for (message, fp), initial, ref, initial_text in zip(
             non_system,
             self._initial_fps,
             self._initial_refs,
             self._initial_texts,
         ):
-            position = _position_descent(message, fp, initial, refs, initial_text)
+            position = _position_descent(message, fp, initial, ref, initial_text)
             if position is _Descent.NO:
                 return _Descent.NO
             quoted = quoted or position is _Descent.QUOTED
@@ -1676,7 +1676,7 @@ def _position_descent(
     message: ChatMessage,
     fp: _MessageFingerprint,
     initial: _MessageFingerprint,
-    refs: tuple[str, ...],
+    ref: str,
     initial_text: str,
 ) -> "_Descent":
     """Grade how one aligned message anchors on its initial counterpart.
@@ -1706,33 +1706,27 @@ def _position_descent(
     if fp.role != initial.role:
         return _Descent.NO
     text = shown_text(message.content)
-    if text in refs:
+    if text == ref:
         return _Descent.EXACT
     stripped = text.strip()
     if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
         interior = stripped[1:-1].strip()
-        if interior in refs or (initial_text and interior == initial_text):
+        if interior == ref or (initial_text and interior == initial_text):
             return _Descent.QUOTED
     if (
         len(initial_text) >= _ANCHOR_CONTAINMENT_MIN_CHARS and initial_text in text
-    ) or any(ref in text for ref in refs):
+    ) or ref in text:
         return _Descent.CONTAINED
     return _Descent.NO
 
 
-def _condensed_refs(message: ChatMessage) -> tuple[str, ...]:
-    """The attachment references a message condenses to.
+def _condensed_ref(message: ChatMessage) -> str:
+    """The attachment reference a message condenses to.
 
     Transcript condensation replaces long text with
     ``attachment://<content_key-of-text>`` (see `inspect_ai.log._condense`).
-    Inspect versions before `content_key` used the text's mm3 hash, and a
-    scaffold's history restored from their checkpoints can still hold such a
-    reference, so both forms anchor.
     """
-    text = shown_text(message.content)
-    return tuple(
-        f"{ATTACHMENT_PROTOCOL}{key}" for key in (content_key(text), mm3_hash(text))
-    )
+    return f"{ATTACHMENT_PROTOCOL}{content_key(shown_text(message.content))}"
 
 
 def _extends(prefix: list[_MessageFingerprint], fps: list[_MessageFingerprint]) -> bool:
