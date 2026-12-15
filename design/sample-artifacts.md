@@ -341,8 +341,8 @@ reach a later flush. If that restore fails, it is a failure to persist the
 log, on the existing failure path, and nothing more is published from that
 temp zip. An empty artifact is valid; it is stored, copied and read like any
 other. A write holds the zip writer for its duration, so flushes, record
-writes, other writes and recorder-served reads wait for it, and a flush never copies a
-half-written member. Between two writes of one name, the one that completes
+writes, other writes and recorder-served reads wait for it, and a flush
+never copies a half-written member. Between two writes of one name, the one that completes
 last wins. Every write appends a new member, even when its content equals a
 member already in the zip.
 
@@ -394,8 +394,8 @@ duplicate entry under one member name.** Members under the key of a record it
 inherited (a retry seed's) are kept as carried, since the writer does not
 read inherited bodies; the next writer that writes that key's record drops
 them if unlisted. A dropped entry's bytes are dead for compaction, which
-reclaims them at a successful finish above its threshold; otherwise they stay in the file. Until
-the finish, dead members stay in the central directory and reach flushed
+reclaims them at a successful finish above its threshold; otherwise they
+stay in the file. Until the finish, dead members stay in the central directory and reach flushed
 copies, so no running attempt can lose a member it was told it saved.
 
 An attempt starts with an empty set: a `retry_on_error` retry, a requeued
