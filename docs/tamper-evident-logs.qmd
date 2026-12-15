@@ -67,7 +67,7 @@ See [Tamper-check edge cases](https://github.com/UKGovernmentBEIS/inspect_ai/blo
 
 ## Store Setup
 
-There are two kinds of store: an S3 bucket (`s3://<bucket>/<prefix>`), set up below, and an HTTP store (`http(s)://<host>:<port>/<store>`), which Inspect can serve from a folder (see [HTTP Store](#http-store)).
+There are two kinds of store: an S3 bucket (`s3://<bucket>/<prefix>`), set up below, and an HTTP store (`http(s)://<host>:<port>/<store>`), which Inspect can serve from a folder (see [HTTP Store](#http-store)). To try the feature on one machine in a few minutes, start with the [HTTP quick start](#http-quick-start). For protection against people who can reach the store's own storage, use S3 (see [HTTP Store Compared with S3](#http-store-compared-with-s3)).
 
 To set up an S3 store you'll use two AWS accounts:
 
@@ -181,6 +181,48 @@ Here are the steps required to create the store:
 
 The `inspect log tamper-store serve` command serves HTTP stores from a folder. Each record is a file, and the server creates a record only if its key does not exist: there is no request that changes, deletes or overwrites one. Each store is one name in the store URL and one folder on the server, and each token covers one store with one role: `append` for eval hosts and `read` for the checker.
 
+#### HTTP Quick Start
+
+To try tamper-evident logs on one machine, with no AWS account and no model API key, run these commands in an empty folder. They write a token file with two demo tokens, start the server on loopback, run a three-sample eval with the `mockllm` model, and check its log:
+
+``` bash
+cat > tokens.json <<'EOF'
+[
+  {"name": "eval-host", "token": "demo-append-token", "role": "append", "store": "demo"},
+  {"name": "checker", "token": "demo-read-token", "role": "read", "store": "demo"}
+]
+EOF
+
+cat > task.py <<'EOF'
+from inspect_ai import Task, task
+from inspect_ai.dataset import Sample
+from inspect_ai.scorer import includes
+from inspect_ai.solver import generate
+
+@task
+def hello():
+    return Task(
+        dataset=[Sample(input="hi", target="Default") for _ in range(3)],
+        solver=generate(),
+        scorer=includes(),
+    )
+EOF
+
+inspect log tamper-store serve store-root --tokens tokens.json --port 7577 &
+sleep 3
+
+INSPECT_TAMPER_EVIDENT_TOKEN=demo-append-token inspect eval task.py \
+  --model mockllm/model --log-dir logs \
+  --tamper-evident-store http://127.0.0.1:7577/demo
+
+INSPECT_TAMPER_EVIDENT_TOKEN=demo-read-token inspect log tamper-check logs \
+  --store http://127.0.0.1:7577/demo
+```
+
+The check ends with `No evidence of tampering.` Stop the server with `kill %1`. The demo tokens are fine on loopback; for anything else, follow the steps below.
+
+#### Running the Server
+
 1.  Write the token file, a JSON list with one entry per token and store. Use long random tokens (for example from `python -c "import secrets; print(secrets.token_urlsafe(32))"`), and give each eval host's token only the `append` role:
 
     ``` json
@@ -221,15 +263,49 @@ docker run -v tamper-store:/data -v /etc/tamper-store/tokens.json:/run/secrets/t
 
 Across a network, use `https`: pass `--ssl-keyfile` and `--ssl-certfile`, or put a TLS proxy in front of the server. With plain `http`, the tokens and each eval's nonce cross the network in clear text. For a loopback URL (`localhost`, a name under `.localhost`, or a loopback IP address), the client ignores proxy environment variables. It refuses an IP address written in a non-canonical form, such as `127.1`. It never follows redirects. Error messages never show the store URL or a token.
 
-Things to know about the HTTP store:
+#### HTTP Store Compared with S3
 
--   **The operator is trusted.** Whoever controls the server, its folder or its token file can change any record. Unlike S3 with Object Lock in COMPLIANCE mode, nothing stops them. Use S3 where this matters.
--   **No versions.** The server keeps one value per key, so the checker cannot report an overwrite or a delete the way it does on S3.
+The HTTP server is meant for trying the feature, and for setups where you trust whoever runs the server. What it gives you: an eval host with an append token can only create records. It cannot read, overwrite or delete them, so a compromised eval process cannot rewrite the events the store has confirmed, and edits to a finished `.eval` file show up in the check.
+
+What it does not give you, compared with an S3 bucket set up as above (Object Lock in COMPLIANCE mode, versioning, a separate AWS account):
+
+-   **No protection against insiders.** Anyone who can write to the server's folder or token file (its operator, root on its machine, anyone who can restore a backup over it) can change or delete records after the fact, and nothing detects it: the checker compares the `.eval` files with whatever the folder holds. On S3 in COMPLIANCE mode, nobody can delete or overwrite a stored version until its retention period ends, not even the bucket account's root user.
+-   **No versions.** The server keeps one value per key. On S3 an overwrite or a delete leaves the earlier version, and the checker reports it.
+-   **No retention lock.** Records last only as long as the folder does.
+-   **One disk.** The records are only as durable as the disk under the folder, where S3 Standard keeps each object in several Availability Zones.
+-   **No independent audit trail.** Nothing outside the server's machine records who wrote, changed or deleted a record.
+
+Where any of these matter, use S3, or your own server in front of an append-only service (see [Writing Your Own Server](#writing-your-own-server)).
+
+Other things to know about the HTTP store:
+
 -   **File names.** Each key segment is a file name. The server refuses a key segment over 255 bytes, the usual file name limit, so a sample id whose URL-encoded form is longer (about 29 CJK characters) fails its write and stops the eval; S3 accepts it. On a case-insensitive filesystem (the default on macOS and Windows), two sample ids that differ only in case map to one file, and the second write fails. On Windows, a sample id that is a reserved device name (such as `con` or `nul`) cannot be stored.
 -   **One filesystem.** `ROOT/tmp` and `ROOT/stores` must be on one filesystem that supports hard links.
 -   **Windows.** Windows cannot fsync a folder, so on Windows a power loss right after a write was confirmed can lose the record. Run the server on Linux or macOS where this matters.
 -   **Size.** A record over the maximum size (64 MiB by default, `--max-record-bytes`) is refused and stops the eval. The server holds each record in memory while it writes it, so its memory use can reach the maximum size times the number of writes at once, and briefly twice that for a write while it joins the received parts. There are no quotas: when the disk is full, writes fail and evals stop.
 -   **Keys that block later keys.** Each key segment is a file or a folder. A holder of an append token can create a record at a key that a later write needs as a folder, for example under `rescores/`, and that later write then fails. This is a denial of service within one store, like creating another eval's keys first, and it stays after the token is removed.
+
+#### Writing Your Own Server
+
+The HTTP protocol below is the integration point for other append-only services. We expect you to write your own server in front of the service you trust, for example a transparency log such as Trillian or Tessera, immudb, or cloud WORM storage. Inspect needs no change to use it: eval hosts and the checker take its URL like any HTTP store.
+
+You can write the server in any language from this specification. In Python, you can instead subclass `Backend` (methods `create(store, key, body) -> bool`, `read(store, key) -> bytes | None` and `list(store) -> list[Entry]`) and serve `create_app(backend, tokens)` from `inspect_ai.log._tamper_evident._server` with uvicorn. `create_app` handles tokens, key rules and the size cap, so the backend only stores records.
+
+The protocol (version 1). `<store>` is the store name from the URL (lowercase letters, digits, `_` and `-`):
+
+| Request | Token role | Responses |
+|----|----|----|
+| `PUT /v1/stores/<store>/records?key=<key>`, body = the record | `append` | `201` once the record is durable; `409` if the key exists (never replace it); `400` bad key; `413` too large |
+| `GET /v1/stores/<store>/records?key=<key>` | `read` | `200` with the exact bytes written; `404` no record |
+| `GET /v1/stores/<store>/keys` | `read` | `200` with a JSON array of `{"key": "<key>", "arrival": "<time>"}`, one for every record in the store |
+
+-   **Tokens.** Each request has `Authorization: Bearer <token>`. No token or an unknown token gets `401`. A known token without the role on that store gets `403`. A token grants one role (or both) on one store only.
+-   **Keys.** A key is one or more segments joined by `/`. Each segment is 1 to 255 characters from `A-Za-z0-9_.~%-` and is not `.` or `..`. The key is a query parameter, URL-encoded once. Accept every such key: Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded.
+-   **Listing.** `arrival` is the time the server stored the record, as an RFC 3339 time with an offset (for example `2026-01-31T12:00:00+00:00`). The listing must have every record, never a partial list: answer `5xx` if it cannot.
+-   **No other writes.** There is no overwrite or delete request. A read or delete with an `append` token must be refused.
+-   **Errors.** The client retries a `5xx`, a timeout and a network error, and fails at once on any other status, a redirect included. Its messages show only the status code, never the body.
+
+To check a server, run an eval against it: the [start check](#start-check) writes a record, then expects `409` for the same write again, `403` for a read and `403` or `405` for a delete with the append token. Then run `inspect log tamper-check` with a read token; it should report no findings.
 
 ### Store Layout
 
