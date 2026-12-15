@@ -307,7 +307,7 @@ the viewer does). A utility call that neither detects becomes an agent step.
 | `ModelEvent` in an agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `reasoning_effort`, `tool_calls`, `model_name`, `metrics` |
 | `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd` |
 | Tool call ids | The id the agent received: `ModelEvent.agent_tool_call_ids` where the bridge set it, else the model's |
-| `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. A result joins the call that its `ToolEvent.call_message_id` proposed with its call id, else the latest open call with its call id |
+| `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. A result joins the latest open call with its call id |
 | A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input; none if no later call has it |
 | `ModelEvent.tools` | `agent.tool_definitions` (OpenAI function schema), by tool name; the last definition of a name wins |
 | An agent span a tool started (`as_tool()`, `handoff()`) | A `subagent_trajectories` entry; the call's result is its `ToolEvent` result (for a handoff, the transfer acknowledgment), with `subagent_trajectory_ref` from the span; an old nested `ToolEvent` gives the span's `agent_result` |

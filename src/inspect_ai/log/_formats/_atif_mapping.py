@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import version as package_version
 from logging import getLogger
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
@@ -188,13 +188,6 @@ class _Draft:
     results: list[atif.ObservationResult] = field(default_factory=list)
 
 
-class _CallKey(NamedTuple):
-    """An open tool call: the id of its proposing message, and the call id."""
-
-    message_id: str | None
-    call_id: str
-
-
 class _SpanBuilder:
     """The steps and subagents of one agent span of a timeline."""
 
@@ -234,7 +227,7 @@ class _SpanBuilder:
     def steps(self) -> list[atif.Step]:
         drafts: list[_Draft] = []
         seen: set[str] = set()
-        open_calls: dict[_CallKey, _Draft] = {}
+        open_calls: dict[str, _Draft] = {}
         for index, item in enumerate(self.items):
             if isinstance(item, TimelineSpan):
                 ref = (
@@ -267,9 +260,7 @@ class _SpanBuilder:
                 content = (
                     event.error.message if event.error is not None else event.result
                 )
-                self._join(
-                    open_calls, event.id, event.call_message_id, content, subagent_ref
-                )
+                self._join(open_calls, event.id, content, subagent_ref)
             elif isinstance(event, CompactionEvent) and not compaction_failed(event):
                 later = next(
                     (
@@ -290,7 +281,7 @@ class _SpanBuilder:
         event: ModelEvent,
         drafts: list[_Draft],
         seen: set[str],
-        open_calls: dict[_CallKey, _Draft],
+        open_calls: dict[str, _Draft],
     ) -> None:
         self._join_bridged(event.input, open_calls)
         drafts.extend(_input_steps(event.input, seen, self.images))
@@ -326,28 +317,23 @@ class _SpanBuilder:
             }
         )
         drafts.append(draft)
-        for call_id in call_ids:
-            _open_call(open_calls, message.id, call_id, draft)
+        open_calls.update({call_id: draft for call_id in call_ids})
 
     def _join_bridged(
-        self, messages: list[ChatMessage], open_calls: dict[_CallKey, _Draft]
+        self, messages: list[ChatMessage], open_calls: dict[str, _Draft]
     ) -> None:
         """Add the results of calls with no `ToolEvent` from a later call's input.
 
-        An open call's result is the last tool message with its id. A tool
-        message does not name the proposing message, so it joins the latest
-        open call with its id.
+        An open call's result is the last tool message with its id.
         """
         replies = {
             message.tool_call_id: message
             for message in messages
-            if isinstance(message, ChatMessageTool) and message.tool_call_id
+            if isinstance(message, ChatMessageTool)
+            and message.tool_call_id in open_calls
         }
         for call_id, reply in replies.items():
-            draft = _take_call(open_calls, call_id, None)
-            if draft is None:
-                continue
-            draft.results.append(
+            open_calls.pop(call_id).results.append(
                 atif.ObservationResult(
                     source_call_id=call_id,
                     content=_content(reply.content, self.images),
@@ -356,14 +342,17 @@ class _SpanBuilder:
 
     def _join(
         self,
-        open_calls: dict[_CallKey, _Draft],
+        open_calls: dict[str, _Draft],
         call_id: str,
-        message_id: str | None,
         content: ToolResult | None,
         ref: list[atif.SubagentTrajectoryRef] | None,
     ) -> None:
-        """Add a tool call's result to the step that proposed it (see `_take_call()`)."""
-        draft = _take_call(open_calls, call_id, message_id)
+        """Add a tool call's result to the step that last proposed its id.
+
+        Call ids are the ids the agent received. A call id names one open call
+        at a time, so a reused id joins the latest call that has it.
+        """
+        draft = open_calls.pop(call_id, None)
         if draft is None:
             return
         draft.results.append(
@@ -400,44 +389,6 @@ class _SpanBuilder:
             context["boundary"] = "truncate"
         fields["extra"] = {"context_management": context}
         return _Draft(fields, results=results)
-
-
-def _open_call(
-    open_calls: dict[_CallKey, _Draft],
-    message_id: str | None,
-    call_id: str,
-    draft: _Draft,
-) -> None:
-    """Record a proposed call as open.
-
-    Call ids are the ids the agent received, and a provider can reuse one. A
-    proposal whose message has no id replaces the open calls with its call id.
-    """
-    if message_id is None:
-        for key in [key for key in open_calls if key.call_id == call_id]:
-            del open_calls[key]
-    key = _CallKey(message_id, call_id)
-    open_calls.pop(key, None)
-    open_calls[key] = draft
-
-
-def _take_call(
-    open_calls: dict[_CallKey, _Draft], call_id: str, message_id: str | None
-) -> _Draft | None:
-    """Close the open call a result answers.
-
-    The call that `message_id` (the result's proposing message) proposed with
-    `call_id` when the log records it. Else the latest open call with `call_id`,
-    and the earlier ones with it are closed too, since a reused id names one
-    open call at a time.
-    """
-    key = _CallKey(message_id, call_id)
-    if message_id is not None and key in open_calls:
-        return open_calls.pop(key)
-    matching = [key for key in open_calls if key.call_id == call_id]
-    for key in matching[:-1]:
-        del open_calls[key]
-    return open_calls.pop(matching[-1]) if matching else None
 
 
 def _flatten(
