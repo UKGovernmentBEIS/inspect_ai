@@ -4,7 +4,6 @@ import inspect
 import os
 import posixpath
 import re
-import time
 from collections.abc import Iterable
 from functools import partial
 from logging import getLogger
@@ -64,9 +63,6 @@ from ._recorders.recorder import SampleRecordKey
 from ._shard_listing import filter_merged_shards, merged_logs_to_check
 
 logger = getLogger(__name__)
-
-# times to try the write of a log directory file: once, except on Windows
-_WRITE_ATTEMPTS = 5 if os.name == "nt" else 1
 
 
 class EvalLogInfo(BaseModel):
@@ -569,11 +565,8 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
 
     A local file is written in place (`write_in_place`), so an existing file
     keeps its owner, group, mode and ACL, and a symbolic link at `path` is
-    refused and never written through. On Windows the file is renamed into
-    place, which Windows refuses while another handle has the file open (a
-    viewer reading it), so the write is tried again for a short time there.
-    Other filesystems, and `fs_options` that compress the file or expand its
-    name, write as `file()` does.
+    refused. Other filesystems, and `fs_options` that compress the file or
+    expand its name, write as `file()` does.
     """
     fs = filesystem(path, fs_options)
     if (
@@ -586,17 +579,8 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
         return
 
     local = str(fs.fs._strip_protocol(path))
-    for attempt in range(_WRITE_ATTEMPTS):
-        try:
-            with write_in_place(
-                local, make_parents=fs_options.get("auto_mkdir", True)
-            ) as f:
-                f.write(data)
-            return
-        except PermissionError:
-            if attempt == _WRITE_ATTEMPTS - 1:
-                raise
-            time.sleep(0.1 * (attempt + 1))
+    with write_in_place(local, make_parents=fs_options.get("auto_mkdir", True)) as f:
+        f.write(data)
 
 
 def write_log_dir_manifest(
