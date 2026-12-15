@@ -248,12 +248,16 @@ async def test_clear_refuses_link_at_sample_dir(cache_dir: Path, outside: Path) 
 
 @pytest.mark.parametrize("operation", ["clear", "ensure"])
 async def test_staging_does_not_use_link_at_eval_staging_dir(
-    cache_dir: Path, outside: Path, operation: str
+    cache_dir: Path,
+    outside: Path,
+    operation: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Nothing is cleared or created through a link at the eval staging dir.
 
-    Clearing leaves the link alone, so a sample that uses no staging (a
-    local destination) is not failed by it; creating refuses it.
+    Clearing leaves the link alone without looking up the sample dir
+    through it, so a sample that uses no staging (a local destination) is
+    not failed by it; creating refuses it.
     """
     sample_dir = Path(sample_staging_dir("/logs/foo.eval", "s1", 0))
     sample_dir.parent.parent.mkdir(parents=True, exist_ok=True)
@@ -262,7 +266,17 @@ async def test_staging_does_not_use_link_at_eval_staging_dir(
     _symlink(sample_dir.parent, outside)
 
     if operation == "clear":
+        looked_up: list[str] = []
+        real_lstat = os.lstat
+
+        def lstat(path: str, *args: object, **kwargs: object) -> os.stat_result:
+            looked_up.append(os.fspath(path))
+            return real_lstat(path)
+
+        monkeypatch.setattr(os, "lstat", lstat)
         await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
+        monkeypatch.undo()
+        assert str(sample_dir) not in looked_up
     else:
         with pytest.raises(UnsafePathError, match="is a link"):
             await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0)

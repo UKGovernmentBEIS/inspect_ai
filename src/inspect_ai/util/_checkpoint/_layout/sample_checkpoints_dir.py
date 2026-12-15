@@ -31,10 +31,9 @@ import anyio.to_thread
 from pydantic import BaseModel, ValidationError
 
 from inspect_ai._util.asyncfiles import get_async_filesystem, is_s3_filename
-from inspect_ai._util.file import local_path
 from inspect_ai._util.nofollow import Directory, UnsafePathError, ensure_dir, is_link
 
-from .._async_fs import async_mkdir, check_checkpoint_location, is_local_path
+from .._async_fs import async_mkdir, is_local_path, local_checkpoint_path
 from ._paths import sample_dir_segment
 from .schemas import Checkpoint, ResticConfig
 from .staging_dir import clear_sample_staging_dir, restic_config_path, restic_dir
@@ -85,11 +84,11 @@ def sample_checkpoints_dir(eval_dir: str, sample_id: int | str, epoch: int) -> s
     """Return the per-sample checkpoints dir path (no FS side effects).
 
     A local ``eval_dir`` (a plain path or ``file://`` URI) is resolved to a
-    plain path before the sample dir name is joined onto it, so the path
-    used is the one ``sample_dir_segment`` validated: a ``%`` in a sample id
-    is never percent-decoded.
+    plain path (see ``local_checkpoint_path``) before the sample dir name is
+    joined onto it, so the path used is the one ``sample_dir_segment``
+    validated: a ``%`` in a sample id is never percent-decoded.
     """
-    base = local_path(eval_dir) if is_local_path(eval_dir) else eval_dir
+    base = local_checkpoint_path(eval_dir)
     return f"{base}/{sample_dir_name(sample_id, epoch)}"
 
 
@@ -108,7 +107,7 @@ async def ensure_sample_checkpoints_dir(
     sample_dir = sample_checkpoints_dir(eval_dir, sample_id, epoch)
     if is_local_path(eval_dir):
         await anyio.to_thread.run_sync(
-            _ensure_local_dirs, local_path(eval_dir), sample_dir
+            _ensure_local_dirs, local_checkpoint_path(eval_dir), sample_dir
         )
     else:
         await async_mkdir(sample_dir)
@@ -270,10 +269,9 @@ async def _delete_tree_checkpoints_first(target: str, *, eval_dir: bool) -> None
     junctions included) are removed, not followed.
     """
     if not is_s3_filename(target):
-        check_checkpoint_location(target)
 
         def rmtree_checkpoints_first() -> None:
-            root = Path(local_path(target))
+            root = Path(local_checkpoint_path(target))
             checked = [root] if eval_dir else [root.parent, root]
             for path in checked:
                 st = os.lstat(path)
@@ -360,7 +358,7 @@ async def write_checkpoint_file(
         return path
     await anyio.to_thread.run_sync(
         _write_local_file,
-        local_path(sample_checkpoints_dir),
+        local_checkpoint_path(sample_checkpoints_dir),
         name,
         _model_json(checkpoint),
     )
@@ -371,7 +369,8 @@ def _write_local_file(directory: str, name: str, data: bytes) -> None:
     """Write ``name`` in ``directory`` without following a link at either level.
 
     The enclosing eval dir is checked first, as ``Directory`` follows links
-    above the dir it opens. A regular file being replaced keeps its mode.
+    above the dir it opens. A regular file being replaced keeps its mode,
+    less any bits the umask removes.
     """
     Directory(os.path.dirname(directory) or ".").close()
     with Directory(directory) as d:

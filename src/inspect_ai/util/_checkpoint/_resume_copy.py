@@ -54,7 +54,7 @@ from inspect_ai._util.asyncfiles import (
     is_s3_filename,
     s3_bucket_and_key,
 )
-from inspect_ai._util.file import dirname, filesystem, local_path
+from inspect_ai._util.file import dirname, filesystem
 from inspect_ai._util.nofollow import (
     Directory,
     UnsafePathError,
@@ -64,7 +64,12 @@ from inspect_ai._util.nofollow import (
 )
 from inspect_ai._util.trace import trace_action
 
-from ._async_fs import async_mkdir, check_sample_tree, is_local_path
+from ._async_fs import (
+    async_mkdir,
+    check_sample_tree,
+    is_local_path,
+    local_checkpoint_path,
+)
 from ._layout._paths import contained_component, contained_relative
 
 logger = getLogger(__name__)
@@ -98,18 +103,16 @@ async def copy_resume_payloads(
     repeats only when the prior attempt wrote no log, and retries never
     source such an attempt.
 
-    A ``file://`` side is resolved to its plain path before any name is
-    joined onto it: the local copy sink resolves ``file://`` URIs with
-    ``local_path``, which percent-decodes, so a validated segment such
-    as ``%2e%2e`` joined onto a URI would reach the OS as ``..``. The
-    string containment validated must be the string the OS receives.
+    A local side is resolved to its plain path (see
+    ``local_checkpoint_path``) before any name is joined onto it, so the
+    string containment validated is the string the OS receives.
 
     A local destination eval dir and each sample dir in it are created if
     absent. An existing one is used only if it is a directory owned by the
     current user, not a link; anything else raises ``UnsafePathError``.
     """
-    source_eval_dir = local_path(source_eval_dir)
-    destination_eval_dir = local_path(destination_eval_dir)
+    source_eval_dir = local_checkpoint_path(source_eval_dir)
+    destination_eval_dir = local_checkpoint_path(destination_eval_dir)
     assert source_eval_dir != destination_eval_dir
 
     with trace_action(
@@ -233,8 +236,8 @@ async def copy_payload_files(source_dir: str, destination_dir: str) -> list[str]
     (``context/`` aside) or anywhere in a local destination raises
     ``UnsafePathError`` (see ``check_sample_tree``).
     """
-    source_dir = local_path(source_dir)
-    destination_dir = local_path(destination_dir)
+    source_dir = local_checkpoint_path(source_dir)
+    destination_dir = local_checkpoint_path(destination_dir)
     if is_local_path(destination_dir):
         await anyio.to_thread.run_sync(check_sample_tree, destination_dir)
     rels = await _list_payload(source_dir)

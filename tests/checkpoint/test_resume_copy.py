@@ -291,13 +291,16 @@ async def test_copy_resume_payloads_adopts_existing_empty_dirs(tmp_path: Path) -
     assert list((dest_eval / "s2__1").iterdir()) == []
 
 
-@pytest.mark.parametrize("existing", ["linked_dir", "linked_leaf", "unrelated"])
+@pytest.mark.parametrize(
+    "existing", ["linked_dir", "linked_leaf", "unrelated", "context"]
+)
 async def test_copy_payload_files_refuses_link_in_destination(
     tmp_path: Path, existing: str
 ) -> None:
     """A link anywhere in a local destination is refused before anything is copied.
 
-    That includes a name the copy would not write.
+    That includes a name the copy would not write, and ``context/``, which
+    the copy skips in the source.
     """
     source = tmp_path / "old.checkpoints" / "s1__1"
     _build_payload(source, checkpoint_ids=[1])
@@ -310,6 +313,8 @@ async def test_copy_payload_files_refuses_link_in_destination(
         _symlink(dest / "restic", outside)
     elif existing == "linked_leaf":
         _symlink(dest / "ckpt-00001.json", outside / "kept")
+    elif existing == "context":
+        _symlink(dest / "context", outside)
     else:
         (dest / "notes").mkdir()
         _symlink(dest / "notes" / "other", outside)

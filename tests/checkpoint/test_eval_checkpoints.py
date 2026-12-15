@@ -12,11 +12,19 @@ import anyio
 import pytest
 
 import inspect_ai._eval.task.run as task_run_module
-from inspect_ai import Task, eval_async, eval_retry_async, eval_set, task
+from inspect_ai import (
+    Task,
+    eval,
+    eval_async,
+    eval_retry,
+    eval_retry_async,
+    eval_set,
+    task,
+)
 from inspect_ai._control.cancel import drain_task
 from inspect_ai._control.eval_state import get_eval_state
 from inspect_ai.dataset import Sample
-from inspect_ai.log import EvalLog
+from inspect_ai.log import EvalLog, list_eval_logs
 from inspect_ai.log._samples import sample_active
 from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import Generate, Solver, TaskState, solver
@@ -146,46 +154,6 @@ def test_eval_dir_from_config_enabled_returns_dir() -> None:
         "/logs/run.eval", None, CheckpointConfig(trigger=TurnInterval(every=1))
     )
     assert out is not None and "run.checkpoints" in out
-
-
-@pytest.mark.parametrize(
-    "log_location, override",
-    [
-        pytest.param("~/logs/run.eval", "/ckpts", id="home_prior_with_override"),
-        pytest.param("local://logs/run.eval", "/ckpts", id="local_prior_with_override"),
-        pytest.param("/logs/run.eval", "file:///", id="root_only_file_override"),
-        pytest.param("file:///", None, id="root_only_file_log"),
-        pytest.param("file:///logs/a%41.eval", None, id="escaped_file_log"),
-        pytest.param("file:///logs/a#b.eval", None, id="fragment_file_log"),
-        pytest.param("/logs/run.eval", "file:///ck%20pts", id="escaped_file_override"),
-    ],
-)
-def test_eval_dir_from_config_refuses_unsupported_location(
-    log_location: str, override: str | None
-) -> None:
-    """The log location is checked even when an override names the checkpoints dir."""
-    with pytest.raises(ValueError, match="is not supported"):
-        eval_checkpoints_dir_from_config(
-            log_location, None, CheckpointConfig(checkpoints_location=override)
-        )
-
-
-@pytest.mark.parametrize("log_dir", ["~/logs", "local://logs", "local://", "file:logs"])
-async def test_unresolved_log_dir_is_refused_with_checkpointing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, log_dir: str
-) -> None:
-    """A log dir native file operations would misread fails before it is resolved."""
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(ValueError, match="is not supported"):
-        await eval_async(
-            Task(
-                dataset=[Sample(id="s", input="x", target="x")],
-                checkpoint=CheckpointConfig(),
-            ),
-            model="mockllm/model",
-            log_dir=log_dir,
-        )
-    assert list(tmp_path.iterdir()) == []
 
 
 # --- retention="delete" after the eval ends --------------------------
@@ -667,10 +635,15 @@ async def test_requeue_before_first_checkpoint_starts_fresh(
 async def test_file_uri_eval_resumes_sample_with_uri_characters(
     tmp_path: Path, uri: str
 ) -> None:
-    """A sample id with URI-significant characters resumes under a ``file://`` location."""
+    """A sample id with URI-significant characters resumes under a ``file://`` location.
+
+    The checkpoints location is a ``file://`` URI holding ``%41``, which
+    fsspec does not decode, so the checkpoint dirs are under that literal
+    name.
+    """
     sample_id = "50%#x" if os.name == "nt" else "50%#x?y"
     attempts_file = tmp_path / "attempts.txt"
-    location = (tmp_path / "checkpoints").as_uri()
+    location = "file://" + (tmp_path / "check%41points").as_posix()
     log_dir = (
         (tmp_path / "logs").as_uri() if uri == "log_dir" else str(tmp_path / "logs")
     )
@@ -693,8 +666,55 @@ async def test_file_uri_eval_resumes_sample_with_uri_characters(
         f"{sample_id} initial None",
         f"{sample_id} resume stored-{sample_id}",
     ]
-    root = tmp_path / ("checkpoints" if uri == "checkpoints_location" else "logs")
+    root = tmp_path / ("check%41points" if uri == "checkpoints_location" else "logs")
     assert [p.name for p in root.glob("*.checkpoints/*")] == [f"{sample_id}__1"]
+    assert not (tmp_path / "checkApoints").exists()
+
+
+@pytest.mark.parametrize("caller", ["eval_retry", "eval_set"])
+def test_listed_file_uri_log_resumes(tmp_path: Path, caller: str) -> None:
+    """A log that ``list_eval_logs()`` names as a ``file://`` URI resumes.
+
+    The URI keeps the ``%`` in the log dir unescaped. fsspec reads it
+    literally, so the checkpoint link checks and directories must too. (A
+    ``%`` followed by two hex digits, ``#`` or ``?`` would fail the prior
+    log's read before any checkpoint code runs.)
+    """
+    log_dir = str(tmp_path / "logs 50% x")
+    attempts_file = tmp_path / "attempts.txt"
+
+    def checkpoint_task() -> Task:
+        return _checkpoint_store_task(str(attempts_file), ["1", "2"], ["2"])
+
+    if caller == "eval_set":
+
+        def run() -> bool:
+            success, _ = eval_set(
+                checkpoint_task(),
+                log_dir=log_dir,
+                model="mockllm/model",
+                retry_attempts=0,
+                max_samples=1,
+            )
+            return success
+
+        assert not run()
+        (info,) = list_eval_logs(log_dir)
+        assert info.name.startswith("file://") and "50% x" in info.name
+        assert run()
+    else:
+        (log,) = eval(
+            checkpoint_task(), model="mockllm/model", log_dir=log_dir, max_samples=1
+        )
+        assert log.status == "error"
+        (info,) = list_eval_logs(log_dir)
+        assert info.name.startswith("file://") and "50% x" in info.name
+        (retried,) = eval_retry(info, log_dir=log_dir)
+        assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "2") == [
+        "2 initial None",
+        "2 resume stored-2",
+    ]
 
 
 @solver
@@ -814,27 +834,3 @@ async def test_same_log_resume_refuses_link_in_sample_dir(
     assert _attempt_lines(attempts_file, "s") == ["s initial"]
     assert [p.name for p in outside.iterdir()] == ["kept"]
     assert (outside / "kept").read_text() == "kept"
-
-
-@pytest.mark.parametrize(
-    "location", ["~/ckpts", "local://ckpts", "local://", "local:///", "file:///"]
-)
-async def test_unresolved_local_checkpoints_location_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
-) -> None:
-    """An unsupported checkpoints location fails loudly, creating nothing.
-
-    A root-only ``file:///`` is refused once the log name is joined onto it.
-    """
-    monkeypatch.chdir(tmp_path)
-    attempts_file = tmp_path / "attempts.txt"
-    log_dir = tmp_path / "logs"
-    (log,) = await eval_async(
-        _checkpoint_store_task(str(attempts_file), ["s"], [], location),
-        model="mockllm/model",
-        log_dir=str(log_dir),
-    )
-    assert log.status == "error"
-    assert log.error is not None and "is not supported" in log.error.message
-    assert [p.name for p in tmp_path.iterdir()] == ["logs"]
-    assert not attempts_file.exists()

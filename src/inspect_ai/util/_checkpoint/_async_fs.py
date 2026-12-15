@@ -14,7 +14,7 @@ from collections import deque
 import anyio.to_thread
 
 from inspect_ai._util.asyncfiles import is_s3_filename
-from inspect_ai._util.file import filesystem, local_path
+from inspect_ai._util.file import filesystem
 from inspect_ai._util.nofollow import Directory, iter_files
 
 
@@ -36,40 +36,25 @@ def _mkdir_sync(path: str, exist_ok: bool) -> None:
     filesystem(path).mkdir(path, exist_ok=exist_ok)
 
 
-def check_checkpoint_location(path: str) -> None:
-    """Refuse a checkpoint location that native file operations would misread.
-
-    They do not resolve a ``local:`` URI, expand a leading ``~`` or resolve
-    a ``file:`` URI without ``//`` (as ``file:///`` becomes once a name is
-    joined onto it). They decode a ``file://`` URI where fsspec does not,
-    so one with ``%``, ``#`` or ``?`` would name a different directory.
-
-    Raises:
-        ValueError: ``path`` is one of those forms.
-    """
-    if (
-        path.startswith(("local:", "~"))
-        or (path.startswith("file:") and not path.startswith("file://"))
-        or (path.startswith("file://") and any(c in path for c in "%#?"))
-    ):
-        raise ValueError(
-            f"Checkpoint location {path} is not supported: use a plain path "
-            "without a leading '~', or a file:// URI below the root and "
-            "without '%', '#' or '?'."
-        )
-
-
 def is_local_path(path: str) -> bool:
-    """Whether ``path`` is on the local filesystem (a plain path or ``file://`` URI).
+    """Whether ``path`` is on the local filesystem (a plain path or ``file://`` URI)."""
+    return not is_s3_filename(path) and filesystem(path).is_local()
 
-    Raises:
-        ValueError: ``path`` is not a supported checkpoint location (see
-            :func:`check_checkpoint_location`).
+
+def local_checkpoint_path(path: str) -> str:
+    """The OS path that fsspec's local filesystem uses for a local ``path``.
+
+    Checkpoint files are read and written through fsspec, which keeps a
+    ``file://`` URI literal (no percent-decoding, ``#`` and ``?`` kept),
+    expands a leading ``~``, accepts ``local://`` and makes a relative path
+    absolute. Native operations on the same tree (link checks, directory
+    creation, deletion, staging) use this so they reach the same directory.
+    A remote ``path`` is returned unchanged.
     """
-    if is_s3_filename(path) or not filesystem(path).is_local():
-        return False
-    check_checkpoint_location(path)
-    return True
+    if is_s3_filename(path):
+        return path
+    fs = filesystem(path)
+    return str(fs.fs._strip_protocol(path)) if fs.is_local() else path
 
 
 def check_sample_tree(sample_dir: str) -> None:
@@ -85,7 +70,7 @@ def check_sample_tree(sample_dir: str) -> None:
     The step then uses the tree by path, as restic and the snapshot
     strategies do; a link put in place while it runs is not detected.
     """
-    path = local_path(sample_dir)
+    path = local_checkpoint_path(sample_dir)
     for directory in (os.path.dirname(path) or ".", path):
         try:
             Directory(directory).close()

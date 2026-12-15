@@ -849,7 +849,10 @@ async def test_delete_does_not_descend_into_directory_links(
             checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
         ),
     )
-    junction = sample_dir / "restic" / "junction"
+    # inside the sample dir, or at a sample slot of the eval dir
+    junction = (
+        sample_dir / "restic" / "junction" if entry == "sample" else eval_dir / "j__0"
+    )
     junction.mkdir(parents=True)
     (junction / "ckpt-00002.json").write_text("{}")
     junction_id = (junction.stat().st_dev, junction.stat().st_ino)
@@ -875,12 +878,12 @@ async def test_delete_does_not_descend_into_directory_links(
         await delete_sample_checkpoints_dir(
             str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
         )
-        prefix = ""
+        expected = "restic/junction/ckpt-00002.json"
     else:
         await delete_eval_checkpoints_dir(str(eval_dir))
-        prefix = "s__0/"
+        expected = "j__0/ckpt-00002.json"
 
-    assert left_at_rmtree == [f"{prefix}restic/junction/ckpt-00002.json"]
+    assert left_at_rmtree == [expected]
     assert not sample_dir.exists()
 
 
@@ -888,7 +891,10 @@ async def test_delete_does_not_descend_into_directory_links(
 async def test_delete_unlinks_checkpoint_files_newest_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str
 ) -> None:
-    """Checkpoint files in each sample dir go newest first, then the tree."""
+    """Checkpoint files in each sample dir go newest first, then the tree.
+
+    A link with a checkpoint file's name is left for the tree removal.
+    """
     eval_dir = tmp_path / "a.checkpoints"
     sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
     other_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "t", 0))
@@ -900,6 +906,12 @@ async def test_delete_unlinks_checkpoint_files_newest_first(
     ):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("{}")
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}")
+    try:
+        (sample_dir / "ckpt-00005.json").symlink_to(outside)
+    except OSError as ex:
+        pytest.skip(f"cannot create symbolic links here: {ex}")
     events: list[str] = []
     unlink = Path.unlink
 
@@ -913,6 +925,7 @@ async def test_delete_unlinks_checkpoint_files_newest_first(
 
     def recording_rmtree(path: Path) -> None:
         events.append("rmtree")
+        assert (sample_dir / "ckpt-00005.json").is_symlink()
         rmtree(path)
 
     monkeypatch.setattr(module.shutil, "rmtree", recording_rmtree)
@@ -929,6 +942,7 @@ async def test_delete_unlinks_checkpoint_files_newest_first(
     # a checkpoint-named file below a sample dir goes with the tree
     assert events == expected
     assert not sample_dir.exists()
+    assert outside.read_text() == "{}"
 
 
 @pytest.mark.parametrize("slot", ["in_sample", "sample"])
@@ -1018,7 +1032,7 @@ async def test_file_uri_eval_dir_keeps_sample_id_literal(
     (logs / "victim__1").mkdir()
     (logs / "victim__1" / "keep").write_text("keep")
     eval_path = logs / "a.checkpoints"
-    eval_uri = eval_path.as_uri()
+    eval_uri = "file://" + eval_path.as_posix()
     literal = eval_path / f"{sample_id}__1"
 
     sample_dir = await ensure_sample_checkpoints_dir(eval_uri, sample_id, 1)
@@ -1038,7 +1052,7 @@ async def test_file_uri_eval_dir_keeps_sample_id_literal(
     before = _tree(tmp_path)
 
     await delete_sample_checkpoints_dir(
-        eval_uri, sample_id, 1, log_location=(logs / "a.eval").as_uri()
+        eval_uri, sample_id, 1, log_location="file://" + (logs / "a.eval").as_posix()
     )
 
     assert not literal.exists()
@@ -1046,19 +1060,3 @@ async def test_file_uri_eval_dir_keeps_sample_id_literal(
     assert {k: v for k, v in before.items() if not k.startswith("logs/a.")} == {
         k: v for k, v in after.items() if not k.startswith("logs/a.")
     }
-
-
-@pytest.mark.parametrize(
-    "location",
-    [
-        "local://a.checkpoints",
-        "~/a.checkpoints",
-        "file:/a.checkpoints",
-        "file:///logs/a%41.checkpoints",
-    ],
-)
-async def test_delete_eval_checkpoints_dir_refuses_unsupported_location(
-    location: str,
-) -> None:
-    with pytest.raises(ValueError, match="is not supported"):
-        await delete_eval_checkpoints_dir(location)
