@@ -519,6 +519,82 @@ async def test_requeue_resumes_from_checkpoint(tmp_path: Path) -> None:
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
 
 
+@solver
+def _fail_before_first_checkpoint(attempts_file: str) -> Solver:
+    """Fail sample "s" on its first run, before any checkpoint.
+
+    A sample named "waiter" waits for ``_RELEASE``, keeping its eval live.
+    """
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if state.sample_id == "waiter":
+            assert _RELEASE is not None
+            with anyio.fail_after(60):
+                await _RELEASE.wait()
+            return state
+        async with checkpointer() as cp:
+            first = not Path(attempts_file).exists()
+            with open(attempts_file, "a") as f:
+                f.write(f"{state.sample_id} {cp.attempt}\n")
+            if first:
+                raise RuntimeError("fails before its first checkpoint")
+            await cp.checkpoint()
+        return state
+
+    return solve
+
+
+async def test_requeue_before_first_checkpoint_starts_fresh(tmp_path: Path) -> None:
+    """A requeued sample with nothing committed has its dir deleted and starts over."""
+    from inspect_ai._control.eval_state import get_eval_states
+    from inspect_ai._control.requeue import requeue_sample
+
+    global _RELEASE
+    _RELEASE = anyio.Event()
+    attempts_file = tmp_path / "attempts.txt"
+    checkpoints = tmp_path / "checkpoints"
+    logs: list[EvalLog] = []
+    async with anyio.create_task_group() as tg:
+
+        async def run_eval() -> None:
+            logs.extend(
+                await eval_async(
+                    Task(
+                        dataset=[
+                            Sample(id=i, input="x", target="x") for i in ["s", "waiter"]
+                        ],
+                        solver=_fail_before_first_checkpoint(str(attempts_file)),
+                        checkpoint=CheckpointConfig(
+                            checkpoints_location=str(checkpoints), retention="retain"
+                        ),
+                    ),
+                    model="mockllm/model",
+                    log_dir=str(tmp_path / "logs"),
+                    fail_on_error=False,
+                    ctl_server=False,
+                    max_samples=2,
+                )
+            )
+
+        tg.start_soon(run_eval)
+        with anyio.fail_after(60):
+            while not ((states := get_eval_states()) and states[0].errored == 1):
+                await anyio.sleep(0.01)
+        (sample_dir,) = checkpoints.glob("*.checkpoints/s__1")
+        (sample_dir / "stale").write_text("left by the failed attempt")
+        accepted = await requeue_sample(states[0].eval_id, "s", 1)
+        assert accepted is not None and accepted["ok"] is True, accepted
+        assert accepted["changed"] is True
+        # the eval waits for the accepted requeue
+        _RELEASE.set()
+
+    (log,) = logs
+    assert log.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial", "s initial"]
+    assert not (sample_dir / "stale").exists()
+    assert list(sample_dir.glob("ckpt-*.json"))
+
+
 @pytest.mark.parametrize("uri", ["checkpoints_location", "log_dir"])
 async def test_file_uri_eval_resumes_sample_with_uri_characters(
     tmp_path: Path, uri: str

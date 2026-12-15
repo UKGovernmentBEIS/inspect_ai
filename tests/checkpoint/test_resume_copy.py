@@ -362,3 +362,20 @@ async def test_copied_sample_dirs_are_used_by_the_resumed_attempt(
         Path(await ensure_sample_checkpoints_dir(str(dest_eval), "s3", 1))
         == dest_eval / "s3__1"
     )
+
+
+async def test_copy_resume_payloads_skips_link_in_context(tmp_path: Path) -> None:
+    """``context/`` is left out before entries are checked: a link there is not refused."""
+    source_eval = tmp_path / "old.checkpoints"
+    _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink(source_eval / "s1__1" / "context" / "linked", outside)
+    dest_eval = tmp_path / "new.checkpoints"
+
+    await copy_resume_payloads(
+        source_eval_dir=str(source_eval), destination_eval_dir=str(dest_eval)
+    )
+
+    assert (dest_eval / "s1__1" / "ckpt-00001.json").is_file()
+    assert not (dest_eval / "s1__1" / "context").exists()
