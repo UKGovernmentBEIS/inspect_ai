@@ -151,6 +151,8 @@ async def _copy_sample_dir(
 async def _ensure_owned_dir(path: str) -> None:
     if is_local_path(path):
         await anyio.to_thread.run_sync(partial(ensure_dir, path, owned=True))
+    else:
+        await async_mkdir(path)
 
 
 async def _dir_names(base: str) -> list[str]:
@@ -265,6 +267,17 @@ async def _list_payload(source_dir: str) -> list[str]:
     return rels
 
 
+def check_local_payload(sample_dir: str) -> None:
+    """Refuse a link or special entry in a local sample dir's payload.
+
+    Applies the check the startup copy makes on its source (``context/``
+    excluded) to a sample dir used in place: a same-log resume hands the
+    restic repos and strategy storage areas to consumers that open their
+    contents by path. Raises ``UnsafePathError``.
+    """
+    _list_local_files(local_path(sample_dir))
+
+
 def _list_local_files(root: str) -> list[str]:
     """Regular files under ``root``, relative to it, listed without following links.
 
@@ -291,8 +304,8 @@ def _list_local_files(root: str) -> list[str]:
                     rels.append(f"{prefix}{entry.name}")
                 else:
                     raise UnsafePathError(
-                        f"resume copy: refusing to copy {entry.path}: it is not "
-                        "a regular file or directory."
+                        f"checkpoint resume: refusing to use {entry.path}: it is "
+                        "not a regular file or directory."
                     )
 
     walk(root, "")
@@ -301,8 +314,8 @@ def _list_local_files(root: str) -> list[str]:
 
 def _link_refused(path: str) -> UnsafePathError:
     return UnsafePathError(
-        f"resume copy: refusing to copy {path}: it is a link. Inspect does not "
-        "create links in a checkpoints dir; remove it to retry."
+        f"checkpoint resume: refusing to use {path}: it is a link. Inspect does "
+        "not create links in a checkpoints dir; remove it to retry."
     )
 
 
@@ -393,10 +406,10 @@ async def _copy_file(
 ) -> None:
     """Copy ``rel``; a local side is opened without following links.
 
-    A local-to-local copy creates the destination file exclusively. A
-    remote-to-local copy downloads to a temporary file beside the
-    destination and renames it into place, so a link at the name is
-    replaced, not followed.
+    A local destination file is created exclusively, so an existing entry
+    at its name (a link included) raises ``UnsafePathError``. A
+    remote-to-local copy then downloads to a temporary file beside it and
+    renames the download into place.
     """
     source = f"{source_dir}/{rel}"
     destination = f"{destination_dir}/{rel}"
@@ -406,6 +419,7 @@ async def _copy_file(
                 _copy_local, source_dir, destination_dir, rel
             )
         else:
+            await anyio.to_thread.run_sync(_claim_file, destination_dir, rel)
             await async_fs.get_file(source, destination)
     elif source_local:
         with await anyio.to_thread.run_sync(_open_source, source_dir, rel) as src:
@@ -453,17 +467,31 @@ def _create_local_dirs(root: str, rels: list[str]) -> None:
                 else:
                     top.mkdir(name)
             except FileExistsError:
-                raise UnsafePathError(
-                    f"resume copy: refusing to copy into {root}/{rel_dir}: it "
-                    "already exists."
-                ) from None
+                raise _occupied(root, rel_dir) from None
+
+
+def _claim_file(root: str, rel: str) -> None:
+    """Create ``rel`` under ``root`` empty, as :func:`_create_file` does."""
+    _create_file(root, rel).close()
 
 
 def _create_file(root: str, rel: str) -> BinaryIO:
-    """Create ``rel`` under ``root`` exclusively, without following links."""
+    """Create ``rel`` under ``root`` exclusively, without following links.
+
+    An existing entry at ``rel`` (a link included) raises ``UnsafePathError``.
+    """
     with Directory(root) as top:
         parent, _, name = rel.rpartition("/")
-        if not parent:
-            return top.create_file(name)
-        with top.subdir(parent) as directory:
-            return directory.create_file(name)
+        try:
+            if not parent:
+                return top.create_file(name)
+            with top.subdir(parent) as directory:
+                return directory.create_file(name)
+        except FileExistsError:
+            raise _occupied(root, rel) from None
+
+
+def _occupied(root: str, rel: str) -> UnsafePathError:
+    return UnsafePathError(
+        f"resume copy: refusing to copy into {root}/{rel}: it already exists."
+    )

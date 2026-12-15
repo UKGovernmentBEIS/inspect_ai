@@ -77,18 +77,17 @@ def test_contained_component_rejects_non_segments(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", ["C:x", "C:", "x:stream"])
-def test_contained_component_rejects_colon_on_windows(
+def test_colon_is_hashed_only_in_local_windows_names(
     monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
-    """A drive-qualified name would leave its parent when joined on Windows."""
+    """On Windows a local dir name with ':' is hashed; an object-store key keeps it."""
     monkeypatch.setattr(nofollow, "_WINDOWS_NAMES", True)
-    with pytest.raises(ValueError, match="Windows"):
-        contained_component(name)
-    with pytest.raises(ValueError, match="Windows"):
-        contained_relative(f"restic/{name}")
+    assert contained_component(name) == name
+    contained_relative(f"restic/{name}")
+    assert sample_dir_segment(name, local=False) == name
     assert ":" not in sample_dir_segment(name)
     monkeypatch.setattr(nofollow, "_WINDOWS_NAMES", False)
-    assert contained_component(name) == name
+    assert sample_dir_segment(name) == name
 
 
 # --- sample_dir_segment -----------------------------------------------------
@@ -120,10 +119,15 @@ def test_contained_component_rejects_colon_on_windows(
     ],
 )
 def test_sample_dir_segment_passes_through_single_component_ids(
-    sample_id: str,
+    monkeypatch: pytest.MonkeyPatch, sample_id: str
 ) -> None:
-    """Existing checkpoint dirs keep their names, so they stay resumable."""
+    """Existing checkpoint dirs keep their names, so they stay resumable.
+
+    Windows names are covered by ``test_colon_is_hashed_only_in_local_windows_names``.
+    """
+    monkeypatch.setattr(nofollow, "_WINDOWS_NAMES", False)
     assert sample_dir_segment(sample_id) == sample_id
+    assert sample_dir_segment(sample_id, local=False) == sample_id
 
 
 @pytest.mark.parametrize("sample_id", ["a" * 201, "日" * 67])

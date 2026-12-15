@@ -520,43 +520,20 @@ class TaskLogger:
     def _bump_created_past_prior(self) -> None:
         """Make `eval.created` at least a second later than the prior log's.
 
-        Generated sample ids take their token from a time later than the
-        prior log's `created` (see `id_token_created`), so a retry's ids
-        never repeat one in its prior log. A prior `created` later than now
-        (read from the prior log) counts as now for the log name, so the
-        name is never moved into the future; the id token still goes past
-        it.
+        Generated sample ids take their token from `created`, to the second
+        (see `dynamic_id_token`), so a retry's ids then never repeat one in
+        its prior log. Unlike the existing-log walk below, this holds in any
+        log directory, without a log file, and when the clock went back.
         """
         if self._prior_created is None:
             return
-        prior = int(
-            min(
-                datetime_from_iso_format_safe(self._prior_created).timestamp(),
-                datetime.now(timezone.utc).timestamp(),
-            )
-        )
+        prior = int(datetime_from_iso_format_safe(self._prior_created).timestamp())
         created = int(datetime_from_iso_format_safe(self.eval.created).timestamp())
         if created <= prior:
             bumped = datetime.fromtimestamp(prior + 1, timezone.utc)
             self.eval = self.eval.model_copy(
                 update=dict(created=bumped.isoformat(timespec="seconds"))
             )
-
-    @property
-    def id_token_created(self) -> str:
-        """The time this attempt's generated sample ids take their token from.
-
-        `eval.created`, or a second past the prior log's `created` when that
-        is later (a prior log dated in the future, whose time the log name
-        does not follow). See `dynamic_id_token`.
-        """
-        created = self.eval.created
-        if self._prior_created is None:
-            return created
-        floor = int(datetime_from_iso_format_safe(self._prior_created).timestamp()) + 1
-        if floor <= int(datetime_from_iso_format_safe(created).timestamp()):
-            return created
-        return datetime.fromtimestamp(floor, timezone.utc).isoformat(timespec="seconds")
 
     def _bump_created_past_existing_logs(
         self, checkpoints_dir: Callable[[str], str | None] | None

@@ -1243,32 +1243,15 @@ async def test_task_logger_init_skips_name_with_existing_checkpoints_dir(
     if companion == "dir":
         taken.mkdir()
     else:
-        taken.symlink_to(tmp_path / "missing")
+        try:
+            taken.symlink_to(tmp_path / "missing")
+        except OSError as ex:
+            pytest.skip(f"cannot create symbolic links here: {ex}")
 
     await logger.init(checkpoints_dir=lambda log: eval_checkpoints_dir(log, None))
 
     assert _initialized_location(logger) != first
     assert logger.eval.created == "2026-05-18T00:00:02+00:00"
-
-
-def test_task_logger_clamps_prior_created_to_now() -> None:
-    """A prior log's `created` in the future moves the id token, not the log name."""
-    from datetime import datetime, timedelta, timezone
-
-    logger = _seed_logger(EvalRecorder("unused"))
-    now = datetime.now(timezone.utc)
-    logger.eval = logger.eval.model_copy(
-        update={"created": now.isoformat(timespec="seconds")}
-    )
-    prior = now + timedelta(days=365)
-    logger._prior_created = prior.isoformat()
-
-    logger._bump_created_past_prior()
-
-    created = datetime.fromisoformat(logger.eval.created)
-    assert now < created <= now + timedelta(seconds=2)
-    # generated sample ids still take a token later than the prior log's
-    assert datetime.fromisoformat(logger.id_token_created) > prior
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX shared buffer lifecycle")

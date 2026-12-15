@@ -74,7 +74,7 @@ from inspect_ai.util._sandbox.context import (
 )
 from inspect_ai.util._span import current_span_id
 
-from ._async_fs import open_sample_dir
+from ._async_fs import is_local_path, open_sample_dir
 from ._host_egress import seed_manifest
 from ._layout import host_context
 from ._layout._paths import sample_dir_segment
@@ -102,7 +102,7 @@ from ._restore_scope import (
     home_owner_uid,
     remove_existing_symlinks,
 )
-from ._resume_copy import copy_payload_files
+from ._resume_copy import check_local_payload, copy_payload_files
 from ._snapshot import (
     SandboxSnapshotSession,
     SnapshotContext,
@@ -222,7 +222,7 @@ thread, so two samples cannot race here.
 """
 
 
-def _warn_if_sample_dir_renamed(sample_id: int | str) -> None:
+def _warn_if_sample_dir_renamed(sample_id: int | str, *, local: bool = True) -> None:
     """Warn once per process when a sample id is not its checkpoint dir name.
 
     ``sample_dir_segment`` rewrites an id that is not used verbatim as a
@@ -237,7 +237,7 @@ def _warn_if_sample_dir_renamed(sample_id: int | str) -> None:
     log so the mapping stays recoverable.
     """
     global _sample_dir_rename_warned
-    segment = sample_dir_segment(sample_id)
+    segment = sample_dir_segment(sample_id, local=local)
     if segment == str(sample_id):
         return
     trace_message(
@@ -288,7 +288,9 @@ async def hydrate(
         log_location, config.checkpoints_location
     )
     if not resume_checkpoint:
-        _warn_if_sample_dir_renamed(sample_id)
+        _warn_if_sample_dir_renamed(
+            sample_id, local=is_local_path(new_eval_checkpoints_dir)
+        )
     new_sample_checkpoints_dir = await ensure_sample_checkpoints_dir(
         new_eval_checkpoints_dir, sample_id, epoch
     )
@@ -328,8 +330,9 @@ async def hydrate(
         restic_config = await ensure_restic_config(sample_root)
     host_restic = await resolve_restic()
     host_repo = host_repo_dir(sample_root)
+    await anyio.to_thread.run_sync(_check_host_repo_dir, sample_root)
     if resume_checkpoint:
-        await anyio.to_thread.run_sync(_check_host_repo_dir, sample_root)
+        await anyio.to_thread.run_sync(check_local_payload, sample_root)
 
     # On resume, find the committed checkpoints (checkpoint files are the
     # source of truth — see ``Checkpoint`` design notes). A host snapshot
@@ -624,9 +627,10 @@ async def _inherit_restic_config(sample_root: str, resume_source: str) -> Restic
 def _check_host_repo_dir(sample_root: str) -> None:
     """Refuse a link at the host restic repo or the directories above it.
 
-    A same-log resume (sample retry, requeue) reuses the repo in place, so
-    it was not checked by the startup copy. A missing repo is left for
-    restic to report.
+    Checked before the repo is initialized or restored. A same-log resume
+    (sample retry, requeue) reuses the repo in place, so it was not checked
+    by the startup copy. A missing repo is allowed: a fresh sample
+    initializes it, and on resume restic reports it.
     """
     with suppress(FileNotFoundError), open_sample_dir(sample_root) as directory:
         directory.subdir("restic/host").close()

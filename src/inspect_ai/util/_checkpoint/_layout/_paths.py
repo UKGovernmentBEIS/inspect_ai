@@ -48,9 +48,10 @@ def contained_component(name: str) -> str:
     Accepts a non-empty string that is not ``.`` or ``..`` and contains
     no path separator (forward slash, or backslash, which a Windows host
     would honor as one and which ``basename`` folds to a slash, so a
-    name holding one would be mis-derived) and no NUL. On Windows it also
-    has no ``:``, which would make it drive-qualified. Returns ``name``
-    unchanged.
+    name holding one would be mis-derived) and no NUL. Returns ``name``
+    unchanged. The same rule holds on every host, so object-store keys
+    keep their names everywhere; Windows file names are checked where a
+    local path is opened (see ``inspect_ai._util.nofollow``).
 
     Raises:
         ValueError: naming the offending component.
@@ -63,8 +64,6 @@ def contained_component(name: str) -> str:
         raise ValueError(f"path component {name!r} contains a separator")
     if "\x00" in name:
         raise ValueError(f"path component {name!r} contains NUL")
-    if leaves_dir_on_windows(name):
-        raise ValueError(f"path component {name!r} contains ':' (Windows)")
     return name
 
 
@@ -95,7 +94,7 @@ def contained_relative(rel: str) -> None:
             raise ValueError(f"path {rel!r} is not contained: {exc}") from exc
 
 
-def sample_dir_segment(sample_id: int | str) -> str:
+def sample_dir_segment(sample_id: int | str, *, local: bool = True) -> str:
     """Return the single directory-name segment for a sample id.
 
     An id whose ``str()`` is a single path component (per
@@ -109,7 +108,10 @@ def sample_dir_segment(sample_id: int | str) -> str:
     deterministic, collision resistant, bounded in length, ASCII, and
     never a traversal. The ``~`` joiner is what keeps the two namespaces
     disjoint: a hashed segment can never equal the passthrough segment
-    of some other id.
+    of some other id. When ``local`` (the segment names a local directory)
+    and the host is Windows, an id with a ``:`` is hashed too, since
+    Windows would read it as drive-qualified; an object-store key
+    (``local=False``) keeps it on every host.
 
     Both the write path (``ensure_sample_checkpoints_dir``) and the
     resume lookup (``resolve_resume_checkpoint`` via
@@ -117,7 +119,7 @@ def sample_dir_segment(sample_id: int | str) -> str:
     by construction.
     """
     text = str(sample_id)
-    if _is_passthrough_segment(text):
+    if _is_passthrough_segment(text) and not (local and leaves_dir_on_windows(text)):
         return text
     # `surrogatepass` only here: a lone surrogate never passes through (the
     # filesystem could not encode it as a name), but it still needs a

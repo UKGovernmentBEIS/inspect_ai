@@ -346,10 +346,14 @@ def test_ensure_dir_owned_refuses_other_owner(
 def test_open_file_refuses_socket(work: Path) -> None:
     import socket
 
-    sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock = socket.socket(socket.AF_UNIX)
+    except OSError as ex:
+        pytest.skip(f"cannot create a socket here: {ex}")
     try:
         sock.bind(str(work / "sock"))
     except OSError as ex:
+        sock.close()
         pytest.skip(f"cannot bind a socket here: {ex}")
     try:
         with Directory(work) as directory:

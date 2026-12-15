@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from test_helpers.checkpoint import foreign_owner
 
 import inspect_ai.util._checkpoint._resume_copy as resume_copy
 from inspect_ai._util.nofollow import UnsafePathError
@@ -261,14 +262,15 @@ async def test_copy_resume_payloads_refuses_unsafe_destination(
         if os.name != "posix":
             pytest.skip("owners are checked on POSIX")
         target.mkdir()
-        monkeypatch.setattr(os, "geteuid", lambda: target.stat().st_uid + 1)
+        foreign_owner(monkeypatch, resume_copy, target)
         match = "owned by another user"
 
-    with pytest.raises(UnsafePathError, match=match):
+    with pytest.raises(UnsafePathError, match=match) as excinfo:
         await copy_resume_payloads(
             source_eval_dir=str(source_eval),
             destination_eval_dir=str(dest_eval),
         )
+    assert str(target) in str(excinfo.value)
     assert list(outside.iterdir()) == []
 
 
@@ -289,21 +291,64 @@ async def test_copy_resume_payloads_adopts_existing_empty_dirs(tmp_path: Path) -
     assert list((dest_eval / "s2__1").iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    "existing", ["linked_dir", "real_dir", "regular_leaf", "linked_leaf"]
+)
 async def test_copy_payload_files_refuses_existing_entry_in_destination(
-    tmp_path: Path,
+    tmp_path: Path, existing: str
 ) -> None:
-    """Directories under the destination are created exclusively."""
+    """Directories and files under the destination are created exclusively."""
     source = tmp_path / "old.checkpoints" / "s1__1"
     _build_payload(source, checkpoint_ids=[1])
     outside = tmp_path / "outside"
     outside.mkdir()
+    (outside / "kept").write_text("kept")
     dest = tmp_path / "staging"
     dest.mkdir()
-    _symlink(dest / "restic", outside)
+    if existing == "linked_dir":
+        _symlink(dest / "restic", outside)
+    elif existing == "real_dir":
+        (dest / "restic").mkdir()
+        (dest / "restic" / "kept").write_text("kept")
+    elif existing == "regular_leaf":
+        (dest / "ckpt-00001.json").write_text("kept")
+    else:
+        _symlink(dest / "ckpt-00001.json", outside / "kept")
+    before = {
+        p.relative_to(tmp_path).as_posix(): p.is_symlink() or p.read_bytes()
+        for p in (dest, outside)
+        for p in p.rglob("*")
+        if p.is_symlink() or p.is_file()
+    }
 
     with pytest.raises(UnsafePathError, match="already exists"):
         await resume_copy.copy_payload_files(str(source), str(dest))
-    assert list(outside.iterdir()) == []
+    after = {
+        p.relative_to(tmp_path).as_posix(): p.is_symlink() or p.read_bytes()
+        for p in (dest, outside)
+        for p in p.rglob("*")
+        if p.is_symlink() or p.is_file()
+    }
+    # the existing entry is kept; files copied before the refusal may remain
+    assert {k: v for k, v in after.items() if k in before} == before
+    assert sorted(p.name for p in outside.iterdir()) == ["kept"]
+
+
+async def test_copy_resume_payloads_makes_destination_dir_on_other_filesystems(
+    tmp_path: Path,
+) -> None:
+    """A destination on a non-S3 fsspec filesystem gets its eval dir created."""
+    from inspect_ai._util.file import filesystem
+
+    source_eval = tmp_path / "old.checkpoints"
+    source_eval.mkdir()
+    dest_eval = f"memory://{tmp_path.name}/new.checkpoints"
+
+    await copy_resume_payloads(
+        source_eval_dir=str(source_eval), destination_eval_dir=dest_eval
+    )
+
+    assert filesystem(dest_eval).fs.isdir(dest_eval)
 
 
 async def test_copied_sample_dirs_are_used_by_the_resumed_attempt(
@@ -319,8 +364,9 @@ async def test_copied_sample_dirs_are_used_by_the_resumed_attempt(
 
     for _ in range(2):
         sample_dir = await ensure_sample_checkpoints_dir(str(dest_eval), "s1", 1)
-        assert sample_dir == str(dest_eval / "s1__1")
+        assert Path(sample_dir) == dest_eval / "s1__1"
         assert (await ensure_restic_config(sample_dir)).restic_password == "pw"
-    assert await ensure_sample_checkpoints_dir(str(dest_eval), "s3", 1) == str(
-        dest_eval / "s3__1"
+    assert (
+        Path(await ensure_sample_checkpoints_dir(str(dest_eval), "s3", 1))
+        == dest_eval / "s3__1"
     )

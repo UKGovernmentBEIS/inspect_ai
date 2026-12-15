@@ -13,7 +13,12 @@ Pure path computation — no filesystem side effects.
 import os
 
 from inspect_ai._util.constants import MODEL_NONE
-from inspect_ai._util.file import basename, clean_filename_component, dirname
+from inspect_ai._util.file import (
+    basename,
+    clean_filename_component,
+    dirname,
+    local_path,
+)
 from inspect_ai._util.task import task_display_name
 
 _LOG_SUFFIX = ".eval"
@@ -117,9 +122,24 @@ def eval_checkpoints_dir(log_location: str, override_root: str | None) -> str:
     trailing slash on the parent is stripped so the join never
     produces an empty path segment (which S3 honors literally as an
     extra "directory").
+
+    A ``file://`` override is decoded to a plain path and the log's
+    basename is joined to it decoded, so a basename is never decoded
+    twice or not at all. A plain local parent has a leading ``~``
+    expanded, as the log's own filesystem does.
     """
-    parent = (override_root if override_root else dirname(log_location)).rstrip("/")
-    return f"{parent}/{log_basename(log_location)}.checkpoints"
+    name = log_basename(log_location)
+    if override_root:
+        parent = override_root
+        if parent.startswith("file://"):
+            parent = local_path(parent)
+        if "://" not in parent and log_location.startswith("file://"):
+            name = log_basename(local_path(log_location))
+    else:
+        parent = dirname(log_location)
+    if "://" not in parent:
+        parent = os.path.expanduser(parent)
+    return f"{parent.rstrip('/')}/{name}.checkpoints"
 
 
 def eval_shards_dir(log_location: str) -> str:

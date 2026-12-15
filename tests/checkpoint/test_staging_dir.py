@@ -243,3 +243,36 @@ async def test_clear_refuses_link_at_sample_dir(cache_dir: Path, outside: Path) 
         await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
     assert sample_dir.is_symlink()
     assert (outside / "kept").read_text() == "kept"
+
+
+async def test_fresh_hydrate_refuses_linked_host_repo(
+    tmp_path: Path, outside: Path
+) -> None:
+    """A fresh sample checks the host restic repo before initializing it."""
+    log_location = str(tmp_path / "logs" / "foo.eval")
+    sample_root = tmp_path / "logs" / "foo.checkpoints" / "s1__0"
+    (sample_root / "restic").mkdir(parents=True)
+    _symlink(sample_root / "restic" / "host", outside)
+
+    with (
+        patch(
+            "inspect_ai.util._checkpoint.hydrate.resolve_sandbox_backup_paths",
+            return_value=ResolvedBackupPaths(paths={}, unscopable={}),
+        ),
+        patch(
+            "inspect_ai.util._checkpoint.hydrate.resolve_restic",
+            return_value=Path("/nonexistent/restic"),
+        ),
+        patch("inspect_ai.util._checkpoint.hydrate.init_repo") as init_repo,
+        pytest.raises(UnsafePathError, match="it is a link"),
+    ):
+        await hydrate(
+            config=ResolvedCheckpointConfig(trigger=Manual()),
+            log_location=log_location,
+            sample_id="s1",
+            epoch=0,
+            resume_checkpoint=None,
+        )
+
+    init_repo.assert_not_called()
+    assert sorted(p.name for p in outside.iterdir()) == ["kept"]

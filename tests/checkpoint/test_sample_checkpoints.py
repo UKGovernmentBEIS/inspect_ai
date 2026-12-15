@@ -5,11 +5,14 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
+from test_helpers.checkpoint import foreign_owner
 
 from inspect_ai._util.nofollow import UnsafePathError
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
@@ -561,6 +564,11 @@ def _symlink(link: Path, target: Path) -> None:
         pytest.skip(f"cannot create symbolic links here: {ex}")
 
 
+_SAMPLE_CHECKPOINTS_DIR = importlib.import_module(
+    "inspect_ai.util._checkpoint._layout.sample_checkpoints_dir"
+)
+
+
 def _tree(root: Path) -> dict[str, bytes | None]:
     """Every path under ``root`` with a regular file's bytes (``None`` otherwise)."""
     return {
@@ -593,11 +601,12 @@ async def test_ensure_refuses_unsafe_existing_dir(
         if os.name != "posix":
             pytest.skip("owners are checked on POSIX")
         target.mkdir()
-        monkeypatch.setattr(os, "geteuid", lambda: target.stat().st_uid + 1)
+        foreign_owner(monkeypatch, _SAMPLE_CHECKPOINTS_DIR, target)
         match = "owned by another user"
 
-    with pytest.raises(UnsafePathError, match=match):
+    with pytest.raises(UnsafePathError, match=match) as excinfo:
         await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0)
+    assert str(target) in str(excinfo.value)
     assert list(outside.iterdir()) == []
 
 
@@ -730,6 +739,143 @@ async def test_delete_removes_inner_links_not_their_targets(tmp_path: Path) -> N
 
     assert not sample_dir.exists()
     assert (outside / "ckpt-00001.json").read_text() == "{}"
+
+
+@pytest.mark.parametrize("root", ["link", "file"])
+async def test_delete_eval_checkpoints_dir_refuses_unsafe_root(
+    tmp_path: Path, root: str
+) -> None:
+    """Eval retention refuses a link or non-directory at the eval checkpoints dir."""
+    outside = tmp_path / "outside"
+    (outside / "s__0").mkdir(parents=True)
+    (outside / "s__0" / "ckpt-00001.json").write_text("{}")
+    eval_dir = tmp_path / "a.checkpoints"
+    if root == "link":
+        _symlink(eval_dir, outside)
+    else:
+        eval_dir.write_text("keep")
+
+    with pytest.raises(UnsafePathError, match="Refusing to delete"):
+        await delete_eval_checkpoints_dir(str(eval_dir))
+    assert (outside / "s__0" / "ckpt-00001.json").read_text() == "{}"
+    assert root == "link" or eval_dir.read_text() == "keep"
+
+
+@pytest.mark.parametrize("entry", ["sample", "eval"])
+async def test_delete_does_not_descend_into_directory_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    """The checkpoint-first pass skips a directory link, as a Windows junction.
+
+    A junction is a directory to ``Path.rglob`` before Python 3.12, so the
+    stand-in is a real directory that ``is_link`` reports as a link.
+    """
+    eval_dir = tmp_path / "a.checkpoints"
+    sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
+    await write_checkpoint_file(
+        sample_checkpoints_dir=str(sample_dir),
+        checkpoint=_checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ),
+    )
+    junction = sample_dir / "restic" / "junction"
+    junction.mkdir(parents=True)
+    (junction / "ckpt-00002.json").write_text("{}")
+    junction_id = (junction.stat().st_dev, junction.stat().st_ino)
+    module = _SAMPLE_CHECKPOINTS_DIR
+    is_link = module.is_link
+    monkeypatch.setattr(
+        module,
+        "is_link",
+        lambda st: (st.st_dev, st.st_ino) == junction_id or is_link(st),
+    )
+    left_at_rmtree: list[str] = []
+    rmtree = module.shutil.rmtree
+
+    def recording_rmtree(path: Path) -> None:
+        left_at_rmtree.extend(
+            p.relative_to(path).as_posix() for p in path.rglob("ckpt-*.json")
+        )
+        rmtree(path)
+
+    monkeypatch.setattr(module.shutil, "rmtree", recording_rmtree)
+
+    if entry == "sample":
+        await delete_sample_checkpoints_dir(
+            str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
+        )
+        prefix = ""
+    else:
+        await delete_eval_checkpoints_dir(str(eval_dir))
+        prefix = "s__0/"
+
+    assert left_at_rmtree == [f"{prefix}restic/junction/ckpt-00002.json"]
+    assert not sample_dir.exists()
+
+
+async def test_delete_removes_junction_not_its_target(tmp_path: Path) -> None:
+    if sys.platform != "win32":
+        pytest.skip("directory junctions are Windows only")
+    import _winapi
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "ckpt-00001.json").write_text("{}")
+    eval_dir = tmp_path / "a.checkpoints"
+    sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
+    _winapi.CreateJunction(str(outside), str(sample_dir / "restic"))
+
+    await delete_sample_checkpoints_dir(
+        str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
+    )
+
+    assert not sample_dir.exists()
+    assert (outside / "ckpt-00001.json").read_text() == "{}"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+async def test_metadata_refuses_special_entry(tmp_path: Path) -> None:
+    """A FIFO at a checkpoint or config name is refused, not read."""
+    sample_dir = Path(
+        await ensure_sample_checkpoints_dir(str(tmp_path / "a.checkpoints"), "s", 0)
+    )
+    os.mkfifo(sample_dir / "ckpt-00001.json")
+    (sample_dir / "restic").mkdir()
+    os.mkfifo(sample_dir / "restic" / "restic-config.json")
+
+    with pytest.raises(UnsafePathError, match="not a regular file"):
+        await scan_committed_checkpoints(str(sample_dir))
+    with pytest.raises(UnsafePathError, match="not a regular file"):
+        await ensure_restic_config(str(sample_dir))
+
+
+async def test_interrupted_metadata_write_keeps_previous_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write that fails before its rename keeps the old file and drops the temp file."""
+    sample_dir = Path(
+        await ensure_sample_checkpoints_dir(str(tmp_path / "a.checkpoints"), "s", 0)
+    )
+    first = _checkpoint(checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1"))
+    await write_checkpoint_file(
+        sample_checkpoints_dir=str(sample_dir), checkpoint=first
+    )
+    before = (sample_dir / "ckpt-00001.json").read_bytes()
+
+    def interrupted(*args: Any, **kwargs: Any) -> None:
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(os, "replace", interrupted)
+    with pytest.raises(OSError, match="interrupted"):
+        await write_checkpoint_file(
+            sample_checkpoints_dir=str(sample_dir),
+            checkpoint=_checkpoint(
+                checkpoint_id=1, trigger="turn", turn=2, host=_info("snap-2")
+            ),
+        )
+
+    assert sorted(p.name for p in sample_dir.iterdir()) == ["ckpt-00001.json"]
+    assert (sample_dir / "ckpt-00001.json").read_bytes() == before
 
 
 @pytest.mark.parametrize("linked", ["eval", "sample", "restic"])

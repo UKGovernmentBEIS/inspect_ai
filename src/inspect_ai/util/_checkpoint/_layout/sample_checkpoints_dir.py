@@ -34,7 +34,13 @@ from inspect_ai._util.asyncfiles import get_async_filesystem, is_s3_filename
 from inspect_ai._util.file import local_path
 from inspect_ai._util.nofollow import UnsafePathError, ensure_dir, is_link
 
-from .._async_fs import is_local_path, open_sample_dir, read_bytes, write_bytes
+from .._async_fs import (
+    async_mkdir,
+    is_local_path,
+    open_sample_dir,
+    read_bytes,
+    write_bytes,
+)
 from ._paths import sample_dir_segment
 from .schemas import Checkpoint, ResticConfig
 from .staging_dir import RESTIC_CONFIG_SUBPATH, clear_sample_staging_dir
@@ -71,14 +77,15 @@ def checkpoint_file_name(checkpoint_id: int) -> str:
     return f"ckpt-{checkpoint_id:05d}.json"
 
 
-def sample_dir_name(sample_id: int | str, epoch: int) -> str:
+def sample_dir_name(sample_id: int | str, epoch: int, *, local: bool) -> str:
     """The name of a sample's checkpoints dir within its eval checkpoints dir.
 
     The sample id is dataset-supplied; ``sample_dir_segment`` reduces it
     to one safe path component so an id containing ``/`` or ``..`` cannot
-    relocate the per-sample tree out of the eval checkpoints dir.
+    relocate the per-sample tree out of the eval checkpoints dir. ``local``
+    says whether the eval checkpoints dir is on the local filesystem.
     """
-    return f"{sample_dir_segment(sample_id)}__{epoch}"
+    return f"{sample_dir_segment(sample_id, local=local)}__{epoch}"
 
 
 def sample_checkpoints_dir(eval_dir: str, sample_id: int | str, epoch: int) -> str:
@@ -89,8 +96,9 @@ def sample_checkpoints_dir(eval_dir: str, sample_id: int | str, epoch: int) -> s
     used is the one ``sample_dir_segment`` validated: a ``%`` in a sample id
     is never percent-decoded.
     """
-    base = eval_dir if is_s3_filename(eval_dir) else local_path(eval_dir)
-    return f"{base}/{sample_dir_name(sample_id, epoch)}"
+    local = is_local_path(eval_dir)
+    base = local_path(eval_dir) if local else eval_dir
+    return f"{base}/{sample_dir_name(sample_id, epoch, local=local)}"
 
 
 async def ensure_sample_checkpoints_dir(
@@ -102,14 +110,16 @@ async def ensure_sample_checkpoints_dir(
     created if absent. An existing one is used only if it is a directory
     owned by the current user, not a link: a sample retry or requeue in
     the same log, or hydration after the retry startup copy. Anything else
-    raises ``UnsafePathError``. Object stores have no directories, so
-    nothing is created there.
+    raises ``UnsafePathError``. Other filesystems get a plain ``mkdir``
+    (a no-op on S3, which has no directories).
     """
     sample_dir = sample_checkpoints_dir(eval_dir, sample_id, epoch)
     if is_local_path(eval_dir):
         await anyio.to_thread.run_sync(
             _ensure_local_dirs, local_path(eval_dir), sample_dir
         )
+    else:
+        await async_mkdir(sample_dir)
     return sample_dir
 
 
@@ -260,7 +270,8 @@ async def _delete_tree_checkpoints_first(target: str, *ancestors: str) -> None:
     first: they are the commit point, so an interrupted delete leaves at
     most an older checkpoint behind. A local ``target``, or one of the
     ``ancestors`` above it, that is a link or not a directory raises
-    ``UnsafePathError``; links inside ``target`` are removed, not followed.
+    ``UnsafePathError``; links inside ``target`` (Windows junctions
+    included) are removed, not followed.
     """
     if not is_s3_filename(target):
 
@@ -274,7 +285,7 @@ async def _delete_tree_checkpoints_first(target: str, *ancestors: str) -> None:
                         "directory."
                     )
             for checkpoint_file in sorted(
-                (f for f in root.rglob("ckpt-*.json") if f.is_file()),
+                _local_checkpoint_files(root),
                 key=lambda f: checkpoint_file_id(f.name) or 0,
                 reverse=True,
             ):
@@ -302,6 +313,23 @@ async def _delete_tree_checkpoints_first(target: str, *ancestors: str) -> None:
     )
     for uri in files:
         await async_fs.delete_file(uri)
+
+
+def _local_checkpoint_files(directory: Path) -> list[Path]:
+    """Checkpoint files at any depth under ``directory``, not descending into links."""
+    found: list[Path] = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            st = entry.stat(follow_symlinks=False)
+            if is_link(st):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                found.extend(_local_checkpoint_files(Path(entry.path)))
+            elif (
+                stat.S_ISREG(st.st_mode) and checkpoint_file_id(entry.name) is not None
+            ):
+                found.append(Path(entry.path))
+    return found
 
 
 async def write_checkpoint_file(
