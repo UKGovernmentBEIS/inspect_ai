@@ -196,12 +196,24 @@ def _symlink(link: Path, target: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "link", ["s1__1/ckpt-00001.json", "s1__1/restic/host", "s2__1", "eval_dir"]
+    "link",
+    [
+        "s1__1/ckpt-00001.json",
+        "s1__1/restic/host",
+        "s2__1",
+        "eval_dir",
+        "dangling",
+        "file_target",
+    ],
 )
 async def test_copy_resume_payloads_refuses_links_in_source(
     tmp_path: Path, link: str
 ) -> None:
-    """A link at a file or directory of the source tree fails the copy."""
+    """A link at a file or directory of the source tree fails the copy.
+
+    A link directly in the source eval dir is refused before it is known to
+    name a directory, so one to a file or to nothing fails too.
+    """
     outside = tmp_path / "outside"
     _build_payload(outside, checkpoint_ids=[1])
     source_eval = tmp_path / "old.checkpoints"
@@ -210,6 +222,10 @@ async def test_copy_resume_payloads_refuses_links_in_source(
     if link == "eval_dir":
         source_eval.rename(tmp_path / "real.checkpoints")
         _symlink(source_eval, tmp_path / "real.checkpoints")
+    elif link == "dangling":
+        _symlink(source_eval / "s3__1", tmp_path / "missing")
+    elif link == "file_target":
+        _symlink(source_eval / "s3__1", outside / "ckpt-00001.json")
     else:
         at = source_eval / link
         if at.is_dir():
@@ -219,6 +235,19 @@ async def test_copy_resume_payloads_refuses_links_in_source(
         _symlink(at, outside.joinpath(*Path(link).parts[1:]))
 
     with pytest.raises(UnsafePathError, match="it is a link"):
+        await copy_resume_payloads(
+            source_eval_dir=str(source_eval),
+            destination_eval_dir=str(tmp_path / "new.checkpoints"),
+        )
+
+
+async def test_copy_resume_payloads_refuses_file_at_source_eval_dir(
+    tmp_path: Path,
+) -> None:
+    source_eval = tmp_path / "old.checkpoints"
+    source_eval.write_text("")
+
+    with pytest.raises(UnsafePathError, match="not a directory"):
         await copy_resume_payloads(
             source_eval_dir=str(source_eval),
             destination_eval_dir=str(tmp_path / "new.checkpoints"),
@@ -292,7 +321,7 @@ async def test_copy_resume_payloads_adopts_existing_empty_dirs(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(
-    "existing", ["linked_dir", "linked_leaf", "unrelated", "context"]
+    "existing", ["linked_dir", "linked_leaf", "unrelated", "context", "special"]
 )
 async def test_copy_payload_files_refuses_link_in_destination(
     tmp_path: Path, existing: str
@@ -315,6 +344,10 @@ async def test_copy_payload_files_refuses_link_in_destination(
         _symlink(dest / "ckpt-00001.json", outside / "kept")
     elif existing == "context":
         _symlink(dest / "context", outside)
+    elif existing == "special":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("needs FIFOs")
+        os.mkfifo(dest / "pipe")
     else:
         (dest / "notes").mkdir()
         _symlink(dest / "notes" / "other", outside)
@@ -325,7 +358,8 @@ async def test_copy_payload_files_refuses_link_in_destination(
         if p.is_symlink() or p.is_file()
     }
 
-    with pytest.raises(UnsafePathError, match="it is a link"):
+    match = "not a regular file" if existing == "special" else "it is a link"
+    with pytest.raises(UnsafePathError, match=match):
         await resume_copy.copy_payload_files(str(source), str(dest))
     after = {
         p.relative_to(tmp_path).as_posix(): p.is_symlink() or p.read_bytes()
@@ -340,18 +374,24 @@ async def test_copy_payload_files_refuses_link_in_destination(
 async def test_copy_resume_payloads_makes_destination_dir_on_other_filesystems(
     tmp_path: Path,
 ) -> None:
-    """A destination on a non-S3 fsspec filesystem gets its eval dir created."""
+    """A destination on a non-S3 fsspec filesystem gets its eval dir created.
+
+    Sample dirs there are left to the copy: an empty source sample dir
+    creates nothing.
+    """
     from inspect_ai._util.file import filesystem
 
     source_eval = tmp_path / "old.checkpoints"
-    source_eval.mkdir()
+    (source_eval / "s1__1").mkdir(parents=True)
     dest_eval = f"memory://{tmp_path.name}/new.checkpoints"
 
     await copy_resume_payloads(
         source_eval_dir=str(source_eval), destination_eval_dir=dest_eval
     )
 
-    assert filesystem(dest_eval).fs.isdir(dest_eval)
+    fs = filesystem(dest_eval).fs
+    assert fs.isdir(dest_eval)
+    assert not fs.exists(f"{dest_eval}/s1__1")
 
 
 async def test_copied_sample_dirs_are_used_by_the_resumed_attempt(

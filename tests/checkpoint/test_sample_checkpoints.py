@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import stat
 import sys
 from datetime import datetime, timezone
@@ -647,9 +648,16 @@ async def test_ensure_after_delete_recreates_sample_dir(tmp_path: Path) -> None:
     assert list(Path(sample_dir).iterdir()) == []
 
 
-@pytest.mark.parametrize("linked", ["eval", "sample", "restic", "checkpoint"])
+@pytest.mark.parametrize(
+    "linked",
+    ["eval", "sample", "restic", "checkpoint", "config", "pin", "special"],
+)
 async def test_resume_lookup_refuses_link(tmp_path: Path, linked: str) -> None:
-    """The lookup checks the sample tree, and the dirs above it, for links."""
+    """The lookup checks the sample tree, and the dirs above it, for links.
+
+    That includes the restic config and the strategy pin, which the lookup
+    itself does not read, and a special file.
+    """
     outside = tmp_path / "outside"
     (outside / "s__0" / "restic").mkdir(parents=True)
     (outside / "s__0" / "ckpt-00001.json").write_text(
@@ -665,14 +673,46 @@ async def test_resume_lookup_refuses_link(tmp_path: Path, linked: str) -> None:
         eval_dir.mkdir()
         if linked == "sample":
             _symlink(eval_dir / "s__0", outside / "s__0")
-        else:
+        elif linked in ("restic", "checkpoint"):
             (eval_dir / "s__0").mkdir()
             rel = "restic" if linked == "restic" else "ckpt-00001.json"
             _symlink(eval_dir / "s__0" / rel, outside / "s__0" / rel)
+        else:
+            (eval_dir / "s__0" / "restic").mkdir(parents=True)
+            if linked == "special":
+                if not hasattr(os, "mkfifo"):
+                    pytest.skip("no FIFOs here")
+                os.mkfifo(eval_dir / "s__0" / "restic" / "pipe")
+            else:
+                name = (
+                    "restic-config.json"
+                    if linked == "config"
+                    else "snapshot-strategies.json"
+                )
+                _symlink(
+                    eval_dir / "s__0" / "restic" / name,
+                    outside / "s__0" / "ckpt-00001.json",
+                )
 
-    with pytest.raises(UnsafePathError, match="it is a link"):
+    match = "not a regular file or directory" if linked == "special" else "it is a link"
+    with pytest.raises(UnsafePathError, match=match):
         await resolve_resume_checkpoint(str(eval_dir), "s", 0)
     assert _tree(outside) == before
+
+
+async def test_resume_lookup_refuses_path_whose_parent_steps_differ(
+    tmp_path: Path,
+) -> None:
+    """A ``..`` after a link names one dir to the OS and another to restic."""
+    real = tmp_path / "real"
+    (real / "sub").mkdir(parents=True)
+    _symlink(tmp_path / "link", real / "sub")
+    for parent in (real, tmp_path):
+        (parent / "a.checkpoints" / "s__0").mkdir(parents=True)
+    eval_dir = f"{tmp_path}/link/../a.checkpoints"
+
+    with pytest.raises(UnsafePathError, match="different directory"):
+        await resolve_resume_checkpoint(eval_dir, "s", 0)
 
 
 @pytest.mark.parametrize("level", ["sample", "eval"])
@@ -773,22 +813,29 @@ async def test_delete_sample_checkpoints_dir_refuses_file_at_sample_dir(
     assert (eval_dir / "s__0").read_text() == "keep"
 
 
+@pytest.mark.parametrize("parent", ["link", "file"])
 async def test_delete_sample_checkpoints_dir_refuses_linked_eval_dir(
-    tmp_path: Path,
+    tmp_path: Path, parent: str
 ) -> None:
     outside = tmp_path / "outside"
     (outside / "s__0").mkdir(parents=True)
     (outside / "s__0" / "ckpt-00001.json").write_text("{}")
     eval_dir = tmp_path / "a.checkpoints"
-    _symlink(eval_dir, outside)
+    if parent == "link":
+        _symlink(eval_dir, outside)
+    else:
+        eval_dir.write_text("keep")
 
-    with pytest.raises(UnsafePathError, match="Refusing to delete"):
+    with pytest.raises(
+        UnsafePathError, match=f"Refusing to delete .*{re.escape(str(eval_dir))}"
+    ):
         await delete_sample_checkpoints_dir(
             str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
         )
     with pytest.raises(UnsafePathError, match="Refusing to delete"):
         await delete_eval_checkpoints_dir(str(eval_dir))
     assert (outside / "s__0" / "ckpt-00001.json").exists()
+    assert parent == "link" or eval_dir.read_text() == "keep"
 
 
 async def test_delete_removes_inner_links_not_their_targets(tmp_path: Path) -> None:
@@ -1060,3 +1107,35 @@ async def test_file_uri_eval_dir_keeps_sample_id_literal(
     assert {k: v for k, v in before.items() if not k.startswith("logs/a.")} == {
         k: v for k, v in after.items() if not k.startswith("logs/a.")
     }
+
+
+@pytest.mark.parametrize("spelling", ["local", "home", "file_uri"])
+async def test_location_spellings_create_and_delete_same_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
+) -> None:
+    """Creation, lookup and deletion reach the dir fsspec writes for each spelling."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    name = "a%41 #b.checkpoints"
+    native = tmp_path / name
+    location = {
+        "local": f"local://{name}",
+        "home": f"~/{name}",
+        "file_uri": "file://" + native.as_posix(),
+    }[spelling]
+
+    sample_dir = await ensure_sample_checkpoints_dir(location, "s", 0)
+    assert Path(sample_dir) == native / "s__0"
+    await write_checkpoint_file(
+        sample_checkpoints_dir=sample_dir,
+        checkpoint=_checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ),
+    )
+    assert (native / "s__0" / "ckpt-00001.json").is_file()
+    found = await resolve_resume_checkpoint(location, "s", 0)
+    assert found is not None
+
+    await delete_eval_checkpoints_dir(location)
+    assert list(tmp_path.iterdir()) == []

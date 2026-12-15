@@ -15,7 +15,7 @@ import anyio.to_thread
 
 from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import filesystem
-from inspect_ai._util.nofollow import Directory, iter_files
+from inspect_ai._util.nofollow import Directory, UnsafePathError, iter_files
 
 
 async def async_mkdir(path: str, *, exist_ok: bool = True) -> None:
@@ -46,12 +46,19 @@ def local_checkpoint_path(path: str) -> str:
 
     Checkpoint files are read and written through fsspec, which keeps a
     ``file://`` URI literal (no percent-decoding, ``#`` and ``?`` kept),
-    expands a leading ``~``, accepts ``local://`` and makes a relative path
-    absolute. Native operations on the same tree (link checks, directory
-    creation, deletion, staging) use this so they reach the same directory.
-    A remote ``path`` is returned unchanged.
+    expands a leading ``~`` and accepts ``local://``. Native operations on
+    the same tree (link checks, directory creation, deletion, staging) use
+    this so they reach the same directory.
+
+    A plain path (no scheme, no leading ``~``) is returned unchanged, as the OS
+    resolves it as fsspec does. A relative one stays relative: the result is
+    also passed back to fsspec, which would read a ``::`` taken on from the
+    working directory as a chained URL. A remote ``path`` is returned
+    unchanged.
     """
-    if is_s3_filename(path):
+    if is_s3_filename(path) or (
+        "://" not in path and not path.startswith(("~", "file:", "local:"))
+    ):
         return path
     fs = filesystem(path)
     return str(fs.fs._strip_protocol(path)) if fs.is_local() else path
@@ -69,6 +76,8 @@ def check_sample_tree(sample_dir: str) -> None:
 
     The step then uses the tree by path, as restic and the snapshot
     strategies do; a link put in place while it runs is not detected.
+    Restic cleans a path lexically, so a path whose ``..`` components
+    resolve to a different directory than the cleaned path is refused too.
     """
     path = local_checkpoint_path(sample_dir)
     for directory in (os.path.dirname(path) or ".", path):
@@ -77,3 +86,15 @@ def check_sample_tree(sample_dir: str) -> None:
         except FileNotFoundError:
             return
     deque(iter_files(path), maxlen=0)
+    cleaned = os.path.normpath(path)
+    if cleaned != path and not _same_dir(path, cleaned):
+        raise UnsafePathError(
+            f"Refusing to use {path}: it names a different directory than {cleaned}."
+        )
+
+
+def _same_dir(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except FileNotFoundError:
+        return False

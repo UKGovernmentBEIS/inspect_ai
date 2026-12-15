@@ -145,7 +145,8 @@ async def _copy_sample_dir(
     source_dir: str, destination_dir: str, limiter: anyio.CapacityLimiter
 ) -> None:
     async with limiter:
-        await _ensure_owned_dir(destination_dir)
+        if is_local_path(destination_dir):
+            await _ensure_owned_dir(destination_dir)
         await copy_payload_files(source_dir, destination_dir)
 
 

@@ -671,6 +671,32 @@ async def test_file_uri_eval_resumes_sample_with_uri_characters(
     assert not (tmp_path / "checkApoints").exists()
 
 
+async def test_relative_checkpoints_location_resumes_under_colon_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative checkpoints location stays relative for checkpoint file I/O.
+
+    fsspec reads ``::`` in a path as a chained URL, so a relative location
+    must not take on a working directory that holds one.
+    """
+    if os.name == "nt":
+        pytest.skip("':' is not allowed in Windows file names")
+    cwd = tmp_path / "a::b"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    attempts_file = tmp_path / "attempts.txt"
+    log_dir = str(tmp_path / "logs")
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], "ckpts"),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert log.status == "error"
+    (retried,) = await eval_retry_async(log, log_dir=log_dir)
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+
+
 @pytest.mark.parametrize("caller", ["eval_retry", "eval_set"])
 def test_listed_file_uri_log_resumes(tmp_path: Path, caller: str) -> None:
     """A log that ``list_eval_logs()`` names as a ``file://`` URI resumes.

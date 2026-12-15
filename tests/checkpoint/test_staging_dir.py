@@ -246,24 +246,29 @@ async def test_clear_refuses_link_at_sample_dir(cache_dir: Path, outside: Path) 
     assert (outside / "kept").read_text() == "kept"
 
 
+@pytest.mark.parametrize("parent", ["link", "file"])
 @pytest.mark.parametrize("operation", ["clear", "ensure"])
 async def test_staging_does_not_use_link_at_eval_staging_dir(
     cache_dir: Path,
     outside: Path,
     operation: str,
+    parent: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Nothing is cleared or created through a link at the eval staging dir.
+    """Nothing is cleared or created through a link or file at the eval staging dir.
 
-    Clearing leaves the link alone without looking up the sample dir
-    through it, so a sample that uses no staging (a local destination) is
-    not failed by it; creating refuses it.
+    Clearing leaves it alone without looking up the sample dir through it,
+    so a sample that uses no staging (a local destination) is not failed by
+    it; creating refuses it.
     """
     sample_dir = Path(sample_staging_dir("/logs/foo.eval", "s1", 0))
     sample_dir.parent.parent.mkdir(parents=True, exist_ok=True)
     (outside / "s1__0").mkdir(mode=0o700)
     (outside / "s1__0" / "kept").write_text("kept")
-    _symlink(sample_dir.parent, outside)
+    if parent == "link":
+        _symlink(sample_dir.parent, outside)
+    else:
+        sample_dir.parent.write_text("keep")
 
     if operation == "clear":
         looked_up: list[str] = []
@@ -278,9 +283,13 @@ async def test_staging_does_not_use_link_at_eval_staging_dir(
         monkeypatch.undo()
         assert str(sample_dir) not in looked_up
     else:
-        with pytest.raises(UnsafePathError, match="is a link"):
+        match = "is a link" if parent == "link" else "not a directory"
+        with pytest.raises(UnsafePathError, match=match):
             await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0)
-    assert sample_dir.parent.is_symlink()
+    if parent == "link":
+        assert sample_dir.parent.is_symlink()
+    else:
+        assert sample_dir.parent.read_text() == "keep"
     assert sorted(p.name for p in outside.iterdir()) == ["kept", "s1__0"]
     assert (outside / "s1__0" / "kept").read_text() == "kept"
 
@@ -313,7 +322,8 @@ async def test_s3_resume_refuses_link_at_eval_staging_dir(
 
 
 @pytest.mark.parametrize(
-    "entry", ["repo", "in_repo", "strategy", "in_context", "special"]
+    "entry",
+    ["repo", "in_repo", "strategy", "in_context", "config", "pin", "special"],
 )
 async def test_fresh_hydrate_refuses_unsafe_entry_in_reused_dir(
     tmp_path: Path, outside: Path, entry: str
@@ -335,6 +345,10 @@ async def test_fresh_hydrate_refuses_unsafe_entry_in_reused_dir(
         _symlink(sample_root / "restic" / "sandboxes" / "default" / "data", outside)
     elif entry == "in_context":
         _symlink(sample_root / "context" / "events.json", outside / "kept")
+    elif entry == "config":
+        _symlink(sample_root / "restic" / "restic-config.json", outside / "kept")
+    elif entry == "pin":
+        _symlink(sample_root / "restic" / "snapshot-strategies.json", outside / "kept")
     else:
         if not hasattr(os, "mkfifo"):
             pytest.skip("no FIFOs here")

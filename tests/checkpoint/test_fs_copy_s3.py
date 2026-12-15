@@ -471,7 +471,7 @@ async def test_copy_resume_payloads_file_uri_destination_writes_validated_names(
         )
         await copy_resume_payloads(
             source_eval_dir=source_eval,
-            destination_eval_dir=dest_eval.as_uri(),
+            destination_eval_dir="file://" + dest_eval.as_posix(),
         )
 
     assert (dest_eval / "s__0" / "restic" / "host" / "config").read_bytes() == b"cfg"
@@ -495,7 +495,9 @@ async def test_copy_payload_files_file_uri_source_reads_listed_names(
     dest = tmp_path / "new.checkpoints" / "s__0"
 
     async with AsyncFilesystem():
-        written = await copy_payload_files(source.as_uri(), dest.as_uri())
+        written = await copy_payload_files(
+            "file://" + source.as_posix(), "file://" + dest.as_posix()
+        )
 
     assert written == ["restic/%2e%2e/config"]
     assert (dest / "restic" / "%2e%2e" / "config").read_bytes() == b"cfg"
