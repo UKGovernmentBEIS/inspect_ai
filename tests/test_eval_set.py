@@ -824,6 +824,12 @@ def test_log_dir_file_write_matches_a_plain_open(
     ).stat().st_mode
     assert [path.name for path in (tmp_path / "made").iterdir()] == ["new"]
 
+    # a rewrite is of the same file
+    inode = (tmp_path / "made" / "new").stat().st_ino
+    write_log_dir_file(str(tmp_path / "made" / "new"), b"[]")
+    assert (tmp_path / "made" / "new").read_bytes() == b"[]"
+    assert (tmp_path / "made" / "new").stat().st_ino == inode
+
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     write_log_dir_file("~/home/name", b"{}")

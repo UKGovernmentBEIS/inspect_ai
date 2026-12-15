@@ -230,9 +230,9 @@ def atomic_write(
         )
 
     # The target is never resolved: os.replace() swaps the directory entry,
-    # so a link at the target is replaced and not written through. The temp
-    # file is created in the target's directory, on the same filesystem, so
-    # the rename is atomic.
+    # so a link made at the target after the check below is replaced and not
+    # written through. The temp file is created in the target's directory, on
+    # the same filesystem, so the rename is atomic.
     target_dir = str(Path(target_path).parent)
 
     # Match fsspec's LocalFileSystem.open behaviour: auto-create missing
