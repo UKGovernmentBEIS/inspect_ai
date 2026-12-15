@@ -558,7 +558,7 @@ eval with no closing record is inconclusive, also after a retry closes.
     cleanup at start (Eric): a temp file is left only when the server is
     killed during a write, and can be deleted while it is stopped. Key segments must match `[A-Za-z0-9_.~%-]{1,255}` (the
     output alphabet of `quote(safe="")`, within the usual file name
-    limit) and not be `.` or `..`.
+    limit) and not be `.` or `..`. A key has at most four segments, the depth of Inspect's deepest keys, so a token holder cannot make deeper folders.
 28. **One `Backend` and `create_app(backend, tokens)` for relays.** Auth,
     key rules and the size cap are in the app; a backend has
     `create(store, key, body)`, `read(store, key)` and `list(store)`. A relay is its own script in an

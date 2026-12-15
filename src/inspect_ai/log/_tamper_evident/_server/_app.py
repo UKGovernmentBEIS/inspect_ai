@@ -27,6 +27,12 @@ from ._tokens import Token, check_one_store_per_token
 
 DEFAULT_MAX_RECORD_BYTES = 64 * 1024 * 1024
 
+MAX_KEY_SEGMENTS = 4
+"""Inspect's deepest keys: ``<eval>/<sample>.<epoch>/<attempt>/<n>`` and ``rescores/<eval>/<rescore>/<sample>.<epoch>``.
+
+A deeper key would only make folders on the server.
+"""
+
 _KEY_SEGMENT = re.compile(r"[A-Za-z0-9_.~%-]{1,255}")
 """The output alphabet of ``quote(safe="")``, at most the usual file name limit (255 bytes)."""
 
@@ -68,9 +74,10 @@ def create_app(
             raise HTTPException(403, f"The token has no {role} access to this store.")
 
     def check_key(key: str) -> None:
-        if not all(
+        segments = key.split("/")
+        if len(segments) > MAX_KEY_SEGMENTS or not all(
             _KEY_SEGMENT.fullmatch(segment) and segment not in (".", "..")
-            for segment in key.split("/")
+            for segment in segments
         ):
             raise HTTPException(400, "Bad key.")
 

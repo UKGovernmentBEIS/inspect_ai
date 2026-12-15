@@ -300,7 +300,7 @@ The protocol (version 1). `<store>` is the store name from the URL (lowercase le
 | `GET /v1/stores/<store>/keys` | `read` | `200` with a JSON array of `{"key": "<key>", "arrival": "<time>"}`, one for every record in the store |
 
 -   **Tokens.** Each request has `Authorization: Bearer <token>`. No token or an unknown token gets `401`. A known token without the role on that store gets `403`. A token grants one role (or both) on one store only.
--   **Keys.** A key is one or more segments joined by `/`. Each segment is 1 to 255 characters from `A-Za-z0-9_.~%-` and is not `.` or `..`. The key is a query parameter, URL-encoded once. Accept every such key: Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded.
+-   **Keys.** A key is one to four segments joined by `/`. Each segment is 1 to 255 characters from `A-Za-z0-9_.~%-` and is not `.` or `..`. The key is a query parameter, URL-encoded once. Accept every such key: Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded.
 -   **Listing.** `arrival` is the time the server stored the record, as an RFC 3339 time with an offset (for example `2026-01-31T12:00:00+00:00`). The listing must have every record, never a partial list: answer `5xx` if it cannot.
 -   **No other writes.** There is no overwrite or delete request. A read or delete with an `append` token must be refused.
 -   **Errors.** The client retries a `5xx`, a timeout and a network error, and fails at once on any other status, a redirect included. Its messages show only the status code, never the body.

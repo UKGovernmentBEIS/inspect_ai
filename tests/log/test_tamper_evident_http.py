@@ -108,6 +108,22 @@ def test_bad_key_refused(endpoint: str, root: Path, key: str) -> None:
     assert list((root / "stores" / STORE).iterdir()) == []
 
 
+def test_key_deeper_than_inspects_refused(endpoint: str, root: Path) -> None:
+    """Inspect's deepest keys have four segments; a fifth would only make folders."""
+    store = HttpStore(f"{endpoint}/{STORE}", APPEND_TOKEN)
+    store.write("rescores/e/r/s0.1", b"x")
+    r = httpx.put(
+        _records(endpoint),
+        params={"key": "a/b/c/d/e"},
+        content=b"x",
+        headers=_auth(APPEND_TOKEN),
+    )
+    assert r.status_code == 400
+    assert not (root / "stores" / STORE / "a").exists()
+    checker = HttpStore(f"{endpoint}/{STORE}", READ_TOKEN)
+    assert [v.key for v in checker.versions()] == ["rescores/e/r/s0.1"]
+
+
 def test_key_segment_over_255_refused(endpoint: str, root: Path) -> None:
     """A 400, which the client does not retry, not a filesystem error."""
     with pytest.raises(TamperEvidentStoreError, match="HTTP 400"):
@@ -548,6 +564,8 @@ def test_no_proxy_on_loopback(endpoint: str, monkeypatch: pytest.MonkeyPatch) ->
         "http://localhost /evals",
         "http://local host:7577/evals",
         "http://localhost\u00a0/evals",
+        "http://localhost\\/evals",
+        "http://\u212aocalhost/evals",
         "http://[::1]:/evals",
         "http://host:SECRET/evals",
         "http://127.1/evals",
@@ -659,7 +677,7 @@ def test_whitespace_in_host_refused_at_construction(
 
     monkeypatch.setattr("inspect_ai.log._tamper_evident._http.http_client", no_client)
     url = "http://localhost /evals"
-    with pytest.raises(ValueError, match="the host must not have whitespace") as ex:
+    with pytest.raises(ValueError, match="the host may have only ASCII letters") as ex:
         HttpStore(url, "t")
     assert url not in str(ex.value)
 

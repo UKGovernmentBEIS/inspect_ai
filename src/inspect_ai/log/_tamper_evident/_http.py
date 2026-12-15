@@ -115,6 +115,10 @@ def _canonical(
     return {f"::ffff:{mapped}", f"::ffff:{high:x}:{low:x}"}
 
 
+_AUTHORITY = re.compile(r"([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:.*)?")
+"""The raw host, before ``urlsplit`` lowercases it (``\u212a``, the Kelvin sign, becomes ``k``), then any port."""
+
+
 def _wait_to_retry(attempt: int, deadline: float) -> bool:
     """Sleep before another attempt; False if there is none (the last attempt, or no time left)."""
     if attempt >= HTTP_MAX_ATTEMPTS:
@@ -148,10 +152,11 @@ def _url_problem(url: str, parts: SplitResult) -> str | None:
         return "it must not have a query or fragment"
     if not parts.hostname:
         return "it has no host"
-    if any(c.isspace() for c in parts.hostname):
-        return "the host must not have whitespace"
-    if not parts.hostname.isascii():
-        return "the host must be ASCII (use the punycode form of a name)"
+    if not _AUTHORITY.fullmatch(parts.netloc):
+        return (
+            "the host may have only ASCII letters, digits, '-' and '.', or be an "
+            "IPv6 address in brackets (use the punycode form of a name)"
+        )
     try:
         port = parts.port  # raises for a port that is not a number from 0 to 65535
     except ValueError:
