@@ -137,6 +137,76 @@ async def test_transient_retry_limit_classifies_each_failure_once(
     assert len(classified) == 1
 
 
+async def test_transient_retry_limit_reuses_a_sidecar_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model import _model as model_module
+
+    model = get_model("mockllm/model", memoize=False)
+    generate = AsyncMock(
+        side_effect=[
+            RuntimeError("429"),
+            ModelOutput.from_content("mockllm/model", "ok"),
+        ]
+    )
+    monkeypatch.setattr(model.api, "generate", generate)
+    classified: list[BaseException] = []
+
+    def classify(ex: BaseException) -> RetryDecision:
+        first = ex not in classified
+        classified.append(ex)
+        return RetryDecision.rate_limit() if first else RetryDecision.no()
+
+    async def refused_output(
+        model: str, retryable: Any, *args: object, **kwargs: object
+    ) -> None:
+        # a sidecar that saw the attempt asks whether Inspect retries it
+        retryable()
+        return None
+
+    monkeypatch.setattr(model.api, "should_retry", classify)
+    monkeypatch.setattr(model_module, "refused_output", refused_output)
+    config = GenerateConfig(max_transient_retries=0)
+    assert (await model.generate("hello", config=config)).completion == "ok"
+    assert len(classified) == 1
+
+
+@pytest.mark.parametrize(
+    ("own", "delegate", "succeeds"),
+    [
+        (RetryDecision.transient(), RetryDecision.rate_limit(), False),
+        (RetryDecision.rate_limit(), RetryDecision.transient(), True),
+    ],
+)
+async def test_transient_retry_limit_counts_with_the_model_own_classifier(
+    monkeypatch: pytest.MonkeyPatch,
+    own: RetryDecision,
+    delegate: RetryDecision,
+    succeeds: bool,
+) -> None:
+    model = get_model("mockllm/model", memoize=False)
+    other = get_model("mockllm/model", memoize=False)
+    generate = AsyncMock(
+        side_effect=[
+            RuntimeError("failed"),
+            ModelOutput.from_content("mockllm/model", "ok"),
+        ]
+    )
+    monkeypatch.setattr(model.api, "generate", generate)
+    monkeypatch.setattr(model.api, "should_retry", lambda ex: own)
+    monkeypatch.setattr(other.api, "should_retry", lambda ex: delegate)
+    # the other model decides whether to retry; this model's classifier says
+    # whether the retry is a rate limit
+    monkeypatch.setattr(model, "should_retry", other.should_retry)
+    config = GenerateConfig(max_transient_retries=0)
+    if succeeds:
+        assert (await model.generate("hello", config=config)).completion == "ok"
+    else:
+        with pytest.raises(RetryError):
+            await model.generate("hello", config=config)
+    assert generate.await_count == 1 + int(succeeds)
+
+
 async def test_model_retry_override_replaced_during_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
