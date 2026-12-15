@@ -606,9 +606,13 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
     if make_parents:
         os.makedirs(os.path.dirname(local), exist_ok=True)
     # O_NONBLOCK: a FIFO at the name is refused below rather than waited on
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
     try:
-        fd = os.open(local, flags, 0o666)
+        try:
+            fd = os.open(local, flags | os.O_NONBLOCK, 0o666)
+        except BlockingIOError:
+            # a lease on the file: wait for it to be broken, as a plain open does
+            fd = os.open(local, flags, 0o666)
     except OSError as ex:
         # the check after the failed open only chooses the message
         if ex.errno in _NOFOLLOW_ERRNOS and os.path.islink(local):

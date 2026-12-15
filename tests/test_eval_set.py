@@ -975,6 +975,30 @@ def test_log_dir_file_write_honours_fs_options_that_change_the_open(
     assert not (tmp_path / "name").exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="no O_NOFOLLOW on Windows")
+def test_log_dir_file_write_waits_for_a_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a lease on the file makes a nonblocking open fail with EAGAIN
+    target = tmp_path / "logs.json"
+    target.write_bytes(b"old")
+    real_open = os.open
+    blocking: list[bool] = []
+
+    def leased_open(path: Any, flags: int, mode: int = 0o777) -> int:
+        if str(path) == str(target):
+            blocking.append(not flags & os.O_NONBLOCK)
+            if not blocking[-1]:
+                raise BlockingIOError(errno.EAGAIN, "leased")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", leased_open)
+    write_log_dir_file(str(target), b"{}")
+
+    assert blocking == [False, True]
+    assert target.read_bytes() == b"{}"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="simulates Windows on POSIX")
 def test_log_dir_file_write_on_windows_renames(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

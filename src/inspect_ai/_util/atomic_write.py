@@ -29,8 +29,8 @@ Known trade-offs (accepted):
   cleaned up; this module raises the error as-is, and the log recorders
   handle it by skipping intermediate snapshot flushes (with a warning —
   the next flush retries naturally) while final writes still fail the
-  task. Writes of the other log directory files try again for a short
-  time (``write_log_dir_file``).
+  task. On Windows, writes of the other log directory files try again
+  for a short time (``write_log_dir_file``).
 
 Scope: local filesystem only. Remote stores (S3, Azure, GCS) already
 provide atomic uploads at the provider level (S3 ``PutObject``, Azure
