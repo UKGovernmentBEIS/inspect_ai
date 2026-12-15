@@ -271,17 +271,17 @@ async def test_staging_does_not_use_link_at_eval_staging_dir(
         sample_dir.parent.write_text("keep")
 
     if operation == "clear":
-        looked_up: list[str] = []
+        looked_up: list[Path] = []
         real_lstat = os.lstat
 
         def lstat(path: str, *args: object, **kwargs: object) -> os.stat_result:
-            looked_up.append(os.fspath(path))
+            looked_up.append(Path(path))
             return real_lstat(path)
 
         monkeypatch.setattr(os, "lstat", lstat)
         await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
         monkeypatch.undo()
-        assert str(sample_dir) not in looked_up
+        assert sample_dir not in looked_up
     else:
         match = "is a link" if parent == "link" else "not a directory"
         with pytest.raises(UnsafePathError, match=match):

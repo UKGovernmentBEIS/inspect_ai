@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -241,6 +242,28 @@ async def test_copy_resume_payloads_refuses_links_in_source(
         )
 
 
+async def test_copy_resume_payloads_refuses_junction_at_source_sample_slot(
+    tmp_path: Path,
+) -> None:
+    """The startup copy's own listing of the source eval dir refuses a junction."""
+    if sys.platform != "win32":
+        pytest.skip("directory junctions are Windows only")
+    import _winapi
+
+    outside = tmp_path / "outside"
+    _build_payload(outside, checkpoint_ids=[1])
+    source_eval = tmp_path / "old.checkpoints"
+    source_eval.mkdir()
+    _winapi.CreateJunction(str(outside), str(source_eval / "s1__1"))
+
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        await copy_resume_payloads(
+            source_eval_dir=str(source_eval),
+            destination_eval_dir=str(tmp_path / "new.checkpoints"),
+        )
+    assert not (tmp_path / "new.checkpoints" / "s1__1").exists()
+
+
 async def test_copy_resume_payloads_refuses_file_at_source_eval_dir(
     tmp_path: Path,
 ) -> None:
@@ -369,6 +392,22 @@ async def test_copy_payload_files_refuses_link_in_destination(
     }
     assert after == before
     assert sorted(p.name for p in outside.iterdir()) == ["kept"]
+
+
+async def test_copy_payload_files_checks_eval_dir_above_trailing_separator(
+    tmp_path: Path,
+) -> None:
+    """A trailing separator on the destination still checks the eval dir above it."""
+    source = tmp_path / "old.checkpoints" / "s1__1"
+    _build_payload(source, checkpoint_ids=[1])
+    outside = tmp_path / "outside"
+    (outside / "s1__1").mkdir(parents=True)
+    linked = tmp_path / "new.checkpoints"
+    _symlink(linked, outside)
+
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        await resume_copy.copy_payload_files(str(source), f"{linked / 's1__1'}/")
+    assert list((outside / "s1__1").iterdir()) == []
 
 
 async def test_copy_resume_payloads_makes_destination_dir_on_other_filesystems(

@@ -236,6 +236,9 @@ async def requeue_sample(
     )
     try:
         resume = await handle.checkpoint_available(prior.id, epoch)
+    except (TimeoutError, ConnectionError):
+        # a remote store's transient error keeps its own path to the caller
+        raise
     except OSError as ex:
         return _reject(f"sample {prior.id} (epoch {epoch}) cannot be requeued: {ex}")
     retries = len(prior.error_retries or [])

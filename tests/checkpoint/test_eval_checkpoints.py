@@ -645,7 +645,9 @@ async def test_file_uri_eval_resumes_sample_with_uri_characters(
     attempts_file = tmp_path / "attempts.txt"
     location = "file://" + (tmp_path / "check%41points").as_posix()
     log_dir = (
-        (tmp_path / "logs").as_uri() if uri == "log_dir" else str(tmp_path / "logs")
+        "file://" + (tmp_path / "logs").as_posix()
+        if uri == "log_dir"
+        else str(tmp_path / "logs")
     )
     log = (
         await eval_async(
@@ -671,23 +673,81 @@ async def test_file_uri_eval_resumes_sample_with_uri_characters(
     assert not (tmp_path / "checkApoints").exists()
 
 
-async def test_relative_checkpoints_location_resumes_under_colon_cwd(
+async def test_home_relative_log_dir_deletes_checkpoints_on_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A relative checkpoints location stays relative for checkpoint file I/O.
+    """Hydration and retention use one checkpoints dir for ``log_dir="~/logs"``.
 
-    fsspec reads ``::`` in a path as a chained URL, so a relative location
-    must not take on a working directory that holds one.
+    The recorder writes such a log under a literal ``~`` dir in the working
+    directory; its checkpoints go beside it and are deleted after success.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], []),
+        model="mockllm/model",
+        log_dir="~/logs",
+    )
+    assert log.status == "success"
+    assert not (home / "logs").exists()
+    assert list(tmp_path.rglob("*.checkpoints")) == []
+    assert list((tmp_path / "~" / "logs").glob("*.eval"))
+
+
+@pytest.mark.parametrize(
+    "location", ["ckpts", "local://ckpts", "file://ckpts", "~/ckpts"]
+)
+async def test_relative_checkpoints_location_under_colon_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    """A checkpoints location never reaches fsspec with a ``::`` it did not have.
+
+    fsspec reads ``::`` as a chained URL. A plain relative location stays
+    relative and resumes. One that resolves under a working or home directory
+    holding ``::`` is refused before anything is written.
     """
     if os.name == "nt":
         pytest.skip("':' is not allowed in Windows file names")
     cwd = tmp_path / "a::b"
     cwd.mkdir()
     monkeypatch.chdir(cwd)
+    monkeypatch.setenv("HOME", str(cwd))
     attempts_file = tmp_path / "attempts.txt"
     log_dir = str(tmp_path / "logs")
     (log,) = await eval_async(
-        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], "ckpts"),
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], location),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert log.status == "error"
+    if location != "ckpts":
+        assert log.error is not None and "contains '::'" in log.error.message
+        assert not (cwd / "ckpts").exists()
+        assert not attempts_file.exists()
+        return
+    (retried,) = await eval_retry_async(log, log_dir=log_dir)
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+
+
+@pytest.mark.parametrize("location", ["local://ckpts", "~/ckpts"])
+async def test_local_uri_and_home_checkpoints_location_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    """A ``local://`` or ``~`` checkpoints location copies and restores state."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+    attempts_file = tmp_path / "attempts.txt"
+    log_dir = str(tmp_path / "logs")
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], location),
         model="mockllm/model",
         log_dir=log_dir,
     )
@@ -695,17 +755,22 @@ async def test_relative_checkpoints_location_resumes_under_colon_cwd(
     (retried,) = await eval_retry_async(log, log_dir=log_dir)
     assert retried.status == "success"
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+    root = tmp_path / "ckpts" if location.startswith("local") else home / "ckpts"
+    assert [p.name for p in root.glob("*.checkpoints/*")] == ["s__1"]
 
 
 @pytest.mark.parametrize("caller", ["eval_retry", "eval_set"])
-def test_listed_file_uri_log_resumes(tmp_path: Path, caller: str) -> None:
+def test_listed_file_uri_log_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller: str
+) -> None:
     """A log that ``list_eval_logs()`` names as a ``file://`` URI resumes.
 
-    The URI keeps the ``%`` in the log dir unescaped. fsspec reads it
-    literally, so the checkpoint link checks and directories must too. (A
-    ``%`` followed by two hex digits, ``#`` or ``?`` would fail the prior
-    log's read before any checkpoint code runs.)
+    The URI keeps the ``%`` in the log dir and the log name unescaped. fsspec
+    reads it literally, so the checkpoint link checks and directories must
+    too. (A ``%`` followed by two hex digits, ``#`` or ``?`` would fail the
+    prior log's read before any checkpoint code runs.)
     """
+    monkeypatch.setenv("INSPECT_EVAL_LOG_FILE_PATTERN", "{task}_50%_{id}")
     log_dir = str(tmp_path / "logs 50% x")
     attempts_file = tmp_path / "attempts.txt"
 
@@ -727,6 +792,7 @@ def test_listed_file_uri_log_resumes(tmp_path: Path, caller: str) -> None:
         assert not run()
         (info,) = list_eval_logs(log_dir)
         assert info.name.startswith("file://") and "50% x" in info.name
+        assert "_50%_" in info.name.rsplit("/", 1)[-1]
         assert run()
     else:
         (log,) = eval(
@@ -735,6 +801,7 @@ def test_listed_file_uri_log_resumes(tmp_path: Path, caller: str) -> None:
         assert log.status == "error"
         (info,) = list_eval_logs(log_dir)
         assert info.name.startswith("file://") and "50% x" in info.name
+        assert "_50%_" in info.name.rsplit("/", 1)[-1]
         (retried,) = eval_retry(info, log_dir=log_dir)
         assert retried.status == "success"
     assert _attempt_lines(attempts_file, "2") == [

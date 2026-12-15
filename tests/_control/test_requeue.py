@@ -666,6 +666,23 @@ async def test_requeue_refused_checkpoint_path_is_rejected(
     assert handle.accepts == []
 
 
+@pytest.mark.parametrize(
+    "error", [TimeoutError("read timed out"), ConnectionError("reset")]
+)
+async def test_requeue_remote_probe_error_is_raised(
+    monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    """A transient remote error in the resume probe reaches the caller as before."""
+    _patch_active_samples(monkeypatch, [])
+    handle = _register_requeueable(
+        prior=_errored_sample(), handle=_FakeRequeueHandle(checkpoint=error)
+    )
+
+    with pytest.raises(type(error)):
+        await requeue_sample("e1", "s1", 1)
+    assert handle.accepts == []
+
+
 async def test_requeue_accept_race_lands_on_pending_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

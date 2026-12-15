@@ -1988,6 +1988,9 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         task=task,
                         task_name=task.name,
                         log_location=profile.log_location,
+                        # the profile's location is relative to the eval dir
+                        # for display; checkpoints use the recorder's own
+                        checkpoint_log_location=location,
                         create_sample_state=create_sample_state,
                         # the plan authorizes seed input only: an added
                         # sample can reuse a seed id as a further epoch
@@ -2858,6 +2861,7 @@ async def task_run_sample(
     task: Task,
     task_name: str,
     log_location: str,
+    checkpoint_log_location: str,
     create_sample_state: Callable[[str | None], Awaitable[tuple[Sample, TaskState]]],
     input_media_plan: TaskInputMediaPlan,
     sandbox: SandboxEnvironmentSpec | None,
@@ -2916,6 +2920,7 @@ async def task_run_sample(
             task=task,
             task_name=task_name,
             log_location=log_location,
+            checkpoint_log_location=checkpoint_log_location,
             create_sample_state=create_sample_state,
             input_media_plan=input_media_plan,
             sandbox=sandbox,
@@ -2970,6 +2975,7 @@ async def _task_run_sample_attempt(
     task: Task,
     task_name: str,
     log_location: str,
+    checkpoint_log_location: str,
     create_sample_state: Callable[[str | None], Awaitable[tuple[Sample, TaskState]]],
     input_media_plan: TaskInputMediaPlan,
     sandbox: SandboxEnvironmentSpec | None,
@@ -3220,6 +3226,7 @@ async def _task_run_sample_attempt(
             active_sample(
                 task=task_name,
                 log_location=log_location,
+                checkpoint_log_location=checkpoint_log_location,
                 model=str(state.model),
                 sample=sample,
                 epoch=state.epoch,
@@ -3357,14 +3364,14 @@ async def _task_run_sample_attempt(
                 if not attempt.is_first and resolved_checkpoint is not None:
                     resume_checkpoint = await resolve_resume_checkpoint(
                         eval_checkpoints_dir_from_config(
-                            log_location, checkpoint, eval_checkpoint
+                            checkpoint_log_location, checkpoint, eval_checkpoint
                         ),
                         sample_id,
                         state.epoch,
                     )
                     active.checkpointer = create_checkpointer(
                         config=resolved_checkpoint,
-                        log_location=log_location,
+                        log_location=checkpoint_log_location,
                         sample_id=sample_id,
                         epoch=state.epoch,
                         resume_checkpoint=resume_checkpoint,

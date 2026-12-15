@@ -53,15 +53,30 @@ def local_checkpoint_path(path: str) -> str:
     A plain path (no scheme, no leading ``~``) is returned unchanged, as the OS
     resolves it as fsspec does. A relative one stays relative: the result is
     also passed back to fsspec, which would read a ``::`` taken on from the
-    working directory as a chained URL. A remote ``path`` is returned
-    unchanged.
+    working directory as a chained URL. On Windows a drive-relative path
+    (``C:x``) takes fsspec's rule. Any other URI is returned unchanged,
+    without constructing its filesystem.
+
+    Raises:
+        ValueError: resolving ``path`` put a ``::`` in it (from the working or
+            home directory), which fsspec would read as a chained URL.
     """
-    if is_s3_filename(path) or (
-        "://" not in path and not path.startswith(("~", "file:", "local:"))
+    if not (
+        path.startswith(("~", "file:", "local:"))
+        or (os.name == "nt" and _is_drive_relative(path))
     ):
         return path
-    fs = filesystem(path)
-    return str(fs.fs._strip_protocol(path)) if fs.is_local() else path
+    resolved = str(filesystem(path).fs._strip_protocol(path))
+    if "::" in resolved and "::" not in path:
+        raise ValueError(
+            f"Checkpoint location {path} resolves to {resolved}, which "
+            "contains '::'; use a path without it."
+        )
+    return resolved
+
+
+def _is_drive_relative(path: str) -> bool:
+    return len(path) >= 2 and path[1] == ":" and path[2:3] not in ("/", "\\")
 
 
 def check_sample_tree(sample_dir: str) -> None:
@@ -80,6 +95,8 @@ def check_sample_tree(sample_dir: str) -> None:
     resolve to a different directory than the cleaned path is refused too.
     """
     path = local_checkpoint_path(sample_dir)
+    # a trailing separator would make dirname() the dir itself
+    path = path.rstrip("/\\") or path
     for directory in (os.path.dirname(path) or ".", path):
         try:
             Directory(directory).close()

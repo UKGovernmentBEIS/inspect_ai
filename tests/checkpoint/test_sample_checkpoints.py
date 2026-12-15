@@ -704,6 +704,8 @@ async def test_resume_lookup_refuses_path_whose_parent_steps_differ(
     tmp_path: Path,
 ) -> None:
     """A ``..`` after a link names one dir to the OS and another to restic."""
+    if os.name != "posix":
+        pytest.skip("'..' after a link resolves through the link on POSIX only")
     real = tmp_path / "real"
     (real / "sub").mkdir(parents=True)
     _symlink(tmp_path / "link", real / "sub")
@@ -713,6 +715,39 @@ async def test_resume_lookup_refuses_path_whose_parent_steps_differ(
 
     with pytest.raises(UnsafePathError, match="different directory"):
         await resolve_resume_checkpoint(eval_dir, "s", 0)
+
+
+async def test_resume_lookup_accepts_parent_step_naming_the_same_dir(
+    tmp_path: Path,
+) -> None:
+    """A ``..`` that the OS and restic resolve alike is used as is."""
+    (tmp_path / "sub").mkdir()
+    eval_dir = f"{tmp_path}/sub/../a.checkpoints"
+    sample_dir = await ensure_sample_checkpoints_dir(eval_dir, "s", 0)
+    await write_checkpoint_file(
+        sample_checkpoints_dir=sample_dir,
+        checkpoint=_checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ),
+    )
+
+    assert await resolve_resume_checkpoint(eval_dir, "s", 0) is not None
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="POSIX modes, not as root"
+)
+async def test_resume_lookup_propagates_unreadable_dir(tmp_path: Path) -> None:
+    """A directory the scan cannot list fails the lookup (a requeue rejects it)."""
+    eval_dir = tmp_path / "a.checkpoints"
+    restic = eval_dir / "s__0" / "restic"
+    restic.mkdir(parents=True)
+    restic.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            await resolve_resume_checkpoint(str(eval_dir), "s", 0)
+    finally:
+        restic.chmod(0o700)
 
 
 @pytest.mark.parametrize("level", ["sample", "eval"])
@@ -1139,3 +1174,32 @@ async def test_location_spellings_create_and_delete_same_dir(
 
     await delete_eval_checkpoints_dir(location)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_remote_sample_dir_is_derived_without_opening_its_filesystem(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deriving a remote sample dir path constructs no filesystem."""
+    opened: list[str] = []
+    monkeypatch.setattr(
+        importlib.import_module("inspect_ai.util._checkpoint._async_fs"),
+        "filesystem",
+        lambda path, *args, **kwargs: opened.append(path),
+    )
+    for eval_dir in ("gs://b/a.checkpoints", "memory://a.checkpoints"):
+        assert sample_checkpoints_dir(eval_dir, "s", 0) == f"{eval_dir}/s__0"
+    assert opened == []
+
+
+def test_drive_relative_location_takes_fsspec_rule() -> None:
+    """On Windows a drive-relative location resolves as fsspec resolves it."""
+    if sys.platform != "win32":
+        pytest.skip("drive-relative paths are Windows only")
+    from inspect_ai._util.file import filesystem
+    from inspect_ai.util._checkpoint._async_fs import local_checkpoint_path
+
+    location = f"{os.getcwd()[:2]}x.checkpoints"
+    assert local_checkpoint_path(location) == filesystem(location).fs._strip_protocol(
+        location
+    )
+    assert os.path.isabs(local_checkpoint_path(location))

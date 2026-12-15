@@ -370,7 +370,8 @@ def _write_local_file(directory: str, name: str, data: bytes) -> None:
 
     The enclosing eval dir is checked first, as ``Directory`` follows links
     above the dir it opens. A regular file being replaced keeps its mode,
-    less any bits the umask removes.
+    less any bits the umask removes. The new file can take the directory's
+    default ACL and does not keep the old file's own ACL.
     """
     Directory(os.path.dirname(directory) or ".").close()
     with Directory(directory) as d:

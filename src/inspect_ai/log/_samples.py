@@ -558,7 +558,10 @@ async def active_sample(
     agent_name: str | None = None,
     error_retries: "list[EvalRetryError] | None" = None,
     sample_uuid: str,
+    checkpoint_log_location: str | None = None,
 ) -> AsyncGenerator[ActiveSample, None]:
+    # `checkpoint_log_location` is the log location checkpoints resolve
+    # against when `log_location` is a display form (defaults to it)
     if sample.id is None:
         raise ValueError("active_sample requires sample.id to be set")
     # create the sample
@@ -579,7 +582,7 @@ async def active_sample(
         transcript=transcript,
         checkpointer=create_checkpointer(
             config=checkpoint,
-            log_location=log_location,
+            log_location=checkpoint_log_location or log_location,
             sample_id=sample.id,
             epoch=epoch,
             resume_checkpoint=resume_checkpoint,
