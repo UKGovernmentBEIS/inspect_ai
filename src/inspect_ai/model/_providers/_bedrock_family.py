@@ -186,7 +186,8 @@ LLAMA_3_8B_70B = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=2048)
 # Bedrock accepts 8,192 for Llama 3.1 8B and 70B and Llama 3.3 70B
 LLAMA_3_1_AND_3_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
 # Mistral Large 2402 and 2407 can output no more than 8,192 tokens. Other
-# Mistral Large names keep that limit, since they may name either model.
+# Mistral Large names keep that limit: one may name a 2024 model, or Mistral
+# Large 3 registered under a name its own rule doesn't match.
 MISTRAL_LARGE = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
 # Mistral Large 3 accepts 262,144. Requests are not streamed by default, so
 # an uncapped answer can pass the read timeout and be sent again. AWS's model

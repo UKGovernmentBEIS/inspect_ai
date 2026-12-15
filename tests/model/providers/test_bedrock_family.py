@@ -65,7 +65,7 @@ from inspect_ai.model._providers._bedrock_family import (
         ("mistral.mistral-large-3-675b-instruct", MISTRAL_LARGE_3),
         ("mistralai/Mistral-Large-3-675B-Instruct-2512", MISTRAL_LARGE_3),
         ("mistral/mistral-large-2512", MISTRAL_LARGE_3),
-        # other Mistral Large names may name either model, and keep 8,192
+        # other Mistral Large names may name a 2024 model or Mistral Large 3
         ("mistral-large", MISTRAL_LARGE),
         ("mistralai/Mistral-Large-Instruct-2411", MISTRAL_LARGE),
         ("mistral.mistral-7b-instruct-v0:2", MISTRAL_7B),
