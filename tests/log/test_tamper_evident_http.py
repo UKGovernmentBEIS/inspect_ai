@@ -18,6 +18,7 @@ from pathlib import Path
 import httpx
 import pytest
 from click.testing import CliRunner
+from starlette.types import Message, Scope
 from test_helpers.tamper_evident_http import (
     APPEND_TOKEN,
     READ_TOKEN,
@@ -294,6 +295,60 @@ def test_put_chunks_released_before_backend(tmp_path: Path) -> None:
             tracemalloc.stop()
     assert response.status_code == 201
     assert backend.in_use - before < 1.5 * size
+
+
+async def test_put_of_small_chunks_assembled_in_one_buffer() -> None:
+    """Peak memory stays near the body size, not a Python object per chunk."""
+    size = 1024 * 1024
+    chunks = iter(range(size // 4))
+
+    async def receive() -> Message:
+        more = next(chunks, None) is not None
+        return {
+            "type": "http.request",
+            "body": b"abcd" if more else b"",
+            "more_body": more,
+        }
+
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "PUT",
+        "scheme": "http",
+        "path": f"/v1/stores/{STORE}/records",
+        "raw_path": f"/v1/stores/{STORE}/records".encode(),
+        "query_string": b"key=e%2Fstart",
+        "root_path": "",
+        "headers": [(b"authorization", f"Bearer {APPEND_TOKEN}".encode())],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+    }
+    app = create_app(_MemoryAtCreate(), TOKENS)
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        await app(scope, receive, send)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert sent[0]["status"] == 201
+    assert peak - before < 4 * size
+
+
+def test_get_of_folder_or_through_record_is_404(endpoint: str) -> None:
+    """``e`` names a folder and ``e/start/extra`` passes through a record: no record, not a server error."""
+    HttpStore(f"{endpoint}/{STORE}", APPEND_TOKEN).write("e/start", b"x")
+    for key in ["e", "e/start/extra"]:
+        r = httpx.get(
+            _records(endpoint), params={"key": key}, headers=_auth(READ_TOKEN)
+        )
+        assert r.status_code == 404, key
 
 
 @pytest.mark.skipif(

@@ -87,17 +87,15 @@ def create_app(
     ) -> Response:
         authorize(request, store, "append")
         check_key(key)
-        chunks: list[bytes] = []
-        size = 0
+        received = bytearray()
         async for chunk in request.stream():
-            size += len(chunk)
-            if size > max_record_bytes:
+            if len(received) + len(chunk) > max_record_bytes:
                 raise HTTPException(
                     413, f"Records are at most {max_record_bytes} bytes."
                 )
-            chunks.append(chunk)
-        body = b"".join(chunks)
-        chunks.clear()
+            received += chunk
+        body = bytes(received)
+        del received
         created = await anyio.to_thread.run_sync(backend.create, store, key, body)
         if not created:
             raise HTTPException(409, "The key exists.")
