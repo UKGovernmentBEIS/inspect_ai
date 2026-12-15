@@ -6,8 +6,10 @@ What every provider meets is in ``test_tamper_evident_store_contract.py``.
 import os
 import random
 import ssl
+import subprocess
 import sys
 import threading
+import time
 import traceback
 import tracemalloc
 from collections.abc import Callable, Iterator
@@ -21,6 +23,7 @@ from test_helpers.tamper_evident_http import (
     READ_TOKEN,
     STORE,
     TOKENS,
+    _free_port,
     http_tamper_evident_server,
 )
 
@@ -542,6 +545,9 @@ def test_no_proxy_on_loopback(endpoint: str, monkeypatch: pytest.MonkeyPatch) ->
         "http://host:99999/evals",
         "http://host:0/evals",
         "http://host:/evals",
+        "http://localhost /evals",
+        "http://local host:7577/evals",
+        "http://localhost\u00a0/evals",
         "http://[::1]:/evals",
         "http://host:SECRET/evals",
         "http://127.1/evals",
@@ -641,6 +647,53 @@ def test_store_from_url_does_no_io(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("inspect_ai.log._tamper_evident._http.http_client", no_client)
     monkeypatch.delenv(TOKEN_ENV, raising=False)
     assert isinstance(store_from_url("https://store.example:8443/evals"), HttpStore)
+
+
+def test_whitespace_in_host_refused_at_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``localhost `` is not loopback to the proxy check, so the request could go through a proxy."""
+
+    def no_client(url: str, token: str) -> httpx.Client:
+        raise AssertionError("client built")
+
+    monkeypatch.setattr("inspect_ai.log._tamper_evident._http.http_client", no_client)
+    url = "http://localhost /evals"
+    with pytest.raises(ValueError, match="the host must not have whitespace") as ex:
+        HttpStore(url, "t")
+    assert url not in str(ex.value)
+
+
+def _list_keys(port: int) -> httpx.Response | None:
+    """The unauthenticated listing (``401``), or None while nothing listens."""
+    try:
+        return httpx.get(f"http://127.0.0.1:{port}/v1/stores/{STORE}/keys")
+    except httpx.TransportError:
+        return None
+
+
+def test_serve_starts_with_web_concurrency_set(tmp_path: Path) -> None:
+    """Uvicorn takes ``WEB_CONCURRENCY`` as a worker count unless one is passed."""
+    tokens = tmp_path / "tokens.json"
+    tokens.write_text("[" + ",".join(t.model_dump_json() for t in TOKENS) + "]")
+    port = _free_port()
+    server = subprocess.Popen(
+        [sys.executable, "-m", "inspect_ai", "log", "tamper-store", "serve"]
+        + [str(tmp_path / "root"), "--tokens", str(tokens), "--port", str(port)],
+        env={**os.environ, "WEB_CONCURRENCY": "2"},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while (response := _list_keys(port)) is None:
+            assert server.poll() is None, server.communicate()[1].decode()
+            assert time.monotonic() < deadline, "server did not start"
+            time.sleep(0.1)
+        assert response.status_code == 401
+    finally:
+        server.terminate()
+        server.wait(timeout=30)
 
 
 def test_missing_token_fails_on_first_write(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -148,6 +148,8 @@ def _url_problem(url: str, parts: SplitResult) -> str | None:
         return "it must not have a query or fragment"
     if not parts.hostname:
         return "it has no host"
+    if any(c.isspace() for c in parts.hostname):
+        return "the host must not have whitespace"
     if not parts.hostname.isascii():
         return "the host must be ASCII (use the punycode form of a name)"
     try:

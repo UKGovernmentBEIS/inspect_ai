@@ -40,6 +40,7 @@ def serve(
         port=port,
         ssl_keyfile=ssl_keyfile,
         ssl_certfile=ssl_certfile,
+        workers=1,  # one process owns ROOT; WEB_CONCURRENCY would ask for more
     )
 
 

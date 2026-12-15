@@ -429,7 +429,7 @@ Not checked: everything else, including .json logs, the eval header (status, sta
 No evidence of tampering does not show that the run was honest.
 ```
 
-Lines that start with `stopped`, `not_logged`, `inconclusive`, `prior_without_file`, `rescored` or `original_results` may appear before the count. These lines are not findings, and they do not change the exit code. For a rescored log, the checker lists each rescore with the time that S3 received its start record (for a record uploaded in parts, the time that its upload started) and its action, followed by the original results of the eval:
+Lines that start with `stopped`, `not_logged`, `inconclusive`, `prior_without_file`, `rescored` or `original_results` may appear before the count. These lines are not findings, and they do not change the exit code. For a rescored log, the checker lists each rescore with the arrival time the store reports for the rescore's start record, and its action, followed by the original results of the eval. The folder server reports the file's modification time; S3 reports the time it received the record, or, for a record uploaded in parts, the time its upload started:
 
 ``` default
 rescored X8V4zZ... by LumFze... at 2026-11-25T15:41:22+00:00 (append)
@@ -484,7 +484,7 @@ The following lines are listed in the output but are not findings, and do not ch
 | `not_logged` | The sample attempt wrote its closing record, but the sample is not in the `.eval` file, and the eval closing record does not list it (or the eval has no closing record). The sample counts as inconclusive. | Expected if the eval host crashed or was killed (Inspect writes samples to the `.eval` file in groups), if the eval was cancelled or stopped on an error, or if the sample's closing write failed. Otherwise, someone may have deleted the sample from the file. |
 | `inconclusive` | A sample in the store that stopped before completion (it has a `stopped` attempt and no closed attempt in its eval), or a `not_logged` sample. A sample that a later retry of the eval closed is not listed. | Make sure that you know why the run stopped. If you do not, treat the sample as not checked. |
 | `prior_without_file` | No `.eval` file has this eval id, and a later eval names this eval as its prior eval. `eval_set()` deletes such files after a retry (`retry_cleanup`). | Make sure that you ran the later eval as a retry of this eval. Eval-host keys can forge the later eval, so a deleted `.eval` file can also show this way. |
-| `rescored` | The store has a rescore of this eval, with the time that S3 received its start record (or started its upload, for a record uploaded in parts) and its action (`append` or `overwrite`). | Make sure that you know who ran each rescore. Anyone with the eval's nonce and add rights to the store can write one. |
+| `rescored` | The store has a rescore of this eval, with the arrival time the store reports for the rescore's start record and its action (`append` or `overwrite`). | Make sure that you know who ran each rescore. Anyone with the eval's nonce and add rights to the store can write one. |
 | `original_results` | The results in the eval's closing record, before any rescore. | Compare them with the rescored results. |
 
 The following lines are findings. Each finding makes the command exit with 1:
