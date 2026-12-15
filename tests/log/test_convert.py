@@ -6,6 +6,7 @@ import sys
 import zipfile
 from typing import Any, Callable, Literal, NamedTuple
 
+import boto3
 import pytest
 from pydantic import JsonValue
 from test_helpers.chunked_corpus import CORPUS_SMALL_CHUNK_SIZE, ChunkedCorpus
@@ -1477,3 +1478,45 @@ def test_s3_destination_whose_key_changes_is_refused(
                     model_developer="Mock",
                 ),
             )
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+@pytest.mark.parametrize("converter", ["atif", "eee"])
+def test_s3_source_whose_key_changes_is_refused(
+    tmp_path: pathlib.Path, mock_s3: None, converter: str, log_format: str
+) -> None:
+    """S3 would read `run.eval#copy.eval` as the other object, `run.eval`."""
+    logs = inspect_eval(
+        [
+            Task(dataset=[Sample(input="hi", target="x")], name=name)
+            for name in ("run", "copy")
+        ],
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        log_format=log_format,
+        display="none",
+    )
+    prefix = f"{tmp_path.name}-{converter}-{log_format}"
+    keys = [
+        f"{prefix}/run.{log_format}",
+        f"{prefix}/run.{log_format}#copy.{log_format}",
+    ]
+    for log, key in zip(logs, keys):
+        assert log.location
+        boto3.client("s3").upload_file(log.location, "test-bucket", key)
+    sources = [f"s3://test-bucket/{key}" for key in keys]
+    output_dir = str(tmp_path / "out")
+    with pytest.raises(ValueError, match="cannot be used"):
+        if converter == "atif":
+            write_atif(sources[1], output_dir)
+        else:
+            write_eee(
+                sources[1],
+                output_dir,
+                EEEOptions(
+                    organization_name="Acme",
+                    evaluator_relationship="other",
+                    model_developer="Mock",
+                ),
+            )
+    assert not (tmp_path / "out").exists()

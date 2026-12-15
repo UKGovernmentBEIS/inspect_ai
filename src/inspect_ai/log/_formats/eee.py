@@ -6,6 +6,7 @@ from pydantic import BaseModel
 
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.file import local_path
+from inspect_ai.log._shards._walk import check_s3_location
 
 
 class EEEOptions(BaseModel):
@@ -68,4 +69,6 @@ async def write_eee_async(
     """`write_eee()` for use on an event loop."""
     from ._eee_mapping import convert_eee
 
-    return await convert_eee(local_path(log), output_dir, options, overwrite)
+    log = local_path(log)
+    check_s3_location(log)
+    return await convert_eee(log, output_dir, options, overwrite)

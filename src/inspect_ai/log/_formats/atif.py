@@ -4,6 +4,7 @@ import posixpath
 
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.file import local_path
+from inspect_ai.log._shards._walk import check_s3_location
 
 from ._common import output_path
 
@@ -39,6 +40,7 @@ async def write_atif_async(
     from ._atif_mapping import convert_atif
 
     log = local_path(log)
+    check_s3_location(log)
     return await convert_atif(log, atif_dir(log, output_dir), overwrite)
 
 

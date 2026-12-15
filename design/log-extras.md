@@ -84,6 +84,8 @@ Rules for the `eee` and `atif` targets:
   The converter iterates the samples stored in the log, not `dataset.sample_ids`.
 - **Paths.** Output goes only under `--output-dir`, a local path or an fsspec
   URL that Inspect can write. EEE writes every log into that one datastore root (see [Layout](#layout)).
+  An S3 log or output URL whose key S3 would read as another key (a `#` or
+  `?` in it, as `check_s3_location()` defines) raises.
 - **Failures.** In a directory conversion the first log that fails raises,
   as `convert_eval_logs()` does today. A failed log's output may be
   incomplete or partly written.
