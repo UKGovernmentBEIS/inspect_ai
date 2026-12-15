@@ -25,7 +25,7 @@ from inspect_ai._util.content import (
     ContentText,
     ContentVideo,
 )
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key, mm3_hash
 from inspect_ai._util.json import JsonChange
 from inspect_ai.dataset._dataset import Sample
 from inspect_ai.event._event import Event
@@ -558,7 +558,7 @@ def test_recondense_without_images_removes_existing_media_attachments() -> None:
 
 def test_recondense_preserves_attachment_shared_by_messages_and_events() -> None:
     long_text = "shared attachment content " * 8
-    attachment_hash = mm3_hash(long_text)
+    attachment_hash = content_key(long_text)
     attachment_ref = f"{ATTACHMENT_PROTOCOL}{attachment_hash}"
     message = ChatMessageUser(content=attachment_ref)
     event = ModelEvent(
@@ -758,13 +758,13 @@ def test_condense_event_preserves_sample_attachments():
     # Condense again (simulating what happens during eval)
     condensed = condense_sample(sample, log_images=True)
 
-    # Verify attachments are preserved and possibly extended
-    assert len(condensed.attachments) >= initial_attachment_count
-
-    # Verify all original attachments are still present
-    for key, value in sample.attachments.items():
-        assert key in condensed.attachments
-        assert condensed.attachments[key] == value
+    # Verify the content of every original attachment is still present (the
+    # log's keys predate content_key, so condensing may store it under a new
+    # key) and that the sample resolves as before
+    assert set(sample.attachments.values()) <= set(condensed.attachments.values())
+    assert resolve_sample_attachments(condensed, "full").model_dump(
+        exclude={"attachments"}
+    ) == resolve_sample_attachments(sample, "full").model_dump(exclude={"attachments"})
 
 
 def test_condense_event_function() -> None:
@@ -1380,7 +1380,7 @@ def _strings_scanned_resolving(turns: int, monkeypatch: pytest.MonkeyPatch) -> i
     monkeypatch.setattr(condense_module, "attachment_refs_from_value", counting_scan)
     resolved = resolve_sample_attachments(condensed, "core")
     monkeypatch.undo()
-    assert resolved.attachments == {mm3_hash(payload): payload}
+    assert resolved.attachments == {content_key(payload): payload}
     return scanned
 
 
@@ -1406,7 +1406,7 @@ def log_str(log: str) -> str:
 # -- literal strings that look like attachment references --
 
 _LITERAL_SYSTEM_PROMPT = "You are a careful assistant who answers in full. " * 4
-_LITERAL_KEY = mm3_hash(_LITERAL_SYSTEM_PROMPT)
+_LITERAL_KEY = content_key(_LITERAL_SYSTEM_PROMPT)
 
 
 @tool
@@ -1842,7 +1842,7 @@ def test_writing_read_log_keeps_literals_and_genuine_references(
 def _resolved_core_sample() -> EvalSample:
     """Sample whose message text names an attachment that its model call references."""
     long_text = "genuine long text " * 10
-    key = mm3_hash(long_text)
+    key = content_key(long_text)
     event = ModelEvent(
         model="test-model",
         input=[ChatMessageUser(content=long_text)],
@@ -2002,9 +2002,9 @@ def _resolved_samples(location: str) -> list[EvalSample]:
 def test_recondense_does_not_wrap_genuine_references() -> None:
     image = "data:image/png;base64," + ("B" * 120)
     long_text = "genuine long text " * 10
-    attachments = {mm3_hash(image): image, mm3_hash(long_text): long_text}
-    image_ref = f"{ATTACHMENT_PROTOCOL}{mm3_hash(image)}"
-    text_ref = f"{ATTACHMENT_PROTOCOL}{mm3_hash(long_text)}"
+    attachments = {content_key(image): image, content_key(long_text): long_text}
+    image_ref = f"{ATTACHMENT_PROTOCOL}{content_key(image)}"
+    text_ref = f"{ATTACHMENT_PROTOCOL}{content_key(long_text)}"
     event = ModelEvent(
         model="test-model",
         input=[ChatMessageUser(content=text_ref)],
@@ -2141,7 +2141,7 @@ def _literal_call_event(literal: str) -> ModelEvent:
 
 def test_transcript_condenses_each_model_call_once() -> None:
     long_text = "genuine long text " * 10
-    text_ref = f"{ATTACHMENT_PROTOCOL}{mm3_hash(long_text)}"
+    text_ref = f"{ATTACHMENT_PROTOCOL}{content_key(long_text)}"
     # names the attachment the long text is pooled in
     literal = text_ref
     raw = ModelCall(
@@ -2294,7 +2294,7 @@ async def test_subscribers_see_the_error_completion_of_a_call_with_literals(
     long_text = "genuine long text " * 10
     # long enough to be pooled as an attachment
     long_error = "The provider failed to answer this request. " * 3
-    literal = f"{ATTACHMENT_PROTOCOL}{mm3_hash(long_text)}"
+    literal = f"{ATTACHMENT_PROTOCOL}{content_key(long_text)}"
     request: dict[str, JsonValue] = {
         "messages": [
             {"role": "user", "content": long_text},
@@ -2510,3 +2510,118 @@ async def test_live_sample_data_keeps_literals_and_genuine_references(
     [summary] = samples.samples
     assert isinstance(summary.input, list)
     assert summary.input[0].text == literal
+
+
+def test_surrogate_and_its_escape_text_are_kept_apart() -> None:
+    """A lone surrogate and the text of its escape get different keys and both are kept."""
+    surrogate = "x" * 120 + "\ud83d"
+    escape = "x" * 120 + "\\ud83d"
+    assert content_key(surrogate) != content_key(escape)
+    sample = EvalSample(
+        id=1,
+        epoch=1,
+        input="",
+        target="",
+        events=[InfoEvent(data=surrogate), InfoEvent(data=escape)],
+    )
+
+    condensed = condense_sample(sample)
+
+    assert sorted(condensed.attachments.values()) == sorted([surrogate, escape])
+    resolved = resolve_sample_attachments(condensed, "full")
+    assert [e.data for e in resolved.events if isinstance(e, InfoEvent)] == [
+        surrogate,
+        escape,
+    ]
+
+
+def test_log_with_mm3_keys_reads_and_condenses_unchanged() -> None:
+    """A log whose attachments are keyed by mm3 hash reads, and condenses again, as before.
+
+    Condensing it again stores its content under content keys. The completion
+    of each model event, which logs before 0.3.123 copied from the first
+    choice's text (a reference), follows that text to its new key.
+    """
+    log_file = (
+        Path(__file__).parent
+        / "test_list_logs"
+        / "2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
+    )
+    log = read_eval_log(str(log_file))
+    assert log.samples
+    for sample in log.samples:
+        assert sample.attachments
+        assert all(key == mm3_hash(v) for key, v in sample.attachments.items())
+
+        resolved = resolve_sample_attachments(sample, "full")
+        model_events = [e for e in resolved.events if isinstance(e, ModelEvent)]
+        assert model_events
+        for event in model_events:
+            assert not event.output.completion.startswith(ATTACHMENT_PROTOCOL)
+            assert event.output.completion == event.output.choices[0].message.text
+
+        rewritten = resolve_sample_attachments(condense_sample(sample), "full")
+        assert rewritten.model_dump(exclude={"attachments"}) == resolved.model_dump(
+            exclude={"attachments"}
+        )
+
+
+def test_rewrite_follows_legacy_completion_joined_from_parts() -> None:
+    """A legacy completion joined from several text parts follows each part's new key.
+
+    Logs before 0.3.123 copied the completion from the first choice's text,
+    which joins the message's text parts, here an inline part and two parts
+    held as attachments under mm3 keys.
+    """
+    inline = "inline part"
+    first = "first attached part " + ("a" * 200)
+    second = "second attached part " + ("b" * 200)
+    attachments = {mm3_hash(first): first, mm3_hash(second): second}
+    output = ModelOutput.model_validate(
+        {
+            "model": "test-model",
+            "choices": [
+                ChatCompletionChoice(
+                    message=ChatMessageAssistant(
+                        content=[
+                            ContentText(text=inline),
+                            *(
+                                ContentText(text=f"{ATTACHMENT_PROTOCOL}{key}")
+                                for key in attachments
+                            ),
+                        ]
+                    )
+                )
+            ],
+        }
+    )
+    assert output.completion == output.message.text
+    sample = EvalSample(
+        id="sample",
+        epoch=1,
+        input="input",
+        target="target",
+        events=[
+            ModelEvent(
+                model="test-model",
+                input=[ChatMessageUser(content="hello")],
+                tools=[],
+                tool_choice="auto",
+                config=GenerateConfig(),
+                output=output,
+            )
+        ],
+        attachments=attachments,
+    )
+    joined = "\n".join([inline, first, second])
+
+    rewritten = condense_sample(sample)
+
+    [event] = rewritten.events
+    assert isinstance(event, ModelEvent)
+    assert event.output.completion == event.output.message.text
+    assert set(rewritten.attachments) == {content_key(first), content_key(second)}
+    [resolved] = resolve_sample_attachments(rewritten, "full").events
+    assert isinstance(resolved, ModelEvent)
+    assert resolved.output.completion == joined
+    assert resolved.output.message.text == joined

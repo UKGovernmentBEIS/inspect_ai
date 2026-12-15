@@ -7,8 +7,10 @@ as the agent state. See meridianlabs-ai/inspect_ai#140 for the failure
 mode where a longer side call permanently displaced the real conversation.
 """
 
+from collections.abc import Callable
 from typing import Any
 
+import pytest
 from test_helpers.checkpoint import RecordingCheckpointer
 
 from inspect_ai._util.content import ContentText
@@ -21,6 +23,7 @@ from inspect_ai.agent._bridge.util import (
     default_code_execution_providers,
     internal_web_search_providers,
 )
+from inspect_ai.log._condense import attachment_fn
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
@@ -613,10 +616,26 @@ async def test_title_call_then_multi_turn_main_loop() -> None:
 
 def condensed(text: str) -> str:
     """The attachment reference a text condenses to (see log/_condense.py)."""
+    return attachment_fn({})(text)
+
+
+def legacy_condensed(text: str) -> str:
+    """The reference Inspect versions before `content_key` condensed a text to.
+
+    A scaffold's history restored from their checkpoints can still hold one.
+    """
     return f"attachment://{mm3_hash(text)}"
 
 
-async def test_condensed_user_turn_anchors_descent() -> None:
+condensed_forms = pytest.mark.parametrize(
+    "condense", [condensed, legacy_condensed], ids=["current", "legacy"]
+)
+
+
+@condensed_forms
+async def test_condensed_user_turn_anchors_descent(
+    condense: Callable[[str], str],
+) -> None:
     """A main loop whose user turn arrives condensed must still win.
 
     A long task prompt that rides into the scaffold via inspect's transcript
@@ -634,20 +653,20 @@ async def test_condensed_user_turn_anchors_descent() -> None:
         [
             ChatMessageSystem(content="You are a title generator ..."),
             ChatMessageUser(content="Generate a title for this conversation:\n"),
-            ChatMessageUser(content=condensed(TASK)),
+            ChatMessageUser(content=condense(TASK)),
         ],
         "Doctor Who Series 9 setting",
     )
 
     # single-turn answer call: the user turn is the condensed placeholder
     await track(
-        bridge, [TASK_SYSTEM, ChatMessageUser(content=condensed(TASK))], "Castle"
+        bridge, [TASK_SYSTEM, ChatMessageUser(content=condense(TASK))], "Castle"
     )
 
     assert bridge.state.output.completion == "Castle"
     assert [m.text for m in bridge.state.messages] == [
         TASK_SYSTEM.text,
-        condensed(TASK),
+        condense(TASK),
         "Castle",
     ]
 
@@ -1021,7 +1040,10 @@ async def test_decorated_prompt_anchors_descent() -> None:
     assert bridge.state.output.completion == "Castle"
 
 
-async def test_quote_wrapped_condensed_placeholder_anchors_descent() -> None:
+@condensed_forms
+async def test_quote_wrapped_condensed_placeholder_anchors_descent(
+    condense: Callable[[str], str],
+) -> None:
     """Decoration composes with condensation: a quoted placeholder anchors.
 
     Both transformations were observed separately on the same opencode code
@@ -1029,7 +1051,7 @@ async def test_quote_wrapped_condensed_placeholder_anchors_descent() -> None:
     prompt quote-wrapped), so a quote-wrapped placeholder must anchor too.
     """
     bridge = task_bridge()
-    quoted_placeholder = f'"{condensed(TASK)}"'
+    quoted_placeholder = f'"{condense(TASK)}"'
 
     await track(
         bridge, [TASK_SYSTEM, ChatMessageUser(content=quoted_placeholder)], "Castle"

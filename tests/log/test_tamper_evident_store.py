@@ -30,6 +30,7 @@ import anyio
 import pytest
 from botocore.exceptions import EndpointConnectionError, ReadTimeoutError
 from click.testing import CliRunner
+from test_helpers.mm3_collision import DECOY, PAYLOAD
 from test_helpers.tamper_evident_agents import (
     add,
     agent_task,
@@ -69,7 +70,9 @@ from inspect_ai._eval.score import (
     _get_updated_scores,
 )
 from inspect_ai._eval.task.log import TaskLogger
+from inspect_ai._util.content import ContentReasoning, ContentText
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.hash import mm3_hash
 from inspect_ai._util.registry import _registry
 from inspect_ai._view.common import delete_log
 from inspect_ai.agent import (
@@ -79,7 +82,7 @@ from inspect_ai.agent import (
     sandbox_agent_bridge,
 )
 from inspect_ai.dataset import Sample
-from inspect_ai.event import InfoEvent, LoggerEvent, ScoreEvent, ToolEvent
+from inspect_ai.event import InfoEvent, LoggerEvent, ModelEvent, ScoreEvent, ToolEvent
 from inspect_ai.hooks import (
     Hooks,
     RunStart,
@@ -149,6 +152,7 @@ from inspect_ai.log._tamper_evident._writer import (
     store_boundary,
 )
 from inspect_ai.model import (
+    ChatCompletionChoice,
     ChatMessage,
     ChatMessageAssistant,
     GenerateConfig,
@@ -182,8 +186,9 @@ from inspect_ai.solver import (
     empty_attempt,
     generate,
     solver,
+    use_tools,
 )
-from inspect_ai.tool import ToolCall, ToolChoice, ToolInfo, bash
+from inspect_ai.tool import Tool, ToolCall, ToolChoice, ToolInfo, bash, tool
 from inspect_ai.util import sandbox
 
 # ---------------------------------------------------------------- fixtures
@@ -1146,6 +1151,96 @@ def test_agent_eval_has_no_findings(
     records = _sample_records(evalhost_env, log.eval.eval_id)
     spans = _events_completed_in_later_record(records)
     assert any(kind == "tool" for kind, _, _ in spans), spans
+
+
+def test_texts_with_one_mm3_key_are_each_stored(
+    evalhost_env: MotoStore, tmp_path: Path
+) -> None:
+    """Different texts are stored apart, also when their mm3 hashes are equal.
+
+    The model sends a decoy, then a different text with the decoy's mm3 hash,
+    then the decoy again, each as reasoning and as a tool argument. While
+    attachments were keyed by mm3 hash, the store and the .eval file showed
+    the decoy in place of the second text, and the check found nothing.
+    """
+    executed: list[str] = []
+
+    @tool
+    def run_action() -> Tool:
+        async def execute(cmd: str) -> str:
+            """Run an action.
+
+            Args:
+                cmd: The action.
+            """
+            executed.append(cmd)
+            return "ok"
+
+        return execute
+
+    def turn(n: int, text: str) -> ModelOutput:
+        message = ChatMessageAssistant(
+            content=[
+                ContentReasoning(reasoning=text),
+                ContentText(text="Calling the tool."),
+            ],
+            tool_calls=[
+                ToolCall(id=f"call_{n}", function="run_action", arguments={"cmd": text})
+            ],
+        )
+        return ModelOutput(
+            model="mockllm/model",
+            choices=[ChatCompletionChoice(message=message, stop_reason="tool_calls")],
+        )
+
+    texts = [DECOY, PAYLOAD, DECOY]
+    assert mm3_hash(DECOY) == mm3_hash(PAYLOAD)
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[
+            *(turn(n, text) for n, text in enumerate(texts)),
+            ModelOutput.from_content("mockllm/model", "done"),
+        ],
+    )
+    log = eval(
+        Task(
+            dataset=[Sample(id="s0", input="Run three actions.", target="done")],
+            solver=[use_tools(run_action()), generate()],
+            scorer=includes(),
+        ),
+        model=model,
+        log_dir=str(tmp_path),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )[0]
+    assert log.status == "success", log.error
+    assert executed == texts
+
+    report = tamper_check(evalhost_env, tmp_path)
+    assert report.samples_compared == 1
+    assert report.findings == []
+
+    stored = {
+        row.content
+        for record in _sample_records(evalhost_env, log.eval.eval_id)
+        for row in record.rows.attachments
+    }
+    assert {DECOY, PAYLOAD} <= stored
+
+    (sample,) = read_eval_log(log.location, resolve_attachments="full").samples or []
+    tool_events = [e for e in sample.events if isinstance(e, ToolEvent)]
+    assert [e.arguments["cmd"] for e in tool_events] == texts
+    outputs = [e.output.message for e in sample.events if isinstance(e, ModelEvent)]
+    assert [m.tool_calls[0].arguments["cmd"] for m in outputs[:3] if m.tool_calls] == (
+        texts
+    )
+    assert [
+        content.reasoning
+        for m in outputs[:3]
+        if isinstance(m.content, list)
+        for content in m.content
+        if isinstance(content, ContentReasoning)
+    ] == texts
 
 
 def test_evicted_sample_streamed_from_buffer_has_no_findings(

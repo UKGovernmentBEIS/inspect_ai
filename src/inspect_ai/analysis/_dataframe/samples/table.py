@@ -5,7 +5,7 @@ import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import partial
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -19,7 +19,6 @@ from typing import (
 )
 
 from inspect_ai._util._async import run_coroutine, tg_collect
-from inspect_ai._util.hash import mm3_hash
 from inspect_ai._util.platform import running_in_notebook
 from inspect_ai.analysis._dataframe.progress import import_progress, no_progress
 from inspect_ai.event._event import Event
@@ -510,7 +509,7 @@ def sample_messages_from_events(
                 [event.output.message] if not event.output.empty else []
             )
             for message in event_messages:
-                id = message.id or message_hash(message_as_str(message))
+                id = message.id or message_as_str(message)
                 if id not in ids:
                     messages.append(message)
                     ids.add(id)
@@ -539,11 +538,6 @@ def duplicate_assistant_message_reducer(
     else:
         messages.append(message)
         return messages
-
-
-@lru_cache(maxsize=100)
-def message_hash(message: str) -> str:
-    return mm3_hash(message)
 
 
 def reorder_samples_df_columns(

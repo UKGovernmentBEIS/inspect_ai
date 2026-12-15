@@ -28,7 +28,7 @@ from inspect_ai._util.content import (
     ContentToolUse,
     ContentVideo,
 )
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key
 from inspect_ai._util.json import JsonChange, exceeds_max_depth, to_json_safe
 from inspect_ai._util.lineage import PrefixLineages
 from inspect_ai._util.url import is_data_uri
@@ -149,6 +149,17 @@ class WalkContext(TypedDict):
     with the walked text. Any other completion is stored raw text and is
     left as written. Only the resolvers set it: condensing must not turn a
     stored completion into a reference.
+    """
+
+    follow_completion: NotRequired[Callable[[str], bool]]
+    """Whether a ``ModelOutput.completion`` follows the first choice's walked text.
+
+    For condensing a sample that holds references: a completion equal to
+    the first choice's pre-walk text, when this returns True for one of that
+    message's text parts, is a copy of the text (which joins those parts)
+    made by a log before 0.3.123 (see ``resolve_completion``). Condensing
+    may give the attachments new keys, so the completion takes the walked
+    text and stays equal to it.
     """
 
     call_message_cache: NotRequired[dict[int, tuple[JsonValue, JsonValue]]]
@@ -377,6 +388,8 @@ def condense_sample(sample: EvalSample, log_images: bool = True) -> EvalSample:
         call_message_cache={},
         call_fn=call_fn,
     )
+    if state == "condensed":
+        events_context["follow_completion"] = _names_attachment_fn(existing_attachments)
     messages_context = WalkContext(message_cache={}, only_core=False)
     condensed_events = walk_events(sample.events, events_fn, events_context)
     retry_events_context = WalkContext(
@@ -386,6 +399,10 @@ def condense_sample(sample: EvalSample, log_images: bool = True) -> EvalSample:
         call_message_cache={},
         call_fn=call_fn,
     )
+    if state == "condensed":
+        retry_events_context["follow_completion"] = _names_attachment_fn(
+            existing_attachments
+        )
     condensed_error_retries = (
         [
             retry.model_copy(
@@ -521,6 +538,25 @@ def mark_attachments_resolved(
 def _with_attachment_state(sample: EvalSample, state: AttachmentState) -> EvalSample:
     sample._attachment_state = state
     return sample
+
+
+def _names_attachment_fn(attachments: Mapping[str, str]) -> Callable[[str], bool]:
+    """Whether a string is an ``attachment://`` reference to one of ``attachments``."""
+
+    def names_attachment(text: str) -> bool:
+        return (
+            text.startswith(ATTACHMENT_PROTOCOL)
+            and text.removeprefix(ATTACHMENT_PROTOCOL) in attachments
+        )
+
+    return names_attachment
+
+
+def _text_parts(message: ChatMessage) -> list[str]:
+    """The text parts that ``message.text`` joins."""
+    if isinstance(message.content, str):
+        return [message.content]
+    return [content.text for content in message.content if content.type == "text"]
 
 
 def _escape_refs_fn(attachments: MutableMapping[str, str]) -> Callable[[str], str]:
@@ -828,7 +864,7 @@ def existing_attachments_content_fn(
 
 def attachment_fn(attachments: MutableMapping[str, str]) -> Callable[[str], str]:
     def create_attachment(text: str) -> str:
-        hash = mm3_hash(text)
+        hash = content_key(text)
         attachments[hash] = text
         return f"{ATTACHMENT_PROTOCOL}{hash}"
 
@@ -1595,10 +1631,17 @@ def walk_model_output(
         for choice in output.choices
     ]
     update: dict[str, Any] = dict(choices=choices)
+    follow_completion = context.get("follow_completion")
     if (
-        context.get("resolve_completion") is True
-        and choices
+        choices
         and output.completion == output.choices[0].message.text
+        and (
+            context.get("resolve_completion") is True
+            or (
+                follow_completion is not None
+                and any(map(follow_completion, _text_parts(output.choices[0].message)))
+            )
+        )
     ):
         update["completion"] = choices[0].message.text
     return output.model_copy(update=update)
