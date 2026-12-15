@@ -74,7 +74,7 @@ def tamper_check_command(
 
     try:
         report = tamper_check_store(tamper_evident_store, log_dir)
-    except (UnreadableRecordError, TamperEvidentStoreError) as ex:
+    except TamperEvidentStoreError as ex:
         raise PrerequisiteError(str(ex)) from ex
     for key in report.stopped:
         click.echo(

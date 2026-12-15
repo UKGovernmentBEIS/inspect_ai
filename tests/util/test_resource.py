@@ -132,3 +132,28 @@ class TestResourceFileMode:
         """type='file' should raise when the file doesn't exist."""
         with pytest.raises((FileNotFoundError, OSError)):
             resource("/nonexistent/path.txt", type="file")
+
+
+def test_literal_resources_returns_urls_as_text_and_ends_on_error(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai.util import _resource
+    from inspect_ai.util._resource import literal_resources
+
+    path = tmp_path / "prompt.txt"
+    path.write_text("from file")
+
+    def no_io(*args: object, **kwargs: object) -> None:
+        raise AssertionError("resource was read")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_resource, "file", no_io)
+        patch.setattr(_resource, "filesystem", no_io)
+        with pytest.raises(RuntimeError):
+            with literal_resources():
+                for url in ["s3://bucket/prompt.txt", "https://example.com/p.txt"]:
+                    assert resource(url) == url
+                assert resource(str(path)) == str(path)
+                raise RuntimeError("construction failed")
+
+    assert resource(str(path)) == "from file"

@@ -11,6 +11,7 @@ from typing import (
     Collection,
     Iterable,
     Literal,
+    Mapping,
     NamedTuple,
     Sequence,
     Tuple,
@@ -2224,8 +2225,9 @@ class AnthropicAPI(ModelAPI):
             if system_param:
                 add_cache_control(system_param[-1], cache_ttl)
             # tools
-            if tools_params:
-                add_cache_control(tools_params[-1], cache_ttl)
+            tools_breakpoint = last_cacheable_tool_param(tools_params)
+            if tools_breakpoint is not None:
+                add_cache_control(tools_breakpoint, cache_ttl)
             # mark the second-to-last cacheable block. auto-cache marks the
             # last; this write gives lookback a fallback when that block
             # changes (RAG, scorers, approvers, branching evals). harmless
@@ -2359,8 +2361,9 @@ class AnthropicAPI(ModelAPI):
         if system_param and not explicit_system_breakpoints and room > 0:
             add_cache_control(system_param[-1], cache_ttl)
             room -= 1
-        if tools_params and not existing_tool_breakpoints and room > 0:
-            add_cache_control(tools_params[-1], cache_ttl)
+        tools_breakpoint = last_cacheable_tool_param(tools_params)
+        if tools_breakpoint is not None and not existing_tool_breakpoints and room > 0:
+            add_cache_control(tools_breakpoint, cache_ttl)
 
         normalize_document_citations(message_params)
 
@@ -2396,13 +2399,17 @@ class AnthropicAPI(ModelAPI):
             )
         # Use a native tool implementation when available. Otherwise, use the
         # standard tool implementation
-        return self.maybe_native_tool_params(tool, config) or [
-            ToolParam(
-                name=tool.name,
-                description=tool.description,
-                input_schema=json_schema_dump(tool.parameters, include_extra=True),
-            )
-        ]
+        native = self.maybe_native_tool_params(tool, config)
+        if native:
+            return native
+        param = ToolParam(
+            name=tool.name,
+            description=tool.description,
+            input_schema=json_schema_dump(tool.parameters, include_extra=True),
+        )
+        if is_deferred_tool_info(tool):
+            param["defer_loading"] = True
+        return [param]
 
     def mcp_server_param(
         self, mcp_server: MCPServerConfigHTTP
@@ -2868,6 +2875,35 @@ _ADVISOR_TOOL_OPTION = "anthropic_advisor"
 
 def is_advisor_tool(param: ToolParamDef) -> TypeGuard[BetaAdvisorTool20260301Param]:
     return param.get("type") == ADVISOR_TOOL_TYPE
+
+
+# `ToolInfo.options` key for a tool the model loads on demand through tool
+# search: the provider sends it with `defer_loading: true`.
+DEFER_LOADING_TOOL_OPTION = "defer_loading"
+
+
+def deferred_tool_options(param: Mapping[str, Any]) -> dict[str, Any] | None:
+    """`ToolInfo.options` for a client tool declaration that sets `defer_loading`."""
+    return {DEFER_LOADING_TOOL_OPTION: True} if param.get("defer_loading") else None
+
+
+def is_deferred_tool_info(tool: ToolInfo) -> bool:
+    return (tool.options or {}).get(DEFER_LOADING_TOOL_OPTION) is True
+
+
+def last_cacheable_tool_param(
+    tools_params: Sequence["ToolParamDef"],
+) -> "ToolParamDef | None":
+    """The tool that takes the automatic tools cache breakpoint.
+
+    The API rejects `cache_control` on a tool with `defer_loading`, so the
+    breakpoint goes on the last tool that is loaded up front. None when every
+    tool is deferred.
+    """
+    for param in reversed(tools_params):
+        if not cast(Mapping[str, Any], param).get("defer_loading"):
+            return param
+    return None
 
 
 def advisor_tool_info(param: BetaAdvisorTool20260301Param) -> ToolInfo:
@@ -5472,13 +5508,35 @@ def _input_has_fallback(input: list[ChatMessage]) -> bool:
 def _warn_refusal_without_fallback(
     api: "AnthropicAPI", config: GenerateConfig, output: ModelOutput
 ) -> None:
-    """Suggest fallback_models when a rescuable classifier refusal occurs.
+    """Warn on a classifier refusal, tailored by refusal category.
 
-    Fires only when fallback could actually have been used: fallback_models
-    not configured, first-party non-batch API, and a requested model that
-    accepts the `fallbacks` param (Opus 4.7/4.8 emit the same refusal
-    stop_details but cannot fall back).
+    For `reasoning_extraction` refusals, always warn (once per model) that the
+    prompt asks the model to write its reasoning in the output — Anthropic's
+    docs recommend changing the prompt rather than using a fallback model.
+    For other classifier refusals, suggest `fallback_models` only when fallback
+    could actually have been used: fallback_models not configured, first-party
+    non-batch API, and a requested model that accepts the `fallbacks` param
+    (Opus 4.7/4.8 emit the same refusal stop_details but cannot fall back).
     """
+    # classifier refusal (stop_details.type == "refusal") distinguishes
+    # safety-classifier declines from other content_filter stops
+    choice = output.choices[0] if output.choices else None
+    if choice is None or choice.stop_reason != "content_filter":
+        return
+    details = choice.stop_details
+    if details is None or details.type != "refusal":
+        return
+    if details.category == "reasoning_extraction":
+        warn_once(
+            logger,
+            f"{output.model} declined this request with a safety classifier "
+            "refusal (category: reasoning_extraction). This usually happens "
+            "when the prompt asks the model to write its reasoning in the "
+            "output; change the prompt rather than relying on a fallback "
+            "model. Learn more at "
+            "https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback.",
+        )
+        return
     if config.fallback_models:
         return
     if api.is_bedrock() or api.is_vertex() or api.is_azure():
@@ -5487,14 +5545,6 @@ def _warn_refusal_without_fallback(
         return
     fallback = api.claude_capabilities().fallback
     if fallback is None:
-        return
-    # classifier refusal (stop_details.type == "refusal") distinguishes
-    # rescuable safety-classifier declines from other content_filter stops
-    choice = output.choices[0] if output.choices else None
-    if choice is None or choice.stop_reason != "content_filter":
-        return
-    details = choice.stop_details
-    if details is None or details.type != "refusal":
         return
     category = f" (category: {details.category})" if details.category else ""
     example = f" (e.g. --fallback-models {fallback.target})" if fallback.target else ""
