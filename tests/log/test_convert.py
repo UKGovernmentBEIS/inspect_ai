@@ -4,6 +4,7 @@ import re
 import shutil
 import sys
 import zipfile
+from types import SimpleNamespace
 from typing import Any, Callable, Literal, NamedTuple
 
 import boto3
@@ -1577,5 +1578,9 @@ def test_file_uri_without_escapes_names_one_file_on_windows(
 
     monkeypatch.setattr(_common, "native_path", lambda log: "C:/logs/run.eval")
     monkeypatch.setattr(_common, "local_path", lambda log: "C:\\logs\\run.eval")
-    monkeypatch.setattr("os.path.exists", lambda path: True)
+    # both forms exist (they are one file); only `_common`'s `os` is replaced
+    monkeypatch.setattr(
+        "inspect_ai.log._formats._common.os",
+        SimpleNamespace(path=SimpleNamespace(exists=lambda path: True)),
+    )
     assert _common.source_path("file:///C:/logs/run.eval") == "C:\\logs\\run.eval"
