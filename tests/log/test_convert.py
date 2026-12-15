@@ -1439,3 +1439,41 @@ def test_output_dir_with_trailing_backslash_on_posix(
     assert all(path.startswith(f"{output_dir}/") for path in written)
     assert all(pathlib.Path(path).is_file() for path in written)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["logs", "out\\"]
+
+
+@pytest.mark.parametrize(
+    "converter,output_dir,stem",
+    [(converter, "s3://test-bucket/out?x", "log") for converter in ("atif", "eee")]
+    + [(converter, "s3://test-bucket/out#x", "log") for converter in ("atif", "eee")]
+    # an ATIF directory is named from the log stem; EEE paths do not use it
+    + [
+        ("atif", "s3://test-bucket/out", "run?1"),
+        ("atif", "s3://test-bucket/out", "run#1"),
+    ],
+)
+def test_s3_destination_whose_key_changes_is_refused(
+    tmp_path: pathlib.Path, mock_s3: None, converter: str, output_dir: str, stem: str
+) -> None:
+    """S3 would read `?`, `#` and the text after it as URL delimiters."""
+    log = inspect_eval(
+        Task(dataset=[Sample(input="hi", target="x")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )[0]
+    assert log.location
+    location = tmp_path / f"{stem}.eval"
+    shutil.copy(log.location, location)
+    with pytest.raises(ValueError, match="cannot be used"):
+        if converter == "atif":
+            write_atif(str(location), output_dir)
+        else:
+            write_eee(
+                str(location),
+                output_dir,
+                EEEOptions(
+                    organization_name="Acme",
+                    evaluator_relationship="other",
+                    model_developer="Mock",
+                ),
+            )

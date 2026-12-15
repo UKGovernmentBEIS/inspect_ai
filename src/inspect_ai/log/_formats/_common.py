@@ -19,6 +19,7 @@ from inspect_ai.log._file import (
 )
 from inspect_ai.log._log import EvalSample
 from inspect_ai.log._recorders.create import recorder_type_for_location
+from inspect_ai.log._shards._walk import check_s3_location
 
 
 class UnsupportedLogStatus(ValueError):
@@ -30,12 +31,18 @@ def output_path(output_dir: str, path: str) -> str:
 
     A local directory is joined natively (on POSIX a trailing backslash is part
     of its name); a URL is joined with `/`.
+
+    Raises:
+        ValueError: The result is an S3 URL whose key S3 would read as another
+            (see `check_s3_location()`).
     """
     output_dir = resolve_local_path(output_dir)
     if url_protocol(output_dir) is None:
         return os.path.join(output_dir, path)
     separator = "" if output_dir.endswith("/") else "/"
-    return f"{output_dir}{separator}{path}"
+    joined = f"{output_dir}{separator}{path}"
+    check_s3_location(joined)
+    return joined
 
 
 async def log_samples(log: str, fs: AsyncFilesystem) -> AsyncIterator[EvalSample]:
