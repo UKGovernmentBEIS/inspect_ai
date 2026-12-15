@@ -593,7 +593,12 @@ def _messages(messages: list[ChatMessage]) -> list[eee_rows.Message]:
         eee_rows.Message(
             turn_idx=index,
             role=message.role,
-            content=message.text,
+            content=message.text
+            or (
+                message.error.message
+                if isinstance(message, ChatMessageTool) and message.error
+                else ""
+            ),
             reasoning_trace=readable_reasoning(message)
             if isinstance(message, ChatMessageAssistant)
             else None,

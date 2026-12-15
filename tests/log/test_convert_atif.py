@@ -56,7 +56,7 @@ from inspect_ai.model._openrouter_reasoning import (
     OPENROUTER_REASONING_DETAILS_SIGNATURE,
 )
 from inspect_ai.scorer import Score, includes
-from inspect_ai.tool import ToolCall, ToolInfo, ToolParams, tool
+from inspect_ai.tool import ToolCall, ToolCallError, ToolInfo, ToolParams, tool
 
 SYSTEM = ChatMessageSystem(content="You are helpful.")
 USER = ChatMessageUser(content="What is 1+2?")
@@ -323,6 +323,22 @@ def test_atif_result_joins_latest_proposing_step(tmp_path: pathlib.Path) -> None
     steps = convert(tmp_path, events)["steps"]
     assert [r["content"] for r in results(steps[2])] == ["first"]
     assert [r["content"] for r in results(steps[3])] == ["second"]
+
+
+def test_atif_bridged_tool_error_gives_its_message(tmp_path: pathlib.Path) -> None:
+    call = assistant("", [("c1", "f")])
+    reply = ChatMessageTool(
+        content="",
+        tool_call_id="c1",
+        function="f",
+        error=ToolCallError("unknown", "File not found"),
+    )
+    events: list[Event] = [
+        model_event([SYSTEM, USER], call),
+        model_event([SYSTEM, USER, call, reply], assistant("done")),
+    ]
+    steps = convert(tmp_path, events)["steps"]
+    assert [r["content"] for r in results(steps[2])] == ["File not found"]
 
 
 def test_atif_agent_tool_call_ids_and_bridged_results(tmp_path: pathlib.Path) -> None:

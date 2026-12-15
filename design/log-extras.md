@@ -222,7 +222,7 @@ warning.
 | `evaluation.is_correct` | `true` only for `C`, `True`, or the number 1 in a binary entry; else `false`. The binary test reads the entry's score values first |
 | `interaction_type` | `agentic` when the sample has tool calls, `multi_turn` with more than one assistant message, else `single_turn` |
 | `input` | `raw` is the sample input as text; `reference` is the target as a list; `choices` from the sample |
-| `output`, `messages` | `single_turn`: `output.raw` is `[completion]` and `output.reasoning_trace` `[readable reasoning]`; `messages` is null. Otherwise `messages`, each with its `turn_idx` and `reasoning_trace`, and `output` is null. Reasoning text is chosen as for ATIF (see [Reasoning](#reasoning)) |
+| `output`, `messages` | `single_turn`: `output.raw` is `[completion]` and `output.reasoning_trace` `[readable reasoning]`; `messages` is null. Otherwise `messages`, each with its `turn_idx` and `reasoning_trace`, and `output` is null. A tool message with no text gives its error message, as the model saw it. Reasoning text is chosen as for ATIF (see [Reasoning](#reasoning)) |
 | `answer_attribution` | One entry when `Score.answer` is set and the transcript shows it: `source: "output.raw"` and `turn_idx` 0 for `single_turn`; else `source: "messages[<i>].content"` and `turn_idx` `<i>` for the last assistant message whose text contains the answer. `extracted_value` is `Score.answer`, `extraction_method` the scorer name, `is_terminal: true`. Else `[]` |
 | `metadata` | Sample metadata and `epoch` |
 | `error` | The sample's error message, for an errored sample that has a score |
@@ -304,7 +304,7 @@ the viewer does). A utility call that neither detects becomes an agent step.
 | `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd` |
 | Tool call ids | The id the agent received: `ModelEvent.agent_tool_call_ids` where the bridge set it, else the model's |
 | `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. A result joins the latest open call with its call id |
-| A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input; none if no later call has it |
+| A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input (its error message when it has no text); none if no later call has it |
 | `ModelEvent.tools` | `agent.tool_definitions` (OpenAI function schema), by tool name; the last definition of a name wins |
 | An agent span a tool started (`as_tool()`, `handoff()`) | A `subagent_trajectories` entry; the call's result is its `ToolEvent` result (for a handoff, the transfer acknowledgment), with `subagent_trajectory_ref` from the span; an old nested `ToolEvent` gives the span's `agent_result` |
 | An agent span no tool started | A `subagent_trajectories` entry, referenced from an `agent` step with `llm_call_count: 0` |

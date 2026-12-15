@@ -336,7 +336,9 @@ class _SpanBuilder:
             open_calls.pop(call_id).results.append(
                 atif.ObservationResult(
                     source_call_id=call_id,
-                    content=_content(reply.content, self.images),
+                    content=reply.error.message
+                    if reply.error is not None and not reply.text
+                    else _content(reply.content, self.images),
                 )
             )
 

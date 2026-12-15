@@ -58,7 +58,7 @@ from inspect_ai.scorer import (
     stderr,
 )
 from inspect_ai.solver import TaskState, generate
-from inspect_ai.tool import ToolCall
+from inspect_ai.tool import ToolCall, ToolCallError
 
 OPTIONS = EEEOptions(
     organization_name="Acme Labs",
@@ -859,6 +859,26 @@ def test_eee_rows_for_agentic_sample(tmp_path: pathlib.Path) -> None:
         }
     ]
     assert row["error"] == "boom"
+
+
+def test_eee_tool_error_gives_its_message(tmp_path: pathlib.Path) -> None:
+    """A tool that raised `ToolError` has no text: its error is what the model saw."""
+    log = _log_with_scorer(tmp_path)
+    messages = [
+        ChatMessageUser(content="question"),
+        ChatMessageAssistant(
+            content="", tool_calls=[ToolCall(id="c1", function="f", arguments={})]
+        ),
+        ChatMessageTool(
+            content="",
+            tool_call_id="c1",
+            function="f",
+            error=ToolCallError("unknown", "File not found"),
+        ),
+        ChatMessageAssistant(content="the answer is 42"),
+    ]
+    [row] = _rows(_sample(messages, Score(value=1, answer="42")), log)
+    assert row["messages"][2]["content"] == "File not found"
 
 
 def test_eee_rows_for_multi_turn_sample(tmp_path: pathlib.Path) -> None:
