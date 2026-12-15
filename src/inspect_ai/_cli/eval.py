@@ -499,7 +499,7 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         "--tamper-evident-store",
         type=str,
         default=None,
-        help="URL of the tamper-evident store (s3://bucket/prefix). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental.",
+        help="URL of the tamper-evident store (s3://bucket/prefix, or http(s)://host:port/store with a token in INSPECT_TAMPER_EVIDENT_TOKEN). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental.",
     )
     @click.option(
         "--notification",
@@ -2874,7 +2874,7 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
     "--tamper-evident-store",
     type=str,
     default=None,
-    help="URL of the tamper-evident store (s3://bucket/prefix), as for eval. The log doesn't record it, so a retry is told again.",
+    help="URL of the tamper-evident store (s3://bucket/prefix, or http(s)://host:port/store with a token in INSPECT_TAMPER_EVIDENT_TOKEN), as for eval. The log doesn't record it, so a retry is told again.",
 )
 # `-M`, `--extra-headers` and `--model-role` take credentials. A retry sends
 # them to the model endpoint recorded in the log, and a log can come from
