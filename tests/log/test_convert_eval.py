@@ -339,28 +339,6 @@ def test_eval_retry_inherits_log_samples(tmp_path: pathlib.Path) -> None:
     assert len(list_eval_logs(str(logs))) == 1
 
 
-def test_eval_retry_checks_each_log_before_any_runs(tmp_path: pathlib.Path) -> None:
-    FAILURES["remaining"] = 100
-    logs = tmp_path / "logs"
-    failed = [
-        eval(
-            convert_task(),
-            model="mockllm/model",
-            log_dir=str(logs),
-            log_samples=log_samples,
-        )[0]
-        for log_samples in (True, False)
-    ]
-    with pytest.raises(ValueError, match="log_samples is False"):
-        eval_retry(
-            failed,
-            log_dir=str(logs),
-            log_convert=["atif"],
-            log_convert_dir=str(tmp_path / "out"),
-        )
-    assert len(list_eval_logs(str(logs))) == 2
-
-
 def test_eval_set_converts_only_logs_it_writes(tmp_path: pathlib.Path) -> None:
     logs = tmp_path / "logs"
     # inside the log directory: conversion output is not listed as logs

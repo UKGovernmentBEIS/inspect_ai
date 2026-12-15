@@ -125,7 +125,7 @@ from inspect_ai.util._notify import build_apprise, init_apprise
 from .context import init_eval_context
 from .eval_set_pruning import is_placeholder
 from .loader import resolve_task_file_sandbox, resolve_task_source, resolve_tasks
-from .log_convert import check_log_convert, resolve_log_convert
+from .log_convert import resolve_log_convert
 from .run import eval_run
 from .task import Epochs, PreviousTask, Task, TaskSource
 from .task.enqueue import (
@@ -1987,17 +1987,6 @@ async def eval_retry_async(
                 "its own; retry the task that added it."
             )
 
-    # a bad log_convert option fails before any retry runs
-    for i, eval_log in enumerate(retry_eval_logs):
-        if i not in finalized_indexes:
-            check_log_convert(
-                log_convert,
-                log_convert_dir,
-                log_samples
-                if log_samples is not None
-                else eval_log.eval.config.log_samples,
-            )
-
     # eval them in turn
     supplied_model_args = resolve_args(model_args)
     eval_logs: list[EvalLog] = []
@@ -2143,7 +2132,7 @@ async def eval_retry_async(
             if score_on_error is not None
             else eval_log.eval.config.score_on_error
         )
-        task_log_samples = (
+        log_samples = (
             log_samples if log_samples is not None else eval_log.eval.config.log_samples
         )
         log_realtime = (
@@ -2270,7 +2259,7 @@ async def eval_retry_async(
                 max_tasks=max_tasks,
                 max_subprocesses=max_subprocesses,
                 max_sandboxes=max_sandboxes,
-                log_samples=task_log_samples,
+                log_samples=log_samples,
                 log_realtime=log_realtime,
                 log_images=log_images,
                 log_model_api=log_model_api,

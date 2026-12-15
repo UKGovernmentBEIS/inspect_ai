@@ -462,7 +462,8 @@ stays private.
   `merge-shards`.
 - **`log_samples=False`.** `atif` raises before any task runs when the
   effective `log_samples` (a retry inherits it) is `False`, because the log
-  will hold no samples. `eee` writes the aggregate only, as for any log that
+  will hold no samples. `eval_retry()` of several logs checks as each retry
+  starts, so it can raise after earlier retries ran. `eee` writes the aggregate only, as for any log that
   gives no rows.
 - **Failures.** A conversion error, an output file that exists, or a
   `log_convert_dir` whose filesystem cannot be opened (such as `gs://` without

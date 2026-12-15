@@ -21,12 +21,21 @@ class LogConvert(NamedTuple):
     output_dir: str
 
 
-def check_log_convert(
+def resolve_log_convert(
     log_convert: list[LogConvertTarget] | None,
     log_convert_dir: str | None,
+    log_dir: str,
     log_samples: bool | None,
-) -> None:
-    """Check `log_convert` options for a task with this `log_samples` setting.
+) -> LogConvert | None:
+    """Check a run's `log_convert` options before any task runs.
+
+    Returns `None` when there is nothing to convert, including for a shard run
+    (a `log_dir` of `<name>.shards/<k>/`), whose logs cover only their own
+    samples: it gets one warning here and no output.
+
+    A local `log_convert_dir` is made absolute here. No filesystem is opened:
+    a destination that cannot be used gives a warning when each task converts
+    (see `convert_task_log()`), not an error before the run.
 
     Raises:
         ValueError: `log_convert` and `log_convert_dir` are not given together,
@@ -36,7 +45,7 @@ def check_log_convert(
     if not log_convert:
         if log_convert_dir is not None:
             raise ValueError("log_convert_dir was given without log_convert.")
-        return
+        return None
     if log_convert_dir is None:
         raise ValueError("log_convert requires log_convert_dir.")
     for target in log_convert:
@@ -49,27 +58,6 @@ def check_log_convert(
         raise ValueError(
             "log_convert 'atif' needs the log's samples, and log_samples is False."
         )
-
-
-def resolve_log_convert(
-    log_convert: list[LogConvertTarget] | None,
-    log_convert_dir: str | None,
-    log_dir: str,
-    log_samples: bool | None,
-) -> LogConvert | None:
-    """Check a run's `log_convert` options (see `check_log_convert()`) before any task runs.
-
-    Returns `None` when there is nothing to convert, including for a shard run
-    (a `log_dir` of `<name>.shards/<k>/`), whose logs cover only their own
-    samples: it gets one warning here and no output.
-
-    A local `log_convert_dir` is made absolute here. No filesystem is opened:
-    a destination that cannot be used gives a warning when each task converts
-    (see `convert_task_log()`), not an error before the run.
-    """
-    check_log_convert(log_convert, log_convert_dir, log_samples)
-    if not log_convert or log_convert_dir is None:
-        return None
     if merged_log_for_shard(f"{log_dir.rstrip('/')}/log") is not None:
         logger.warning(
             f"Not converting logs: '{log_dir}' is a shard directory, and a shard "
