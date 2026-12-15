@@ -273,7 +273,9 @@ atif-out/
 ```
 
 One directory per log, named from the log stem, with one file per sample and
-epoch. Files are named by sample uuid, not sample id: ids can contain `/` or
+epoch. On Windows, a stem with a drive (`D:run`, from a remote log name) and a
+local output directory raise, since the join would place the directory on
+that drive. Files are named by sample uuid, not sample id: ids can contain `/` or
 other characters unsafe in paths, and a timestamp-shaped id could produce a
 name that matches Inspect's log file rule. A sample without a uuid (logs
 before Inspect 0.3.70), or whose uuid is not `[A-Za-z0-9_-]+`, raises. A

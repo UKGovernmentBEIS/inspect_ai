@@ -1,10 +1,15 @@
 """Agent Trajectory Interchange Format (ATIF) conversion target."""
 
+import ntpath
 import posixpath
+import sys
 
 from inspect_ai._util._async import run_coroutine
+from inspect_ai._util.file import url_protocol
 
 from ._common import output_path, source_path
+
+_WINDOWS = sys.platform == "win32"
 
 
 def write_atif(
@@ -42,6 +47,17 @@ async def write_atif_async(
 
 
 def atif_dir(log: str, output_dir: str) -> str:
-    """The directory under `output_dir` that a log's ATIF files go to, named from its stem."""
+    """The directory under `output_dir` that a log's ATIF files go to, named from its stem.
+
+    Raises:
+        ValueError: On Windows, a local `output_dir` and a stem with a drive
+            (`D:run`, from a remote log name): the join would place the
+            directory on that drive, outside `output_dir`.
+    """
     stem = posixpath.splitext(posixpath.basename(log.replace("\\", "/")))[0]
+    if _WINDOWS and not url_protocol(output_dir) and ntpath.splitdrive(stem)[0]:
+        raise ValueError(
+            f"Log {log} has a file name with a drive, {stem!r}, which Windows "
+            f"would join outside {output_dir}: rename it."
+        )
     return output_path(output_dir, stem)

@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import math
+import ntpath
 import os
 import pathlib
 from typing import Any, Literal
@@ -33,6 +34,8 @@ from inspect_ai.log import (
     write_eval_log,
 )
 from inspect_ai.log._formats import _atif_types as atif
+from inspect_ai.log._formats import atif as atif_module
+from inspect_ai.log._formats.atif import atif_dir
 from inspect_ai.log._log import (
     EvalConfig,
     EvalDataset,
@@ -814,6 +817,28 @@ def test_atif_directory_conversion_refuses_logs_sharing_a_directory(
         convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
     assert first in str(raised.value) and second in str(raised.value)
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "windows,output_dir,refused",
+    [
+        (True, "C:\\exports", True),
+        # a URL destination joins with "/", and POSIX takes "D:run" as a name
+        (True, "memory://exports", False),
+        (False, "/exports", False),
+    ],
+)
+def test_atif_refuses_a_drive_stem_for_a_local_windows_destination(
+    monkeypatch: pytest.MonkeyPatch, windows: bool, output_dir: str, refused: bool
+) -> None:
+    """A Windows join of a drive stem (`D:run`) to a local directory leaves it."""
+    assert ntpath.join("C:\\exports", "D:run") == "D:run"
+    monkeypatch.setattr(atif_module, "_WINDOWS", windows)
+    if refused:
+        with pytest.raises(ValueError, match="drive"):
+            atif_dir("s3://bucket/logs/D:run.eval", output_dir)
+    else:
+        assert atif_dir("s3://bucket/logs/D:run.eval", output_dir).endswith("D:run")
 
 
 def test_atif_directory_conversion_hides_merged_shards(tmp_path: pathlib.Path) -> None:
