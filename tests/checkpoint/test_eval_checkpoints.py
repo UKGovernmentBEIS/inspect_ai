@@ -156,6 +156,7 @@ def test_eval_dir_from_config_enabled_returns_dir() -> None:
         pytest.param("/logs/run.eval", "file:///", id="root_only_file_override"),
         pytest.param("file:///", None, id="root_only_file_log"),
         pytest.param("file:///logs/a%41.eval", None, id="escaped_file_log"),
+        pytest.param("file:///logs/a#b.eval", None, id="fragment_file_log"),
         pytest.param("/logs/run.eval", "file:///ck%20pts", id="escaped_file_override"),
     ],
 )

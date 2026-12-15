@@ -41,8 +41,8 @@ def check_checkpoint_location(path: str) -> None:
 
     They do not resolve a ``local:`` URI, expand a leading ``~`` or resolve
     a ``file:`` URI without ``//`` (as ``file:///`` becomes once a name is
-    joined onto it). They percent-decode a ``file://`` URI where fsspec
-    does not, so one with a ``%`` would name a different directory.
+    joined onto it). They decode a ``file://`` URI where fsspec does not,
+    so one with ``%``, ``#`` or ``?`` would name a different directory.
 
     Raises:
         ValueError: ``path`` is one of those forms.
@@ -50,12 +50,12 @@ def check_checkpoint_location(path: str) -> None:
     if (
         path.startswith(("local:", "~"))
         or (path.startswith("file:") and not path.startswith("file://"))
-        or (path.startswith("file://") and "%" in path)
+        or (path.startswith("file://") and any(c in path for c in "%#?"))
     ):
         raise ValueError(
             f"Checkpoint location {path} is not supported: use a plain path "
             "without a leading '~', or a file:// URI below the root and "
-            "without '%' escapes."
+            "without '%', '#' or '?'."
         )
 
 
