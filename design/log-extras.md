@@ -368,6 +368,8 @@ whether readable text is the full reasoning or a provider's summary
   provider data blocks (`ContentData`).
 - Images other than JPEG, PNG, GIF and WebP, which ATIF does not accept, and
   images held only as a local path or a placeholder.
+- Choices other than the first a model call generated: a step records the
+  first, even when a bridge `response_filter` chose another or edited it.
 - An input rewrite that no compaction explains (later steps do not show it),
   and, in logs before Inspect 0.3.290, where a message can change id between
   calls, steps repeated for those messages.
