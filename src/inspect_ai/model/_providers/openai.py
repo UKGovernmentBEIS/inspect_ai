@@ -243,7 +243,7 @@ class OpenAIAPI(ModelAPI):
 
         # bump up default client timeout to 15 minutes for service_tier=="flex"
         resolved_timeout = openai_client_timeout(
-            client_timeout, model_args.pop("timeout", None)
+            client_timeout or None, model_args.pop("timeout", None)
         )
         self.client_timeout = (
             resolved_timeout

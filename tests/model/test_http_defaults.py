@@ -1053,6 +1053,30 @@ async def test_timeout_model_arg_wins(api_factory: Any) -> None:
 
 
 @pytest.mark.parametrize(
+    "service_tier,expected_timeout,expected_read,expected_connect,expected_sdk_timeout",
+    [
+        (None, None, DEFAULT_OPENAI_REQUEST_TIMEOUT, DEFAULT_CONNECT_TIMEOUT, 600.0),
+        ("flex", 900.0, 900.0, 900.0, 900.0),
+    ],
+    ids=["default", "flex"],
+)
+async def test_zero_client_timeout_is_treated_as_unset(
+    service_tier: str | None,
+    expected_timeout: float | None,
+    expected_read: float,
+    expected_connect: float,
+    expected_sdk_timeout: float,
+) -> None:
+    api = openai_api(client_timeout=0, service_tier=service_tier)
+    assert api.client_timeout == expected_timeout
+    seen = await transport_timeout(api)
+    assert seen["read"] == expected_read
+    assert seen["connect"] == expected_connect
+    assert seen["write"] == expected_sdk_timeout
+    assert seen["pool"] == expected_sdk_timeout
+
+
+@pytest.mark.parametrize(
     "value", [0, -1, True, "not-a-number", float("nan"), float("inf")]
 )
 def test_invalid_timeout_model_arg_is_rejected(value: Any) -> None:
