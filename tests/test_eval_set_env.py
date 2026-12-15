@@ -778,3 +778,14 @@ def test_an_explicit_false_reaches_the_same_nothing_the_cli_reaches(
         else from_cli.get(field)
     )
     assert reached is None, variable
+
+
+@pytest.mark.parametrize(
+    "variable",
+    ["INSPECT_EVAL_RETRY_ATTEMPTS", "INSPECT_EVAL_RETRY_ATTEMPS"],
+)
+def test_retry_attempts_envvar_accepts_correct_and_legacy_spelling(
+    variable: str,
+) -> None:
+    from_cli = _cli_kwargs({variable: "3"})
+    assert from_cli["retry_attempts"] == 3

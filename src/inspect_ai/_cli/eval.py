@@ -1459,7 +1459,7 @@ def _eval_command_impl(
     "--retry-attempts",
     type=int,
     help="Maximum number of retry attempts before giving up (defaults to 10).",
-    envvar="INSPECT_EVAL_RETRY_ATTEMPS",
+    envvar=["INSPECT_EVAL_RETRY_ATTEMPTS", "INSPECT_EVAL_RETRY_ATTEMPS"],
 )
 @click.option(
     "--retry-immediate/--no-retry-immediate",
