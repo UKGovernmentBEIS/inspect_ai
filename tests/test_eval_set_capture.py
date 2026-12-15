@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
+from pydantic import ValidationError
 from test_helpers.buffer import simulate_crashed_buffer_db
 
 from inspect_ai import Task, TaskSource, eval, eval_set, task
@@ -687,3 +688,19 @@ def test_eval_set_capture_schema_stability() -> None:
         task_args_hash({})
         == "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
     )
+
+
+def test_eval_set_capture_refuses_transient_override_before_version_5() -> None:
+    def capture(version: int, generate_config: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "version": version,
+            "identifier_version": 1,
+            "options": {},
+            "overrides": {"generate_config": generate_config},
+            "tasks": [],
+        }
+
+    EvalSetCapture.model_validate(capture(4, {"max_retries": 1}))
+    EvalSetCapture.model_validate(capture(5, {"max_transient_retries": 1}))
+    with pytest.raises(ValidationError, match="needs capture version 5"):
+        EvalSetCapture.model_validate(capture(4, {"max_transient_retries": 1}))

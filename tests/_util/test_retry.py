@@ -112,6 +112,31 @@ async def test_model_retry_override(monkeypatch: pytest.MonkeyPatch) -> None:
     assert generate.await_count == 1
 
 
+async def test_transient_retry_limit_classifies_each_failure_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = get_model("mockllm/model", memoize=False)
+    generate = AsyncMock(
+        side_effect=[
+            RuntimeError("429"),
+            ModelOutput.from_content("mockllm/model", "ok"),
+        ]
+    )
+    monkeypatch.setattr(model.api, "generate", generate)
+    classified: list[BaseException] = []
+
+    def classify(ex: BaseException) -> RetryDecision:
+        # a classifier that reads state a first call consumes
+        first = ex not in classified
+        classified.append(ex)
+        return RetryDecision.rate_limit() if first else RetryDecision.no()
+
+    monkeypatch.setattr(model.api, "should_retry", classify)
+    config = GenerateConfig(max_transient_retries=0)
+    assert (await model.generate("hello", config=config)).completion == "ok"
+    assert len(classified) == 1
+
+
 async def test_model_retry_override_replaced_during_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -145,9 +170,9 @@ async def test_model_retry_override_counts_transient_retries(
     monkeypatch.setattr(
         model.api,
         "should_retry",
-        lambda ex: RetryDecision.rate_limit()
-        if str(ex) == "429"
-        else RetryDecision.no(),
+        lambda ex: (
+            RetryDecision.rate_limit() if str(ex) == "429" else RetryDecision.no()
+        ),
     )
     # the custom policy decides what is retried; the cap counts each retry the
     # built-in classifier doesn't call a rate limit

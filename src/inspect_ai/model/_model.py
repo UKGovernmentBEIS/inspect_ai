@@ -356,6 +356,12 @@ class RetryDecision:
         return cls(retry=True, kind="rate_limit", retry_after=retry_after)
 
 
+# The decisions Model.should_retry() makes inside a retry loop's call to it,
+# which the loop reads back to count transient retries.
+_retry_decisions: ContextVar[list[tuple[BaseException, RetryDecision]] | None] = (
+    ContextVar("model_retry_decisions", default=None)
+)
+
 # Child tasks inherit their caller's request markers. A marker denotes
 # ownership only while it is still active on the same client.
 _client_request_context: ContextVar[tuple[object, ...]] = ContextVar(
@@ -1042,6 +1048,7 @@ class _RetryCredentialRefresh:
 
     def __init__(self, model: "Model") -> None:
         self._model = model
+        self._decision: RetryDecision | None = None
         self._retry_error: BaseException | None = None
         self._refresh_error: Exception | None = None
         self._refresh_interval: tuple[float, float] | None = None
@@ -1075,12 +1082,29 @@ class _RetryCredentialRefresh:
         return ex is self._refresh_error
 
     def should_retry(self, ex: BaseException) -> bool:
-        return not self.failed(ex) and self._model.should_retry(ex)
+        if self.failed(ex):
+            return False
+        decisions: list[tuple[BaseException, RetryDecision]] = []
+        token = _retry_decisions.set(decisions)
+        try:
+            retry = self._model.should_retry(ex)
+        finally:
+            _retry_decisions.reset(token)
+        self._decision = next(
+            (decision for failure, decision in reversed(decisions) if failure is ex),
+            None,
+        )
+        return retry
 
     def is_rate_limit(self, ex: BaseException) -> bool:
-        # The public should_retry() returns only a bool, so the built-in
-        # classifier says which retries are rate limits.
-        return self._model._retry_decision(ex).kind == "rate_limit"
+        # The public should_retry() returns only a bool. Reuse the decision the
+        # built-in policy made for this failure, since a provider classifier
+        # need not give the same answer twice; classify only for a custom
+        # policy that made none.
+        decision, self._decision = self._decision, None
+        if decision is None:
+            decision = self._model._retry_decision(ex)
+        return decision.kind == "rate_limit"
 
     async def refresh(self) -> None:
         error, self._retry_error = self._retry_error, None
@@ -2634,6 +2658,9 @@ class Model:
         """Report a retryable failure and return whether to retry it."""
         decision = self._retry_decision(ex)
         decision._report(self.api.qualified_model_name)
+        decisions = _retry_decisions.get()
+        if decisions is not None:
+            decisions.append((ex, decision))
         return decision.retry
 
     def _retry_decision(self, ex: BaseException) -> RetryDecision:
