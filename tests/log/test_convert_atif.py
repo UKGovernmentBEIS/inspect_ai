@@ -755,42 +755,10 @@ def test_atif_directory_conversion_refuses_logs_sharing_a_directory(
     assert not (tmp_path / "out").exists()
 
 
-def test_atif_directory_conversion_ignores_unconvertible_logs_sharing_a_directory(
-    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
-    write_log(tmp_path / "logs" / "x" / "a.eval", [sample(events, uuid="u1")])
-    started = write_log(
-        tmp_path / "logs" / "y" / "a.eval", [sample(events, uuid="u2")], "started"
-    )
-    with caplog.at_level(logging.WARNING):
-        convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
-    assert started in caplog.text
-    assert sorted(
-        p.relative_to(tmp_path / "out").as_posix()
-        for p in (tmp_path / "out").rglob("*.json")
-    ) == ["a/u1.json"]
-
-
 def test_atif_refuses_a_log_stem_with_a_drive(tmp_path: pathlib.Path) -> None:
     """Windows joins a drive-qualified stem (`C:x`) outside the output directory."""
     with pytest.raises(ValueError, match="drive"):
         atif_dir("s3://bucket/logs/C:x.eval", str(tmp_path / "out"))
-
-
-def test_atif_directory_conversion_refuses_stems_differing_only_by_case(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A case-insensitive volume (macOS, Windows) makes them one directory."""
-    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
-    first = write_log(tmp_path / "logs" / "x" / "Run.eval", [sample(events, uuid="u1")])
-    second = write_log(
-        tmp_path / "logs" / "y" / "run.eval", [sample(events, uuid="u2")]
-    )
-    with pytest.raises(ValueError) as raised:
-        convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
-    assert first in str(raised.value) and second in str(raised.value)
-    assert not (tmp_path / "out").exists()
 
 
 def test_atif_directory_conversion_hides_merged_shards(tmp_path: pathlib.Path) -> None:

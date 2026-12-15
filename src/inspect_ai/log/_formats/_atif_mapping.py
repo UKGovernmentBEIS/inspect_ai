@@ -51,7 +51,7 @@ ATIF_SCHEMA_VERSION: Literal["ATIF-v1.8"] = "ATIF-v1.8"
 
 _SAFE_UUID = re.compile(r"[A-Za-z0-9_-]+")
 
-ATIF_STATUSES = ("success", "error", "cancelled")
+_ATIF_STATUSES = ("success", "error", "cancelled")
 
 
 async def convert_atif(log: str, log_dir: str, overwrite: bool) -> list[str]:
@@ -90,7 +90,7 @@ async def convert_atif(log: str, log_dir: str, overwrite: bool) -> list[str]:
 
 
 def _check_status(header: EvalLog, log: str) -> None:
-    if header.status not in ATIF_STATUSES:
+    if header.status not in _ATIF_STATUSES:
         raise UnsupportedLogStatus(
             f"Log {log} has status '{header.status}': ATIF converts only "
             "'success', 'error' and 'cancelled' logs."
