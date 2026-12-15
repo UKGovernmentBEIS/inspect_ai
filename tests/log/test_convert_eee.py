@@ -404,6 +404,31 @@ def test_eee_rows_read_the_field_the_metric_records(
     ]
 
 
+@pytest.mark.parametrize(
+    "uncertainty",
+    [aggregate("quality", stderr()), grouped(aggregate("quality", stderr()), "n")],
+)
+def test_eee_rows_skip_an_aggregated_uncertainty(
+    tmp_path: pathlib.Path, uncertainty: Any
+) -> None:
+    log = run_log(
+        tmp_path,
+        scorers=[quality_scorer()],
+        metrics=[uncertainty, aggregate("quality", mean())],
+        samples=2,
+    )
+    aggregate_log, rows = read_files(
+        write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
+    )
+    mean_result = next(
+        r["evaluation_result_id"]
+        for r in aggregate_log["evaluation_results"]
+        if r["evaluation_result_id"].startswith("quality_scorer/aggregate")
+        and r["score_details"]["score"] == 0.25
+    )
+    assert [r["evaluation_result_id"] for r in rows] == [mean_result] * 2
+
+
 @metric
 def score_mean() -> Metric:
     def compute(scores: list[SampleScore]) -> float:

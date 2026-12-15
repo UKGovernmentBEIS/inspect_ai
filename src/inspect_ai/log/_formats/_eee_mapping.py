@@ -383,6 +383,20 @@ def _metric_identity(metric: EvalMetric) -> MetricIdentity:
     return MetricIdentity(metric.group or metric.name, metric.params)
 
 
+def _computed_metric(metric: EvalMetric) -> str | None:
+    """The name of the metric that computes a result's value.
+
+    That is the metric `aggregate()` applies (`params["agg"]`), alone or
+    wrapped by `grouped()`, else the result's metric (see `_metric_identity()`).
+    """
+    identity = _metric_identity(metric)
+    agg = identity.params.get("agg")
+    if identity.name == "aggregate" and isinstance(agg, dict):
+        name = agg.get("name")
+        return name if isinstance(name, str) else None
+    return identity.name
+
+
 def _score_field(entry: EvalScore, metric: EvalMetric) -> str:
     """The field of a dict-valued score that the entry's rows read.
 
@@ -400,7 +414,7 @@ def _covers_entry(metric: EvalMetric) -> bool:
     A `grouped()` metric covers them only in its aggregate (`all`), which it
     leaves out for `all=False`.
     """
-    if _metric_identity(metric).name in _UNCERTAINTY_METRICS:
+    if _computed_metric(metric) in _UNCERTAINTY_METRICS:
         return False
     if metric.group == "grouped":
         return metric.params.get("all", "samples") is not False and (
