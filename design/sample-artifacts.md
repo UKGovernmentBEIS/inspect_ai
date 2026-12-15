@@ -19,15 +19,15 @@ After the run, the content is read back by name from a sample read from the
 log, `sample_artifacts(sample).read(name)`, and while a log is re-scored a
 scorer reads the scored sample's artifacts through the same handle. The eval's
 own log writes, `write_eval_log` (and so `inspect score` writing back and
-conversion to `.eval`), exclusion and retry attempts keep a record's
-artifacts with the record. A sample that has artifacts is flushed to the
-published log as soon as its record is logged, so crash recovery, which keeps
-a flushed record's artifacts, loses them only if the crash interrupts that
-flush. A run whose log cannot hold artifacts (a `.json`
-log, `log_samples=False`, a shard log) refuses the save at `write()`. The
-`.json` recorder raises when it receives a sample that has artifacts, and the
-`.eval` recorder raises when a sample that has them is written to a log named
-as a shard.
+conversion to `.eval`), exclusion and retry attempts keep a record's artifacts
+with the record. In a running eval, a sample that has artifacts is published to
+the log as soon as its record is logged rather than with the next batch, which
+narrows the window in which a crash leaves it recoverable only from the sample
+buffer, where its artifacts are not kept. A run whose log cannot hold artifacts
+(a `.json` log, `log_samples=False`, a shard log) refuses the save at
+`write()`. The `.json` recorder raises when it receives a sample that has
+artifacts, and the `.eval` recorder raises when a sample that has them is
+written to a log named as a shard.
 
 ## Why
 
@@ -66,8 +66,8 @@ Goals:
 - A record and its artifacts are kept, copied or dropped together by the paths
   the eval and its known consumer use: the eval's own writes, `write_eval_log`
   and `inspect score` write-back, conversion to `.eval`, exclusion and
-  zeroing, retry attempts, crash recovery of flushed records; a record with
-  artifacts is flushed as soon as it is logged.
+  zeroing, retry attempts, crash recovery of flushed records; in a running
+  eval a record with artifacts is published as soon as it is logged.
 - Every other path that would separate them raises: writing `.json` (a
   `.json` retry included), writing to a log named as a shard and chunked
   conversion.
@@ -138,12 +138,10 @@ into the temp zip at a later flush (`buffer_sample`, `write_buffered_samples`):
 the sample members first, then the queue is cleared, then one summary journal
 member. A journal write that fails is not retried, so a body can be newer than
 every summary of its key, in the run's later flushes and in the finished log.
-The streaming path writes the sample member at once, and
-`buffer_sample_write_through` writes a completed sample straight into the temp
-zip with its summary (used to re-log a retry's prior). Several operations keep
-or drop members by sample: `seed_from_prior_log()` for a retry (copying the
-prior log, or, for a restricted seed, rebuilding it with only the kept sample
-members through `compact_zip`, `design/retry-seeded-attempt-log.md`),
+The streaming path writes the sample member at once. Several operations keep or
+drop members by sample: `seed_from_prior_log()` for a retry (copying the prior
+log, or, for a restricted seed, rebuilding it with only the kept sample members
+through `compact_zip`, `design/retry-seeded-attempt-log.md`),
 `prune_samples()`, a re-run's superseding member, and `compact()`, which at a
 successful finish rewrites the zip without dead bytes (bytes no directory entry
 accounts for) when they exceed a fraction of the file, decompressing and
@@ -261,8 +259,10 @@ was read under. That source is how its artifacts are read and copied; it
 survives `model_copy`, and it takes no part in model equality, so samples
 compare as they do today. Every copy from a source reads members under the
 source's key and writes them under the key of the record being written, so a
-copy whose id or epoch was changed still finds its members. A sample with no
-listing (or an empty one) copies nothing and needs no source. Artifact reads
+copy whose id or epoch was changed still finds its members. A parsed record
+written back or re-logged with no listing (or an empty one) copies nothing
+and needs no source; raw copies, which read no bodies, carry every member
+under the key. Artifact reads
 and copies open the source location with Inspect's default filesystem access,
 whatever reader the sample was read with. An `EvalSample` built in memory,
 validated from JSON, read from a `.json` log, or read from a caller-owned byte
@@ -349,8 +349,10 @@ memory, so a file larger than memory can be written.
 A write completes or leaves nothing a later flush publishes: a write that fails
 or is cancelled partway restores the temp zip's length, append position and
 central directory to their state before it, so none of its bytes reach a later
-flush. If that restore fails, it is a failure to persist the log, on today's
-failure path for one. The same rule covers every artifact append the
+flush. If that restore fails, later publication from that temp zip (a
+sibling's flush, the finish) fails through the recorder's existing
+persistence-failure path, even when the code that called `write()` handled
+the error. The same rule covers every artifact append the
 recorder makes, an inherited member carried by a seed, recovery or a later
 admission included: only completed appends are published. An empty
 artifact is valid; it is stored, copied and read like any other. A write
@@ -394,16 +396,33 @@ A sample's record is logged as today, from memory or streaming, for a
 successful sample or an errored one, and its listing is the attempt's sealed
 set, so a sample that fails still keeps what it saved (the swarm saves
 "whichever way the swarm ends"). Sample members and summaries are written as
-they are today; the artifacts are already in the zip. **A record with a
-non-empty listing is flushed as soon as it is logged:** it goes straight
-into the temp zip through the existing write-through path
-(`buffer_sample_write_through`) and the recorder flushes to the destination
-at once rather than with the batch, so a completed sample with artifacts is
-in the published log before a crash can strand it in the sample buffer. A
-crash during that flush can still leave the sample to be recovered from the
-buffer, completed with its scores but with no listing, so its `read(name)`
-raises `KeyError`. The cost is one extra flush per sample with artifacts,
-which on S3 is a composed append rather than a whole-file upload.
+they are today; the artifacts are already in the zip.
+
+**In a running eval, a record with a non-empty listing is published as soon
+as it is logged.** When the eval itself completes such a sample, the
+recorder writes its complete record (events included, through the streaming
+writer when the transcript is streamed) and publishes a snapshot that holds
+it, rather than waiting for the batch. Everything else about the record is
+as today: the sample buffer marks the sample completed before the
+destination is flushed, a later record for the same key supersedes an
+earlier one in pending and published records alike, and the sample's
+recovery data is released only once a published snapshot holds its record.
+A flush that does not publish (a local destination that could not be
+replaced) leaves the sample pending, with its recovery data, until a later
+flush or the finish publishes it, or fails as a persistence failure as
+today. The rule applies only to samples the running eval completes: retry
+seeds stay unpublished until the usual start snapshot, and write-back,
+re-scoring and conversion keep their own publication schedules (a streamed
+in-place score still replaces its input only at the finish).
+
+A crash before that snapshot is published still leaves the sample to
+recovery's ordinary rules: if recovery selects a surviving completed
+buffered row, the sample is rebuilt completed with its scores but no
+listing, so its `read(name)` raises `KeyError`; otherwise it is in progress,
+or absent, as today. The cost is one flush per sample with artifacts that
+would otherwise have been batched: on S3 a composed append once the
+published prefix is large enough for composition (8 MiB), otherwise, and
+under Trio or on other remote filesystems, a whole-file upload.
 
 A member that no logged listing names is **dead**: content written in an
 attempt that logged no record (a `retry_on_error` retry, a crash), a replaced
@@ -478,17 +497,17 @@ artifacts. Members are copied as the source holds them; content is verified by
 
 **Inherited members are carried by key.** A retry seed or crash recovery copies
 every member under a record's exact key as the source log held them; it reads
-no bodies to choose the members and checks none, including when the record
-reaches the recorder's `log_sample()` (re-logging a seed or a later
-admission, recovery's parse-and-relog fallback), and the members are in the
-destination before the record can be published. Only ordinary write-back
+no bodies to choose the members and checks none, including when a record with a
+non-empty listing reaches the recorder's `log_sample()` (re-logging a seed or a
+later admission, recovery's parse-and-relog fallback), and the members are in
+the destination before the record can be published. Only ordinary write-back
 copies by listing. Errors in a carried payload that a copy's decoder could
 catch (a bad ZIP CRC) are also left to `read()`. `read()` verifies size and
 digest and raises `ValueError` naming the log, sample and artifact when a
 member is missing or wrong, so a record left without its member (an older
-release's rewrite, outside damage, or a source location that now holds
-another generation of the log) reads its listing as before and fails at
-`read(name)` (decision: Ransom, 2026-12-15).
+release's rewrite, outside damage, or a source location that now holds another
+generation of the log) reads its listing as before and fails at `read(name)`
+(decision: Ransom, 2026-12-15).
 
 **Copies use bounded memory.** No path holds an artifact member in memory to
 copy it, whole-archive rewrites (compaction, a restricted seed's rebuild, a
@@ -547,21 +566,18 @@ decoded artifacts (Compatibility).
   `.json` log follows the `.json` rule below.
 - **Header-only writes** keep every member.
 - **Crash recovery** (`inspect log recover`): a flushed record is carried with
-  every member under its key, whether its sample member is copied raw or,
-  when it has no usable summary or the raw copy fails validation, parsed and
-  re-logged. Recovery treats buffered samples as it does today; because a
-  record with artifacts is flushed as soon as it is logged, a sample with
-  artifacts is normally recovered from its flushed record. A sample the
-  crash interrupted during that flush is rebuilt from the buffer as today,
-  completed with its scores and with no listing, so its `read(name)` raises
-  `KeyError`. Recovery chooses between a flushed record and the buffer's copy
-  of the same key as it does today, so recovery with `--overwrite` can
-  discard the only flushed copy of a record and its artifacts: after a failed
-  journal write and a crash, or when a crash interrupts a newer re-run (a
-  requeue) that had reached the buffer. Recovery to a separate output keeps
-  the original (decision: Ransom, 2026-12-15). Recovering members that no
-  flushed record names, and buffered data that no summary names, are not this
-  design.
+  every member under its key, whether its sample member is copied raw or, when
+  it has no usable summary or the raw copy fails validation, parsed and
+  re-logged. Recovery treats buffered samples as it does today; a sample with
+  artifacts is normally recovered from its published record, and one the crash
+  caught before that publication follows the rule in "When the record is
+  written". Recovery chooses between a flushed record and the buffer's copy of
+  the same key as it does today, so recovery with `--overwrite` can discard the
+  only flushed copy of a record and its artifacts: after a failed journal write
+  and a crash, or when a crash interrupts a newer re-run (a requeue) that had
+  reached the buffer. Recovery to a separate output keeps the original
+  (decision: Ransom, 2026-12-15). Recovering members that no flushed record
+  names, and buffered data that no summary names, are not this design.
 
 **Shard logs hold no artifacts.** When `merged_log_for_shard()` says the
 destination the caller named is a shard log (for a staged write, local or S3,
@@ -775,9 +791,10 @@ a missing listing as no artifacts.
   that hits one of these, or re-logs a listed sample with no source, fails as
   today's failed attempts do: with no log written when it fails at seeding,
   otherwise with an errored log, and a `.json` retry's prior is not guaranteed
-  to be kept beside it. A sample with artifacts is flushed as soon as it is
-  logged; one a crash interrupted during that flush is recovered from the
-  buffer as today, without its listing. Retry and recovery carry a
+  to be kept beside it. In a running eval a sample with artifacts is
+  published as soon as it is logged; one a crash caught before that is
+  recovered from the buffer as today, without its listing. Retry and
+  recovery carry a
   record's members as the source held them; a missing or damaged member
   surfaces at `read()`. Carried dead members stay in the file until a writer
   writes their key's record. In a sharded run, `write()` raises
@@ -787,10 +804,11 @@ a missing listing as no artifacts.
   local flushes copy the whole temp file, most remote filesystems upload the
   whole log, and S3 uploads only new bytes except on its first upload or when
   composition is unsupported or fails. Raising `log_buffer` lowers the flush
-  count, except that each sample with artifacts adds one flush of its own (on
-  S3 a composed append). A large `write()` holds the zip writer, so other
-  samples' record writes, flushes and recorder-served reads wait. Dead bytes
-  stay below the compaction threshold; a compaction, a restricted seed's
+  count, except that each sample with artifacts a running eval completes adds
+  one flush where it would otherwise have been batched (a whole-file upload
+  where S3 composition does not apply). A large `write()` holds the zip writer,
+  so other samples' record writes, flushes and recorder-served reads wait. Dead
+  bytes stay below the compaction threshold; a compaction, a restricted seed's
   rebuild and a remote header rewrite copy every live member, and on S3 the
   flush after a compaction or rebuild uploads the whole log. A full remote read
   downloads the artifacts, on S3 into memory first (whole-log `inspect score`
@@ -846,8 +864,8 @@ model provider or Docker test is needed.
 
 ## Implementation plan
 
-1. **Format and reading.** `SampleArtifact`, `EvalSample.artifacts`,
-   `EvalSampleSummary.artifacts`, the member layout and key encoding, a
+1. **Format and reading.** `SampleArtifact`, `EvalSample.artifacts`, the
+   member layout and key encoding, a
    sample's source on read, the read-only
    `sample_artifacts(sample)` handle with bounded decompression and digest
    verification; regenerate the JSON schema and TypeScript types. Files:
@@ -859,7 +877,7 @@ model provider or Docker test is needed.
 2. **Writing in a sample.** `write()` in a running sample appending into the
    recorder's temp zip, leaving no entry on failure, the seal on every attempt
    exit, `ArtifactsUnsupportedError` (shard logs included), the listing on
-   every logged record, the immediate flush of a record with artifacts, the
+   every logged record, the prompt publication of a record with artifacts, the
    finish sweep, and bounded-memory copies in compaction. Files:
    `src/inspect_ai/util/_artifacts.py`, `src/inspect_ai/_eval/task/run.py`,
    `src/inspect_ai/_eval/task/log.py`, `src/inspect_ai/log/_recorders/eval.py`,
