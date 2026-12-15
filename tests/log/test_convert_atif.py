@@ -33,7 +33,6 @@ from inspect_ai.log import (
     write_eval_log,
 )
 from inspect_ai.log._formats import _atif_types as atif
-from inspect_ai.log._formats.atif import atif_dir
 from inspect_ai.log._log import (
     EvalConfig,
     EvalDataset,
@@ -753,12 +752,6 @@ def test_atif_directory_conversion_refuses_logs_sharing_a_directory(
         convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
     assert first in str(raised.value) and second in str(raised.value)
     assert not (tmp_path / "out").exists()
-
-
-def test_atif_refuses_a_log_stem_with_a_drive(tmp_path: pathlib.Path) -> None:
-    """Windows joins a drive-qualified stem (`C:x`) outside the output directory."""
-    with pytest.raises(ValueError, match="drive"):
-        atif_dir("s3://bucket/logs/C:x.eval", str(tmp_path / "out"))
 
 
 def test_atif_directory_conversion_hides_merged_shards(tmp_path: pathlib.Path) -> None:

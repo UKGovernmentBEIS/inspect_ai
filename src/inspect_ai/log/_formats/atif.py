@@ -1,6 +1,5 @@
 """Agent Trajectory Interchange Format (ATIF) conversion target."""
 
-import ntpath
 import posixpath
 
 from inspect_ai._util._async import run_coroutine
@@ -44,15 +43,6 @@ async def write_atif_async(
 
 
 def atif_dir(log: str, output_dir: str) -> str:
-    """The directory under `output_dir` that a log's ATIF files go to, named from its stem.
-
-    Raises:
-        ValueError: The stem has a Windows drive (`C:x`), which a Windows join
-            would place outside `output_dir`.
-    """
+    """The directory under `output_dir` that a log's ATIF files go to, named from its stem."""
     stem = posixpath.splitext(posixpath.basename(log.replace("\\", "/")))[0]
-    if ntpath.splitdrive(stem)[0]:
-        raise ValueError(
-            f"Log {log} has a file name with a drive, {stem!r}: rename it."
-        )
     return output_path(output_dir, stem)
