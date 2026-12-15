@@ -2060,3 +2060,18 @@ def test_convert_chunked_renumbers_references_in_legacy_nested_events(
     for ref in refs:
         assert re.fullmatch(r"attachment://\d+", ref), ref
         assert attachments[ref.removeprefix("attachment://")] == content
+
+
+def test_chunked_sample_keeps_existing_attachment_keys() -> None:
+    """Content already stored under an existing key is not stored again."""
+    log = read_eval_log(
+        str(
+            pathlib.Path(__file__).parent
+            / "test_list_logs"
+            / "2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
+        )
+    )
+    assert log.samples
+    chunked = chunked_sample(log.samples[0], CORPUS_SMALL_CHUNK_SIZE)
+    assert len(chunked.attachments) == 4
+    assert len(chunked.messages) == 4
