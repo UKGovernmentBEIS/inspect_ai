@@ -9,13 +9,13 @@ the broader API.
 from __future__ import annotations
 
 import os
-from contextlib import ExitStack, suppress
+from collections import deque
 
 import anyio.to_thread
 
-from inspect_ai._util.asyncfiles import get_async_filesystem, is_s3_filename
+from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import filesystem, local_path
-from inspect_ai._util.nofollow import Directory
+from inspect_ai._util.nofollow import Directory, iter_files
 
 
 async def async_mkdir(path: str, *, exist_ok: bool = True) -> None:
@@ -36,80 +36,51 @@ def _mkdir_sync(path: str, exist_ok: bool) -> None:
     filesystem(path).mkdir(path, exist_ok=exist_ok)
 
 
-def is_local_path(path: str) -> bool:
-    """Whether ``path`` is on the local filesystem (a plain path or ``file://`` URI).
+def check_checkpoint_location(path: str) -> None:
+    """Refuse a checkpoint location that native file operations would misread.
 
-    Local checkpoint paths are used with native file operations, which do
-    not resolve a ``local://`` URI or expand a leading ``~``.
+    They do not resolve a ``local://`` URI or expand a leading ``~``.
 
     Raises:
         ValueError: ``path`` is a ``local://`` URI or starts with ``~``.
     """
-    if is_s3_filename(path) or not filesystem(path).is_local():
-        return False
     if path.startswith(("local://", "~")):
         raise ValueError(
             f"Checkpoint location {path} is not supported: use a plain path "
             "without a leading '~', or a file:// URI."
         )
+
+
+def is_local_path(path: str) -> bool:
+    """Whether ``path`` is on the local filesystem (a plain path or ``file://`` URI).
+
+    Raises:
+        ValueError: ``path`` is not a supported checkpoint location (see
+            :func:`check_checkpoint_location`).
+    """
+    if is_s3_filename(path) or not filesystem(path).is_local():
+        return False
+    check_checkpoint_location(path)
     return True
 
 
-def open_sample_dir(sample_dir: str) -> Directory:
-    """Open a local sample checkpoints dir, refusing a link at it or its eval dir.
+def check_sample_tree(sample_dir: str) -> None:
+    """Refuse a link in a local sample checkpoints dir before a step uses it.
 
-    ``sample_dir`` is a plain path or ``file://`` URI whose parent is the
-    eval checkpoints dir (or a staging dir's). Each of the two is checked
-    without following a link: a link, or anything but a directory, raises
-    :class:`~inspect_ai._util.nofollow.UnsafePathError`. Links above the
-    eval checkpoints dir (in the log dir path) are followed. The caller
-    closes the result.
+    The sample dir, its parent (the eval checkpoints or staging dir) and
+    every entry below the sample dir are checked without following links:
+    a link (a Windows junction included), or an entry that is not a
+    regular file or directory, raises
+    :class:`~inspect_ai._util.nofollow.UnsafePathError`. A missing dir
+    has nothing to check. Links above the parent are followed.
+
+    The step then uses the tree by path, as restic and the snapshot
+    strategies do; a link put in place while it runs is not detected.
     """
-    parent, name = os.path.split(local_path(sample_dir))
-    with Directory(parent or ".") as eval_dir:
-        return eval_dir.subdir(name)
-
-
-async def read_bytes(sample_dir: str, rel: str) -> bytes:
-    """Read the file ``rel`` (``/``-separated) in a sample checkpoints dir.
-
-    A local file is opened from the eval checkpoints dir down without
-    following links (see :func:`open_sample_dir`): a link at any of those
-    directories or at the file, or anything but a regular file, raises
-    :class:`~inspect_ai._util.nofollow.UnsafePathError`. A missing file
-    raises ``FileNotFoundError`` on every backend.
-    """
-    if not is_local_path(sample_dir):
-        return await get_async_filesystem().read_file(f"{sample_dir}/{rel}")
-    return await anyio.to_thread.run_sync(_read_local, sample_dir, rel)
-
-
-async def write_bytes(sample_dir: str, rel: str, data: bytes) -> None:
-    """Write the file ``rel`` (``/``-separated) in a sample checkpoints dir.
-
-    A local file is written to a temporary file in its directory and
-    renamed into place, so a link at the name is replaced. Directories are
-    reached as in :func:`read_bytes`, and a missing one below the sample
-    dir is created; a link at any of them raises
-    :class:`~inspect_ai._util.nofollow.UnsafePathError`.
-    """
-    if not is_local_path(sample_dir):
-        await get_async_filesystem().write_file(f"{sample_dir}/{rel}", data)
-        return
-    await anyio.to_thread.run_sync(_write_local, sample_dir, rel, data)
-
-
-def _read_local(sample_dir: str, rel: str) -> bytes:
-    with open_sample_dir(sample_dir) as directory, directory.open_file(rel) as f:
-        return f.read()
-
-
-def _write_local(sample_dir: str, rel: str, data: bytes) -> None:
-    *dirs, name = rel.split("/")
-    with ExitStack() as stack:
-        directory = stack.enter_context(open_sample_dir(sample_dir))
-        for part in dirs:
-            with suppress(FileExistsError):
-                directory.mkdir(part)
-            directory = stack.enter_context(directory.subdir(part))
-        directory.write_file(name, data)
+    path = local_path(sample_dir)
+    for directory in (os.path.dirname(path) or ".", path):
+        try:
+            Directory(directory).close()
+        except FileNotFoundError:
+            return
+    deque(iter_files(path), maxlen=0)

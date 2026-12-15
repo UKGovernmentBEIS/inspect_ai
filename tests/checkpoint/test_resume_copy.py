@@ -238,29 +238,6 @@ async def test_copy_resume_payloads_refuses_non_regular_file(tmp_path: Path) -> 
         )
 
 
-@pytest.mark.parametrize(
-    "rel",
-    ["ckpt-00002.json", "restic/restic-config.json", "restic/snapshot-strategies.json"],
-)
-async def test_copy_resume_payloads_refuses_directory_at_metadata_name(
-    tmp_path: Path, rel: str
-) -> None:
-    """An empty directory at a checkpoint or metadata file name is refused, not dropped."""
-    source_eval = tmp_path / "old.checkpoints"
-    _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
-    target = source_eval / "s1__1" / rel
-    if target.exists():
-        target.unlink()
-    target.mkdir()
-    destination_eval = tmp_path / "new.checkpoints"
-
-    with pytest.raises(UnsafePathError, match="not a regular file"):
-        await copy_resume_payloads(
-            source_eval_dir=str(source_eval),
-            destination_eval_dir=str(destination_eval),
-        )
-
-
 @pytest.mark.parametrize("level", ["eval", "sample"])
 @pytest.mark.parametrize("existing", ["link", "file", "other_owner"])
 async def test_copy_resume_payloads_refuses_unsafe_destination(
@@ -314,13 +291,11 @@ async def test_copy_resume_payloads_adopts_existing_empty_dirs(tmp_path: Path) -
     assert list((dest_eval / "s2__1").iterdir()) == []
 
 
-@pytest.mark.parametrize(
-    "existing", ["linked_dir", "real_dir", "regular_leaf", "linked_leaf"]
-)
-async def test_copy_payload_files_refuses_existing_entry_in_destination(
+@pytest.mark.parametrize("existing", ["linked_dir", "linked_leaf"])
+async def test_copy_payload_files_refuses_link_in_destination(
     tmp_path: Path, existing: str
 ) -> None:
-    """Directories and files under the destination are created exclusively."""
+    """A link anywhere in a local destination is refused before anything is copied."""
     source = tmp_path / "old.checkpoints" / "s1__1"
     _build_payload(source, checkpoint_ids=[1])
     outside = tmp_path / "outside"
@@ -330,11 +305,6 @@ async def test_copy_payload_files_refuses_existing_entry_in_destination(
     dest.mkdir()
     if existing == "linked_dir":
         _symlink(dest / "restic", outside)
-    elif existing == "real_dir":
-        (dest / "restic").mkdir()
-        (dest / "restic" / "kept").write_text("kept")
-    elif existing == "regular_leaf":
-        (dest / "ckpt-00001.json").write_text("kept")
     else:
         _symlink(dest / "ckpt-00001.json", outside / "kept")
     before = {
@@ -344,7 +314,7 @@ async def test_copy_payload_files_refuses_existing_entry_in_destination(
         if p.is_symlink() or p.is_file()
     }
 
-    with pytest.raises(UnsafePathError, match="already exists"):
+    with pytest.raises(UnsafePathError, match="it is a link"):
         await resume_copy.copy_payload_files(str(source), str(dest))
     after = {
         p.relative_to(tmp_path).as_posix(): p.is_symlink() or p.read_bytes()
@@ -352,8 +322,7 @@ async def test_copy_payload_files_refuses_existing_entry_in_destination(
         for p in p.rglob("*")
         if p.is_symlink() or p.is_file()
     }
-    # the existing entry is kept; files copied before the refusal may remain
-    assert {k: v for k, v in after.items() if k in before} == before
+    assert after == before
     assert sorted(p.name for p in outside.iterdir()) == ["kept"]
 
 

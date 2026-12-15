@@ -1,10 +1,9 @@
 import logging
-import os
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from importlib import metadata as importlib_metadata
 from importlib.metadata import Distribution
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 from shortuuid import uuid
@@ -19,7 +18,6 @@ from inspect_ai._util.dateutil import (
     iso_now,
 )
 from inspect_ai._util.error import is_cancellation_message
-from inspect_ai._util.file import local_path
 from inspect_ai._util.git import git_context, redact_url_credentials
 from inspect_ai._util.package import (
     get_distribution_direct_url,
@@ -85,7 +83,6 @@ from inspect_ai.scorer._scorer import ScorerSpec
 from inspect_ai.solver._constants import SOLVER_ALL_PARAMS_ATTR
 from inspect_ai.solver._plan import Plan
 from inspect_ai.solver._solver import Solver, SolverSpec
-from inspect_ai.util._checkpoint._async_fs import is_local_path
 from inspect_ai.util._sandbox.environment import SandboxEnvironmentSpec
 from inspect_ai.viewer import ViewerConfig
 
@@ -204,13 +201,6 @@ def _seeded_key(id: str | int, epoch: int) -> SampleRecordKey:
     the same way or a control request's string id bypasses the guard.
     """
     return SampleRecordKey(str(id), epoch)
-
-
-def _local_dir_exists(path: str | None) -> bool:
-    """Whether a local ``path`` has an entry (a dangling link included)."""
-    return (
-        path is not None and is_local_path(path) and os.path.lexists(local_path(path))
-    )
 
 
 def is_reusable_sample(sample: EvalSample) -> bool:
@@ -435,24 +425,15 @@ class TaskLogger:
         self._stale_flush_interval = _STALE_FLUSH_INTERVAL
         self._discarded = False
 
-    async def init(
-        self, checkpoints_dir: Callable[[str], str | None] | None = None
-    ) -> None:
+    async def init(self) -> None:
         """Start this attempt's log: the recorder entry and the buffer database.
 
         Called by ``task_run`` when the attempt starts. The location is set
         only once ``recorder.log_init()`` returns, so a failure before then
         leaves the logger holding nothing.
-
-        Args:
-            checkpoints_dir: Maps a log location to its eval checkpoints dir
-                (``None`` when checkpointing is off). A log name whose local
-                checkpoints dir already exists is skipped, as is one whose
-                log exists, because checkpoints are only written to a
-                directory the attempt creates.
         """
         self._bump_created_past_prior()
-        self._bump_created_past_existing_logs(checkpoints_dir)
+        self._bump_created_past_existing_logs()
         self._location = await self.recorder.log_init(self.eval)
 
         # process-scoped ctl retunes applied earlier in this run (before a
@@ -535,16 +516,13 @@ class TaskLogger:
                 update=dict(created=bumped.isoformat(timespec="seconds"))
             )
 
-    def _bump_created_past_existing_logs(
-        self, checkpoints_dir: Callable[[str], str | None] | None
-    ) -> None:
+    def _bump_created_past_existing_logs(self) -> None:
         """Bump `eval.created` past any existing log at the would-be path.
 
         File recorders compute the log filename from `eval.created` (down
         to a second), `task`, `task_id`, and `model`. Two logs that share
         all of those collide on the filesystem; we walk `created` forward
-        until the computed path doesn't already exist, and neither does
-        its local checkpoints dir (from `checkpoints_dir`).
+        until the computed path doesn't already exist.
         """
         log_file_path = getattr(self.recorder, "_log_file_path", None)
         if log_file_path is None:
@@ -556,9 +534,7 @@ class TaskLogger:
         max_attempts = 60
         for _ in range(max_attempts):
             path = log_file_path(self.eval)
-            if not filesystem(path).exists(path) and not _local_dir_exists(
-                checkpoints_dir(path) if checkpoints_dir is not None else None
-            ):
+            if not filesystem(path).exists(path):
                 return
             dt = datetime.fromisoformat(self.eval.created) + timedelta(seconds=1)
             bumped = dt.astimezone(timezone.utc).isoformat(timespec="seconds")

@@ -21,7 +21,7 @@ from collections.abc import Mapping
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .._async_fs import read_bytes, write_bytes
+from inspect_ai._util.asyncfiles import get_async_filesystem
 
 STRATEGY_PIN_SUBPATH = "restic/snapshot-strategies.json"
 
@@ -35,22 +35,23 @@ class SnapshotStrategiesPin(BaseModel):
     """Sandbox name → strategy name, fixed at fresh-sample hydration."""
 
 
-async def read_strategy_pin(sample_root: str) -> dict[str, str] | None:
-    """Read the pin, or ``None`` when the file is absent (pre-pin dir).
+def strategy_pin_path(sample_root: str) -> str:
+    return f"{sample_root}/{STRATEGY_PIN_SUBPATH}"
 
-    A local pin is read without following links (see ``read_bytes``).
-    """
-    try:
-        raw = await read_bytes(sample_root, STRATEGY_PIN_SUBPATH)
-    except FileNotFoundError:
+
+async def read_strategy_pin(sample_root: str) -> dict[str, str] | None:
+    """Read the pin, or ``None`` when the file is absent (pre-pin dir)."""
+    async_fs = get_async_filesystem()
+    path = strategy_pin_path(sample_root)
+    if not await async_fs.exists(path):
         return None
+    raw = await async_fs.read_file(path)
     return SnapshotStrategiesPin.model_validate_json(raw).strategies
 
 
 async def write_strategy_pin(sample_root: str, strategies: dict[str, str]) -> None:
-    await write_bytes(
-        sample_root,
-        STRATEGY_PIN_SUBPATH,
+    await get_async_filesystem().write_file(
+        strategy_pin_path(sample_root),
         SnapshotStrategiesPin(strategies=strategies).model_dump_json(indent=2).encode(),
     )
 

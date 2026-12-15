@@ -544,54 +544,6 @@ async def test_delete_eval_checkpoints_dir_on_s3(mock_s3: None) -> None:
     ]
 
 
-async def test_copy_payload_files_s3_to_local_keeps_empty_and_multipart_files(
-    tmp_path: Path, mock_s3: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A download keeps zero-byte objects and uses the managed parallel transfer."""
-    from boto3.s3.transfer import TransferConfig
-
-    from inspect_ai._util import asyncfiles
-
-    monkeypatch.setattr(
-        asyncfiles,
-        "_s3_transfer_config",
-        lambda: TransferConfig(
-            multipart_threshold=4, multipart_chunksize=4, max_concurrency=2
-        ),
-    )
-    downloads: list[str] = []
-    get_file = AsyncFilesystem.get_file
-
-    async def spy(self: AsyncFilesystem, remote: str, local: str) -> None:
-        downloads.append(remote)
-        await get_file(self, remote, local)
-
-    monkeypatch.setattr(AsyncFilesystem, "get_file", spy)
-    src = f"{S3_BUCKET}/old-{uuid4().hex}.checkpoints/s__0"
-    new = tmp_path / "staging"
-    new.mkdir()
-
-    async with AsyncFilesystem() as fs:
-        await _put(fs, f"{src}/restic/host/locks/empty", b"")
-        await _put(fs, f"{src}/restic/host/data/ab/pack", b"0123456789abc")
-        await _put(fs, f"{src}/ckpt-00001.json", _checkpoint_bytes(1))
-        await copy_payload_files(src, str(new))
-
-    assert (new / "restic" / "host" / "locks" / "empty").read_bytes() == b""
-    assert (new / "restic" / "host" / "data" / "ab" / "pack").read_bytes() == (
-        b"0123456789abc"
-    )
-    assert (new / "ckpt-00001.json").read_bytes() == _checkpoint_bytes(1)
-    assert sorted(downloads) == sorted(
-        f"{src}/{rel}"
-        for rel in (
-            "restic/host/locks/empty",
-            "restic/host/data/ab/pack",
-            "ckpt-00001.json",
-        )
-    )
-
-
 async def test_copy_resume_payloads_local_to_s3(tmp_path: Path, mock_s3: None) -> None:
     """A local source eval dir is copied to an S3 destination, links refused."""
     source_eval = tmp_path / "old.checkpoints"
@@ -624,118 +576,30 @@ async def test_copy_resume_payloads_local_to_s3(tmp_path: Path, mock_s3: None) -
         with pytest.raises(UnsafePathError, match="link"):
             await copy_resume_payloads(
                 source_eval_dir=str(source_eval),
-                destination_eval_dir=f"{S3_BUCKET}/again.checkpoints",
+                destination_eval_dir=f"{S3_BUCKET}/again-{uuid4().hex}.checkpoints",
             )
 
 
-async def test_copy_payload_files_s3_refuses_key_under_metadata_name(
+async def test_copy_payload_files_s3_to_local_refuses_link_in_destination(
     tmp_path: Path, mock_s3: None
 ) -> None:
-    """A key below a checkpoint file name is refused, as a directory there is locally."""
-    src = f"{S3_BUCKET}/old-{uuid4().hex}.checkpoints/s__0"
-    dest = tmp_path / "staging"
-
-    async with AsyncFilesystem() as fs:
-        await _put(fs, f"{src}/ckpt-00001.json", _checkpoint_bytes(1))
-        await _put(fs, f"{src}/ckpt-00002.json/x", b"x")
-        with pytest.raises(UnsafePathError, match="not a regular file"):
-            await copy_payload_files(src, str(dest))
-
-    assert not dest.exists()
-
-
-@pytest.mark.parametrize("existing", ["regular", "link"])
-async def test_copy_payload_files_s3_to_local_refuses_occupied_leaf(
-    tmp_path: Path, mock_s3: None, existing: str
-) -> None:
-    """A download never replaces an entry already at a destination file name."""
+    """A download into a local dir holding a link is refused before it starts."""
     src = f"{S3_BUCKET}/old-{uuid4().hex}.checkpoints/s__0"
     outside = tmp_path / "outside"
     outside.write_bytes(b"outside")
     dest = tmp_path / "staging"
     dest.mkdir()
     leaf = dest / "ckpt-00001.json"
-    if existing == "regular":
-        leaf.write_bytes(b"kept")
-    else:
-        try:
-            leaf.symlink_to(outside)
-        except OSError as ex:
-            pytest.skip(f"cannot create symbolic links here: {ex}")
+    try:
+        leaf.symlink_to(outside)
+    except OSError as ex:
+        pytest.skip(f"cannot create symbolic links here: {ex}")
 
     async with AsyncFilesystem() as fs:
         await _put(fs, f"{src}/ckpt-00001.json", _checkpoint_bytes(1))
-        with pytest.raises(UnsafePathError, match="already exists"):
+        with pytest.raises(UnsafePathError, match="it is a link"):
             await copy_payload_files(src, str(dest))
 
-    assert leaf.is_symlink() is (existing == "link")
-    if existing == "regular":
-        assert leaf.read_bytes() == b"kept"
+    assert leaf.is_symlink()
     assert outside.read_bytes() == b"outside"
     assert [p.name for p in dest.iterdir()] == ["ckpt-00001.json"]
-
-
-async def test_s3_sample_dir_keeps_colon_with_windows_names(
-    tmp_path: Path, mock_s3: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """On Windows an S3 sample dir keeps a ':' in its name; a local one hashes it."""
-    from inspect_ai._util import nofollow
-
-    monkeypatch.setattr(nofollow, "_WINDOWS_NAMES", True)
-    old_eval = f"{S3_BUCKET}/colon-{uuid4().hex}.checkpoints"
-    new_eval = f"{S3_BUCKET}/colon-{uuid4().hex}.checkpoints"
-    sample_id = "HumanEval:0"
-
-    async with AsyncFilesystem() as fs:
-        sample_dir = await ensure_sample_checkpoints_dir(old_eval, sample_id, 0)
-        assert sample_dir == f"{old_eval}/{sample_id}__0"
-        await write_checkpoint_file(
-            sample_checkpoints_dir=sample_dir, checkpoint=_checkpoint(1)
-        )
-        await _put(fs, f"{sample_dir}/restic/host/config", b"cfg")
-
-        await copy_resume_payloads(
-            source_eval_dir=old_eval, destination_eval_dir=new_eval
-        )
-
-        assert (
-            await fs.read_file(f"{new_eval}/{sample_id}__0/restic/host/config")
-            == b"cfg"
-        )
-        resume = await resolve_resume_checkpoint(new_eval, sample_id, 0)
-        assert resume is not None and resume.attempt == "resume"
-    local = sample_checkpoints_dir(str(tmp_path / "a.checkpoints"), sample_id, 0)
-    assert ":" not in Path(local).name
-
-
-@pytest.mark.parametrize("direction", ["local_to_s3", "s3_to_local"])
-async def test_mixed_copy_refuses_name_that_differs_on_windows(
-    tmp_path: Path,
-    mock_s3: None,
-    monkeypatch: pytest.MonkeyPatch,
-    direction: str,
-) -> None:
-    """On Windows a local/S3 copy refuses a sample dir whose name differs by side."""
-    from inspect_ai._util import nofollow
-
-    monkeypatch.setattr(nofollow, "_WINDOWS_NAMES", True)
-    s3_eval = f"{S3_BUCKET}/mixed-{uuid4().hex}.checkpoints"
-    local_eval = str(tmp_path / "local.checkpoints")
-    source, destination = (
-        (local_eval, s3_eval) if direction == "local_to_s3" else (s3_eval, local_eval)
-    )
-
-    async with AsyncFilesystem() as fs:
-        sample_dir = await ensure_sample_checkpoints_dir(source, "HumanEval:0", 0)
-        await write_checkpoint_file(
-            sample_checkpoints_dir=sample_dir, checkpoint=_checkpoint(1)
-        )
-        with pytest.raises(ValueError, match="on Windows"):
-            await copy_resume_payloads(
-                source_eval_dir=source, destination_eval_dir=destination
-            )
-        assert await resolve_resume_checkpoint(destination, "HumanEval:0", 0) is None
-        if direction == "local_to_s3":
-            assert [uri async for uri in fs.iter_files(s3_eval, recursive=True)] == []
-        else:
-            assert list(Path(local_eval).iterdir()) == []

@@ -8,7 +8,7 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import cast
 
 import pytest
 
@@ -19,6 +19,7 @@ from inspect_ai._util.nofollow import (
     ensure_dir,
     is_link,
     is_temp_name,
+    iter_files,
 )
 
 posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX modes and owners")
@@ -122,58 +123,11 @@ def test_open_file_refuses_link_at_intermediate_directory(
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
-def test_open_file_refuses_non_regular_file(
-    handles: str, work: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A special entry (a FIFO stands in for a device) is refused before it is opened."""
+def test_open_file_refuses_non_regular_file(handles: str, work: Path) -> None:
     os.mkfifo(work / "fifo")
-    opened: list[str] = []
-    real_open = os.open
-
-    def recording_open(path: Any, *args: Any, **kwargs: Any) -> int:
-        opened.append(os.fspath(path))
-        return real_open(path, *args, **kwargs)
-
     with Directory(work) as directory:
-        monkeypatch.setattr(os, "open", recording_open)
         with pytest.raises(UnsafePathError, match="not a regular file"):
             directory.open_file("fifo")
-    assert not [p for p in opened if os.path.basename(p) == "fifo"]
-
-
-def test_subdir_opens_nested_directory(handles: str, work: Path) -> None:
-    (work / "a" / "b").mkdir(parents=True)
-    (work / "a" / "b" / "c").write_bytes(b"content")
-    with Directory(work) as directory, directory.subdir("a/b") as sub:
-        assert sub.path == work / "a" / "b"
-        with sub.open_file("c") as f:
-            assert f.read() == b"content"
-
-
-@pytest.mark.parametrize("rel", ["sub", "sub/inner", "real/sub"])
-def test_subdir_refuses_link_at_any_component(
-    handles: str, work: Path, outside: Path, rel: str
-) -> None:
-    (outside / "inner").mkdir()
-    (work / "real").mkdir()
-    symlink(work / "sub", outside)
-    symlink(work / "real" / "sub", outside)
-    with Directory(work) as directory, pytest.raises(UnsafePathError, match="link"):
-        directory.subdir(rel).close()
-
-
-def test_mkdir_creates_directory_and_refuses_existing_link(
-    handles: str, work: Path, outside: Path
-) -> None:
-    symlink(work / "link", outside)
-    with Directory(work) as directory:
-        directory.mkdir("new")
-        with pytest.raises(FileExistsError):
-            directory.mkdir("new")
-        with pytest.raises(FileExistsError):
-            directory.mkdir("link")
-    assert (work / "new").is_dir()
-    assert sorted(p.name for p in outside.iterdir()) == ["target"]
 
 
 @pytest.mark.parametrize("rel", ["", "..", "a/../b", "/abs"])
@@ -206,16 +160,6 @@ def test_write_file_replaces_link_at_name(
     assert (work / "name").read_bytes() == b"new"
     assert (outside / "target").read_bytes() == b"outside"
     assert os.listdir(work) == ["name"]
-
-
-@posix_only
-def test_write_file_keeps_mode_of_replaced_file(work: Path) -> None:
-    (work / "name").write_bytes(b"old")
-    (work / "name").chmod(0o600)
-    with Directory(work) as directory:
-        directory.write_file("name", b"new")
-    assert (work / "name").read_bytes() == b"new"
-    assert stat.S_IMODE((work / "name").stat().st_mode) == 0o600
 
 
 def test_write_file_temp_names_are_unpredictable(
@@ -343,9 +287,9 @@ def test_drive_qualified_names_refused_on_windows(
     with Directory(work) as directory:
         for name in ("C:x", "a\\b"):
             with pytest.raises(ValueError, match="Invalid file name"):
-                directory.mkdir(name)
-            with pytest.raises(ValueError, match="Invalid file name"):
                 directory.create_file(name)
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.write_file(name, b"")
             with pytest.raises(ValueError, match="Invalid file name"):
                 directory.open_file(f"sub/{name}")
     assert os.listdir(work) == []
@@ -374,25 +318,31 @@ def test_ensure_dir_owned_refuses_other_owner(
     ensure_dir(path)
 
 
-@posix_only
-def test_open_file_refuses_socket(work: Path) -> None:
-    import socket
+def test_iter_files_lists_regular_files_and_skips(work: Path, outside: Path) -> None:
+    (work / "a" / "b").mkdir(parents=True)
+    (work / "a" / "b" / "f").write_bytes(b"")
+    (work / "top").write_bytes(b"")
+    (work / "skipped").mkdir()
+    symlink(work / "skipped" / "link", outside)
+    assert sorted(iter_files(work, skip=lambda rel: rel == "skipped")) == [
+        "a/b/f",
+        "top",
+    ]
 
-    try:
-        sock = socket.socket(socket.AF_UNIX)
-    except OSError as ex:
-        pytest.skip(f"cannot create a socket here: {ex}")
-    try:
-        sock.bind(str(work / "sock"))
-    except OSError as ex:
-        sock.close()
-        pytest.skip(f"cannot bind a socket here: {ex}")
-    try:
-        with Directory(work) as directory:
-            with pytest.raises(UnsafePathError, match="not a regular file"):
-                directory.open_file("sock")
-    finally:
-        sock.close()
+
+@pytest.mark.parametrize("rel", ["link", "a/b/link"])
+def test_iter_files_refuses_link(work: Path, outside: Path, rel: str) -> None:
+    (work / "a" / "b").mkdir(parents=True)
+    symlink(work / rel, outside)
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        list(iter_files(work))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_iter_files_refuses_special_file(work: Path) -> None:
+    os.mkfifo(work / "fifo")
+    with pytest.raises(UnsafePathError, match="not a regular file or directory"):
+        list(iter_files(work))
 
 
 def test_is_link_detects_reparse_points() -> None:
@@ -430,4 +380,6 @@ def test_junction_is_refused(junction: Path, outside: Path, tmp_path: Path) -> N
     with Directory(tmp_path) as directory:
         with pytest.raises(UnsafePathError, match="link"):
             directory.open_file(f"{junction.name}/target")
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        list(iter_files(tmp_path))
     assert (outside / "target").read_bytes() == b"outside"

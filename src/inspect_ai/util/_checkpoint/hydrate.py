@@ -45,7 +45,6 @@ using the returned :class:`HydrationResult`.
 
 from __future__ import annotations
 
-from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from logging import getLogger
@@ -57,8 +56,7 @@ from shortuuid import uuid as shortuuid
 
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import get_async_filesystem
-from inspect_ai._util.file import local_path
-from inspect_ai._util.nofollow import UnsafePathError, is_link
+from inspect_ai._util.file import file, local_path
 from inspect_ai._util.trace import trace_action, trace_message
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.event._event import Event
@@ -74,13 +72,14 @@ from inspect_ai.util._sandbox.context import (
 )
 from inspect_ai.util._span import current_span_id
 
-from ._async_fs import is_local_path, open_sample_dir
+from ._async_fs import check_sample_tree
 from ._host_egress import seed_manifest
 from ._layout import host_context
 from ._layout._paths import sample_dir_segment
 from ._layout.eval_checkpoints_dir import eval_checkpoints_dir
 from ._layout.sample_checkpoints_dir import (
     checkpoint_file_id,
+    checkpoint_file_name,
     ensure_restic_config,
     ensure_sample_checkpoints_dir,
     scan_committed_checkpoints,
@@ -102,7 +101,7 @@ from ._restore_scope import (
     home_owner_uid,
     remove_existing_symlinks,
 )
-from ._resume_copy import check_local_payload, copy_payload_files
+from ._resume_copy import copy_payload_files
 from ._snapshot import (
     SandboxSnapshotSession,
     SnapshotContext,
@@ -222,7 +221,7 @@ thread, so two samples cannot race here.
 """
 
 
-def _warn_if_sample_dir_renamed(sample_id: int | str, *, local: bool = True) -> None:
+def _warn_if_sample_dir_renamed(sample_id: int | str) -> None:
     """Warn once per process when a sample id is not its checkpoint dir name.
 
     ``sample_dir_segment`` rewrites an id that is not used verbatim as a
@@ -237,7 +236,7 @@ def _warn_if_sample_dir_renamed(sample_id: int | str, *, local: bool = True) -> 
     log so the mapping stays recoverable.
     """
     global _sample_dir_rename_warned
-    segment = sample_dir_segment(sample_id, local=local)
+    segment = sample_dir_segment(sample_id)
     if segment == str(sample_id):
         return
     trace_message(
@@ -288,9 +287,7 @@ async def hydrate(
         log_location, config.checkpoints_location
     )
     if not resume_checkpoint:
-        _warn_if_sample_dir_renamed(
-            sample_id, local=is_local_path(new_eval_checkpoints_dir)
-        )
+        _warn_if_sample_dir_renamed(sample_id)
     new_sample_checkpoints_dir = await ensure_sample_checkpoints_dir(
         new_eval_checkpoints_dir, sample_id, epoch
     )
@@ -320,10 +317,9 @@ async def hydrate(
         downloaded = await copy_payload_files(
             new_sample_checkpoints_dir, sample_staging
         )
-    # a fresh sample can reuse a tree an earlier attempt left without a
-    # committed checkpoint (`retry_on_error`), so it is checked too
-    await anyio.to_thread.run_sync(_check_host_repo_dir, sample_root)
-    await anyio.to_thread.run_sync(check_local_payload, sample_root)
+    # restic and the snapshot strategies use the tree by path; a fresh
+    # sample can reuse one an earlier attempt left (`retry_on_error`)
+    await anyio.to_thread.run_sync(check_sample_tree, sample_root)
     # after the payload copy so a resume reads the source's inherited
     # password rather than minting a fresh one
     if resume_checkpoint:
@@ -345,11 +341,13 @@ async def hydrate(
     # committed snapshot.
     committed_checkpoints: list[Checkpoint] = []
     latest_checkpoint: Checkpoint | None = None
+    latest_committed_id: int | None = None
     if resume_checkpoint:
         committed_checkpoints = await scan_committed_checkpoints(sample_root)
         # Resume detection parsed a committed checkpoint in this directory.
         assert committed_checkpoints
         latest_checkpoint = committed_checkpoints[-1]
+        latest_committed_id = latest_checkpoint.checkpoint_id
 
     # Phase 2: host + sandboxes in parallel. Host work runs alongside
     # the per-sandbox fan-out; each sandbox's work is independent of
@@ -430,7 +428,7 @@ async def hydrate(
             restic_password=restic_config.restic_password,
             sample_root=sample_root,
             context_dir=sample_context_dir,
-            latest_checkpoint=latest_checkpoint,
+            latest_committed_id=latest_committed_id,
             action=action,
         )
 
@@ -484,7 +482,7 @@ async def _hydrate_host(
     restic_password: str,
     sample_root: str,
     context_dir: str,
-    latest_checkpoint: Checkpoint | None,
+    latest_committed_id: int | None,
     action: str,
 ) -> _HostHydrationResult:
     if resume is None:
@@ -494,9 +492,6 @@ async def _hydrate_host(
 
     # Resume: the repo is already in the sample root (the startup copy
     # put it there; for remote destinations the staging pull above).
-    latest_committed_id = (
-        latest_checkpoint.checkpoint_id if latest_checkpoint is not None else None
-    )
     if latest_committed_id is not None:
         await drop_orphan_snapshots(
             host_restic, host_repo, restic_password, latest_committed_id
@@ -517,7 +512,8 @@ async def _hydrate_host(
         partial(
             _load_host_state,
             context_dir,
-            latest_checkpoint,
+            sample_root,
+            latest_committed_id,
             parent_span_id,
         )
     )
@@ -625,29 +621,17 @@ async def _inherit_restic_config(sample_root: str, resume_source: str) -> Restic
         ) from ex
 
 
-def _check_host_repo_dir(sample_root: str) -> None:
-    """Refuse a link at the host restic repo or the directories above it.
-
-    Checked before the repo is initialized or restored. A same-log resume
-    (sample retry, requeue), or a fresh sample retried before its first
-    checkpoint, reuses the repo in place, so it was not checked by the
-    startup copy. A missing repo is allowed: a fresh sample initializes it,
-    and on resume restic reports it.
-    """
-    with suppress(FileNotFoundError), open_sample_dir(sample_root) as directory:
-        directory.subdir("restic/host").close()
-
-
 def _load_host_state(
     context_dir: str,
-    latest_checkpoint: Checkpoint | None,
+    sample_root: str,
+    latest_committed_id: int | None,
     parent_span_id: str | None,
 ) -> _HostHydrationResult:
     """Read restored host context and prepare resume state.
 
     This runs in a worker thread, so it only reads files and builds Python
     objects. It materializes pooled event refs, synthesizes the trailing
-    ``CheckpointEvent`` from the latest committed checkpoint, wraps prior-run spans,
+    ``CheckpointEvent`` from the latest checkpoint file, wraps prior-run spans,
     and returns the host state that the loop thread will push into Transcript,
     Store, and the checkpointer transcript store.
     """
@@ -657,13 +641,15 @@ def _load_host_state(
     # (working.md §8a) the event for the latest committed checkpoint
     # is never in its own `events.json` — it's emitted after that
     # fire's host context was written. Rebuild from the checkpoint
-    # the committed scan already parsed, so the rehydrated transcript
-    # matches a live one. `latest_checkpoint` is `None` only in
-    # degenerate resume cases that the validation below will surface;
-    # skip synthesis there.
+    # file (already known to parse via `scan_latest_committed_id`) so
+    # the rehydrated transcript matches a live one.
+    # `latest_committed_id` is `None` only in degenerate resume cases
+    # that the validation below will surface; skip synthesis there.
     rehydrated_events = list(ctx.condensed_events)
-    if latest_checkpoint is not None:
-        synthesized = _synthesize_trailing_checkpoint_event(latest_checkpoint)
+    if latest_committed_id is not None:
+        synthesized = _synthesize_trailing_checkpoint_event(
+            sample_root, latest_committed_id
+        )
         # Stamp the synthesized event with the restored session's active
         # span (the innermost still-open span), matching the span the
         # prior checkpoint events carry. Constructing the event live
@@ -866,15 +852,21 @@ def _reparent_into_wrap(event: Event, tail_span_ids: set[str], wrap_id: str) -> 
     return event.model_copy(update={"span_id": wrap_id})
 
 
-def _synthesize_trailing_checkpoint_event(checkpoint: Checkpoint) -> CheckpointEvent:
-    """Reconstruct the `CheckpointEvent` for the most recently committed checkpoint.
+def _synthesize_trailing_checkpoint_event(
+    sample_root: str, latest_committed_id: int
+) -> CheckpointEvent:
+    """Reconstruct the `CheckpointEvent` for the most recently committed checkpoint file.
 
     The live emit happens after `write_host_context` and therefore
     never lands in its own fire's `events.json`. On resume we rebuild
-    the event from the checkpoint the committed scan parsed, so the
-    rehydrated transcript is indistinguishable from a live one — same
-    content, same timestamp.
+    the event from `ckpt-{N:05d}.json` (already validated parseable
+    by `scan_latest_committed_id`) so the rehydrated transcript is
+    indistinguishable from a live one — same content, same
+    timestamp.
     """
+    checkpoint_path = f"{sample_root}/{checkpoint_file_name(latest_committed_id)}"
+    with file(checkpoint_path, "r") as f:
+        checkpoint = Checkpoint.model_validate_json(f.read())
     return CheckpointEvent.from_details(checkpoint).model_copy(
         update={"timestamp": checkpoint.created_at}
     )
@@ -935,16 +927,7 @@ def _validate_resume_state(
             continue
 
         try:
-            with (
-                open_sample_dir(sample_root) as directory,
-                directory.open_file(checkpoint_file.name) as f,
-            ):
-                checkpoint = Checkpoint.model_validate_json(f.read())
-        except UnsafePathError:
-            # a link is refused; another non-file entry is skipped as unreadable
-            if is_link(checkpoint_file.lstat()):
-                raise
-            continue
+            checkpoint = Checkpoint.model_validate_json(checkpoint_file.read_bytes())
         except (ValueError, OSError):
             continue
         if checkpoint.checkpoint_id != filename_id:

@@ -66,11 +66,16 @@ async def ensure_sample_staging_dir(
     Always host-local (under ``inspect_cache_dir``). The sample dir is
     private: created ``0700``, and an existing one that is a link, owned
     by another user or open to group or others is refused with
-    ``UnsafePathError``. Its ancestors are the user's own cache dir and
-    are not checked.
+    ``UnsafePathError``, as is a link at the eval staging dir above it.
+    Further ancestors are the user's own cache dir and are not checked.
     """
     sample_dir = sample_staging_dir(log_location, sample_id, epoch)
-    await anyio.to_thread.run_sync(partial(ensure_dir, sample_dir, private=True))
+
+    def ensure() -> None:
+        ensure_dir(_eval_staging_dir(log_location))
+        ensure_dir(sample_dir, private=True)
+
+    await anyio.to_thread.run_sync(ensure)
     return sample_dir
 
 
@@ -86,23 +91,26 @@ async def clear_sample_staging_dir(
     ``retry_on_error`` resumes also repopulate it from the destination;
     uncommitted staging data must not become the resumed state.
 
-    A link or a non-directory at the staging path raises
-    ``UnsafePathError`` rather than being left in place.
+    A link or a non-directory at the staging path, or at the eval staging
+    dir above it, raises ``UnsafePathError`` rather than being left in place.
     """
     await anyio.to_thread.run_sync(
-        _remove_dir_tree, sample_staging_dir(log_location, sample_id, epoch)
+        _remove_dir_tree,
+        _eval_staging_dir(log_location),
+        sample_staging_dir(log_location, sample_id, epoch),
     )
 
 
-def _remove_dir_tree(path: str) -> None:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return
-    if is_link(st) or not stat.S_ISDIR(st.st_mode):
-        raise UnsafePathError(
-            f"Refusing to clear {path}: it is a link or not a directory."
-        )
+def _remove_dir_tree(parent: str, path: str) -> None:
+    for checked in (parent, path):
+        try:
+            st = os.lstat(checked)
+        except FileNotFoundError:
+            return
+        if is_link(st) or not stat.S_ISDIR(st.st_mode):
+            raise UnsafePathError(
+                f"Refusing to clear {path}: {checked} is a link or not a directory."
+            )
     shutil.rmtree(path, ignore_errors=True)
 
 

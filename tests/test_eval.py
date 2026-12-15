@@ -2680,8 +2680,8 @@ async def test_running_sample_buffer_row_carries_its_start(
     buffers: list[SampleBufferDatabase] = []
     init = TaskLogger.init
 
-    async def track_init(logger: TaskLogger, **kwargs: Any) -> None:
-        await init(logger, **kwargs)
+    async def track_init(logger: TaskLogger) -> None:
+        await init(logger)
         assert logger.buffer_db is not None
         buffers.append(logger.buffer_db)
 
@@ -2785,8 +2785,8 @@ async def test_terminal_log_write_failure_preserves_recovery(
     init = TaskLogger.init
     flush = ZipLogFile.flush
 
-    async def track_init(logger: TaskLogger, **kwargs: Any) -> None:
-        await init(logger, **kwargs)
+    async def track_init(logger: TaskLogger) -> None:
+        await init(logger)
         loggers.append(logger)
         assert logger.buffer_db is not None
         buffers.append(logger.buffer_db)
@@ -2981,8 +2981,8 @@ async def test_terminal_retry_startup_releases_recorder(
     start = TaskLogger.log_start
     init = TaskLogger.init
 
-    async def track_init(logger: TaskLogger, **kwargs: Any) -> None:
-        await init(logger, **kwargs)
+    async def track_init(logger: TaskLogger) -> None:
+        await init(logger)
         failed_loggers.append(logger)
         assert isinstance(logger.recorder, EvalRecorder | JSONRecorder)
         entries.extend(logger.recorder.data.values())

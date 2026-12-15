@@ -19,6 +19,7 @@ import os
 import secrets
 import stat
 import sys
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
 from types import TracebackType
@@ -93,28 +94,12 @@ def write_via_temp(dir_fd: int, name: str, data: bytes, mode: int = 0o666) -> No
 
     Written to an exclusively created temporary file in the same directory,
     then renamed over ``name``. A link at ``name`` is replaced, not followed.
-    A regular file at ``name`` keeps its permission bits; a new file gets
-    ``mode`` (less the umask).
     """
-    try:
-        existing = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        existing = None
-    keep = (
-        stat.S_IMODE(existing.st_mode)
-        if existing is not None and stat.S_ISREG(existing.st_mode)
-        else None
-    )
     temp = temp_name()
     fd = os.open(
-        temp,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-        mode if keep is None else keep,
-        dir_fd=dir_fd,
+        temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dir_fd
     )
     try:
-        if keep is not None:
-            os.fchmod(fd, keep)
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
         os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -153,6 +138,40 @@ def ensure_dir(path: str | Path, *, private: bool = False, owned: bool = False) 
             f"Refusing to use {path}: its mode is "
             f"{stat.S_IMODE(st.st_mode):04o}, expected 0700."
         )
+
+
+def iter_files(
+    root: str | Path, *, skip: Callable[[str], bool] | None = None
+) -> Iterator[str]:
+    """Yield the regular files under ``root``, as ``/``-separated relative paths.
+
+    Entries are classified without following links. A link (a Windows
+    junction included), or an entry that is neither a regular file nor a
+    directory, raises :class:`UnsafePathError`. An entry whose relative path
+    ``skip`` accepts is neither yielded nor descended into. ``root`` itself
+    is listed as given: the caller checks it.
+    """
+    pending: list[tuple[str, str]] = [(str(root), "")]
+    while pending:
+        directory, prefix = pending.pop()
+        with os.scandir(directory) as scan:
+            entries = list(scan)
+        for entry in entries:
+            rel = f"{prefix}{entry.name}"
+            if skip is not None and skip(rel):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if is_link(st):
+                raise UnsafePathError(f"Refusing to use {entry.path}: it is a link.")
+            if stat.S_ISDIR(st.st_mode):
+                pending.append((entry.path, f"{rel}/"))
+            elif stat.S_ISREG(st.st_mode):
+                yield rel
+            else:
+                raise UnsafePathError(
+                    f"Refusing to use {entry.path}: it is not a regular file "
+                    "or directory."
+                )
 
 
 class Directory:
@@ -220,13 +239,16 @@ class Directory:
         :class:`UnsafePathError`. A missing file raises ``FileNotFoundError``.
         """
         *dirs, name = _parts(rel)
-        if dirs:
-            with self.subdir("/".join(dirs)) as parent:
-                return parent.open_file(name)
         flags = os.O_RDONLY | _BINARY
-        path = self.path / name
         if self._fd is None:
             self._check()
+            path = self.path
+            for part in dirs:
+                path = path / part
+                st = os.lstat(path)
+                if is_link(st) or not stat.S_ISDIR(st.st_mode):
+                    raise _refused(path, "directory")
+            path = path / name
             st = os.lstat(path)
             if is_link(st) or not stat.S_ISREG(st.st_mode):
                 raise _refused(path, "regular file")
@@ -235,42 +257,11 @@ class Directory:
                 os.close(fd)
                 raise UnsafePathError(f"{path} was replaced while it was opened.")
             return os.fdopen(fd, "rb")
-        st = os.stat(name, dir_fd=self._fd, follow_symlinks=False)
-        if is_link(st) or not stat.S_ISREG(st.st_mode):
-            raise _refused(path, "regular file")
-        try:
-            fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._fd)
-        except OSError as ex:
-            if ex.errno == errno.ELOOP:
-                raise _refused(path, "regular file") from ex
-            raise
-        # the entry may have changed since it was checked
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
-            raise _refused(path, "regular file")
-        return os.fdopen(fd, "rb")
-
-    def subdir(self, rel: str) -> Directory:
-        """Open the directory at ``rel`` below this one.
-
-        ``rel`` is ``/``-separated. A link at any component, or anything but
-        a directory, raises :class:`UnsafePathError`. A missing directory
-        raises ``FileNotFoundError``. The caller closes the result.
-        """
-        parts = _parts(rel)
-        path = self.path
-        if self._fd is None:
-            self._check()
-            for part in parts[:-1]:
-                path = path / part
-                st = os.lstat(path)
-                if is_link(st) or not stat.S_ISDIR(st.st_mode):
-                    raise _refused(path, "directory")
-            return Directory(path / parts[-1])
         opened: list[int] = []
         try:
             current = self._fd
-            for part in parts:
+            path = self.path
+            for part in dirs:
                 path = path / part
                 try:
                     current = open_dir(part, parent=current)
@@ -279,24 +270,22 @@ class Directory:
                         raise _refused(path, "directory") from ex
                     raise
                 opened.append(current)
-            fd = opened.pop()
+            path = path / name
+            try:
+                fd = os.open(
+                    name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current
+                )
+            except OSError as ex:
+                if ex.errno == errno.ELOOP:
+                    raise _refused(path, "regular file") from ex
+                raise
         finally:
             for handle in opened:
                 os.close(handle)
-        directory = Directory.__new__(Directory)
-        directory.path = path
-        directory._fd = fd
-        directory._stat = os.fstat(fd)
-        return directory
-
-    def mkdir(self, name: str, mode: int = 0o777) -> None:
-        """Create the directory ``name``; fail if any entry, a link included, has that name."""
-        _check_name(name)
-        if self._fd is None:
-            self._check()
-            os.mkdir(self.path / name, mode)
-        else:
-            os.mkdir(name, mode, dir_fd=self._fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise _refused(path, "regular file")
+        return os.fdopen(fd, "rb")
 
     def create_file(self, name: str, mode: int = 0o666) -> BinaryIO:
         """Create ``name`` for writing; fail if any entry, a link included, has that name."""

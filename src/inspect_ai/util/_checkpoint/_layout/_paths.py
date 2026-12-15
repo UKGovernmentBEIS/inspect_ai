@@ -21,7 +21,6 @@ from __future__ import annotations
 import hashlib
 
 from inspect_ai._util.file import safe_filename
-from inspect_ai._util.nofollow import leaves_dir_on_windows
 
 _MAX_PASSTHROUGH_BYTES = 200
 """Longest id (UTF-8 bytes) that passes through unchanged.
@@ -49,9 +48,7 @@ def contained_component(name: str) -> str:
     no path separator (forward slash, or backslash, which a Windows host
     would honor as one and which ``basename`` folds to a slash, so a
     name holding one would be mis-derived) and no NUL. Returns ``name``
-    unchanged. The same rule holds on every host, so object-store keys
-    keep their names everywhere; Windows file names are checked where a
-    local path is opened (see ``inspect_ai._util.nofollow``).
+    unchanged.
 
     Raises:
         ValueError: naming the offending component.
@@ -94,7 +91,7 @@ def contained_relative(rel: str) -> None:
             raise ValueError(f"path {rel!r} is not contained: {exc}") from exc
 
 
-def sample_dir_segment(sample_id: int | str, *, local: bool = True) -> str:
+def sample_dir_segment(sample_id: int | str) -> str:
     """Return the single directory-name segment for a sample id.
 
     An id whose ``str()`` is a single path component (per
@@ -108,10 +105,7 @@ def sample_dir_segment(sample_id: int | str, *, local: bool = True) -> str:
     deterministic, collision resistant, bounded in length, ASCII, and
     never a traversal. The ``~`` joiner is what keeps the two namespaces
     disjoint: a hashed segment can never equal the passthrough segment
-    of some other id. When ``local`` (the segment names a local directory)
-    and the host is Windows, an id with a ``:`` is hashed too, since
-    Windows would read it as drive-qualified; an object-store key
-    (``local=False``) keeps it on every host.
+    of some other id.
 
     Both the write path (``ensure_sample_checkpoints_dir``) and the
     resume lookup (``resolve_resume_checkpoint`` via
@@ -119,7 +113,7 @@ def sample_dir_segment(sample_id: int | str, *, local: bool = True) -> str:
     by construction.
     """
     text = str(sample_id)
-    if _is_passthrough_segment(text) and not (local and leaves_dir_on_windows(text)):
+    if _is_passthrough_segment(text):
         return text
     # `surrogatepass` only here: a lone surrogate never passes through (the
     # filesystem could not encode it as a name), but it still needs a
@@ -131,20 +125,6 @@ def sample_dir_segment(sample_id: int | str, *, local: bool = True) -> str:
     # debris (e.g. `../../escape` reads `escape~<hash>`, not `_.._.._escape~...`).
     prefix = safe_filename(text).lstrip("._-")
     return f"{prefix[:_SAFE_PREFIX_LEN] or 'id'}{_HASH_JOINER}{digest[:_HASH_LEN]}"
-
-
-def segment_may_differ_by_backend(name: str) -> bool:
-    """Whether a sample dir ``name`` may be spelled differently locally and remotely.
-
-    Only on Windows, where a local name hashes an id with a ``:`` (see
-    :func:`sample_dir_segment`) and an object-store key keeps it. A name
-    with a ``:`` is such a key; a name with the hash joiner may be the
-    local form of one.
-    """
-    # leaves_dir_on_windows(":") is true only where Windows name rules apply
-    return leaves_dir_on_windows(name) or (
-        _HASH_JOINER in name and leaves_dir_on_windows(":")
-    )
 
 
 def _is_passthrough_segment(text: str) -> bool:

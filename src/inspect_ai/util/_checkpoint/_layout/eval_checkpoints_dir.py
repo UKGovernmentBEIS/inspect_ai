@@ -16,6 +16,7 @@ from __future__ import annotations
 # re-exported: the package facade and checkpoint callers import it from here
 from inspect_ai._util.log_layout import eval_checkpoints_dir as eval_checkpoints_dir
 
+from .._async_fs import check_checkpoint_location
 from ..config import CheckpointConfig, checkpoint_vetoed
 
 
@@ -31,6 +32,11 @@ def eval_checkpoints_dir_from_config(
     Otherwise computes the dir, honoring an explicit
     ``checkpoints_location`` override (eval layer wins over task;
     sample layer cannot set this field).
+
+    Raises:
+        ValueError: the override, or the computed dir, is not a supported
+            checkpoint location (see ``check_checkpoint_location``). The
+            override is checked before the log name is joined onto it.
     """
     if checkpoint_vetoed(task, eval_):
         return None
@@ -40,4 +46,8 @@ def eval_checkpoints_dir_from_config(
     for layer in (task, eval_):
         if layer is not None and layer.checkpoints_location is not None:
             override = layer.checkpoints_location
-    return eval_checkpoints_dir(log_location, override)
+    if override is not None:
+        check_checkpoint_location(override)
+    eval_dir = eval_checkpoints_dir(log_location, override)
+    check_checkpoint_location(eval_dir)
+    return eval_dir

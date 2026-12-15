@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import threading
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,8 +15,8 @@ import inspect_ai._eval.task.run as task_run_module
 from inspect_ai import Task, eval_async, eval_retry_async, eval_set, task
 from inspect_ai._control.cancel import drain_task
 from inspect_ai._control.eval_state import get_eval_state
-from inspect_ai._util.nofollow import UnsafePathError
 from inspect_ai.dataset import Sample
+from inspect_ai.log import EvalLog
 from inspect_ai.log._samples import sample_active
 from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import Generate, Solver, TaskState, solver
@@ -512,9 +511,7 @@ async def test_requeue_resumes_from_checkpoint(tmp_path: Path) -> None:
         accepted = await requeue_sample(states[0].eval_id, "s", 1)
         assert accepted is not None and accepted["ok"] is True, accepted
         assert accepted["changed"] is True
-        with anyio.fail_after(60):
-            while len(_attempt_lines(attempts_file, "s")) < 2:
-                await anyio.sleep(0.01)
+        # the eval waits for the accepted requeue
         _RELEASE.set()
 
     (log,) = logs
@@ -554,61 +551,6 @@ async def test_file_uri_eval_resumes_sample_with_uri_characters(
     ]
     root = tmp_path / ("checkpoints" if uri == "checkpoints_location" else "logs")
     assert [p.name for p in root.glob("*.checkpoints/*")] == [f"{sample_id}__1"]
-
-
-@pytest.mark.parametrize("config", ["local", "disabled", "remote"])
-async def test_log_name_skips_occupied_checkpoints_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: str, request: Any
-) -> None:
-    """A new log never takes a name whose local checkpoints dir already exists."""
-    from inspect_ai._eval.task.log import TaskLogger
-
-    if config == "remote":
-        request.getfixturevalue("mock_s3")
-    location = {
-        "local": str(tmp_path / "checkpoints"),
-        "disabled": None,
-        "remote": "s3://test-bucket/checkpoints",
-    }[config]
-    occupied: list[tuple[str, Path]] = []
-    bump = TaskLogger._bump_created_past_existing_logs
-
-    def occupy_first_name(self: TaskLogger, checkpoints_dir: Any) -> None:
-        first = getattr(self.recorder, "_log_file_path")(self.eval)
-        target = checkpoints_dir(first) if checkpoints_dir is not None else None
-        # occupy the local dir the first name would use (or would, if enabled)
-        taken = Path(
-            target
-            if target is not None and not target.startswith("s3://")
-            else eval_checkpoints_dir(first, str(tmp_path / "checkpoints"))
-        )
-        taken.mkdir(parents=True)
-        (taken / "keep").write_text("keep")
-        occupied.append((first, taken))
-        bump(self, checkpoints_dir)
-
-    monkeypatch.setattr(
-        TaskLogger, "_bump_created_past_existing_logs", occupy_first_name
-    )
-    log = (
-        await eval_async(
-            Task(
-                dataset=[Sample(id=1, input="x", target="x")],
-                checkpoint=(
-                    False
-                    if location is None
-                    else CheckpointConfig(checkpoints_location=location)
-                ),
-            ),
-            model="mockllm/model",
-            log_dir=str(tmp_path / "logs"),
-        )
-    )[0]
-
-    assert log.status == "success"
-    ((first, taken),) = occupied
-    assert (log.location != first) is (config == "local")
-    assert (taken / "keep").read_text() == "keep"
 
 
 @solver
@@ -659,14 +601,14 @@ def _checkpoint_then_plant_link(
     ],
 )
 async def test_same_log_resume_refuses_link_in_sample_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, plant: str
+    tmp_path: Path, mode: str, plant: str
 ) -> None:
     """A sample retry or requeue checks the dir it reuses before restic uses it.
 
+    A requeue is refused by its resume lookup; a retry fails the sample.
     ``fresh`` is a sample retry before the first checkpoint: it starts over
     in the same dir.
     """
-    import inspect_ai.util._checkpoint.hydrate as hydrate_module
     from inspect_ai._control.eval_state import get_eval_states
     from inspect_ai._control.requeue import requeue_sample
 
@@ -677,73 +619,62 @@ async def test_same_log_resume_refuses_link_in_sample_dir(
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "kept").write_text("kept")
-    refused = threading.Event()
-    for name in ("_check_host_repo_dir", "check_local_payload"):
-
-        def checked(
-            sample_root: str, real: Any = getattr(hydrate_module, name)
-        ) -> None:
-            try:
-                real(sample_root)
-            except UnsafePathError:
-                refused.set()
-                raise
-
-        monkeypatch.setattr(hydrate_module, name, checked)
 
     global _RELEASE
     _RELEASE = anyio.Event()
     attempts_file = tmp_path / "attempts.txt"
     checkpoints = tmp_path / "checkpoints"
     sample_ids = ["s"] if mode == "retry" else ["s", "waiter"]
-    logs = []
-    async with anyio.create_task_group() as tg:
 
-        async def run_eval() -> None:
-            logs.extend(
-                await eval_async(
-                    Task(
-                        dataset=[
-                            Sample(id=i, input="x", target="x") for i in sample_ids
-                        ],
-                        solver=_checkpoint_then_plant_link(
-                            str(attempts_file), str(checkpoints), str(outside), plant
-                        ),
-                        checkpoint=CheckpointConfig(
-                            checkpoints_location=str(checkpoints)
-                        ),
-                    ),
-                    model="mockllm/model",
-                    log_dir=str(tmp_path / "logs"),
-                    fail_on_error=False,
-                    retry_on_error=1 if mode == "retry" else 0,
-                    ctl_server=False,
-                    max_samples=2,
-                )
-            )
+    async def run_eval() -> list[EvalLog]:
+        return await eval_async(
+            Task(
+                dataset=[Sample(id=i, input="x", target="x") for i in sample_ids],
+                solver=_checkpoint_then_plant_link(
+                    str(attempts_file), str(checkpoints), str(outside), plant
+                ),
+                checkpoint=CheckpointConfig(checkpoints_location=str(checkpoints)),
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path / "logs"),
+            fail_on_error=False,
+            retry_on_error=1 if mode == "retry" else 0,
+            ctl_server=False,
+            max_samples=2,
+        )
 
-        tg.start_soon(run_eval)
-        if mode == "requeue":
+    logs: list[EvalLog] = []
+    if mode == "retry":
+        logs = await run_eval()
+    else:
+        async with anyio.create_task_group() as tg:
+
+            async def run_in_background() -> None:
+                logs.extend(await run_eval())
+
+            tg.start_soon(run_in_background)
             with anyio.fail_after(60):
                 while not ((states := get_eval_states()) and states[0].errored == 1):
                     await anyio.sleep(0.01)
-            accepted = await requeue_sample(states[0].eval_id, "s", 1)
-            assert accepted is not None and accepted["ok"] is True, accepted
-        with anyio.fail_after(60):
-            while not refused.is_set():
-                await anyio.sleep(0.01)
-        _RELEASE.set()
+            refused = await requeue_sample(states[0].eval_id, "s", 1)
+            assert refused is not None and refused["ok"] is False, refused
+            assert "link" in refused["error"]
+            _RELEASE.set()
 
     (log,) = logs
     assert log.samples is not None
     (sample,) = [s for s in log.samples if s.id == "s"]
-    assert sample.error is not None and "link" in sample.error.message
+    assert sample.error is not None
+    if mode == "retry":
+        assert "link" in sample.error.message
     assert _attempt_lines(attempts_file, "s") == ["s initial"]
     assert [p.name for p in outside.iterdir()] == ["kept"]
     assert (outside / "kept").read_text() == "kept"
 
 
-@pytest.mark.parametrize("location", ["~/ckpts", "local://ckpts"])
+@pytest.mark.parametrize(
+    "location", ["~/ckpts", "local://ckpts", "local://", "local:///"]
+)
 async def test_unresolved_local_checkpoints_location_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
 ) -> None:

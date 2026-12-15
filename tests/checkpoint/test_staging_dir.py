@@ -245,7 +245,29 @@ async def test_clear_refuses_link_at_sample_dir(cache_dir: Path, outside: Path) 
     assert (outside / "kept").read_text() == "kept"
 
 
-@pytest.mark.parametrize("entry", ["repo", "in_repo", "strategy", "special"])
+@pytest.mark.parametrize("operation", ["clear", "ensure"])
+async def test_staging_refuses_link_at_eval_staging_dir(
+    cache_dir: Path, outside: Path, operation: str
+) -> None:
+    """Nothing is cleared or created through a link at the eval staging dir."""
+    sample_dir = Path(sample_staging_dir("/logs/foo.eval", "s1", 0))
+    sample_dir.parent.parent.mkdir(parents=True, exist_ok=True)
+    (outside / "s1__0").mkdir()
+    (outside / "s1__0" / "kept").write_text("kept")
+    _symlink(sample_dir.parent, outside)
+
+    with pytest.raises(UnsafePathError, match="link"):
+        if operation == "clear":
+            await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
+        else:
+            await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0)
+    assert sorted(p.name for p in outside.iterdir()) == ["kept", "s1__0"]
+    assert (outside / "s1__0" / "kept").read_text() == "kept"
+
+
+@pytest.mark.parametrize(
+    "entry", ["repo", "in_repo", "strategy", "in_context", "special"]
+)
 async def test_fresh_hydrate_refuses_unsafe_entry_in_reused_dir(
     tmp_path: Path, outside: Path, entry: str
 ) -> None:
@@ -264,6 +286,8 @@ async def test_fresh_hydrate_refuses_unsafe_entry_in_reused_dir(
         _symlink(sample_root / "restic" / "host" / "data", outside)
     elif entry == "strategy":
         _symlink(sample_root / "restic" / "sandboxes" / "default" / "data", outside)
+    elif entry == "in_context":
+        _symlink(sample_root / "context" / "events.json", outside / "kept")
     else:
         if not hasattr(os, "mkfifo"):
             pytest.skip("no FIFOs here")

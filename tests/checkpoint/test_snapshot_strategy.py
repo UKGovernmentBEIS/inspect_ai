@@ -1967,26 +1967,6 @@ async def test_pin_write_read_roundtrip(tmp_path: Path) -> None:
     assert (tmp_path / "restic" / "snapshot-strategies.json").is_file()
 
 
-async def test_pin_read_refuses_link_and_write_replaces_it(tmp_path: Path) -> None:
-    target = tmp_path / "pin.json"
-    target.write_text('{"strategies": {"default": "archive"}}')
-    (tmp_path / "sample" / "restic").mkdir(parents=True)
-    try:
-        (tmp_path / "sample" / "restic" / "snapshot-strategies.json").symlink_to(target)
-    except OSError as ex:
-        pytest.skip(f"cannot create symbolic links here: {ex}")
-
-    with pytest.raises(UnsafePathError, match="link"):
-        await read_strategy_pin(str(tmp_path / "sample"))
-
-    # a write replaces the link and leaves its target as it was
-    await write_strategy_pin(str(tmp_path / "sample"), {"default": "restic"})
-    pin = tmp_path / "sample" / "restic" / "snapshot-strategies.json"
-    assert not pin.is_symlink()
-    assert await read_strategy_pin(str(tmp_path / "sample")) == {"default": "restic"}
-    assert target.read_text() == '{"strategies": {"default": "archive"}}'
-
-
 def _check(
     pinned: dict[str, str] | None,
     configured: dict[str, str],

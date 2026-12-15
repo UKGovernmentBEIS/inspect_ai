@@ -586,12 +586,14 @@ def _checkpoint_resume_events_with_failed_fires(
     return _wrap_prior_run(events, parent_span_id="current")
 
 
-def test_synthesize_trailing_checkpoint_event() -> None:
-    """Hydrate reconstructs the trailing CheckpointEvent from a parsed checkpoint."""
+def test_synthesize_trailing_checkpoint_event(tmp_path: Path) -> None:
+    """Hydrate reconstructs the trailing CheckpointEvent from a checkpoint file."""
     from inspect_ai.util._checkpoint.hydrate import (
         _synthesize_trailing_checkpoint_event,
     )
 
+    sample_dir = tmp_path / "1__0"
+    sample_dir.mkdir()
     checkpoint = Checkpoint(
         checkpoint_id=7,
         trigger="turn",
@@ -602,7 +604,9 @@ def test_synthesize_trailing_checkpoint_event() -> None:
         host=SnapshotDetails(snapshot_id="abc", size_bytes=456, duration_ms=100),
         sandboxes={},
     )
-    event = _synthesize_trailing_checkpoint_event(checkpoint)
+    (sample_dir / "ckpt-00007.json").write_text(checkpoint.model_dump_json())
+
+    event = _synthesize_trailing_checkpoint_event(str(sample_dir), 7)
 
     assert isinstance(event, CheckpointEvent)
     assert event.checkpoint_id == 7
@@ -848,62 +852,6 @@ def test_validate_resume_state_accepts_wrapped_checkpoint_shape(tmp_path: Path) 
     events = _checkpoint_resume_events(2)
 
     _validate_resume_state(events, str(sample_root), 2)
-
-
-def test_validate_resume_state_refuses_linked_checkpoint_file(tmp_path: Path) -> None:
-    from inspect_ai._util.nofollow import UnsafePathError
-    from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
-
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 2)
-    outside = tmp_path / "ckpt-00002.json"
-    (sample_root / "ckpt-00002.json").rename(outside)
-    try:
-        (sample_root / "ckpt-00002.json").symlink_to(outside)
-    except OSError as ex:
-        pytest.skip(f"cannot create symbolic links here: {ex}")
-
-    with pytest.raises(UnsafePathError, match="it is a link"):
-        _validate_resume_state(_checkpoint_resume_events(2), str(sample_root), 2)
-
-
-async def test_hydrate_host_hands_parsed_checkpoint_to_host_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Host resume builds the trailing event from the checkpoint the scan parsed."""
-    import inspect_ai.util._checkpoint.hydrate as hydrate_module
-
-    latest = _make_checkpoint(3)
-    received: list[Checkpoint | None] = []
-
-    async def noop(*args: Any, **kwargs: Any) -> None:
-        return None
-
-    def load_host_state(
-        context_dir: str, checkpoint: Checkpoint | None, parent_span_id: str | None
-    ) -> _HostHydrationResult:
-        received.append(checkpoint)
-        return _HostHydrationResult()
-
-    monkeypatch.setattr(hydrate_module, "drop_orphan_snapshots", noop)
-    monkeypatch.setattr(hydrate_module, "restore_repo", noop)
-    monkeypatch.setattr(hydrate_module, "_load_host_state", load_host_state)
-    monkeypatch.setattr(
-        hydrate_module, "_push_host_state", lambda *args, **kwargs: None
-    )
-
-    await hydrate_module._hydrate_host(
-        resume=ResumeCheckpoint(attempt="resume"),
-        host_restic=Path("/nonexistent/restic"),
-        host_repo=str(tmp_path / "restic" / "host"),
-        restic_password="pw",
-        sample_root=str(tmp_path),
-        context_dir=str(tmp_path / "context"),
-        latest_checkpoint=latest,
-        action="Checkpoint Hydrate",
-    )
-
-    assert received == [latest] and received[0] is latest
 
 
 def test_validate_resume_state_allows_torn_interior_checkpoint_file(
@@ -2205,8 +2153,6 @@ async def test_setup_aenter_defers_io_setup(tmp_path: Path) -> None:
     )
     fake_sample_state = MagicMock(restic_password="pwd")
     sample_ckpt_path = str(tmp_path / "ckpts" / "s__0")
-    # the dir the mocked ensure_sample_checkpoints_dir would have created
-    Path(sample_ckpt_path).mkdir(parents=True)
 
     # Live-sandbox set drives hydration; "web" has an explicit config entry.
     from inspect_ai.util._sandbox.context import sandbox_environments_context_var
@@ -3077,7 +3023,7 @@ async def test_resume_delivers_restored_events_with_attachments_resolved(
     monkeypatch.setattr(session, "publish", published.append)
     _AcpEventRouter(session).attach()
 
-    host = _load_host_state(str(context_dir), _make_checkpoint(1), None)
+    host = _load_host_state(str(context_dir), str(sample_root), 1, None)
     with patch(
         "inspect_ai.util._checkpoint.hydrate.sample_state",
         return_value=SimpleNamespace(store=Store()),
@@ -3226,7 +3172,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
     token = _transcript.set(None)
     try:
         init_transcript(resumed)
-        host = _load_host_state(str(context_dir), _make_checkpoint(1), None)
+        host = _load_host_state(str(context_dir), str(sample_root), 1, None)
         with patch(
             "inspect_ai.util._checkpoint.hydrate.sample_state",
             return_value=SimpleNamespace(store=Store()),
