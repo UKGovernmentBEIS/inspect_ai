@@ -243,7 +243,7 @@ def _has_spanless_native_tool(events: Sequence[Event]) -> bool:
 def _tool_spans(events: Sequence[Event]) -> dict[int, str]:
     """The `tool` span of each `ToolEvent` that has one, by event index.
 
-    `call_tool` records the event, which names the span that called the tool, first in the tool's span (under a `handoff` span for a handoff), so the span is the event's previous sibling in the span tree. Rescoring rebuilds the events from that tree, which moves the event after the span's end. A handoff span's tool span is its last child span, since the handoff ends with the `StoreEvent` of an agent that changes the store. An event that names the tool span itself is paired with it when it is the span's first child, unless another event is paired with the span as its sibling: a call refused after a sentinel failure is logged without a span of its own, which a tool that makes the call leaves inside its own span.
+    `call_tool` records the event, which names the span that called the tool, first in the tool's span (under a `handoff` span for a handoff), so the span is the event's previous sibling in the span tree. Rescoring in earlier releases rebuilt the events from that tree, which moved the event after the span's end. A handoff span's tool span is its last child span, since the handoff ends with the `StoreEvent` of an agent that changes the store. An event that names the tool span itself is paired with it when it is the span's first child, unless another event is paired with the span as its sibling: a call refused after a sentinel failure is logged without a span of its own, which a tool that makes the call leaves inside its own span.
     """
     begins: dict[str, SpanBeginEvent] = {}
     last_child: dict[str | None, Event] = {}
@@ -2387,9 +2387,9 @@ class _Driver:
         ):
             return
         reviews = self._record(call.conversation).reviews
-        # where live logged the event, inside its tool span: rescoring rebuilds
-        # the events with each `ToolEvent` after its span's end, which the
-        # attempt must not follow, as the completion can be placed there
+        # where live logged the event, inside its tool span: a log rescored by
+        # an earlier release has each `ToolEvent` after its span's end, which
+        # the attempt must not follow, as the completion can be placed there
         self._at(
             min(call.index, point),
             2,

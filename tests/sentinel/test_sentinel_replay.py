@@ -10494,10 +10494,11 @@ def test_a_rescored_log_replays_its_tool_stages(
     origins: bool,
     inputs: str,
 ) -> None:
-    # Review of 76e89a08b: rescoring rebuilds the events from the span tree,
-    # which moves each ToolEvent after its tool span's end; review of
-    # bf13d1da7: a handoff whose agent writes to the store ends with a
-    # StoreEvent after its tool span
+    # Review of 76e89a08b: rescoring in earlier releases rebuilt the events
+    # from the span tree, which moved each ToolEvent after its tool span's end
+    # (test_a_log_rescored_by_an_earlier_release_keeps_a_turn_approvals_record
+    # replays a saved log in that order); review of bf13d1da7: a handoff whose
+    # agent writes to the store ends with a StoreEvent after its tool span
     from inspect_ai.solver import chain
 
     @agent
@@ -10572,7 +10573,7 @@ def test_a_rescored_log_keeps_a_turn_approvals_record(
     action: Literal["append", "overwrite"],
     inputs: str,
 ) -> None:
-    """Rescoring moves each `ToolEvent` after its tool span's end, where replay completes an execution with no result check or reviewer; the execution's attempt, which takes the turn approval, still comes first, so the record survives."""
+    """A rescored log keeps the turn approval's record: rescoring keeps each `ToolEvent` where live logged it, inside its tool span."""
     Panel("approve", "fine").install(monkeypatch)
     log, _, replay = p_run(
         p_tool_loop(),
@@ -10582,6 +10583,34 @@ def test_a_rescored_log_keeps_a_turn_approvals_record(
     )
     assert len(reviewed(p_last_input(replay))) == 1
     after = replay_sample(rescored(log, action), True, inputs)
+    assert len(reviewed(p_last_input(after))) == 1
+
+
+@pytest.mark.parametrize("inputs", ["expanded", "pooled"])
+@pytest.mark.parametrize("action", [None, "append", "overwrite"])
+def test_a_log_rescored_by_an_earlier_release_keeps_a_turn_approvals_record(
+    action: Literal["append", "overwrite"] | None, inputs: str
+) -> None:
+    """Rescoring in earlier releases rebuilt the events from the span tree, which moved each `ToolEvent` after its tool span's end, where replay completes an execution with no result check or reviewer; the execution's attempt, which takes the turn approval, still comes first, so the record survives, also when the log is rescored again.
+
+    The fixture is the log of the previous test, without its probe, rescored with `append` by the rescorer of earlier releases.
+    """
+    path = (
+        Path(__file__).parent
+        / "fixtures"
+        / "turn_approval_rescored_tool_after_span.json"
+    )
+    log = rescored(read_eval_log(str(path), resolve_attachments="full"), action)
+    events = (log.samples or [])[0].events
+    [tool] = [i for i, e in enumerate(events) if isinstance(e, ToolEvent)]
+    [span] = [
+        e.id for e in events if isinstance(e, SpanBeginEvent) and e.type == "tool"
+    ]
+    [end] = [
+        i for i, e in enumerate(events) if isinstance(e, SpanEndEvent) and e.id == span
+    ]
+    assert end < tool
+    after = replay_sample(log, True, inputs)
     assert len(reviewed(p_last_input(after))) == 1
 
 

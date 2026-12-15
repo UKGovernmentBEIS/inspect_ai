@@ -455,9 +455,9 @@ eval with no closing record is inconclusive, also after a retry closes.
 15. **The rescore marker is an event, and the latest marker has the longest
     chain.** An event reaches the `.eval` file with no log schema change,
     with append, overwrite and `--stream`. Event order does not show the
-    latest rescore: an append moves its events under the old scorers span,
-    and an overwrite can remove the marker that an earlier append's marker
-    builds on.
+    latest rescore in a log that an earlier release appended to: that append
+    left its events under the old scorers span with the span ids of the
+    dropped new one, so a later overwrite does not remove its marker.
 16. **`built_on` is in each rescore sample record, not in the start
     record.** With `--stream`, the rescorer has only the log header when it
     writes the start record. The closing record does not list the rescored

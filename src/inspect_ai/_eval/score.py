@@ -53,6 +53,7 @@ from inspect_ai._util.rich import escape_control_characters
 from inspect_ai.event._event import Event
 from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._score import ScoreEvent
+from inspect_ai.event._span import SpanBeginEvent, SpanEndEvent
 from inspect_ai.event._tree import (
     EventTreeSpan,
     event_sequence,
@@ -242,6 +243,11 @@ def _get_updated_events(
     would reorder unrelated events whose recorded position differs from
     depth-first span traversal (e.g. a tool event recorded inside a tool span
     with its parent's `span_id`).
+
+    An append drops the begin and end of the new scorers span, so the events
+    that pointed directly at it are copied to point at the final scorers span.
+    An overwrite gives a copy of the new scorers span's begin the parent of the
+    span it replaces.
     """
     sample_event_tree = event_tree(sample.events)
     final_scorers_node = _find_scorers_span(sample_event_tree)
@@ -249,23 +255,24 @@ def _get_updated_events(
     if final_scorers_node is None:
         return [*sample.events, *new_events]
 
+    if action == "append" and not new_events:
+        return list(sample.events)
+    new_scorers_node = next(
+        (
+            node
+            for node in event_tree(new_events)
+            if isinstance(node, EventTreeSpan)
+            and node.type == SCORERS_SPAN_NAME
+            and node.name == SCORERS_SPAN_NAME
+        ),
+        None,
+    )
+
     if action == "append":
-        if not new_events:
-            return list(sample.events)
-        new_scorers_node = next(
-            (
-                node
-                for node in event_tree(new_events)
-                if isinstance(node, EventTreeSpan)
-                and node.type == SCORERS_SPAN_NAME
-                and node.name == SCORERS_SPAN_NAME
-            ),
-            None,
-        )
         if new_scorers_node is None:
             raise ValueError("Expected a top-level 'scorers' span in new_events.")
         new_children = [
-            ev
+            _reparented(ev, new_scorers_node.id, final_scorers_node.id)
             for ev in new_events
             if ev is not new_scorers_node.begin and ev is not new_scorers_node.end
         ]
@@ -289,16 +296,36 @@ def _get_updated_events(
             *sample.events[insert_idx:],
         ]
 
+    replacement = [
+        ev.model_copy(update={"parent_id": final_scorers_node.parent_id})
+        if new_scorers_node is not None and ev is new_scorers_node.begin
+        else ev
+        for ev in new_events
+    ]
     scorers_event_ids = {id(ev) for ev in event_sequence(final_scorers_node)}
     updated: list[Event] = []
     replaced = False
     for ev in sample.events:
         if ev is final_scorers_node.begin and not replaced:
-            updated.extend(new_events)
+            updated.extend(replacement)
             replaced = True
         elif id(ev) not in scorers_event_ids:
             updated.append(ev)
     return updated
+
+
+def _reparented(event: Event, old_span_id: str, new_span_id: str) -> Event:
+    """A copy of `event` pointing at span `new_span_id` if it points directly at `old_span_id`, else `event` itself.
+
+    A span begin points at its parent span with `parent_id`; any other event
+    except a span end points at its span with `span_id`.
+    """
+    if isinstance(event, SpanBeginEvent):
+        if event.parent_id == old_span_id:
+            return event.model_copy(update={"parent_id": new_span_id})
+    elif not isinstance(event, SpanEndEvent) and event.span_id == old_span_id:
+        return event.model_copy(update={"span_id": new_span_id})
+    return event
 
 
 async def score_async(

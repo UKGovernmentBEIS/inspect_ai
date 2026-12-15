@@ -31,7 +31,7 @@ from inspect_ai.event._sandbox import SandboxEvent
 from inspect_ai.event._score import ScoreEvent
 from inspect_ai.event._span import SpanBeginEvent, SpanEndEvent
 from inspect_ai.event._tool import ToolEvent
-from inspect_ai.event._tree import event_sequence, event_tree
+from inspect_ai.event._tree import EventTreeSpan, event_sequence, event_tree
 from inspect_ai.log import (
     EvalLog,
     EvalSample,
@@ -48,12 +48,13 @@ from inspect_ai.model._chat_message import (
     ChatMessageAssistant,
     ChatMessageUser,
 )
-from inspect_ai.scorer import accuracy, exact, match
+from inspect_ai.scorer import accuracy, exact, includes, match
 from inspect_ai.scorer._metric import SampleScore, Score, ScoreEdit
 from inspect_ai.scorer._scorer import Scorer, scorer
 from inspect_ai.scorer._target import Target
 from inspect_ai.solver._task_state import TaskState
 from inspect_ai.util._span import span
+from inspect_ai.util._store import store_from_events
 
 
 class UpdatedScoresTestCase(pydantic.BaseModel):
@@ -396,7 +397,7 @@ def test_get_updated_events_preserves_interleaved_order(action: ScoreAction) -> 
             old_scorer_begin,
             old_score,
             old_scorer_end,
-            new_scorer_begin,
+            new_scorer_begin.model_copy(update={"parent_id": "old-scorers"}),
             new_score,
             new_scorer_end,
             old_scorers_end,
@@ -404,6 +405,8 @@ def test_get_updated_events_preserves_interleaved_order(action: ScoreAction) -> 
         ]
     else:
         assert updated == [*prefix, *new_events, trailing]
+    # the appended events are copies; new_events is left as it was
+    assert new_scorer_begin.parent_id == "new-scorers"
 
 
 @pytest.mark.parametrize("action", ["append", "overwrite"])
@@ -481,7 +484,9 @@ def test_get_updated_events_preserves_interleaved_in_scorers_and_new_events(
             old_scorers_begin,
             old_score,
             unrelated_mid,
-            *new_inner,
+            # only the direct child of the dropped wrapper is reparented
+            new_scorer_begin.model_copy(update={"parent_id": "old-scorers"}),
+            *new_inner[1:],
             old_scorers_end,
         ]
     else:
@@ -533,7 +538,14 @@ def test_get_updated_events_unclosed_scorers_span(
     updated = _get_updated_events(sample, new_events, action=action)
 
     if action == "append":
-        assert updated == [old_scorers_begin, *old_children, new_score, trailing]
+        assert updated == [
+            old_scorers_begin,
+            *old_children,
+            new_score.model_copy(update={"span_id": "old-scorers"}),
+            trailing,
+        ]
+        # the appended event is a copy; new_events is left as it was
+        assert new_score.span_id == "new-scorers"
     else:
         assert updated == [*new_events, trailing]
 
@@ -596,21 +608,47 @@ def test_get_updated_events_nested_and_multiple_scorers_spans(
     sample = EvalSample(id="1", epoch=1, input="in", target="t", events=existing_events)
     updated = _get_updated_events(sample, new_events, action=action)
 
+    final_children: list[Event]
     if action == "append":
+        final_children = [
+            final_score,
+            new_score.model_copy(update={"span_id": "scorers-2"}),
+        ]
         assert updated == [
             *prefix,
             final_scorers_begin,
-            final_score,
-            new_score,
+            *final_children,
             final_scorers_end,
             outer_end,
         ]
     else:
-        assert updated == [*prefix, *new_events, outer_end]
+        final_children = [new_score]
+        assert updated == [
+            *prefix,
+            new_scorers_begin.model_copy(update={"parent_id": "outer"}),
+            *final_children,
+            new_scorers_end,
+            outer_end,
+        ]
+        # the replacement begin is a copy; new_events is left as it was
+        assert new_scorers_begin.parent_id is None
+
+    # both scorers spans stay inside `outer`, with nothing left at the root
+    (outer,) = event_tree(updated)
+    assert isinstance(outer, EventTreeSpan)
+    scorers_spans = [c for c in outer.children if isinstance(c, EventTreeSpan)]
+    assert [s.id for s in scorers_spans] == [
+        "scorers-1",
+        "scorers-2" if action == "append" else "scorers-new",
+    ]
+    assert scorers_spans[-1].children == final_children
 
 
-def test_get_updated_events_consecutive_appends_preserve_chronological_order() -> None:
-    """Two consecutive append rescores stay in chronological order before the original scorers end."""
+@pytest.mark.parametrize("closed", [True, False])
+def test_get_updated_events_consecutive_appends_preserve_chronological_order(
+    closed: bool,
+) -> None:
+    """Two consecutive append rescores stay in chronological order inside the original scorers span, closed or not."""
     old_begin = SpanBeginEvent(
         id="s0", parent_id=None, type="scorers", name="scorers", span_id="s0"
     )
@@ -628,9 +666,15 @@ def test_get_updated_events_consecutive_appends_preserve_chronological_order() -
     )
     a2_score = ScoreEvent(score=Score(value=0.9), target="t", span_id="s2")
     a2_end = SpanEndEvent(id="s2", span_id="s2")
+    trailing = InfoEvent(source="after", data="keep", span_id=None)
 
+    old_end_events: list[Event] = [old_end] if closed else []
     sample = EvalSample(
-        id="1", epoch=1, input="in", target="t", events=[old_begin, old_score, old_end]
+        id="1",
+        epoch=1,
+        input="in",
+        target="t",
+        events=[old_begin, old_score, *old_end_events, trailing],
     )
     after_first = _get_updated_events(
         sample, [a1_begin, a1_score, a1_end], action="append"
@@ -639,7 +683,14 @@ def test_get_updated_events_consecutive_appends_preserve_chronological_order() -
     after_second = _get_updated_events(
         sample_after_first, [a2_begin, a2_score, a2_end], action="append"
     )
-    assert after_second == [old_begin, old_score, a1_score, a2_score, old_end]
+    assert after_second == [
+        old_begin,
+        old_score,
+        a1_score.model_copy(update={"span_id": "s0"}),
+        a2_score.model_copy(update={"span_id": "s0"}),
+        *old_end_events,
+        trailing,
+    ]
 
 
 def test_get_updated_events_append_empty_and_missing_wrapper() -> None:
@@ -747,6 +798,78 @@ async def test_score_preserves_interleaved_event_order(
         assert isinstance(tail[-1], SpanEndEvent)
         assert tail[-1].id == tail[0].id
         assert [s.scorer for s in tail_scores] == ["match"]
+
+
+async def _exact_scored_log(log_dir: pathlib.Path) -> EvalLog:
+    """A one-sample log scored by `exact()`."""
+    from inspect_ai.model import get_model
+    from inspect_ai.solver import generate
+
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[ModelOutput.from_content(model="mockllm/model", content="a")],
+    )
+    task = Task(
+        dataset=[Sample(id="1", input="q", target="a")],
+        solver=[generate()],
+        scorer=exact(),
+    )
+    (log,) = await eval_async(task, model=model, log_samples=True, log_dir=str(log_dir))
+    return log
+
+
+@pytest.mark.anyio
+async def test_score_append_twice_keeps_store_written_by_rescoring_scorers(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Store keys written by rescoring scorers are rebuilt from the events after two appends."""
+
+    @scorer(metrics=[accuracy()])
+    def writes_first() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            state.store.set("first", 1)
+            return Score(value=1)
+
+        return score
+
+    @scorer(metrics=[accuracy()])
+    def writes_second() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            state.store.set("second", 2)
+            return Score(value=1)
+
+        return score
+
+    log = await _exact_scored_log(tmp_path)
+    once = await score_async(
+        log=log, scorers=[writes_first()], action="append", model="mockllm/model"
+    )
+    assert once.samples is not None
+    assert store_from_events(once.samples[0].events).get("first") == 1
+
+    twice = await score_async(
+        log=once, scorers=[writes_second()], action="append", model="mockllm/model"
+    )
+    assert twice.samples is not None
+    rebuilt = store_from_events(twice.samples[0].events)
+    assert (rebuilt.get("first"), rebuilt.get("second")) == (1, 2)
+
+
+@pytest.mark.anyio
+async def test_score_overwrite_after_append_removes_the_appended_scores(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An overwrite after an append replaces the appended scores with the rest of the scorers span."""
+    log = await _exact_scored_log(tmp_path)
+    appended = await score_async(
+        log=log, scorers=[match()], action="append", model="mockllm/model"
+    )
+    overwritten = await score_async(
+        log=appended, scorers=[includes()], action="overwrite", model="mockllm/model"
+    )
+    assert overwritten.samples is not None
+    events = overwritten.samples[0].events
+    assert [e.scorer for e in events if isinstance(e, ScoreEvent)] == ["includes"]
 
 
 LOGS_DIR = pathlib.Path(__file__).parents[1] / "scorer/logs"
