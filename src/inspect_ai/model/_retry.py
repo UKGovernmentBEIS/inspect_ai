@@ -69,6 +69,7 @@ def model_retry_config(
     ),
     is_auth_failure: Callable[[Exception], bool] | None = None,
     max_transient_retries: int | None = None,
+    is_rate_limit: Callable[[BaseException], bool] | None = None,
 ) -> ModelRetryConfig:
     # like max_retries the field has no lower bound: a negative cap allows no
     # transient retries, as 0 does
@@ -186,6 +187,10 @@ def model_retry_config(
             if result.kind == "rate_limit":
                 return True
         if max_transient_retries is not None:
+            # a boolean retry policy (`Model.should_retry`) says nothing of the
+            # kind, so `is_rate_limit` tells rate limits apart
+            if is_rate_limit is not None and is_rate_limit(ex):
+                return True
             # Tenacity gives each call its own statistics, even for concurrent
             # calls to the same function.
             stats = rs.retry_object.statistics
