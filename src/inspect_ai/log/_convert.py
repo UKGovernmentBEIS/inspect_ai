@@ -190,10 +190,17 @@ def _convert_to_format(
 
 
 def _check_atif_dirs(logs: list[str], output_dir: str) -> None:
-    """Raise when two logs would write to one ATIF directory (logs with one stem)."""
+    """Raise when two logs would write to one ATIF directory (logs with one stem).
+
+    Logs whose status ATIF does not convert are skipped by the conversion, so
+    they are left out.
+    """
+    from inspect_ai.log._formats._atif_mapping import ATIF_STATUSES
+
     by_dir: dict[str, list[str]] = {}
     for log in logs:
-        by_dir.setdefault(atif_dir(log, output_dir), []).append(log)
+        if read_eval_log(log, header_only=True).status in ATIF_STATUSES:
+            by_dir.setdefault(atif_dir(log, output_dir), []).append(log)
     shared = {target: names for target, names in by_dir.items() if len(names) > 1}
     if shared:
         raise ValueError(
