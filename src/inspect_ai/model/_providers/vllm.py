@@ -32,7 +32,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageUser,
 )
 from inspect_ai.model._generate_config import GenerateConfig
-from inspect_ai.model._model import RetryDecision
+from inspect_ai.model._model import AttemptTimeoutError, RetryDecision
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.tool._tool_choice import ToolChoice
@@ -40,6 +40,7 @@ from inspect_ai.tool._tool_info import ToolInfo
 
 from ._vllm_lora import (
     VLLMServer,
+    _normalize_api_base,
     _vllm_servers,
     ensure_adapter_loaded,
     get_adapter_rank,
@@ -203,7 +204,11 @@ class VLLMAPI(OpenAICompatibleAPI):
         # Get or create the shared server entry for this base model
         # and incrementally update LoRA config.
         endpoint = self._init_base_url
-        server_key = (self.base_model, endpoint) if endpoint else self.base_model
+        server_key = (
+            (self.base_model, _normalize_api_base(endpoint))
+            if endpoint
+            else self.base_model
+        )
         self._server = _vllm_servers.setdefault(server_key, VLLMServer())
         if self.adapter:
             self._server.enable_lora = True
@@ -250,13 +255,15 @@ class VLLMAPI(OpenAICompatibleAPI):
                 server.process = process
                 server.port = port
 
+        # Share the adapter lock, but preserve each client's API path.
+        client_url = self._init_base_url or server.base_url
         super().__init__(
             model_name=self.base_model,
-            base_url=server.base_url,
+            base_url=client_url,
             api_key=self.api_key,
             config=self._init_config,
             service="vLLM",
-            service_base_url=server.base_url,
+            service_base_url=client_url,
             client_timeout=self._client_timeout,
         )
         if self.adapter:
@@ -310,9 +317,15 @@ class VLLMAPI(OpenAICompatibleAPI):
 
     @override
     async def _prepare_context_window(
-        self, input: list[ChatMessage] | None = None
+        self,
+        input: list[ChatMessage] | None = None,
+        *,
+        attempt_timeout: int | None = None,
     ) -> None:
-        await self._ensure_server_started()
+        with anyio.move_on_after(attempt_timeout) as startup:
+            await self._ensure_server_started()
+        if startup.cancel_called:
+            raise AttemptTimeoutError(attempt_timeout)
         await self._register_context_window()
 
     async def _resolve_server_off_loop(self) -> None:

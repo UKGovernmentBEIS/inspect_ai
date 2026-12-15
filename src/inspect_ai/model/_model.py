@@ -436,7 +436,10 @@ class ModelAPI(abc.ABC):
     """Input capacity discovered from this endpoint, independent of the catalog."""
 
     async def _prepare_context_window(
-        self, input: list[ChatMessage] | None = None
+        self,
+        input: list[ChatMessage] | None = None,
+        *,
+        attempt_timeout: int | None = None,
     ) -> None:
         """Let providers discover their context window before compaction or dispatch."""
 
@@ -2282,7 +2285,9 @@ class Model:
                     # A provider's metadata probe has its own timeout. The generation
                     # attempt must still have its entire budget when the probe returns.
                     if not fetching:
-                        await self.api._prepare_context_window(input)
+                        await self.api._prepare_context_window(
+                            input, attempt_timeout=attempt_timeout
+                        )
 
                     # innermost: a call through a sentinel sidecar that is
                     # stopped as its request is sent ends there, on the error

@@ -510,6 +510,7 @@ def test_redacted_base_url_is_kept_for_the_log(
 async def test_lazy_vllm_keeps_endpoint_from_construction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
     first = "http://localhost:8001/v1"
     monkeypatch.setenv("VLLM_BASE_URL", first)
     api = VLLMAPI("acme/endpoint-test")
@@ -548,3 +549,49 @@ async def test_preloaded_adapter_keeps_qualified_context_override(
         info = get_model_info(model)
         assert info is not None and info.input_tokens == 2048
         assert _get_model_info_direct("vllm/acme/base") is None
+
+
+@pytest.mark.parametrize("suffix", ["/v1/", ""])
+async def test_vllm_shares_server_key(
+    monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    root = "http://localhost:8001"
+    first = VLLMAPI("acme/model", base_url=root + "/v1")
+    second = VLLMAPI("acme/model", base_url=root + suffix)
+    try:
+        assert first._server is second._server
+        await first.proxy_endpoint()
+        await second.proxy_endpoint()
+        assert second.base_url == root + suffix
+    finally:
+        await first.aclose()
+        await second.aclose()
+
+
+async def test_vllm_startup_wait_obeys_attempt_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tenacity
+
+    from inspect_ai.model._model import AttemptTimeoutError
+
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    async with get_model(
+        "vllm/acme/locked", base_url="http://localhost:8001/v1", memoize=False
+    ) as model:
+        api = cast(VLLMAPI, model.api)
+        async with anyio.create_task_group() as group:
+
+            async def hold_lock(*, task_status: TaskStatus[None]) -> None:
+                async with api._server._init_lock:
+                    task_status.started()
+                    await anyio.sleep_forever()
+
+            await group.start(hold_lock)
+            with anyio.fail_after(4), pytest.raises(tenacity.RetryError) as error:
+                await model.generate(
+                    "hello", config=GenerateConfig(attempt_timeout=1, max_retries=0)
+                )
+            group.cancel_scope.cancel()
+        assert isinstance(error.value.last_attempt.exception(), AttemptTimeoutError)

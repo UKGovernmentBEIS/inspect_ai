@@ -311,7 +311,10 @@ class SGLangAPI(OpenAICompatibleAPI):
 
     @override
     async def _prepare_context_window(
-        self, input: list[ChatMessage] | None = None
+        self,
+        input: list[ChatMessage] | None = None,
+        *,
+        attempt_timeout: int | None = None,
     ) -> None:
         await self._register_context_window()
 

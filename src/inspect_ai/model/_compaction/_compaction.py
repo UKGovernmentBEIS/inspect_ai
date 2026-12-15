@@ -8,6 +8,7 @@ import anyio
 from pydantic import BaseModel, Field
 
 from inspect_ai._util.error import exception_message
+from inspect_ai._util.logger import warn_once
 from inspect_ai.tool import Tool, ToolDef, ToolInfo, ToolSource
 from inspect_ai.util._checkpoint import Checkpointer
 from inspect_ai.util._checkpoint.checkpointer_noop import _NoopCheckpointer
@@ -165,10 +166,11 @@ def compaction(
                 and strategy.threshold <= 1
                 and "INSPECT_DISABLE_MODEL_API" not in os.environ
             ):
-                target_model._refuse_redacted_credentials(
-                    target_model._resolve_config(None)
+                config = target_model._resolve_config(None)
+                target_model._refuse_redacted_credentials(config)
+                await target_model.api._prepare_context_window(
+                    attempt_timeout=config.attempt_timeout
                 )
-                await target_model.api._prepare_context_window()
             threshold = _resolve_threshold(target_model, strategy.threshold)
             memory_warning_threshold = int(0.9 * threshold)
 
@@ -512,8 +514,9 @@ def _resolve_threshold(model: Model, threshold: int | float) -> int:
         # Look up the model's input token capacity
         context_window = get_model_input_tokens(model)
         if context_window is None:
-            logger.warning(
-                f"Unable to determine context window for {model} (falling back to default of {DEFAULT_CONTEXT_WINDOW})"
+            warn_once(
+                logger,
+                f"Unable to determine context window for {model} (falling back to default of {DEFAULT_CONTEXT_WINDOW})",
             )
             context_window = DEFAULT_CONTEXT_WINDOW
 

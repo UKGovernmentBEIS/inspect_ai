@@ -592,8 +592,9 @@ async def test_sglang_empty_base_url_returns_without_latching(
 
 @pytest.mark.parametrize("provider", ["vllm", "sglang"])
 async def test_served_windows_are_local_to_each_server(
-    isolated_model_registry: None, provider: str
+    isolated_model_registry: None, provider: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
     name = "acme/shared-server-model"
     with (
         _stub_sglang_server(name, 4096) as (a, _),
