@@ -83,10 +83,6 @@ async def check_writable(
         return
     for path in paths:
         if await fs.exists(path):
-            raise _exists(path)
-
-
-def _exists(path: str) -> FileExistsError:
-    return FileExistsError(
-        f"Output file {path} already exists (convert with overwrite to replace it)"
-    )
+            raise FileExistsError(
+                f"Output file {path} already exists (convert with overwrite to replace it)"
+            )
