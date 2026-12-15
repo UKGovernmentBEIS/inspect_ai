@@ -43,4 +43,3 @@ def test_llama31_tool_prompt_leaves_out_tool_options() -> None:
     function = tool_function_dump(_tool())
     assert json.dumps(function, indent=2) in system.text
     assert "defer_loading" not in system.text
-
