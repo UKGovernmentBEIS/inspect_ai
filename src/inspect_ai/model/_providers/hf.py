@@ -43,7 +43,8 @@ from inspect_ai._util.content import (
 from inspect_ai._util.trace import trace_action
 from inspect_ai.model._reasoning import emulate_reasoning_history
 from inspect_ai.tool import ToolChoice, ToolInfo
-from inspect_ai.util._json import JSON_SCHEMA_EXTENDED_FIELDS, json_schema_dump
+from inspect_ai.tool._tool_info import tool_function_dump
+from inspect_ai.util._json import JSON_SCHEMA_EXTENDED_FIELDS
 
 from .._chat_message import ChatMessage, ChatMessageAssistant
 from .._generate_config import GenerateConfig
@@ -499,7 +500,7 @@ class HuggingFaceAPI(ModelAPI):
         hf_messages = copy.deepcopy(emulate_reasoning_history(messages))
         if len(tools) > 0:
             tools_list = [
-                json_schema_dump(tool, exclude=JSON_SCHEMA_EXTENDED_FIELDS)
+                tool_function_dump(tool, exclude=JSON_SCHEMA_EXTENDED_FIELDS)
                 for tool in tools
             ]
             family = self.model_family().lower()

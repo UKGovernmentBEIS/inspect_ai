@@ -158,6 +158,10 @@ workspace, runs the viewer's checks and `prepublishOnly`, and uploads the
 packed tarball. Each publish job only checks the downloaded files against the
 release tag and uploads them; neither builds anything or installs the
 project's dependencies. A tarball publish runs no npm lifecycle scripts.
+The npm publish job also refuses a tarball with a member outside `package/`,
+a `..` component, a duplicate member or a second `package.json`, and a
+manifest that sets `publishConfig` or `tag`; it always passes the npm
+registry to `npm publish`.
 
 Trusted publishers: PyPI matches the workflow file that runs the publishing
 job, so `release.yml` and `publish.yml` each need a PyPI publisher. npm matches

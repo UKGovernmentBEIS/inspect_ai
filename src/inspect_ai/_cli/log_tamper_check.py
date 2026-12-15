@@ -69,10 +69,7 @@ def tamper_check_command(
     if log_dir is None:
         raise click.UsageError("Missing argument 'LOG_DIR'.")
 
-    try:
-        report = tamper_check_store(tamper_evident_store, log_dir)
-    except UnreadableRecordError as ex:
-        raise PrerequisiteError(str(ex)) from ex
+    report = tamper_check_store(tamper_evident_store, log_dir)
     for key in report.stopped:
         click.echo(
             f"stopped {key}: No closing record: cut short, or its host stopped writing."
