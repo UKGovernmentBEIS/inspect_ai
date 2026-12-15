@@ -451,7 +451,7 @@ The members a record owns are exactly those its listing names under its key.
 
 **A sample record in an `.eval` log and the members its listing names are one
 unit on the paths in the goals:** wherever one of them writes a record, its
-listed members, are in the same log; wherever it drops or supersedes a record,
+listed members are in the same log; wherever it drops or supersedes a record,
 the members only that record named are dead; where excluded sample bodies must
 not reach the destination (a restricted retry seed), neither do their
 artifacts. Members are copied as the source holds them; content is verified by
