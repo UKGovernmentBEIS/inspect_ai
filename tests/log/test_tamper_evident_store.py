@@ -38,10 +38,12 @@ from test_helpers.tamper_evident_agents import (
     scripted_output,
 )
 from test_helpers.tamper_evident_gates import cancel_gates
+from test_helpers.tamper_evident_http import HttpServerStore, http_tamper_evident_server
 from test_helpers.tamper_evident_moto import (
     BUCKET,
     CliResult,
     MotoStore,
+    StoreUnderTest,
     moto_tamper_evident_store,
 )
 from test_helpers.utils import is_docker_installed
@@ -207,17 +209,37 @@ def evalhost_env(moto_store: MotoStore, monkeypatch: pytest.MonkeyPatch) -> Moto
     return store
 
 
-def tamper_check(store: MotoStore, log_dir: Path) -> TamperCheckReport:
+@pytest.fixture(params=["s3", "http"])
+def any_store_env(
+    request: pytest.FixtureRequest,
+    moto_store: MotoStore,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[StoreUnderTest]:
+    """The eval host's environment for a store of the test's own: S3 on moto, or the HTTP folder server."""
+    if request.param == "s3":
+        store: StoreUnderTest = replace(
+            moto_store, url=f"s3://{BUCKET}/{uuid.uuid4().hex}"
+        )
+        for key, value in store.host_env().items():
+            monkeypatch.setenv(key, value)
+        yield store
+        return
+    root = tmp_path_factory.mktemp("store")
+    with http_tamper_evident_server(root) as endpoint:
+        store = HttpServerStore(endpoint)
+        for key, value in store.host_env().items():
+            monkeypatch.setenv(key, value)
+        yield store
+
+
+def tamper_check(store: StoreUnderTest, log_dir: Path) -> TamperCheckReport:
     return store.tamper_check(log_dir)
 
 
-def logged_samples(store: MotoStore, eval_id: str) -> list[str]:
+def logged_samples(store: StoreUnderTest, eval_id: str) -> list[str]:
     """The samples the eval closing record lists as in the .eval file."""
-    body = (
-        store.client(store.admin)
-        .get_object(Bucket=BUCKET, Key=f"{store.prefix}/{eval_id}/{CLOSING}")["Body"]
-        .read()
-    )
+    body = store.read(f"{eval_id}/{CLOSING}")
     return EvalClosingRecord.model_validate_json(body).logged
 
 
@@ -227,7 +249,11 @@ TamperCheckCli = Callable[..., CliResult]
 @pytest.fixture
 def tamper_check_cli() -> TamperCheckCli:
     """Runs `inspect log tamper-check` (a subprocess)."""
-    return MotoStore.tamper_check_cli
+
+    def run(store: StoreUnderTest, log_dir: str | Path) -> CliResult:
+        return store.tamper_check_cli(log_dir)
+
+    return run
 
 
 class CleanRun(NamedTuple):
@@ -256,11 +282,7 @@ class CleanRun(NamedTuple):
         ).records
 
     def read(self, key: str) -> bytes:
-        s3 = self.store.client(self.store.admin)
-        body: bytes = s3.get_object(Bucket=BUCKET, Key=f"{self.store.prefix}/{key}")[
-            "Body"
-        ].read()
-        return body
+        return self.store.read(key)
 
     def put(self, key: str, body: str | bytes, if_none_match: bool = True) -> None:
         """Put as the eval host: it can add keys, never read or delete them."""
@@ -300,6 +322,31 @@ def clean_run(evalhost_env: MotoStore, tmp_path: Path) -> CleanRun:
     assert log.status == "success", log.error
     assert tamper_check(evalhost_env, tmp_path).findings == []
     return CleanRun(evalhost_env, tmp_path, log)
+
+
+class StoreRun(NamedTuple):
+    """``CleanRun`` on any store: the run, without access to the store's records."""
+
+    store: StoreUnderTest
+    log_dir: Path
+    log: EvalLog
+
+    @property
+    def eval_id(self) -> str:
+        return self.log.eval.eval_id
+
+    @property
+    def location(self) -> Path:
+        return Path(self.log.location)
+
+
+@pytest.fixture
+def any_clean_run(any_store_env: StoreUnderTest, tmp_path: Path) -> StoreRun:
+    """``clean_run`` on S3 or on the HTTP store."""
+    log = run(agent_task(samples=1), tmp_path, tamper_evident_store=any_store_env.url)
+    assert log.status == "success", log.error
+    assert tamper_check(any_store_env, tmp_path).findings == []
+    return StoreRun(any_store_env, tmp_path, log)
 
 
 def edit_sample(clean: CleanRun, edit: Callable[[EvalSample], None]) -> None:
@@ -1388,7 +1435,7 @@ def failures(tmp_path: Path) -> Iterator[Path]:
 
 
 def retried_task_run(
-    store: MotoStore, log_dir: Path, failures: Path, s0_failures: int
+    store: StoreUnderTest, log_dir: Path, failures: Path, s0_failures: int
 ) -> EvalLog:
     """First eval of `retried_task`: s1 succeeds, then s0 fails and stops the eval."""
     failures.write_text(json.dumps({"s0": s0_failures}))
@@ -1405,7 +1452,7 @@ def retried_task_run(
 
 
 def test_eval_retry_has_no_findings(
-    evalhost_env: MotoStore,
+    any_store_env: StoreUnderTest,
     tmp_path: Path,
     tamper_check_cli: TamperCheckCli,
     failures: Path,
@@ -1416,19 +1463,19 @@ def test_eval_retry_has_no_findings(
     the eval it reused samples from; the second retry's names the first
     retry, whose own names the first eval, where the records are.
     """
-    log = retried_task_run(evalhost_env, tmp_path, failures, s0_failures=2)
-    assert logged_samples(evalhost_env, log.eval.eval_id) == ["s0.1", "s1.1"]
+    log = retried_task_run(any_store_env, tmp_path, failures, s0_failures=2)
+    assert logged_samples(any_store_env, log.eval.eval_id) == ["s0.1", "s1.1"]
     for status in ["error", "success"]:
         log = eval_retry(
             log,
             log_dir=str(tmp_path),
             display="none",
-            tamper_evident_store=evalhost_env.url,
+            tamper_evident_store=any_store_env.url,
         )[0]
         assert log.status == status, log.error
-        assert logged_samples(evalhost_env, log.eval.eval_id) == ["s0.1", "s1.1"]
+        assert logged_samples(any_store_env, log.eval.eval_id) == ["s0.1", "s1.1"]
 
-    result = tamper_check_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(any_store_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert "3 eval(s), 6 sample(s) compared, 0 finding(s)." in result.output
@@ -1479,7 +1526,10 @@ def test_retry_stops_reused_sample_not_logged(
 
 
 def test_eval_set_retry_settles_stopped_sample(
-    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
+    any_store_env: StoreUnderTest,
+    tmp_path: Path,
+    tamper_check_cli: TamperCheckCli,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """s1 writes a record and the host dies: eval_set's retry closes s1, and the crashed eval stays inconclusive.
 
@@ -1510,15 +1560,15 @@ def test_eval_set_retry_settles_stopped_sample(
             "display='none', max_samples=1, tamper_evident_store=sys.argv[3])",
             str(task_file),
             str(log_dir),
-            evalhost_env.url,
+            any_store_env.url,
         ],
         capture_output=True,
         text=True,
         timeout=120,
     )
     assert exited.returncode == 17, exited.stderr
-    (crashed_id,) = tamper_check(evalhost_env, log_dir).evals
-    report = tamper_check(evalhost_env, log_dir)
+    (crashed_id,) = tamper_check(any_store_env, log_dir).evals
+    report = tamper_check(any_store_env, log_dir)
     assert report.inconclusive_evals == [crashed_id]
     assert report.inconclusive_samples == [f"{crashed_id}/s1.1"]
 
@@ -1529,17 +1579,17 @@ def test_eval_set_retry_settles_stopped_sample(
         log_dir=str(log_dir),
         display="none",
         max_samples=1,
-        tamper_evident_store=evalhost_env.url,
+        tamper_evident_store=any_store_env.url,
     )
     assert succeeded
-    result = tamper_check_cli(evalhost_env, log_dir)
+    result = tamper_check_cli(any_store_env, log_dir)
     assert result.exit_code == 0, result.output
     assert result.findings() == [], result.output
     assert [crashed_id, f"{crashed_id}/s1.1/1"] == result.stopped(), result.output
     assert result.listed("inconclusive") == [], result.output
     assert "\nNo evidence of tampering, but 1 eval inconclusive.\n" in result.output
 
-    (retry_id,) = set(tamper_check(evalhost_env, log_dir).evals) - {crashed_id}
+    (retry_id,) = set(any_store_env.tamper_check(log_dir).evals) - {crashed_id}
     record = json.loads(
         SampleRecord(
             eval_id=retry_id,
@@ -1551,13 +1601,10 @@ def test_eval_set_retry_settles_stopped_sample(
     )
     record["version"] = STORE_VERSION + 1
     key = f"{retry_id}/s0.1/1/1"
-    evalhost_env.client(evalhost_env.evalhost).put_object(
-        Bucket=BUCKET,
-        Key=f"{evalhost_env.prefix}/{key}",
-        Body=json.dumps(record),
-        IfNoneMatch="*",
-    )
-    result = tamper_check_cli(evalhost_env, log_dir)
+    for name, value in any_store_env.host_env().items():
+        monkeypatch.setenv(name, value)
+    store_from_url(any_store_env.url).write(key, json.dumps(record).encode())
+    result = tamper_check_cli(any_store_env, log_dir)
     assert_fails_with(result, "unreadable_record")
     assert result.listed("unreadable_record") == [key], result.output
     assert result.listed("inconclusive") == [], result.output
@@ -3332,14 +3379,14 @@ def test_edit_score_one_to_true(
     assert "differs in ['score']" in result.output
 
 
-def eval_nonce(store: MotoStore, eval_id: str) -> str:
+def eval_nonce(store: StoreUnderTest, eval_id: str) -> str:
     """`inspect log tamper-check --nonce` (a subprocess), with the checker's keys."""
     result = subprocess.run(
         [
             *[sys.executable, "-m", "inspect_ai", "log", "tamper-check"],
             *["--nonce", eval_id, "--store", store.url],
         ],
-        env={**os.environ, **store.env(store.checker)},
+        env={**os.environ, **store.checker_env()},
         capture_output=True,
         text=True,
     )
@@ -3378,7 +3425,7 @@ def rescore(
     log_file: Path,
     action: str,
     *options: str,
-    store: MotoStore | None,
+    store: StoreUnderTest | None,
     nonce: str | None = None,
     scorer: str = "match",
 ) -> None:
@@ -3420,7 +3467,7 @@ def rescored_lines(result: CliResult) -> list[str]:
     ],
 )
 def test_rescore_has_no_findings(
-    clean_run: CleanRun,
+    any_clean_run: StoreRun,
     tamper_check_cli: TamperCheckCli,
     actions: list[str],
     stream: bool,
@@ -3435,12 +3482,12 @@ def test_rescore_has_no_findings(
     """
     for action in actions:
         rescore(
-            clean_run.location,
+            any_clean_run.location,
             action,
             *(["--stream"] if stream else []),
-            store=clean_run.store,
+            store=any_clean_run.store,
         )
-    log = read_eval_log(clean_run.location)
+    log = read_eval_log(any_clean_run.location)
     assert log.samples and log.samples[0].scores
     expected_scores = reduce(
         lambda names, action: (
@@ -3453,7 +3500,7 @@ def test_rescore_has_no_findings(
     )
     assert set(log.samples[0].scores) == expected_scores
 
-    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(any_clean_run.store, any_clean_run.log_dir)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert result.stopped() == []
@@ -3462,9 +3509,9 @@ def test_rescore_has_no_findings(
         f"({action})" for action in actions
     )
     assert all(
-        line.startswith(f"rescored {clean_run.eval_id} by ") for line in rescored
+        line.startswith(f"rescored {any_clean_run.eval_id} by ") for line in rescored
     )
-    assert f"original_results {clean_run.eval_id}: includes accuracy=1.0" in (
+    assert f"original_results {any_clean_run.eval_id}: includes accuracy=1.0" in (
         result.output
     )
 
