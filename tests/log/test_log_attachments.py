@@ -1641,7 +1641,7 @@ def test_summary_input_keeps_literal_reference_text(
     # `named` names the system prompt's attachment; `chained` names the
     # attachment that holds `named` once it is stored as a literal
     named = f"{protocol}{_LITERAL_KEY}"
-    chained = f"attachment://{mm3_hash(named)}"
+    chained = f"attachment://{content_key(named)}"
     texts = [
         _LITERAL_SYSTEM_PROMPT,
         "attachment://ordinary-user-text",
@@ -1671,6 +1671,10 @@ def test_summary_input_keeps_literal_reference_text(
     def input_texts(input: str | list[ChatMessage]) -> list[str]:
         assert isinstance(input, list)
         return [message.text for message in input]
+
+    stored = read_eval_log(log.location)
+    assert stored.samples
+    assert stored.samples[0].attachments[content_key(named)] == named
 
     # the summaries the recorder stored
     [summary] = read_eval_log_sample_summaries(log.location)
@@ -1793,7 +1797,7 @@ def test_rescoring_fully_read_log_keeps_literal_reference_text(
 ) -> None:
     # the earlier reply names the attachment the grader's text is stored in
     grader_text = "tc://ordinary-grader-text"
-    reply = f"attachment://{mm3_hash(grader_text)}"
+    reply = f"attachment://{content_key(grader_text)}"
     log_file = _run_literal_eval(str(tmp_path), log_format, reply)
 
     scored = score(
@@ -1804,6 +1808,9 @@ def test_rescoring_fully_read_log_keeps_literal_reference_text(
     )
     rescored = os.path.join(tmp_path, f"rescored.{log_format}")
     write_eval_log(scored, rescored)
+    stored = read_eval_log(rescored)
+    assert stored.samples
+    assert stored.samples[0].attachments[content_key(grader_text)] == grader_text
 
     reread = read_eval_log(rescored, resolve_attachments=True)
     assert reread.samples

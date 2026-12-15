@@ -3097,7 +3097,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
     """
     from types import SimpleNamespace
 
-    from inspect_ai._util.hash import mm3_hash
+    from inspect_ai._util.hash import content_key
     from inspect_ai.event._pool import materialize_pooled_events
     from inspect_ai.log._condense import (
         ATTACHMENT_PROTOCOL,
@@ -3116,7 +3116,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
     from inspect_ai.util._checkpoint.hydrate import _load_host_state, _push_host_state
 
     prompt = "You are a careful assistant who answers in full. " * 4
-    literal = f"{ATTACHMENT_PROTOCOL}{mm3_hash(prompt)}"
+    literal = f"{ATTACHMENT_PROTOCOL}{content_key(prompt)}"
     model = get_model(
         "mockllm/model",
         custom_outputs=[ModelOutput.from_content("mockllm/model", literal)],
@@ -3153,6 +3153,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
         await model.generate(
             [ChatMessageSystem(content=prompt), ChatMessageUser(content=literal)]
         )
+        assert live.attachments[content_key(prompt)] == prompt
         live._event(SpanEndEvent(id="checkpoint-1"))
     finally:
         _transcript.reset(token)
@@ -3240,7 +3241,7 @@ async def test_checkpoint_seed_keeps_literal_reference_text(
     The store is seeded from the transcript's resident events, or from the
     sample buffer once a bounded transcript has evicted events.
     """
-    from inspect_ai._util.hash import mm3_hash
+    from inspect_ai._util.hash import content_key
     from inspect_ai.event._pool import materialize_pooled_events
     from inspect_ai.log._condense import (
         ATTACHMENT_PROTOCOL,
@@ -3257,7 +3258,7 @@ async def test_checkpoint_seed_keeps_literal_reference_text(
     from inspect_ai.util._checkpoint._layout import host_context
 
     prompt = "You are a careful assistant who answers in full. " * 4
-    literal = f"{ATTACHMENT_PROTOCOL}{mm3_hash(prompt)}"
+    literal = f"{ATTACHMENT_PROTOCOL}{content_key(prompt)}"
     model = get_model(
         "mockllm/model",
         custom_outputs=[ModelOutput.from_content("mockllm/model", literal)],
@@ -3282,6 +3283,7 @@ async def test_checkpoint_seed_keeps_literal_reference_text(
         await model.generate(
             [ChatMessageSystem(content=prompt), ChatMessageUser(content=literal)]
         )
+        assert live.attachments[content_key(prompt)] == prompt
         live._event(InfoEvent(data="later"))
         assert live.history.resident_events_truncated == (source == "buffer")
 

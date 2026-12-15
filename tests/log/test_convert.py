@@ -18,7 +18,7 @@ from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.content import ContentImage, ContentText
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import filesystem, to_uri
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key, mm3_hash
 from inspect_ai.dataset import Sample
 from inspect_ai.event import (
     Event,
@@ -1699,7 +1699,7 @@ def test_convert_chunked_cli_hidden():
 def test_convert_chunked_keeps_literal_reference_text(tmp_path: pathlib.Path):
     """A reply that reads like a reference survives chunking; real refs still resolve."""
     system_prompt = "You are a careful assistant who answers in full. " * 4
-    literal = f"attachment://{mm3_hash(system_prompt)}"
+    literal = f"attachment://{content_key(system_prompt)}"
     # holds a reference as part of a longer string
     quoted = f"Please explain {literal} to me."
     model = get_model(
@@ -1720,6 +1720,9 @@ def test_convert_chunked_keeps_literal_reference_text(tmp_path: pathlib.Path):
         task, model=model, log_dir=str(tmp_path / "logs"), display="none"
     )
     assert log.location
+    stored = read_eval_log(log.location)
+    assert stored.samples
+    assert stored.samples[0].attachments[content_key(system_prompt)] == system_prompt
 
     output_dir = tmp_path / "chunked"
     convert_eval_logs_to_chunked(log.location, str(output_dir), chunk_size=_CHUNK_SIZE)
@@ -1833,9 +1836,9 @@ def test_convert_chunked_keeps_raw_fields_that_read_like_references(
     """Plain fields stay as written when a literal names an attachment; references still renumber."""
     system_prompt = "You are a careful assistant who answers in full. " * 4
     image = "data:image/png;base64," + ("A" * 200)
-    first = f"attachment://{mm3_hash(system_prompt)}"
+    first = f"attachment://{content_key(system_prompt)}"
     # names the attachment that holds `first`, which is stored as a literal
-    final = f"attachment://{mm3_hash(first)}"
+    final = f"attachment://{content_key(first)}"
 
     @tool
     def echo() -> Tool:
@@ -1893,6 +1896,10 @@ def test_convert_chunked_keeps_raw_fields_that_read_like_references(
         task, model=model, log_dir=str(tmp_path / "logs"), display="none"
     )
     assert log.location
+    stored = read_eval_log(log.location)
+    assert stored.samples
+    assert stored.samples[0].attachments[content_key(system_prompt)] == system_prompt
+    assert stored.samples[0].attachments[content_key(first)] == first
 
     # add event metadata and a copy of the events as retry history, then
     # write the fully read sample back
