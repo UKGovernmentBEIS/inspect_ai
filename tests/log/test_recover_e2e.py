@@ -2192,6 +2192,16 @@ async def test_recovery_keeps_literal_reference_text_in_summary_input(
     prompt = "You are a careful assistant who answers in full. " * 4
     literal = f"{protocol}{content_key(prompt)}"
 
+    def assert_prompt_pooled(buffer: SampleBufferDatabase) -> None:
+        import sqlite3
+
+        with sqlite3.connect(buffer.db_path) as conn:
+            rows = conn.execute(
+                "SELECT content FROM attachments WHERE sample_id = ? AND hash = ?",
+                ("s1", content_key(prompt)),
+            ).fetchall()
+        assert rows == [(prompt,)]
+
     async with AsyncFilesystem():
         with tempfile.TemporaryDirectory() as temp_dir:
             output_path = await _recover_sample(
@@ -2203,6 +2213,7 @@ async def test_recovery_keeps_literal_reference_text_in_summary_input(
                     ChatMessageSystem(content=prompt),
                     ChatMessageUser(content=literal),
                 ],
+                before_crash=assert_prompt_pooled,
             )
             recovered = await read_eval_log_async(output_path, resolve_attachments=True)
 
