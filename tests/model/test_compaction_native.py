@@ -54,7 +54,7 @@ from inspect_ai.model._providers.anthropic import (
 from inspect_ai.model._providers.mockllm import MockLLM
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import ToolInfo
-from inspect_ai.util import Limit, cost_limit, token_limit
+from inspect_ai.util import Limit, _concurrency, cost_limit, token_limit
 from inspect_ai.util._limit import (
     LimitExceededError,
     record_model_cost,
@@ -421,6 +421,40 @@ async def test_native_compaction_transient_retry_limit(
     else:
         await model.compact(_sample_messages(), [])
         assert len(calls) == 2
+
+
+async def test_native_compaction_keeps_the_limit_it_had_at_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A change to the model's config while compaction waits for a connection doesn't apply."""
+    calls = patch_compact(
+        monkeypatch,
+        [ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)],
+        fail=[CompactRetryError("server error")],
+    )
+    waiting = anyio.Event()
+    proceed = anyio.Event()
+    original = _concurrency.get_or_create_semaphore
+
+    async def delayed(*args: Any, **kwargs: Any) -> Any:
+        waiting.set()
+        await proceed.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(_concurrency, "get_or_create_semaphore", delayed)
+    init_transcript(Transcript())
+    model = get_model(
+        "mockllm/model", config=GenerateConfig(max_retries=1), memoize=False
+    )
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(model.compact, _sample_messages(), [])
+        await waiting.wait()
+        model.config.max_transient_retries = 0
+        proceed.set()
+
+    assert len(calls) == 2
+    failed, _ = _model_events(transcript().events)
+    assert failed.config.max_transient_retries is None
 
 
 @pytest.mark.parametrize(

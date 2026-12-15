@@ -140,7 +140,6 @@ from .eval_set_manifest import (
     TaskLogVerdict,
     build_eval_set_capture,
     eval_set_capture_requested,
-    model_dicts_without_transient_retry_limit,
     samples_selected,
     task_args_hash,
 )
@@ -2669,9 +2668,7 @@ def task_identifier(
                 step.model_copy(
                     update={
                         "params": None,
-                        "params_passed": model_dicts_without_transient_retry_limit(
-                            redact_model_dicts(step.params_passed)
-                        ),
+                        "params_passed": redact_model_dicts(step.params_passed),
                     }
                 )
                 for step in eval_plan.steps

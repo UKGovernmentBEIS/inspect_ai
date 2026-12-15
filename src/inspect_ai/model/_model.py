@@ -1809,6 +1809,9 @@ class Model:
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
         refuse_batch_transient_retries(config)
+        # copied at entry, so a change to the model's config while the call
+        # waits for a connection can't change the limits it retries under
+        retry_config = self._auxiliary_retry_config(config).model_copy()
 
         if not self.api._native_compaction_available():
             # raises the provider's NotImplementedError
@@ -1856,7 +1859,6 @@ class Model:
             f"{model_name}_compact", 10, key, False
         )
         async with _held_connection_slot(compact_sem.semaphore) as slot:
-            retry_config = self._auxiliary_retry_config(config)
             attempts = ModelAttempts()
             retry_refresh = _RetryCredentialRefresh(
                 self, retry_config.max_transient_retries
@@ -2920,7 +2922,8 @@ class Model:
             input=snapshot,
             tools=tools,
             tool_choice=tool_choice,
-            config=config,
+            # a copy, so a later attempt's hook can't change this event's config
+            config=config.model_copy(),
             output=output or pending_output or ModelOutput.from_content(model, ""),
             cache=cache,
             call=call,
