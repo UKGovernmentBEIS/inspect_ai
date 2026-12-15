@@ -325,6 +325,26 @@ def test_atif_result_joins_latest_proposing_step(tmp_path: pathlib.Path) -> None
     assert [r["content"] for r in results(steps[3])] == ["second"]
 
 
+def test_atif_cache_read_has_no_cost(tmp_path: pathlib.Path) -> None:
+    """Inspect's cache returns the stored output without a provider call."""
+    events: list[Event] = []
+    for cache in (None, "read"):
+        event = model_event([SYSTEM, USER], assistant("a"), cache=cache)
+        event.output.usage = ModelUsage(
+            input_tokens=10,
+            output_tokens=5,
+            total_tokens=18,
+            input_tokens_cache_read=3,
+            total_cost=0.015,
+        )
+        events.append(event)
+    steps = convert(tmp_path, events)["steps"]
+    billed, cached = [s["metrics"] for s in steps if s["source"] == "agent"]
+    # a billed call with cached prompt tokens keeps its cost
+    assert billed["cost_usd"] == 0.015 and billed["cached_tokens"] == 3
+    assert "cost_usd" not in cached
+
+
 def test_atif_bridged_tool_error_gives_its_message(tmp_path: pathlib.Path) -> None:
     call = assistant("", [("c1", "f")])
     reply = ChatMessageTool(

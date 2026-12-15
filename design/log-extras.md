@@ -301,7 +301,7 @@ the viewer does). A utility call that neither detects becomes an agent step.
 |---|---|
 | A system or user message, the first time its id is in a call's input | `source: "system"` / `"user"` step |
 | `ModelEvent` in an agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `reasoning_effort`, `tool_calls`, `model_name`, `metrics` |
-| `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd` |
+| `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd`, except for a read from Inspect's model output cache (`ModelEvent.cache == "read"`), which made no provider call |
 | Tool call ids | The id the agent received: `ModelEvent.agent_tool_call_ids` where the bridge set it, else the model's |
 | `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. A result joins the latest open call with its call id |
 | A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input (its error message when it has no text); none if no later call has it |

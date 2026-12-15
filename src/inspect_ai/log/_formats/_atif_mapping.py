@@ -475,7 +475,8 @@ def _metrics(event: ModelEvent) -> atif.Metrics | None:
         + (usage.input_tokens_cache_write or 0),
         completion_tokens=usage.output_tokens,
         cached_tokens=cache_read,
-        cost_usd=usage.total_cost,
+        # a cache read returns the stored output without a provider call
+        cost_usd=None if event.cache == "read" else usage.total_cost,
     )
 
 
