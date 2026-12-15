@@ -567,7 +567,7 @@ async def test_copy_payload_files_s3_to_local_keeps_empty_and_multipart_files(
         await get_file(self, remote, local)
 
     monkeypatch.setattr(AsyncFilesystem, "get_file", spy)
-    src = f"{S3_BUCKET}/old-eval.checkpoints/s__0"
+    src = f"{S3_BUCKET}/old-{uuid4().hex}.checkpoints/s__0"
     new = tmp_path / "staging"
     new.mkdir()
 
