@@ -5,7 +5,6 @@ import inspect
 import os
 import posixpath
 import re
-import stat
 import time
 from collections.abc import Iterable
 from functools import partial
@@ -605,23 +604,16 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
 
     if make_parents:
         os.makedirs(os.path.dirname(local), exist_ok=True)
-    # O_NONBLOCK: a FIFO at the name is refused below rather than waited on
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+    # the flags of a plain open for writing, and no link followed at the name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
     try:
-        try:
-            fd = os.open(local, flags | os.O_NONBLOCK, 0o666)
-        except BlockingIOError:
-            # a lease on the file: wait for it to be broken, as a plain open does
-            fd = os.open(local, flags, 0o666)
+        fd = os.open(local, flags, 0o666)
     except OSError as ex:
         # the check after the failed open only chooses the message
         if ex.errno in _NOFOLLOW_ERRNOS and os.path.islink(local):
             raise link_refused(local) from ex
         raise
     with os.fdopen(fd, "wb") as f:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError(f"{local} is not a regular file.")
-        os.ftruncate(fd, 0)
         f.write(data)
 
 
