@@ -864,6 +864,21 @@ def test_atif_refuses_a_log_stem_with_a_drive(tmp_path: pathlib.Path) -> None:
         atif_dir("s3://bucket/logs/C:x.eval", str(tmp_path / "out"))
 
 
+def test_atif_directory_conversion_refuses_stems_differing_only_by_case(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A case-insensitive volume (macOS, Windows) makes them one directory."""
+    events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
+    first = write_log(tmp_path / "logs" / "x" / "Run.eval", [sample(events, uuid="u1")])
+    second = write_log(
+        tmp_path / "logs" / "y" / "run.eval", [sample(events, uuid="u2")]
+    )
+    with pytest.raises(ValueError) as raised:
+        convert_eval_logs(str(tmp_path / "logs"), "atif", str(tmp_path / "out"))
+    assert first in str(raised.value) and second in str(raised.value)
+    assert not (tmp_path / "out").exists()
+
+
 def test_atif_directory_conversion_hides_merged_shards(tmp_path: pathlib.Path) -> None:
     events: list[Event] = [model_event([SYSTEM, USER], assistant("a"))]
     covered = write_log(

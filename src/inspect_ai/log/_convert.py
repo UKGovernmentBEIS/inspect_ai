@@ -200,14 +200,16 @@ def _check_atif_dirs(logs: list[str], output_dir: str) -> None:
     by_dir: dict[str, list[str]] = {}
     for log in logs:
         if read_eval_log(log, header_only=True).status in ATIF_STATUSES:
-            by_dir.setdefault(atif_dir(log, output_dir), []).append(log)
+            # casefolded, since a case-insensitive volume makes them one directory
+            by_dir.setdefault(atif_dir(log, output_dir).casefold(), []).append(log)
     shared = {target: names for target, names in by_dir.items() if len(names) > 1}
     if shared:
         raise ValueError(
             "These logs would write to one ATIF directory, since a log's ATIF "
             "directory is named from its file name: "
             + "; ".join(
-                f"{target}: {', '.join(names)}" for target, names in shared.items()
+                f"{atif_dir(names[0], output_dir)}: {', '.join(names)}"
+                for names in shared.values()
             )
             + ". Convert them separately, to different output directories."
         )
