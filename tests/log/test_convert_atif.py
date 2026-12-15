@@ -823,6 +823,9 @@ def test_atif_directory_conversion_refuses_logs_sharing_a_directory(
     "windows,output_dir,refused",
     [
         (True, "C:\\exports", True),
+        # a local URL is joined natively too
+        (True, "file:///C:/exports", True),
+        (True, "local://C:/exports", True),
         # a URL destination joins with "/", and POSIX takes "D:run" as a name
         (True, "memory://exports", False),
         (False, "/exports", False),

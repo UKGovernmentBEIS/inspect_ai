@@ -50,14 +50,20 @@ def atif_dir(log: str, output_dir: str) -> str:
     """The directory under `output_dir` that a log's ATIF files go to, named from its stem.
 
     Raises:
-        ValueError: On Windows, a local `output_dir` and a stem with a drive
+        ValueError: On Windows, a local `output_dir` (a path, `file://` or
+            `local://`) and a stem with a drive
             (`D:run`, from a remote log name): the join would place the
             directory on that drive, outside `output_dir`.
     """
     stem = posixpath.splitext(posixpath.basename(log.replace("\\", "/")))[0]
-    if _WINDOWS and not url_protocol(output_dir) and ntpath.splitdrive(stem)[0]:
+    if _WINDOWS and _local(output_dir) and ntpath.splitdrive(stem)[0]:
         raise ValueError(
             f"Log {log} has a file name with a drive, {stem!r}, which Windows "
             f"would join outside {output_dir}: rename it."
         )
     return output_path(output_dir, stem)
+
+
+def _local(output_dir: str) -> bool:
+    """`output_dir` is a local path or URL, which `output_path()` joins natively."""
+    return url_protocol(output_dir) in (None, "file", "local")
