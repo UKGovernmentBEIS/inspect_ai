@@ -181,9 +181,7 @@ def model_retry_config(
         if not result:
             return False
         if isinstance(result, RetryDecision):
-            # without `report_retry_wait` (a batcher's admin operations) the
-            # retry isn't the inherited sample's either: see on_before_sleep
-            result._report(qualified_model_name, sample=report_retry_wait)
+            result._report(qualified_model_name)
             if result.kind == "rate_limit":
                 return True
         if max_transient_retries is not None:
@@ -304,8 +302,7 @@ def batch_admin_retry_config(
     Also opts out of the per-sample retry-wait record
     (``report_retry_wait=False``): the batch worker inherits an arbitrary
     sample's context, and an admin-op backoff is not that sample's wait
-    (see the gate comment in :func:`model_retry_config`), and of the
-    per-sample retry count, for the same reason.
+    (see the gate comment in :func:`model_retry_config`).
 
     Leaves out ``config.max_transient_retries``: batch mode doesn't apply it.
     """

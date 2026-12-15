@@ -1998,10 +1998,6 @@ _EXPECTED_SELECTION_FIELDS[10] = {
     "overrides": _EXPECTED_SELECTION_FIELDS[9]["overrides"],
 }
 
-# v11 lets `overrides.generate_config` set `max_transient_retries`; the
-# containers' fields are unchanged.
-_EXPECTED_SELECTION_FIELDS[11] = _EXPECTED_SELECTION_FIELDS[10]
-
 
 def test_eval_set_selection_schema_stability() -> None:
     assert EVAL_SET_SELECTION_VERSION in _EXPECTED_SELECTION_FIELDS
@@ -2164,45 +2160,6 @@ def test_selection_field_is_gated_at_its_version(
         PrerequisiteError, match=f"schema version {version} but sets {field}"
     ):
         read_eval_set_selection(str(path))
-
-
-@pytest.mark.parametrize(
-    "version,generate_config,accepted",
-    [
-        (10, {"max_transient_retries": 0}, False),
-        (10, {"max_retries": 3}, True),
-        (11, {"max_transient_retries": 0}, True),
-    ],
-)
-def test_selection_transient_retry_override_is_gated_at_version_11(
-    tmp_path: Path, version: int, generate_config: dict[str, int], accepted: bool
-) -> None:
-    """A version 10 reader rejects the field, so a version 10 document may not set it."""
-    path = tmp_path / "selection.json"
-    path.write_text(
-        json.dumps(
-            {
-                "version": version,
-                "eval_set_id": "probe",
-                "tasks": [{"identifier": "a"}],
-                "overrides": {"generate_config": generate_config},
-            }
-        )
-    )
-
-    if accepted:
-        overrides = read_eval_set_selection(str(path)).overrides
-        assert overrides is not None and overrides.generate_config is not None
-        assert overrides.generate_config.model_dump(exclude_none=True) == (
-            generate_config
-        )
-    else:
-        with pytest.raises(
-            PrerequisiteError,
-            match="version 10 but sets "
-            "overrides.generate_config.max_transient_retries, added in version 11",
-        ):
-            read_eval_set_selection(str(path))
 
 
 def test_selection_dumped_for_an_older_version_reads_back(tmp_path: Path) -> None:

@@ -92,12 +92,13 @@ async def test_count_tokens_retry_limits(
     config: GenerateConfig,
     decision: bool | RetryDecision,
 ) -> None:
-    model = get_model("mockllm/model", memoize=False)
+    # token counting takes its retry limits from the model's own config
+    model = get_model("mockllm/model", config=config, memoize=False)
     count = AsyncMock(side_effect=[RuntimeError("retryable"), 3])
     monkeypatch.setattr(model.api, "count_tokens", count)
     monkeypatch.setattr(model.api, "should_retry", lambda ex: decision)
     with pytest.raises(RetryError):
-        await model.count_tokens("hello", config=config)
+        await model.count_tokens("hello")
     assert count.await_count == 1
 
 
@@ -110,65 +111,6 @@ async def test_model_retry_override(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(RuntimeError, match="do not retry"):
         await model.generate("hello")
     assert generate.await_count == 1
-
-
-async def test_transient_retry_limit_classifies_each_failure_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    model = get_model("mockllm/model", memoize=False)
-    generate = AsyncMock(
-        side_effect=[
-            RuntimeError("429"),
-            ModelOutput.from_content("mockllm/model", "ok"),
-        ]
-    )
-    monkeypatch.setattr(model.api, "generate", generate)
-    classified: list[BaseException] = []
-
-    def classify(ex: BaseException) -> RetryDecision:
-        # a classifier that reads state a first call consumes
-        first = ex not in classified
-        classified.append(ex)
-        return RetryDecision.rate_limit() if first else RetryDecision.no()
-
-    monkeypatch.setattr(model.api, "should_retry", classify)
-    config = GenerateConfig(max_transient_retries=0)
-    assert (await model.generate("hello", config=config)).completion == "ok"
-    assert len(classified) == 1
-
-
-async def test_transient_retry_limit_reuses_a_sidecar_check(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from inspect_ai.model import _model as model_module
-
-    model = get_model("mockllm/model", memoize=False)
-    generate = AsyncMock(
-        side_effect=[
-            RuntimeError("429"),
-            ModelOutput.from_content("mockllm/model", "ok"),
-        ]
-    )
-    monkeypatch.setattr(model.api, "generate", generate)
-    classified: list[BaseException] = []
-
-    def classify(ex: BaseException) -> RetryDecision:
-        first = ex not in classified
-        classified.append(ex)
-        return RetryDecision.rate_limit() if first else RetryDecision.no()
-
-    async def refused_output(
-        model: str, retryable: Any, *args: object, **kwargs: object
-    ) -> None:
-        # a sidecar that saw the attempt asks whether Inspect retries it
-        retryable()
-        return None
-
-    monkeypatch.setattr(model.api, "should_retry", classify)
-    monkeypatch.setattr(model_module, "refused_output", refused_output)
-    config = GenerateConfig(max_transient_retries=0)
-    assert (await model.generate("hello", config=config)).completion == "ok"
-    assert len(classified) == 1
 
 
 @pytest.mark.parametrize(

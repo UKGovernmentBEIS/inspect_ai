@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
-from pydantic import ValidationError
 from test_helpers.buffer import simulate_crashed_buffer_db
 
 from inspect_ai import Task, TaskSource, eval, eval_set, task
@@ -659,15 +658,6 @@ _EXPECTED_CAPTURE_FIELDS: dict[int, set[str]] = {
 }
 _EXPECTED_CAPTURE_FIELDS[4] = _EXPECTED_CAPTURE_FIELDS[3]
 
-# v5 changed neither field set: `overrides.generate_config` may carry
-# `max_transient_retries`, which a version 4 reader refuses.
-_EXPECTED_CAPTURE_TASK_FIELDS[5] = _EXPECTED_CAPTURE_TASK_FIELDS[4]
-_EXPECTED_CAPTURE_FIELDS[5] = _EXPECTED_CAPTURE_FIELDS[4]
-
-# generate-config fields an override may set, by the capture version that
-# added them (fields not listed here have been allowed since version 2)
-_CAPTURE_OVERRIDE_GENERATE_CONFIG_FIELD_INTRODUCED = {"max_transient_retries": 5}
-
 
 def test_eval_set_capture_schema_stability() -> None:
     assert EVAL_SET_CAPTURE_VERSION in _EXPECTED_CAPTURE_TASK_FIELDS
@@ -679,28 +669,8 @@ def test_eval_set_capture_schema_stability() -> None:
         set(EvalSetCapture.model_fields.keys())
         == _EXPECTED_CAPTURE_FIELDS[EVAL_SET_CAPTURE_VERSION]
     )
-    assert all(
-        introduced <= EVAL_SET_CAPTURE_VERSION
-        for introduced in _CAPTURE_OVERRIDE_GENERATE_CONFIG_FIELD_INTRODUCED.values()
-    )
     # empty task args hash (also pinned in test_task_identifier_version.py)
     assert (
         task_args_hash({})
         == "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
     )
-
-
-def test_eval_set_capture_refuses_transient_override_before_version_5() -> None:
-    def capture(version: int, generate_config: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "version": version,
-            "identifier_version": 1,
-            "options": {},
-            "overrides": {"generate_config": generate_config},
-            "tasks": [],
-        }
-
-    EvalSetCapture.model_validate(capture(4, {"max_retries": 1}))
-    EvalSetCapture.model_validate(capture(5, {"max_transient_retries": 1}))
-    with pytest.raises(ValidationError, match="needs capture version 5"):
-        EvalSetCapture.model_validate(capture(4, {"max_transient_retries": 1}))

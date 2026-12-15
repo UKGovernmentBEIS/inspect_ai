@@ -54,7 +54,7 @@ from inspect_ai.model._providers.anthropic import (
 from inspect_ai.model._providers.mockllm import MockLLM
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import ToolInfo
-from inspect_ai.util import Limit, _concurrency, cost_limit, token_limit
+from inspect_ai.util import Limit, cost_limit, token_limit
 from inspect_ai.util._limit import (
     LimitExceededError,
     record_model_cost,
@@ -421,97 +421,6 @@ async def test_native_compaction_transient_retry_limit(
     else:
         await model.compact(_sample_messages(), [])
         assert len(calls) == 2
-
-
-async def test_native_compaction_takes_only_the_transient_limit_at_entry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """While compaction waits for a connection, a new total limit applies and a new transient limit doesn't."""
-    calls = patch_compact(
-        monkeypatch,
-        [ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)],
-        fail=[CompactRetryError("server error")],
-    )
-    waiting = anyio.Event()
-    proceed = anyio.Event()
-    original = _concurrency.get_or_create_semaphore
-
-    async def delayed(*args: Any, **kwargs: Any) -> Any:
-        waiting.set()
-        await proceed.wait()
-        return await original(*args, **kwargs)
-
-    monkeypatch.setattr(_concurrency, "get_or_create_semaphore", delayed)
-    init_transcript(Transcript())
-    model = get_model(
-        "mockllm/model", config=GenerateConfig(max_retries=0), memoize=False
-    )
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(model.compact, _sample_messages(), [])
-        await waiting.wait()
-        model.config.max_retries = 1
-        model.config.max_transient_retries = 0
-        proceed.set()
-
-    assert len(calls) == 2
-    failed, _ = _model_events(transcript().events)
-    assert failed.config.max_transient_retries is None
-
-
-@pytest.mark.parametrize(
-    ("max_retries", "max_transient_retries", "timeout", "calls"),
-    [
-        # without a transient limit, the model's three retries apply
-        (0, None, None, 2),
-        # with one, the eval's total of zero wins over the model's three
-        (0, 0, None, 1),
-        (0, 1, None, 1),
-        # the role has no transient limit of its own and inherits the eval's
-        (None, 0, None, 1),
-        (None, 1, None, 2),
-        # the eval's timeout of zero wins over the model's, with retries left
-        (None, 5, 0, 1),
-    ],
-)
-def test_native_compaction_takes_the_eval_transient_retry_limit(
-    monkeypatch: pytest.MonkeyPatch,
-    max_retries: int | None,
-    max_transient_retries: int | None,
-    timeout: int | None,
-    calls: int,
-) -> None:
-    """With a transient limit, compaction takes its limits from the eval, not the model."""
-    compact_calls = patch_compact(
-        monkeypatch,
-        [ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)],
-        fail=[CompactRetryError("server error")],
-    )
-
-    @solver
-    def compact() -> Solver:
-        async def solve(state: TaskState, generate: Generate) -> TaskState:
-            await get_model(role="compactor").compact(state.messages, [])
-            return state
-
-        return solve
-
-    log = eval(
-        Task(dataset=[Sample(input="hi")], solver=compact()),
-        model="mockllm/model",
-        model_roles={
-            "compactor": get_model(
-                "mockllm/model",
-                config=GenerateConfig(max_retries=3, timeout=600),
-                memoize=False,
-            )
-        },
-        max_retries=max_retries,
-        max_transient_retries=max_transient_retries,
-        timeout=timeout,
-    )[0]
-
-    assert len(compact_calls) == calls
-    assert log.status == ("success" if calls == 2 else "error")
 
 
 async def test_native_compaction_failure_records_error_event(

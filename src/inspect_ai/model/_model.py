@@ -334,11 +334,9 @@ class RetryDecision:
     def __bool__(self) -> bool:
         return self.retry
 
-    def _report(self, model: str | None, sample: bool = True) -> None:
+    def _report(self, model: str | None) -> None:
         if self.retry:
-            report_http_retry(
-                kind=self.kind, retry_after=self.retry_after, model=model, sample=sample
-            )
+            report_http_retry(kind=self.kind, retry_after=self.retry_after, model=model)
 
     @classmethod
     def no(cls) -> "RetryDecision":
@@ -354,49 +352,6 @@ class RetryDecision:
     def rate_limit(cls, retry_after: float | None = None) -> "RetryDecision":
         """Retry as a rate-limit error (scales the adaptive controller down)."""
         return cls(retry=True, kind="rate_limit", retry_after=retry_after)
-
-
-class _RetryClassification:
-    """A retry loop's classification of one failure of its model.
-
-    The loop, the retry policy it asks and a sentinel sidecar's check of the
-    attempt share it, so the provider classifies the failure once: a
-    classifier need not give the same answer twice.
-    """
-
-    def __init__(self, model: "Model", ex: BaseException) -> None:
-        self.model = model
-        self.ex = ex
-        self.api_decision: bool | RetryDecision | None = None
-        self.decision: RetryDecision | None = None
-
-    def matches(self, model: "Model", ex: BaseException) -> bool:
-        # a policy that asks another model gets that model's own answer
-        return model is self.model and ex is self.ex
-
-
-_retry_classification: ContextVar[_RetryClassification | None] = ContextVar(
-    "model_retry_classification", default=None
-)
-
-
-@contextlib.contextmanager
-def _classifying(classification: _RetryClassification) -> Iterator[None]:
-    token = _retry_classification.set(classification)
-    try:
-        yield
-    finally:
-        _retry_classification.reset(token)
-
-
-def _api_should_retry(model: "Model", ex: Exception) -> bool | RetryDecision:
-    """The provider's classification of a failure, asked once per failure."""
-    classification = _retry_classification.get()
-    if classification is None or not classification.matches(model, ex):
-        return model.api.should_retry(ex)
-    if classification.api_decision is None:
-        classification.api_decision = model.api.should_retry(ex)
-    return classification.api_decision
 
 
 # Child tasks inherit their caller's request markers. A marker denotes
@@ -1085,7 +1040,6 @@ class _RetryCredentialRefresh:
 
     def __init__(self, model: "Model") -> None:
         self._model = model
-        self._classification: _RetryClassification | None = None
         self._retry_error: BaseException | None = None
         self._refresh_error: Exception | None = None
         self._refresh_interval: tuple[float, float] | None = None
@@ -1118,34 +1072,13 @@ class _RetryCredentialRefresh:
     def failed(self, ex: BaseException) -> bool:
         return ex is self._refresh_error
 
-    def _classification_of(self, ex: BaseException) -> _RetryClassification:
-        if self._classification is None or not self._classification.matches(
-            self._model, ex
-        ):
-            self._classification = _RetryClassification(self._model, ex)
-        return self._classification
-
-    def would_retry(self, ex: BaseException) -> bool:
-        """A sentinel sidecar's check of the attempt's failure."""
-        with _classifying(self._classification_of(ex)):
-            return _would_retry(self._model, ex)
-
     def should_retry(self, ex: BaseException) -> bool:
-        if self.failed(ex):
-            return False
-        with _classifying(self._classification_of(ex)):
-            return self._model.should_retry(ex)
+        return not self.failed(ex) and self._model.should_retry(ex)
 
     def is_rate_limit(self, ex: BaseException) -> bool:
-        # The public should_retry() returns only a bool. Reuse the decision the
-        # model's built-in policy made for this failure; classify only for a
-        # custom policy that made none.
-        classification = self._classification_of(ex)
-        self._classification = None
-        if classification.decision is None:
-            with _classifying(classification):
-                classification.decision = self._model._retry_decision(ex)
-        return classification.decision.kind == "rate_limit"
+        # The public should_retry() returns only a bool, so ask the model's own
+        # classifier which kind of retry it was.
+        return self._model._retry_decision(ex).kind == "rate_limit"
 
     async def refresh(self) -> None:
         error, self._retry_error = self._retry_error, None
@@ -1696,7 +1629,6 @@ class Model:
         config = self._resolve_config(config)
         self._refuse_redacted_credentials(config)
 
-        retry_config = self._auxiliary_retry_config(config)
         attempts = ModelAttempts()
         retry_refresh = _RetryCredentialRefresh(self)
 
@@ -1709,8 +1641,8 @@ class Model:
         @retry(
             **model_retry_config(
                 self.api.model_name,
-                retry_config.max_retries,
-                retry_config.timeout,
+                self.config.max_retries,
+                self.config.timeout,
                 retry_refresh.should_retry,
                 retry_refresh.defer,
                 functools.partial(
@@ -1724,7 +1656,7 @@ class Model:
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
-                max_transient_retries=retry_config.max_transient_retries,
+                max_transient_retries=self.config.max_transient_retries,
                 is_rate_limit=retry_refresh.is_rate_limit,
             )
         )
@@ -1909,15 +1841,14 @@ class Model:
             f"{model_name}_compact", 10, key, False
         )
         async with _held_connection_slot(compact_sem.semaphore) as slot:
-            retry_config = self._auxiliary_retry_config(config)
             attempts = ModelAttempts()
             retry_refresh = _RetryCredentialRefresh(self)
 
             @retry(
                 **model_retry_config(
                     self.api.model_name,
-                    retry_config.max_retries,
-                    retry_config.timeout,
+                    self.config.max_retries,
+                    self.config.timeout,
                     retry_refresh.should_retry,
                     retry_refresh.defer,
                     functools.partial(
@@ -1931,10 +1862,7 @@ class Model:
                     qualified_model_name=self.api.qualified_model_name,
                     attempts=attempts,
                     record_attempt_wait=retry_refresh.record_retry_wait,
-                    # the request config's cap, which the event records: the
-                    # model's own config can change while the call waits for
-                    # a connection
-                    max_transient_retries=config.max_transient_retries,
+                    max_transient_retries=self.config.max_transient_retries,
                     is_rate_limit=retry_refresh.is_rate_limit,
                 )
             )
@@ -2472,7 +2400,7 @@ class Model:
                     refused = await _refused_or_complete(
                         refused_output(
                             str(self),
-                            lambda: retry_refresh.would_retry(raised),
+                            lambda: _would_retry(self.api, raised),
                             _bridged,
                             send_again,
                             response_headers,
@@ -2530,7 +2458,7 @@ class Model:
                 refused = await _refused_or_complete(
                     refused_output(
                         str(self),
-                        lambda: retry_refresh.would_retry(failed),
+                        lambda: _would_retry(self.api, failed),
                         _bridged,
                         send_again,
                         response_headers,
@@ -2699,9 +2627,6 @@ class Model:
         """Report a retryable failure and return whether to retry it."""
         decision = self._retry_decision(ex)
         decision._report(self.api.qualified_model_name)
-        classification = _retry_classification.get()
-        if classification is not None and classification.matches(self, ex):
-            classification.decision = decision
         return decision.retry
 
     def _retry_decision(self, ex: BaseException) -> RetryDecision:
@@ -2748,7 +2673,7 @@ class Model:
                 return RetryDecision.transient()
 
             # check standard should_retry() method — may return bool or RetryDecision
-            decision = _api_should_retry(self, ex)
+            decision = self.api.should_retry(ex)
             if isinstance(decision, RetryDecision):
                 if decision.retry:
                     return decision
@@ -2876,14 +2801,6 @@ class Model:
             )
             async with _held_connection_slot(static_sem.semaphore) as slot:
                 yield slot
-
-    def _auxiliary_retry_config(self, config: GenerateConfig) -> GenerateConfig:
-        """Select retry limits for token counting and native compaction.
-
-        Keep the model's limits unless the caller opts into separate limits.
-        In that case both limits and the timeout come from the same request.
-        """
-        return self.config if config.max_transient_retries is None else config
 
     def _resolve_config(self, config: GenerateConfig | None) -> GenerateConfig:
         # base config for this model
@@ -3280,13 +3197,13 @@ def _bridged() -> bool:
     return in_bridge_model_generate() or current_agent_bridge_context() is not None
 
 
-def _would_retry(model: "Model", ex: BaseException) -> bool:
+def _would_retry(api: ModelAPI, ex: BaseException) -> bool:
     """Whether Inspect retries an error of a model call, as `Model.should_retry` decides, without counting a retry."""
     if not isinstance(ex, Exception) or isinstance(
         ex, (AttemptTimeoutError, StreamIdleTimeoutError, NoStreamDataError)
     ):
         return True
-    decision = _api_should_retry(model, ex)
+    decision = api.should_retry(ex)
     return decision.retry if isinstance(decision, RetryDecision) else bool(decision)
 
 

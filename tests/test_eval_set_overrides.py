@@ -299,7 +299,7 @@ def test_capture_counts_the_samples_the_run_will_actually_have(
 def test_capture_records_a_transient_retry_limit_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A version 4 reader refuses this override, so the capture is version 5."""
+    """The capture records a transient retry limit override."""
     manifest_path = tmp_path / "manifest.json"
     monkeypatch.setenv(INSPECT_EVAL_SET_CAPTURE, str(manifest_path))
     monkeypatch.setenv(
@@ -316,15 +316,7 @@ def test_capture_records_a_transient_retry_limit_override(
         )
 
     document = json.loads(manifest_path.read_bytes())
-    assert document["version"] == 5
     assert document["overrides"]["generate_config"] == {"max_transient_retries": 0}
-    # a version 4 capture, which can't carry the field, still reads
-    document["overrides"] = {"generate_config": {"timeout": 60}}
-    document["version"] = 4
-    older = EvalSetCapture.model_validate(document)
-    assert older.version == 4
-    assert older.overrides is not None and older.overrides.generate_config is not None
-    assert older.overrides.generate_config.timeout == 60
 
 
 def test_capture_counts_the_samples_a_sample_id_selects(
