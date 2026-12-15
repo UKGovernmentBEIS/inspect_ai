@@ -245,14 +245,31 @@ async def test_clear_refuses_link_at_sample_dir(cache_dir: Path, outside: Path) 
     assert (outside / "kept").read_text() == "kept"
 
 
-async def test_fresh_hydrate_refuses_linked_host_repo(
-    tmp_path: Path, outside: Path
+@pytest.mark.parametrize("entry", ["repo", "in_repo", "strategy", "special"])
+async def test_fresh_hydrate_refuses_unsafe_entry_in_reused_dir(
+    tmp_path: Path, outside: Path, entry: str
 ) -> None:
-    """A fresh sample checks the host restic repo before initializing it."""
+    """A fresh sample reusing an earlier attempt's dir checks it before use.
+
+    The sample dir of a ``retry_on_error`` attempt that failed before its
+    first checkpoint is reused as is.
+    """
     log_location = str(tmp_path / "logs" / "foo.eval")
     sample_root = tmp_path / "logs" / "foo.checkpoints" / "s1__0"
     (sample_root / "restic").mkdir(parents=True)
-    _symlink(sample_root / "restic" / "host", outside)
+    match = "it is a link"
+    if entry == "repo":
+        _symlink(sample_root / "restic" / "host", outside)
+    elif entry == "in_repo":
+        _symlink(sample_root / "restic" / "host" / "data", outside)
+    elif entry == "strategy":
+        _symlink(sample_root / "restic" / "sandboxes" / "default" / "data", outside)
+    else:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("no FIFOs here")
+        (sample_root / "archive" / "default").mkdir(parents=True)
+        os.mkfifo(sample_root / "archive" / "default" / "pipe")
+        match = "not a regular file or directory"
 
     with (
         patch(
@@ -264,7 +281,7 @@ async def test_fresh_hydrate_refuses_linked_host_repo(
             return_value=Path("/nonexistent/restic"),
         ),
         patch("inspect_ai.util._checkpoint.hydrate.init_repo") as init_repo,
-        pytest.raises(UnsafePathError, match="it is a link"),
+        pytest.raises(UnsafePathError, match=match),
     ):
         await hydrate(
             config=ResolvedCheckpointConfig(trigger=Manual()),

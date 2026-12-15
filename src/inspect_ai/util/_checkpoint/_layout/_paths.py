@@ -133,6 +133,20 @@ def sample_dir_segment(sample_id: int | str, *, local: bool = True) -> str:
     return f"{prefix[:_SAFE_PREFIX_LEN] or 'id'}{_HASH_JOINER}{digest[:_HASH_LEN]}"
 
 
+def segment_may_differ_by_backend(name: str) -> bool:
+    """Whether a sample dir ``name`` may be spelled differently locally and remotely.
+
+    Only on Windows, where a local name hashes an id with a ``:`` (see
+    :func:`sample_dir_segment`) and an object-store key keeps it. A name
+    with a ``:`` is such a key; a name with the hash joiner may be the
+    local form of one.
+    """
+    # leaves_dir_on_windows(":") is true only where Windows name rules apply
+    return leaves_dir_on_windows(name) or (
+        _HASH_JOINER in name and leaves_dir_on_windows(":")
+    )
+
+
 def _is_passthrough_segment(text: str) -> bool:
     if _HASH_JOINER in text:
         return False

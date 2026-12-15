@@ -318,17 +318,20 @@ async def _delete_tree_checkpoints_first(target: str, *ancestors: str) -> None:
 def _local_checkpoint_files(directory: Path) -> list[Path]:
     """Checkpoint files at any depth under ``directory``, not descending into links."""
     found: list[Path] = []
-    with os.scandir(directory) as entries:
-        for entry in entries:
-            st = entry.stat(follow_symlinks=False)
-            if is_link(st):
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                found.extend(_local_checkpoint_files(Path(entry.path)))
-            elif (
-                stat.S_ISREG(st.st_mode) and checkpoint_file_id(entry.name) is not None
-            ):
-                found.append(Path(entry.path))
+    pending = [directory]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                st = entry.stat(follow_symlinks=False)
+                if is_link(st):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    pending.append(Path(entry.path))
+                elif (
+                    stat.S_ISREG(st.st_mode)
+                    and checkpoint_file_id(entry.name) is not None
+                ):
+                    found.append(Path(entry.path))
     return found
 
 

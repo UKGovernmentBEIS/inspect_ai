@@ -238,6 +238,29 @@ async def test_copy_resume_payloads_refuses_non_regular_file(tmp_path: Path) -> 
         )
 
 
+@pytest.mark.parametrize(
+    "rel",
+    ["ckpt-00002.json", "restic/restic-config.json", "restic/snapshot-strategies.json"],
+)
+async def test_copy_resume_payloads_refuses_directory_at_metadata_name(
+    tmp_path: Path, rel: str
+) -> None:
+    """An empty directory at a checkpoint or metadata file name is refused, not dropped."""
+    source_eval = tmp_path / "old.checkpoints"
+    _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
+    target = source_eval / "s1__1" / rel
+    if target.exists():
+        target.unlink()
+    target.mkdir()
+    destination_eval = tmp_path / "new.checkpoints"
+
+    with pytest.raises(UnsafePathError, match="not a regular file"):
+        await copy_resume_payloads(
+            source_eval_dir=str(source_eval),
+            destination_eval_dir=str(destination_eval),
+        )
+
+
 @pytest.mark.parametrize("level", ["eval", "sample"])
 @pytest.mark.parametrize("existing", ["link", "file", "other_owner"])
 async def test_copy_resume_payloads_refuses_unsafe_destination(

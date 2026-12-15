@@ -61,7 +61,14 @@ from inspect_ai._util.nofollow import Directory, UnsafePathError, ensure_dir, is
 from inspect_ai._util.trace import trace_action
 
 from ._async_fs import async_mkdir, is_local_path
-from ._layout._paths import contained_component, contained_relative
+from ._layout._paths import (
+    contained_component,
+    contained_relative,
+    segment_may_differ_by_backend,
+)
+from ._layout.sample_checkpoints_dir import checkpoint_file_id
+from ._layout.staging_dir import RESTIC_CONFIG_SUBPATH
+from ._snapshot.pin import STRATEGY_PIN_SUBPATH
 
 logger = getLogger(__name__)
 
@@ -115,6 +122,8 @@ async def copy_resume_payloads(
     ):
         await _ensure_owned_dir(destination_eval_dir)
         sample_dirs = await _dir_names(source_eval_dir)
+        if is_local_path(source_eval_dir) != is_local_path(destination_eval_dir):
+            _check_same_name_on_both_sides(source_eval_dir, sample_dirs)
         if sample_dirs:
             logger.info(
                 f"Checkpoint resume: copying {len(sample_dirs)} sample "
@@ -146,6 +155,23 @@ async def _copy_sample_dir(
         await copy_payload_files(
             f"{source_eval_dir}/{name}", f"{destination_eval_dir}/{name}"
         )
+
+
+def _check_same_name_on_both_sides(source_eval_dir: str, names: list[str]) -> None:
+    """Refuse a local/remote copy of a sample dir whose name differs between the two.
+
+    On Windows a sample id with a ``:`` has a hashed local dir name and a
+    verbatim object-store key, so a copy under the source's name would not
+    be found on resume (see ``segment_may_differ_by_backend``).
+    """
+    for name in names:
+        if segment_may_differ_by_backend(name):
+            raise ValueError(
+                f"resume copy: sample dir {name!r} under {source_eval_dir} cannot "
+                "be copied between local and remote storage on Windows, where "
+                "its name may differ between the two. Keep the retry's "
+                "checkpoints on the same kind of storage as the original's."
+            )
 
 
 async def _ensure_owned_dir(path: str) -> None:
@@ -264,16 +290,42 @@ async def _list_payload(source_dir: str) -> list[str]:
         rels = _relativize(source_dir, uris)
     rels = [rel for rel in rels if rel.split("/", 1)[0] not in _EXCLUDED_TOP_LEVEL]
     _check_contained(source_dir, rels)
+    for rel in rels:
+        parts = rel.split("/")
+        for depth in range(1, len(parts)):
+            _check_not_metadata_dir(source_dir, "/".join(parts[:depth]))
     return rels
+
+
+def _is_metadata_path(rel: str) -> bool:
+    """Whether ``rel`` is where a sample dir keeps a checkpoint or metadata file."""
+    if "/" not in rel:
+        return checkpoint_file_id(rel) is not None
+    return rel in (RESTIC_CONFIG_SUBPATH, STRATEGY_PIN_SUBPATH)
+
+
+def _check_not_metadata_dir(source_dir: str, rel: str) -> None:
+    """Refuse a directory at a checkpoint or metadata file name.
+
+    Copied as a container, an empty one would vanish and a resume would
+    fall back to an older checkpoint or no metadata; read in place it is
+    refused, so the copy refuses it too.
+    """
+    if _is_metadata_path(rel):
+        raise UnsafePathError(
+            f"checkpoint resume: refusing to use {source_dir}/{rel}: it is not "
+            "a regular file."
+        )
 
 
 def check_local_payload(sample_dir: str) -> None:
     """Refuse a link or special entry in a local sample dir's payload.
 
     Applies the check the startup copy makes on its source (``context/``
-    excluded) to a sample dir used in place: a same-log resume hands the
-    restic repos and strategy storage areas to consumers that open their
-    contents by path. Raises ``UnsafePathError``.
+    excluded) to a sample dir used in place: a same-log resume, or a fresh
+    sample reusing an earlier attempt's tree, hands the restic repos and
+    strategy storage areas to consumers that open their contents by path.
+    Raises ``UnsafePathError``.
     """
     _list_local_files(local_path(sample_dir))
 
@@ -289,8 +341,9 @@ def _list_local_files(root: str) -> list[str]:
     except FileNotFoundError:
         return []
     rels: list[str] = []
-
-    def walk(path: str, prefix: str) -> None:
+    pending = [(root, "")]
+    while pending:
+        path, prefix = pending.pop()
         with os.scandir(path) as entries:
             for entry in entries:
                 if not prefix and entry.name in _EXCLUDED_TOP_LEVEL:
@@ -299,7 +352,8 @@ def _list_local_files(root: str) -> list[str]:
                 if is_link(st):
                     raise _link_refused(entry.path)
                 if stat.S_ISDIR(st.st_mode):
-                    walk(entry.path, f"{prefix}{entry.name}/")
+                    _check_not_metadata_dir(root, f"{prefix}{entry.name}")
+                    pending.append((entry.path, f"{prefix}{entry.name}/"))
                 elif stat.S_ISREG(st.st_mode):
                     rels.append(f"{prefix}{entry.name}")
                 else:
@@ -307,8 +361,6 @@ def _list_local_files(root: str) -> list[str]:
                         f"checkpoint resume: refusing to use {entry.path}: it is "
                         "not a regular file or directory."
                     )
-
-    walk(root, "")
     return rels
 
 

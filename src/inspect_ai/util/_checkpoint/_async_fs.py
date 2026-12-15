@@ -37,8 +37,22 @@ def _mkdir_sync(path: str, exist_ok: bool) -> None:
 
 
 def is_local_path(path: str) -> bool:
-    """Whether ``path`` is on the local filesystem (a plain path or ``file://`` URI)."""
-    return not is_s3_filename(path) and filesystem(path).is_local()
+    """Whether ``path`` is on the local filesystem (a plain path or ``file://`` URI).
+
+    Local checkpoint paths are used with native file operations, which do
+    not resolve a ``local://`` URI or expand a leading ``~``.
+
+    Raises:
+        ValueError: ``path`` is a ``local://`` URI or starts with ``~``.
+    """
+    if is_s3_filename(path) or not filesystem(path).is_local():
+        return False
+    if path.startswith(("local://", "~")):
+        raise ValueError(
+            f"Checkpoint location {path} is not supported: use a plain path "
+            "without a leading '~', or a file:// URI."
+        )
+    return True
 
 
 def open_sample_dir(sample_dir: str) -> Directory:

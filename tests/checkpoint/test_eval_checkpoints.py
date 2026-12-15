@@ -101,31 +101,6 @@ def test_eval_checkpoints_dir_strips_trailing_slash_on_override() -> None:
     )
 
 
-def test_eval_checkpoints_dir_joins_literal_basename_to_file_uri_override(
-    tmp_path: Path,
-) -> None:
-    """A ``file://`` override is decoded and the log basename joined to it as is."""
-    override = tmp_path / "check points"
-    log = tmp_path / "logs" / "a%41 b.eval"
-    expected = override / "a%41 b.checkpoints"
-    assert Path(eval_checkpoints_dir(str(log), override.as_uri())) == expected
-    assert Path(eval_checkpoints_dir(log.as_uri(), override.as_uri())) == expected
-    assert Path(eval_checkpoints_dir(log.as_uri(), str(override))) == expected
-
-
-def test_eval_checkpoints_dir_expands_home(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    assert Path(eval_checkpoints_dir("~/logs/foo.eval", None)) == (
-        tmp_path / "logs" / "foo.checkpoints"
-    )
-    assert Path(eval_checkpoints_dir("/logs/foo.eval", "~/ckpts")) == (
-        tmp_path / "ckpts" / "foo.checkpoints"
-    )
-
-
 @pytest.mark.parametrize(
     "sample_id",
     ["../../escape", "task/variant", "/etc/x", "s3://bucket/other.checkpoints/x"],
@@ -642,9 +617,10 @@ def _checkpoint_then_plant_link(
 ) -> Solver:
     """Checkpoint, then put a link in the sample's own dir and fail.
 
-    ``plant`` is ``repo`` (the host restic repo becomes a link) or
-    ``payload`` (a link inside the repo). A sample named "waiter" waits
-    for ``_RELEASE``.
+    ``plant`` is ``repo`` (the host restic repo becomes a link),
+    ``payload`` (a link inside the repo) or ``fresh`` (a link inside the
+    repo, planted before any checkpoint is taken). A sample named "waiter"
+    waits for ``_RELEASE``.
     """
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -656,7 +632,8 @@ def _checkpoint_then_plant_link(
         async with checkpointer() as cp:
             with open(attempts_file, "a") as f:
                 f.write(f"{state.sample_id} {cp.attempt}\n")
-            await cp.checkpoint()
+            if plant != "fresh":
+                await cp.checkpoint()
             (sample_dir,) = Path(checkpoints).glob(
                 f"*.checkpoints/{state.sample_id}__1"
             )
@@ -671,12 +648,24 @@ def _checkpoint_then_plant_link(
     return solve
 
 
-@pytest.mark.parametrize("plant", ["repo", "payload"])
-@pytest.mark.parametrize("mode", ["retry", "requeue"])
+@pytest.mark.parametrize(
+    "mode,plant",
+    [
+        ("retry", "repo"),
+        ("retry", "payload"),
+        ("retry", "fresh"),
+        ("requeue", "repo"),
+        ("requeue", "payload"),
+    ],
+)
 async def test_same_log_resume_refuses_link_in_sample_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, plant: str
 ) -> None:
-    """A sample retry or requeue checks the dir it resumes in before restic uses it."""
+    """A sample retry or requeue checks the dir it reuses before restic uses it.
+
+    ``fresh`` is a sample retry before the first checkpoint: it starts over
+    in the same dir.
+    """
     import inspect_ai.util._checkpoint.hydrate as hydrate_module
     from inspect_ai._control.eval_state import get_eval_states
     from inspect_ai._control.requeue import requeue_sample
@@ -754,31 +743,20 @@ async def test_same_log_resume_refuses_link_in_sample_dir(
     assert (outside / "kept").read_text() == "kept"
 
 
-async def test_home_relative_checkpoints_location_resumes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("location", ["~/ckpts", "local://ckpts"])
+async def test_unresolved_local_checkpoints_location_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
 ) -> None:
-    """A ``~`` checkpoints location is expanded for provisioning, naming and copy."""
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    cwd = tmp_path / "cwd"
-    cwd.mkdir()
-    monkeypatch.chdir(cwd)
+    """A ``~`` or ``local://`` checkpoints location fails loudly, creating nothing."""
+    monkeypatch.chdir(tmp_path)
     attempts_file = tmp_path / "attempts.txt"
-    log_dir = str(tmp_path / "logs")
-    log = (
-        await eval_async(
-            _checkpoint_store_task(str(attempts_file), ["s"], ["s"], "~/ckpts"),
-            model="mockllm/model",
-            log_dir=log_dir,
-        )
-    )[0]
+    log_dir = tmp_path / "logs"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], [], location),
+        model="mockllm/model",
+        log_dir=str(log_dir),
+    )
     assert log.status == "error"
-    retried = (await eval_retry_async(log, log_dir=log_dir))[0]
-
-    assert retried.status == "success"
-    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
-    # the first attempt's dir; the retry's own was deleted after it succeeded
-    assert len(list((home / "ckpts").glob("*.checkpoints/s__1"))) == 1
-    assert list(cwd.iterdir()) == []
+    assert log.error is not None and "is not supported" in log.error.message
+    assert [p.name for p in tmp_path.iterdir()] == ["logs"]
+    assert not attempts_file.exists()

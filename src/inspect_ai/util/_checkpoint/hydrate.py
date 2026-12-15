@@ -320,6 +320,10 @@ async def hydrate(
         downloaded = await copy_payload_files(
             new_sample_checkpoints_dir, sample_staging
         )
+    # a fresh sample can reuse a tree an earlier attempt left without a
+    # committed checkpoint (`retry_on_error`), so it is checked too
+    await anyio.to_thread.run_sync(_check_host_repo_dir, sample_root)
+    await anyio.to_thread.run_sync(check_local_payload, sample_root)
     # after the payload copy so a resume reads the source's inherited
     # password rather than minting a fresh one
     if resume_checkpoint:
@@ -330,9 +334,6 @@ async def hydrate(
         restic_config = await ensure_restic_config(sample_root)
     host_restic = await resolve_restic()
     host_repo = host_repo_dir(sample_root)
-    await anyio.to_thread.run_sync(_check_host_repo_dir, sample_root)
-    if resume_checkpoint:
-        await anyio.to_thread.run_sync(check_local_payload, sample_root)
 
     # On resume, find the committed checkpoints (checkpoint files are the
     # source of truth — see ``Checkpoint`` design notes). A host snapshot
@@ -628,9 +629,10 @@ def _check_host_repo_dir(sample_root: str) -> None:
     """Refuse a link at the host restic repo or the directories above it.
 
     Checked before the repo is initialized or restored. A same-log resume
-    (sample retry, requeue) reuses the repo in place, so it was not checked
-    by the startup copy. A missing repo is allowed: a fresh sample
-    initializes it, and on resume restic reports it.
+    (sample retry, requeue), or a fresh sample retried before its first
+    checkpoint, reuses the repo in place, so it was not checked by the
+    startup copy. A missing repo is allowed: a fresh sample initializes it,
+    and on resume restic reports it.
     """
     with suppress(FileNotFoundError), open_sample_dir(sample_root) as directory:
         directory.subdir("restic/host").close()

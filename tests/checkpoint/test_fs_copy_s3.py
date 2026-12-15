@@ -628,6 +628,22 @@ async def test_copy_resume_payloads_local_to_s3(tmp_path: Path, mock_s3: None) -
             )
 
 
+async def test_copy_payload_files_s3_refuses_key_under_metadata_name(
+    tmp_path: Path, mock_s3: None
+) -> None:
+    """A key below a checkpoint file name is refused, as a directory there is locally."""
+    src = f"{S3_BUCKET}/old-{uuid4().hex}.checkpoints/s__0"
+    dest = tmp_path / "staging"
+
+    async with AsyncFilesystem() as fs:
+        await _put(fs, f"{src}/ckpt-00001.json", _checkpoint_bytes(1))
+        await _put(fs, f"{src}/ckpt-00002.json/x", b"x")
+        with pytest.raises(UnsafePathError, match="not a regular file"):
+            await copy_payload_files(src, str(dest))
+
+    assert not dest.exists()
+
+
 @pytest.mark.parametrize("existing", ["regular", "link"])
 async def test_copy_payload_files_s3_to_local_refuses_occupied_leaf(
     tmp_path: Path, mock_s3: None, existing: str
@@ -690,3 +706,36 @@ async def test_s3_sample_dir_keeps_colon_with_windows_names(
         assert resume is not None and resume.attempt == "resume"
     local = sample_checkpoints_dir(str(tmp_path / "a.checkpoints"), sample_id, 0)
     assert ":" not in Path(local).name
+
+
+@pytest.mark.parametrize("direction", ["local_to_s3", "s3_to_local"])
+async def test_mixed_copy_refuses_name_that_differs_on_windows(
+    tmp_path: Path,
+    mock_s3: None,
+    monkeypatch: pytest.MonkeyPatch,
+    direction: str,
+) -> None:
+    """On Windows a local/S3 copy refuses a sample dir whose name differs by side."""
+    from inspect_ai._util import nofollow
+
+    monkeypatch.setattr(nofollow, "_WINDOWS_NAMES", True)
+    s3_eval = f"{S3_BUCKET}/mixed-{uuid4().hex}.checkpoints"
+    local_eval = str(tmp_path / "local.checkpoints")
+    source, destination = (
+        (local_eval, s3_eval) if direction == "local_to_s3" else (s3_eval, local_eval)
+    )
+
+    async with AsyncFilesystem() as fs:
+        sample_dir = await ensure_sample_checkpoints_dir(source, "HumanEval:0", 0)
+        await write_checkpoint_file(
+            sample_checkpoints_dir=sample_dir, checkpoint=_checkpoint(1)
+        )
+        with pytest.raises(ValueError, match="on Windows"):
+            await copy_resume_payloads(
+                source_eval_dir=source, destination_eval_dir=destination
+            )
+        assert await resolve_resume_checkpoint(destination, "HumanEval:0", 0) is None
+        if direction == "local_to_s3":
+            assert [uri async for uri in fs.iter_files(s3_eval, recursive=True)] == []
+        else:
+            assert list(Path(local_eval).iterdir()) == []

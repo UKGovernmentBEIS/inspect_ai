@@ -768,8 +768,12 @@ async def test_delete_does_not_descend_into_directory_links(
     """The checkpoint-first pass skips a directory link, as a Windows junction.
 
     A junction is a directory to ``Path.rglob`` before Python 3.12, so the
-    stand-in is a real directory that ``is_link`` reports as a link.
+    stand-in is a real directory that ``is_link`` reports as a link. It is
+    matched by inode, which ``DirEntry.stat()`` can leave zero on Windows,
+    where ``test_delete_removes_junction_not_its_target`` runs instead.
     """
+    if os.name != "posix":
+        pytest.skip("the stand-in is matched by inode")
     eval_dir = tmp_path / "a.checkpoints"
     sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
     await write_checkpoint_file(
@@ -810,6 +814,72 @@ async def test_delete_does_not_descend_into_directory_links(
         prefix = "s__0/"
 
     assert left_at_rmtree == [f"{prefix}restic/junction/ckpt-00002.json"]
+    assert not sample_dir.exists()
+
+
+async def test_delete_unlinks_checkpoint_files_newest_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkpoint files at every depth go newest first, before the tree."""
+    eval_dir = tmp_path / "a.checkpoints"
+    sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
+    for rel in (
+        "ckpt-00001.json",
+        "restic/host/ckpt-00004.json",
+        "ckpt-00003.json",
+        "restic/ckpt-00002.json",
+    ):
+        (sample_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+        (sample_dir / rel).write_text("{}")
+    events: list[str] = []
+    unlink = Path.unlink
+
+    def recording_unlink(path: Path, missing_ok: bool = False) -> None:
+        events.append(path.name)
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", recording_unlink)
+    module = _SAMPLE_CHECKPOINTS_DIR
+    rmtree = module.shutil.rmtree
+
+    def recording_rmtree(path: Path) -> None:
+        events.append("rmtree")
+        rmtree(path)
+
+    monkeypatch.setattr(module.shutil, "rmtree", recording_rmtree)
+
+    await delete_sample_checkpoints_dir(
+        str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
+    )
+
+    assert events == [
+        "ckpt-00004.json",
+        "ckpt-00003.json",
+        "ckpt-00002.json",
+        "ckpt-00001.json",
+        "rmtree",
+    ]
+    assert not sample_dir.exists()
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="shutil.rmtree recurses before 3.12"
+)
+async def test_delete_removes_tree_deeper_than_recursion_limit(
+    tmp_path: Path,
+) -> None:
+    eval_dir = tmp_path / "a.checkpoints"
+    sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
+    deep = sample_dir
+    for _ in range(sys.getrecursionlimit() + 10):
+        deep = deep / "d"
+        deep.mkdir()
+    (deep / "ckpt-00001.json").write_text("{}")
+
+    await delete_sample_checkpoints_dir(
+        str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
+    )
+
     assert not sample_dir.exists()
 
 

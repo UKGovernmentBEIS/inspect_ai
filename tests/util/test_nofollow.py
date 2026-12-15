@@ -8,7 +8,7 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -122,11 +122,23 @@ def test_open_file_refuses_link_at_intermediate_directory(
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
-def test_open_file_refuses_non_regular_file(handles: str, work: Path) -> None:
+def test_open_file_refuses_non_regular_file(
+    handles: str, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A special entry (a FIFO stands in for a device) is refused before it is opened."""
     os.mkfifo(work / "fifo")
+    opened: list[str] = []
+    real_open = os.open
+
+    def recording_open(path: Any, *args: Any, **kwargs: Any) -> int:
+        opened.append(os.fspath(path))
+        return real_open(path, *args, **kwargs)
+
     with Directory(work) as directory:
+        monkeypatch.setattr(os, "open", recording_open)
         with pytest.raises(UnsafePathError, match="not a regular file"):
             directory.open_file("fifo")
+    assert not [p for p in opened if os.path.basename(p) == "fifo"]
 
 
 def test_subdir_opens_nested_directory(handles: str, work: Path) -> None:
@@ -194,6 +206,16 @@ def test_write_file_replaces_link_at_name(
     assert (work / "name").read_bytes() == b"new"
     assert (outside / "target").read_bytes() == b"outside"
     assert os.listdir(work) == ["name"]
+
+
+@posix_only
+def test_write_file_keeps_mode_of_replaced_file(work: Path) -> None:
+    (work / "name").write_bytes(b"old")
+    (work / "name").chmod(0o600)
+    with Directory(work) as directory:
+        directory.write_file("name", b"new")
+    assert (work / "name").read_bytes() == b"new"
+    assert stat.S_IMODE((work / "name").stat().st_mode) == 0o600
 
 
 def test_write_file_temp_names_are_unpredictable(
@@ -327,6 +349,16 @@ def test_drive_qualified_names_refused_on_windows(
             with pytest.raises(ValueError, match="Invalid file name"):
                 directory.open_file(f"sub/{name}")
     assert os.listdir(work) == []
+
+
+@posix_only
+def test_ensure_dir_owned_skips_owner_check_on_create(
+    handles: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory just created is not checked for its owner (some mounts map it)."""
+    monkeypatch.setattr(os, "geteuid", lambda: -1)
+    ensure_dir(tmp_path / "new", owned=True)
+    assert (tmp_path / "new").is_dir()
 
 
 @posix_only

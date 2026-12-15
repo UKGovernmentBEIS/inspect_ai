@@ -93,12 +93,28 @@ def write_via_temp(dir_fd: int, name: str, data: bytes, mode: int = 0o666) -> No
 
     Written to an exclusively created temporary file in the same directory,
     then renamed over ``name``. A link at ``name`` is replaced, not followed.
+    A regular file at ``name`` keeps its permission bits; a new file gets
+    ``mode`` (less the umask).
     """
+    try:
+        existing = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        existing = None
+    keep = (
+        stat.S_IMODE(existing.st_mode)
+        if existing is not None and stat.S_ISREG(existing.st_mode)
+        else None
+    )
     temp = temp_name()
     fd = os.open(
-        temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dir_fd
+        temp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        mode if keep is None else keep,
+        dir_fd=dir_fd,
     )
     try:
+        if keep is not None:
+            os.fchmod(fd, keep)
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
         os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -112,22 +128,25 @@ def ensure_dir(path: str | Path, *, private: bool = False, owned: bool = False) 
     """Create the directory ``path`` if absent, and refuse a link there.
 
     Missing parents are created as usual. An existing entry at ``path`` must
-    be a directory, not a link. With ``owned``, on POSIX it must also be
-    owned by the current user. With ``private``, ``path`` is created with
+    be a directory, not a link. With ``owned``, on POSIX an existing one must
+    also be owned by the current user. With ``private``, ``path`` is created with
     mode ``0700`` and, on POSIX, must be owned by the current user and give
     no access to group or others. Anything else raises
     :class:`UnsafePathError`; nothing is repaired.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    created = False
     with suppress(FileExistsError):
         if private:
             os.mkdir(path, 0o700)
         else:
             os.mkdir(path)
+        created = True
     with Directory(path) as directory:
         st = directory.stat
-    if (private or owned) and os.name == "posix" and st.st_uid != os.geteuid():
+    check_owner = private or (owned and not created)
+    if check_owner and os.name == "posix" and st.st_uid != os.geteuid():
         raise UnsafePathError(f"Refusing to use {path}: it is owned by another user.")
     if private and os.name == "posix" and stat.S_IMODE(st.st_mode) & 0o077:
         raise UnsafePathError(
@@ -216,13 +235,16 @@ class Directory:
                 os.close(fd)
                 raise UnsafePathError(f"{path} was replaced while it was opened.")
             return os.fdopen(fd, "rb")
+        st = os.stat(name, dir_fd=self._fd, follow_symlinks=False)
+        if is_link(st) or not stat.S_ISREG(st.st_mode):
+            raise _refused(path, "regular file")
         try:
             fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._fd)
         except OSError as ex:
-            # a link, or a special file that cannot be opened (a socket)
-            if ex.errno == errno.ELOOP or not _is_regular(self._fd, name):
+            if ex.errno == errno.ELOOP:
                 raise _refused(path, "regular file") from ex
             raise
+        # the entry may have changed since it was checked
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
             raise _refused(path, "regular file")
@@ -335,15 +357,6 @@ class Directory:
             current = None
         if current is None or not os.path.samestat(current, self._stat):
             raise UnsafePathError(f"{self.path} was removed or replaced.")
-
-
-def _is_regular(dir_fd: int, name: str) -> bool:
-    """Whether ``name`` in ``dir_fd`` is a regular file; true when it cannot be checked."""
-    try:
-        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except OSError:
-        return True
-    return stat.S_ISREG(st.st_mode)
 
 
 def _refused(path: Path, expected: str) -> UnsafePathError:
