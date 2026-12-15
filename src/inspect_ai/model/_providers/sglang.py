@@ -21,12 +21,6 @@ from inspect_ai._util.redact import redact_url
 from inspect_ai.model._chat_message import ChatMessage
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
-from inspect_ai.model._model_data.model_data import ModelInfo
-from inspect_ai.model._model_info import (
-    _get_custom_model_info,
-    _get_model_info_direct,
-    set_model_info,
-)
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.tool._tool_choice import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
@@ -43,16 +37,6 @@ CONTEXT_WINDOW_TIMEOUT: float = 30.0
 
 CONTEXT_WINDOW_MAX_ATTEMPTS: int = 3
 """Attempts to reach /v1/models before settling for the static catalog."""
-
-_registered_context_windows: dict[str, int] = {}
-"""Context windows registered from an SGLang server, keyed by model info name.
-
-set_model_info() records no provenance, so this distinguishes a caller's own
-registration (which wins) from one discovered here (which a restarted server
-serving a different max_model_len needs to replace). Inspect runs on a single
-event-loop thread and single dict reads/writes are atomic, so no threading lock
-is needed around this registry.
-"""
 
 logger = getLogger(__name__)
 
@@ -272,9 +256,10 @@ class SGLangAPI(OpenAICompatibleAPI):
         self._context_window_registered = False
         self._context_window_attempts = 0
         self._context_window_generation += 1
+        self._served_context_window = None
 
     async def _register_context_window(self) -> None:
-        """Register the server's ``max_model_len`` (from ``/v1/models``) as the context window.
+        """Read the served context window from ``/v1/models`` for this instance.
 
         Reads ``http_client``, ``base_url``, and ``api_key`` inside the
         discovery lock so waiters queued behind an in-flight probe see rotated
@@ -318,53 +303,17 @@ class SGLangAPI(OpenAICompatibleAPI):
                     resp.json(), self.service_model_name()
                 )
                 if max_model_len:
-                    self._apply_served_context_window(max_model_len)
+                    self._served_context_window = max_model_len
             except Exception as ex:
                 logger.debug(
                     f"Could not read context window from SGLang /v1/models: {ex}"
                 )
 
-    def _apply_served_context_window(self, max_model_len: int) -> None:
-        """Register ``max_model_len`` via ``set_model_info()`` unless caller overrode it."""
-        name = self.input_tokens_name()
-        custom = _get_custom_model_info(name)
-        if (
-            custom is not None
-            and _registered_context_windows.get(name) != custom.context_length
-        ):
-            logger.debug(
-                f"SGLang server reports max_model_len={max_model_len} for "
-                f"{name}; keeping the context window registered with "
-                f"set_model_info()."
-            )
-            return
-        existing = _get_model_info_direct(name)
-        previous = existing.context_length if existing is not None else None
-        if existing is not None:
-            # Rebuild from public fields so any private _input_tokens catalog
-            # override does not mask the served max_model_len.
-            fields = existing.model_dump()
-            fields["context_length"] = max_model_len
-            info = ModelInfo(**fields)
-        else:
-            info = ModelInfo(context_length=max_model_len)
-        set_model_info(name, info)
-        _registered_context_windows[name] = max_model_len
-        if previous is None:
-            logger.info(
-                f"SGLang server reports max_model_len={max_model_len} for "
-                f"{name}; using it as the context window (model not in catalog)."
-            )
-        elif previous != max_model_len:
-            logger.info(
-                f"SGLang server reports max_model_len={max_model_len} for "
-                f"{name}; using it as the context window (catalog had {previous})."
-            )
-        else:
-            logger.debug(
-                f"Registered context window {max_model_len} for {name} "
-                f"from SGLang /v1/models."
-            )
+    @override
+    async def _prepare_context_window(
+        self, input: list[ChatMessage] | None = None
+    ) -> None:
+        await self._register_context_window()
 
     @override
     async def refresh_credentials(self) -> None:
@@ -398,8 +347,6 @@ class SGLangAPI(OpenAICompatibleAPI):
         tool_choice: ToolChoice,
         config: GenerateConfig,
     ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
-        await self._register_context_window()
-
         # check if last message is an assistant message, in this case we want to
         # continue the final message instead of generating a new one
         if input[-1].role == "assistant":

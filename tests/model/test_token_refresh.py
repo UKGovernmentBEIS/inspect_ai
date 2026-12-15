@@ -960,9 +960,6 @@ class _VLLMDiscoveryServer:
             _model_info, "_custom_models", dict(_model_info._custom_models)
         )
         monkeypatch.setattr(_model_info, "_result_cache", {})
-        monkeypatch.setattr(
-            "inspect_ai.model._providers.vllm._registered_context_windows", {}
-        )
         monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
         monkeypatch.delenv("VLLM_BASE_URL", raising=False)
         monkeypatch.setattr(
@@ -1051,6 +1048,7 @@ class _VLLMDiscoveryServer:
 
 
 async def _generate_ok(api: VLLMAPI) -> None:
+    await api._prepare_context_window()
     result = await api.generate(
         [ChatMessageUser(content="hello")], [], "none", GenerateConfig(max_tokens=1)
     )
@@ -1085,8 +1083,7 @@ async def test_vllm_refresh_rediscovers_context_window(
 
         refreshed_key = "hook-key" if managed else "rotated-key"
         assert server.models_auth == ["Bearer hook-key", f"Bearer {refreshed_key}"]
-        registered = _get_model_info_direct(api.input_tokens_name())
-        assert registered is not None and registered.context_length == 4096
+        assert api._served_context_window == 4096
         assert api.client is client
         assert api.http_client is http_client
         assert not client.is_closed()
@@ -1137,8 +1134,7 @@ async def test_vllm_refresh_during_discovery(
         await _generate_ok(api)
 
         assert server.models_auth == ["Bearer hook-key", "Bearer rotated-key"]
-        registered = _get_model_info_direct(api.input_tokens_name())
-        assert registered is not None and registered.context_length == 4096
+        assert api._served_context_window == 4096
     finally:
         await server.aclose(api)
 

@@ -432,6 +432,14 @@ class ModelAPI(abc.ABC):
     https://inspect.aisi.org.uk/models.html#model-args)
     """
 
+    _served_context_window: int | None = None
+    """Input capacity discovered from this endpoint, independent of the catalog."""
+
+    async def _prepare_context_window(
+        self, input: list[ChatMessage] | None = None
+    ) -> None:
+        """Let providers discover their context window before compaction or dispatch."""
+
     qualified_model_name: str | None = None
     """Full `provider/model` name (the string `Model.__str__` renders).
 
@@ -2271,6 +2279,11 @@ class Model:
                     _observer.track_model_event(event),
                     model_stream_observer(stream_observer),
                 ):
+                    # A provider's metadata probe has its own timeout. The generation
+                    # attempt must still have its entire budget when the probe returns.
+                    if not fetching:
+                        await self.api._prepare_context_window(input)
+
                     # innermost: a call through a sentinel sidecar that is
                     # stopped as its request is sent ends there, on the error
                     # that stopped it, and the attempt's timeout stops while

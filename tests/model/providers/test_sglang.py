@@ -12,9 +12,21 @@ import httpx2
 import pytest
 from openai import DefaultAsyncHttpxClient
 
-from inspect_ai.model import get_model, get_model_info
-from inspect_ai.model._model_data.model_data import ModelInfo
-from inspect_ai.model._model_info import _get_model_info_direct, set_model_info
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageUser,
+    GenerateConfig,
+    Model,
+    get_model,
+    get_model_info,
+)
+from inspect_ai.model._model_data.model_data import ModelCost, ModelInfo
+from inspect_ai.model._model_info import (
+    _get_model_info_direct,
+    get_model_input_tokens,
+    set_model_cost,
+    set_model_info,
+)
 from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
 from inspect_ai.model._providers.sglang import (
     CONTEXT_WINDOW_MAX_ATTEMPTS,
@@ -139,11 +151,10 @@ def _stub_sglang_server(
 def isolated_model_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep set_model_info() writes out of the process-wide registry."""
     import inspect_ai.model._model_info as _model_info
-    import inspect_ai.model._providers.sglang as _sglang
 
     monkeypatch.setattr(_model_info, "_custom_models", dict(_model_info._custom_models))
     monkeypatch.setattr(_model_info, "_result_cache", {})
-    monkeypatch.setattr(_sglang, "_registered_context_windows", {})
+    monkeypatch.setattr(_model_info, "_cost_only_models", set())
 
 
 @pytest.mark.parametrize("include_v1_suffix", [True, False])
@@ -162,13 +173,13 @@ async def test_sglang_generate_registers_server_context_window_once(
         try:
             await model.generate("hello")
             await model.generate("hello again")
+            info = get_model_info(model)
         finally:
             await model.api.aclose()
 
         assert records["models"] == 1
         assert records["completions"] == 2
         assert records["paths"][0] == "/v1/models"
-        info = get_model_info(model)
         assert info is not None
         assert info.context_length == 4096
         assert info.input_tokens == 4096
@@ -227,8 +238,7 @@ async def test_sglang_concurrent_register_coalesces_to_single_request(
 
     assert client.calls == 1
     assert api._context_window_registered is True
-    registered = _get_model_info_direct("my/model")
-    assert registered is not None and registered.context_length == 4096
+    assert api._served_context_window == 4096
 
 
 @pytest.mark.anyio
@@ -280,8 +290,7 @@ async def test_sglang_queued_waiter_reads_refreshed_credentials(
 
         assert auth_headers == ["Bearer initial-key", "Bearer rotated-key"]
         assert api._context_window_registered is True
-        registered = _get_model_info_direct("my/model")
-        assert registered is not None and registered.context_length == 8192
+        assert api._served_context_window == 8192
     finally:
         await api.aclose()
         await mock_client.aclose()
@@ -327,8 +336,7 @@ async def test_sglang_local_server_startup_discovers_and_closes(
         try:
             await api._register_context_window()
             assert records["models"] == 1
-            registered = _get_model_info_direct("my/local-model")
-            assert registered is not None and registered.context_length == 6144
+            assert api._served_context_window == 6144
         finally:
             await api.aclose()
 
@@ -353,8 +361,7 @@ async def test_sglang_context_window_unreachable_server_retries(
     await api._register_context_window()
     assert api._context_window_registered is True
     assert client.calls == 2
-    registered = _get_model_info_direct("my/model")
-    assert registered is not None and registered.context_length == 4096
+    assert api._served_context_window == 4096
 
 
 @pytest.mark.anyio
@@ -401,8 +408,7 @@ async def test_sglang_context_window_keeps_explicit_set_model_info(
 
     await api._register_context_window()
 
-    registered = _get_model_info_direct("my/model")
-    assert registered is not None and registered.context_length == 2048
+    assert _get_model_info_direct("my/model") == ModelInfo(context_length=2048)
 
 
 @pytest.mark.anyio
@@ -417,13 +423,20 @@ async def test_sglang_context_window_overrides_explicit_input_tokens(
     client = _FakeClient(
         _FakeResponse({"data": [{"id": "openai/gpt-5.1", "max_model_len": 8192}]})
     )
-    api = _sglang_api("openai/gpt-5.1", client)
-
+    model = get_model(
+        "sglang/openai/gpt-5.1",
+        base_url="http://localhost:8000/v1",
+        api_key="stub",
+        memoize=False,
+    )
+    api = cast(SGLangAPI, model.api)
+    api.http_client = client
     await api._register_context_window()
 
-    registered = _get_model_info_direct("openai/gpt-5.1")
+    registered = get_model_info(model)
     assert registered is not None
     assert registered.context_length == 8192
+    assert registered.output_tokens == catalog.output_tokens
     assert registered.input_tokens == 8192
 
 
@@ -440,15 +453,13 @@ async def test_sglang_close_and_refresh_credentials_reset_discovery(
     api = _sglang_api("my/model", client)
 
     await api._register_context_window()
-    registered = _get_model_info_direct("my/model")
-    assert registered is not None and registered.context_length == 4096
+    assert api._served_context_window == 4096
 
     api.close()
     assert api._context_window_registered is False
 
     await api._register_context_window()
-    registered = _get_model_info_direct("my/model")
-    assert registered is not None and registered.context_length == 8192
+    assert api._served_context_window == 8192
 
     async def failing_refresh(self: OpenAICompatibleAPI) -> None:
         raise RuntimeError("refresh failed")
@@ -460,8 +471,7 @@ async def test_sglang_close_and_refresh_credentials_reset_discovery(
 
     await api._register_context_window()
     assert client.calls == 3
-    registered = _get_model_info_direct("my/model")
-    assert registered is not None and registered.context_length == 16384
+    assert api._served_context_window == 16384
 
 
 @pytest.mark.anyio
@@ -500,8 +510,7 @@ async def test_sglang_cancelled_discovery_releases_lock_and_preserves_attempts(
     await api._register_context_window()
     assert api._context_window_registered is True
     assert client.calls == 2
-    registered = _get_model_info_direct("my/model")
-    assert registered is not None and registered.context_length == 4096
+    assert api._served_context_window == 4096
 
 
 def test_server_context_length_matches_model_id() -> None:
@@ -579,3 +588,149 @@ async def test_sglang_empty_base_url_returns_without_latching(
     assert client.calls == 0
     assert api._context_window_registered is False
     assert api._context_window_attempts == 0
+
+
+@pytest.mark.parametrize("provider", ["vllm", "sglang"])
+async def test_served_windows_are_local_to_each_server(
+    isolated_model_registry: None, provider: str
+) -> None:
+    name = "acme/shared-server-model"
+    with (
+        _stub_sglang_server(name, 4096) as (a, _),
+        _stub_sglang_server(name, 16384) as (b, _),
+    ):
+        async with (
+            get_model(
+                f"{provider}/{name}", base_url=a, api_key="stub", memoize=False
+            ) as first,
+            get_model(
+                f"{provider}/{name}", base_url=b, api_key="stub", memoize=False
+            ) as second,
+        ):
+            assert get_model_info(first) is None
+            await first.generate("hello")
+            await second.generate("hello")
+            assert get_model_input_tokens(first) == 4096
+            assert get_model_input_tokens(second) == 16384
+            assert _get_model_info_direct(name) is None
+
+            # Equal lengths do not make a caller's input budget a discovered value.
+            explicit = ModelInfo(context_length=4096, _input_tokens=2048)
+            set_model_info(name, explicit)
+            assert (
+                get_model_input_tokens(first) == get_model_input_tokens(second) == 2048
+            )
+            assert get_model_info(second) is explicit
+            set_model_info(str(second), ModelInfo(family="custom"))
+            info = get_model_info(second)
+            assert info is not None and info.family == "custom"
+            assert get_model_input_tokens(second) == 2048
+
+
+async def test_matching_explicit_registration_survives_rediscovery(
+    isolated_model_registry: None,
+) -> None:
+    name = "acme/explicit"
+    api = _sglang_api(
+        name,
+        _FakeClient(
+            _FakeResponse({"data": [{"id": name, "max_model_len": 4096}]}),
+            _FakeResponse({"data": [{"id": name, "max_model_len": 8192}]}),
+        ),
+    )
+    await api._register_context_window()
+    explicit = ModelInfo(context_length=4096, _input_tokens=2048)
+    set_model_info(name, explicit)
+    api._reset_context_window_discovery()
+    await api._register_context_window()
+    assert _get_model_info_direct(name) is explicit
+
+
+async def test_slow_discovery_does_not_consume_attempt_timeout(
+    isolated_model_registry: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "acme/slow-probe"
+    with _stub_sglang_server(name) as (url, records):
+        async with get_model(
+            f"sglang/{name}", base_url=url, api_key="stub", memoize=False
+        ) as model:
+            api = cast(SGLangAPI, model.api)
+            original = api.http_client.get
+
+            async def slow_get(*args: Any, **kwargs: Any) -> httpx2.Response:
+                await anyio.sleep(1.1)
+                return await original(*args, **kwargs)
+
+            monkeypatch.setattr(api.http_client, "get", slow_get)
+            output = await model.generate(
+                "hello", config=GenerateConfig(attempt_timeout=1, max_retries=0)
+            )
+            assert output.completion == "ok"
+            assert records["paths"] == ["/v1/models", "/v1/chat/completions"]
+
+
+async def test_first_compaction_uses_served_window(
+    isolated_model_registry: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model._compaction import _compaction
+    from inspect_ai.model._compaction.trim import CompactionTrim
+
+    name = "openai/gpt-oss-20b"
+    cost = ModelCost(input=1, output=2, input_cache_write=0, input_cache_read=0)
+    set_model_cost(name, cost)
+    thresholds: list[int] = []
+    resolve = _compaction._resolve_threshold
+
+    def record_threshold(model: Model, threshold: int | float) -> int:
+        result = resolve(model, threshold)
+        thresholds.append(result)
+        return result
+
+    monkeypatch.setattr(_compaction, "_resolve_threshold", record_threshold)
+    with _stub_sglang_server(name, 8192) as (url, records):
+        async with get_model(
+            f"sglang/{name}", base_url=url, api_key="stub", memoize=False
+        ) as model:
+
+            async def compact() -> None:
+                handler = _compaction.compaction(
+                    CompactionTrim(threshold=0.5), prefix=[], tools=None, model=model
+                )
+                await handler.compact_input([ChatMessageUser(content="hello")])
+
+            async with anyio.create_task_group() as tg:
+                for _ in range(3):
+                    tg.start_soon(compact)
+            assert thresholds == [4096] * 3
+            info = get_model_info(model)
+            assert info is not None and info.cost == cost
+            assert records["models"] == 1
+
+
+@pytest.mark.parametrize("redacted", [True, False])
+async def test_compaction_does_not_probe_when_requests_are_disallowed(
+    monkeypatch: pytest.MonkeyPatch,
+    redacted: bool,
+) -> None:
+    from inspect_ai._util.error import PrerequisiteError
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.trim import CompactionTrim
+
+    with _stub_sglang_server("my/model") as (url, records):
+        async with get_model(
+            "sglang/my/model", base_url=url, api_key="stub", memoize=False
+        ) as model:
+            handler = compaction(
+                CompactionTrim(threshold=0.5), prefix=[], tools=None, model=model
+            )
+            messages: list[ChatMessage] = [ChatMessageUser(content="hello")]
+            if redacted:
+                model.config.extra_headers = {"X-Token": "<redacted>"}
+                with pytest.raises(PrerequisiteError, match="redacted"):
+                    await handler.compact_input(messages)
+            else:
+                monkeypatch.setenv("INSPECT_DISABLE_MODEL_API", "1")
+                await handler.compact_input(messages)
+            assert records["paths"] == []

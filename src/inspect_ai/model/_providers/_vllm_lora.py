@@ -105,8 +105,8 @@ class VLLMServer:
     _load_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
-# base_model → server state
-_vllm_servers: dict[str, VLLMServer] = {}
+# Managed servers share by base model; external servers also need the endpoint.
+_vllm_servers: dict[str | tuple[str, str], VLLMServer] = {}
 
 
 def parse_vllm_model(model_name: str) -> tuple[str, LoRAAdapter | None]:
