@@ -258,6 +258,17 @@ class TestAtomicWriteFileMode:
         assert target.read_bytes() == b"new"
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
+    def test_setuid_and_setgid_of_a_replaced_file_are_not_kept(
+        self, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "log.eval"
+        target.write_bytes(b"old")
+        os.chmod(target, 0o6755)
+
+        atomic_write_bytes(str(target), b"new")
+
+        assert stat.S_IMODE(target.stat().st_mode) == 0o755
+
     def test_existing_mode_applies_before_anything_is_written(
         self, tmp_path: Path
     ) -> None:

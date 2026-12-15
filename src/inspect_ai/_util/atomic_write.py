@@ -129,7 +129,7 @@ def write_in_place(path: str, *, make_parents: bool = True) -> Iterator[BinaryIO
         OSError: ``path`` is a symbolic link.
     """
     if make_parents:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.makedirs(Path(path).parent, exist_ok=True)
 
     if not hasattr(os, "O_NOFOLLOW"):
         # advisory: a link made after this check is written through
@@ -255,7 +255,8 @@ def atomic_write(
     # previous fsspec local path.
     target_mode_existing: int | None = None
     if mode is None and _KEEPS_MODE and entry is not None:
-        target_mode_existing = stat.S_IMODE(entry.st_mode)
+        # permission bits only: the new file is not setuid, setgid or sticky
+        target_mode_existing = entry.st_mode & 0o777
 
     # The temp file is created with the mode it is to have, so the data is
     # never readable more widely than that, and the kernel applies the current
