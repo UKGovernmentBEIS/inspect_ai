@@ -308,10 +308,10 @@ def evaluation_results(header: EvalLog, task: str) -> list[Result]:
             ),
             None,
         )
-        uncertainty = _uncertainty(metrics) if primary else None
+        uncertainty = _uncertainty(metrics) if primary else _Uncertainty(None, set())
         has_rows = False
         for key, metric in entry.metrics.items():
-            if primary and metric.group is None and metric.name in _UNCERTAINTY_METRICS:
+            if key in uncertainty.keys:
                 continue
             result_id = "/".join(
                 [entry.scorer]
@@ -346,7 +346,7 @@ def evaluation_results(header: EvalLog, task: str) -> list[Result]:
                         ),
                         score_details=eee.ScoreDetails(
                             score=value,
-                            uncertainty=uncertainty if key == primary else None,
+                            uncertainty=uncertainty.value if key == primary else None,
                         ),
                     ),
                     entry,
@@ -417,21 +417,43 @@ def _covers_entry(metric: EvalMetric) -> bool:
     return metric.group is None
 
 
-def _uncertainty(metrics: dict[str, Any]) -> eee.Uncertainty | None:
-    def value(name: str) -> float | None:
-        return next((finite(m.value) for m in metrics.values() if m.name == name), None)
+class _Uncertainty(NamedTuple):
+    value: eee.Uncertainty | None
+    keys: set[str]
+    """The metric keys that `value` takes; other estimates are their own results."""
 
-    stderr, bootstrap, std = value("stderr"), value("bootstrap_stderr"), value("std")
+
+def _uncertainty(metrics: dict[str, EvalMetric]) -> _Uncertainty:
+    """The first `stderr` (else `bootstrap_stderr`) and the first `std` among `metrics`."""
+
+    def first(name: str) -> tuple[str, float] | None:
+        return next(
+            (
+                (key, value)
+                for key, metric in metrics.items()
+                if metric.name == name and (value := finite(metric.value)) is not None
+            ),
+            None,
+        )
+
+    stderr, bootstrap, std = first("stderr"), first("bootstrap_stderr"), first("std")
     standard_error = (
-        eee.StandardError(value=stderr, method="analytic")
+        eee.StandardError(value=stderr[1], method="analytic")
         if stderr is not None
-        else eee.StandardError(value=bootstrap, method="bootstrap")
+        else eee.StandardError(value=bootstrap[1], method="bootstrap")
         if bootstrap is not None
         else None
     )
-    if standard_error is None and std is None:
-        return None
-    return eee.Uncertainty(standard_error=standard_error, standard_deviation=std)
+    used = [estimate for estimate in (stderr or bootstrap, std) if estimate is not None]
+    if not used:
+        return _Uncertainty(None, set())
+    return _Uncertainty(
+        eee.Uncertainty(
+            standard_error=standard_error,
+            standard_deviation=std[1] if std is not None else None,
+        ),
+        {key for key, _ in used},
+    )
 
 
 # Instance rows ----------------------------------------------------------------

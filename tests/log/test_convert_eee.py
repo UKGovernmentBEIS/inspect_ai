@@ -49,6 +49,7 @@ from inspect_ai.scorer import (
     Target,
     accuracy,
     aggregate,
+    bootstrap_stderr,
     grouped,
     includes,
     mean,
@@ -711,6 +712,38 @@ def test_eee_entry_without_accuracy_or_mean_gives_uncertainty_results(
     assert [r["evaluation_result_id"] for r in aggregate["evaluation_results"]] == [
         "letter/stderr"
     ]
+
+
+@scorer(metrics=[accuracy(), stderr(), stderr(cluster="n"), bootstrap_stderr()])
+def letter_with_estimates() -> Any:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=CORRECT if state.output.completion == "1" else INCORRECT)
+
+    return score
+
+
+def test_eee_estimates_the_uncertainty_does_not_use_are_results(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Only the estimates attached to accuracy are left out as results."""
+    log = run_log(tmp_path, scorers=[letter_with_estimates()], samples=4)
+    assert log.results
+    metrics = log.results.scores[0].metrics
+    aggregate, _ = read_files(write_eee(log.location, str(tmp_path / "eee"), OPTIONS))
+    results = {r["evaluation_result_id"]: r for r in aggregate["evaluation_results"]}
+    assert list(results) == [
+        "letter_with_estimates/accuracy",
+        "letter_with_estimates/stderr2",
+        "letter_with_estimates/bootstrap_stderr",
+    ]
+    # analytic before bootstrap
+    assert results["letter_with_estimates/accuracy"]["score_details"][
+        "uncertainty"
+    ] == {"standard_error": {"value": metrics["stderr"].value, "method": "analytic"}}
+    assert (
+        results["letter_with_estimates/stderr2"]["score_details"]["score"]
+        == metrics["stderr2"].value
+    )
 
 
 @pytest.mark.parametrize("first_finite", [True, False])
