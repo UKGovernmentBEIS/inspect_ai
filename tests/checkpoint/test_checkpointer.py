@@ -3878,3 +3878,44 @@ async def test_hydrate_sandbox_keeps_recorded_ownership_for_configured_paths() -
     assert strategy.calls == ["setup", "discard_orphans", "restore"]
     assert env.commands == [_symlink_pass("/data", "/srv")]
     assert strategy.commands_before_setup == env.commands
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+async def test_resume_refuses_restored_key_with_other_content(
+    tmp_path: Path, conflict: bool
+) -> None:
+    """A new event whose attachment key a restored attachment holds with other content fails the next checkpoint.
+
+    The same content under the same key is accepted.
+    """
+    from inspect_ai._util.hash import content_key
+    from inspect_ai.log._condense import AttachmentKeyConflictError
+    from inspect_ai.log._transcript import _transcript
+    from inspect_ai.util._checkpoint._layout import host_context
+
+    new_text = "new tool output " * 20
+    key = content_key(new_text)
+    restored_body = "restored body " * 20 if conflict else new_text
+    live = Transcript(log_model_api=True)
+    token = _transcript.set(None)
+    try:
+        init_transcript(live)
+        live._extend_restored_events(
+            [InfoEvent(uuid="restored", data=f"attachment://{key}")],
+            {key: restored_body},
+        )
+        cp = _make_cp()
+        try:
+            live._event(InfoEvent(data=new_text))
+            snapshot = tmp_path / "snapshot"
+            snapshot.mkdir()
+            if conflict:
+                with pytest.raises(AttachmentKeyConflictError):
+                    await cp._write_host_context(str(snapshot), Store())
+            else:
+                await cp._write_host_context(str(snapshot), Store())
+                assert host_context.read(str(snapshot)).attachments[key] == new_text
+        finally:
+            cp.close()
+    finally:
+        _transcript.reset(token)

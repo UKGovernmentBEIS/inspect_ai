@@ -40,6 +40,7 @@ from inspect_ai._util.trace import trace_action
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.event._event import Event
 from inspect_ai.event._info import InfoEvent
+from inspect_ai.log._condense import AttachmentKeyConflictError
 from inspect_ai.log._transcript import transcript
 from inspect_ai.log._transcript_store import TranscriptEventStore
 from inspect_ai.model._assistant_internal import (
@@ -326,6 +327,9 @@ class _EnteredCheckpointer:
             Path(self._transcript_store_dir) / CHECKPOINT_TRANSCRIPT_STORE
         )
         self._transcript_subscription: Callable[[], None] | None = None
+        # the transcript logs and drops a subscriber's error, so the next
+        # checkpoint raises it
+        self._transcript_store_error: AttachmentKeyConflictError | None = None
         self._closed = False
         self._transcript_seeded = False
         self._ensure_transcript_subscription()
@@ -623,7 +627,13 @@ class _EnteredCheckpointer:
         ``self._transcript_store`` via seeding and subscription. This method
         composes the checkpoint-owned Store / tracked agent state files with
         transcript-owned event files.
+
+        Raises:
+            AttachmentKeyConflictError: An event's attachment key is already
+                stored with different content.
         """
+        if self._transcript_store_error is not None:
+            raise self._transcript_store_error
         agent_state = (
             {key: cb() for key, cb in self._on_checkpoint_callbacks.items()}
             if self._on_checkpoint_callbacks
@@ -710,9 +720,13 @@ class _EnteredCheckpointer:
     def _track_transcript_event(
         self, event: Event, call_attachments: Mapping[str, str]
     ) -> None:
-        self._transcript_store.merge_event(
-            event, self._attachment_lookup(call_attachments)
-        )
+        try:
+            self._transcript_store.merge_event(
+                event, self._attachment_lookup(call_attachments)
+            )
+        except AttachmentKeyConflictError as ex:
+            self._transcript_store_error = self._transcript_store_error or ex
+            raise
 
     def _attachment_lookup(
         self, attachments: Mapping[str, str]
