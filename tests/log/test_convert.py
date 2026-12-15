@@ -1555,9 +1555,27 @@ def test_file_uri_naming_two_logs_is_refused(
             return next(p for p in write_atif(log, out) if p.endswith(".json"))
         return write_eee(log, out, options).aggregate
 
+    listed = f"file://{tmp_path / 'logs' / names[0]}"
     with pytest.raises(ValueError, match="names two files"):
-        convert(f"file://{tmp_path / 'logs' / names[0]}", str(tmp_path / "out"))
+        convert(listed, str(tmp_path / "out"))
+    with pytest.raises(ValueError, match="names two files"):
+        convert_eval_logs(
+            listed, "atif" if converter == "atif" else options, str(tmp_path / "out")
+        )
+    assert not (tmp_path / "out").exists()
     # a native path names one file
     for log, name in zip(logs, names):
         written = convert(str(tmp_path / "logs" / name), str(tmp_path / name))
         assert log.eval.eval_id in pathlib.Path(written).read_text()
+
+
+def test_file_uri_without_escapes_names_one_file_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Windows the literal and decoded forms of one file differ only in separators."""
+    from inspect_ai.log._formats import _common
+
+    monkeypatch.setattr(_common, "native_path", lambda log: "C:/logs/run.eval")
+    monkeypatch.setattr(_common, "local_path", lambda log: "C:\\logs\\run.eval")
+    monkeypatch.setattr("os.path.exists", lambda path: True)
+    assert _common.source_path("file:///C:/logs/run.eval") == "C:\\logs\\run.eval"

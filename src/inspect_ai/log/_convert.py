@@ -6,7 +6,7 @@ import anyio
 
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.file import exists, filesystem, local_path
+from inspect_ai._util.file import exists, filesystem
 from inspect_ai._util.path import native_path
 from inspect_ai.log import resolve_sample_attachments
 from inspect_ai.log._condense import condense_sample
@@ -21,7 +21,7 @@ from inspect_ai.log._file import (
     without_merged_shards,
     write_eval_log,
 )
-from inspect_ai.log._formats._common import UnsupportedLogStatus
+from inspect_ai.log._formats._common import UnsupportedLogStatus, source_path
 from inspect_ai.log._formats.atif import atif_dir, write_atif_async
 from inspect_ai.log._formats.eee import EEEOptions, write_eee_async
 from inspect_ai.log._recorders import create_recorder_for_location
@@ -156,7 +156,7 @@ def _convert_to_format(
 ) -> None:
     from inspect_ai._display import display
 
-    path = local_path(path)
+    path = source_path(path)
     fs = filesystem(path)
     if not fs.exists(path):
         raise PrerequisiteError(f"Error: path '{path}' does not exist.")
