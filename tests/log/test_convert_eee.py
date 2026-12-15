@@ -327,6 +327,56 @@ def test_eee_is_correct(
     ]
 
 
+@scorer(metrics=[mean()])
+def dict_number(values: list[float]) -> Any:
+    remaining = list(values)
+
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(
+            value={"quality": remaining.pop(0)},
+            metadata={"num_tokens": 4, "sum_log_probs": -4.0},
+        )
+
+    return score
+
+
+@pytest.mark.parametrize(
+    "metrics",
+    [
+        [aggregate("quality", accuracy())],
+        [grouped(aggregate("quality", accuracy()), "n")],
+    ],
+)
+def test_eee_is_correct_under_aggregate(
+    tmp_path: pathlib.Path, metrics: list[Any]
+) -> None:
+    log = run_log(tmp_path, scorers=[dict_number([1, 0.5])], metrics=metrics)
+    _, rows = read_files(write_eee(log.location, str(tmp_path / "eee"), OPTIONS))
+    assert sorted(
+        (r["evaluation"]["score"], r["evaluation"]["is_correct"]) for r in rows
+    ) == [(0.5, False), (1.0, True)]
+
+
+@pytest.mark.parametrize(
+    "metrics",
+    [
+        [aggregate("quality", perplexity_per_seq())],
+        [grouped(aggregate("quality", perplexity_per_seq()), "n")],
+    ],
+)
+def test_eee_lower_is_better_under_aggregate(
+    tmp_path: pathlib.Path, metrics: list[Any]
+) -> None:
+    log = run_log(tmp_path, scorers=[dict_number([1, 1])], metrics=metrics)
+    aggregate_log, _ = read_files(
+        write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
+    )
+    assert {
+        r["metric_config"]["lower_is_better"]
+        for r in aggregate_log["evaluation_results"]
+    } == {True}
+
+
 @pytest.mark.parametrize(
     "metrics,row_result",
     [

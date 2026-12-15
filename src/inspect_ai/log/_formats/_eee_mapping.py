@@ -345,7 +345,7 @@ def evaluation_results(header: EvalLog, task: str) -> list[Result]:
                             metric_name=f"{metric.group}/{metric.name}"
                             if metric.group
                             else metric.name,
-                            lower_is_better=_metric_identity(metric).name
+                            lower_is_better=_computed_metric(metric)
                             in _LOWER_IS_BETTER,
                         ),
                         score_details=eee.ScoreDetails(
@@ -500,8 +500,8 @@ def _is_correct(value: Value | None, entry: EvalScore) -> bool:
 
 
 def _is_accuracy(metric: EvalMetric) -> bool:
-    """`accuracy()`, alone or wrapped by `grouped()`."""
-    return _metric_identity(metric).name == "accuracy"
+    """`accuracy()`, alone or wrapped by `aggregate()` or `grouped()`."""
+    return _computed_metric(metric) == "accuracy"
 
 
 def _warn_missing_fields(
