@@ -1,6 +1,7 @@
 """Where the server keeps records: the ``Backend`` interface and the folder backend."""
 
 import abc
+import contextlib
 import os
 import tempfile
 from datetime import datetime, timezone
@@ -112,12 +113,16 @@ def make_dirs_durable(path: Path, mode: int = 0o777) -> None:
     Every one, also those that existed: a start stopped between making a
     folder and fsyncing its parent leaves the folder's entry not yet on
     disk, at any level it created. ``path`` is resolved first, so a relative
-    one still reaches the filesystem root.
+    one still reaches the filesystem root. An ancestor the server cannot
+    open is skipped: a folder it made itself it can open, so an earlier
+    start of this server did not leave that one unsynced.
     """
     path.mkdir(mode=mode, parents=True, exist_ok=True)
     path = path.resolve()
-    for folder in [path, *path.parents]:
-        _fsync_dir(folder)
+    _fsync_dir(path)
+    for folder in path.parents:
+        with contextlib.suppress(PermissionError):
+            _fsync_dir(folder)
 
 
 def _raise(ex: OSError) -> None:

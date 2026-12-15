@@ -29,15 +29,31 @@ _TOKENS = TypeAdapter(list[Token])
 def read_tokens(path: Path) -> list[Token]:
     """The token file: one JSON list of ``Token``.
 
+    A token value may have entries for one store only: a token shared
+    across stores would let one store's holder write or read another.
+
     Raises:
        ValueError: The file is not a valid token file. The message names
-          each bad field, never its value, which may be a token.
+          each bad field or entry, never a value, which may be a token.
     """
     try:
-        return _TOKENS.validate_json(path.read_bytes())
+        tokens = _TOKENS.validate_json(path.read_bytes())
     except ValidationError as ex:
         problems = "; ".join(
             f"{'.'.join(str(part) for part in e['loc']) or 'file'}: {e['msg']}"
             for e in ex.errors(include_input=False, include_url=False)
         )
         raise ValueError(problems) from None
+    entries: dict[str, list[int]] = {}
+    for index, token in enumerate(tokens):
+        entries.setdefault(token.token, []).append(index)
+    shared = [
+        ", ".join(f"entry {i} (store {tokens[i].store})" for i in indexes)
+        for indexes in entries.values()
+        if len({tokens[i].store for i in indexes}) > 1
+    ]
+    if shared:
+        raise ValueError(
+            f"a token has entries for more than one store: {'; '.join(shared)}"
+        )
+    return tokens

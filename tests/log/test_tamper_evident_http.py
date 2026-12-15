@@ -28,6 +28,7 @@ from inspect_ai.log._tamper_evident._http import TOKEN_ENV, HttpStore, http_clie
 from inspect_ai.log._tamper_evident._server import Token
 from inspect_ai.log._tamper_evident._server._backend import make_dirs_durable
 from inspect_ai.log._tamper_evident._server._serve import prepare_root
+from inspect_ai.log._tamper_evident._server._tokens import read_tokens
 from inspect_ai.log._tamper_evident._store import (
     TamperEvidentStoreError,
     put,
@@ -208,6 +209,37 @@ def test_bad_token_file_refused_without_token(
     assert "Cannot read the token file" in message and problem in message
     rendered = "".join(traceback.format_exception(result.exception))
     assert "SECRET" not in rendered
+
+
+def test_token_in_two_stores_refused_without_token(tmp_path: Path) -> None:
+    tokens = tmp_path / "tokens.json"
+    tokens.write_text(
+        '[{"name": "a", "token": "SECRET-1", "role": "append", "store": "a"},'
+        ' {"name": "b", "token": "SECRET-2", "role": "read", "store": "a"},'
+        ' {"name": "c", "token": "SECRET-1", "role": "read", "store": "b"}]'
+    )
+    with pytest.raises(ValueError) as ex:
+        read_tokens(tokens)
+    assert "more than one store: entry 0 (store a), entry 2 (store b)" in str(ex.value)
+    assert "SECRET" not in "".join(traceback.format_exception(ex.value))
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs POSIX permissions that bind the user",
+)
+def test_unreadable_ancestor_skipped_at_start(tmp_path: Path) -> None:
+    """A traverse-only folder above the root is not the server's own: skipped, not fatal."""
+    locked = tmp_path / "locked"
+    root = locked / "root"
+    root.mkdir(parents=True)
+    locked.chmod(0o111)
+    try:
+        make_dirs_durable(root, mode=0o700)
+        prepare_root(root, TOKENS)
+    finally:
+        locked.chmod(0o755)
+    assert (root / "stores" / STORE).is_dir()
 
 
 def test_new_folders_made_durable_at_start(

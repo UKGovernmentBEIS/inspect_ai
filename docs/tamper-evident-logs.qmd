@@ -190,7 +190,7 @@ The `inspect log tamper-store serve` command serves HTTP stores from a folder. E
     ]
     ```
 
-    A store name has only lowercase letters, digits, `_` and `-`, so two stores never share a folder on a case-insensitive filesystem. A token may have only letters, digits and `._~+/=-`; the server and the client refuse any other character, such as a trailing newline. Token values never appear in error messages. The tokens are plain text, so only the server's user may read the file. The server reads it once at start: to add or remove a token, edit the file and restart the server (the eval hosts' retries cover a short restart).
+    A store name has only lowercase letters, digits, `_` and `-`, so two stores never share a folder on a case-insensitive filesystem. A token may have only letters, digits and `._~+/=-`; the server and the client refuse any other character, such as a trailing newline. The server refuses a token file that gives one token entries for more than one store. Token values never appear in error messages. The tokens are plain text, so only the server's user may read the file. The server reads it once at start: to add or remove a token, edit the file and restart the server (the eval hosts' retries cover a short restart).
 
 2.  Run the server as a user that the eval hosts cannot act as, with a root folder that only that user can read (mode 700):
 
