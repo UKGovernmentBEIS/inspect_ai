@@ -334,17 +334,17 @@ run off the event loop in bounded memory, so a file larger than memory can be
 written; the bytes appended are the bytes the member name's digest was computed
 over, or the write fails.
 
-A write completes or leaves nothing a later flush publishes: a write that
-fails or is cancelled partway restores the temp zip's length, append
-position and central directory to their state before it, so none of its bytes
-reach a later flush. If that restore fails, it is a failure to persist the
-log, on the existing failure path, and nothing more is published from that
-temp zip. An empty artifact is valid; it is stored, copied and read like any
-other. A write holds the zip writer for its duration, so flushes, record
-writes, other writes and recorder-served reads wait for it, and a flush
-never copies a half-written member. Between two writes of one name, the one that completes
-last wins. Every write appends a new member, even when its content equals a
-member already in the zip.
+A write completes or leaves nothing a later flush publishes: a write that fails
+or is cancelled partway restores the temp zip's length, append position and
+central directory to their state before it, so none of its bytes reach a later
+flush. If that restore fails, it is a failure to persist the log, on the
+existing failure path, and nothing more is published from that temp zip. An
+empty artifact is valid; it is stored, copied and read like any other. A write
+holds the zip writer for its duration, so flushes, record writes, other writes
+and recorder-served reads wait for it, and a flush never copies a half-written
+member. Between two writes of one name, the one that completes last wins. Every
+write appends a new member, even when its content equals a member already in
+the zip.
 
 **A sample attempt's artifacts are sealed once, when the attempt ends**:
 before its record is built, or when it ends without a record. A write that
@@ -382,21 +382,21 @@ set, so a sample that fails still keeps what it saved (the swarm saves
 they are today; the artifacts are already in the zip.
 
 A member that no logged listing names is **dead**: content written in an
-attempt that logged no record (a `retry_on_error` retry, a crash), a
-replaced artifact's earlier content, or the members of a record that a re-run
-superseded or a retry pruned. A record read from the current log never
-resolves to a dead member; a sample read earlier keeps reading its own member,
-at its source location and verified by digest, until the sweep removes it.
-**When the log finishes, the writer drops from its central directory every
-artifact member under a key whose record it wrote that the record does not
-list, every member under a key no stored record holds, and every earlier
-duplicate entry under one member name.** Members under the key of a record it
-inherited (a retry seed's) are kept as carried, since the writer does not
-read inherited bodies; the next writer that writes that key's record drops
-them if unlisted. A dropped entry's bytes are dead for compaction, which
-reclaims them at a successful finish above its threshold; otherwise they
-stay in the file. Until the finish, dead members stay in the central directory and reach flushed
-copies, so no running attempt can lose a member it was told it saved.
+attempt that logged no record (a `retry_on_error` retry, a crash), a replaced
+artifact's earlier content, or the members of a record that a re-run superseded
+or a retry pruned. A record read from the current log never resolves to a dead
+member; a sample read earlier keeps reading its own member, at its source
+location and verified by digest, until the sweep removes it. **When the log
+finishes, the writer drops from its central directory every artifact member
+under a key whose record it wrote that the record does not list, every member
+under a key no stored record holds, and every earlier duplicate entry under one
+member name.** Members under the key of a record it inherited (a retry seed's)
+are kept as carried, since the writer does not read inherited bodies; the next
+writer that writes that key's record drops them if unlisted. A dropped entry's
+bytes are dead for compaction, which reclaims them at a successful finish above
+its threshold; otherwise they stay in the file. Until the finish, dead members
+stay in the central directory and reach flushed copies, so no running attempt
+can lose a member it was told it saved.
 
 An attempt starts with an empty set: a `retry_on_error` retry, a requeued
 sample's re-run, a re-run in a retry attempt, and a sample resumed from a
