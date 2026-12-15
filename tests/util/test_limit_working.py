@@ -3068,9 +3068,12 @@ async def test_scoped_working_limit_around_eval_does_not_misattribute_to_sample(
     finally:
         _sample_timing.reset(outer_token)
 
-    # End-to-end: wrapping eval_async() in a standalone working_limit(0.8)
-    # lets the inner sample start and run under its own monitor, then cancels
-    # the eval via the outer scope without misattributing a sample working limit.
+    # End-to-end: wrapping eval_async() in a standalone working_limit lets the
+    # inner sample start and run under its own monitor, then cancels the eval
+    # via the outer scope without misattributing a sample working limit. The
+    # limit is long enough that a slow eval startup cannot outlast it; the
+    # solver moves its deadline to now, so it expires while the sample runs.
+    outer_limit = working_limit(60.0)
     solver_started = False
 
     @solver
@@ -3078,19 +3081,22 @@ async def test_scoped_working_limit_around_eval_does_not_misattribute_to_sample(
         async def solve(state: TaskState, generate: Generate) -> TaskState:
             nonlocal solver_started
             solver_started = True
+            outer_scope = outer_limit._cancel_scope
+            assert outer_scope is not None
+            outer_scope.deadline = anyio.current_time()
             await anyio.sleep(5.0)
             return state
 
         return solve
 
-    with apply_limits([working_limit(0.8)], catch_errors=True):
+    with apply_limits([outer_limit], catch_errors=True):
         logs = await eval_async(
             Task(dataset=[Sample(input="inner")], solver=inner_sleep_solver()),
             model="mockllm/model",
             log_dir=str(tmp_path),
         )
 
-    assert solver_started
+    assert solver_started, "eval ended before the solver started"
     assert all(
         log.status == "cancelled" and (not log.samples or log.samples[0].limit is None)
         for log in logs
