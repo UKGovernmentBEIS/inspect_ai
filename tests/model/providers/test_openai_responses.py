@@ -5,9 +5,9 @@ from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import pytest
-from test_helpers.utils import no_flaky_retry, skip_if_no_openai
+from test_helpers.utils import skip_if_no_openai, with_timeout
 
-from inspect_ai import Task, eval
+from inspect_ai import Task, eval, eval_async
 from inspect_ai._util.constants import NO_CONTENT
 from inspect_ai._util.content import ContentData, ContentReasoning, ContentText
 from inspect_ai.dataset import Sample
@@ -68,51 +68,55 @@ def test_openai_responses_assistant_messages():
     assert log.status == "success"
 
 
-@no_flaky_retry
 @skip_if_no_openai
-def test_openai_responses_pro_mode():
-    # Pro mode polls a background response until OpenAI finishes it. Run one
-    # eval with one attempt that ends before the 600 s hang dump and the 900 s
-    # pytest timeout, so a response that never finishes fails the test and is
-    # cancelled instead of killing the worker.
-    log = eval(
+@with_timeout(390)
+async def test_openai_responses_pro_mode():
+    # Pro mode polls a background response until OpenAI finishes it. The eval's
+    # attempt ends before the test's own timeout, so a response that never
+    # finishes fails the attempt by name and is cancelled. Two attempts fit in
+    # the flaky retry's 800 s deadline, under the 900 s pytest timeout.
+    logs = await eval_async(
         Task(dataset=[Sample(input="Please tell me your favorite color")]),
         model="openai/gpt-6.1-sol",
         reasoning_mode="pro",
-        attempt_timeout=540,
+        attempt_timeout=360,
         max_retries=0,
-    )[0]
+    )
+    # eval_async returns no log, rather than raising, when cancelled
+    assert logs, "eval_async was cancelled by the test timeout or retry deadline"
     # the traceback names the attempt timeout, which the message does not
-    assert log.status == "success", log.error.traceback if log.error else None
+    assert logs[0].status == "success", (
+        logs[0].error.traceback if logs[0].error else None
+    )
 
 
-def test_openai_responses_pro_mode_is_bounded(monkeypatch: pytest.MonkeyPatch):
-    """The live pro-mode test runs one eval with one bounded attempt.
-
-    A timed-out attempt fails it with the timeout in the message. A pytest
-    retry after that would run past the pytest timeout.
-    """
+async def test_openai_responses_pro_mode_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live pro-mode test bounds each attempt, and a timed-out one fails."""
+    import inspect
     import sys
 
     from inspect_ai._util.error import EvalError
 
     calls: list[dict[str, Any]] = []
-    traceback = "AttemptTimeoutError: attempt_timeout '540' exceeded."
+    traceback = "AttemptTimeoutError: attempt_timeout '360' exceeded."
 
-    def fake_eval(*args: Any, **kwargs: Any) -> list[Any]:
+    async def fake_eval_async(*args: Any, **kwargs: Any) -> list[Any]:
         calls.append(kwargs)
         error = EvalError(
             message="RetryError(...)", traceback=traceback, traceback_ansi=traceback
         )
         return [SimpleNamespace(status="error", error=error)]
 
-    monkeypatch.setattr(sys.modules[__name__], "eval", fake_eval)
-    with pytest.raises(AssertionError, match="attempt_timeout '540' exceeded"):
-        test_openai_responses_pro_mode()
+    monkeypatch.setattr(sys.modules[__name__], "eval_async", fake_eval_async)
+    with pytest.raises(AssertionError, match="attempt_timeout '360' exceeded"):
+        await test_openai_responses_pro_mode()
     assert len(calls) == 1
-    assert calls[0]["attempt_timeout"] == 540
+    assert calls[0]["attempt_timeout"] == 360
     assert calls[0]["max_retries"] == 0
-    assert test_openai_responses_pro_mode.__dict__["_needs_flaky_retry"] is False
+    test_timeout = inspect.getclosurevars(test_openai_responses_pro_mode)
+    assert test_timeout.nonlocals["seconds"] == 390
 
 
 @skip_if_no_openai
@@ -996,7 +1000,7 @@ async def test_background_response_attempt_timeout_cancels_job(
     """attempt_timeout ends a background response that never finishes.
 
     It also cancels the job with OpenAI. `test_openai_responses_pro_mode`
-    relies on this to fail before the pytest timeout.
+    relies on this to fail an attempt before its test timeout.
     """
     from unittest.mock import AsyncMock
 
