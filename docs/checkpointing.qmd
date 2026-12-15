@@ -133,7 +133,7 @@ Note that time and token intervals effectively checkpoint at `≥ N` because fir
 |------------------------------------|------------------------------------|
 | `trigger` | The trigger that decides when to fire (defaults to 500K tokens). |
 | `sandbox_paths` | Per-sandbox-name capture configuration: a list of absolute paths inside the sandbox to capture, or a `SandboxSnapshotConfig` that also selects the [snapshot strategy](#snapshot-strategies). Defaults to the sandbox user's home directory, captured with the default strategy (incremental restic) — a bare path list carries no strategy selection of its own. |
-| `checkpoints_location` | Override the parent directory under which the per-eval checkpoint directory lands (defaults to a sibling of the eval log file). A local location must be a plain path or a `file://` URI. A path starting with `~` and a `local://` URI are refused, and so is a `log_dir`, or a prior log passed to `eval_retry()`, in either form when checkpointing is on. |
+| `checkpoints_location` | Override the parent directory under which the per-eval checkpoint directory lands (defaults to a sibling of the eval log file). A local location must be a plain path, or a `file://` URI below the root without `%` escapes. Other forms, such as a path starting with `~` or a `local://` URI, are refused. So is a `log_dir`, or a prior log passed to `eval_retry()`, in such a form when checkpointing is on. |
 | `max_consecutive_failures` | If set, fail the sample after N consecutive failed checkpoint attempts. Defaults to `None` (unlimited tolerance). Specify `0` to make any single failure fatal. |
 | `max_sandbox_snapshot_bytes` | Upper bound on the data one sandbox snapshot may transfer out of the sandbox per checkpoint (the restic strategy's per-checkpoint delta, which is the full captured tree on the first checkpoint; or the archive strategy's complete compressed archive). A snapshot exceeding it fails that checkpoint attempt. Unshipped restic data accumulates, so later attempts can keep failing; an archive attempt can recover if the archive shrinks below the cap. Repeated failures count toward `max_consecutive_failures`. Defaults to 4 GiB per transfer; this is not a total repository storage budget. |
 | `retention` | `"delete"` or `"retain"`. `"delete"` (default) removes the checkpoint directory on successful eval completion; `"retain"` keeps it. |
@@ -391,6 +391,12 @@ Checkpointing enables restoration of the most important agent context after a cr
 
 - Failure tolerance — A failed checkpoint attempt records an `InfoEvent` (`source="checkpoint"`) and logs a warning, but by default the sample keeps running. (durability is treated as a nicety, not a correctness requirement). Set `max_consecutive_failures=N` to bound this, or `0` for strict mode.
 
-- Local checkpoint directories — Inspect refuses a symbolic link (or, on Windows, a junction) inside a local checkpoints directory, and on POSIX an existing checkpoints directory owned by another user. Storage that reports another owner for directories Inspect creates, as some network or container mounts do, needs a different checkpoints location. The checks run when a step starts (startup copy, resume, provisioning, deletion), not while it runs. On Windows, a sample id containing `:` cannot be checkpointed to a local directory.
+- Local checkpoint directories — Inspect does not follow symbolic links (or, on Windows, junctions) in local checkpoint directories:
+
+  - The startup copy of an eval retry refuses a link in the prior attempt's sample directories and in the new attempt's directories. The prior attempt's working `context/` directory is not copied, so it is not checked.
+  - Resume and provisioning refuse a link in the sample's checkpoint directory or at the directory above it.
+  - Deletion refuses a link at the directory it deletes, and removes links inside it without following them.
+
+  The checks run when a step starts, not while it runs. On POSIX, an existing checkpoints directory that Inspect reuses must be owned by the current user. Storage that reports another owner, as some network or container mounts do, needs a different checkpoints location. On Windows, a sample id containing `:` cannot be checkpointed, even to S3, because each sample also uses a local directory named after its id.
 
 - Restic binary — On first use, Inspect fetches a pinned [restic](https://restic.net) binary and caches it. For offline / air-gapped environments, pre-warm the cache with `inspect download restic`.

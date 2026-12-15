@@ -91,8 +91,12 @@ async def clear_sample_staging_dir(
     ``retry_on_error`` resumes also repopulate it from the destination;
     uncommitted staging data must not become the resumed state.
 
-    A link or a non-directory at the staging path, or at the eval staging
-    dir above it, raises ``UnsafePathError`` rather than being left in place.
+    A link or a non-directory at the staging path raises
+    ``UnsafePathError`` rather than being left in place. When the eval
+    staging dir above it is a link or not a directory, nothing is cleared:
+    the sample's staging dir is not there, and
+    :func:`ensure_sample_staging_dir` refuses that dir when the sample uses
+    staging.
     """
     await anyio.to_thread.run_sync(
         _remove_dir_tree,
@@ -102,15 +106,17 @@ async def clear_sample_staging_dir(
 
 
 def _remove_dir_tree(parent: str, path: str) -> None:
-    for checked in (parent, path):
-        try:
-            st = os.lstat(checked)
-        except FileNotFoundError:
-            return
-        if is_link(st) or not stat.S_ISDIR(st.st_mode):
-            raise UnsafePathError(
-                f"Refusing to clear {path}: {checked} is a link or not a directory."
-            )
+    try:
+        parent_st = os.lstat(parent)
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    if is_link(parent_st) or not stat.S_ISDIR(parent_st.st_mode):
+        return
+    if is_link(st) or not stat.S_ISDIR(st.st_mode):
+        raise UnsafePathError(
+            f"Refusing to clear {path}: it is a link or not a directory."
+        )
     shutil.rmtree(path, ignore_errors=True)
 
 

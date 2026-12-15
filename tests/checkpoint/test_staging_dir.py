@@ -28,6 +28,7 @@ from inspect_ai.util._checkpoint._snapshot.registry import (
     STRATEGY_RESTIC,
     strategy_storage_subpath,
 )
+from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
 from inspect_ai.util._checkpoint.config import ResolvedCheckpointConfig
 from inspect_ai.util._checkpoint.hydrate import hydrate
 from inspect_ai.util._checkpoint.sandbox_paths import (
@@ -246,21 +247,53 @@ async def test_clear_refuses_link_at_sample_dir(cache_dir: Path, outside: Path) 
 
 
 @pytest.mark.parametrize("operation", ["clear", "ensure"])
-async def test_staging_refuses_link_at_eval_staging_dir(
+async def test_staging_does_not_use_link_at_eval_staging_dir(
     cache_dir: Path, outside: Path, operation: str
 ) -> None:
-    """Nothing is cleared or created through a link at the eval staging dir."""
+    """Nothing is cleared or created through a link at the eval staging dir.
+
+    Clearing leaves the link alone, so a sample that uses no staging (a
+    local destination) is not failed by it; creating refuses it.
+    """
     sample_dir = Path(sample_staging_dir("/logs/foo.eval", "s1", 0))
     sample_dir.parent.parent.mkdir(parents=True, exist_ok=True)
     (outside / "s1__0").mkdir(mode=0o700)
     (outside / "s1__0" / "kept").write_text("kept")
     _symlink(sample_dir.parent, outside)
 
-    with pytest.raises(UnsafePathError, match="is a link"):
-        if operation == "clear":
-            await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
-        else:
+    if operation == "clear":
+        await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
+    else:
+        with pytest.raises(UnsafePathError, match="is a link"):
             await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0)
+    assert sample_dir.parent.is_symlink()
+    assert sorted(p.name for p in outside.iterdir()) == ["kept", "s1__0"]
+    assert (outside / "s1__0" / "kept").read_text() == "kept"
+
+
+async def test_s3_resume_refuses_link_at_eval_staging_dir(
+    cache_dir: Path, outside: Path, mock_s3: None
+) -> None:
+    """Resume through S3 refuses a linked eval staging dir before downloading."""
+    log_location = "s3://test-bucket/logs/foo.eval"
+    sample_dir = Path(sample_staging_dir(log_location, "s1", 0))
+    (outside / "s1__0").mkdir(mode=0o700)
+    (outside / "s1__0" / "kept").write_text("kept")
+    _symlink(sample_dir.parent, outside)
+
+    with (
+        patch("inspect_ai.util._checkpoint.hydrate.copy_payload_files") as copy,
+        pytest.raises(UnsafePathError, match="it is a link"),
+    ):
+        await hydrate(
+            config=ResolvedCheckpointConfig(trigger=Manual()),
+            log_location=log_location,
+            sample_id="s1",
+            epoch=0,
+            resume_checkpoint=ResumeCheckpoint(attempt="resume"),
+        )
+
+    copy.assert_not_called()
     assert sorted(p.name for p in outside.iterdir()) == ["kept", "s1__0"]
     assert (outside / "s1__0" / "kept").read_text() == "kept"
 
@@ -317,3 +350,29 @@ async def test_fresh_hydrate_refuses_unsafe_entry_in_reused_dir(
 
     init_repo.assert_not_called()
     assert sorted(p.name for p in outside.iterdir()) == ["kept"]
+
+
+async def test_resume_hydrate_refuses_link_in_payload(
+    tmp_path: Path, outside: Path
+) -> None:
+    """Resume checks the sample dir before restoring anything from it."""
+    log_location = str(tmp_path / "logs" / "foo.eval")
+    sample_root = tmp_path / "logs" / "foo.checkpoints" / "s1__0"
+    (sample_root / "context").mkdir(parents=True)
+    (sample_root / "ckpt-00001.json").write_text("{}")
+    _symlink(sample_root / "context" / "events.json", outside / "kept")
+
+    with (
+        patch("inspect_ai.util._checkpoint.hydrate._inherit_restic_config") as inherit,
+        pytest.raises(UnsafePathError, match="it is a link"),
+    ):
+        await hydrate(
+            config=ResolvedCheckpointConfig(trigger=Manual()),
+            log_location=log_location,
+            sample_id="s1",
+            epoch=0,
+            resume_checkpoint=ResumeCheckpoint(attempt="resume"),
+        )
+
+    inherit.assert_not_called()
+    assert (outside / "kept").read_text() == "kept"

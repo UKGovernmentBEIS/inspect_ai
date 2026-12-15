@@ -642,22 +642,27 @@ async def test_requeue_dry_run_does_not_accept(
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize(
+    "error",
+    [
+        UnsafePathError("Refusing to use /x/s1__1: it is a link."),
+        PermissionError(13, "Permission denied", "/x/s1__1/restic"),
+    ],
+    ids=["link", "unreadable"],
+)
 async def test_requeue_refused_checkpoint_path_is_rejected(
-    monkeypatch: pytest.MonkeyPatch, dry_run: bool
+    monkeypatch: pytest.MonkeyPatch, dry_run: bool, error: OSError
 ) -> None:
-    """A link refused by the resume probe is a requeue rejection, and nothing is queued."""
+    """A file error in the resume probe is a requeue rejection, and nothing is queued."""
     _patch_active_samples(monkeypatch, [])
     handle = _register_requeueable(
-        prior=_errored_sample(),
-        handle=_FakeRequeueHandle(
-            checkpoint=UnsafePathError("Refusing to use /x/s1__1: it is a link.")
-        ),
+        prior=_errored_sample(), handle=_FakeRequeueHandle(checkpoint=error)
     )
 
     result = await requeue_sample("e1", "s1", 1, dry_run=dry_run)
     assert result is not None
     assert result["ok"] is False
-    assert "cannot be requeued" in result["error"] and "it is a link" in result["error"]
+    assert "cannot be requeued" in result["error"] and str(error) in result["error"]
     assert handle.accepts == []
 
 

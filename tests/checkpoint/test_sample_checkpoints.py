@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -674,14 +675,20 @@ async def test_resume_lookup_refuses_link(tmp_path: Path, linked: str) -> None:
     assert _tree(outside) == before
 
 
-async def test_write_checkpoint_file_refuses_linked_sample_dir(
-    tmp_path: Path,
+@pytest.mark.parametrize("level", ["sample", "eval"])
+async def test_write_checkpoint_file_refuses_linked_dir(
+    tmp_path: Path, level: str
 ) -> None:
+    """A link at the sample dir, or at the eval dir above it, is refused."""
     outside = tmp_path / "outside"
     outside.mkdir()
     eval_dir = tmp_path / "a.checkpoints"
-    eval_dir.mkdir()
-    _symlink(eval_dir / "s__0", outside)
+    if level == "sample":
+        eval_dir.mkdir()
+        _symlink(eval_dir / "s__0", outside)
+    else:
+        (outside / "s__0").mkdir()
+        _symlink(eval_dir, outside)
 
     with pytest.raises(UnsafePathError, match="it is a link"):
         await write_checkpoint_file(
@@ -690,7 +697,31 @@ async def test_write_checkpoint_file_refuses_linked_sample_dir(
                 checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
             ),
         )
-    assert list(outside.iterdir()) == []
+    assert [p.relative_to(outside) for p in outside.rglob("*")] == (
+        [] if level == "sample" else [Path("s__0")]
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+async def test_write_checkpoint_file_keeps_mode_of_replaced_file(
+    tmp_path: Path,
+) -> None:
+    sample_dir = Path(
+        await ensure_sample_checkpoints_dir(str(tmp_path / "a.checkpoints"), "s", 0)
+    )
+    existing = sample_dir / "ckpt-00001.json"
+    existing.write_text("{}")
+    existing.chmod(0o600)
+
+    await write_checkpoint_file(
+        sample_checkpoints_dir=str(sample_dir),
+        checkpoint=_checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ),
+    )
+
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o600
+    assert Checkpoint.model_validate_json(existing.read_bytes()).checkpoint_id == 1
 
 
 async def test_write_checkpoint_file_replaces_link_at_name(tmp_path: Path) -> None:
@@ -726,6 +757,20 @@ async def test_delete_sample_checkpoints_dir_refuses_link(tmp_path: Path) -> Non
             str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
         )
     assert (outside / "ckpt-00001.json").exists()
+
+
+async def test_delete_sample_checkpoints_dir_refuses_file_at_sample_dir(
+    tmp_path: Path,
+) -> None:
+    eval_dir = tmp_path / "a.checkpoints"
+    eval_dir.mkdir()
+    (eval_dir / "s__0").write_text("keep")
+
+    with pytest.raises(UnsafePathError, match="Refusing to delete"):
+        await delete_sample_checkpoints_dir(
+            str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
+        )
+    assert (eval_dir / "s__0").read_text() == "keep"
 
 
 async def test_delete_sample_checkpoints_dir_refuses_linked_eval_dir(
@@ -886,7 +931,11 @@ async def test_delete_unlinks_checkpoint_files_newest_first(
     assert not sample_dir.exists()
 
 
-async def test_delete_removes_junction_not_its_target(tmp_path: Path) -> None:
+@pytest.mark.parametrize("slot", ["in_sample", "sample"])
+async def test_delete_removes_junction_not_its_target(
+    tmp_path: Path, slot: str
+) -> None:
+    """A junction inside a sample dir, or at a sample slot, is not followed."""
     if sys.platform != "win32":
         pytest.skip("directory junctions are Windows only")
     import _winapi
@@ -896,13 +945,20 @@ async def test_delete_removes_junction_not_its_target(tmp_path: Path) -> None:
     (outside / "ckpt-00001.json").write_text("{}")
     eval_dir = tmp_path / "a.checkpoints"
     sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
-    _winapi.CreateJunction(str(outside), str(sample_dir / "restic"))
-
-    await delete_sample_checkpoints_dir(
-        str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
-    )
-
-    assert not sample_dir.exists()
+    if slot == "in_sample":
+        _winapi.CreateJunction(str(outside), str(sample_dir / "restic"))
+        await delete_sample_checkpoints_dir(
+            str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
+        )
+        assert not sample_dir.exists()
+    else:
+        _winapi.CreateJunction(str(outside), str(eval_dir / "t__0"))
+        with pytest.raises(UnsafePathError, match="Refusing to delete"):
+            await delete_sample_checkpoints_dir(
+                str(eval_dir), "t", 0, log_location=str(tmp_path / "a.eval")
+            )
+        await delete_eval_checkpoints_dir(str(eval_dir))
+        assert not eval_dir.exists()
     assert (outside / "ckpt-00001.json").read_text() == "{}"
 
 
@@ -957,7 +1013,7 @@ async def test_file_uri_eval_dir_keeps_sample_id_literal(
     The write, the resume lookup and the delete all use the directory
     named by the id itself.
     """
-    logs = tmp_path / "log dir"
+    logs = tmp_path / "logs"
     logs.mkdir()
     (logs / "victim__1").mkdir()
     (logs / "victim__1" / "keep").write_text("keep")
@@ -987,12 +1043,20 @@ async def test_file_uri_eval_dir_keeps_sample_id_literal(
 
     assert not literal.exists()
     after = _tree(tmp_path)
-    assert {k: v for k, v in before.items() if not k.startswith("log dir/a.")} == {
-        k: v for k, v in after.items() if not k.startswith("log dir/a.")
+    assert {k: v for k, v in before.items() if not k.startswith("logs/a.")} == {
+        k: v for k, v in after.items() if not k.startswith("logs/a.")
     }
 
 
-@pytest.mark.parametrize("location", ["local://a.checkpoints", "~/a.checkpoints"])
+@pytest.mark.parametrize(
+    "location",
+    [
+        "local://a.checkpoints",
+        "~/a.checkpoints",
+        "file:/a.checkpoints",
+        "file:///logs/a%41.checkpoints",
+    ],
+)
 async def test_delete_eval_checkpoints_dir_refuses_unsupported_location(
     location: str,
 ) -> None:

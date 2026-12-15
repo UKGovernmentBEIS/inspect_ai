@@ -110,6 +110,10 @@ from inspect_ai.solver._chain import chain, is_solver_sequence
 from inspect_ai.solver._solver import Solver, SolverSpec
 from inspect_ai.util import SandboxEnvironmentType
 from inspect_ai.util._checkpoint import CheckpointConfig, normalize_checkpoint
+from inspect_ai.util._checkpoint._async_fs import check_checkpoint_location
+from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
+    checkpointing_enabled,
+)
 from inspect_ai.util._concurrency import AdaptiveConcurrency
 from inspect_ai.util._display import (
     DisplayType,
@@ -966,6 +970,11 @@ async def _eval_async_inner(
 
         # resolve recorder (confirm writeable)
         log_dir = log_dir if log_dir else os.environ.get("INSPECT_LOG_DIR", "./logs")
+        if any(
+            checkpointing_enabled(t.task.checkpoint, checkpoint) for t in resolved_tasks
+        ):
+            # checked before absolute_file_path puts a leading "~" under the cwd
+            check_checkpoint_location(log_dir)
         log_dir = absolute_file_path(log_dir)
         recorder = create_recorder_for_format(log_format or DEFAULT_LOG_FORMAT, log_dir)
         if not recorder.is_writeable():

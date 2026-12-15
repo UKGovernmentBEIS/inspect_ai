@@ -291,11 +291,14 @@ async def test_copy_resume_payloads_adopts_existing_empty_dirs(tmp_path: Path) -
     assert list((dest_eval / "s2__1").iterdir()) == []
 
 
-@pytest.mark.parametrize("existing", ["linked_dir", "linked_leaf"])
+@pytest.mark.parametrize("existing", ["linked_dir", "linked_leaf", "unrelated"])
 async def test_copy_payload_files_refuses_link_in_destination(
     tmp_path: Path, existing: str
 ) -> None:
-    """A link anywhere in a local destination is refused before anything is copied."""
+    """A link anywhere in a local destination is refused before anything is copied.
+
+    That includes a name the copy would not write.
+    """
     source = tmp_path / "old.checkpoints" / "s1__1"
     _build_payload(source, checkpoint_ids=[1])
     outside = tmp_path / "outside"
@@ -305,8 +308,11 @@ async def test_copy_payload_files_refuses_link_in_destination(
     dest.mkdir()
     if existing == "linked_dir":
         _symlink(dest / "restic", outside)
-    else:
+    elif existing == "linked_leaf":
         _symlink(dest / "ckpt-00001.json", outside / "kept")
+    else:
+        (dest / "notes").mkdir()
+        _symlink(dest / "notes" / "other", outside)
     before = {
         p.relative_to(tmp_path).as_posix(): p.is_symlink() or p.read_bytes()
         for p in (dest, outside)
@@ -364,13 +370,21 @@ async def test_copied_sample_dirs_are_used_by_the_resumed_attempt(
     )
 
 
-async def test_copy_resume_payloads_skips_link_in_context(tmp_path: Path) -> None:
+@pytest.mark.parametrize("entry", ["in_context", "context"])
+async def test_copy_resume_payloads_skips_link_in_context(
+    tmp_path: Path, entry: str
+) -> None:
     """``context/`` is left out before entries are checked: a link there is not refused."""
     source_eval = tmp_path / "old.checkpoints"
     _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
     outside = tmp_path / "outside"
     outside.mkdir()
-    _symlink(source_eval / "s1__1" / "context" / "linked", outside)
+    context = source_eval / "s1__1" / "context"
+    if entry == "in_context":
+        _symlink(context / "linked", outside)
+    else:
+        shutil.rmtree(context, ignore_errors=True)
+        _symlink(context, outside)
     dest_eval = tmp_path / "new.checkpoints"
 
     await copy_resume_payloads(

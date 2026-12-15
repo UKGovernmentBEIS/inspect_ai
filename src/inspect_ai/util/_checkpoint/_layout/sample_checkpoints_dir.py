@@ -349,7 +349,9 @@ async def write_checkpoint_file(
     back to the prior parseable checkpoint file. A mid-write crash
     costs at most one checkpoint's progress — same as crashing before
     the file starts. A local file is written through a temporary file and
-    a rename, so a link at its name is replaced rather than written through.
+    a rename, so a link at its name is replaced rather than written through;
+    a link at the sample dir or the eval dir above it raises
+    ``UnsafePathError``.
     """
     name = checkpoint_file_name(checkpoint.checkpoint_id)
     path = f"{sample_checkpoints_dir}/{name}"
@@ -366,8 +368,20 @@ async def write_checkpoint_file(
 
 
 def _write_local_file(directory: str, name: str, data: bytes) -> None:
+    """Write ``name`` in ``directory`` without following a link at either level.
+
+    The enclosing eval dir is checked first, as ``Directory`` follows links
+    above the dir it opens. A regular file being replaced keeps its mode.
+    """
+    Directory(os.path.dirname(directory) or ".").close()
     with Directory(directory) as d:
-        d.write_file(name, data)
+        try:
+            st = os.lstat(os.path.join(directory, name))
+        except FileNotFoundError:
+            mode = 0o666
+        else:
+            mode = stat.S_IMODE(st.st_mode) if stat.S_ISREG(st.st_mode) else 0o666
+        d.write_file(name, data, mode)
 
 
 async def _list_checkpoint_ids(sample_dir: str) -> list[int]:

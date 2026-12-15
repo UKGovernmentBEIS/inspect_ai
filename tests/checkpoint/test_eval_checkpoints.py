@@ -148,6 +148,45 @@ def test_eval_dir_from_config_enabled_returns_dir() -> None:
     assert out is not None and "run.checkpoints" in out
 
 
+@pytest.mark.parametrize(
+    "log_location, override",
+    [
+        pytest.param("~/logs/run.eval", "/ckpts", id="home_prior_with_override"),
+        pytest.param("local://logs/run.eval", "/ckpts", id="local_prior_with_override"),
+        pytest.param("/logs/run.eval", "file:///", id="root_only_file_override"),
+        pytest.param("file:///", None, id="root_only_file_log"),
+        pytest.param("file:///logs/a%41.eval", None, id="escaped_file_log"),
+        pytest.param("/logs/run.eval", "file:///ck%20pts", id="escaped_file_override"),
+    ],
+)
+def test_eval_dir_from_config_refuses_unsupported_location(
+    log_location: str, override: str | None
+) -> None:
+    """The log location is checked even when an override names the checkpoints dir."""
+    with pytest.raises(ValueError, match="is not supported"):
+        eval_checkpoints_dir_from_config(
+            log_location, None, CheckpointConfig(checkpoints_location=override)
+        )
+
+
+@pytest.mark.parametrize("log_dir", ["~/logs", "local://logs", "local://", "file:logs"])
+async def test_unresolved_log_dir_is_refused_with_checkpointing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, log_dir: str
+) -> None:
+    """A log dir native file operations would misread fails before it is resolved."""
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="is not supported"):
+        await eval_async(
+            Task(
+                dataset=[Sample(id="s", input="x", target="x")],
+                checkpoint=CheckpointConfig(),
+            ),
+            model="mockllm/model",
+            log_dir=log_dir,
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
 # --- retention="delete" after the eval ends --------------------------
 
 
@@ -544,10 +583,26 @@ def _fail_before_first_checkpoint(attempts_file: str) -> Solver:
     return solve
 
 
-async def test_requeue_before_first_checkpoint_starts_fresh(tmp_path: Path) -> None:
-    """A requeued sample with nothing committed has its dir deleted and starts over."""
+@pytest.mark.parametrize("staging", ["plain", "linked"])
+async def test_requeue_before_first_checkpoint_starts_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, staging: str
+) -> None:
+    """A requeued sample with nothing committed has its dir deleted and starts over.
+
+    A link at the eval staging dir, which a local destination does not use,
+    is left alone: the requeue and its sibling sample still succeed.
+    """
     from inspect_ai._control.eval_state import get_eval_states
     from inspect_ai._control.requeue import requeue_sample
+
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(
+        "inspect_ai.util._checkpoint._layout.staging_dir.inspect_cache_dir",
+        lambda subdir: cache / (subdir or ""),
+    )
+    outside = tmp_path / "outside"
+    (outside / "s__1").mkdir(parents=True)
+    (outside / "s__1" / "kept").write_text("kept")
 
     global _RELEASE
     _RELEASE = anyio.Event()
@@ -582,6 +637,15 @@ async def test_requeue_before_first_checkpoint_starts_fresh(tmp_path: Path) -> N
                 await anyio.sleep(0.01)
         (sample_dir,) = checkpoints.glob("*.checkpoints/s__1")
         (sample_dir / "stale").write_text("left by the failed attempt")
+        if staging == "linked":
+            eval_staging = cache / "checkpoints" / sample_dir.parent.stem
+            eval_staging.parent.mkdir(parents=True)
+            try:
+                eval_staging.symlink_to(outside, target_is_directory=True)
+            except OSError as ex:
+                pytest.skip(f"cannot create symbolic links here: {ex}")
+        preview = await requeue_sample(states[0].eval_id, "s", 1, dry_run=True)
+        assert preview is not None and preview["ok"] is True, preview
         accepted = await requeue_sample(states[0].eval_id, "s", 1)
         assert accepted is not None and accepted["ok"] is True, accepted
         assert accepted["changed"] is True
@@ -590,9 +654,12 @@ async def test_requeue_before_first_checkpoint_starts_fresh(tmp_path: Path) -> N
 
     (log,) = logs
     assert log.status == "success"
+    assert log.samples is not None
+    assert all(sample.error is None for sample in log.samples)
     assert _attempt_lines(attempts_file, "s") == ["s initial", "s initial"]
     assert not (sample_dir / "stale").exists()
     assert list(sample_dir.glob("ckpt-*.json"))
+    assert (outside / "s__1" / "kept").read_text() == "kept"
 
 
 @pytest.mark.parametrize("uri", ["checkpoints_location", "log_dir"])
@@ -749,12 +816,15 @@ async def test_same_log_resume_refuses_link_in_sample_dir(
 
 
 @pytest.mark.parametrize(
-    "location", ["~/ckpts", "local://ckpts", "local://", "local:///"]
+    "location", ["~/ckpts", "local://ckpts", "local://", "local:///", "file:///"]
 )
 async def test_unresolved_local_checkpoints_location_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
 ) -> None:
-    """A ``~`` or ``local://`` checkpoints location fails loudly, creating nothing."""
+    """An unsupported checkpoints location fails loudly, creating nothing.
+
+    A root-only ``file:///`` is refused once the log name is joined onto it.
+    """
     monkeypatch.chdir(tmp_path)
     attempts_file = tmp_path / "attempts.txt"
     log_dir = tmp_path / "logs"

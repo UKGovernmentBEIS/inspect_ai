@@ -20,6 +20,19 @@ from .._async_fs import check_checkpoint_location
 from ..config import CheckpointConfig, checkpoint_vetoed
 
 
+def checkpointing_enabled(
+    task: CheckpointConfig | None, eval_: CheckpointConfig | None
+) -> bool:
+    """Whether the task and eval config layers enable checkpointing.
+
+    Either layer must supply a config, and neither may veto it
+    (``checkpoint=False``).
+    """
+    return not checkpoint_vetoed(task, eval_) and (
+        task is not None or eval_ is not None
+    )
+
+
 def eval_checkpoints_dir_from_config(
     log_location: str,
     task: CheckpointConfig | None,
@@ -34,14 +47,15 @@ def eval_checkpoints_dir_from_config(
     sample layer cannot set this field).
 
     Raises:
-        ValueError: the override, or the computed dir, is not a supported
-            checkpoint location (see ``check_checkpoint_location``). The
-            override is checked before the log name is joined onto it.
+        ValueError: the log location, the override or the computed dir is
+            not a supported checkpoint location (see
+            ``check_checkpoint_location``). The log location is checked even
+            with an override, and the override before the log name is
+            joined onto it.
     """
-    if checkpoint_vetoed(task, eval_):
+    if not checkpointing_enabled(task, eval_):
         return None
-    if task is None and eval_ is None:
-        return None
+    check_checkpoint_location(log_location)
     override: str | None = None
     for layer in (task, eval_):
         if layer is not None and layer.checkpoints_location is not None:
