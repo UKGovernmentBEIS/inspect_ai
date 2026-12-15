@@ -343,10 +343,10 @@ or kept by a retry, can say `saved` for content that attempt dropped, so the
 surviving record's listing is what says an artifact is available. Every failure
 specific to the artifact (an invalid name or type, the count limit, an
 unreadable source file, a full temp disk while copying, a sample id the zip
-cannot store as a member name) raises from `write()` to the code that saved, and the
-sample goes on. A write that fails or is cancelled keeps nothing, and an
-earlier entry of the same name stays. `write()` does not touch the log or its
-writer, so it never waits for or stalls a flush, a record write or another
+cannot store as a member name) raises from `write()` to the code that saved,
+and the sample goes on. A write that fails or is cancelled keeps nothing, and
+an earlier entry of the same name stays. `write()` does not touch the log or
+its writer, so it never waits for or stalls a flush, a record write or another
 sample. Between two writes of one name, the one that completes last wins.
 
 **A sample attempt's artifacts are sealed once, when the attempt ends**:
