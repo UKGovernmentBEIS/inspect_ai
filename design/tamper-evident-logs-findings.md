@@ -49,9 +49,9 @@ Compatibility: the checker reads every store format version from 1 to its
 own `STORE_VERSION`, record by record, so one store (and one rescore chain)
 can hold records of several versions. A change to a record's format raises
 `STORE_VERSION` and keeps the reading of the earlier versions. A record with
-a later version stops the checker (`NewerStoreVersionError`; the CLI says
-to upgrade inspect_ai), since it cannot read it; eval-host keys can stop
-the checker this way, as with any record it cannot read or parse (see
+a later version is an `unreadable_record` finding (`NewerStoreVersionError`;
+the message says to upgrade inspect_ai), since the checker cannot read it,
+as with any record it cannot read or parse (see
 [What the checker checks](#what-the-checker-checks)).
 `test_store_version_1_has_no_findings` checks saved
 version 1 records and their `.eval` file
@@ -306,17 +306,25 @@ Store checks:
   writes; it is not read), `unlisted_attempt` (an attempt the eval closing
   record does not list), `record_count` (a closed attempt's records not
   numbered 1 to its count), and `late_event_version`.
-- A record that the checker cannot read or parse (an S3 refusal or
-  server error, a body that is not JSON, a record of the wrong type or with
-  no valid `version`), or an attempt whose events cannot be rebuilt from
-  its records, stops the checker with an error that names the key or the
-  attempt (`UnreadableRecordError`). It exits non-zero; it does not report no findings. Eval-host
-  keys can cause this, for example with a record in an archive storage
-  class or under another KMS key, so the checker does not report the
-  other evals under the prefix. The docs' bucket policy has a statement
-  (`DenyEncryptionHeaders`) that refuses a put naming SSE-S3, SSE-KMS or
-  DSSE-KMS encryption, so each record gets the bucket's default
-  encryption.
+- `unreadable_record`: a record that the checker cannot read or parse (an
+  S3 refusal or server error, a body that is not JSON, a record of the
+  wrong type or with no valid or a later `version`), or an attempt whose
+  events cannot be rebuilt from its records. The finding names the key or
+  the attempt, and the reason. The checker checks nothing else of that eval
+  or rescore (its `.eval` file is not compared; a sample that names the
+  rescore gets `missing_rescore`), and goes on with the other evals, so
+  one record added with eval-host keys (for example in an archive storage
+  class or under another KMS key) does not leave the other evals under the
+  prefix unchecked. A readable start record's `prior_eval_id` and nonce
+  are kept, so the eval's retries stay linked (`prior_without_file`,
+  reused samples, settled samples) and its rescores are checked against
+  the nonce. Its readable sample closing records with that nonce still
+  settle stopped samples of earlier evals. A later retry's copy of a
+  sample that the eval closed itself (it has a sample closing key) is
+  `unstored_sample`, naming the eval.
+  The docs' bucket policy has a statement (`DenyEncryptionHeaders`) that
+  refuses a put naming SSE-S3, SSE-KMS or DSSE-KMS encryption, so each
+  record gets the bucket's default encryption.
 
 `.eval` checks, for every `.eval` file in the log directory with the eval's
 id:
@@ -482,7 +490,7 @@ eval with no closing record is inconclusive, also after a retry closes.
     name only rescores of evals that its copy came through, and there is no
     eval start record to check their nonce against. Each rescore is still
     read: one with no rescore start record gives `missing_start`, and an
-    unreadable record stops the checker.
+    unreadable record gives `unreadable_record`.
 22. **A provider interface, with S3 as its only provider.** `TamperEvidentStore`
     in `log/_tamper_evident/_store.py` is an ABC with five synchronous methods:
     `write` and `probe_append_only` for the eval host, and `setup_problems`, `versions`
@@ -745,12 +753,6 @@ Not handled:
 - Merged shard logs, and samples removed during the run.
 - Cost of a check: the checker reads every record of every eval under the
   prefix, with one S3 request per record.
-- A forged event row that is not JSON, or not a JSON object, and that a
-  later version of the same event replaced, is not parsed by
-  `rebuild_events`.
-  `_event_version_problems` then raises outside `UnreadableRecordError`, so
-  `inspect log tamper-check` exits with 1 and a traceback, not an error that names
-  the record.
 - The sentinel sidecar's output and timing updates can be late versions when
   sub-agents of one sample run at once (code reading, not run).
 

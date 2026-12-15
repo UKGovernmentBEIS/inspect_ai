@@ -257,6 +257,12 @@
   author: "[kosa8](https://kosa8.com/?ref=inspect_ai)"
   categories: ["Sandboxes"]
 
+- name: "[Codewire Sandbox](https://codewire.sh/docs/integrations/inspect-ai)"
+  description: |
+    Runs each sample in a hardware-isolated Codewire Cloud Hypervisor microVM (`inspect-codewire`), with snapshots, egress policies, and multi-sandbox support.
+  author: "[Codewire](https://codewire.sh)"
+  categories: ["Sandboxes"]
+
 
 - name: "[Inspect Costs Plugin](https://github.com/jasongwartz/inspect_costs_plugin/)"
   description: |
