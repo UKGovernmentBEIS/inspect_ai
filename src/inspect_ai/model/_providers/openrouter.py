@@ -410,6 +410,13 @@ class OpenRouterAPI(OpenAICompatibleAPI):
                 "Model is warming up, please retry again after waiting for warmup.",
             )
 
+        # No error code to classify, so treat it as transient
+        elif any(choice.get("finish_reason") == "error" for choice in choices):
+            raise OpenAIResponseError(
+                "server_error",
+                'OpenRouter ended a choice with finish_reason "error" and no error code.',
+            )
+
     @override
     async def generate(
         self,
@@ -545,8 +552,7 @@ def _choice_error(choices: list[dict[str, Any]]) -> ErrorResponse | None:
 
     OpenRouter returns a failure mid-generation as HTTP 200 with the error on
     the choice, next to the partial content. An `error` that lacks an int
-    `code` and a str `message` is ignored, leaving the choice to be returned as
-    a completion.
+    `code` and a str `message` is ignored.
     """
     for choice in choices:
         error = choice.get("error")
