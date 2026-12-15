@@ -180,15 +180,6 @@ class TestFlakyRetry:
         assert test_function.__doc__ == "Test docstring."
 
 
-async def test_with_timeout_reason_names_the_timeout():
-    @with_timeout(0.01, reason="test timeout of 0.01s exceeded")
-    async def hangs() -> None:
-        await anyio.sleep_forever()
-
-    with pytest.raises(TimeoutError, match=r"^test timeout of 0\.01s exceeded$"):
-        await hangs()
-
-
 class TestFlakyRetryDeadline:
     async def test_retries_of_a_hanging_test_fit_the_deadline(self):
         """Per-attempt timeouts inside the retry stop at the total deadline.

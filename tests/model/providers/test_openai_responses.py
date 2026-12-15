@@ -71,7 +71,7 @@ def test_openai_responses_assistant_messages():
 
 @skip_if_no_openai
 @skip_if_trio
-@with_timeout(390, reason="test timeout of 390s exceeded")
+@with_timeout(390)
 async def test_openai_responses_pro_mode():
     # Pro mode polls a background response until OpenAI finishes it. The eval's
     # attempt ends before the test's own timeout, so a response that never

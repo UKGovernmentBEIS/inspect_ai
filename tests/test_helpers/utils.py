@@ -200,24 +200,18 @@ def flaky_retry(
 
 def with_timeout(
     seconds: float,
-    reason: str | None = None,
 ) -> Callable[[Callable[P, Awaitable[R]]], Callable[P, Awaitable[R]]]:
     """Decorator that enforces a per-call timeout on an async test function.
 
     Cancels the coroutine via ``anyio.fail_after`` at the next checkpoint,
     raising ``TimeoutError``. Async-only — all tests that need timeout
     enforcement in this repo are async.
-
-    Args:
-        seconds: Time allowed for each call.
-        reason: Message for the ``TimeoutError``, so a failure names this
-            timeout. Without it the error has no message.
     """
 
     def decorator(func: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
         @functools.wraps(func)
         async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-            with anyio.fail_after(seconds, reason=reason):
+            with anyio.fail_after(seconds):
                 return await func(*args, **kwargs)
 
         async_wrapper._has_default_timeout = True  # type: ignore[attr-defined]
