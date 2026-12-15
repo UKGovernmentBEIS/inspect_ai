@@ -330,13 +330,21 @@ the record will carry. An empty artifact is valid; it is stored, copied and
 read like any other.
 
 **`write()` keeps a private copy until the record is logged.** It hashes the
-content while copying it into an anonymous temporary file owned by the sample
-attempt, created like the recorder's own temp zip, in bounded memory and off
-the event loop, so a file larger than memory can be written. The file has no
-name another process can find, no layout and no owner record, so a crash
-leaves nothing to collect. When `write()` returns, the content is held for the
-attempt, and the swarm's `saved` means that the artifact will be in the
-attempt's record, written with it into the log. Every failure specific to the
+content while copying it into a temporary file owned by the sample attempt,
+created like the recorder's own temp zip, in bounded memory and off the event
+loop, so an artifact larger than memory can be written when the temporary
+storage has room for it (a memory-backed temp directory spends RAM or swap
+instead). The file is readable only by the process's user, has no layout and
+no owner record, and is removed when the attempt releases it or the process
+exits normally; where the platform allows a file with no name (POSIX), a
+crash leaves nothing to collect, and where it does not (Windows), a crash can
+leave the file in the temp directory, as it can the temp zip today. When
+`write()` returns, the content is held for the attempt, and the swarm's
+`saved` means that the artifact will be in the attempt's record, written with
+it into the log. A `saved` event describes the attempt that recorded it:
+events of an earlier attempt kept in `error_retries`, or kept by a retry, can
+say `saved` for content that attempt dropped, so the surviving record's
+listing is what says an artifact is available. Every failure specific to the
 artifact (an invalid name or type, the count limit, an unreadable source file,
 a full temp disk while copying, a member name the zip format cannot hold)
 raises from `write()` to the code that saved, and the sample goes on. A write
@@ -352,8 +360,10 @@ fails with `RuntimeError` and keeps nothing, and a write started after it (a
 background task that outlives the sample) raises `RuntimeError`. A writer that
 must save on every exit, as the swarm does after its final write, writes in a
 cleanup path the sample waits for (a `finally` under a shielded cancel scope),
-which completes before the seal. An attempt that ends without a record (a
-`retry_on_error` retry, a cancelled sample) drops its files, so its content
+which completes before the seal. An attempt that logs a record keeps what it
+saved, a cancelled sample whose cancellation record is logged included (with
+saves from its shielded cleanup); an attempt that ends without a record (a
+`retry_on_error` retry, an abandoned attempt) drops its files, so its content
 never reaches the log.
 
 **The recorder writes the members with the record.** When the recorder writes
@@ -361,11 +371,27 @@ the sample's record into the temp zip (at once when the record is streamed,
 or at the flush that writes its queued record), it appends a member for each
 entry of the sealed set and then the record, in one step under the writer's
 lock; a flush therefore never copies a record without its members, and
-members reach the zip only with the record that lists them. The attempt's
-files are released once that step ends. A failure in that step (a full disk
-while appending, a compression error) is a failure to persist the log, as a
-failure writing the record is today, not an artifact error the sample can
-record: by then the sample has finished (decision: Ransom, 2026-12-15).
+members reach the zip only with the record that lists them. Compressing and
+copying the members runs off the event loop in bounded chunks, in buffered
+and streamed completion alike, so a large artifact delays only the log's other
+writes, never other samples' execution or the control channel. The attempt's
+files stay with the record for as long as the recorder may write it again (a
+queued record that an interrupted batch keeps queued), and are released once
+its write completes and leaves the queue, or once the record is discarded or
+superseded. A failure in that step (a full disk while appending, a
+compression error) is a failure to persist the log, as a failure writing the
+record is today, not an artifact error the sample can record: by then the
+sample has finished (decision: Ransom, 2026-12-15).
+
+**Only complete appends are published.** A record-and-members append, or a
+member the recorder carries from another log (a seed, recovery, a later
+admission), that fails or is cancelled partway contributes none of its
+entries to any later flush or to the error finish: earlier published records
+and their members stay as they were, and a partial entry never shadows an
+earlier one of the same name. If the writer cannot return to that state (it
+restores its central directory and append position, as the streaming writer
+restores its sample member today), later publication fails through the
+recorder's existing persistence-failure path.
 
 The read surface is async only, like the sandbox and log APIs used from
 running code; inspect_swarm's `swarm_diff()` becomes async in the companion
@@ -385,6 +411,11 @@ swarm edit (decision: Ransom, 2026-12-14).
   and a log a composed flush grew past that fails a later whole upload there
   (after a compaction, a rebuild, or a failed composition). Costs are under
   Compatibility.
+- Each held artifact keeps one open file until its record is written, so a
+  sample can hold up to 1,000 descriptors and concurrent samples add theirs.
+  They count against the process's descriptor limit, and exhausting it fails
+  other work in the process (sandbox connections, model requests, log
+  writes), not only the `write()` that hits it.
 
 ### When the record is written
 
@@ -396,14 +427,23 @@ they are today, after the artifact members.
 
 **In a running eval, logging a record with a non-empty listing flushes the
 log at once**, writing every pending sample as `TaskLogger.flush_samples()`
-does today, rather than waiting for the batch. The flush releases a sample's
-recovery data only for the attempt whose record it published: an attempt of
-the same sample that started while the flush was pending or in flight keeps
-its own recovery data. This is a new guarantee: today a release is keyed by
-sample, not by attempt (Alternatives). The buffer's row holds the attempt's
-summary, whose `uuid` identifies the attempt, so the release compares it with
-the published record's. Retry seeds, write-back, re-scoring and conversion
-keep their own publication schedules.
+does today, rather than waiting for the batch. A flush releases a sample's
+recovery data only when a snapshot holding its record is published: a flush
+that skips publication (a local destination that could not be replaced, which
+today returns normally) releases nothing, and the data stays until a later
+flush or the finish publishes the record. **Removing a sample's recovery data
+removes only the data of the attempts that existed when the removal was
+requested**, whether a flush releases it or a new attempt's start clears its
+predecessor's, and whenever the removal is carried out: a newer attempt of the
+same sample keeps its summary row and its events, including events buffered
+before its row exists and data present when a read lease defers the removal.
+The mechanism needs two parts: a flush's pending release for a sample is
+withdrawn when a newer attempt of that sample starts (that start already
+clears the older data), and a removal deletes only the rows that existed when
+it was requested. The sample uuid cannot tell attempts apart, since
+`retry_on_error` reuses it. This is a new guarantee: today removal is keyed by
+sample and applied when the lease allows (Alternatives). Retry seeds,
+write-back, re-scoring and conversion keep their own publication schedules.
 
 A crash before that flush is published still leaves the sample to recovery's
 ordinary rules: if recovery selects a surviving completed buffered row, the
@@ -521,9 +561,10 @@ decoded artifacts (Compatibility).
   so artifacts written into a merged output can be lost, while a separate log
   keeps them (decision: Ransom, 2026-12-15).
 - **Streamed re-scoring and streamed conversion** visit the records they
-  visit today (by the input's summaries and the header's sample count); a
-  stored record they skip is left out of the output with only its own
-  artifacts.
+  visit today (re-scoring by the input's summaries and the header's sample
+  count, conversion by the keys the input recorder's `read_log_sample_ids()`
+  returns); a stored record they skip is left out of the output with only its
+  own artifacts.
 - **Exclude and zero**: `exclude_samples()` and `zero_samples()` keep every
   sample and its source, so `write_eval_log` carries every record's artifacts.
 - **Retry attempts** into an `.eval` log (`eval_retry`, eval-set passes,
@@ -690,11 +731,13 @@ the process were also considered; they need a layout, permissions and
 collection of abandoned files, which an anonymous temp file does not.
 
 **Keep releasing recovery data by sample key.** A flush would go on removing
-every buffer row of each `(id, epoch)` it wrote. With a flush per sample with
-artifacts, a requeued or retried attempt of the same sample that starts while
-its predecessor's flush is in flight would lose its own buffer rows, so a
-crash later in that attempt would recover nothing of it. Releasing per
-attempt is a change to the buffer's release step, not to its format.
+every buffer row of each `(id, epoch)` it wrote, and a removal a read lease
+defers would go on deleting whatever the key holds when it runs. With a flush
+per sample with artifacts, a requeued attempt of the same sample that starts
+while its predecessor's flush is in flight would lose its own buffer rows, so
+a crash later in that attempt would recover nothing of it. Limiting a removal
+to the rows present when it was requested changes the buffer's release step,
+not its format.
 
 **Treat an unflushed sample with artifacts as in progress at recovery.** The
 buffer's summary would carry the listing, and recovery would rebuild a
@@ -756,10 +799,12 @@ Ransom, 2026-12-15).
 **A synchronous read for `swarm_diff()`.** It would block the event loop for
 the whole transfer and fail under trio (decision: Ransom, 2026-12-14).
 
-**Name members by the artifact's name** (`artifacts/{key}/{name}`). A re-run's
-`write()` would replace a prior record's member before the re-run is logged,
-so a retry that then failed would leave the prior record naming other
-content, and user text would reach zip paths. Digest names avoid both.
+**Name members by the artifact's name** (`artifacts/{key}/{name}`). Records
+of different attempts under one key (a carried prior and its re-run, the
+members a copy carries by key) would share member names for different
+content, so the last entry could resolve a listing to another attempt's
+content, and user text would reach zip paths. Digest names keep different
+contents apart and member paths free of user text.
 
 **One log-wide, content-addressed pool** (`artifacts/{sha256}`). Seeding,
 pruning and replacing a record would need reference counts across records
@@ -796,10 +841,14 @@ a missing listing as no artifacts.
   run, `write()` raises
   `ArtifactsUnsupportedError`. A sample read with `artifacts` excluded is
   written back without them, as with `events` today.
-- **Cost of large artifacts.** Each flush after a write carries the artifact:
-  local flushes copy the whole temp file, most remote filesystems upload the
-  whole log, and S3 uploads only new bytes except on its first upload or when
-  composition is unsupported or fails. Raising `log_buffer` lowers the flush
+- **Cost of large artifacts.** An artifact first reaches a flush once its
+  record is appended, and every flush after that carries it: local flushes
+  copy the whole temp file, most remote filesystems upload the whole log, and
+  S3 uploads only new bytes except on its first upload or when composition is
+  unsupported or fails. Where each flush copies the whole file, an eval whose
+  samples each save artifacts of similar size copies a total that grows with
+  the square of the sample count, since each such sample adds a flush of the
+  grown log. Raising `log_buffer` lowers the flush
   count, except that each sample with artifacts a running eval completes adds
   one flush where it would otherwise have been batched (a whole-file upload
   where S3 composition does not apply). Each artifact is copied twice locally,
@@ -844,10 +893,11 @@ a missing listing as no artifacts.
   the size its listing declares, but cannot make it return other content or
   decode past that size without bound.
 - **Superseded content.** Content of an attempt that logs no record never
-  reaches the log; its temp file is anonymous and removed with the attempt. A
-  superseded or pruned record's members leave the central directory but stay
-  in the file's bytes until compaction, as a superseded sample member does
-  today. A restricted retry seed carries no excluded sample's content forward.
+  reaches the log; its temp file is private to the process's user and removed
+  with the attempt. A superseded or pruned record's members leave the central
+  directory but stay in the file's bytes until compaction, as a superseded
+  sample member does today. A restricted retry seed carries no excluded
+  sample's content forward.
 - **Tamper evidence.** Tamper-evident logs protect a sample's events and the
   set of samples, not other sample fields ([What Is Not
   Protected](../docs/tamper-evident-logs.qmd#what-is-not-protected)), so they
@@ -879,8 +929,9 @@ model provider or Docker test is needed.
    attempt's temp files, the seal on every attempt exit,
    `ArtifactsUnsupportedError` (shard logs included), appending the members
    with each logged record and replacing the key's other members, pruning a
-   key's members, the immediate flush of a record with artifacts, releasing
-   recovery data per attempt, and bounded-memory copies in compaction. Files:
+   key's members, publishing only complete appends, the immediate flush of a
+   record with artifacts, limiting recovery-data removal to the attempts it
+   was requested for, and bounded-memory copies in compaction. Files:
    `src/inspect_ai/util/_artifacts.py`, `src/inspect_ai/_eval/task/run.py`,
    `src/inspect_ai/_eval/task/log.py`, `src/inspect_ai/log/_recorders/eval.py`,
    `src/inspect_ai/log/_recorders/recorder.py`,
@@ -943,6 +994,6 @@ None.
   the run then crashes, an existing recovery bug with or without artifacts,
   and refusing `--overwrite` when that choice displaces a flushed record.
 - Streamed `inspect score` and streamed and chunked conversion visiting every
-  stored record rather than those their summaries and sample count name.
+  stored record rather than those their own enumeration names.
 - Non-streaming `inspect score` writing an `.eval` file under a `.json` name
   when its input is `.eval`.
