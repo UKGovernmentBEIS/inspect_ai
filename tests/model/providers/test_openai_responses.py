@@ -75,8 +75,9 @@ def test_openai_responses_assistant_messages():
 async def test_openai_responses_pro_mode():
     # Pro mode polls a background response until OpenAI finishes it. The eval's
     # attempt ends before the test's own timeout, so a response that never
-    # finishes fails the attempt by name and is cancelled. Two attempts fit in
-    # the flaky retry's 800 s deadline, under the 900 s pytest timeout.
+    # finishes fails the attempt by name and is cancelled. The flaky retry
+    # cancels any attempt still running at 800 s, leaving the eval's shielded
+    # cleanup time to finish before the 900 s pytest timeout.
     logs = await eval_async(
         Task(dataset=[Sample(input="Please tell me your favorite color")]),
         model="openai/gpt-6.1-sol",
