@@ -1044,7 +1044,7 @@ class _RetryCredentialRefresh:
         # The public boolean should_retry() can't tell rate limits from
         # transient failures, so an override of it can't take the limit.
         self._overridden = (
-            getattr(model.should_retry, "__func__", None) is not Model.should_retry
+            getattr(model.should_retry, "__func__", None) is not _BUILTIN_SHOULD_RETRY
         )
         if self._overridden and max_transient_retries is not None:
             raise PrerequisiteError(
@@ -2996,6 +2996,10 @@ class Model:
             complete(output, call)
 
         return complete, event
+
+
+# kept so a replacement assigned to the class still counts as an override
+_BUILTIN_SHOULD_RETRY = Model.should_retry
 
 
 ModelGenerateFilter: TypeAlias = Callable[

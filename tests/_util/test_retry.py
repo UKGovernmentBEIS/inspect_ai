@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import anyio
 import pytest
-from tenacity import RetryCallState, RetryError, wait_exponential_jitter
+from tenacity import RetryCallState, RetryError, TryAgain, wait_exponential_jitter
 from tenacity.wait import WaitBaseT
 
 from inspect_ai._util._async import tg_collect
@@ -14,6 +14,7 @@ from inspect_ai.model import (
     ChatMessage,
     ChatMessageUser,
     GenerateConfig,
+    Model,
     ModelOutput,
     RetryDecision,
     get_model,
@@ -101,27 +102,53 @@ async def test_count_tokens_retry_limits(
     assert count.await_count == 1
 
 
-async def test_model_retry_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def _override_should_retry(
+    monkeypatch: pytest.MonkeyPatch, model: Model, on_class: bool, retry: bool
+) -> None:
+    if on_class:
+        monkeypatch.setattr(Model, "should_retry", lambda self, ex: retry)
+    else:
+        monkeypatch.setattr(model, "should_retry", lambda ex: retry)
+
+
+@pytest.mark.parametrize("on_class", [False, True])
+async def test_model_retry_override(
+    monkeypatch: pytest.MonkeyPatch, on_class: bool
+) -> None:
     model = get_model("mockllm/model", memoize=False)
     generate = AsyncMock(side_effect=[RuntimeError("do not retry"), ModelOutput()])
     monkeypatch.setattr(model.api, "generate", generate)
     monkeypatch.setattr(model.api, "should_retry", lambda ex: True)
-    monkeypatch.setattr(model, "should_retry", lambda ex: False)
+    _override_should_retry(monkeypatch, model, on_class, retry=False)
     with pytest.raises(RuntimeError, match="do not retry"):
         await model.generate("hello")
     assert generate.await_count == 1
 
 
+@pytest.mark.parametrize("on_class", [False, True])
 async def test_model_retry_override_refuses_transient_limit(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, on_class: bool
 ) -> None:
     model = get_model("mockllm/model", memoize=False)
     generate = AsyncMock(return_value=ModelOutput.from_content("mockllm/model", "ok"))
     monkeypatch.setattr(model.api, "generate", generate)
-    monkeypatch.setattr(model, "should_retry", lambda ex: True)
+    _override_should_retry(monkeypatch, model, on_class, retry=True)
     with pytest.raises(PrerequisiteError, match="overrides should_retry"):
         await model.generate("hello", config=GenerateConfig(max_transient_retries=0))
     assert generate.await_count == 0
+
+
+async def test_transient_retry_limit_refuses_try_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = get_model("mockllm/model", memoize=False)
+    generate = AsyncMock(
+        side_effect=[TryAgain(), ModelOutput.from_content("mockllm/model", "ok")]
+    )
+    monkeypatch.setattr(model.api, "generate", generate)
+    with pytest.raises(RuntimeError, match="tenacity.TryAgain"):
+        await model.generate("hello", config=GenerateConfig(max_transient_retries=0))
+    assert generate.await_count == 1
 
 
 async def test_generate_refuses_transient_retry_limit_with_batch() -> None:

@@ -91,10 +91,10 @@ class GenerateConfigArgs(TypedDict, total=False):
     """Request timeout (in seconds)."""
 
     attempt_timeout: int | None
-    """Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries)."""
+    """Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries and max_transient_retries)."""
 
     stream_idle_timeout: int | None
-    """Timeout (in seconds) on silence within a streaming response — if a streaming attempt delivers no chunk for this long, the attempt is abandoned and retried according to max_retries. Setting it requests streaming (like on_stream); it has no effect on calls that do not stream."""
+    """Timeout (in seconds) on silence within a streaming response — if a streaming attempt delivers no chunk for this long, the attempt is abandoned and retried according to max_retries and max_transient_retries. Setting it requests streaming (like on_stream); it has no effect on calls that do not stream."""
 
     max_connections: int | None
     """Maximum number of concurrent connections to Model API (default is model specific)."""
@@ -220,10 +220,10 @@ class GenerateConfig(BaseModel):
     """Timeout (in seconds) for an entire request (including retries)."""
 
     attempt_timeout: int | None = Field(default=None)
-    """Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries)."""
+    """Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries and max_transient_retries)."""
 
     stream_idle_timeout: int | None = Field(default=None)
-    """Timeout (in seconds) on silence within a streaming response — if a streaming attempt delivers no chunk for this long, the attempt is abandoned and retried according to max_retries. Setting it requests streaming (like on_stream); it has no effect on calls that do not stream."""
+    """Timeout (in seconds) on silence within a streaming response — if a streaming attempt delivers no chunk for this long, the attempt is abandoned and retried according to max_retries and max_transient_retries. Setting it requests streaming (like on_stream); it has no effect on calls that do not stream."""
 
     max_connections: int | None = Field(default=None)
     """Maximum number of concurrent connections to Model API (default is model specific)."""

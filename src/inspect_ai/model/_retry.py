@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Awaitable, Callable
 import anyio
 from tenacity import (
     RetryCallState,
+    TryAgain,
     wait_exponential_jitter,
 )
 from tenacity.retry import RetryBaseT
@@ -199,6 +200,16 @@ def model_retry_config(
     # N retries allow N+1 total attempts (0 = fail after the first attempt).
     # Timeout semantics match tenacity's stop_after_delay.
     def stop(retry_state: RetryCallState) -> bool:
+        # tenacity retries TryAgain without asking the retry predicate, so
+        # the transient count can't see it
+        if max_transient_retries is not None and retry_state.outcome is not None:
+            ex = retry_state.outcome.exception()
+            if isinstance(ex, TryAgain):
+                raise RuntimeError(
+                    "max_transient_retries can't count a retry the model API asks "
+                    "for by raising tenacity.TryAgain. Raise an error that the "
+                    "API's should_retry() classifies instead."
+                ) from ex
         if live_overrides:
             effective_max_retries = generate_config_override("max_retries", max_retries)
             effective_timeout = generate_config_override("timeout", timeout)
