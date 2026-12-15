@@ -1520,3 +1520,41 @@ def test_s3_source_whose_key_changes_is_refused(
                 ),
             )
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("converter", ["atif", "eee"])
+def test_file_uri_naming_two_logs_is_refused(
+    tmp_path: pathlib.Path, converter: str
+) -> None:
+    """`list_eval_logs()` names `run%20a.eval` with a URI that also decodes to `run a.eval`."""
+    logs = inspect_eval(
+        [
+            Task(dataset=[Sample(input="hi", target="x")], name=name)
+            for name in ("literal", "decoded")
+        ],
+        model="mockllm/model",
+        log_dir=str(tmp_path / "src"),
+        display="none",
+    )
+    names = ["run%20a.eval", "run a.eval"]
+    (tmp_path / "logs").mkdir()
+    for log, name in zip(logs, names):
+        assert log.location
+        shutil.copy(log.location, tmp_path / "logs" / name)
+    options = EEEOptions(
+        organization_name="Acme",
+        evaluator_relationship="other",
+        model_developer="Mock",
+    )
+
+    def convert(log: str, out: str) -> str:
+        if converter == "atif":
+            return next(p for p in write_atif(log, out) if p.endswith(".json"))
+        return write_eee(log, out, options).aggregate
+
+    with pytest.raises(ValueError, match="names two files"):
+        convert(f"file://{tmp_path / 'logs' / names[0]}", str(tmp_path / "out"))
+    # a native path names one file
+    for log, name in zip(logs, names):
+        written = convert(str(tmp_path / "logs" / name), str(tmp_path / name))
+        assert log.eval.eval_id in pathlib.Path(written).read_text()

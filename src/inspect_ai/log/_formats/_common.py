@@ -8,7 +8,8 @@ from typing import Any
 
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
-from inspect_ai._util.file import url_protocol
+from inspect_ai._util.file import local_path, url_protocol
+from inspect_ai._util.path import native_path
 from inspect_ai.log._file import (
     read_eval_log_async,
     read_eval_log_sample_async,
@@ -21,6 +22,29 @@ from inspect_ai.log._shards._walk import check_s3_location
 
 class UnsupportedLogStatus(ValueError):
     """A log's status is one the target cannot convert; raised before any write."""
+
+
+def source_path(log: str) -> str:
+    """The location of a log to convert: a `file://` URI decoded to a local path.
+
+    `list_eval_logs()` names a local log with a URI it does not escape, so
+    `file:///logs/run%20a.eval` names `run%20a.eval` there and `run a.eval`
+    once decoded. When both exist, the URI raises rather than choosing one.
+
+    Raises:
+        ValueError: The URI names two existing files, or `log` is an S3 URL
+            that S3 would read as another key (see `check_s3_location()`).
+    """
+    path = local_path(log)
+    if log.startswith("file://"):
+        literal = native_path(log)
+        if literal != path and os.path.exists(literal) and os.path.exists(path):
+            raise ValueError(
+                f"Log {log} names two files, {literal} and {path}: "
+                "pass the native path of the one to convert."
+            )
+    check_s3_location(path)
+    return path
 
 
 def output_path(output_dir: str, path: str) -> str:
