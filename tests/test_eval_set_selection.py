@@ -1307,7 +1307,10 @@ def test_eval_set_selection_transient_retry_override_reaches_a_worker(
         raise RuntimeError("transient")
 
     monkeypatch.setattr(MockLLM, "generate", fail)
-    monkeypatch.setattr(MockLLM, "should_retry", lambda self, ex: True)
+    # a finite ceiling, so a lost cap fails the attempt count rather than hangs
+    monkeypatch.setattr(
+        MockLLM, "should_retry", lambda self, ex: attempts < 10 * selected.samples
+    )
 
     _, logs = run_selection(monkeypatch, tmp_path, selection, tmp_path / "logs")
 

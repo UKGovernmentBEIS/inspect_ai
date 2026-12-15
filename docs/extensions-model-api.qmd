@@ -126,10 +126,12 @@ The `ModelAPI` base class defines a number of properties and methods you can ove
 | `tools_required()` | `False` | Whether tool definitions must be passed whenever the message stream contains tool use. |
 | `tool_result_images()` | `False` | Whether tool results may contain images. |
 
+`should_retry()` can also return a `RetryDecision`. Return `RetryDecision.rate_limit()` for a rate limit so that it doesn't count toward `max_transient_retries` (a plain `True` counts as a transient failure).
+
 For example, scoping connections per API key and retrying on rate limits:
 
 ``` python
-from tenacity import RetryCallState
+from inspect_ai.model import RetryDecision
 
 class CustomModelAPI(ModelAPI):
     ...
@@ -137,8 +139,10 @@ class CustomModelAPI(ModelAPI):
     def connection_key(self) -> str:
         return self.api_key or "default"
 
-    def should_retry(self, ex: Exception) -> bool:
-        return isinstance(ex, RateLimitError)
+    def should_retry(self, ex: Exception) -> RetryDecision:
+        if isinstance(ex, RateLimitError):
+            return RetryDecision.rate_limit()
+        return RetryDecision.no()
 ```
 
 Beyond these, there are further options for token counting (`count_text_tokens()`, `count_media_tokens()`, `tokenize()`), reasoning history (`force_reasoning_history()`, `auto_reasoning_history()`), and provider-native context compaction (`compact()`). See the [ModelAPI](https://github.com/UKGovernmentBEIS/inspect_ai/blob/main/src/inspect_ai/model/_model.py) source code for the complete set and full documentation.
