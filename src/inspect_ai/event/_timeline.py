@@ -50,7 +50,6 @@ from ._compaction import CompactionEvent, compaction_failed
 from ._event import Event
 from ._model import ModelEvent
 from ._span import SpanBeginEvent
-from ._step import StepEvent
 from ._tool import ToolEvent
 from ._tree import EventTreeSpan, event_sequence, event_tree
 
@@ -406,8 +405,6 @@ def timeline_build(
     - If present, partitions events into init (setup), agent (solvers),
       and scoring sections.
     - If absent, treats the entire event stream as the agent.
-    - A log written before Inspect 0.3.100 has an init span but no solvers
-      span: its other top-level spans, other than scorer spans, are the agent.
 
     **Phase 2 — Agent classification:**
 
@@ -509,24 +506,9 @@ def _timeline_build(
                     content=init_content,
                 )
 
-        # Build agent node from solvers (a log before Inspect 0.3.100 has no
-        # solvers span: its solver and scorer spans are at the top level)
-        outside_phases = _without_legacy_scorer_steps(
-            [
-                item
-                for item in tree
-                if not (
-                    isinstance(item, EventTreeSpan)
-                    and (top_spans.get(item.name) is item or item.type == "scorer")
-                )
-            ]
-        )
+        # Build agent node from solvers
         agent_node = (
-            _build_agent_from_solvers_span(solvers_span)
-            if solvers_span
-            else _build_agent_from_tree(outside_phases)
-            if outside_phases
-            else None
+            _build_agent_from_solvers_span(solvers_span) if solvers_span else None
         )
 
         # Build scoring span
@@ -890,23 +872,6 @@ def _contains_agent_span(span: EventTreeSpan) -> bool:
             if child.type == "agent" or _contains_agent_span(child):
                 return True
     return False
-
-
-def _without_legacy_scorer_steps(items: list[TreeItem]) -> list[TreeItem]:
-    """`items` without the regions between scorer `StepEvent`s.
-
-    A log written before span events brackets each scorer with `StepEvent`s
-    of type `scorer`; rescoring it later adds a `scorers` span, so it reaches
-    the fallback for logs without a solvers span.
-    """
-    kept: list[TreeItem] = []
-    scoring = False
-    for item in items:
-        if isinstance(item, StepEvent) and item.type == "scorer":
-            scoring = item.action == "begin"
-        elif not scoring:
-            kept.append(item)
-    return kept
 
 
 def _build_agent_from_tree(

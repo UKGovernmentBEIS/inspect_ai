@@ -273,7 +273,8 @@ other characters unsafe in paths, and a timestamp-shaped id could produce a
 name that matches Inspect's log file rule. A sample without a uuid (logs
 before Inspect 0.3.70), or whose uuid is not `[A-Za-z0-9_-]+`, raises. A
 sample that gives no step (ATIF requires at least one) gets no file, with a
-warning. The sample id and epoch are in the trajectory's root `extra`.
+warning. Logs that have spans but no solvers span (before Inspect 0.3.100)
+give no steps, so each of their samples gets that warning. The sample id and epoch are in the trajectory's root `extra`.
 
 This follows ATIF's convention of a trajectory file with `images/` beside it.
 Images held inline in the log are written there, named by content hash; an

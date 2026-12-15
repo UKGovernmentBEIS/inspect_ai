@@ -407,37 +407,6 @@ def test_atif_scorer_calls_give_no_steps(tmp_path: pathlib.Path) -> None:
     ]
 
 
-def test_atif_log_without_solvers_span(tmp_path: pathlib.Path) -> None:
-    """A log before Inspect 0.3.100 has its solver and scorer spans at the top level."""
-    events: list[Event] = [
-        *span("init", "init", "init", []),
-        *span(
-            "generate",
-            "generate",
-            "solver",
-            [model_event([SYSTEM, USER], assistant("answer"), span="generate")],
-        ),
-        *span(
-            "grader",
-            "model_graded_qa",
-            "scorer",
-            [
-                model_event(
-                    [ChatMessageUser(content="grade it")],
-                    assistant("GRADE: C"),
-                    span="grader",
-                )
-            ],
-        ),
-    ]
-    steps = convert(tmp_path, events)["steps"]
-    assert [s["message"] for s in steps] == [
-        "You are helpful.",
-        "What is 1+2?",
-        "answer",
-    ]
-
-
 def test_atif_log_with_scorer_steps(tmp_path: pathlib.Path) -> None:
     """A log before span events (Inspect 0.3.90) brackets scoring with steps."""
     events: list[Event] = [
@@ -456,23 +425,6 @@ def test_atif_log_with_scorer_steps(tmp_path: pathlib.Path) -> None:
         "What is 1+2?",
         "answer",
     ]
-
-
-def test_atif_real_log_without_solvers_span(tmp_path: pathlib.Path) -> None:
-    """A browser agent's log from Inspect 0.3.95 keeps its turns and tool results."""
-    log = (
-        pathlib.Path(__file__).parents[1]
-        / "analysis"
-        / "test_logs"
-        / "2025-05-12T20-27-36-04-00_browser.json"
-    )
-    [path] = write_atif(str(log), str(tmp_path))
-    steps = read_trajectory(path)["steps"]
-    agent = [s for s in steps if s["source"] == "agent"]
-    calls = [c["tool_call_id"] for s in agent for c in s.get("tool_calls") or []]
-    assert len(agent) == 5
-    assert len(calls) == 4
-    assert [r["source_call_id"] for s in agent for r in results(s)] == calls
 
 
 def test_atif_as_tool_and_handoff_subagents(tmp_path: pathlib.Path) -> None:
