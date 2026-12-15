@@ -839,8 +839,7 @@ in-progress sample?**
 
 What I found: that rule (Crash recovery above) needs its own evidence for each
 buffer backend, attempt ordering against flushed records, a disposition for
-key-only samples and a retryable status, and drew five blocking findings in
-one review. It protects no artifact: recovery publishes no record for such a
+key-only samples and a retryable status. It protects no artifact: recovery publishes no record for such a
 sample either way, so its artifacts are dead in both cases. Today recovery
 does not see these samples at all.
 
@@ -852,7 +851,7 @@ Options:
 Recommendation: (b). It is a recovery gap unrelated to artifacts, and keeping
 it here keeps recovery mechanics in this design's review.
 
-Confidence: low, because the rule came from the round-5 action Ransom took.
+Confidence: low, because Ransom asked for this rule (2026-12-15).
 
 ## Not this design
 
