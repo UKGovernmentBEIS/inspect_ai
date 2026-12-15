@@ -359,6 +359,14 @@ def test_certificate_failure_not_retried_and_hinted(
     assert "SECRET" not in "".join(traceback.format_exception(ex.value))
 
 
+def test_transient_proxy_error_retried(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    requests = transport(_answers(httpx.ProxyError("busy"), 201))
+    HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert requests == ["PUT", "PUT"]
+
+
 class _CutOffBody(httpx.SyncByteStream):
     def __iter__(self) -> Iterator[bytes]:
         raise httpx.ReadError("cut off")
@@ -567,7 +575,18 @@ def test_probe_error_has_no_record_body(
     assert "secret" not in str(ex.value)
 
 
-@pytest.mark.parametrize("body", [b"{}", b'{"key": "e/start"}', b"[{}]", b"not json"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"{}",
+        b'{"key": "e/start"}',
+        b"[{}]",
+        b"not json",
+        b'[{"key": "e/start", "arrival": "2026-01-01T00:00:00"}]',
+        b'[{"key": "e/start", "arrival": 1767225600}]',
+        b'[{"key": "e/start", "arrival": "1767225600"}]',
+    ],
+)
 def test_listing_not_an_array_of_keys_fails(
     transport: Callable[[Handler], list[str]], body: bytes
 ) -> None:

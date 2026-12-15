@@ -11,14 +11,19 @@ import random
 import re
 import ssl
 import time
-from datetime import datetime
 from functools import cached_property
 from http import HTTPStatus
 from typing import Any, NamedTuple
 from urllib.parse import SplitResult, urlsplit
 
 import httpx
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+)
 
 from ._store import RecordVersion, TamperEvidentStore, TamperEvidentStoreError
 
@@ -49,7 +54,12 @@ attempt starts.
 _BACKOFF_BASE = 0.5
 _BACKOFF_MAX = 20.0
 
-_RETRIED = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+_RETRIED = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+    httpx.ProxyError,
+)
 
 _JITTER = random.Random()
 """Backoff jitter, apart from the module RNG that evals may seed and use."""
@@ -345,9 +355,22 @@ class _Response(NamedTuple):
             return f"HTTP {self.status}"
 
 
+_RFC3339 = re.compile(
+    r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})"
+)
+
+
 class _ListedKey(BaseModel):
     key: str
-    arrival: datetime
+    arrival: AwareDatetime
+
+    @field_validator("arrival", mode="before")
+    @classmethod
+    def _rfc3339(cls, value: object) -> object:
+        """An RFC 3339 string with an offset: pydantic would also take a number or a naive time."""
+        if not (isinstance(value, str) and _RFC3339.fullmatch(value)):
+            raise ValueError("arrival must be an RFC 3339 time with an offset")
+        return value
 
 
 _LISTING = TypeAdapter(list[_ListedKey])
