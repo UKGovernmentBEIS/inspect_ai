@@ -29,18 +29,23 @@ def source_path(log: str) -> str:
 
     `list_eval_logs()` names a local log with a URI it does not escape, so
     `file:///logs/run%20a.eval` names `run%20a.eval` there and `run a.eval`
-    once decoded. When both exist, the URI raises rather than choosing one.
-    Only a URI with an escape can name two files: without one, the two forms
-    differ at most in their separators, as on Windows.
+    once decoded, and `file:///logs/a#b/run.eval` names `/logs/a` once
+    parsed. When both exist, the URI raises rather than choosing one. The
+    forms are compared normalized, since on Windows one file's two forms
+    differ in their separators.
 
     Raises:
         ValueError: The URI names two existing files, or `log` is an S3 URL
             that S3 would read as another key (see `check_s3_location()`).
     """
     path = local_path(log)
-    if log.startswith("file://") and "%" in log:
+    if log.startswith("file://"):
         literal = native_path(log)
-        if literal != path and os.path.exists(literal) and os.path.exists(path):
+        if (
+            os.path.normpath(literal) != os.path.normpath(path)
+            and os.path.exists(literal)
+            and os.path.exists(path)
+        ):
             raise ValueError(
                 f"Log {log} names two files, {literal} and {path}: "
                 "pass the native path of the one to convert."

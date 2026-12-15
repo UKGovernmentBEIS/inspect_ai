@@ -1,4 +1,5 @@
 import json
+import ntpath
 import pathlib
 import re
 import shutil
@@ -1569,8 +1570,23 @@ def test_file_uri_naming_two_logs_is_refused(
         written = convert(str(tmp_path / "logs" / name), str(tmp_path / name))
         assert log.eval.eval_id in pathlib.Path(written).read_text()
 
+    # `#` (or `?`) ends a URI's path: `a#b/run.eval` would read as `a`
+    (tmp_path / "a#b").mkdir()
+    (tmp_path / "a").mkdir()
+    for log, directory in zip(logs, ["a#b", "a"]):
+        assert log.location
+        shutil.copy(log.location, tmp_path / directory / "run.eval")
+    listed = f"file://{tmp_path / 'a#b' / 'run.eval'}"
+    with pytest.raises(ValueError, match="names two files"):
+        convert(listed, str(tmp_path / "out"))
+    with pytest.raises(ValueError, match="names two files"):
+        convert_eval_logs(
+            listed, "atif" if converter == "atif" else options, str(tmp_path / "out")
+        )
+    assert not (tmp_path / "out").exists()
 
-def test_file_uri_without_escapes_names_one_file_on_windows(
+
+def test_file_uri_names_one_file_on_windows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """On Windows the literal and decoded forms of one file differ only in separators."""
@@ -1581,6 +1597,8 @@ def test_file_uri_without_escapes_names_one_file_on_windows(
     # both forms exist (they are one file); only `_common`'s `os` is replaced
     monkeypatch.setattr(
         "inspect_ai.log._formats._common.os",
-        SimpleNamespace(path=SimpleNamespace(exists=lambda path: True)),
+        SimpleNamespace(
+            path=SimpleNamespace(exists=lambda path: True, normpath=ntpath.normpath)
+        ),
     )
     assert _common.source_path("file:///C:/logs/run.eval") == "C:\\logs\\run.eval"
