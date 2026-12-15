@@ -1,9 +1,11 @@
 import asyncio
 import contextlib
+import errno
 import inspect
 import os
 import posixpath
 import re
+import stat
 import time
 from collections.abc import Iterable
 from functools import partial
@@ -33,7 +35,7 @@ from pydantic import (
 from inspect_ai._util._async import current_async_backend, run_coroutine, tg_collect
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem, get_async_filesystem
-from inspect_ai._util.atomic_write import atomic_write_bytes
+from inspect_ai._util.atomic_write import atomic_write_bytes, link_refused
 from inspect_ai._util.azure import AzureAuthError, is_azure_listing_auth_error
 from inspect_ai._util.constants import ALL_LOG_FORMATS, EVAL_LOG_FORMAT
 from inspect_ai._util.dateutil import UtcDatetimeStr
@@ -65,8 +67,11 @@ from ._shard_listing import filter_merged_shards, merged_logs_to_check
 
 logger = getLogger(__name__)
 
-# times to try the write of a log directory file: once, except on Windows
-_WRITE_ATTEMPTS = 5 if os.name == "nt" else 1
+# times to try the write of a log directory file on Windows
+_WRITE_ATTEMPTS = 5
+
+# errors an open with O_NOFOLLOW gives for a link: Linux and macOS, FreeBSD, NetBSD
+_NOFOLLOW_ERRNOS = {errno.ELOOP, errno.EMLINK, getattr(errno, "EFTYPE", errno.ELOOP)}
 
 
 class EvalLogInfo(BaseModel):
@@ -567,16 +572,14 @@ async def write_eval_log_async(
 def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) -> None:
     """Write a file that Inspect keeps at a fixed name in a log directory.
 
-    A local file is written beside `path` and renamed over it, so a symbolic
-    link at `path` is replaced by the file and never written through. The
-    data is not read from `path`, so the link is not refused as it is for a
-    log. The file has the permissions of any new file: those of a file it
-    replaces are not kept. Other filesystems, and `fs_options` that compress
-    the file or expand its name, write as `file()` does.
-
-    Windows refuses the rename while another handle has the file open (a
-    viewer reading it), which a write in place did not, so the write is
-    tried again for a short time there.
+    A local file is written in place, as a plain open writes it, so an
+    existing file keeps its owner, group, mode and ACL. A symbolic link at
+    `path` is refused and never written through: on POSIX the open itself
+    refuses it. Windows has no such open, so there the file is written
+    beside `path` and renamed over it, which replaces a link made after the
+    check for one, and is tried again for a short time while another handle
+    has the file open. Other filesystems, and `fs_options` that compress the
+    file or expand its name, write as `file()` does.
     """
     fs = filesystem(path, fs_options)
     if (
@@ -588,21 +591,34 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
             f.write(data)
         return
 
-    for attempt in range(_WRITE_ATTEMPTS):
-        try:
-            atomic_write_bytes(
-                str(fs.fs._strip_protocol(path)),
-                data,
-                fsync=False,
-                mode=0o666,
-                make_parents=fs_options.get("auto_mkdir", True),
-                replace_link=True,
-            )
-            return
-        except PermissionError:
-            if attempt == _WRITE_ATTEMPTS - 1:
-                raise
-            time.sleep(0.1 * (attempt + 1))
+    local = str(fs.fs._strip_protocol(path))
+    make_parents = fs_options.get("auto_mkdir", True)
+    if not hasattr(os, "O_NOFOLLOW"):
+        for attempt in range(_WRITE_ATTEMPTS):
+            try:
+                atomic_write_bytes(local, data, fsync=False, make_parents=make_parents)
+                return
+            except PermissionError:
+                if attempt == _WRITE_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
+
+    if make_parents:
+        os.makedirs(os.path.dirname(local), exist_ok=True)
+    # O_NONBLOCK: a FIFO at the name is refused below rather than waited on
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(local, flags, 0o666)
+    except OSError as ex:
+        # the check after the failed open only chooses the message
+        if ex.errno in _NOFOLLOW_ERRNOS and os.path.islink(local):
+            raise link_refused(local) from ex
+        raise
+    with os.fdopen(fd, "wb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{local} is not a regular file.")
+        os.ftruncate(fd, 0)
+        f.write(data)
 
 
 def write_log_dir_manifest(

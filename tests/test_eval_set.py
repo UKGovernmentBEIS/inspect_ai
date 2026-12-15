@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import gc
 import gzip
 import importlib
@@ -8,6 +9,8 @@ import math
 import os
 import shutil
 import signal
+import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -16,6 +19,7 @@ import zipfile
 from collections import Counter
 from collections.abc import Iterator
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, ClassVar, cast
 from unittest.mock import patch
@@ -719,82 +723,59 @@ def _write_metadata_file(log_dir: str, name: str) -> None:
 
 @pytest.mark.parametrize("referent_exists", [True, False])
 @pytest.mark.parametrize("name", _METADATA_FILES)
-def test_metadata_write_replaces_a_link(
+def test_metadata_write_refuses_a_link(
     tmp_path: Path, name: str, referent_exists: bool
 ) -> None:
     log_dir = tmp_path / "logs"
     referent = _link_metadata_file(log_dir, name, referent_exists)
-    plain = tmp_path / "plain"
 
-    umask = os.umask(0o022)
-    try:
-        _write_metadata_file(str(log_dir), name)
-        plain.write_bytes(b"")
-    finally:
-        os.umask(umask)
-
-    _assert_link_not_followed(referent, referent_exists)
     if name == ".eval-set-id" and referent_exists:
         # an existing id is read, not written
-        assert (log_dir / name).is_symlink()
+        assert eval_set_id_for_log_dir(str(log_dir)) == "original"
     else:
-        assert not (log_dir / name).is_symlink() and (log_dir / name).is_file()
-        assert (log_dir / name).stat().st_mode == plain.stat().st_mode
+        with pytest.raises(OSError, match="symbolic link"):
+            _write_metadata_file(str(log_dir), name)
+
+    _assert_link_not_followed(referent, referent_exists)
+    assert (log_dir / name).is_symlink()
     assert [path.name for path in log_dir.iterdir()] == [name]
 
 
 @pytest.mark.parametrize("referent_exists", [True, False])
-@pytest.mark.parametrize("name", ["logs.json", "eval-set.json", "listing.json"])
-def test_eval_set_replaces_a_linked_metadata_file(
-    tmp_path: Path, name: str, referent_exists: bool
+@pytest.mark.parametrize(
+    "name,runs_task",
+    [
+        ("logs.json", True),
+        ("eval-set.json", False),
+        ("listing.json", False),
+        (".eval-set-id", False),
+    ],
+)
+def test_eval_set_refuses_a_linked_metadata_file(
+    tmp_path: Path, name: str, runs_task: bool, referent_exists: bool
 ) -> None:
     log_dir = tmp_path / "logs"
-    referent = tmp_path / "outside" / "referent"
-
-    @solver
-    def link_again() -> Solver:
-        # the link is made again while the task runs. `listing.json` has
-        # been written by then, `logs.json` has not (the directory held no
-        # log), and `eval-set.json` is not written again
-        async def solve(state: TaskState, generate: Generate) -> TaskState:
-            if name != "eval-set.json":
-                _link_metadata_file(log_dir, name, referent_exists)
-            return state
-
-        return solve
-
-    _link_metadata_file(log_dir, name, referent_exists)
-    success, logs = eval_set(
-        Task(name="foo", dataset=[Sample(input="hi")], solver=link_again()),
+    referent = _link_metadata_file(log_dir, name, referent_exists)
+    run = partial(
+        eval_set,
+        Task(name="foo", dataset=[Sample(input="hi")]),
         log_dir=str(log_dir),
         retry_attempts=0,
         model="mockllm/model",
         embed_viewer=name == "listing.json",
     )
 
-    assert success and len(logs) == 1
+    if name == ".eval-set-id" and referent_exists:
+        # an existing id is read, not written
+        success, _ = run()
+        assert success
+    else:
+        with pytest.raises(OSError, match="symbolic link"):
+            run()
+        assert bool(list(log_dir.glob("*.eval"))) == runs_task
+
     _assert_link_not_followed(referent, referent_exists)
-    assert not (log_dir / name).is_symlink()
-    assert json.loads((log_dir / name).read_bytes())
-
-
-def test_eval_set_replaces_a_dangling_eval_set_id_link(tmp_path: Path) -> None:
-    log_dir = tmp_path / "logs"
-    referent = _link_metadata_file(log_dir, ".eval-set-id", referent_exists=False)
-
-    success, _ = eval_set(
-        Task(name="foo", dataset=[Sample(input="hi")]),
-        log_dir=str(log_dir),
-        retry_attempts=0,
-        model="mockllm/model",
-    )
-
-    assert success
-    _assert_link_not_followed(referent, referent_exists=False)
-    assert not (log_dir / ".eval-set-id").is_symlink()
-    assert (
-        eval_set_id_for_log_dir(str(log_dir)) == (log_dir / ".eval-set-id").read_text()
-    )
+    assert (log_dir / name).is_symlink()
 
 
 def test_metadata_files_are_written_through_a_linked_log_dir(tmp_path: Path) -> None:
@@ -849,31 +830,128 @@ def test_log_dir_file_write_matches_a_plain_open(
     assert (tmp_path / "home" / "name").read_bytes() == b"{}"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
-@pytest.mark.parametrize("previous_mode", [0o600, 0o666])
-def test_log_dir_file_rewrite_does_not_keep_the_mode(
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX owner, group and mode")
+@pytest.mark.parametrize("previous_mode", [0o600, 0o640, 0o666])
+def test_log_dir_file_rewrite_keeps_the_file(
     tmp_path: Path, previous_mode: int
 ) -> None:
     target = tmp_path / "logs.json"
-    plain = tmp_path / "plain"
     write_log_dir_file(str(target), b"{}")
     os.chmod(target, previous_mode)
+    other_groups = [gid for gid in os.getgroups() if gid != os.getegid()]
+    if other_groups:
+        os.chown(target, -1, other_groups[0])
+    os.link(target, tmp_path / "hard-link")
+    before = target.stat()
 
-    umask = os.umask(0o022)
+    umask = os.umask(0o077)
     try:
         write_log_dir_file(str(target), b"[]")
-        plain.write_bytes(b"")
     finally:
         os.umask(umask)
 
-    assert target.read_bytes() == b"[]"
-    assert target.stat().st_mode == plain.stat().st_mode
+    after = target.stat()
+    assert target.read_bytes() == (tmp_path / "hard-link").read_bytes() == b"[]"
+    assert (after.st_ino, after.st_uid, after.st_gid, after.st_mode) == (
+        before.st_ino,
+        before.st_uid,
+        before.st_gid,
+        before.st_mode,
+    )
 
     with pytest.raises(FileNotFoundError):
         write_log_dir_file(
             str(tmp_path / "missing" / "name"), b"{}", {"auto_mkdir": False}
         )
     assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX ACL xattr")
+def test_log_dir_file_rewrite_keeps_an_acl(tmp_path: Path) -> None:
+    # user::rw- user:<uid>:r-- group::--- mask::r-- other::---
+    acl = struct.pack("<I", 2) + b"".join(
+        struct.pack("<HHI", tag, perm, qualifier)
+        for tag, perm, qualifier in [
+            (1, 6, 0xFFFFFFFF),
+            (2, 4, os.getuid() + 1),
+            (4, 0, 0xFFFFFFFF),
+            (16, 4, 0xFFFFFFFF),
+            (32, 0, 0xFFFFFFFF),
+        ]
+    )
+    target = tmp_path / "logs.json"
+    target.write_bytes(b"{}")
+    try:
+        os.setxattr(target, "system.posix_acl_access", acl)
+    except OSError as ex:
+        pytest.skip(f"no POSIX ACLs here: {ex}")
+
+    write_log_dir_file(str(target), b"[]")
+
+    assert target.read_bytes() == b"[]"
+    assert os.getxattr(target, "system.posix_acl_access") == acl
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no O_NOFOLLOW on Windows")
+@pytest.mark.parametrize("referent_exists", [True, False])
+def test_log_dir_file_write_is_refused_by_the_open(
+    tmp_path: Path, referent_exists: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the link is made immediately before the open, after any check
+    log_dir = tmp_path / "logs"
+    target = log_dir / "logs.json"
+    real_open = os.open
+
+    def link_then_open(path: Any, flags: int, mode: int = 0o777) -> int:
+        if str(path) == str(target):
+            _link_metadata_file(log_dir, "logs.json", referent_exists)
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", link_then_open)
+    with pytest.raises(OSError, match="symbolic link"):
+        write_log_dir_file(str(target), b"{}")
+
+    _assert_link_not_followed(tmp_path / "outside" / "referent", referent_exists)
+    assert target.is_symlink()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX FIFO and links")
+def test_log_dir_file_write_at_a_name_that_is_not_a_file(tmp_path: Path) -> None:
+    # a FIFO without a reader is refused at once, not waited on
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(OSError):
+        write_log_dir_file(str(fifo), b"{}")
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with pytest.raises(OSError, match="not a regular file"):
+            write_log_dir_file(str(fifo), b"{}")
+        assert os.read(reader, 10) == b""
+    finally:
+        os.close(reader)
+
+    (tmp_path / "directory").mkdir()
+    with pytest.raises(IsADirectoryError):
+        write_log_dir_file(str(tmp_path / "directory"), b"{}")
+
+    # a loop at a parent directory is not reported as a link at the name
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    with pytest.raises(OSError) as raised:
+        write_log_dir_file(
+            str(tmp_path / "loop" / "name"), b"{}", {"auto_mkdir": False}
+        )
+    assert raised.value.errno == errno.ELOOP
+
+    # a hard link is written through, as a plain open writes it
+    (tmp_path / "outside").write_bytes(b"original")
+    os.link(tmp_path / "outside", tmp_path / "logs.json")
+    write_log_dir_file(str(tmp_path / "logs.json"), b"{}")
+    assert (tmp_path / "outside").read_bytes() == b"{}"
+
+    # a file URL is the local path
+    write_log_dir_file((tmp_path / "url.json").as_uri(), b"{}")
+    assert (tmp_path / "url.json").read_bytes() == b"{}"
 
 
 def test_log_dir_file_write_honours_fs_options_that_change_the_open(
@@ -897,11 +975,16 @@ def test_log_dir_file_write_honours_fs_options_that_change_the_open(
     assert not (tmp_path / "name").exists()
 
 
-def test_log_dir_file_write_tries_a_refused_rename_again(
+@pytest.mark.skipif(sys.platform == "win32", reason="simulates Windows on POSIX")
+def test_log_dir_file_write_on_windows_renames(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Windows refuses the rename while another handle has the file open
+    monkeypatch.delattr(os, "O_NOFOLLOW")
     target = tmp_path / "logs.json"
+    target.write_bytes(b"old")
+    inode = target.stat().st_ino
+
+    # Windows refuses the rename while another handle has the file open
     refusals = 0
     replace = os.replace
 
@@ -918,6 +1001,7 @@ def test_log_dir_file_write_tries_a_refused_rename_again(
 
     refusals = 2
     write_log_dir_file(str(target), b"{}")
+    assert target.read_bytes() == b"{}" and target.stat().st_ino != inode
     assert [path.name for path in tmp_path.iterdir()] == ["logs.json"]
 
     refusals = 3
@@ -926,12 +1010,21 @@ def test_log_dir_file_write_tries_a_refused_rename_again(
     assert target.read_bytes() == b"{}"
     assert [path.name for path in tmp_path.iterdir()] == ["logs.json"]
 
-    # elsewhere a refused rename is an error at once
-    monkeypatch.setattr("inspect_ai.log._file._WRITE_ATTEMPTS", 1)
-    refusals = 1
-    with pytest.raises(PermissionError):
-        write_log_dir_file(str(target), b"[]")
-    assert refusals == 0
+    # a link is refused by a check; one made after the check is replaced
+    log_dir = tmp_path / "logs"
+    referent = _link_metadata_file(log_dir, "logs.json", referent_exists=True)
+    with pytest.raises(OSError, match="symbolic link"):
+        write_log_dir_file(str(log_dir / "logs.json"), b"{}")
+    (log_dir / "logs.json").unlink()
+
+    def link_then_replace(src: str, dst: str) -> None:
+        _link_metadata_file(log_dir, "logs.json", referent_exists=True)
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", link_then_replace)
+    write_log_dir_file(str(log_dir / "logs.json"), b"{}")
+    assert not (log_dir / "logs.json").is_symlink()
+    _assert_link_not_followed(referent, referent_exists=True)
 
 
 def test_log_dir_file_write_on_a_filesystem_that_is_not_local() -> None:

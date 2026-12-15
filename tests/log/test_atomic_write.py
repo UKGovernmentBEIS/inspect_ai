@@ -464,17 +464,6 @@ class TestAtomicWriteSymlinks:
             assert stat.S_IMODE(link.stat().st_mode) == 0o600
         _assert_replaced_not_followed(link, referent, referent_exists)
 
-    @pytest.mark.parametrize("referent_exists", [True, False])
-    def test_link_is_replaced_when_asked(
-        self, tmp_path: Path, referent_exists: bool
-    ) -> None:
-        link, referent = _link_outside(tmp_path, "link.json", referent_exists)
-
-        atomic_write_bytes(str(link), b"new", replace_link=True)
-
-        assert link.read_bytes() == b"new"
-        _assert_replaced_not_followed(link, referent, referent_exists)
-
     def test_link_at_a_parent_directory_is_followed(self, tmp_path: Path) -> None:
         real = tmp_path / "real"
         real.mkdir()
@@ -486,41 +475,23 @@ class TestAtomicWriteSymlinks:
         assert log_dir.is_symlink()
         assert (real / "log.dat").read_bytes() == b"new"
 
-    @pytest.mark.skipif(
-        sys.platform == "win32", reason="Windows cannot replace a directory link"
-    )
     @pytest.mark.parametrize("referent", ["directory", "loop"])
-    def test_link_to_a_directory_or_itself_is_replaced(
+    def test_link_to_a_directory_or_itself_is_refused(
         self, tmp_path: Path, referent: str
     ) -> None:
         directory = tmp_path / "directory"
         directory.mkdir()
         link = tmp_path / "link.json"
-        link.symlink_to(directory if referent == "directory" else link)
+        symlink_or_skip(
+            link,
+            directory if referent == "directory" else link,
+            directory=referent == "directory",
+        )
 
-        atomic_write_bytes(str(link), b"new", replace_link=True)
+        with pytest.raises(OSError, match="symbolic link"):
+            atomic_write_bytes(str(link), b"new")
 
-        assert not link.is_symlink() and link.read_bytes() == b"new"
-        assert list(directory.iterdir()) == []
-
-    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
-    @pytest.mark.parametrize("referent_exists", [True, False])
-    def test_file_that_replaces_a_link_gets_the_default_mode(
-        self, tmp_path: Path, referent_exists: bool
-    ) -> None:
-        link, referent = _link_outside(tmp_path, "link.json", referent_exists)
-        plain = tmp_path / "plain"
-        umask = os.umask(0o022)
-        try:
-            if referent_exists:
-                os.chmod(referent, 0o600)
-            atomic_write_bytes(str(link), b"new", replace_link=True)
-            plain.write_bytes(b"new")
-        finally:
-            os.umask(umask)
-
-        assert stat.S_IMODE(link.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
-        _assert_replaced_not_followed(link, referent, referent_exists)
+        assert link.is_symlink() and list(directory.iterdir()) == []
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
     def test_mode_is_set_on_the_open_file_not_by_name(self, tmp_path: Path) -> None:

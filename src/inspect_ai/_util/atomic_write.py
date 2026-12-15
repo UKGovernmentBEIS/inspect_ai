@@ -101,6 +101,14 @@ def _create_local_tempfile(target_dir: str, mode: int = 0o666) -> tuple[int, str
     raise OSError(f"Could not create unique temp file in {target_dir!r}")
 
 
+def link_refused(path: str) -> OSError:
+    """The error for a symbolic link at a path Inspect writes."""
+    return OSError(
+        f"{path} is a symbolic link, which Inspect does not write "
+        "through. Write to the path it points to, or remove the link."
+    )
+
+
 @contextmanager
 def atomic_write(
     target_path: str,
@@ -108,7 +116,6 @@ def atomic_write(
     *,
     mode: int | None = None,
     make_parents: bool = True,
-    replace_link: bool = False,
 ) -> Iterator[BinaryIO]:
     """Context manager for atomic local-file writes with durability guarantees.
 
@@ -128,12 +135,6 @@ def atomic_write(
             in place of the umask default or an existing target's mode.
         make_parents: Whether to create missing parent directories. When
             ``False``, a missing parent raises ``FileNotFoundError``.
-        replace_link: Whether the file replaces a symbolic link at
-            ``target_path``. By default the link is refused: data read from
-            ``target_path``, as when a log is read and written back, would
-            be put in a new file that could be readable more widely than
-            the linked file. Pass ``True`` only for content made without
-            reading ``target_path``.
 
     Yields:
         A binary file handle (opened ``"wb"``). Writes go to the temporary
@@ -143,8 +144,7 @@ def atomic_write(
         ValueError: If ``target_path`` does not resolve to a local
             filesystem.
         OSError: If the temp write or the atomic rename fails, or
-            ``target_path`` is a symbolic link and ``replace_link`` is not
-            set.
+            ``target_path`` is a symbolic link.
 
     Example:
         ```python
@@ -165,11 +165,12 @@ def atomic_write(
           itself is crash-durable.
         - A symbolic link at ``target_path`` is never written through, so
           the write stays in the directory ``target_path`` names. The write
-          is refused unless ``replace_link`` is set; the file then replaces
-          the link. The link is looked for by name when the write
-          starts: one made after that is replaced, and one removed after the
-          data was read is not detected. A link at a parent directory is
-          followed.
+          is refused: data read from ``target_path``, as when a log is read
+          and written back, would otherwise be put in a new file that could
+          be readable more widely than the linked file. The link is looked
+          for by name when the write starts: one made after that is
+          replaced, and one removed after the data was read is not
+          detected. A link at a parent directory is followed.
         - On any exception (including ``KeyboardInterrupt``), the temp file
           is unlinked and the exception re-raised; the target is untouched.
           (CPython delivers ``KeyboardInterrupt`` to the main thread only,
@@ -202,11 +203,8 @@ def atomic_write(
         entry = os.lstat(target_path)
     except FileNotFoundError:
         entry = None
-    if not replace_link and entry is not None and stat.S_ISLNK(entry.st_mode):
-        raise OSError(
-            f"{target_path} is a symbolic link, which Inspect does not write "
-            "through. Write to the path it points to, or remove the link."
-        )
+    if entry is not None and stat.S_ISLNK(entry.st_mode):
+        raise link_refused(target_path)
 
     # A rewrite keeps the mode of the regular file it replaces (the umask
     # default would otherwise reset the file's previous permissions). For new
@@ -280,7 +278,6 @@ def atomic_write_bytes(
     *,
     mode: int | None = None,
     make_parents: bool = True,
-    replace_link: bool = False,
 ) -> None:
     """Atomically write bytes to a local file.
 
@@ -294,7 +291,6 @@ def atomic_write_bytes(
         fsync: Whether to ``fsync()`` before renaming.
         mode: As for :func:`atomic_write`.
         make_parents: As for :func:`atomic_write`.
-        replace_link: As for :func:`atomic_write`.
 
     Raises:
         ValueError: If ``target_path`` does not resolve to a local
@@ -306,10 +302,6 @@ def atomic_write_bytes(
         ```
     """
     with atomic_write(
-        target_path,
-        fsync=fsync,
-        mode=mode,
-        make_parents=make_parents,
-        replace_link=replace_link,
+        target_path, fsync=fsync, mode=mode, make_parents=make_parents
     ) as f:
         f.write(data)

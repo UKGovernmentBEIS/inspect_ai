@@ -473,7 +473,7 @@ def test_shipped_viewer_csp_matches_its_index_html() -> None:
     "name",
     ["index.html", "robots.txt", "listing.json", CSP_FILENAME, "assets/index.js"],
 )
-def test_embed_replaces_a_linked_viewer_file(
+def test_embed_refuses_a_linked_viewer_file(
     tmp_path: Path, name: str, referent_exists: bool
 ) -> None:
     log_dir = tmp_path / "logs"
@@ -485,9 +485,10 @@ def test_embed_replaces_a_linked_viewer_file(
     (log_dir / name).parent.mkdir(parents=True)
     symlink_or_skip((log_dir / name), referent)
 
-    embed_log_dir(str(log_dir))
+    with pytest.raises(OSError, match="symbolic link"):
+        embed_log_dir(str(log_dir))
 
-    assert not (log_dir / name).is_symlink() and (log_dir / name).is_file()
+    assert (log_dir / name).is_symlink()
     if referent_exists:
         assert referent.read_text() == "original"
     assert [path.name for path in outside.iterdir()] == (
