@@ -202,8 +202,8 @@ async def _convert_log_file(
 
             temp.seek(0)
             if filesystem(output_file).is_local():
-                # renamed into place, so a link at the name is not followed;
-                # no fsync, as before
+                # not `file()`, which follows a link at the name; no fsync, as
+                # before
                 with atomic_write(local_path(output_file), fsync=False) as output:
                     shutil.copyfileobj(temp, output)
             else:

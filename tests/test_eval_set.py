@@ -8,6 +8,7 @@ import math
 import os
 import shutil
 import signal
+import sys
 import tempfile
 import threading
 import time
@@ -738,8 +739,6 @@ def test_metadata_write_replaces_a_link(
         assert (log_dir / name).is_symlink()
     else:
         assert not (log_dir / name).is_symlink() and (log_dir / name).is_file()
-        # the content is not read through the link, so the file is as
-        # readable as any new file
         assert (log_dir / name).stat().st_mode == plain.stat().st_mode
     assert [path.name for path in log_dir.iterdir()] == [name]
 
@@ -848,6 +847,27 @@ def test_log_dir_file_write_matches_a_plain_open(
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     write_log_dir_file("~/home/name", b"{}")
     assert (tmp_path / "home" / "name").read_bytes() == b"{}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+@pytest.mark.parametrize("previous_mode", [0o600, 0o666])
+def test_log_dir_file_rewrite_does_not_keep_the_mode(
+    tmp_path: Path, previous_mode: int
+) -> None:
+    target = tmp_path / "logs.json"
+    plain = tmp_path / "plain"
+    write_log_dir_file(str(target), b"{}")
+    os.chmod(target, previous_mode)
+
+    umask = os.umask(0o022)
+    try:
+        write_log_dir_file(str(target), b"[]")
+        plain.write_bytes(b"")
+    finally:
+        os.umask(umask)
+
+    assert target.read_bytes() == b"[]"
+    assert target.stat().st_mode == plain.stat().st_mode
 
     with pytest.raises(FileNotFoundError):
         write_log_dir_file(

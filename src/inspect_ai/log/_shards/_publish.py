@@ -102,8 +102,8 @@ def merge_guard(merged: str) -> Iterator[None]:
 
     The lock sits beside the path the merge names, so a merge through a
     linked name would hold another lock than a merge of its target, and
-    publication would replace the link, not the file it points to. A
-    merged log that is a symbolic link, dangling or not, is refused.
+    publication does not write through a link. A merged log that is a
+    symbolic link, dangling or not, is refused.
 
     Raises:
         ShardSetError: The merged log is a symbolic link.

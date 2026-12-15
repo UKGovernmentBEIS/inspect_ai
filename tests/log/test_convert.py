@@ -156,7 +156,7 @@ _CONVERTERS: dict[str, Callable[[str, str], None]] = {
 
 
 @pytest.mark.parametrize("converter", list(_CONVERTERS))
-def test_convert_file_replaces_a_link_at_the_output(
+def test_convert_file_refuses_a_link_at_the_output(
     tmp_path: pathlib.Path, converter: str
 ):
     input_file = (
@@ -171,9 +171,10 @@ def test_convert_file_replaces_a_link_at_the_output(
     link = output_dir / f"{input_file.stem}.{extension}"
     symlink_or_skip(link, outside / "referent")
 
-    _CONVERTERS[converter](str(input_file), str(output_dir))
+    with pytest.raises(OSError, match="symbolic link"):
+        _CONVERTERS[converter](str(input_file), str(output_dir))
 
-    assert not link.is_symlink() and link.is_file()
+    assert link.is_symlink()
     assert list(outside.iterdir()) == []
     assert not list(output_dir.glob(".inspect_tmp_*"))
 

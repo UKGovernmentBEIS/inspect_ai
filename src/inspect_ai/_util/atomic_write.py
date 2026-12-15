@@ -53,15 +53,19 @@ on the text path too.
 import os
 import secrets
 import stat
+import sys
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Iterator, NamedTuple, cast
+from typing import BinaryIO, Iterator, cast
 
 from inspect_ai._util.file import filesystem
 
 _TEMP_PREFIX = ".inspect_tmp_"
 _TEMP_SUFFIX = ".writing"
 _TEMP_TRIES = 100
+
+# Windows has only a read-only bit, so a rewrite does not keep the mode there.
+_KEEPS_MODE = sys.platform != "win32"
 
 
 def _create_local_tempfile(target_dir: str, mode: int = 0o666) -> tuple[int, str]:
@@ -97,74 +101,6 @@ def _create_local_tempfile(target_dir: str, mode: int = 0o666) -> tuple[int, str
     raise OSError(f"Could not create unique temp file in {target_dir!r}")
 
 
-class _Replaced(NamedTuple):
-    """What the entry a write replaces passes on to the new file."""
-
-    create_mode: int
-    """Mode to create the temp file with; the kernel applies the umask to it."""
-
-    own: os.stat_result | None
-    """The entry, when it is the current user's file alone."""
-
-
-def _replaced(target: str, data_from_target: bool) -> _Replaced:
-    """Permissions the entry at ``target`` passes on to the file replacing it.
-
-    The temp file is created no wider than the new file may be, so the data
-    is never readable more widely than that, and whoever made the entry can
-    narrow the umask default for the new file but not widen it:
-
-    - A regular file limits the mode to its own. When it is the current
-      user's alone (their file, with no other hard link) its whole mode and
-      its group are then restored (:func:`_keep_own_permissions`); the temp
-      file is for its owner only until then, as its group may be another one.
-    - A symbolic link gives a file for its owner only when the data may have
-      been read through it (``data_from_target``), since the linked file can
-      be private by its directory whatever its mode. Otherwise it passes
-      nothing on. The link is looked for by name when the write starts, so
-      one removed or replaced after the data was read is not detected.
-    - Any other entry, and none, passes nothing on.
-
-    Windows has no file owner to compare and only a read-only bit, so nothing
-    is passed on there.
-    """
-    nothing = _Replaced(create_mode=0o666, own=None)
-    if not hasattr(os, "geteuid"):
-        return nothing
-    try:
-        entry = os.lstat(target)
-    except FileNotFoundError:
-        return nothing
-    if stat.S_ISLNK(entry.st_mode):
-        return _Replaced(create_mode=0o600, own=None) if data_from_target else nothing
-    if not stat.S_ISREG(entry.st_mode):
-        return nothing
-    if entry.st_uid == os.geteuid() and entry.st_nlink == 1:
-        return _Replaced(create_mode=entry.st_mode & 0o600, own=entry)
-    return _Replaced(create_mode=entry.st_mode & 0o666, own=None)
-
-
-def _keep_own_permissions(fd: int, own: os.stat_result) -> None:
-    """Give the open temp file the whole mode, and the group, of ``own``.
-
-    The temp file was created with the owner bits of that mode, limited by
-    the umask, and no others. The permissions are set on the open file, not
-    by name: the name could by now be a link. When this user may not give
-    the file the group of ``own``, it gets no group bits, since they would
-    apply to another group, and for others only the bits that group had,
-    since its members are now among them.
-    """
-    created = os.fstat(fd)
-    keep = own.st_mode & 0o777
-    if own.st_gid != created.st_gid:
-        try:
-            os.fchown(fd, -1, own.st_gid)
-        except OSError:
-            keep &= ~0o077 | ((keep >> 3) & 0o007)
-    if keep != created.st_mode & 0o777:
-        os.fchmod(fd, keep)
-
-
 @contextmanager
 def atomic_write(
     target_path: str,
@@ -189,14 +125,16 @@ def atomic_write(
             remote writes.
         fsync: Whether to ``fsync()`` the temp file before renaming.
         mode: Permission bits to create the file with (capped by the umask),
-            in place of the umask default and of anything the entry at the
-            target would pass on.
+            in place of the umask default or an existing target's mode.
         make_parents: Whether to create missing parent directories. When
             ``False``, a missing parent raises ``FileNotFoundError``.
         data_from_target: Whether the data may have been read from
-            ``target_path``, as when a log is read and written back. Pass
-            ``False`` for content made without reading it; a symbolic link
-            at ``target_path`` then passes nothing on to the new file.
+            ``target_path``, as when a log is read and written back. A
+            symbolic link at ``target_path`` is then refused: the new file
+            would hold what was read through the link, and could be readable
+            more widely than the linked file. Pass ``False`` for content
+            made without reading ``target_path``; the file then replaces a
+            link.
 
     Yields:
         A binary file handle (opened ``"wb"``). Writes go to the temporary
@@ -205,7 +143,9 @@ def atomic_write(
     Raises:
         ValueError: If ``target_path`` does not resolve to a local
             filesystem.
-        OSError: If the temp write or the atomic rename fails.
+        OSError: If the temp write or the atomic rename fails, or
+            ``target_path`` is a symbolic link and ``data_from_target`` is
+            set.
 
     Example:
         ```python
@@ -224,11 +164,13 @@ def atomic_write(
           Windows (``MoveFileEx`` with ``MOVEFILE_REPLACE_EXISTING``) —
           and, on POSIX, the parent directory is ``fsync``'d so the rename
           itself is crash-durable.
-        - A symbolic link at ``target_path`` is replaced by the file and
-          never written through, so the write stays in the directory
-          ``target_path`` names. That file is for its owner only unless
-          ``mode`` is given or ``data_from_target`` is ``False``
-          (:func:`_replaced`). A link at a parent directory is followed.
+        - A symbolic link at ``target_path`` is never written through, so
+          the write stays in the directory ``target_path`` names. The write
+          is refused when ``data_from_target`` is set; otherwise the file
+          replaces the link. The link is looked for by name when the write
+          starts: one made after that is replaced, and one removed after the
+          data was read is not detected. A link at a parent directory is
+          followed.
         - On any exception (including ``KeyboardInterrupt``), the temp file
           is unlinked and the exception re-raised; the target is untouched.
           (CPython delivers ``KeyboardInterrupt`` to the main thread only,
@@ -255,23 +197,47 @@ def atomic_write(
     if make_parents:
         os.makedirs(target_dir, exist_ok=True)
 
-    # The temp file is created with the mode it is allowed (or ``mode``), so
-    # it is never wider than that, and the kernel applies the current process
-    # umask atomically at creation — no thread-unsafe
-    # `os.umask(0); os.umask(prev)` mutation. For new targets the result is
-    # what `open(..., "wb")` would have produced via the previous fsspec
-    # local path.
-    replaced = (
-        _replaced(target_path, data_from_target)
-        if mode is None
-        else _Replaced(create_mode=mode, own=None)
-    )
-    fd, temp_path = _create_local_tempfile(target_dir, replaced.create_mode)
+    # The name is looked at once, for the refusal and for the mode. A link
+    # made after this is not refused: the rename below replaces it.
+    try:
+        entry = os.lstat(target_path)
+    except FileNotFoundError:
+        entry = None
+    if data_from_target and entry is not None and stat.S_ISLNK(entry.st_mode):
+        raise OSError(
+            f"{target_path} is a symbolic link, which Inspect does not write "
+            "through. Write to the path it points to, or remove the link."
+        )
+
+    # A rewrite keeps the mode of the regular file it replaces (the umask
+    # default would otherwise reset the file's previous permissions). For new
+    # targets the umask default is what `open(..., "wb")` would have produced
+    # via the previous fsspec local path.
+    target_mode_existing: int | None = None
+    if (
+        mode is None
+        and _KEEPS_MODE
+        and entry is not None
+        and stat.S_ISREG(entry.st_mode)
+    ):
+        target_mode_existing = entry.st_mode & 0o777
+
+    # The temp file is created with the mode it is to have, so the data is
+    # never readable more widely than that, and the kernel applies the current
+    # process umask atomically at creation — no thread-unsafe
+    # `os.umask(0); os.umask(prev)` mutation.
+    if target_mode_existing is not None:
+        create_mode = target_mode_existing
+    else:
+        create_mode = 0o666 if mode is None else mode
+    fd, temp_path = _create_local_tempfile(target_dir, create_mode)
 
     try:
         with os.fdopen(fd, "wb") as tmp_file:
-            if replaced.own is not None:
-                _keep_own_permissions(fd, replaced.own)
+            # Restore what the umask removed from the existing mode: on the
+            # open file, since the temp name could by now be a link.
+            if target_mode_existing is not None:
+                os.fchmod(fd, target_mode_existing)
 
             yield cast(BinaryIO, tmp_file)
 

@@ -569,8 +569,9 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
 
     A local file is written beside `path` and renamed over it, so a symbolic
     link at `path` is replaced by the file and never written through. The
-    data is not read from `path`, so the file that replaces a link gets the
-    mode of any new file. Other filesystems, and `fs_options` that compress
+    data is not read from `path`, so the link is not refused as it is for a
+    log. The file has the permissions of any new file: those of a file it
+    replaces are not kept. Other filesystems, and `fs_options` that compress
     the file or expand its name, write as `file()` does.
 
     Windows refuses the rename while another handle has the file open (a
@@ -593,6 +594,7 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
                 str(fs.fs._strip_protocol(path)),
                 data,
                 fsync=False,
+                mode=0o666,
                 make_parents=fs_options.get("auto_mkdir", True),
                 data_from_target=False,
             )
