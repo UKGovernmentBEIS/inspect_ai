@@ -31,7 +31,6 @@ from ._common import (
     json_string,
     log_samples,
     output_path,
-    write_output,
 )
 from ._reasoning import readable_reasoning
 from .eee import EEEFiles, EEEOptions
@@ -126,15 +125,13 @@ async def convert_eee(
                 evaluation_results=[result.result for result in results],
                 detailed_evaluation_results=detailed,
             )
-            await write_output(
-                fs,
+            await fs.write_file(
                 aggregate_path,
                 aggregate.model_dump_json(exclude_none=True, indent=2).encode(),
-                overwrite,
             )
             if detailed:
                 rows_file.seek(0)
-                await write_output(fs, samples_path, rows_file, overwrite)
+                await fs.write_file_streaming(samples_path, rows_file)
 
     return EEEFiles(aggregate_path, samples_path if detailed else None)
 

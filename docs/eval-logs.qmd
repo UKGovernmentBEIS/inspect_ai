@@ -869,7 +869,7 @@ $ inspect log convert logs --to atif --output-dir atif-out
 
 From Python, use `write_eee()` or `write_atif()` for one log, or `convert_eval_logs()` with `to="atif"` or `to=EEEOptions(...)`.
 
-An export reads its log more than once, so convert a log that is not being rewritten: replacing the log while it converts (for example by rescoring it in place) can give an export that mixes the two versions. With `--overwrite`, the last export to write wins, so do not run overwriting exports of the same eval at once: they can leave an EEE aggregate and samples file from different exports, which EEE rejects.
+An export reads its log more than once, so convert a log that is not being rewritten: replacing the log while it converts (for example by rescoring it in place) can give an export that mixes the two versions. The last export to write wins, so do not run exports of the same eval at once: they can leave an EEE aggregate and samples file from different exports, which EEE rejects.
 
 To convert each task's log when the task ends, pass `log_convert` and `log_convert_dir` to `eval()`, `eval_set()` or `eval_retry()` (or `--log-convert` and `--log-convert-dir` with the same `--eee-*` options on the command line):
 

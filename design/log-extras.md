@@ -88,16 +88,13 @@ Rules for the `eee` and `atif` targets:
   as `convert_eval_logs()` does today. A failed log's output may be
   incomplete or partly written.
 - **Overwrite.** A file that exists raises unless `--overwrite` is given.
-  Without it, each file is created only if absent (exclusive creation for a
-  local file, a conditional write for S3), so of two conversions to one path,
-  one fails; on other remote stores the existence check narrows the race but
-  does not close it. With `--overwrite`, the converter replaces only the files
+  With `--overwrite`, the converter replaces only the files
   it writes; it never deletes a file or directory. An EEE conversion that
   writes the aggregate only (`instances=False`, or no rows) raises when a
   samples file exists at its path, with or without `--overwrite`. A failed EEE conversion with `--overwrite` can
   leave a new aggregate beside the old samples file; the pair can then fail
   EEE's companion checks (row count, ids) until the log is converted again.
-  Concurrent `--overwrite` conversions of one eval are last writer wins for
+  Concurrent conversions of one eval are last writer wins for
   each file, so they can leave an aggregate and a samples file from different
   conversions; do not run them at once.
 - **Source changes.** A conversion reads its log more than once (the header,
@@ -193,9 +190,7 @@ it is chosen is open (see [EvalEval open questions](#evaleval-eee)).
 `output_dir` is the root of a datastore checkout, ready to submit as a PR.
 
 The aggregate is written first, with the samples file's path, sha256
-checksum and row count, then the samples file. Without `--overwrite` the
-aggregate is created only if absent, so the conversion that creates it owns
-the pair, and a conversion that loses writes no samples file. An aggregate
+checksum and row count, then the samples file. An aggregate
 whose declared samples file is missing is an incomplete conversion.
 
 EEE rejects a samples file with no rows. A log that gives no rows (no
