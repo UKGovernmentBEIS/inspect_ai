@@ -102,6 +102,13 @@ Rules for the `eee` and `atif` targets:
   samples file exists at its path, with or without `--overwrite`. A failed EEE conversion with `--overwrite` can
   leave a new aggregate beside the old samples file; the pair can then fail
   EEE's companion checks (row count, ids) until the log is converted again.
+  Concurrent `--overwrite` conversions of one eval are last writer wins for
+  each file, so they can leave an aggregate and a samples file from different
+  conversions; do not run them at once.
+- **Source changes.** A conversion reads its log more than once (the header,
+  then the samples), so replacing the log while it converts (for example an
+  in-place rescore) can give an output that mixes the two versions. Convert a
+  log that is not being rewritten.
 - **Staleness.** An output is a snapshot of the log when it was converted:
   after `inspect log exclude`, re-scoring or other edits, convert again with
   `--overwrite`. ATIF files of samples that left the log, EEE files under an
