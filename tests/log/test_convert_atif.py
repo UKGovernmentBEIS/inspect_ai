@@ -587,6 +587,32 @@ def test_atif_compaction(
     )
 
 
+@pytest.mark.parametrize("resumes", [True, False])
+def test_atif_compaction_takes_its_role_s_next_call(
+    tmp_path: pathlib.Path, resumes: bool
+) -> None:
+    """Another model role's call between a compaction and its role's next call."""
+    summary = ChatMessageUser(content="Summary of earlier work.")
+    critique = ChatMessageUser(content="Critique this.")
+    events: list[Event] = [
+        model_event([SYSTEM, USER], assistant("first"), role="main"),
+        CompactionEvent(type="summary", role="main"),
+        model_event([critique], assistant("critique"), role="critic"),
+    ]
+    if resumes:
+        events.append(model_event([SYSTEM, summary], assistant("second"), role="main"))
+    steps = convert(tmp_path, events)["steps"]
+    compaction = next(s for s in steps if s["source"] == "system" and "extra" in s)
+    if resumes:
+        assert [r["content"] for r in results(compaction)] == [
+            "You are helpful.",
+            "Summary of earlier work.",
+        ]
+    else:
+        assert compaction["extra"] == {"context_management": {"type": "compaction"}}
+    assert "Critique this." in [s["message"] for s in steps if s["source"] == "user"]
+
+
 def test_atif_failed_compaction_gives_no_step(tmp_path: pathlib.Path) -> None:
     events: list[Event] = [
         model_event([SYSTEM, USER], assistant("first")),

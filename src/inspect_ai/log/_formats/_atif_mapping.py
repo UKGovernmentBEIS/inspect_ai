@@ -269,6 +269,7 @@ class _SpanBuilder:
                         if isinstance(later, TimelineEvent)
                         and isinstance(later.event, ModelEvent)
                         and _is_agent_call(later.event)
+                        and later.event.role == event.role
                     ),
                     None,
                 )

@@ -316,7 +316,8 @@ the viewer does). A utility call that neither detects becomes an agent step.
 
 A compaction that succeeded gives a `system` step whose `message` names the
 strategy, with ATIF's `extra.context_management`: `type: "compaction"` for a
-summary, `type: "pruning"` for an edit or trim. When a later call exists, a
+summary, `type: "pruning"` for an edit or trim. The later call is the next
+agent call of the compaction's model role. When one exists, a
 summary gets `boundary: "replace"` and an observation with that call's input,
 one result per message with its role in `extra.role`, and those messages give
 no other step; a trim gets `boundary: "truncate"`. An edit, and any
