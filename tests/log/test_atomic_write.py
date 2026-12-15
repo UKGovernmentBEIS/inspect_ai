@@ -282,6 +282,30 @@ class TestAtomicWriteFileMode:
 
         assert stat.S_IMODE(target.stat().st_mode) == 0o644
 
+    @pytest.mark.parametrize("fsync", [True, False])
+    def test_mode_is_restored_after_buffered_data_is_written(
+        self, tmp_path: Path, fsync: bool
+    ) -> None:
+        target = tmp_path / "existing.dat"
+        target.write_bytes(b"old")
+        os.chmod(target, 0o644)
+        sizes: list[int] = []
+        fchmod = os.fchmod
+
+        def record_size(fd: int, mode: int) -> None:
+            sizes.append(os.fstat(fd).st_size)
+            fchmod(fd, mode)
+
+        umask = os.umask(0o077)
+        try:
+            with mock.patch("os.fchmod", side_effect=record_size):
+                atomic_write_bytes(str(target), b"new data", fsync=fsync)
+        finally:
+            os.umask(umask)
+
+        assert sizes == [len(b"new data")]
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
     def test_error_reading_the_existing_mode_is_raised(self, tmp_path: Path) -> None:
         target = tmp_path / "existing.dat"
         target.write_bytes(b"old")

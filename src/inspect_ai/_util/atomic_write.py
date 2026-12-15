@@ -236,12 +236,13 @@ def atomic_write(
         with os.fdopen(fd, "wb") as tmp_file:
             yield cast(BinaryIO, tmp_file)
 
+            tmp_file.flush()
             if fsync:
-                tmp_file.flush()
                 os.fsync(tmp_file.fileno())
 
-            # Restore what the umask removed from the existing mode: on the
-            # open file, since the temp name could by now be a link.
+            # Restore what the umask removed from the existing mode, now that
+            # the data is in the file: on the open file, since the temp name
+            # could by now be a link.
             if target_mode_existing is not None:
                 os.fchmod(fd, target_mode_existing)
 
