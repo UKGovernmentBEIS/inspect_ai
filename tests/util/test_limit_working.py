@@ -8,7 +8,7 @@ from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Generator, Literal, overload
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import anyio
 import pytest
@@ -1110,7 +1110,11 @@ async def test_credential_refresh_is_not_provider_time(
 
     assert output.time == 2
     usage_hook.assert_awaited_once_with(
-        model_name=str(model), usage=output.usage, call_duration=2, retries=0
+        model_name=str(model),
+        usage=output.usage,
+        call_duration=2,
+        retries=0,
+        event_id=ANY,
     )
     assert sample_waiting_time() == 10 + (3 if reports_request_time else 0) + (
         1 if retry_again else 0
