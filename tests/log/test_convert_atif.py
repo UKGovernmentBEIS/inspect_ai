@@ -326,6 +326,22 @@ def test_atif_result_joins_latest_proposing_step(tmp_path: pathlib.Path) -> None
     assert [r["content"] for r in results(steps[3])] == ["second"]
 
 
+def test_atif_results_join_the_proposing_message(tmp_path: pathlib.Path) -> None:
+    """Two pending proposals share a call id (a provider can reuse one)."""
+    a1 = assistant("", [("c1", "f")])
+    a2 = assistant("", [("c1", "f")])
+    a1.id, a2.id = "m1", "m2"
+    events: list[Event] = [
+        model_event([SYSTEM, USER], a1),
+        model_event([SYSTEM, USER], a2),
+        tool_event("c1", "first", call_message_id="m1"),
+        tool_event("c1", "second", call_message_id="m2"),
+    ]
+    steps = convert(tmp_path, events)["steps"]
+    assert [r["content"] for r in results(steps[2])] == ["first"]
+    assert [r["content"] for r in results(steps[3])] == ["second"]
+
+
 def test_atif_agent_tool_call_ids_and_bridged_results(tmp_path: pathlib.Path) -> None:
     # the model reused one id; the bridge gave the agent new ids, and the
     # agent's own tools have no ToolEvent: their results are in the next input
