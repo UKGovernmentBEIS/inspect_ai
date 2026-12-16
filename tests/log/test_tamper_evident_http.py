@@ -237,14 +237,14 @@ def test_token_in_two_stores_refused_without_token(tmp_path: Path) -> None:
     tokens.write_text(
         '[{"name": "a", "token": "SECRET-1", "role": "append", "store": "a"},'
         ' {"name": "b", "token": "SECRET-2", "role": "read", "store": "a"},'
-        ' {"name": "c", "token": "SECRET-1", "role": "read", "store": "b"}]'
+        ' {"name": "SECRET-label", "token": "SECRET-1", "role": "read", "store": "b"}]'
     )
     result = CliRunner().invoke(
         log_command,
         ["tamper-store", "serve", str(tmp_path / "root"), "--tokens", str(tokens)],
     )
     assert result.exit_code != 0
-    assert "entry 'c' has a token of another store" in str(result.exception)
+    assert "entry 2 has a token of another store" in str(result.exception)
     rendered = "".join(traceback.format_exception(result.exception))
     assert "SECRET" not in rendered
 
@@ -253,10 +253,11 @@ def test_create_app_refuses_token_in_two_stores() -> None:
     """A relay passes tokens to ``create_app`` without the token file."""
     tokens = [
         Token(name="a", token="SECRET-1", role="append", store="a"),
-        Token(name="b", token="SECRET-1", role="read", store="b"),
+        Token(name="SECRET-label", token="SECRET-1", role="read", store="b"),
     ]
-    with pytest.raises(ValueError, match="entry 'b' has a token of another store"):
+    with pytest.raises(ValueError, match="entry 1 has a token of another store") as ex:
         create_app(_MemoryAtCreate(), tokens)
+    assert "SECRET" not in "".join(traceback.format_exception(ex.value))
 
 
 class _MemoryAtCreate(Backend):
@@ -648,7 +649,10 @@ def test_no_proxy_on_loopback(endpoint: str, monkeypatch: pytest.MonkeyPatch) ->
         "http://host:99999/evals",
         "http://host:0/evals",
         "http://host:/evals",
+        "http://localhost /evals",
         "http://localhost\u00a0/evals",
+        "http://localhost\\/evals",
+        "http://täst.example/evals",
         "http://[::1]:/evals",
         "http://host:SECRET/evals",
         "http://127.0.0.01/evals",
@@ -737,6 +741,13 @@ def test_underscore_in_host_reaches_server(
     HttpStore("http://tamper_store:7577/evals", "t").write("e/start", b"{}")
     assert hosts == ["tamper_store"]
     assert http_client("http://tamper_store:7577/evals", "t").trust_env
+
+
+@pytest.mark.parametrize(
+    "url", ["http://xn--tst-qla.example/evals", "http://tamper_store:7577/evals"]
+)
+def test_ascii_hosts_accepted(url: str) -> None:
+    HttpStore(url, "t")
 
 
 def test_store_from_url_does_no_io(monkeypatch: pytest.MonkeyPatch) -> None:

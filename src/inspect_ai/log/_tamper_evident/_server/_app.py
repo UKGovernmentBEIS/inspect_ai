@@ -56,9 +56,9 @@ def create_app(
        ValueError: A token has entries for more than one store.
     """
     stores: dict[str, str] = {}
-    for t in tokens:
+    for index, t in enumerate(tokens):
         if stores.setdefault(t.token, t.store) != t.store:
-            raise ValueError(f"entry '{t.name}' has a token of another store")
+            raise ValueError(f"entry {index} has a token of another store")
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
     def authorize(
