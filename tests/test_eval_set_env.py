@@ -203,6 +203,11 @@ def _cli_kwargs(env: dict[str, str]) -> dict[str, Any]:
     return captured
 
 
+def test_retry_attempts_env_var_accepts_both_spellings() -> None:
+    assert _cli_kwargs({"INSPECT_EVAL_RETRY_ATTEMPTS": "3"})["retry_attempts"] == 3
+    assert _cli_kwargs({"INSPECT_EVAL_RETRY_ATTEMPS": "3"})["retry_attempts"] == 3
+
+
 # each row is one environment, and the fields it is expected to decide. The
 # expectation is asserted against the CLI *and* against the resolver, so a row
 # cannot encode a wrong belief about either
