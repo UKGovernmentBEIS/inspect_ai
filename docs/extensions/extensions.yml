@@ -387,3 +387,9 @@
     Compare two Inspect JSON log dumps locally against a planned list of sample IDs and epochs. See which C/I scores changed and which records are missing from one or both runs.
   author: "[Hermes Labs](https://hermes-labs.ai)"
   categories: ["Analysis"]
+
+- name: "[STEM Trajectory](https://github.com/apex-mochen/stem-data-lab/tree/5882fce/inspect_extension)"
+  description: |
+    Tool-call scorer with result coverage, error and repetition rates, and source message indices for transcript review.
+  author: "[apex-mochen](https://github.com/apex-mochen)"
+  categories: ["Analysis"]
