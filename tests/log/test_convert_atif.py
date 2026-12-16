@@ -784,6 +784,42 @@ def test_atif_keeps_an_answer_made_in_a_branch(
     assert agent_turns(trajectory) == ["4"]
 
 
+def test_atif_keeps_a_fallback_answer_made_in_a_branch(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A failed call gives no answer, so a branch that retries it is the conversation."""
+    calls = 0
+
+    def fail_then_answer(*_: Any) -> ModelOutput:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("model unavailable")
+        return ModelOutput.from_content("mockllm/model", "4")
+
+    @solver
+    def retry_in_a_branch() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            try:
+                return await generate(state)
+            except RuntimeError:
+                async with timeline_branch(name="fallback", from_anchor=""):
+                    return await generate(state)
+
+        return solve
+
+    log = eval(
+        Task(dataset=[Sample(input="2+2?", target="4")], solver=retry_in_a_branch()),
+        model=get_model("mockllm/model", custom_outputs=fail_then_answer),
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )[0]
+    assert log.status == "success"
+    assert log.samples and log.samples[0].output.completion == "4"
+    [path] = write_atif(log.location, str(tmp_path / "out"))
+    assert agent_turns(read_trajectory(path)) == ["4"]
+
+
 @pytest.mark.parametrize("background", [False, True])
 @pytest.mark.parametrize("fork", [False, True])
 def test_atif_references_a_deepagent_subagent_once(

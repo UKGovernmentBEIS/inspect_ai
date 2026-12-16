@@ -287,12 +287,17 @@ def _calls(span: TimelineSpan, saved: set[str]) -> Iterator[ModelEvent]:
 
     These are the calls `_SpanBuilder` turns into steps, before it leaves
     out the turns a branch tried: no scorer calls, cache warmups or other
-    utility calls.
+    utility calls. A failed call gives no answer, so it is not counted: a
+    solver that catches it and retries in a branch keeps the retry's answer.
     """
     for item in _flatten([*span.content, *span.branches], saved):
         if isinstance(item, TimelineSpan):
             yield from _calls(item, saved)
-        elif isinstance(item.event, ModelEvent) and _is_agent_call(item.event):
+        elif (
+            isinstance(item.event, ModelEvent)
+            and _is_agent_call(item.event)
+            and item.event.error is None
+        ):
             yield item.event
 
 
