@@ -163,7 +163,8 @@ checks the unpacked `package/package.json`, and publishes that directory. It
 refuses a tarball that `tar` cannot unpack (`tar` refuses a member with a
 `..` component), a member whose stored name does not start with `package/`,
 symbolic and hard links and other non-regular files in the unpacked tree,
-and a manifest that sets `publishConfig` or `tag`. It runs `npm publish`
+an unpacked name containing a backslash (npm's packer reads it as a path
+separator), and a manifest that sets `publishConfig` or `tag`. It runs `npm publish`
 with `--ignore-scripts`, so no lifecycle script runs, from the job's working
 directory, so npm does not read an `.npmrc` inside the package, and it
 always passes the npm registry. npm repacks the checked directory using the

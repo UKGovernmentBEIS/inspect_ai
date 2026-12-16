@@ -180,7 +180,7 @@ jobs:
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
           # Outside the working directory, so npm never runs inside it.
           DIR="$RUNNER_TEMP/npm-unpacked"
-          mkdir "$DIR" || fail "$DIR already exists"
+          mkdir "$DIR" || fail "Could not create unpack directory $DIR"
           # tar lists each member's stored name, escaped onto one line, as it
           # unpacks; it strips a leading / when writing, so check the list.
           MEMBERS=$(mktemp)
@@ -189,9 +189,13 @@ jobs:
             fail "Could not unpack ${TARBALLS[0]}"
           OUTSIDE=$(awk '!/^package\// { print "Tarball member outside package/: " $0; exit }' "$MEMBERS")
           [ -z "$OUTSIDE" ] || fail "$OUTSIDE"
-          # Only regular files and directories: no links of any kind.
-          BAD=$(cd "$DIR" && find . ! -type d ! \( -type f -links 1 \) -print -quit)
-          [ -z "$BAD" ] || fail "Tarball member is not a regular file or directory: ${BAD#./}"
+          # Each find prints at most one path and a / that keeps any trailing
+          # line feed in it. Only regular files and directories: no links.
+          BAD=$(cd "$DIR" && find . ! -type d ! \( -type f -links 1 \) -printf '%p/' -quit)
+          [ -z "$BAD" ] || fail "Tarball member is not a regular file or directory: ${BAD:2:-1}"
+          # npm's packer reads a backslash in a path as a separator.
+          BAD=$(cd "$DIR" && find . -name '*\\*' -printf '%p/' -quit)
+          [ -z "$BAD" ] || fail "Tarball member name contains a backslash: ${BAD:2:-1}"
           MANIFEST="$DIR/package/package.json"
           [ -f "$MANIFEST" ] || fail "Tarball has no package/package.json"
           # Only the workflow chooses the registry and dist-tag.

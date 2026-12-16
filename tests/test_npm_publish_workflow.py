@@ -174,6 +174,7 @@ class PackageCheck(NamedTuple):
     outputs: dict[str, str]
     workspace: pathlib.Path
     unpacked: pathlib.Path
+    tar_runs: int
 
 
 Member = str | tuple[str, bytes]
@@ -257,7 +258,7 @@ def run_package_check(
         env={
             **os.environ,
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "REAL_TAR": str(shutil.which("tar")),
+            "REAL_TAR": str(GNU_TAR),
             "TAR_LOG": str(tar_log),
             "TAR_WORKSPACE": str(workspace),
             "TAG": tag,
@@ -275,15 +276,32 @@ def run_package_check(
     if result.returncode == 0:
         assert tar_runs == 1, "the check passed without unpacking the tarball"
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    return PackageCheck(result.returncode, result.stdout, outputs, workspace, unpacked)
+    return PackageCheck(
+        result.returncode, result.stdout, outputs, workspace, unpacked, tar_runs
+    )
 
 
-_no_package_check = (
-    sys.platform == "win32" or shutil.which("jq") is None or shutil.which("tar") is None
+def _gnu_tar() -> str | None:
+    """GNU tar as ``tar`` or ``gtar``: the check uses its listing options."""
+    for name in ("tar", "gtar"):
+        path = shutil.which(name)
+        if path is None:
+            continue
+        version = subprocess.run([path, "--version"], capture_output=True, text=True)
+        if "GNU tar" in version.stdout:
+            return path
+    return None
+
+
+GNU_TAR = _gnu_tar()
+
+package_check = pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("jq") is None or GNU_TAR is None,
+    reason="needs a POSIX shell, GNU tar (tar or gtar) and jq",
 )
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@package_check
 def test_package_check_hands_npm_the_unpacked_package(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -306,18 +324,19 @@ def test_package_check_hands_npm_the_unpacked_package(
     assert manifest["version"] == check.outputs["version"] == "0.3.285"
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@package_check
 def test_package_check_refuses_an_occupied_unpack_directory(
     tmp_path: pathlib.Path,
 ) -> None:
     check = run_package_check(tmp_path, "0.3.285", "0.3.285", occupied=True)
     assert check.returncode != 0
-    assert f"::error::{check.unpacked} already exists" in check.stdout
+    error = f"::error::Could not create unpack directory {check.unpacked}"
+    assert error in check.stdout
     assert check.outputs == {}
     assert [p.name for p in check.unpacked.rglob("*")] == ["package"]
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@package_check
 @pytest.mark.parametrize(
     "version,tag,prerelease,ok",
     [
@@ -339,7 +358,7 @@ def test_package_check_publishes_only_the_release_version(
         assert check.outputs["version"] == version
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@package_check
 @pytest.mark.parametrize(
     "name,tarballs,error",
     [
@@ -359,7 +378,7 @@ def test_package_check_rejects_anything_but_one_log_viewer_tarball(
     assert check.outputs == {}
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@package_check
 @pytest.mark.parametrize(
     "manifest,members,error",
     [
@@ -386,7 +405,7 @@ def test_package_check_rejects_other_manifests_and_publish_settings(
     assert check.outputs == {}
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@package_check
 @pytest.mark.parametrize(
     "members", [(), ("package/package.json/",)], ids=["absent", "directory"]
 )
@@ -405,7 +424,7 @@ def _manifest(version: str) -> bytes:
     return json.dumps({"name": "@meridianlabs/log-viewer", "version": version}).encode()
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@package_check
 @pytest.mark.parametrize("last,ok", [("0.3.285", True), ("0.3.284", False)])
 def test_package_check_reads_the_last_duplicate_manifest(
     tmp_path: pathlib.Path, last: str, ok: bool
@@ -431,7 +450,7 @@ def test_package_check_reads_the_last_duplicate_manifest(
         assert check.outputs == {}
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@package_check
 @pytest.mark.parametrize(
     "nested",
     [
@@ -449,7 +468,7 @@ def test_package_check_reads_only_the_root_manifest(
     assert check.outputs["version"] == "0.3.285"
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@package_check
 @pytest.mark.parametrize(
     "link",
     [
@@ -470,7 +489,7 @@ def test_package_check_rejects_links_and_special_files(
     assert check.outputs == {}
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@package_check
 @pytest.mark.parametrize(
     "members,links,error",
     [
@@ -485,8 +504,18 @@ def test_package_check_rejects_links_and_special_files(
             "Tarball member is not a regular file or directory: "
             "package/a%0A::warning::b%250Ac",
         ),
+        (
+            (),
+            (("package/a\r\n", tarfile.SYMTYPE, "/tmp"),),
+            "Tarball member is not a regular file or directory: package/a%0D%0A",
+        ),
+        (
+            ("package/a\\b\n",),
+            (),
+            "Tarball member name contains a backslash: package/a\\b%0A",
+        ),
     ],
-    ids=["outside", "link"],
+    ids=["outside", "link", "trailing-crlf", "backslash"],
 )
 def test_package_check_reports_a_file_name_in_one_error_line(
     tmp_path: pathlib.Path,
@@ -500,6 +529,24 @@ def test_package_check_reports_a_file_name_in_one_error_line(
     assert check.returncode != 0
     assert check.stdout.splitlines() == [f"::error::{error}"]
     assert check.outputs == {}
+
+
+@package_check
+@pytest.mark.parametrize(
+    "members",
+    [("package/a\\b.js",), ("package/a\\b/", "package/a\\b/c.js")],
+    ids=["file", "directory"],
+)
+def test_package_check_rejects_backslashes_in_names(
+    tmp_path: pathlib.Path, members: tuple[str, ...]
+) -> None:
+    # npm's packer reads a backslash in a path as a separator.
+    check = run_package_check(tmp_path, "0.3.285", "0.3.285", members=members)
+    assert check.returncode != 0
+    error = "::error::Tarball member name contains a backslash: package/a\\b"
+    assert error in check.stdout
+    assert check.outputs == {}
+    assert check.tar_runs == 1
 
 
 @pytest.mark.parametrize("prerelease,tag", [(False, []), (True, ["--tag", "beta"])])
