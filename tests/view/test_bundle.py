@@ -2,8 +2,10 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
+import threading
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -524,6 +526,40 @@ def test_viewer_copy_keeps_a_file_whose_source_cannot_be_read(tmp_path: Path) ->
         _copy_viewer_to_log_dir(str(staged), str(log_dir), filesystem(str(log_dir)))
 
     assert (log_dir / "index.html").read_text() == "previous"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes here")
+def test_viewer_copy_refuses_a_named_pipe_without_waiting(tmp_path: Path) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "index.html").write_text("new")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    pipe = log_dir / "index.html"
+    os.mkfifo(pipe)
+
+    # the pipe has no reader; the copy runs in a thread so that a copy that
+    # waits on it fails this test and does not hang it
+    raised: list[Exception] = []
+
+    def copy() -> None:
+        try:
+            _copy_viewer_to_log_dir(str(staged), str(log_dir), filesystem(str(log_dir)))
+        except Exception as ex:
+            raised.append(ex)
+
+    thread = threading.Thread(target=copy, daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+    waited = thread.is_alive()
+    if waited:
+        # a reader lets the open return, which ends the thread
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        thread.join(timeout=30)
+        os.close(reader)
+
+    assert not waited
+    assert len(raised) == 1 and isinstance(raised[0], shutil.SpecialFileError)
 
 
 def test_embed_writes_through_a_linked_log_dir(tmp_path: Path) -> None:
