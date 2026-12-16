@@ -125,9 +125,6 @@ def safe_cleanup_auto_compose(file: str | None) -> None:
 COMPOSE_COMMENT = """# inspect auto-generated docker compose file
 # (will be removed when its sandbox environment is cleaned up)"""
 
-# One CPU, as cpu_period/cpu_quota rather than the equivalent `cpus: 1.0`. Where
-# Docker cannot enforce a CPU quota (e.g. rootless Docker without the cpu
-# controller) it rejects `cpus`, but discards period/quota with a warning.
 COMPOSE_GENERIC_YAML = f"""{COMPOSE_COMMENT}
 services:
   default:
@@ -136,8 +133,7 @@ services:
     init: true
     network_mode: none
     stop_grace_period: 1s
-    cpu_period: 100000
-    cpu_quota: 100000
+    cpus: 1.0
     mem_limit: 2g
 """
 
@@ -151,8 +147,7 @@ services:
     init: true
     network_mode: none
     stop_grace_period: 1s
-    cpu_period: 100000
-    cpu_quota: 100000
+    cpus: 1.0
     mem_limit: 2g
 """
 

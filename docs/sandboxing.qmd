@@ -256,11 +256,11 @@ The default Docker sandbox and several examples use mutable image tags. A tag su
 
 Providing a `compose.yaml` is not strictly required, as Inspect will automatically generate one as needed. The generated Compose configuration sets `network_mode: none`, which prevents network access at container runtime.
 
-The generated Compose configuration also limits each container to 1 CPU (`cpu_period: 100000` and `cpu_quota: 100000`, equivalent to `cpus: 1.0`) and 2 GB of memory (`mem_limit: 2g`). These limits apply when you provide no configuration or only a `Dockerfile`. To use different limits, provide your own Compose configuration (see [Container Resources](#container-resources)).
+The generated Compose configuration also limits each container to 1 CPU (`cpus: 1.0`) and 2 GB of memory (`mem_limit: 2g`). These limits apply when you provide no configuration or only a `Dockerfile`. To use different limits, provide your own Compose configuration (see [Container Resources](#container-resources)).
 
 - CPU use above the limit is throttled. The container still reports the host's CPU count.
 - On a host with swap, Docker also lets the container use up to 2 GB of swap. Beyond that, a process inside the container is killed (exit code 137) and the container keeps running.
-- On a host where Docker cannot enforce one of these limits (for example, some rootless Docker setups), the container starts without that limit. This is why the CPU limit uses `cpu_period` and `cpu_quota`: on such a host Docker refuses to start a container that sets `cpus`.
+- With rootless Docker managed by systemd, a CPU limit needs the `cpu` cgroup controller to be delegated to your user. Where it is not, the sandbox fails to start with the Docker error `NanoCPUs can not be set`. Either [delegate the controller](https://docs.docker.com/engine/security/rootless/tips/) or provide your own Compose configuration without `cpus`.
 
 Supplying a custom Compose configuration — whether a Compose file or `ComposeConfig` — *replaces* the generated configuration rather than extending it, including its `network_mode: none` and resource limits. Docker Compose's default is a project-scoped network with outbound Internet access, so include `network_mode: none` in your own configuration unless the evaluation requires networking.
 
