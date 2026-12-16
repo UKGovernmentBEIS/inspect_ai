@@ -12,7 +12,7 @@ from typing_extensions import TypeGuard
 
 from inspect_ai._eval.task.images import InputMediaPolicy
 from inspect_ai._eval.task.resolved import ResolvedTask
-from inspect_ai._eval.task.util import split_spec, task_file, task_run_dir
+from inspect_ai._eval.task.util import split_spec, task_file, task_sandbox_dir
 from inspect_ai._util.decorator import parse_decorators
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
@@ -535,7 +535,7 @@ def resolve_task_sandbox(
             config_files = config_files_fn()
 
             # probe for them in task src dir
-            src_dir = task_run_dir(task)
+            src_dir = task_sandbox_dir(task)
             for config_file in config_files:
                 config_file_path = os.path.join(src_dir, config_file)
                 if os.path.isfile(config_file_path):
@@ -597,7 +597,7 @@ def resolve_task_sandbox(
 
         resolved_sandbox = SandboxEnvironmentSpec(
             resolved_sandbox.type,
-            resolve_config_paths(resolved_sandbox.config, task_run_dir(task)),
+            resolve_config_paths(resolved_sandbox.config, task_sandbox_dir(task)),
         )
 
     # return resolved sandbox

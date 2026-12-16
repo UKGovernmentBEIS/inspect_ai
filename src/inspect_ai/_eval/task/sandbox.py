@@ -17,7 +17,7 @@ from tenacity import (
 )
 
 from inspect_ai._eval.task.task import Task
-from inspect_ai._eval.task.util import task_run_dir
+from inspect_ai._eval.task.util import task_sandbox_dir
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import FileSystem, file, filesystem
 from inspect_ai._util.httpx import (
@@ -327,7 +327,7 @@ async def resolve_sandbox_for_task_and_sample(
     # (sandboxenv_context() -> resolve_sandbox()), so that the set of sandboxes we
     # initialize here matches what each sample actually uses at runtime -- including
     # docker-compatible per-sample configs (e.g. a per-sample ComposeConfig).
-    run_dir = task_run_dir(task, launch_dir)
+    run_dir = task_sandbox_dir(task, launch_dir)
     sandbox = await resolve_sandbox(sandbox, sample, task.name, task_dir=run_dir)
     if sandbox is not None:
         # see if there are environment variables required for init of this sample

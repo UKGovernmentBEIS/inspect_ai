@@ -137,7 +137,7 @@ from .task.sandbox import (
 )
 from .task.task import Task
 from .task.task_source import TaskSource
-from .task.util import resolve_task_sample_ids, task_run_dir
+from .task.util import resolve_task_sample_ids, task_run_dir, task_sandbox_dir
 
 if TYPE_CHECKING:
     from inspect_sentinel._integration import HostEndpoints
@@ -530,7 +530,7 @@ async def eval_run(
                         startup_added_sandboxes=startup_added_sandboxes,
                         apply_sandbox_bindings=functools.partial(
                             sandbox_manager.bindings.apply,
-                            task_dir=task_run_dir(resolved_task.task, eval_wd),
+                            task_dir=task_sandbox_dir(resolved_task.task, eval_wd),
                         ),
                         input_media_policy=resolved_task.input_media_policy,
                     )
@@ -1608,7 +1608,7 @@ class SandboxManager:
                     task.sandbox,
                     sample,
                     task.task.name,
-                    task_dir=task_run_dir(task.task, self._launch_dir),
+                    task_dir=task_sandbox_dir(task.task, self._launch_dir),
                 )
                 if spec is None:
                     continue
