@@ -300,8 +300,8 @@ or inline images.
 The mapping is defined over `timeline_build(sample.events)`, not raw
 `ModelEvent`s. The timeline separates the agent's own model calls from scorer
 calls (model-graded scorers), utility calls with a foreign prompt (summaries,
-compaction) and replayed branches. None of those give steps. The timeline
-keeps a bridged call that its agent marked as utility (`ModelEvent.utility`)
+compaction) and branches. Scorer and utility calls give no steps, and
+branches follow the rule below. The timeline keeps a bridged call that its agent marked as utility (`ModelEvent.utility`)
 as an agent turn; the converter drops it too, unless it issued tool calls (as
 the viewer does). A utility call that neither detects becomes an agent step.
 
@@ -320,10 +320,13 @@ The converter corrects the timeline in four ways:
   and a one-word prompt for a cache warmup, so this keeps a real one-token
   answer and still drops a warmup. It also keeps any other utility call whose
   answer the conversation holds.
-- Events in a branch (`timeline_branch()`) outside any agent in it give no
-  steps. The timeline unrolls a branch inside a solver span into the agent,
-  so the converter reads the spans of the log. An agent inside a branch,
-  such as a forked deepagent subagent, keeps its turns.
+- A branch (`timeline_branch()`) is read with the agent that holds it. Its
+  turns are an alternative and give no steps when that agent has model calls
+  outside branches. Otherwise the branch is the agent's conversation, as for
+  a forked background deepagent subagent, which opens its span before the
+  branch. An agent run inside a branch is a subagent like any other. The
+  converter reads the spans of the log, because the timeline unrolls a
+  branch inside a solver span into the agent.
 
 | Inspect | ATIF |
 |---|---|
@@ -385,7 +388,7 @@ whether readable text is the full reasoning or a provider's summary
 ### Lost
 
 - Scorer calls, utility calls without tool calls (except those whose answer
-  is in the sample's messages) and replayed branches;
+  is in the sample's messages) and the turns a branch tried;
   sandbox, state, store and info events.
 - The trajectory of an `as_tool()` agent that a solver's own model calls run,
   when that solver also runs the single agent the timeline makes the root.

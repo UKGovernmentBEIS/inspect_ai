@@ -706,9 +706,9 @@ def test_atif_keeps_a_one_token_answer_but_not_a_cache_warmup(
     assert agent_turns(trajectory) == ["4"]
 
 
-@pytest.mark.parametrize("with_critic", [False, True], ids=["solver", "critic"])
+@pytest.mark.parametrize("critic_at", [None, "after", "in-branch"])
 def test_atif_leaves_a_branch_out_of_the_conversation(
-    tmp_path: pathlib.Path, with_critic: bool
+    tmp_path: pathlib.Path, critic_at: str | None
 ) -> None:
     @solver
     def try_another_way() -> Solver:
@@ -720,42 +720,65 @@ def test_atif_leaves_a_branch_out_of_the_conversation(
                 await get_model().generate(
                     [*state.messages, ChatMessageUser(content="Try another way.")]
                 )
-            if with_critic:
+                if critic_at == "in-branch":
+                    await run(critic(), state.messages)
+            if critic_at == "after":
                 critiqued = await run(critic(), state.messages)
                 state.messages = list(critiqued.messages)
             return await generate(state)
 
         return solve
 
-    critique = ["critique"] if with_critic else []
-    trajectory = run_trajectory(
-        tmp_path, try_another_way(), ["draft", "alternative", *critique, "final"]
-    )
+    outputs = ["draft", "alternative", *(["critique"] if critic_at else []), "final"]
+    trajectory = run_trajectory(tmp_path, try_another_way(), outputs)
     assert trajectory is not None
-    assert agent_turns(trajectory) == ["draft", *critique, "final"]
+    turns = {
+        None: ["draft", "final"],
+        # one agent: the timeline makes the critic the root
+        "after": ["draft", "critique", "final"],
+        "in-branch": ["draft", "subagent", "final"],
+    }[critic_at]
+    assert agent_turns(trajectory) == turns
     assert "Try another way." not in [s["message"] for s in trajectory["steps"]]
+    if critic_at == "in-branch":
+        [subagent] = trajectory["subagent_trajectories"]
+        assert agent_turns(subagent) == ["critique"]
 
 
+@pytest.mark.parametrize("background", [False, True])
 @pytest.mark.parametrize("fork", [False, True])
 def test_atif_references_a_deepagent_subagent_once(
-    tmp_path: pathlib.Path, fork: bool
+    tmp_path: pathlib.Path, fork: bool, background: bool
 ) -> None:
     call = ModelOutput.for_tool_call
+    # the worker has its own model, so a background worker's calls cannot
+    # take the parent's outputs
+    worker = get_model(
+        "mockllm/worker",
+        custom_outputs=[call("mockllm/worker", "submit", {"answer": "sub"})],
+    )
     log = eval(
         Task(
             dataset=[Sample(input="Do the task")],
             solver=deepagent(
-                subagents=[general(fork=fork)],
+                subagents=[general(fork=fork, model=worker)],
                 submit=True,
                 memory=False,
                 todo_write=False,
+                background=background,
             ),
         ),
         model=get_model(
             "mockllm/model",
             custom_outputs=[
-                call("mockllm/model", "agent", {"prompt": "Do it."}),
-                call("mockllm/model", "submit", {"answer": "sub"}),
+                call("mockllm/model", "agent", {"prompt": "Do it.", "background": True})
+                if background
+                else call("mockllm/model", "agent", {"prompt": "Do it."}),
+                *(
+                    [call("mockllm/model", "agent_wait", {"agent_ids": ["AGENT-1"]})]
+                    if background
+                    else []
+                ),
                 call("mockllm/model", "submit", {"answer": "done"}),
             ],
         ),
@@ -764,7 +787,9 @@ def test_atif_references_a_deepagent_subagent_once(
     )[0]
     [path] = write_atif(log.location, str(tmp_path / "out"))
     trajectory = read_trajectory(path)
-    [subagent] = trajectory["subagent_trajectories"]
+    [subagent] = trajectory.get("subagent_trajectories") or [None]
+    assert subagent is not None
+    assert agent_turns(subagent) == ["tool call for tool submit"]
     references = [
         ([c["function_name"] for c in step.get("tool_calls", [])], result["content"])
         for step in trajectory["steps"]
@@ -772,7 +797,7 @@ def test_atif_references_a_deepagent_subagent_once(
         if result.get("subagent_trajectory_ref")
         == [{"trajectory_id": subagent["trajectory_id"]}]
     ]
-    assert references == [(["agent"], "sub")]
+    assert references == [(["agent"], "Dispatched AGENT-1." if background else "sub")]
 
 
 def test_atif_names_the_model_that_served_a_call(tmp_path: pathlib.Path) -> None:

@@ -138,7 +138,7 @@ def sample_trajectory(
             images=images,
             positions={id(event): index for index, event in enumerate(events)},
             saved=saved,
-            branched=set(_branched(event_tree(events))),
+            alternatives=_alternatives(event_tree(events)),
         ),
     )
     steps = built.steps()
@@ -237,24 +237,42 @@ def _serving_model(event: ModelEvent) -> str:
     return event.model if served in ("", requested) else f"{provider}/{served}"
 
 
-def _branched(items: Sequence[EventTreeNode], branched: bool = False) -> Iterator[int]:
-    """The events, by `id()`, that a branch holds outside any agent in it.
+def _alternatives(tree: Sequence[EventTreeNode]) -> set[int]:
+    """The events, by `id()`, of turns that a branch tried as an alternative.
 
-    They are an alternative the agent tried, not turns of its conversation.
-    The timeline leaves a branch out of its agent only when the branch is
-    the agent's own child. A branch inside a solver span is unrolled into the
-    agent, and `_unwrapped_events()` recovers it, so the export reads the
-    spans of the log. An agent inside a branch (such as a forked
-    subagent) keeps its own turns.
+    An event belongs to the nearest agent span around it (or to the solvers).
+    A branch between them makes it an alternative when that agent has model
+    calls outside branches, which are its conversation. Otherwise the branch
+    is the conversation, as for a forked background subagent, which opens its
+    span before the branch. Agents run inside a branch keep their turns.
+
+    The spans of the log decide this because the timeline unrolls a branch
+    inside a solver span into the agent.
     """
+    owned = list(_owned(tree, None, False))
+    conversations = {
+        owner
+        for event, owner, branched in owned
+        if isinstance(event, ModelEvent) and not branched
+    }
+    return {
+        id(event)
+        for event, owner, branched in owned
+        if branched and owner in conversations
+    }
+
+
+def _owned(
+    items: Sequence[EventTreeNode], owner: str | None, branched: bool
+) -> Iterator[tuple[Event, str | None, bool]]:
+    """Each event, its nearest agent span and whether a branch lies between."""
     for item in items:
-        if isinstance(item, EventTreeSpan):
-            yield from _branched(
-                item.children,
-                item.type == "branch" or (branched and item.type != "agent"),
-            )
-        elif branched:
-            yield id(item)
+        if not isinstance(item, EventTreeSpan):
+            yield item, owner, branched
+        elif item.type == "agent":
+            yield from _owned(item.children, item.id, False)
+        else:
+            yield from _owned(item.children, owner, branched or item.type == "branch")
 
 
 def _own_events(items: Sequence[EventTreeNode]) -> Iterator[Event]:
@@ -308,8 +326,8 @@ class _Context:
     """The position in the transcript of each event, by `id()`."""
     saved: set[str]
     """The ids of the messages of the sample's conversation."""
-    branched: set[int]
-    """The events of branches, by `id()` (see `_branched()`)."""
+    alternatives: set[int]
+    """The events of turns a branch tried, by `id()` (see `_alternatives()`)."""
 
 
 @dataclass
@@ -328,10 +346,10 @@ class _SpanBuilder:
         self.items = sorted(
             (
                 item
-                for item in _flatten(span.content, context.saved)
+                for item in _flatten([*span.content, *span.branches], context.saved)
                 if not (
                     isinstance(item, TimelineEvent)
-                    and id(item.event) in context.branched
+                    and id(item.event) in context.alternatives
                 )
             ),
             key=lambda item: _position(item, context.positions),
@@ -554,10 +572,11 @@ def _flatten(
 ) -> list[TimelineEvent | TimelineSpan]:
     """The agent's own items.
 
-    Init and scoring spans and branches give no steps. A utility span gives
+    Init and scoring spans give no steps. A utility span gives
     only the model calls whose answer is in the conversation (`saved`): the
     timeline takes a real answer under `max_tokens=1` for a cache warmup.
-    Other spans that are not agent spans are flattened into the agent.
+    Other spans that are not agent spans, branches included, are flattened
+    into the agent (see `_alternatives()` for the turns a branch tried).
     """
     items: list[TimelineEvent | TimelineSpan] = []
     for item in content:
@@ -569,12 +588,12 @@ def _flatten(
                 for event in _timeline_events(item)
                 if isinstance(event, ModelEvent) and _answer_saved(event, saved)
             )
-        elif item.span_type in ("init", "scorers", "branch"):
+        elif item.span_type in ("init", "scorers"):
             continue
         elif item.span_type == "agent":
             items.append(item)
         else:
-            items.extend(_flatten(item.content, saved))
+            items.extend(_flatten([*item.content, *item.branches], saved))
     return items
 
 
