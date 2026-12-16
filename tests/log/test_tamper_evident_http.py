@@ -30,7 +30,12 @@ from test_helpers.tamper_evident_http import (
 )
 
 from inspect_ai._cli.log import log_command
-from inspect_ai.log._tamper_evident._http import TOKEN_ENV, HttpStore, http_client
+from inspect_ai.log._tamper_evident._http import (
+    TOKEN_ENV,
+    HttpStore,
+    _is_cert_failure,
+    http_client,
+)
 from inspect_ai.log._tamper_evident._server import Backend, Entry, Token, create_app
 from inspect_ai.log._tamper_evident._server._backend import make_dirs_durable
 from inspect_ai.log._tamper_evident._server._serve import prepare_root
@@ -678,6 +683,7 @@ def test_bad_url_refused(url: str) -> None:
         "http://user:SECRET@[::1/evals",
         "http://user:SECRET@[SECRET]/evals?q=SECRET",
         "http://[v1.SECRET]/evals",
+        " http://[v1.SECRET]/evals",
     ],
 )
 def test_unparseable_url_refused_without_echo(url: str) -> None:
@@ -715,6 +721,20 @@ def test_loopback_hosts_skip_proxies(host: str, loopback: bool) -> None:
 def test_proxy_check_uses_request_host() -> None:
     """With a leading space httpx reads no host from the URL, but requests go to ``localhost``."""
     assert HttpStore(" http://localhost/demo", "t")._client.trust_env is False
+
+
+def test_cert_check_ends_on_exception_cycle() -> None:
+    """A chain that loops through ``__cause__`` and ``__context__`` is walked once."""
+    error, retry = ValueError("x"), RuntimeError("retry")
+    error.__context__ = retry
+    retry.__cause__ = error
+    result: list[bool] = []
+    walker = threading.Thread(
+        target=lambda: result.append(_is_cert_failure(error)), daemon=True
+    )
+    walker.start()
+    walker.join(timeout=5)
+    assert result == [False]
 
 
 def test_jitter_leaves_module_rng_alone(

@@ -93,10 +93,12 @@ def _wait_to_retry(attempt: int, deadline: float) -> bool:
 
 def _is_cert_failure(ex: BaseException) -> bool:
     """Whether ``ex`` came from a failed certificate check: not retried, since another attempt fails the same way."""
+    seen: set[int] = set()
     cause: BaseException | None = ex
-    while cause is not None:
+    while cause is not None and id(cause) not in seen:
         if isinstance(cause, ssl.SSLCertVerificationError):
             return True
+        seen.add(id(cause))
         cause = cause.__cause__ or cause.__context__
     return False
 
@@ -146,16 +148,16 @@ class HttpStore(TamperEvidentStore):
         url_format = "Tamper-evident store URL must be http(s)://host[:port]/<store>"
         try:
             parts = urlsplit(url)
+            base = f"{parts.scheme}://{parts.netloc}/v1/stores/{parts.path.removeprefix('/')}"
             httpx.URL(url)
+            httpx.URL(base)
         except (ValueError, httpx.InvalidURL):
             # never the parser's message: it may quote the URL's credentials
             raise ValueError(f"{url_format}: it cannot be parsed.") from None
         problem = _url_problem(url, parts)
         if problem is not None:
             raise ValueError(f"{url_format}: {problem}.")
-        self._base = (
-            f"{parts.scheme}://{parts.netloc}/v1/stores/{parts.path.removeprefix('/')}"
-        )
+        self._base = base
         self._token = token
 
     @cached_property
