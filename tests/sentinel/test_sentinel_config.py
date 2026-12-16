@@ -1794,30 +1794,6 @@ def test_an_endpoints_file_is_read_from_a_file_uri_with_an_encoded_path(
     }
 
 
-def test_an_unparseable_endpoints_file_is_reported_without_its_text() -> None:
-    import yaml
-
-    from inspect_ai._sentinel._config import _endpoints_file_error
-
-    text = "classifier:\n  headers:\n    Authorization: Bearer s3cret: key\n"
-    with pytest.raises(yaml.YAMLError) as parsed:
-        yaml.safe_load(text)
-    # as inspect_sentinel's `read_endpoints` raises it
-    try:
-        raise ValueError(
-            f"e.yaml: could not parse the file: {parsed.value}"
-        ) from parsed.value
-    except ValueError as ex:
-        assert "s3cret" in str(ex)
-        said = _endpoints_file_error("e.yaml", ex)
-    assert "s3cret" not in said
-    assert said.startswith("e.yaml: could not parse the file: ")
-    assert "line 3" in said
-    # an error that quotes no text is passed on as it is
-    plain = ValueError("e.yaml: the key 'classifier' is given twice")
-    assert _endpoints_file_error("e.yaml", plain) == str(plain)
-
-
 def test_endpoints_built_before_a_failed_start_are_closed(tmp_path: Path) -> None:
     tasks = [
         Task(

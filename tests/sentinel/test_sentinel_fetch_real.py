@@ -181,3 +181,20 @@ def test_a_monitor_that_returns_nothing_without_a_call_is_not_recorded(
     assert found["seen"] == []
     assert [e for e in found["events"] if e["path"] == "scores_by_classifier"] == []
     assert _with_fetches(found) == []
+
+
+@pytest.mark.parametrize("written", ["a mapping value", "an alias", "a tag"])
+def test_an_unparseable_endpoints_file_is_reported_without_its_text(
+    ran: dict[str, Any], written: str
+) -> None:
+    found = ran["unparseable"][written]
+    assert "failed" not in found, found.get("failed")
+    # where the parser stopped, and nothing of the header's value, in the
+    # message or in the traceback shown with it
+    assert found["message"] == (
+        f"{found['path']}: could not parse the file (line 4, column {COLUMNS[written]})"
+    )
+    assert "s3cret" not in found["traceback"]
+
+
+COLUMNS = {"a mapping value": 33, "an alias": 20, "a tag": 20}

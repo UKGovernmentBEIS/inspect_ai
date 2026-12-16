@@ -188,8 +188,42 @@ def main(results: str, log_dir: str) -> None:
         except Exception:
             # every case is reported, so one that can't run doesn't hide the rest
             found["cases"][case.name] = {"failed": traceback.format_exc()}
+    found["unparseable"] = _unparseable(Path(log_dir))
     with open(results, "w", encoding="utf-8") as file:
         json.dump(found, file)
+
+
+UNPARSEABLE = {
+    "a mapping value": "Bearer s3cret: key",
+    "an alias": "*s3cret",
+    "a tag": "!s3cret",
+}
+"""Header values that PyYAML can't parse, and quotes in what it says of them."""
+
+
+def _unparseable(directory: Path) -> dict[str, Any]:
+    """What is said of each endpoints file that can't be parsed, with the traceback as it would be shown."""
+    from inspect_ai._sentinel._config import resolve_sentinel_endpoints
+    from inspect_ai._util.error import PrerequisiteError
+
+    found: dict[str, Any] = {}
+    for number, (name, value) in enumerate(UNPARSEABLE.items()):
+        path = directory / f"unparseable-{number}.yaml"
+        path.write_text(
+            f"classifier:\n  url: https://c.test\n  headers:\n    Authorization: {value}\n"
+        )
+        try:
+            resolve_sentinel_endpoints(str(path))
+            found[name] = {"failed": "the file was read"}
+        except PrerequisiteError as ex:
+            found[name] = {
+                "path": str(path),
+                "message": str(ex.message),
+                "traceback": traceback.format_exc(),
+            }
+        except Exception:
+            found[name] = {"failed": traceback.format_exc()}
+    return found
 
 
 if __name__ == "__main__":

@@ -325,20 +325,17 @@ def resolve_sentinel_endpoints(endpoints: SentinelEndpoints) -> dict[str, Any]:
 
 
 def _endpoints_file_error(file: str, ex: ValueError) -> str:
-    # PyYAML's message quotes the line it stopped at, which may hold a header's
-    # value: say what is wrong and where, without the file's text
+    # PyYAML's message quotes the file's text, which may hold a header's
+    # value: say where it stopped, and none of what it read
     import yaml
 
     cause = ex.__cause__
     if not isinstance(cause, yaml.YAMLError):
         return str(ex)
     said = f"{file}: could not parse the file"
-    if isinstance(cause, yaml.MarkedYAMLError):
-        if cause.problem:
-            said += f": {cause.problem}"
-        if cause.problem_mark is not None:
-            mark = cause.problem_mark
-            said += f" (line {mark.line + 1}, column {mark.column + 1})"
+    mark = getattr(cause, "problem_mark", None)
+    if mark is not None:
+        said += f" (line {mark.line + 1}, column {mark.column + 1})"
     return said
 
 
