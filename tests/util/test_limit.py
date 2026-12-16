@@ -1,4 +1,5 @@
-from typing import Awaitable, Callable, Literal
+from contextlib import contextmanager
+from typing import Awaitable, Callable, Iterator, Literal
 
 import anyio
 import pytest
@@ -19,7 +20,10 @@ from inspect_ai.util._limit import (
     Limit,
     LimitExceededError,
     _combine_limit_errors,
+    _CostLimit,
+    _TokenLimit,
     _tree_root,
+    _TurnLimit,
     apply_limits,
     check_limits,
     check_limits_at_exit,
@@ -590,6 +594,176 @@ def test_per_kind_views_are_unchanged() -> None:
         assert _tree_root(token_limit_tree) is outer
         assert inner.parent is outer
         assert isinstance(cost_limit_tree.get(), Limit)
+
+
+_ReachedNode = _TokenLimit | _CostLimit | _TurnLimit
+
+# token node kinds: (limit type, the usage field it meters)
+_TOKEN_KINDS = {
+    "token_all": ("all", "total_tokens"),
+    "token_output": ("output", "output_tokens"),
+    "token_formula": ("input + output", "input_tokens"),
+}
+
+
+@contextmanager
+def _reached_node(
+    kind: str, usage: Literal["below", "at", "over"], limited: bool = True
+) -> Iterator[_ReachedNode]:
+    """Enter a node of `kind` with usage below, at or over its budget of 5 (or $1)."""
+    amount = {"below": 4, "at": 5, "over": 6}[usage]
+    node: _ReachedNode
+    if kind == "cost":
+        node = _CostLimit(1.0 if limited else None)
+    elif kind == "turn":
+        node = _TurnLimit(5 if limited else None)
+    else:
+        node = _TokenLimit(5 if limited else None, type=_TOKEN_KINDS[kind][0])
+    with node:
+        if isinstance(node, _CostLimit):
+            node.record(amount / 5)
+        elif isinstance(node, _TurnLimit):
+            for _ in range(amount):
+                node.record()
+        else:
+            node.record(ModelUsage.model_validate({_TOKEN_KINDS[kind][1]: amount}))
+        yield node
+
+
+_REACHED_KINDS = [*_TOKEN_KINDS, "cost", "turn"]
+
+
+@pytest.mark.parametrize("kind", _REACHED_KINDS)
+@pytest.mark.parametrize(
+    "usage,raise_for_equal,reached",
+    [
+        ("below", False, False),
+        ("below", True, False),
+        ("at", False, False),
+        ("at", True, True),
+        ("over", False, True),
+        ("over", True, True),
+    ],
+)
+def test_reached_returns_the_error_check_self_raises_without_an_event(
+    kind: str,
+    usage: Literal["below", "at", "over"],
+    raise_for_equal: bool,
+    reached: bool,
+) -> None:
+    transcript = Transcript()
+    init_transcript(transcript)
+    with _reached_node(kind, usage) as node:
+        error = node._reached(raise_for_equal)
+        assert _limit_events(transcript) == []
+
+        if not reached:
+            assert error is None
+            node._check_self(raise_for_equal)
+            assert _limit_events(transcript) == []
+            return
+
+        assert error is not None
+        with pytest.raises(LimitExceededError) as exc_info:
+            node._check_self(raise_for_equal)
+    raised = exc_info.value
+    assert (error.type, error.value, error.limit, error.message, error.source) == (
+        raised.type,
+        raised.value,
+        raised.limit,
+        raised.message,
+        raised.source,
+    )
+    assert error.source is node
+    assert error.type == kind.split("_")[0]
+    # `_check_self()` still logs exactly one event for its raise
+    events = [e for e in transcript.events if isinstance(e, SampleLimitEvent)]
+    assert [(e.type, e.limit, e.message) for e in events] == [
+        (raised.type, raised.limit, raised.message)
+    ]
+
+
+@pytest.mark.parametrize("kind", _REACHED_KINDS)
+@pytest.mark.parametrize("raise_for_equal", [False, True])
+def test_reached_returns_none_without_a_limit(kind: str, raise_for_equal: bool) -> None:
+    with _reached_node(kind, "over", limited=False) as node:
+        assert node._reached(raise_for_equal) is None
+
+
+@pytest.mark.parametrize("kind", _REACHED_KINDS)
+def test_check_self_raises_the_budget_a_subscriber_sets_during_its_event(
+    kind: str,
+) -> None:
+    transcript = Transcript()
+    init_transcript(transcript)
+    with _reached_node(kind, "over") as node:
+        original = node.limit
+        retuned = 2.0 if isinstance(node, _CostLimit) else 10
+
+        def retune(event: object) -> None:
+            if not isinstance(event, SampleLimitEvent):
+                return
+            if isinstance(node, _CostLimit):
+                node.limit = 2.0
+            else:
+                node.limit = 10
+
+        transcript._subscribe(retune)
+        probe = node._reached()
+        assert probe is not None
+        with pytest.raises(LimitExceededError) as exc_info:
+            node._check_self()
+
+    events = [e for e in transcript.events if isinstance(e, SampleLimitEvent)]
+    assert [(e.limit, e.message) for e in events] == [(original, probe.message)]
+    assert exc_info.value.limit == retuned
+    assert exc_info.value.message == probe.message
+
+
+@pytest.mark.parametrize("cleared", ["token", "cost", "turn"])
+def test_check_fails_when_a_subscriber_clears_a_budget_during_its_event(
+    cleared: str,
+) -> None:
+    transcript = Transcript()
+    init_transcript(transcript)
+    with (
+        token_limit(5) as tokens,
+        cost_limit(1.0) as cost,
+        turn_limit(1) as turns,
+    ):
+        nodes = {"token": tokens, "cost": cost, "turn": turns}
+
+        def clear(event: object) -> None:
+            node = nodes[cleared]
+            assert isinstance(node, (_TokenLimit, _CostLimit, _TurnLimit))
+            if isinstance(event, SampleLimitEvent) and event.type == cleared:
+                node.limit = None
+
+        transcript._subscribe(clear)
+        record_model_usage(ModelUsage(total_tokens=10))
+        record_model_cost(2.0)
+        record_turn()
+        record_turn()
+        with pytest.raises(TypeError):
+            check_limits()
+
+    # the check stops at the cleared limit: later kinds log no event
+    events = [e.type for e in transcript.events if isinstance(e, SampleLimitEvent)]
+    kinds = list(nodes)
+    assert events == kinds[: kinds.index(cleared) + 1]
+
+
+def test_reached_raises_a_formula_evaluation_error_without_an_event() -> None:
+    transcript = Transcript()
+    init_transcript(transcript)
+    with _TokenLimit(10, type="output / (input - input)") as node:
+        node.record(ModelUsage(input_tokens=5, output_tokens=5))
+        with pytest.raises(ValueError):
+            node._reached()
+        with pytest.raises(ValueError):
+            node._check_self()
+
+    assert _limit_events(transcript) == []
 
 
 def test_exit_check_raises_the_owners_exceeded_limits() -> None:
