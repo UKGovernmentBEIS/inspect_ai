@@ -84,19 +84,29 @@ Rules for the `eee` and `atif` targets:
   The converter iterates the samples stored in the log, not `dataset.sample_ids`.
 - **Paths.** Output goes only under `--output-dir`, a local path or an fsspec
   URL that Inspect can write. EEE writes every log into that one datastore root (see [Layout](#layout)).
-  For ATIF, a directory conversion places each log's output with
-  `contained_log_destination()`, so logs in subdirectories keep their relative
-  paths and no log's destination leaves the output directory. An output
-  directory inside a `<name>.shards/` directory raises, since `inspect log
-  merge-shards --delete-shards` deletes everything there.
+  An S3 log or output URL whose key S3 would read as another key (a `#` or
+  `?` in it, as `check_s3_location()` defines) raises. A `file://` log URI is
+  decoded; one that names two existing files, decoded and as written (as
+  `list_eval_logs()` names `run%20a.eval` beside `run a.eval`, or
+  `a#b/run.eval` beside a directory `a`), raises and asks for the native path. This holds for the writers and for
+  `convert_eval_logs()`.
 - **Failures.** In a directory conversion the first log that fails raises,
   as `convert_eval_logs()` does today. A failed log's output may be
   incomplete or partly written.
-- **Overwrite.** A file that exists raises unless `--overwrite` is given. With
-  `--overwrite`, the converter replaces only the files it writes; it never
-  deletes a file or directory. A failed EEE conversion with `--overwrite` can
-  leave a new samples file beside the old aggregate; the pair can then fail
+- **Overwrite.** A file that exists raises unless `--overwrite` is given.
+  With `--overwrite`, the converter replaces only the files
+  it writes; it never deletes a file or directory. An EEE conversion that
+  writes the aggregate only (`instances=False`, or no rows) raises when a
+  samples file exists at its path, with or without `--overwrite`. A failed EEE conversion with `--overwrite` can
+  leave a new aggregate beside the old samples file; the pair can then fail
   EEE's companion checks (row count, ids) until the log is converted again.
+  Concurrent conversions of one eval are last writer wins for
+  each file, so they can leave an aggregate and a samples file from different
+  conversions; do not run them at once.
+- **Source changes.** A conversion reads its log more than once (the header,
+  then the samples), so replacing the log while it converts (for example an
+  in-place rescore) can give an output that mixes the two versions. Convert a
+  log that is not being rewritten.
 - **Staleness.** An output is a snapshot of the log when it was converted:
   after `inspect log exclude`, re-scoring or other edits, convert again with
   `--overwrite`. ATIF files of samples that left the log, EEE files under an
@@ -185,9 +195,9 @@ rows: EEE requires `detailed_evaluation_results.file_path` to match
 it is chosen is open (see [EvalEval open questions](#evaleval-eee)).
 `output_dir` is the root of a datastore checkout, ready to submit as a PR.
 
-The samples file is written first, then the aggregate with its path, sha256
-checksum and row count. An output with a samples file and no aggregate is an
-incomplete conversion.
+The aggregate is written first, with the samples file's path, sha256
+checksum and row count, then the samples file. An aggregate
+whose declared samples file is missing is an incomplete conversion.
 
 EEE rejects a samples file with no rows. A log that gives no rows (no
 samples, no usable scores or `instances=False`) gets the aggregate only: no
@@ -199,7 +209,7 @@ samples file and no `detailed_evaluation_results`, with a warning unless
 Every `metadata`, `additional_details` and tool-call argument value in EEE is
 a string. Inspect values that are not strings are JSON-encoded. EEE files are
 strict JSON: a metric whose value is NaN or infinite gives no result, with a
-warning.
+warning. Its uncertainty estimates then become their own results.
 
 | EEE | From Inspect |
 |---|---|
@@ -210,15 +220,15 @@ warning.
 | `eval_library` | `inspect_ai` and its version from the log; `eval_id` in `additional_details` |
 | `model_info` | `name` is the Inspect model name; `id` and `developer` as in [Model identity](#model-identity); `additional_details` has `deployment_type` and `model_availability`, both `"unknown"` |
 | `evaluation_results[]` | One per metric of each entry in `results.scores`, except the uncertainty metrics below. `evaluation_name` is the task name. `evaluation_result_id` is `<scorer>[/<key>][/<reducer>]/<metric>`: `<key>` is the entry name when it differs from the scorer (a dict-valued score), `<reducer>` is set when the entry has one. Duplicate ids raise |
-| `score_details.uncertainty` | `stderr` (method `analytic`), else `bootstrap_stderr` (method `bootstrap`), as `standard_error`, and `std` as `standard_deviation`, of the entry's `accuracy` or `mean` result. An entry with neither gives them as their own results |
+| `score_details.uncertainty` | `stderr` (method `analytic`), else `bootstrap_stderr` (method `bootstrap`), as `standard_error`, and `std` as `standard_deviation`, of the entry's `accuracy` or `mean` result when that result is finite, each the first of its name. Other estimates (a second `stderr`, such as `stderr(cluster=...)`, or a `bootstrap_stderr` beside `stderr`) are their own results, as are all of them in an entry with neither |
 | `evaluation_results[].source_data` | `source_type: "other"`; `dataset_name` is `eval.dataset.name`, else the task name; the dataset location in `additional_details` |
 | `metric_config` | `metric_name` is the Inspect metric name. `lower_is_better` is required by EEE, but Inspect metrics carry no direction. How each metric gets one is open (see [EvalEval open questions](#evaleval-eee), 3) |
-| Instance row | One per sample, epoch and evaluation result: that epoch's own score for the entry's scorer, its transcript, and `metadata.epoch`. For a dict value, the row takes the entry's key. Each row carries `schema_version`, the aggregate's `evaluation_id` and `model_info.id` (as `model_id`), the result's `evaluation_result_id` and `evaluation_name`, and the sample id as a string. Rows are per epoch and need not average to the aggregate |
+| Instance row | One per sample, epoch and `results.scores` entry, under the entry's first result that covers all of its samples (an entry with no such result gives no rows): that epoch's own score for the entry's scorer, its transcript, and `metadata.epoch`. For a dict value, the row takes the key that the result's `aggregate()` metric records (alone, inside `grouped()` or around it), else the entry's key; a sample whose score lacks that key gets no row for the result, with a warning that names the result. Each row carries `schema_version`, the aggregate's `evaluation_id` and `model_info.id` (as `model_id`), the result's `evaluation_result_id` and `evaluation_name`, and the sample id as a string. Rows are per epoch and need not average to the aggregate |
 | `evaluation.score` | The value as a float: `C`/`I`/`P`/`N`, a bool, a number, or a numeric string. Other values (dicts with no entry key, lists, NaN, other strings) give no row |
-| `evaluation.is_correct` | `true` only for `C`, `True`, or the number 1 in a binary entry; else `false`. The binary test reads the entry's score values first |
+| `evaluation.is_correct` | `true` only for `C`, `True`, or the number 1 when an `accuracy` metric of the entry (alone or wrapped by `aggregate()` and `grouped()`, in either order) reads the row's field; else `false` |
 | `interaction_type` | `agentic` when the sample has tool calls, `multi_turn` with more than one assistant message, else `single_turn` |
 | `input` | `raw` is the sample input as text; `reference` is the target as a list; `choices` from the sample |
-| `output`, `messages` | `single_turn`: `output.raw` is `[completion]` and `output.reasoning_trace` `[readable reasoning]`; `messages` is null. Otherwise `messages`, each with its `turn_idx` and `reasoning_trace`, and `output` is null. Reasoning text is chosen as for ATIF (see [Reasoning](#reasoning)) |
+| `output`, `messages` | `single_turn`: `output.raw` is `[completion]` and `output.reasoning_trace` `[readable reasoning]`; `messages` is null. Otherwise `messages`, each with its `turn_idx` and `reasoning_trace`, and `output` is null. A tool message with no text gives its error message, as the model saw it. Reasoning text is chosen as for ATIF (see [Reasoning](#reasoning)) |
 | `answer_attribution` | One entry when `Score.answer` is set and the transcript shows it: `source: "output.raw"` and `turn_idx` 0 for `single_turn`; else `source: "messages[<i>].content"` and `turn_idx` `<i>` for the last assistant message whose text contains the answer. `extracted_value` is `Score.answer`, `extraction_method` the scorer name, `is_terminal: true`. Else `[]` |
 | `metadata` | Sample metadata and `epoch` |
 | `error` | The sample's error message, for an errored sample that has a score |
@@ -264,13 +274,15 @@ atif-out/
 ```
 
 One directory per log, named from the log stem, with one file per sample and
-epoch. Files are named by sample uuid, not sample id: ids can contain `/` or
+epoch. On Windows, a stem with a drive (`D:run`, from a remote log name) and a
+local output directory (a path, `file://` or `local://`) raise, since the join would place the directory on
+that drive. Files are named by sample uuid, not sample id: ids can contain `/` or
 other characters unsafe in paths, and a timestamp-shaped id could produce a
 name that matches Inspect's log file rule. A sample without a uuid (logs
-before Inspect 0.3.70), or whose uuid is not `[A-Za-z0-9_-]+` or gives a
-file name that `is_log_file()` matches, raises. A
+before Inspect 0.3.70), or whose uuid is not `[A-Za-z0-9_-]+`, raises. A
 sample that gives no step (ATIF requires at least one) gets no file, with a
-warning. The sample id and epoch are in the trajectory's root `extra`.
+warning. Logs that have spans but no solvers span (before Inspect 0.3.100)
+give no steps, so each of their samples gets that warning. The sample id and epoch are in the trajectory's root `extra`.
 
 This follows ATIF's convention of a trajectory file with `images/` beside it.
 Images held inline in the log are written there, named by content hash; an
@@ -288,22 +300,46 @@ or inline images.
 The mapping is defined over `timeline_build(sample.events)`, not raw
 `ModelEvent`s. The timeline separates the agent's own model calls from scorer
 calls (model-graded scorers), utility calls with a foreign prompt (summaries,
-compaction) and replayed branches. None of those give steps. The timeline
-keeps a bridged call that its agent marked as utility (`ModelEvent.utility`)
+compaction) and branches. Scorer and utility calls give no steps, and
+branches follow the rule below. The timeline keeps a bridged call that its agent marked as utility (`ModelEvent.utility`)
 as an agent turn; the converter drops it too, unless it issued tool calls (as
 the viewer does). A utility call that neither detects becomes an agent step.
 
+The converter corrects the timeline in four ways:
+
+- Steps follow the transcript. The timeline puts a solver's own events
+  before the agents the solver chain runs, so with a critic agent between two
+  `generate()` solvers the revision came before the critique.
+- When the solvers hold a single agent, the timeline makes that agent the
+  root and leaves out the events of the solver spans around it, such as a
+  solver's own model calls before and after `run()`. The converter adds them
+  back to the root, except the calls the timeline would mark utility (by
+  their origin, or as a cache warmup), under the rule below.
+- The converter keeps a call the timeline marks utility when its answer is in
+  the sample's messages. The timeline takes a model call with `max_tokens=1`
+  and a one-word prompt for a cache warmup, so this keeps a real one-token
+  answer and still drops a warmup. It also keeps any other utility call whose
+  answer the conversation holds.
+- A branch (`timeline_branch()`) is read with the agent that holds it. Its
+  turns are an alternative and give no steps when that agent has model calls
+  outside branches that can give steps (not scorer calls, cache warmups or
+  other utility calls). Otherwise the branch is the agent's conversation, as for
+  a forked background deepagent subagent, which opens its span before the
+  branch. An agent run inside a branch is a subagent like any other. The
+  converter reads the spans of the log, because the timeline unrolls a
+  branch inside a solver span into the agent.
+
 | Inspect | ATIF |
 |---|---|
-| A system or user message, the first time its id is in a call's input | `source: "system"` / `"user"` step |
-| `ModelEvent` in an agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `reasoning_effort`, `tool_calls`, `model_name`, `metrics` |
-| `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd` |
+| A system or user message, the first time its id is in a call's input | `source: "system"` / `"user"` step. A provider that takes no media in tool results moves each image or document to a user message with `tool_call_id` and leaves a placeholder (`tool_result_media_as_user_message()`). The converter puts the media back in place of the placeholders, so a tool result keeps them, and the user message gives a step only for the content the user wrote, which Bedrock can merge into it |
+| `ModelEvent` in an agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `reasoning_effort`, `tool_calls`, `model_name`, `metrics`. `model_name` is the requested model, except for a model the response names as serving the call: an Anthropic fallback (`output.fallback`), or `output.model` when the requested name is a route or a deployment (a Bedrock prompt router, OpenRouter, a Fireworks router, an Azure OpenAI, Azure AI or Anthropic Foundry deployment). It keeps the requested provider and service prefix |
+| `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd`, except for a read from Inspect's model output cache (`ModelEvent.cache == "read"`), which made no provider call |
 | Tool call ids | The id the agent received: `ModelEvent.agent_tool_call_ids` where the bridge set it, else the model's |
-| `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. Parallel calls share a proposing message id, so a result joins its call by `ToolEvent.call_message_id` and the call id together, else (older logs, no `call_message_id`) by the call id alone on the proposing turn where that match is unambiguous, by `agent_span_id` for `as_tool()`, and by the enclosing tool span for a handoff; an ambiguous match gives no result |
-| A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input; none if no later call has it |
+| `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. A result joins the latest open call with its call id. A failed call's content is its partial output (such as before a timeout), then its error message |
+| A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input (its text, then its error message); none if no later call has it |
 | `ModelEvent.tools` | `agent.tool_definitions` (OpenAI function schema), by tool name; the last definition of a name wins |
 | An agent span a tool started (`as_tool()`, `handoff()`) | A `subagent_trajectories` entry; the call's result is its `ToolEvent` result (for a handoff, the transfer acknowledgment), with `subagent_trajectory_ref` from the span; an old nested `ToolEvent` gives the span's `agent_result` |
-| An agent span no tool started | A `subagent_trajectories` entry, referenced from an `agent` step with `llm_call_count: 0` |
+| An agent span no tool started | A `subagent_trajectories` entry, referenced from an `agent` step with `llm_call_count: 0`. A span that a `ToolEvent` names in `agent_span_id` counts as started by that tool, as for a forked deepagent subagent |
 | `CompactionEvent` in the agent span | A `system` step (below) |
 | Scores, sample id, epoch, eval id, error, limit | Root `extra` (ATIF has no score field). NaN and infinite values are written as `null` |
 | Sample uuid | `session_id` and root `trajectory_id` (one sample and epoch is one agent run) |
@@ -312,7 +348,8 @@ the viewer does). A utility call that neither detects becomes an agent step.
 
 A compaction that succeeded gives a `system` step whose `message` names the
 strategy, with ATIF's `extra.context_management`: `type: "compaction"` for a
-summary, `type: "pruning"` for an edit or trim. When a later call exists, a
+summary, `type: "pruning"` for an edit or trim. The later call is the next
+agent call of the compaction's model role. When one exists, a
 summary gets `boundary: "replace"` and an observation with that call's input,
 one result per message with its role in `extra.role`, and those messages give
 no other step; a trim gets `boundary: "truncate"`. An edit, and any
@@ -351,8 +388,12 @@ whether readable text is the full reasoning or a provider's summary
 
 ### Lost
 
-- Scorer calls, utility calls without tool calls and replayed branches;
+- Scorer calls, utility calls without tool calls (except those whose answer
+  is in the sample's messages) and the turns a branch tried;
   sandbox, state, store and info events.
+- The trajectory of an `as_tool()` agent that a solver's own model calls run,
+  when that solver also runs the single agent the timeline makes the root.
+  The tool call keeps its result.
 - Attempts before a sample's last error retry (`sample.error_retries`).
 - Cache-write tokens and reasoning tokens as separate counts; reasoning token
   budgets.
@@ -363,11 +404,11 @@ whether readable text is the full reasoning or a provider's summary
   provider data blocks (`ContentData`).
 - Images other than JPEG, PNG, GIF and WebP, which ATIF does not accept, and
   images held only as a local path or a placeholder.
+- Choices other than the first a model call generated: a step records the
+  first, even when a bridge `response_filter` chose another or edited it.
 - An input rewrite that no compaction explains (later steps do not show it),
   and, in logs before Inspect 0.3.290, where a message can change id between
   calls, steps repeated for those messages.
-- A sample without events falls back to `sample.messages`, losing per-call
-  metrics and timestamps; the trajectory's `notes` field says so.
 
 Known limits (EEE and ATIF): paths below a log's destination, and symlinks
 under the output directory, are not checked for containment, and replacing
@@ -457,19 +498,22 @@ stays private.
 - **Shards.** A shard log (in `<name>.shards/<k>/`, as `inspect log
   merge-shards` defines it) gets no output, with one warning at the start,
   since its results cover only its own samples. Convert the merged log after
-  `merge-shards`. As in phase 1, a `log_convert_dir` inside a
-  `<name>.shards/` directory raises.
+  `merge-shards`.
 - **`log_samples=False`.** `atif` raises before any task runs when the
   effective `log_samples` (a retry inherits it) is `False`, because the log
-  will hold no samples. `eee` writes the aggregate only, as for any log that
+  will hold no samples. `eval_retry()` of several logs checks as each retry
+  starts, so it can raise after earlier retries ran. `eee` writes the aggregate only, as for any log that
   gives no rows.
-- **Failures.** A conversion error, or an output file that exists, gives a
-  warning that names the log, the target and the error. Conversion never
+- **Failures.** A conversion error, an output file that exists, or a
+  `log_convert_dir` whose filesystem cannot be opened (such as `gs://` without
+  `gcsfs`), gives a warning that names the log, the target and the error. Conversion never
   changes the log, its status, whether the task is retried or what `eval()`
-  returns. A run cancellation during conversion still cancels the run.
+  returns. A run cancellation during conversion still cancels the run; a
+  cancellation that only the conversion raised gives a warning, and the run
+  goes on.
   `inspect log convert --overwrite` writes the output again.
 - **Partial writes.** A failed or cancelled conversion can leave partial
-  output. An EEE samples file without its aggregate shows it (see
+  output. An EEE aggregate without its declared samples file shows it (see
   [Layout](#layout)). An ATIF directory has no such marker.
 - **Listing.** Output goes only under `log_convert_dir`, in phase 1's layout.
   Its file names are uuids and hashes that `is_log_file()` never matches, so

@@ -1,10 +1,14 @@
 import json
+import ntpath
 import pathlib
 import re
 import shutil
+import sys
 import zipfile
+from types import SimpleNamespace
 from typing import Any, Callable, Literal, NamedTuple
 
+import boto3
 import pytest
 from pydantic import JsonValue
 from test_helpers.chunked_corpus import CORPUS_SMALL_CHUNK_SIZE, ChunkedCorpus
@@ -25,7 +29,7 @@ from inspect_ai.event import (
     SubtaskEvent,
     ToolEvent,
 )
-from inspect_ai.log import EvalError, EvalRetryError
+from inspect_ai.log import EEEOptions, EvalError, EvalRetryError, write_atif, write_eee
 from inspect_ai.log._condense import MAX_JSON_VALUE_DEPTH, resolve_sample_attachments
 from inspect_ai.log._convert import convert_eval_logs
 from inspect_ai.log._edit import (
@@ -40,6 +44,7 @@ from inspect_ai.log._file import (
     read_eval_log,
     write_eval_log,
 )
+from inspect_ai.log._formats._common import output_path
 from inspect_ai.log._log import EvalLog, EvalSample
 from inspect_ai.log._recorders.chunked import convert_eval_logs_to_chunked
 from inspect_ai.log._recorders.chunked.convert import (
@@ -1399,3 +1404,235 @@ def test_convert_chunked_renumbers_references_in_legacy_nested_events(
     for ref in refs:
         assert re.fullmatch(r"attachment://\d+", ref), ref
         assert attachments[ref.removeprefix("attachment://")] == content
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a backslash is a separator")
+@pytest.mark.parametrize("converter", ["atif", "eee"])
+def test_output_dir_with_trailing_backslash_on_posix(
+    tmp_path: pathlib.Path, converter: str
+) -> None:
+    """On POSIX a trailing backslash is part of the directory name."""
+    output_dir = tmp_path / "out\\"
+    assert output_path(str(output_dir), "a/b.json") == f"{output_dir}/a/b.json"
+    assert output_path("memory://out/", "a/b.json") == "memory://out/a/b.json"
+    assert output_path("s3://bucket/out", "a/b.json") == "s3://bucket/out/a/b.json"
+
+    log = inspect_eval(
+        Task(dataset=[Sample(input="hi", target="x")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )[0]
+    assert log.location
+    if converter == "atif":
+        written = write_atif(log.location, str(output_dir))
+    else:
+        written = [
+            write_eee(
+                log.location,
+                str(output_dir),
+                EEEOptions(
+                    organization_name="Acme",
+                    evaluator_relationship="other",
+                    model_developer="Mock",
+                ),
+            ).aggregate
+        ]
+    assert written
+    assert all(path.startswith(f"{output_dir}/") for path in written)
+    assert all(pathlib.Path(path).is_file() for path in written)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["logs", "out\\"]
+
+
+@pytest.mark.parametrize(
+    "converter,output_dir,stem",
+    [(converter, "s3://test-bucket/out?x", "log") for converter in ("atif", "eee")]
+    + [(converter, "s3://test-bucket/out#x", "log") for converter in ("atif", "eee")]
+    # an ATIF directory is named from the log stem; EEE paths do not use it
+    + [
+        ("atif", "s3://test-bucket/out", "run?1"),
+        ("atif", "s3://test-bucket/out", "run#1"),
+    ],
+)
+def test_s3_destination_whose_key_changes_is_refused(
+    tmp_path: pathlib.Path, mock_s3: None, converter: str, output_dir: str, stem: str
+) -> None:
+    """S3 would read `?`, `#` and the text after it as URL delimiters."""
+    log = inspect_eval(
+        Task(dataset=[Sample(input="hi", target="x")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )[0]
+    assert log.location
+    location = tmp_path / f"{stem}.eval"
+    shutil.copy(log.location, location)
+    with pytest.raises(ValueError, match="cannot be used"):
+        if converter == "atif":
+            write_atif(str(location), output_dir)
+        else:
+            write_eee(
+                str(location),
+                output_dir,
+                EEEOptions(
+                    organization_name="Acme",
+                    evaluator_relationship="other",
+                    model_developer="Mock",
+                ),
+            )
+
+
+@pytest.mark.parametrize("slash", ["", "/"])
+@pytest.mark.parametrize("converter", ["atif", "eee"])
+def test_s3_bucket_root_converts(
+    tmp_path: pathlib.Path, mock_s3: None, converter: str, slash: str
+) -> None:
+    """`s3://bucket` names the bucket root, as `s3://bucket/` does."""
+    log = inspect_eval(
+        Task(dataset=[Sample(input="hi", target="x")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )[0]
+    assert log.location
+    bucket = f"root-{converter}{'-slash' if slash else ''}"
+    s3 = boto3.client("s3")
+    s3.create_bucket(
+        Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": "us-west-1"}
+    )
+    s3.upload_file(log.location, bucket, "run.eval")
+    output_dir = tmp_path / "out"
+    convert_eval_logs(
+        f"s3://{bucket}{slash}",
+        "atif"
+        if converter == "atif"
+        else EEEOptions(
+            organization_name="Acme",
+            evaluator_relationship="other",
+            model_developer="Mock",
+        ),
+        str(output_dir),
+    )
+    assert any(p.suffix == ".json" for p in output_dir.rglob("*"))
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+@pytest.mark.parametrize("converter", ["atif", "eee"])
+def test_s3_source_whose_key_changes_is_refused(
+    tmp_path: pathlib.Path,
+    mock_s3: None,
+    converter: str,
+    log_format: Literal["eval", "json"],
+) -> None:
+    """S3 would read `run.eval#copy.eval` as the other object, `run.eval`."""
+    logs = inspect_eval(
+        [
+            Task(dataset=[Sample(input="hi", target="x")], name=name)
+            for name in ("run", "copy")
+        ],
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        log_format=log_format,
+        display="none",
+    )
+    prefix = f"{tmp_path.name}-{converter}-{log_format}"
+    keys = [
+        f"{prefix}/run.{log_format}",
+        f"{prefix}/run.{log_format}#copy.{log_format}",
+    ]
+    for log, key in zip(logs, keys):
+        assert log.location
+        boto3.client("s3").upload_file(log.location, "test-bucket", key)
+    sources = [f"s3://test-bucket/{key}" for key in keys]
+    output_dir = str(tmp_path / "out")
+    with pytest.raises(ValueError, match="cannot be used"):
+        if converter == "atif":
+            write_atif(sources[1], output_dir)
+        else:
+            write_eee(
+                sources[1],
+                output_dir,
+                EEEOptions(
+                    organization_name="Acme",
+                    evaluator_relationship="other",
+                    model_developer="Mock",
+                ),
+            )
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("converter", ["atif", "eee"])
+def test_file_uri_naming_two_logs_is_refused(
+    tmp_path: pathlib.Path, converter: str
+) -> None:
+    """`list_eval_logs()` names `run%20a.eval` with a URI that also decodes to `run a.eval`."""
+    logs = inspect_eval(
+        [
+            Task(dataset=[Sample(input="hi", target="x")], name=name)
+            for name in ("literal", "decoded")
+        ],
+        model="mockllm/model",
+        log_dir=str(tmp_path / "src"),
+        display="none",
+    )
+    names = ["run%20a.eval", "run a.eval"]
+    (tmp_path / "logs").mkdir()
+    for log, name in zip(logs, names):
+        assert log.location
+        shutil.copy(log.location, tmp_path / "logs" / name)
+    options = EEEOptions(
+        organization_name="Acme",
+        evaluator_relationship="other",
+        model_developer="Mock",
+    )
+
+    def convert(log: str, out: str) -> str:
+        if converter == "atif":
+            return next(p for p in write_atif(log, out) if p.endswith(".json"))
+        return write_eee(log, out, options).aggregate
+
+    listed = f"file://{tmp_path / 'logs' / names[0]}"
+    with pytest.raises(ValueError, match="names two files"):
+        convert(listed, str(tmp_path / "out"))
+    with pytest.raises(ValueError, match="names two files"):
+        convert_eval_logs(
+            listed, "atif" if converter == "atif" else options, str(tmp_path / "out")
+        )
+    assert not (tmp_path / "out").exists()
+    # a native path names one file
+    for log, name in zip(logs, names):
+        written = convert(str(tmp_path / "logs" / name), str(tmp_path / name))
+        assert log.eval.eval_id in pathlib.Path(written).read_text()
+
+    # `#` (or `?`) ends a URI's path: `a#b/run.eval` would read as `a`
+    (tmp_path / "a#b").mkdir()
+    (tmp_path / "a").mkdir()
+    for log, directory in zip(logs, ["a#b", "a"]):
+        assert log.location
+        shutil.copy(log.location, tmp_path / directory / "run.eval")
+    listed = f"file://{tmp_path / 'a#b' / 'run.eval'}"
+    with pytest.raises(ValueError, match="names two files"):
+        convert(listed, str(tmp_path / "out"))
+    with pytest.raises(ValueError, match="names two files"):
+        convert_eval_logs(
+            listed, "atif" if converter == "atif" else options, str(tmp_path / "out")
+        )
+    assert not (tmp_path / "out").exists()
+
+
+def test_file_uri_names_one_file_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Windows the literal and decoded forms of one file differ only in separators."""
+    from inspect_ai.log._formats import _common
+
+    monkeypatch.setattr(_common, "native_path", lambda log: "C:/logs/run.eval")
+    monkeypatch.setattr(_common, "local_path", lambda log: "C:\\logs\\run.eval")
+    # both forms exist (they are one file); only `_common`'s `os` is replaced
+    monkeypatch.setattr(
+        "inspect_ai.log._formats._common.os",
+        SimpleNamespace(
+            path=SimpleNamespace(exists=lambda path: True, normpath=ntpath.normpath)
+        ),
+    )
+    assert _common.source_path("file:///C:/logs/run.eval") == "C:\\logs\\run.eval"

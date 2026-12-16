@@ -47,7 +47,7 @@ from inspect_ai._util.generate_config_args import (
 )
 from inspect_ai._util.samples import parse_sample_id, parse_samples_limit
 from inspect_ai.approval._policy import ApprovalPolicyConfig
-from inspect_ai.log import IncompleteAction
+from inspect_ai.log import EEEOptions, IncompleteAction
 from inspect_ai.log._file import log_file_info
 from inspect_ai.log._log import EvalConfig, EvalLog
 from inspect_ai.model import GenerateConfig, GenerateConfigArgs, Model
@@ -74,6 +74,7 @@ from .util import (
     int_bool_or_str_flag_callback,
     int_bool_or_str_retry_flag_callback,
     int_or_bool_flag_callback,
+    log_convert_options,
     parse_cli_config,
     parse_model_role_bindings,
     parse_model_role_cli_args,
@@ -1065,6 +1066,7 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         envvar="INSPECT_LOG_LEVEL_TRANSCRIPT",
         help=f"Set the log level of the transcript (defaults to '{DEFAULT_LOG_LEVEL_TRANSCRIPT}')",
     )
+    @log_convert_options
     @common_options
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> click.Context:
@@ -1326,6 +1328,8 @@ def _eval_command_impl(
     log_refusals: bool | None,
     log_buffer: int | None,
     log_shared: int | None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None,
+    log_convert_dir: str | None,
     no_score: bool | None,
     no_score_display: bool | None,
     log_format: Literal["eval", "json"] | None,
@@ -1426,6 +1430,8 @@ def _eval_command_impl(
         log_refusals=log_refusals,
         log_buffer=log_buffer,
         log_shared=log_shared,
+        log_convert=log_convert,
+        log_convert_dir=log_convert_dir,
         no_score=no_score,
         no_score_display=no_score_display,
         acp_server=acp_server,
@@ -1658,6 +1664,8 @@ def eval_set_command(
     log_refusals: bool | None,
     log_buffer: int | None,
     log_shared: int | None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None,
+    log_convert_dir: str | None,
     no_score: bool | None,
     no_score_display: bool | None,
     bundle_dir: str | None,
@@ -1777,6 +1785,8 @@ def eval_set_command(
             log_refusals=log_refusals,
             log_buffer=log_buffer,
             log_shared=log_shared,
+            log_convert=log_convert,
+            log_convert_dir=log_convert_dir,
             no_score=no_score,
             no_score_display=no_score_display,
             acp_server=acp_server,
@@ -2199,6 +2209,8 @@ def eval_exec(
     log_refusals: bool | None,
     log_buffer: int | None,
     log_shared: int | None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None,
+    log_convert_dir: str | None,
     no_score: bool | None,
     no_score_display: bool | None,
     is_eval_set: bool = False,
@@ -2377,6 +2389,8 @@ def eval_exec(
             log_refusals=log_refusals,
             log_buffer=log_buffer,
             log_shared=log_shared,
+            log_convert=log_convert,
+            log_convert_dir=log_convert_dir,
             score=score,
             score_display=score_display,
             acp_server=acp_server,
@@ -2884,6 +2898,7 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
     help='Values for headers and model arguments the log has redacted in a model role, e.g. --model-role grader="{model: openai/gpt-6-luna, extra_headers: {X-Api-Key: value}}". Nothing else about the role is changed. Not supported for a role with more than one model.',
 )
 @scanner_options
+@log_convert_options
 @common_options
 def eval_retry_command(
     log_files: tuple[str, ...],
@@ -2908,6 +2923,8 @@ def eval_retry_command(
     log_refusals: bool | None,
     log_buffer: int | None,
     log_shared: int | None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None,
+    log_convert_dir: str | None,
     no_score: bool | None,
     no_score_display: bool | None,
     acp_server: bool | int | str | None,
@@ -3072,6 +3089,8 @@ def eval_retry_command(
                 log_refusals=log_refusals,
                 log_buffer=log_buffer,
                 log_shared=log_shared,
+                log_convert=log_convert,
+                log_convert_dir=log_convert_dir,
                 score=score,
                 score_display=score_display,
                 acp_server=acp_server,

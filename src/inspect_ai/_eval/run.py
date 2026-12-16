@@ -108,6 +108,7 @@ from .loader import (
     as_solver_spec,
     solver_from_spec,
 )
+from .log_convert import LogConvert, convert_task_log
 from .task.enqueue import RunQueue, TaskAttempt, TaskRecord, attempt_scope, is_fed
 from .task.log import TaskLogger
 from .task.resolved import ResolvedTask
@@ -163,6 +164,7 @@ async def eval_run(
     score: bool = True,
     task_retry_attempts: int | None = 0,
     task_source: "TaskSource | None" = None,
+    log_convert: LogConvert | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     """Run the seed `tasks` and every task added to `queue`, under one dispatcher.
@@ -534,6 +536,7 @@ async def eval_run(
             parallel=parallel,
             task_source=task_source,
             debug_errors=debug_errors,
+            log_convert=log_convert,
         )
 
     finally:
@@ -898,6 +901,7 @@ async def dispatch_tasks(
     parallel: int,
     task_source: "TaskSource | None",
     debug_errors: bool,
+    log_convert: LogConvert | None = None,
 ) -> list[EvalLog]:
     """Run the queue's tasks with bounded, model-balanced concurrency and retries.
 
@@ -1259,12 +1263,24 @@ async def dispatch_tasks(
                                     keep_destination=True, keep_buffer=True
                                 )
 
+                        # held before conversion, so a run cancellation during
+                        # conversion still ends the record with this log
+                        if result is not None:
+                            record.log = result
+
+                        # a final log, outside the attempt's cancel scope; ahead
+                        # of release() so the run can't end while it converts
+                        if (
+                            retry_options is None
+                            and result is not None
+                            and log_convert is not None
+                        ):
+                            await convert_task_log(result, log_convert)
+
                         # finalize atomically (no awaits below) so the dispatcher sees
                         # a consistent (in_flight, pending) snapshot
                         release()
                         attempt.end()
-                        if result is not None:
-                            record.log = result
                         if retry_options is not None:
                             record.options = retry_options
                             record.retries_remaining -= 1

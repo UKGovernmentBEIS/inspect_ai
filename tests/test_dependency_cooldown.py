@@ -64,6 +64,16 @@ INSTALL_CALLS = {
             "project-install": "skip",
         },
     ],
+    ("build.yml", "log-formats"): [
+        {"versions": "locked"},
+        {
+            "versions": "hashed-requirements",
+            "requirements-file": "scripts/log-formats/requirements.txt",
+            "environment-dir": "${{ runner.temp }}/validators",
+            "package-format": "wheels-only",
+            "project-uv-settings": "ignore",
+        },
+    ],
     ("log_viewer.yml", "check-schema-and-types"): [{"versions": "locked"}],
     ("sandbox-tools-build.yml", "validate"): [{"versions": "locked"}],
     ("sync_model_data.yml", "generate"): [

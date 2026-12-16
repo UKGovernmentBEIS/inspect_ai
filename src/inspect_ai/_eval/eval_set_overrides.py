@@ -463,6 +463,8 @@ NOT_OVERRIDABLE: dict[str, str] = {
     "log_dir_allow_dirty": "eval-set log directory bookkeeping, which a worker skips",
     "sentinel_proxy": "experimental, and not yet part of the runner protocol",
     "tamper_evident_store": "experimental, and not yet part of the runner protocol",
+    "log_convert": "log conversion output, not yet part of the runner protocol",
+    "log_convert_dir": "log conversion output, not yet part of the runner protocol",
 }
 """Every `eval_set()` parameter that is deliberately not overridable, and why.
 
