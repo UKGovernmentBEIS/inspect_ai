@@ -186,6 +186,104 @@ async def test_parse_success_with_wrong_value_has_no_reason() -> None:
     assert result.answer == "5"
 
 
+@pytest.mark.parametrize(
+    ("output", "expected_answer"),
+    [
+        pytest.param(
+            "We analyse the domain of the function.\n"
+            "Final answer: no solution\n"
+            "the set is open (0, 1)",
+            "no solution",
+            id="code_shaped_fallback",
+        ),
+        pytest.param(
+            "Final answer: every point where the function is continuous\n"
+            "the set is open (0, 1)\n"
+            "42",
+            "every point where the function is continuous",
+            id="code_shaped_fallback_before_matching_number",
+        ),
+        pytest.param(
+            "To find the determinant we expand along the first row.\n"
+            "Final answer: the matrix is singular, so no inverse exists\n"
+            r"\det A = 0"
+            "\n42",
+            "the matrix is singular, so no inverse exists",
+            id="eager_operation_fallback_before_matching_number",
+        ),
+        pytest.param(
+            "Final answer: a repeating decimal that never terminates\n0."
+            + "3" * (math_module._MAX_DIGIT_RUN + 1),
+            "a repeating decimal that never terminates",
+            id="oversized_literal_fallback",
+        ),
+        pytest.param(
+            "We analyse the domain of the function.\nFinal answer: continuous\n42",
+            "continuous",
+            id="single_word_symbol_skips_fallback",
+        ),
+    ],
+)
+async def test_fallback_rejected_candidate_keeps_extracted_answer(
+    output: str, expected_answer: str
+) -> None:
+    worker_result = _score_answer(output, ("42",))
+    assert worker_result.status == "incorrect"
+    assert worker_result.answer == expected_answer
+    assert worker_result.reason is None
+
+    scorer = math()
+    state = simple_task_state(model_output=output)
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    assert result.value == INCORRECT
+    assert result.reason is None
+    assert result.metadata == {"math_scorer_status": "incorrect"}
+    assert result.answer == expected_answer
+
+
+@pytest.mark.parametrize(
+    ("output", "expected_status"),
+    [
+        pytest.param(
+            "We analyse the domain of the function.\n"
+            "Final answer: the set is open (0, 1)",
+            "answer_parse_error",
+            id="code_shaped_primary",
+        ),
+        pytest.param(
+            "To find the determinant we expand along the first row.\n"
+            r"Final answer: \det A = 0",
+            "answer_limit",
+            id="eager_operation_primary",
+        ),
+        pytest.param(
+            "Final answer: 0." + "3" * (math_module._MAX_DIGIT_RUN + 1),
+            "answer_limit",
+            id="oversized_literal_primary",
+        ),
+    ],
+)
+async def test_primary_rejected_candidate_records_invalid_response_format(
+    output: str, expected_status: str
+) -> None:
+    worker_result = _score_answer(output, ("42",))
+    assert worker_result.status == expected_status
+    assert worker_result.answer is None
+    assert worker_result.reason is not None
+
+    scorer = math()
+    state = simple_task_state(model_output=output)
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    assert result.value == INCORRECT
+    assert result.reason == "invalid_response_format"
+    assert result.metadata == {"math_scorer_status": expected_status}
+    assert result.answer == output
+
+
 def test_plain_and_latex_parsers_do_not_call_parse_expr(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -924,6 +1022,69 @@ def test_over_length_output_is_scored_in_eval(
     assert log.results is not None
     assert log.results.completed_samples == 2
     assert log.results.scores[0].metrics["accuracy"].value == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("fail_on_error", [True, False])
+def test_fallback_rejected_candidates_are_scored_in_eval(
+    tmp_path: Path, fail_on_error: bool
+) -> None:
+    completions = {
+        "correct": r"\boxed{42}",
+        "code_shaped": (
+            "We analyse the domain of the function.\n"
+            "Final answer: no solution\n"
+            "the set is open (0, 1)"
+        ),
+        "eager_op": (
+            "To find the determinant we expand along the first row.\n"
+            "Final answer: the matrix is singular\n"
+            r"\det A = 0"
+        ),
+        "oversized_digit": (
+            "Final answer: a repeating decimal\n0."
+            + "3" * (math_module._MAX_DIGIT_RUN + 1)
+        ),
+    }
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=lambda input, *_: ModelOutput.from_content(
+            "mockllm/model", completions[input[-1].text]
+        ),
+    )
+    log = eval(
+        Task(
+            dataset=[Sample(input=key, target="42") for key in completions],
+            solver=generate(),
+            scorer=math(),
+        ),
+        model=model,
+        display="none",
+        log_dir=str(tmp_path),
+        fail_on_error=fail_on_error,
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert all(sample.error is None for sample in log.samples)
+    scores = {
+        str(sample.input): sample.scores["math"]
+        for sample in log.samples
+        if sample.scores
+    }
+    assert scores["correct"].value == CORRECT
+    expected_answers = {
+        "code_shaped": "no solution",
+        "eager_op": "the matrix is singular",
+        "oversized_digit": "a repeating decimal",
+    }
+    for key, expected_answer in expected_answers.items():
+        assert scores[key].value == INCORRECT
+        assert scores[key].reason is None
+        assert scores[key].answer == expected_answer
+        assert scores[key].metadata == {"math_scorer_status": "incorrect"}
+    assert log.results is not None
+    assert log.results.completed_samples == 4
+    assert log.results.scores[0].metrics["accuracy"].value == pytest.approx(0.25)
 
 
 def test_long_output_extraction_is_bounded() -> None:

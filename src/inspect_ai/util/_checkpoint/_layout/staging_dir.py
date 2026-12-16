@@ -16,15 +16,19 @@ staging dir when remote, the sample checkpoints dir when local.
 
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 from functools import partial
+from pathlib import Path, PurePosixPath
 
-import anyio
 import anyio.to_thread
 
 from inspect_ai._util.appdirs import inspect_cache_dir
 from inspect_ai._util.asyncfiles import is_s3_filename
+from inspect_ai._util.file import local_path
 from inspect_ai._util.log_layout import log_basename
+from inspect_ai._util.nofollow import UnsafePathError, ensure_dir, is_link
 
 from ._paths import sample_dir_segment
 
@@ -59,12 +63,14 @@ async def ensure_sample_staging_dir(
 ) -> str:
     """Create (idempotent) and return the sample staging dir path.
 
-    Always host-local (under ``inspect_cache_dir``), so a single
-    ``anyio.Path.mkdir(parents=True, exist_ok=True)`` is enough — no
-    S3 dispatch needed here.
+    Always host-local (under ``inspect_cache_dir``). The sample dir is
+    private: created ``0700``, and an existing one that is a link, owned
+    by another user or open to group or others is refused with
+    ``UnsafePathError``. Its ancestors are the user's own cache dir and
+    are not checked.
     """
     sample_dir = sample_staging_dir(log_location, sample_id, epoch)
-    await anyio.Path(sample_dir).mkdir(parents=True, exist_ok=True)
+    await anyio.to_thread.run_sync(partial(ensure_dir, sample_dir, private=True))
     return sample_dir
 
 
@@ -79,14 +85,25 @@ async def clear_sample_staging_dir(
     a sample that ran here is re-run from scratch. Sample-level
     ``retry_on_error`` resumes also repopulate it from the destination;
     uncommitted staging data must not become the resumed state.
+
+    A link or a non-directory at the staging path raises
+    ``UnsafePathError`` rather than being left in place.
     """
     await anyio.to_thread.run_sync(
-        partial(
-            shutil.rmtree,
-            sample_staging_dir(log_location, sample_id, epoch),
-            ignore_errors=True,
-        )
+        _remove_dir_tree, sample_staging_dir(log_location, sample_id, epoch)
     )
+
+
+def _remove_dir_tree(path: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if is_link(st) or not stat.S_ISDIR(st.st_mode):
+        raise UnsafePathError(
+            f"Refusing to clear {path}: it is a link or not a directory."
+        )
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def restic_dir(sample_root: str) -> str:
@@ -117,8 +134,32 @@ def _eval_staging_dir(log_location: str) -> str:
     return str(inspect_cache_dir("checkpoints") / log_basename(log_location))
 
 
-async def ensure_context_dir(sample_root: str) -> str:
-    """Create (idempotent) and return the context subdir path."""
+async def ensure_context_dir(sample_root: str, *, private: bool) -> str:
+    """Create (idempotent) and return the context subdir path.
+
+    A link at the context dir raises ``UnsafePathError``. With
+    ``private`` (the sample root is the sample staging dir) it is also
+    created ``0700``, and an existing one owned by another user or open
+    to group or others is refused, as for the sample staging dir.
+    """
     p = context_dir(sample_root)
-    await anyio.Path(p).mkdir(parents=True, exist_ok=True)
+    await anyio.to_thread.run_sync(partial(ensure_dir, local_path(p), private=private))
     return p
+
+
+async def ensure_storage_dir(sample_root: str, storage_subpath: str) -> None:
+    """Create a snapshot strategy's storage dir under ``sample_root``.
+
+    Each component of ``storage_subpath`` is created if absent, and a link
+    at any of them raises ``UnsafePathError``, so files the strategy copies
+    out of the sandbox land under ``sample_root``. Links above
+    ``sample_root`` are not checked.
+    """
+
+    def ensure() -> None:
+        path = Path(local_path(sample_root))
+        for part in PurePosixPath(storage_subpath).parts:
+            path = path / part
+            ensure_dir(path)
+
+    await anyio.to_thread.run_sync(ensure)
