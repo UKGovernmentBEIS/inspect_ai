@@ -188,15 +188,14 @@ eee-out/
 ```
 
 `<collection>` is the task name without its package prefix, with each `/`
-replaced by `_` (decided pending Eric's OK; see
-[EvalEval open questions](#evaleval-eee), 1).
+replaced by `_` (see [EvalEval open questions](#evaleval-eee), 1).
 
 This is the only layout that gives a schema-valid aggregate with instance
 rows: EEE requires `detailed_evaluation_results.file_path` to match
 `data/<a>/<b>/<c>/<uuid4>_samples.jsonl`. `<uuid>` must be UUID4-shaped: it
 is the first 16 bytes of the SHA-256 of the log's `eval_id`, with the UUID4
 version and variant bits set, so converting one log again names the same files
-(decided pending Eric's OK; see [EvalEval open questions](#evaleval-eee), 5).
+(see [EvalEval open questions](#evaleval-eee), 5).
 `output_dir` is the root of a datastore checkout, ready to submit as a PR.
 
 The aggregate is written first, with the samples file's path, sha256
@@ -226,7 +225,7 @@ warning. Its uncertainty estimates then become their own results.
 | `evaluation_results[]` | One per metric of each entry in `results.scores`, except the uncertainty metrics below. `evaluation_name` is the task name. `evaluation_result_id` is `<scorer>[/<key>][/<reducer>]/<metric>`: `<key>` is the entry name when it differs from the scorer (a dict-valued score), `<reducer>` is set when the entry has one. Duplicate ids raise |
 | `score_details.uncertainty` | `stderr` (method `analytic`), else `bootstrap_stderr` (method `bootstrap`), as `standard_error`, and `std` as `standard_deviation`, of the entry's `accuracy` or `mean` result when that result is finite, each the first of its name. Other estimates (a second `stderr`, such as `stderr(cluster=...)`, or a `bootstrap_stderr` beside `stderr`) are their own results, as are all of them in an entry with neither |
 | `evaluation_results[].source_data` | `source_type: "other"`; `dataset_name` is `eval.dataset.name`, else the task name; the dataset location in `additional_details` |
-| `metric_config` | `metric_name` is the Inspect metric name. `lower_is_better` is required by EEE, but Inspect metrics carry no direction. It is `true` only when the metric that computes the value (inside `aggregate()` or `grouped()`) is `perplexity_per_token` or `perplexity_per_seq`, else `false` (decided pending Eric's OK; see [EvalEval open questions](#evaleval-eee), 3) |
+| `metric_config` | `metric_name` is the Inspect metric name. `lower_is_better` is required by EEE, but Inspect metrics carry no direction. It is `true` only when the metric that computes the value (inside `aggregate()` or `grouped()`) is `perplexity_per_token` or `perplexity_per_seq`, else `false` (see [EvalEval open questions](#evaleval-eee), 3) |
 | Instance row | One per sample, epoch and `results.scores` entry, under the entry's first result that covers all of its samples (an entry with no such result gives no rows): that epoch's own score for the entry's scorer, its transcript, and `metadata.epoch`. For a dict value, the row takes the key that the result's `aggregate()` metric records (alone, inside `grouped()` or around it), else the entry's key; a sample whose score lacks that key gets no row for the result, with a warning that names the result. Each row carries `schema_version`, the aggregate's `evaluation_id` and `model_info.id` (as `model_id`), the result's `evaluation_result_id` and `evaluation_name`, and the sample id as a string. Rows are per epoch and need not average to the aggregate |
 | `evaluation.score` | The value as a float: `C`/`I`/`P`/`N`, a bool, a number, or a numeric string. Other values (dicts with no entry key, lists, NaN, other strings) give no row |
 | `evaluation.is_correct` | `true` only for `C`, `True`, or the number 1 when an `accuracy` metric of the entry (alone or wrapped by `aggregate()` and `grouped()`, in either order) reads the row's field; else `false` |
@@ -580,12 +579,12 @@ schema models and the mapping stay private.
 
 1. **Converter ownership.** Does EEE move its converter into Inspect and
    deprecate its copy, or keep it for logs from older Inspect versions?
-   *Decided pending Eric's OK:* the collection directory is the task name
+   *Decided:* the collection directory is the task name
    (see [Layout](#layout)), not the HuggingFace dataset name.
 2. **0.4.0.** Whether #374 lands as proposed, whether Inspect then writes
    0.4.0, 0.3.0 or both, and whether the datastore still accepts 0.3.0
    records after it moves to 0.4.0.
-3. **Metric direction.** *Decided pending Eric's OK:* the first option
+3. **Metric direction.** *Decided:* the first option
    below, without the `EEEOptions.lower_is_better` list. Every metric is
    higher-is-better except `perplexity_per_token` and `perplexity_per_seq`
    (see [Field mapping](#field-mapping)). The options as considered: EEE requires `metric_config.lower_is_better` for
@@ -613,7 +612,7 @@ schema models and the mapping stay private.
      on an EEE schema change.
 4. **`is_correct`.** Whether EEE settles its interim `is_correct` rule (0.4.0,
    as proposed, drops the field).
-5. **EEE file uuid.** *Decided pending Eric's OK:* the first option below,
+5. **EEE file uuid.** *Decided:* the first option below,
    derived from `eval_id` (see [Layout](#layout)). The aggregate and samples
    files are named by a UUID4-shaped `<uuid>`. Options:
    - Derive it from the log's `eval_id`. Converting the same log again
