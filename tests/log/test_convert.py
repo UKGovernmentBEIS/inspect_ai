@@ -2,7 +2,6 @@ import json
 import pathlib
 import re
 import shutil
-import sys
 import zipfile
 from typing import Any, Callable, Literal, NamedTuple
 
@@ -183,7 +182,6 @@ def test_convert_file_refuses_a_link_at_the_output(
     assert not list(output_dir.glob(".inspect_tmp_*"))
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX inode and mode")
 def test_chunked_convert_in_place_keeps_the_file(tmp_path: pathlib.Path):
     source = (
         _TESTS_DIR

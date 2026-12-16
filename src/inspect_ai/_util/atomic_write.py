@@ -117,9 +117,9 @@ def write_in_place(path: str, *, make_parents: bool = True) -> Iterator[BinaryIO
     A symbolic link at ``path`` is refused by the open itself
     (``O_NOFOLLOW``), so no link made before the open is written through.
 
-    Windows has no such open, and a check before a plain open would not stop
-    a link made after the check. There the file is opened with a plain open,
-    which follows a link at ``path``.
+    Python has no such open on Windows, and a check before a plain open
+    would not stop a link made after the check. There the file is opened
+    with a plain open, which follows a link at ``path``.
 
     Args:
         path: Absolute local path of the file.

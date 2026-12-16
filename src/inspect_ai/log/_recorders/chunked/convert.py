@@ -20,7 +20,7 @@ from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.atomic_write import write_in_place
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.file import exists, file, filesystem, local_path
+from inspect_ai._util.file import exists, file, filesystem
 from inspect_ai._util.json import to_json_safe
 from inspect_ai._util.zipfile import zipfile_compress_kwargs
 from inspect_ai.event._event import Event
@@ -201,9 +201,11 @@ async def _convert_log_file(
                     )
 
             temp.seek(0)
-            if filesystem(output_file).is_local():
-                # not `file()`, which follows a link at the name
-                with write_in_place(local_path(output_file)) as output:
+            output_fs = filesystem(output_file)
+            if output_fs.is_local():
+                # the path `file()` opens
+                local = str(output_fs.fs._strip_protocol(output_file))
+                with write_in_place(local) as output:
                     shutil.copyfileobj(temp, output)
             else:
                 with file(output_file, "wb") as output:

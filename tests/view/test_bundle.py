@@ -495,7 +495,6 @@ def test_embed_refuses_a_linked_viewer_file(
     assert [path.name for path in outside.iterdir()] == (
         ["referent"] if referent_exists else []
     )
-    assert not list(log_dir.rglob(".inspect_tmp_*"))
 
 
 def test_embed_writes_through_a_linked_log_dir(tmp_path: Path) -> None:

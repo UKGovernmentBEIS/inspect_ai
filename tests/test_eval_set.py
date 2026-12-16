@@ -988,10 +988,17 @@ def test_log_dir_file_write_without_a_no_follow_open(
         )
     assert not (tmp_path / "missing").exists()
 
-    # a link at the name is followed
+
+def test_log_dir_file_write_without_a_no_follow_open_follows_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if hasattr(os, "O_NOFOLLOW"):
+        monkeypatch.delattr(os, "O_NOFOLLOW")
     log_dir = tmp_path / "logs"
     referent = _link_metadata_file(log_dir, "logs.json", referent_exists=True)
+
     write_log_dir_file(str(log_dir / "logs.json"), b"{}")
+
     assert (log_dir / "logs.json").is_symlink()
     assert referent.read_bytes() == b"{}"
 
