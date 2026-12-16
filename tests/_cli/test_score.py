@@ -3,6 +3,7 @@ import pathlib
 import pytest
 import rich
 from rich.prompt import Prompt
+from rich.text import Text
 from test_helpers.utils import skip_if_no_openai, symlink_or_skip
 
 from inspect_ai._cli import score as score_cli
@@ -366,7 +367,8 @@ async def test_score_refuses_a_linked_output_before_scoring(
     real = tmp_path / "real.eval"
     await write_eval_log_async(log, str(real))
     original = real.read_bytes()
-    link = tmp_path / "latest.eval"
+    # square brackets in the name must survive the message's Rich markup
+    link = tmp_path / "latest[draft].eval"
     symlink_or_skip(link, real)
 
     async def score_async_not_reached(**kwargs: object) -> None:
@@ -387,10 +389,11 @@ async def test_score_refuses_a_linked_output_before_scoring(
             stream=stream,
         )
 
-    assert "symbolic link" in str(refused.value.message)
+    shown = Text.from_markup(str(refused.value.message)).plain
+    assert "symbolic link" in shown and link.name in shown
     assert link.is_symlink() and real.read_bytes() == original
     assert sorted(path.name for path in tmp_path.iterdir()) == [
-        "latest.eval",
+        "latest[draft].eval",
         "real.eval",
     ]
 

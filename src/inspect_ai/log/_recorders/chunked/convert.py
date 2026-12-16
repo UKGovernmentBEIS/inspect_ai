@@ -49,6 +49,7 @@ from ..._condense import (
 from ..._file import (
     contained_log_destination,
     log_files_from_ls,
+    plain_local_path,
     resolve_local_path,
     without_excluded_dirs,
 )
@@ -201,14 +202,12 @@ async def _convert_log_file(
                     )
 
             temp.seek(0)
-            output_fs = filesystem(output_file)
-            if output_fs.is_local():
-                # the path `file()` opens
-                local = str(output_fs.fs._strip_protocol(output_file))
-                with write_in_place(local) as output:
+            local = plain_local_path(output_file)
+            if local is None:
+                with file(output_file, "wb") as output:
                     shutil.copyfileobj(temp, output)
             else:
-                with file(output_file, "wb") as output:
+                with write_in_place(local) as output:
                     shutil.copyfileobj(temp, output)
 
 

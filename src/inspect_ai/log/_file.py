@@ -566,22 +566,45 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
     A local file is written in place (`write_in_place`), so an existing file
     keeps its owner, group, mode and ACL. On Linux and macOS a symbolic link
     at `path` is refused and never written through; on Windows it is
-    followed. Other filesystems, and `fs_options` that compress the file or
-    expand its name, write as `file()` does.
+    followed. Where `plain_local_path` gives no path, the file is written as
+    `file()` writes it.
     """
-    fs = filesystem(path, fs_options)
-    if (
-        not fs.is_local()
-        or fs_options.get("compression") is not None
-        or fs_options.get("expand")
-    ):
+    local = plain_local_path(path, fs_options)
+    if local is None:
         with file(path, "wb", fs_options=fs_options) as f:
             f.write(data)
-        return
+    else:
+        make_parents = fs_options.get("auto_mkdir", True)
+        with write_in_place(local, make_parents=make_parents) as f:
+            f.write(data)
 
-    local = str(fs.fs._strip_protocol(path))
-    with write_in_place(local, make_parents=fs_options.get("auto_mkdir", True)) as f:
-        f.write(data)
+
+def plain_local_path(path: str, fs_options: dict[str, Any] = {}) -> str | None:
+    """The local path that `file()` opens for writing as a plain open does.
+
+    None where `file()` does something else with `path`, so that a writer
+    can leave those cases to it:
+
+    - `path` is on another filesystem.
+    - `fs_options` compress the file, or expand a `*` in its name.
+    - `path` has a `::`, which fsspec reads as a chain of filesystems.
+    - `fs_options` set an argument that `file()` passes itself, which it
+      rejects.
+    """
+    fs = filesystem(path, fs_options)
+    expand = fs_options.get("expand")
+    if expand is None:
+        # fsspec's own default, which older versions do not have
+        expand = getattr(fsspec.core, "DEFAULT_EXPAND", False) and "*" in path
+    if (
+        not fs.is_local()
+        or expand
+        or "::" in path
+        or fs_options.get("compression") is not None
+        or {"mode", "encoding", "urlpath"} & fs_options.keys()
+    ):
+        return None
+    return str(fs.fs._strip_protocol(path))
 
 
 def write_log_dir_manifest(

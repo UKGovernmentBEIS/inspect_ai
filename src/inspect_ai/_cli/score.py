@@ -7,6 +7,7 @@ from typing import AsyncGenerator
 import anyio
 import click
 import rich
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
@@ -238,11 +239,11 @@ async def score(
         log_file, output_file=output_file, overwrite=overwrite
     )
     # The write refuses a symbolic link at the output file. This earlier check
-    # only saves running the scoring first: a link made after it is still
-    # refused by the write.
+    # only saves running the scoring first: the write does not go through a
+    # link made after it.
     if filesystem(output_file).is_local() and os.path.islink(local_path(output_file)):
         raise PrerequisiteError(
-            f"{output_file} is a symbolic link, which Inspect does not write "
+            f"{escape(output_file)} is a symbolic link, which Inspect does not write "
             "through. Score the log at the path it points to, or use "
             "--output-file to write the scored log to another file."
         )

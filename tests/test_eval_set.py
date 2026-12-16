@@ -942,13 +942,14 @@ def test_log_dir_file_write_at_a_name_that_is_not_a_file(tmp_path: Path) -> None
     write_log_dir_file(str(tmp_path / "logs.json"), b"{}")
     assert (tmp_path / "outside").read_bytes() == b"{}"
 
-    # a file URL is the local path
-    write_log_dir_file((tmp_path / "url.json").as_uri(), b"{}")
+    # a file URL, in the form Inspect gives a local path, is that path
+    url = filesystem(str(tmp_path)).path_as_uri(str(tmp_path / "url.json"))
+    write_log_dir_file(url, b"{}")
     assert (tmp_path / "url.json").read_bytes() == b"{}"
 
 
 def test_log_dir_file_write_honours_fs_options_that_change_the_open(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     write_log_dir_file(str(tmp_path / "packed"), b"{}", {"compression": "gzip"})
     assert gzip.decompress((tmp_path / "packed").read_bytes()) == b"{}"
@@ -956,6 +957,12 @@ def test_log_dir_file_write_honours_fs_options_that_change_the_open(
     write_log_dir_file(str(tmp_path / "part-*.json"), b"{}", {"expand": True})
     assert (tmp_path / "part-0.json").read_bytes() == b"{}"
     assert not (tmp_path / "part-*.json").exists()
+
+    # fsspec's own default for `expand` applies when the option is not given
+    monkeypatch.setattr("fsspec.core.DEFAULT_EXPAND", True, raising=False)
+    write_log_dir_file(str(tmp_path / "default-*.json"), b"{}")
+    assert (tmp_path / "default-0.json").read_bytes() == b"{}"
+    monkeypatch.undo()
 
     path = str(tmp_path / "name")
     options = {"protocol": "memory"}
@@ -1001,6 +1008,31 @@ def test_log_dir_file_write_without_a_no_follow_open_follows_a_link(
 
     assert (log_dir / "logs.json").is_symlink()
     assert referent.read_bytes() == b"{}"
+
+
+@pytest.mark.parametrize("option", ["mode", "encoding", "urlpath"])
+def test_log_dir_file_write_rejects_fs_options_that_file_sets(
+    tmp_path: Path, option: str
+) -> None:
+    target = tmp_path / "logs.json"
+    target.write_bytes(b"previous")
+
+    with pytest.raises(TypeError):
+        write_log_dir_file(str(target), b"{}", {option: "xb"})
+
+    assert target.read_bytes() == b"previous"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no `:` in a Windows file name")
+def test_eval_set_id_in_a_log_dir_that_fsspec_reads_as_a_chain(tmp_path: Path) -> None:
+    # fsspec reads `::` as a chain of filesystems, so `file()` writes and reads
+    # the path before it; the write is left to `file()` so the two still agree
+    log_dir = str(tmp_path / "a::b")
+
+    eval_set_id_for_log_dir(log_dir)
+    eval_set_id_for_log_dir(log_dir)
+
+    assert not (tmp_path / "a::b" / ".eval-set-id").exists()
 
 
 def test_log_dir_file_write_on_a_filesystem_that_is_not_local() -> None:
