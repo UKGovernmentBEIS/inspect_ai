@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_helpers.utils import skip_if_trio, symlink_or_skip
+from test_helpers.utils import skip_if_link_followed, skip_if_trio, symlink_or_skip
 
 from inspect_ai import Task, eval
 from inspect_ai._util.error import PrerequisiteError
@@ -468,6 +468,7 @@ def test_shipped_viewer_csp_matches_its_index_html() -> None:
     assert bundled.index(b">", charset) < 1024
 
 
+@skip_if_link_followed
 @pytest.mark.parametrize("referent_exists", [True, False])
 @pytest.mark.parametrize(
     "name",

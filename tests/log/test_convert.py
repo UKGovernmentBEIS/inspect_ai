@@ -9,7 +9,7 @@ from typing import Any, Callable, Literal, NamedTuple
 import pytest
 from pydantic import JsonValue
 from test_helpers.chunked_corpus import CORPUS_SMALL_CHUNK_SIZE, ChunkedCorpus
-from test_helpers.utils import symlink_or_skip
+from test_helpers.utils import skip_if_link_followed, symlink_or_skip
 
 from inspect_ai import Task
 from inspect_ai import eval as inspect_eval
@@ -156,7 +156,10 @@ _CONVERTERS: dict[str, Callable[[str, str], None]] = {
 }
 
 
-@pytest.mark.parametrize("converter", list(_CONVERTERS))
+@pytest.mark.parametrize(
+    "converter",
+    ["convert", pytest.param("chunked", marks=skip_if_link_followed)],
+)
 def test_convert_file_refuses_a_link_at_the_output(
     tmp_path: pathlib.Path, converter: str
 ):

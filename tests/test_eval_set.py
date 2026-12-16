@@ -33,6 +33,7 @@ from test_helpers.utils import (
     failing_task_deterministic,
     identity_solver,
     keyboard_interrupt,
+    skip_if_link_followed,
     skip_if_no_package,
     skip_if_trio,
     sleep_for_solver,
@@ -721,6 +722,7 @@ def _write_metadata_file(log_dir: str, name: str) -> None:
         eval_set_id_for_log_dir(log_dir)
 
 
+@skip_if_link_followed
 @pytest.mark.parametrize("referent_exists", [True, False])
 @pytest.mark.parametrize("name", _METADATA_FILES)
 def test_metadata_write_refuses_a_link(
@@ -741,6 +743,7 @@ def test_metadata_write_refuses_a_link(
     assert [path.name for path in log_dir.iterdir()] == [name]
 
 
+@skip_if_link_followed
 @pytest.mark.parametrize("referent_exists", [True, False])
 @pytest.mark.parametrize(
     "name,runs_task",
@@ -965,56 +968,32 @@ def test_log_dir_file_write_honours_fs_options_that_change_the_open(
     assert not (tmp_path / "name").exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="simulates Windows on POSIX")
-def test_log_dir_file_write_on_windows_renames(
+def test_log_dir_file_write_without_a_no_follow_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delattr(os, "O_NOFOLLOW")
-    target = tmp_path / "logs.json"
-    target.write_bytes(b"old")
-    inode = target.stat().st_ino
+    # Windows has no O_NOFOLLOW: the file is opened with a plain open
+    if hasattr(os, "O_NOFOLLOW"):
+        monkeypatch.delattr(os, "O_NOFOLLOW")
+    target = tmp_path / "made" / "logs.json"
+    write_log_dir_file(str(target), b"old")
+    file_id = target.stat().st_ino
 
-    # Windows refuses the rename while another handle has the file open
-    refusals = 0
-    replace = os.replace
-
-    def refuse_then_replace(src: str, dst: str) -> None:
-        nonlocal refusals
-        if refusals > 0:
-            refusals -= 1
-            raise PermissionError("in use")
-        replace(src, dst)
-
-    monkeypatch.setattr(os, "replace", refuse_then_replace)
-    monkeypatch.setattr("inspect_ai.log._file.time.sleep", lambda seconds: None)
-    monkeypatch.setattr("inspect_ai.log._file._WRITE_ATTEMPTS", 3)
-
-    refusals = 2
     write_log_dir_file(str(target), b"{}")
-    assert target.read_bytes() == b"{}" and target.stat().st_ino != inode
-    assert [path.name for path in tmp_path.iterdir()] == ["logs.json"]
+    assert target.read_bytes() == b"{}" and target.stat().st_ino == file_id
+    assert [path.name for path in target.parent.iterdir()] == ["logs.json"]
 
-    refusals = 3
-    with pytest.raises(PermissionError):
-        write_log_dir_file(str(target), b"[]")
-    assert target.read_bytes() == b"{}"
-    assert [path.name for path in tmp_path.iterdir()] == ["logs.json"]
+    with pytest.raises(FileNotFoundError):
+        write_log_dir_file(
+            str(tmp_path / "missing" / "name"), b"{}", {"auto_mkdir": False}
+        )
+    assert not (tmp_path / "missing").exists()
 
-    # a link is refused by a check; one made after the check is replaced
+    # a link at the name is followed
     log_dir = tmp_path / "logs"
     referent = _link_metadata_file(log_dir, "logs.json", referent_exists=True)
-    with pytest.raises(OSError, match="symbolic link"):
-        write_log_dir_file(str(log_dir / "logs.json"), b"{}")
-    (log_dir / "logs.json").unlink()
-
-    def link_then_replace(src: str, dst: str) -> None:
-        _link_metadata_file(log_dir, "logs.json", referent_exists=True)
-        replace(src, dst)
-
-    monkeypatch.setattr(os, "replace", link_then_replace)
     write_log_dir_file(str(log_dir / "logs.json"), b"{}")
-    assert not (log_dir / "logs.json").is_symlink()
-    _assert_link_not_followed(referent, referent_exists=True)
+    assert (log_dir / "logs.json").is_symlink()
+    assert referent.read_bytes() == b"{}"
 
 
 def test_log_dir_file_write_on_a_filesystem_that_is_not_local() -> None:

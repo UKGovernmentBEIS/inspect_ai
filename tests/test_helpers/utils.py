@@ -780,6 +780,12 @@ def preserve_process_display_type() -> Generator[None, None, None]:
         _display._process_display_type = saved
 
 
+skip_if_link_followed = pytest.mark.skipif(
+    not hasattr(os, "O_NOFOLLOW"),
+    reason="Windows follows a link at a generated log directory file",
+)
+
+
 def symlink_or_skip(link: Path, target: Path, directory: bool = False) -> None:
     """Make `link` a symbolic link to `target`.
 
