@@ -31,10 +31,9 @@ from inspect_ai.util._sandbox.docker.compose import (
     compose_up,
 )
 from inspect_ai.util._sandbox.docker.config import (
-    COMPOSE_DOCKERFILE_YAML,
-    COMPOSE_GENERIC_YAML,
     auto_compose_dir,
     is_auto_compose_file,
+    resolve_compose_file,
 )
 from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
 from inspect_ai.util._sandbox.docker.mounts import validate_compose_mounts
@@ -997,14 +996,21 @@ async def test_docker_sandbox_with_compose_config(request) -> None:
         )
 
 
-@pytest.mark.parametrize(
-    "generated",
-    [COMPOSE_GENERIC_YAML, COMPOSE_DOCKERFILE_YAML.format(dockerfile="Dockerfile")],
-    ids=["generic", "dockerfile"],
-)
-def test_generated_compose_sets_resource_limits(generated: str) -> None:
-    service = yaml.safe_load(generated)["services"]["default"]
-    assert service["cpus"] == 1.0
+@pytest.mark.parametrize("dockerfile", [False, True], ids=["generic", "dockerfile"])
+def test_generated_compose_sets_resource_limits(
+    dockerfile: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(config_module, "inspect_data_dir", lambda _: tmp_path)
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    if dockerfile:
+        (task_dir / "Dockerfile").write_text("FROM python:3.12-bookworm\n")
+
+    compose_file = resolve_compose_file(task_dir.as_posix(), project_name="limits")
+
+    service = yaml.safe_load(Path(compose_file).read_text())["services"]["default"]
+    assert ("build" in service) == dockerfile
+    assert service["cpu_period"] == service["cpu_quota"] == 100000
     assert service["mem_limit"] == "2g"
 
 
@@ -1026,7 +1032,7 @@ async def test_docker_default_sandbox_resource_limits(request) -> None:
             ["docker", "inspect", "--format", "{{json .HostConfig}}", container]
         )
         host_config = json.loads(result.stdout)
-        assert host_config["NanoCpus"] == 1_000_000_000
+        assert host_config["CpuPeriod"] == host_config["CpuQuota"] == 100000
         assert host_config["Memory"] == 2 * 1024**3
     finally:
         await DockerSandboxEnvironment.sample_cleanup(
