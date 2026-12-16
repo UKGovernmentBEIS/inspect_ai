@@ -37,7 +37,6 @@ jobs:
           versions: locked
           python-version: "3.11"
           script: src/inspect_ai/model/_model_data/sync_models.py
-          project-uv-settings: ignore
           actions-cache: none
 
       # The script's dependencies come from its committed lockfile (--locked
