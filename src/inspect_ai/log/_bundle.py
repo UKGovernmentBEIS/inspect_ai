@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from inspect_ai._util.atomic_write import write_in_place
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
 from inspect_ai._util.file import absolute_file_path, filesystem
 from inspect_ai._view._csp import read_content_security_policy
@@ -18,7 +19,6 @@ from ._file import (
     log_files_from_ls,
     without_excluded_dirs,
     without_merged_shards,
-    write_log_dir_file,
     write_log_listing,
 )
 
@@ -424,7 +424,9 @@ def _copy_viewer_to_log_dir(from_dir: str, to_dir: str, output_fs: Any) -> None:
             target = os.path.join(relative_dir, file) if relative_dir != "." else file
             dest = os.path.join(to_dir, target)
             if output_fs.is_local():
-                write_log_dir_file(dest, Path(src).read_bytes())
+                # the path `put_file` copies to, which reads no `*` or `::` in it
+                with write_in_place(str(output_fs.fs._strip_protocol(dest))) as f:
+                    f.write(Path(src).read_bytes())
             else:
                 output_fs.put_file(src, dest)
 

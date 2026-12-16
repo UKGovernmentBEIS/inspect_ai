@@ -74,7 +74,7 @@ from inspect_ai._eval.task.resolved import ResolvedTask
 from inspect_ai._eval.task.task import task_with
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.file import basename, filesystem, local_path, size_in_mb
+from inspect_ai._util.file import basename, file, filesystem, local_path, size_in_mb
 from inspect_ai._util.json import to_json_str_safe
 from inspect_ai._view.common import read_eval_set_info_async
 from inspect_ai.dataset import (
@@ -958,10 +958,14 @@ def test_log_dir_file_write_honours_fs_options_that_change_the_open(
     assert (tmp_path / "part-0.json").read_bytes() == b"{}"
     assert not (tmp_path / "part-*.json").exists()
 
-    # fsspec's own default for `expand` applies when the option is not given
+    # a `*` in the name is left to `file()`, whatever this fsspec does with it
     monkeypatch.setattr("fsspec.core.DEFAULT_EXPAND", True, raising=False)
-    write_log_dir_file(str(tmp_path / "default-*.json"), b"{}")
-    assert (tmp_path / "default-0.json").read_bytes() == b"{}"
+    (tmp_path / "ours").mkdir()
+    (tmp_path / "theirs").mkdir()
+    write_log_dir_file(str(tmp_path / "ours" / "star-*.json"), b"{}")
+    with file(str(tmp_path / "theirs" / "star-*.json"), "wb") as f:
+        f.write(b"{}")
+    assert os.listdir(tmp_path / "ours") == os.listdir(tmp_path / "theirs")
     monkeypatch.undo()
 
     path = str(tmp_path / "name")
@@ -1025,8 +1029,8 @@ def test_log_dir_file_write_rejects_fs_options_that_file_sets(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="no `:` in a Windows file name")
 def test_eval_set_id_in_a_log_dir_that_fsspec_reads_as_a_chain(tmp_path: Path) -> None:
-    # fsspec reads `::` as a chain of filesystems, so `file()` writes and reads
-    # the path before it; the write is left to `file()` so the two still agree
+    # fsspec reads `::` as a chain of filesystems, so `file()` does not write
+    # inside this directory; a write there would be read back from elsewhere
     log_dir = str(tmp_path / "a::b")
 
     eval_set_id_for_log_dir(log_dir)

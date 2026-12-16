@@ -582,29 +582,18 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
 def plain_local_path(path: str, fs_options: dict[str, Any] = {}) -> str | None:
     """The local path that `file()` opens for writing as a plain open does.
 
-    None where `file()` does something else with `path`, so that a writer
+    None where `file()` may do something else with `path`, so that a writer
     can leave those cases to it:
 
     - `path` is on another filesystem.
-    - `fs_options` compress the file, or expand a `*` in its name.
-    - `path` has a `::`, which fsspec reads as a chain of filesystems.
-    - `fs_options` set an argument that `file()` passes itself, which it
-      rejects.
+    - `path` has a `*` or a `::`, which fsspec can read as a pattern and as a
+      chain of filesystems.
+    - `fs_options` set anything other than `auto_mkdir`.
     """
-    fs = filesystem(path, fs_options)
-    expand = fs_options.get("expand")
-    if expand is None:
-        # fsspec's own default, which older versions do not have
-        expand = getattr(fsspec.core, "DEFAULT_EXPAND", False) and "*" in path
-    if (
-        not fs.is_local()
-        or expand
-        or "::" in path
-        or fs_options.get("compression") is not None
-        or {"mode", "encoding", "urlpath"} & fs_options.keys()
-    ):
+    if fs_options.keys() - {"auto_mkdir"} or "*" in path or "::" in path:
         return None
-    return str(fs.fs._strip_protocol(path))
+    fs = filesystem(path, fs_options)
+    return str(fs.fs._strip_protocol(path)) if fs.is_local() else None
 
 
 def write_log_dir_manifest(

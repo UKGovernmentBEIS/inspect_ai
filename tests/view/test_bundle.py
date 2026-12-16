@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import os
+import sys
 import tempfile
 from html.parser import HTMLParser
 from pathlib import Path
@@ -495,6 +496,19 @@ def test_embed_refuses_a_linked_viewer_file(
     assert [path.name for path in outside.iterdir()] == (
         ["referent"] if referent_exists else []
     )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no `:` in a Windows file name")
+def test_embed_in_a_log_dir_that_fsspec_reads_as_a_chain(tmp_path: Path) -> None:
+    # `file()` reads `::` as a chain of filesystems; the viewer copy does not
+    log_dir = tmp_path / "a::b"
+    log_dir.mkdir()
+
+    embed_log_dir(str(log_dir))
+
+    assert (log_dir / "index.html").is_file()
+    assert (log_dir / "assets" / "index.js").is_file()
+    assert not (tmp_path / "a").exists()
 
 
 def test_embed_writes_through_a_linked_log_dir(tmp_path: Path) -> None:
