@@ -3880,13 +3880,16 @@ async def test_hydrate_sandbox_keeps_recorded_ownership_for_configured_paths() -
     assert strategy.commands_before_setup == env.commands
 
 
+@pytest.mark.parametrize("new_event", ["event", "evicted_call"])
 @pytest.mark.parametrize("conflict", [True, False])
 async def test_resume_refuses_restored_key_with_other_content(
-    tmp_path: Path, conflict: bool
+    tmp_path: Path, conflict: bool, new_event: str
 ) -> None:
     """A new event whose attachment key a restored attachment holds with other content fails the next checkpoint.
 
-    The same content under the same key is accepted.
+    With "evicted_call", the restored event and its attachment have left a
+    bounded transcript before a model call uses the key. The same content
+    under the same key is accepted.
     """
     from inspect_ai._util.hash import content_key
     from inspect_ai.log._condense import AttachmentKeyConflictError
@@ -3896,7 +3899,9 @@ async def test_resume_refuses_restored_key_with_other_content(
     new_text = "new tool output " * 20
     key = content_key(new_text)
     restored_body = "restored body " * 20 if conflict else new_text
-    live = Transcript(log_model_api=True)
+    live = Transcript(
+        log_model_api=True, bounded=new_event == "evicted_call", resident_tail=1
+    )
     token = _transcript.set(None)
     try:
         init_transcript(live)
@@ -3906,7 +3911,21 @@ async def test_resume_refuses_restored_key_with_other_content(
         )
         cp = _make_cp()
         try:
-            live._event(InfoEvent(data=new_text))
+            if new_event == "evicted_call":
+                live._event(InfoEvent(data="later"))
+                live._event(InfoEvent(data="later again"))
+                assert key not in live.attachments
+                live._event(
+                    make_model_event(
+                        [ChatMessageUser(content="hello")],
+                        call=ModelCall.create(
+                            {"messages": [{"role": "user", "content": new_text}]},
+                            None,
+                        ),
+                    )
+                )
+            else:
+                live._event(InfoEvent(data=new_text))
             snapshot = tmp_path / "snapshot"
             snapshot.mkdir()
             if conflict:

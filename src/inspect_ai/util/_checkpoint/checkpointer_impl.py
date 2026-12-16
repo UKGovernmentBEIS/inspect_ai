@@ -731,9 +731,23 @@ class _EnteredCheckpointer:
     def _attachment_lookup(
         self, attachments: Mapping[str, str]
     ) -> Callable[[str], str | None]:
-        return lambda ref: (
-            self._transcript_store.attachment(ref) or attachments.get(ref)
-        )
+        """Content of an attachment, from the transcript store or `attachments`.
+
+        Raises:
+            AttachmentKeyConflictError: The two hold the key with different
+                content.
+        """
+
+        def lookup(ref: str) -> str | None:
+            stored = self._transcript_store.attachment(ref)
+            incoming = attachments.get(ref)
+            if stored is not None and incoming is not None and stored != incoming:
+                raise AttachmentKeyConflictError(
+                    f"Attachment key {ref} is already stored with different content."
+                )
+            return stored if stored is not None else incoming
+
+        return lookup
 
     async def _backup_host(self, checkpoint_id: int) -> SnapshotDetails:
         summary = await run_backup(

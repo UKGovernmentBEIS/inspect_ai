@@ -2678,3 +2678,30 @@ def test_rewrite_keeps_attachment_of_legacy_content_reference() -> None:
             assert event.input[0].text == text
             assert event.call is not None
             assert event.call.request["messages"] == [{"role": "user", "content": text}]
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_rescoring_refuses_key_stored_with_other_content(
+    tmp_path: str, conflict: bool
+) -> None:
+    """Rescoring does not replace a sample attachment whose key a new model call uses.
+
+    The same content under the same key is accepted.
+    """
+    log_file = _run_literal_eval(str(tmp_path), "eval", "reply")
+    log = read_eval_log(log_file)
+    assert log.samples
+    key = content_key(_GRADER_PROMPT)
+    stored = "other body " * 20 if conflict else _GRADER_PROMPT
+    log.samples[0].attachments[key] = stored
+
+    def rescore() -> EvalLog:
+        return score(log, _literal_grader("graded"), action="append", display="none")
+
+    if conflict:
+        with pytest.raises(AttachmentKeyConflictError):
+            rescore()
+    else:
+        scored = rescore()
+        assert scored.samples
+        assert scored.samples[0].attachments[key] == _GRADER_PROMPT
