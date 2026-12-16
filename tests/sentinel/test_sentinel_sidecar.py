@@ -7800,11 +7800,19 @@ def test_an_answer_given_after_its_question_was_checked_is_checked(
     assert caplog.text.count("wasn't used") == 1
 
 
-@pytest.mark.parametrize("cause", ["ended_by_sentinel", "run_ended"])
-def test_an_answer_unused_as_a_sentinel_ended_the_sample_says_so(
-    cause: str, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    "cause,why",
+    [
+        ("terminated", "a sentinel had ended the sample at another call"),
+        ("completed", "the sample had ended"),
+        # the names an earlier sidecar sends them under
+        ("run_ended", "a sentinel had ended the sample at another call"),
+        ("sample_ended", "the sample had ended"),
+    ],
+)
+def test_an_answer_unused_as_its_sample_ended_says_who_ended_it(
+    cause: str, why: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # `run_ended` is the name an earlier sidecar sends the cause under
     init_transcript(Transcript())
     received = ReceivedCall()
     received.decisions["q1"] = ("approve", None)
@@ -7814,7 +7822,7 @@ def test_an_answer_unused_as_a_sentinel_ended_the_sample_says_so(
 
     log_reviews(received)
 
-    assert "as a sentinel had ended the sample at another call" in caplog.text
+    assert f"as {why}" in caplog.text
 
 
 @pytest.mark.parametrize(

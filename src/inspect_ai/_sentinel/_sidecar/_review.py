@@ -513,9 +513,10 @@ _REVIEW_FIELDS = (
 
 _CAUSES = {
     "replaced_attempt": "a later attempt at the sample had begun",
+    "completed": "the sample had ended",
+    "terminated": "a sentinel had ended the sample at another call",
+    # the names an earlier sidecar sends them under
     "sample_ended": "the sample had ended",
-    "ended_by_sentinel": "a sentinel had ended the sample at another call",
-    # the name an earlier sidecar sends it under
     "run_ended": "a sentinel had ended the sample at another call",
     "cancelled": "the call had been cancelled",
     "stopped": "the sidecar had stopped it",
