@@ -537,12 +537,19 @@ class HuggingFaceAPI(ModelAPI):
         # (e.g. `message.get('reasoning')`) render correctly
         messages = [message.model_dump(exclude_none=True) for message in hf_messages]
 
+        # A trailing assistant message is a prefill: continue it instead of
+        # closing it and starting a new assistant turn (mirrors the vLLM
+        # provider). `continue_final_message` also strips the end-of-turn
+        # tokens the template would otherwise append after the prefill.
+        prefill = bool(hf_messages) and hf_messages[-1].role == "assistant"
         template_args: dict[str, Any] = dict(
-            add_generation_prompt=True,
+            add_generation_prompt=not prefill,
             tokenize=False,
             tools=tools_list if len(tools_list) > 0 else None,
             enable_thinking=self.enable_thinking,
         )
+        if prefill:
+            template_args["continue_final_message"] = True
 
         if chat_template is not None:
             try:
