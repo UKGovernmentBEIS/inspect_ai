@@ -20,6 +20,7 @@ from openai.types.chat import (
     ChatCompletionMessageParam,
     ChatCompletionToolParam,
 )
+from pydantic import JsonValue
 from typing_extensions import override
 
 from inspect_ai._util.error import PrerequisiteError
@@ -51,6 +52,7 @@ from .._model_output import (
     usage_input_tokens,
 )
 from .._openai import (
+    CONTEXT_LENGTH_EXCEEDED_MESSAGE,
     OpenAIResponseError,
     chat_choices_from_openai,
     openai_chat_completion_stream_final,
@@ -88,6 +90,8 @@ from ._litellm_proxy_caching import (
 )
 from ._litellm_proxy_errors import (
     litellm_error_model_output,
+    sanitize_litellm_error_response,
+    sanitize_litellm_model_output,
     upstream_message,
     with_upstream_refusals,
 )
@@ -1270,9 +1274,32 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                 ex.code,
                 ex.type,
                 message,
-                upstream_message(message),
+                upstream_message(
+                    message,
+                    fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE
+                    if ex.code == "context_length_exceeded"
+                    else None,
+                ),
             )
-        return output if output is not None else super().handle_bad_request(ex)
+        if output is None:
+            handled = super().handle_bad_request(ex)
+            if isinstance(handled, ModelOutput):
+                return sanitize_litellm_model_output(handled, message)
+            return handled
+        return output
+
+    @override
+    def sanitize_error_response(
+        self, response: dict[str, JsonValue], handled: ModelOutput | Exception
+    ) -> dict[str, JsonValue]:
+        if isinstance(handled, ModelOutput):
+            fallback = (
+                CONTEXT_LENGTH_EXCEEDED_MESSAGE
+                if handled.stop_reason == "model_length"
+                else None
+            )
+            return sanitize_litellm_error_response(response, fallback=fallback)
+        return response
 
     def _adaptive_thinking_error(self, message: str) -> PrerequisiteError:
         """The upstream Claude model rejected the extended thinking LiteLLM sent.
@@ -1302,23 +1329,24 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     def handle_stream_error(
         self, ex: APIError | OpenAIResponseError
     ) -> ModelOutput | None:
+        raw_message = (
+            ex.message if isinstance(ex, OpenAIResponseError) else _error_message(ex)
+        )
         # status, validation and connection errors keep their retry handling;
         # a 403 is never retried, and the Responses path sends it here rather
         # than to handle_bad_request (e.g. an xAI refusal)
         if isinstance(ex, PermissionDeniedError) or not isinstance(
             ex, APIStatusError | APIResponseValidationError | APIConnectionError
         ):
-            message = (
-                ex.message
-                if isinstance(ex, OpenAIResponseError)
-                else _error_message(ex)
-            )
             output = litellm_error_model_output(
-                self.service_model_name(), message, xai=self._vendor == "grok"
+                self.service_model_name(), raw_message, xai=self._vendor == "grok"
             )
             if output is not None:
                 return output
-        return super().handle_stream_error(ex)
+        output = super().handle_stream_error(ex)
+        if output is not None:
+            return sanitize_litellm_model_output(output, raw_message)
+        return None
 
 
 class PrefillNotSupportedError(RuntimeError):

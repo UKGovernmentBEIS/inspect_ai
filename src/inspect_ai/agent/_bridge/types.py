@@ -549,6 +549,15 @@ class AgentBridge:
     decide whether alternate choices must be dropped without an approval policy.
     """
 
+    forward_context_overflow: bool = False
+    """Whether this bridge forwards provider-rejected `model_length` outputs as 400 errors.
+
+    In-process bridges return SDK replies directly to callers without a proxy
+    error-forwarding layer, so they keep existing `ModelOutput` rendering.
+    `SandboxAgentBridge` overrides this to `True` so the sandbox model proxy
+    renders rejected oversized prompts in the client's native error dialect.
+    """
+
     def register_tool_execution_grants(
         self,
         calls: Sequence[ToolCall],

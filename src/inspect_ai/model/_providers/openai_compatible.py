@@ -19,6 +19,7 @@ from openai.types.chat import (
     ChatCompletionMessageParam,
     ChatCompletionToolParam,
 )
+from pydantic import JsonValue
 from typing_extensions import override
 
 from inspect_ai._util.logger import warn_once
@@ -59,6 +60,7 @@ from .._openai import (
     openai_chat_tool_choice,
     openai_chat_tools,
     openai_completion_params,
+    openai_error_body_message,
     openai_handle_bad_request,
     openai_handle_stream_error,
     openai_media_filter,
@@ -272,6 +274,7 @@ class OpenAICompatibleAPI(ModelAPI):
                 batcher=None,
                 handle_bad_request=self.handle_bad_request,
                 handle_stream_error=self.handle_stream_error,
+                sanitize_error_response=self.sanitize_error_response,
                 streaming=self.resolve_stream(config),
             )
 
@@ -363,11 +366,14 @@ class OpenAICompatibleAPI(ModelAPI):
                     UnprocessableEntityError,
                     PermissionDeniedError,
                 ) as ex:
-                    model_call.set_error(
-                        as_error_response(ex.body),
-                        self._http_hooks.end_request(request_id),
-                    )
+                    duration = self._http_hooks.end_request(request_id)
                     handled = self.handle_bad_request(ex)
+                    model_call.set_error(
+                        self.sanitize_error_response(
+                            as_error_response(ex.body), handled
+                        ),
+                        duration,
+                    )
                     receipt.settle(handled)
                     return handled, model_call
                 except APIStatusError as ex:
@@ -375,11 +381,14 @@ class OpenAICompatibleAPI(ModelAPI):
                     # is a bad-request-class error (e.g. CloudFlare signals context
                     # window overflow this way)
                     if ex.status_code == 413:
-                        model_call.set_error(
-                            as_error_response(ex.body),
-                            self._http_hooks.end_request(request_id),
-                        )
+                        duration = self._http_hooks.end_request(request_id)
                         handled = self.handle_bad_request(ex)
+                        model_call.set_error(
+                            self.sanitize_error_response(
+                                as_error_response(ex.body), handled
+                            ),
+                            duration,
+                        )
                         receipt.settle(handled)
                         return handled, model_call
                     raise
@@ -388,7 +397,9 @@ class OpenAICompatibleAPI(ModelAPI):
                     if output is None:
                         raise
                     model_call.set_error(
-                        as_error_response(ex.body),
+                        self.sanitize_error_response(
+                            as_error_response(ex.body), output
+                        ),
                         self._http_hooks.end_request(request_id),
                     )
                     receipt.settle(output)
@@ -588,17 +599,22 @@ class OpenAICompatibleAPI(ModelAPI):
     def handle_bad_request(self, ex: APIStatusError) -> ModelOutput | Exception:
         """Hook for subclasses to do bad request handling"""
         # Handle DeepInfra input length errors
-        if ex.status_code == 400:
-            content = str(ex)
-            if "input length" in content:
-                return ModelOutput.from_content(
-                    self.model_name,
-                    content=content,
-                    stop_reason="model_length",
-                    error=content,
-                )
+        if ex.status_code == 400 and "input length" in str(ex):
+            content = openai_error_body_message(ex)
+            return ModelOutput.from_content(
+                self.model_name,
+                content=content,
+                stop_reason="model_length",
+                error=content,
+            )
 
         return openai_handle_bad_request(self.service_model_name(), ex)
+
+    def sanitize_error_response(
+        self, response: dict[str, JsonValue], handled: ModelOutput | Exception
+    ) -> dict[str, JsonValue]:
+        """Hook for subclasses to sanitize error responses recorded on `ModelCall`."""
+        return response
 
     def handle_stream_error(
         self, ex: APIError | OpenAIResponseError

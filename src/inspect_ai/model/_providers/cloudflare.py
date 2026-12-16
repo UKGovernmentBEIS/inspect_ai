@@ -12,7 +12,7 @@ from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
 
 from ...model import ChatMessage, GenerateConfig
 from .._model import RetryDecision
-from .._openai import fill_empty_assistant_content
+from .._openai import fill_empty_assistant_content, openai_error_body_message
 from .util import environment_prerequisite_error, sample_cache_affinity_key
 
 # https://developers.cloudflare.com/workers-ai/models/#text-generation
@@ -76,15 +76,14 @@ class CloudFlareAPI(OpenAICompatibleAPI):
     @override
     def handle_bad_request(self, ex: APIStatusError) -> ModelOutput | Exception:
         # cloudflare signals context window overflow via 403 or 413
-        if ex.status_code in (403, 413):
-            content = str(ex)
-            if "context window limit" in content:
-                return ModelOutput.from_content(
-                    self.model_name,
-                    content=content,
-                    stop_reason="model_length",
-                    error=content,
-                )
+        if ex.status_code in (403, 413) and "context window limit" in str(ex):
+            content = openai_error_body_message(ex)
+            return ModelOutput.from_content(
+                self.model_name,
+                content=content,
+                stop_reason="model_length",
+                error=content,
+            )
         return ex
 
     # the service returns 503 when overloaded -- classify as a rate limit so
