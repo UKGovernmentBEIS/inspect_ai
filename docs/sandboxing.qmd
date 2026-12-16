@@ -260,7 +260,7 @@ The generated Compose configuration also limits each container to 1 CPU (`cpus: 
 
 - CPU use above the limit is throttled. The container still reports the host's CPU count.
 - On a host with swap, Docker also lets the container use up to 2 GB of swap. Beyond that, a process inside the container is killed (exit code 137) and the container keeps running.
-- With rootless Docker managed by systemd, a CPU limit needs the `cpu` cgroup controller to be delegated to your user. Where it is not, the sandbox fails to start with the Docker error `NanoCPUs can not be set`. Either [delegate the controller](https://docs.docker.com/engine/security/rootless/tips/) or provide your own Compose configuration without `cpus`.
+- Rootless Docker applies these limits only with cgroup v2 and the systemd cgroup driver. Otherwise it ignores them and the container runs without limits. With the systemd cgroup driver, a CPU limit also needs the `cpu` cgroup controller to be delegated to your user. Where it is not, each sample fails to start with the Docker error `NanoCPUs can not be set`. Either [delegate the controller](https://docs.docker.com/engine/security/rootless/tips/) or provide your own Compose configuration without `cpus`.
 
 Supplying a custom Compose configuration — whether a Compose file or `ComposeConfig` — *replaces* the generated configuration rather than extending it, including its `network_mode: none` and resource limits. Docker Compose's default is a project-scoped network with outbound Internet access, so include `network_mode: none` in your own configuration unless the evaluation requires networking.
 

@@ -33,7 +33,6 @@ from inspect_ai.util._sandbox.docker.compose import (
 from inspect_ai.util._sandbox.docker.config import (
     auto_compose_dir,
     is_auto_compose_file,
-    resolve_compose_file,
 )
 from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
 from inspect_ai.util._sandbox.docker.mounts import validate_compose_mounts
@@ -996,20 +995,27 @@ async def test_docker_sandbox_with_compose_config(request) -> None:
         )
 
 
-@pytest.mark.parametrize("dockerfile", [False, True], ids=["generic", "dockerfile"])
-def test_generated_compose_sets_resource_limits(
-    dockerfile: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("source", ["none", "dockerfile_in_cwd", "dockerfile_config"])
+async def test_generated_compose_sets_resource_limits(
+    source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(config_module, "inspect_data_dir", lambda _: tmp_path)
     task_dir = tmp_path / "task"
     task_dir.mkdir()
-    if dockerfile:
-        (task_dir / "Dockerfile").write_text("FROM python:3.12-bookworm\n")
+    # with no config, the Compose file is resolved from the working directory
+    monkeypatch.chdir(task_dir)
+    dockerfile = task_dir / "Dockerfile"
+    if source != "none":
+        dockerfile.write_text("FROM python:3.12-bookworm\n")
 
-    compose_file = resolve_compose_file(task_dir.as_posix(), project_name="limits")
+    project = await ComposeProject.create(
+        name="limits",
+        config=dockerfile.as_posix() if source == "dockerfile_config" else None,
+    )
 
-    service = yaml.safe_load(Path(compose_file).read_text())["services"]["default"]
-    assert ("build" in service) == dockerfile
+    assert project.config is not None
+    service = yaml.safe_load(Path(project.config).read_text())["services"]["default"]
+    assert ("build" in service) == (source != "none")
     assert service["cpus"] == 1.0
     assert service["mem_limit"] == "2g"
 
