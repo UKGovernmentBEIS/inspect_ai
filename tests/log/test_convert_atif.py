@@ -637,6 +637,26 @@ def test_atif_keeps_a_solver_s_own_turns_around_an_agent(
     assert agent_turns(trajectory) == ["draft", "critique", "revision"]
 
 
+def test_atif_drops_a_cache_warmup_around_an_agent(tmp_path: pathlib.Path) -> None:
+    @solver
+    def warm_then_critique() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await get_model().generate("Hi", config=GenerateConfig(max_tokens=1))
+            state = await generate(state)
+            critiqued = await run(critic(), state.messages)
+            state.messages = list(critiqued.messages)
+            return state
+
+        return solve
+
+    trajectory = run_trajectory(
+        tmp_path, warm_then_critique(), ["ok", "draft", "critique"]
+    )
+    assert trajectory is not None
+    assert agent_turns(trajectory) == ["draft", "critique"]
+    assert "Hi" not in [s["message"] for s in trajectory["steps"]]
+
+
 def test_atif_keeps_a_one_token_answer_but_not_a_cache_warmup(
     tmp_path: pathlib.Path,
 ) -> None:

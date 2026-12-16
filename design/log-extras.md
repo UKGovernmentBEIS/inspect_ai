@@ -313,11 +313,13 @@ The converter corrects the timeline in three ways:
 - When the solvers hold a single agent, the timeline makes that agent the
   root and leaves out the events of the solver spans around it, such as a
   solver's own model calls before and after `run()`. The converter adds them
-  back to the root.
-- The timeline takes a model call with `max_tokens=1` and a one-word prompt
-  for a cache warmup and marks it utility. The converter keeps such a call
-  when its answer is in the sample's messages, so a real one-token answer
-  survives and a warmup does not.
+  back to the root, except the calls the timeline would mark utility (by
+  their origin, or as a cache warmup), under the rule below.
+- The converter keeps a call the timeline marks utility when its answer is in
+  the sample's messages. The timeline takes a model call with `max_tokens=1`
+  and a one-word prompt for a cache warmup, so this keeps a real one-token
+  answer and still drops a warmup. It also keeps any other utility call whose
+  answer the conversation holds.
 
 | Inspect | ATIF |
 |---|---|
@@ -378,9 +380,12 @@ whether readable text is the full reasoning or a provider's summary
 
 ### Lost
 
-- Scorer calls, utility calls without tool calls (except a one-token answer
-  in the sample's messages) and replayed branches;
+- Scorer calls, utility calls without tool calls (except those whose answer
+  is in the sample's messages) and replayed branches;
   sandbox, state, store and info events.
+- The trajectory of an `as_tool()` agent that a solver's own model calls run,
+  when that solver also runs the single agent the timeline makes the root.
+  The tool call keeps its result.
 - Attempts before a sample's last error retry (`sample.error_retries`).
 - Cache-write tokens and reasoning tokens as separate counts; reasoning token
   budgets.

@@ -23,6 +23,9 @@ from inspect_ai.event._timeline import (
     TimelineEvent,
     TimelineSpan,
     _call_failed,
+    _Inputs,
+    _is_warmup_call,
+    _may_be_turn,
     timeline_build,
 )
 from inspect_ai.event._tool import ToolEvent
@@ -126,14 +129,15 @@ def sample_trajectory(
     version = header.eval.packages.get(PKG_NAME) or package_version(PKG_NAME)
     events = _without_scorer_steps(sample.events)
     root = timeline_build(events).root
-    root.content.extend(_unwrapped_events(events, root))
+    saved = {message.id for message in sample.messages if message.id}
+    root.content.extend(_unwrapped_events(events, root, saved))
     built = _SpanBuilder(
         root,
         _Context(
             version=version,
             images=images,
             positions={id(event): index for index, event in enumerate(events)},
-            saved={message.id for message in sample.messages if message.id},
+            saved=saved,
         ),
     )
     steps = built.steps()
@@ -166,15 +170,23 @@ def sample_trajectory(
     )
 
 
-def _unwrapped_events(events: list[Event], root: TimelineSpan) -> list[TimelineEvent]:
+def _unwrapped_events(
+    events: list[Event], root: TimelineSpan, saved: set[str]
+) -> list[TimelineEvent]:
     """The solver's own events that the timeline leaves out.
 
     When the solvers hold a single agent, the timeline makes that agent the
     root and leaves out the events of the solver spans around it, such as a
     solver's own model calls before and after it runs the agent. They belong
-    to the root. Agent and tool spans are not searched: the timeline keeps
-    their events.
+    to the root. A model call the timeline would take for a utility call (by
+    its origin, or as a cache warmup) is left out unless its answer is in the
+    conversation (`saved`), as in `_flatten()`.
+
+    Agent and tool spans are not searched. A tool span's events stay lost, so
+    an `as_tool()` agent that the solver's own calls run has no subagent
+    trajectory; its `ToolEvent`, which sits beside the span, keeps the result.
     """
+    inputs = _Inputs(events, None)
     solvers = next(
         (
             item
@@ -189,9 +201,22 @@ def _unwrapped_events(events: list[Event], root: TimelineSpan) -> list[TimelineE
     return [
         TimelineEvent(event=event)
         for event in _own_events(solvers.children)
-        if isinstance(event, ModelEvent | ToolEvent | CompactionEvent)
-        and id(event) not in kept
+        if id(event) not in kept
+        and (
+            isinstance(event, ToolEvent | CompactionEvent)
+            or (
+                isinstance(event, ModelEvent)
+                and (
+                    (_may_be_turn(event, inputs) and not _is_warmup_call(event, inputs))
+                    or _answer_saved(event, saved)
+                )
+            )
+        )
     ]
+
+
+def _answer_saved(event: ModelEvent, saved: set[str]) -> bool:
+    return bool(event.output.choices) and event.output.message.id in saved
 
 
 def _own_events(items: Sequence[EventTreeNode]) -> Iterator[Event]:
@@ -481,9 +506,7 @@ def _flatten(
             items.extend(
                 TimelineEvent(event=event)
                 for event in _timeline_events(item)
-                if isinstance(event, ModelEvent)
-                and event.output.choices
-                and event.output.message.id in saved
+                if isinstance(event, ModelEvent) and _answer_saved(event, saved)
             )
         elif item.span_type in ("init", "scorers", "branch"):
             continue
