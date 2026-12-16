@@ -1399,9 +1399,7 @@ def test_an_error_that_repeats_a_registration_never_reports_the_eval_token(
     assert "<redacted>" in log.error.message
     assert not any(token in record.getMessage() for record in caplog.records)
     assert not any(
-        token in str(record.exc_info[1])
-        for record in caplog.records
-        if record.exc_info is not None
+        token in str(record.exc_info[1]) for record in caplog.records if record.exc_info
     )
 
 
