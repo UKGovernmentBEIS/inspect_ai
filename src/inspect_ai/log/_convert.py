@@ -285,7 +285,7 @@ def _stream_convert_file_in_place(
         )
 
     # resolved the same way as in _is_same_log_file(); a symlink resolves to
-    # its referent, which is replaced rather than the link, as atomic_write does
+    # its referent, which is replaced rather than the link
     target = resolve_local_path(output_file)
     # a temporary directory keeps the log file name (and so its format) and
     # sits on the same filesystem as the target, so os.replace() is atomic
