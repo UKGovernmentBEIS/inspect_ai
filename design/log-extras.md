@@ -305,7 +305,7 @@ keeps a bridged call that its agent marked as utility (`ModelEvent.utility`)
 as an agent turn; the converter drops it too, unless it issued tool calls (as
 the viewer does). A utility call that neither detects becomes an agent step.
 
-The converter corrects the timeline in three ways:
+The converter corrects the timeline in four ways:
 
 - Steps follow the transcript. The timeline puts a solver's own events
   before the agents the solver chain runs, so with a critic agent between two
@@ -320,18 +320,22 @@ The converter corrects the timeline in three ways:
   and a one-word prompt for a cache warmup, so this keeps a real one-token
   answer and still drops a warmup. It also keeps any other utility call whose
   answer the conversation holds.
+- Events in a branch (`timeline_branch()`) outside any agent in it give no
+  steps. The timeline unrolls a branch inside a solver span into the agent,
+  so the converter reads the spans of the log. An agent inside a branch,
+  such as a forked deepagent subagent, keeps its turns.
 
 | Inspect | ATIF |
 |---|---|
 | A system or user message, the first time its id is in a call's input | `source: "system"` / `"user"` step |
-| `ModelEvent` in an agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `reasoning_effort`, `tool_calls`, `model_name`, `metrics` |
+| `ModelEvent` in an agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `reasoning_effort`, `tool_calls`, `model_name`, `metrics`. `model_name` is the requested model, except that a model the response names as serving the call replaces its name after the provider: an Anthropic fallback (`output.fallback`) or the model a Bedrock prompt router invoked (`output.model`) |
 | `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd`, except for a read from Inspect's model output cache (`ModelEvent.cache == "read"`), which made no provider call |
 | Tool call ids | The id the agent received: `ModelEvent.agent_tool_call_ids` where the bridge set it, else the model's |
-| `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. A result joins the latest open call with its call id |
-| A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input (its error message when it has no text); none if no later call has it |
+| `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. A result joins the latest open call with its call id. A failed call's content is its partial output (such as before a timeout), then its error message |
+| A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input (its text, then its error message); none if no later call has it |
 | `ModelEvent.tools` | `agent.tool_definitions` (OpenAI function schema), by tool name; the last definition of a name wins |
 | An agent span a tool started (`as_tool()`, `handoff()`) | A `subagent_trajectories` entry; the call's result is its `ToolEvent` result (for a handoff, the transfer acknowledgment), with `subagent_trajectory_ref` from the span; an old nested `ToolEvent` gives the span's `agent_result` |
-| An agent span no tool started | A `subagent_trajectories` entry, referenced from an `agent` step with `llm_call_count: 0` |
+| An agent span no tool started | A `subagent_trajectories` entry, referenced from an `agent` step with `llm_call_count: 0`. A span that a `ToolEvent` names in `agent_span_id` counts as started by that tool, as for a forked deepagent subagent |
 | `CompactionEvent` in the agent span | A `system` step (below) |
 | Scores, sample id, epoch, eval id, error, limit | Root `extra` (ATIF has no score field). NaN and infinite values are written as `null` |
 | Sample uuid | `session_id` and root `trajectory_id` (one sample and epoch is one agent run) |

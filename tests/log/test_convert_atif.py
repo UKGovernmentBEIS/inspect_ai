@@ -22,6 +22,8 @@ from inspect_ai.agent import (
     agent,
     as_solver,
     as_tool,
+    deepagent,
+    general,
     handoff,
     react,
     run,
@@ -35,6 +37,7 @@ from inspect_ai.event import (
     SpanEndEvent,
     StepEvent,
     ToolEvent,
+    timeline_branch,
 )
 from inspect_ai.log import (
     EvalLog,
@@ -60,6 +63,7 @@ from inspect_ai.model import (
     ChatMessageTool,
     ChatMessageUser,
     GenerateConfig,
+    ModelFallback,
     ModelOutput,
     ModelUsage,
     get_model,
@@ -68,8 +72,16 @@ from inspect_ai.model._openrouter_reasoning import (
     OPENROUTER_REASONING_DETAILS_SIGNATURE,
 )
 from inspect_ai.scorer import Score, includes
-from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
+from inspect_ai.solver import (
+    Generate,
+    Solver,
+    TaskState,
+    generate,
+    solver,
+    use_tools,
+)
 from inspect_ai.tool import ToolCall, ToolCallError, ToolInfo, ToolParams, tool
+from inspect_ai.util import SandboxTimeoutError
 
 SYSTEM = ChatMessageSystem(content="You are helpful.")
 USER = ChatMessageUser(content="What is 1+2?")
@@ -692,6 +704,180 @@ def test_atif_keeps_a_one_token_answer_but_not_a_cache_warmup(
     )
     assert trajectory is not None
     assert agent_turns(trajectory) == ["4"]
+
+
+@pytest.mark.parametrize("with_critic", [False, True], ids=["solver", "critic"])
+def test_atif_leaves_a_branch_out_of_the_conversation(
+    tmp_path: pathlib.Path, with_critic: bool
+) -> None:
+    @solver
+    def try_another_way() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            state = await generate(state)
+            async with timeline_branch(
+                name="alternative", from_anchor=state.messages[-1].id or ""
+            ):
+                await get_model().generate(
+                    [*state.messages, ChatMessageUser(content="Try another way.")]
+                )
+            if with_critic:
+                critiqued = await run(critic(), state.messages)
+                state.messages = list(critiqued.messages)
+            return await generate(state)
+
+        return solve
+
+    critique = ["critique"] if with_critic else []
+    trajectory = run_trajectory(
+        tmp_path, try_another_way(), ["draft", "alternative", *critique, "final"]
+    )
+    assert trajectory is not None
+    assert agent_turns(trajectory) == ["draft", *critique, "final"]
+    assert "Try another way." not in [s["message"] for s in trajectory["steps"]]
+
+
+@pytest.mark.parametrize("fork", [False, True])
+def test_atif_references_a_deepagent_subagent_once(
+    tmp_path: pathlib.Path, fork: bool
+) -> None:
+    call = ModelOutput.for_tool_call
+    log = eval(
+        Task(
+            dataset=[Sample(input="Do the task")],
+            solver=deepagent(
+                subagents=[general(fork=fork)],
+                submit=True,
+                memory=False,
+                todo_write=False,
+            ),
+        ),
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=[
+                call("mockllm/model", "agent", {"prompt": "Do it."}),
+                call("mockllm/model", "submit", {"answer": "sub"}),
+                call("mockllm/model", "submit", {"answer": "done"}),
+            ],
+        ),
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )[0]
+    [path] = write_atif(log.location, str(tmp_path / "out"))
+    trajectory = read_trajectory(path)
+    [subagent] = trajectory["subagent_trajectories"]
+    references = [
+        ([c["function_name"] for c in step.get("tool_calls", [])], result["content"])
+        for step in trajectory["steps"]
+        for result in results(step)
+        if result.get("subagent_trajectory_ref")
+        == [{"trajectory_id": subagent["trajectory_id"]}]
+    ]
+    assert references == [(["agent"], "sub")]
+
+
+def test_atif_names_the_model_that_served_a_call(tmp_path: pathlib.Path) -> None:
+    pytest.importorskip("aiobotocore")
+    from inspect_ai.model._providers.bedrock import (
+        ConverseMessage,
+        ConverseMessageContent,
+        ConverseMetrics,
+        ConverseOutput,
+        ConverseResponse,
+        ConverseUsage,
+        model_output_from_response,
+    )
+
+    def bedrock_output(model: str, trace: dict[str, Any] | None) -> ModelOutput:
+        response = ConverseResponse(
+            output=ConverseOutput(
+                message=ConverseMessage(
+                    role="assistant", content=[ConverseMessageContent(text="hi")]
+                )
+            ),
+            stopReason="end_turn",
+            usage=ConverseUsage(inputTokens=3, outputTokens=4, totalTokens=7),
+            metrics=ConverseMetrics(latencyMs=1),
+            trace=trace,
+        )
+        return model_output_from_response(model, response, [])
+
+    router = "arn:aws:bedrock:us-east-1:123456789012:default-prompt-router/anthropic.claude:1"
+    invoked = "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-haiku-20240307-v1:0"
+    fallback = ModelOutput.from_content("claude-opus-4-8", "hi")
+    fallback.fallback = ModelFallback(
+        model="claude-fable-5", fallback_model="claude-opus-4-8"
+    )
+    snapshot = ModelOutput.from_content("gpt-4o-2024-08-06", "hi")
+    calls = [
+        ("anthropic/claude-fable-5", fallback),
+        (
+            f"bedrock/{router}",
+            bedrock_output(router, {"promptRouter": {"invokedModelId": invoked}}),
+        ),
+        (
+            "bedrock/amazon.nova-lite-v1:0",
+            bedrock_output("amazon.nova-lite-v1:0", None),
+        ),
+        ("openai/gpt-4o", snapshot),
+    ]
+    events: list[Event] = [
+        ModelEvent(
+            model=model,
+            input=[USER],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+            output=output,
+        )
+        for model, output in calls
+    ]
+    steps = convert(tmp_path, events)["steps"]
+    assert [s["model_name"] for s in steps if s["source"] == "agent"] == [
+        "anthropic/claude-opus-4-8",
+        f"bedrock/{invoked}",
+        "bedrock/amazon.nova-lite-v1:0",
+        "openai/gpt-4o",
+    ]
+
+
+@pytest.mark.parametrize(
+    "partial,content",
+    [
+        ("partial output", "partial output\n\nCommand timed out before completing."),
+        (None, "Command timed out before completing."),
+    ],
+    ids=["partial-output", "no-output"],
+)
+def test_atif_keeps_partial_output_with_a_tool_error(
+    tmp_path: pathlib.Path, partial: str | None, content: str
+) -> None:
+    @tool
+    def slow() -> Any:
+        async def execute() -> str:
+            """Run slowly."""
+            raise SandboxTimeoutError("timed out", truncated_output=partial)
+
+        return execute
+
+    call = ModelOutput.for_tool_call
+    log = eval(
+        Task(
+            dataset=[Sample(input="Run it.")],
+            solver=[use_tools(slow()), generate()],
+        ),
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=[
+                call("mockllm/model", "slow", {}),
+                ModelOutput.from_content("mockllm/model", "done"),
+            ],
+        ),
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )[0]
+    [path] = write_atif(log.location, str(tmp_path / "out"))
+    step = next(s for s in read_trajectory(path)["steps"] if s.get("tool_calls"))
+    assert [r["content"] for r in results(step)] == [content]
 
 
 def test_atif_agent_span_no_tool_started(tmp_path: pathlib.Path) -> None:

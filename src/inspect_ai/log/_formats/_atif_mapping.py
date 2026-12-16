@@ -138,6 +138,7 @@ def sample_trajectory(
             images=images,
             positions={id(event): index for index, event in enumerate(events)},
             saved=saved,
+            branched=set(_branched(event_tree(events))),
         ),
     )
     steps = built.steps()
@@ -219,6 +220,43 @@ def _answer_saved(event: ModelEvent, saved: set[str]) -> bool:
     return bool(event.output.choices) and event.output.message.id in saved
 
 
+def _serving_model(event: ModelEvent) -> str:
+    """The model that served a call: the requested model unless the response names another.
+
+    An Anthropic refusal fallback names its model in `output.fallback`. A
+    Bedrock prompt router names the model it invoked as the output's model,
+    which is otherwise the requested one.
+    """
+    provider, _, requested = event.model.partition("/")
+    if event.output.fallback is not None:
+        served = event.output.fallback.fallback_model
+    elif provider == "bedrock":
+        served = event.output.model
+    else:
+        return event.model
+    return event.model if served in ("", requested) else f"{provider}/{served}"
+
+
+def _branched(items: Sequence[EventTreeNode], branched: bool = False) -> Iterator[int]:
+    """The events, by `id()`, that a branch holds outside any agent in it.
+
+    They are an alternative the agent tried, not turns of its conversation.
+    The timeline leaves a branch out of its agent only when the branch is
+    the agent's own child. A branch inside a solver span is unrolled into the
+    agent, and `_unwrapped_events()` recovers it, so the export reads the
+    spans of the log. An agent inside a branch (such as a forked
+    subagent) keeps its own turns.
+    """
+    for item in items:
+        if isinstance(item, EventTreeSpan):
+            yield from _branched(
+                item.children,
+                item.type == "branch" or (branched and item.type != "agent"),
+            )
+        elif branched:
+            yield id(item)
+
+
 def _own_events(items: Sequence[EventTreeNode]) -> Iterator[Event]:
     for item in items:
         if not isinstance(item, EventTreeSpan):
@@ -270,6 +308,8 @@ class _Context:
     """The position in the transcript of each event, by `id()`."""
     saved: set[str]
     """The ids of the messages of the sample's conversation."""
+    branched: set[int]
+    """The events of branches, by `id()` (see `_branched()`)."""
 
 
 @dataclass
@@ -286,12 +326,29 @@ class _SpanBuilder:
     def __init__(self, span: TimelineSpan, context: _Context) -> None:
         self.context = context
         self.items = sorted(
-            _flatten(span.content, context.saved),
+            (
+                item
+                for item in _flatten(span.content, context.saved)
+                if not (
+                    isinstance(item, TimelineEvent)
+                    and id(item.event) in context.branched
+                )
+            ),
             key=lambda item: _position(item, context.positions),
         )
         self.tools: dict[str, ToolInfo] = {}
         self.subagents: list[atif.Trajectory] = []
         self.subagent_ids: set[str] = set()
+        # agents that a tool ran: the tool's result references them (a forked
+        # deepagent subagent runs in a branch, so the timeline does not mark
+        # it `tool_invoked`)
+        self.tool_agents = {
+            item.event.agent_span_id
+            for item in self.items
+            if isinstance(item, TimelineEvent)
+            and isinstance(item.event, ToolEvent)
+            and item.event.agent_span_id is not None
+        }
         for item in self.items:
             if isinstance(item, TimelineSpan):
                 trajectory = self._subagent(item)
@@ -327,7 +384,11 @@ class _SpanBuilder:
                     if item.id in self.subagent_ids
                     else None
                 )
-                if ref is not None and not item.tool_invoked:
+                if (
+                    ref is not None
+                    and not item.tool_invoked
+                    and item.id not in self.tool_agents
+                ):
                     drafts.append(
                         _Draft(
                             {"source": "agent", "message": "", "llm_call_count": 0},
@@ -349,8 +410,9 @@ class _SpanBuilder:
                     if event.agent_span_id in self.subagent_ids
                     else None
                 )
-                content = (
-                    event.error.message if event.error is not None else event.result
+                content = _with_error(
+                    _content(event.result, self.context.images),
+                    event.error.message if event.error is not None else None,
                 )
                 self._join(open_calls, event.id, content, subagent_ref)
             elif isinstance(event, CompactionEvent) and not compaction_failed(event):
@@ -393,7 +455,7 @@ class _SpanBuilder:
             {
                 "source": "agent",
                 "timestamp": event.timestamp.isoformat(),
-                "model_name": event.model,
+                "model_name": _serving_model(event),
                 "message": _content(message.content, self.context.images),
                 "reasoning_content": readable_reasoning(message),
                 "reasoning_effort": event.config.reasoning_effort,
@@ -429,9 +491,10 @@ class _SpanBuilder:
             open_calls.pop(call_id).results.append(
                 atif.ObservationResult(
                     source_call_id=call_id,
-                    content=reply.error.message
-                    if reply.error is not None and not reply.text
-                    else _content(reply.content, self.context.images),
+                    content=_with_error(
+                        _content(reply.content, self.context.images),
+                        reply.error.message if reply.error is not None else None,
+                    ),
                 )
             )
 
@@ -439,7 +502,7 @@ class _SpanBuilder:
         self,
         open_calls: dict[str, _Draft],
         call_id: str,
-        content: ToolResult | None,
+        content: str | list[atif.ContentPart] | None,
         ref: list[atif.SubagentTrajectoryRef] | None,
     ) -> None:
         """Add a tool call's result to the step that last proposed its id.
@@ -453,9 +516,7 @@ class _SpanBuilder:
         draft.results.append(
             atif.ObservationResult(
                 source_call_id=call_id,
-                content=_content(content, self.context.images)
-                if content is not None
-                else None,
+                content=content,
                 subagent_trajectory_ref=ref,
             )
         )
@@ -654,6 +715,23 @@ def _content(
     if all(part.type == "text" for part in parts):
         return "\n".join(part.text or "" for part in parts)
     return parts
+
+
+def _with_error(
+    output: str | list[atif.ContentPart], error: str | None
+) -> str | list[atif.ContentPart]:
+    """A tool result: its output, then the error diagnostic.
+
+    A tool that fails, such as on a timeout, can return partial output with
+    its error. The result keeps both.
+    """
+    if not error:
+        return output
+    if not output:
+        return error
+    if isinstance(output, str):
+        return f"{output}\n\n{error}"
+    return [*output, atif.ContentPart(type="text", text=error)]
 
 
 def _image_source(image: str, images: dict[str, bytes]) -> atif.ImageSource | None:
