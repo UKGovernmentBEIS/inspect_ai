@@ -275,9 +275,20 @@ async def generate_responses(
         # matches the wire request (batched and background requests can't stream)
         if streaming and not background and batcher is None:
             request["stream"] = True
-        raw_extra_body = _raw_extra_body(extra_body or {}, request)
+        # send the user's `GenerateConfig.extra_body`, which the request does not
+        # otherwise carry, with the caller's own fields winning field by field: the
+        # compatible providers pre-merge the config into theirs, so replacing either
+        # dict would drop fields from the other
+        merged_extra_body = {**(config.extra_body or {}), **(extra_body or {})}
+        raw_extra_body = _raw_extra_body(merged_extra_body, request)
         if raw_extra_body:
-            request["extra_body"] = raw_extra_body
+            if batcher is not None:
+                # the batcher writes this request as the JSONL body, so a nested
+                # `extra_body` would be sent as a literal field of that name: the
+                # batch API has no such parameter, so flatten it here
+                request.update(raw_extra_body)
+            else:
+                request["extra_body"] = raw_extra_body
 
         model_call = set_active_model_event_call(
             request=redact_responses_mcp_tools(request),
@@ -594,12 +605,15 @@ def _raw_extra_body(
     """
     read = _REQUEST_EXTRA_BODY_FIELDS.union(responses_extra_body_fields())
     built = {k for k, v in request.items() if not isinstance(v, NotGiven)}
+    # `stream` is always Inspect's, whether or not this request streams: the response
+    # parsing depends on it, and a background or batched request may not stream at all.
+    # A user field of that name is dropped and reported like any other field Inspect sets.
     built.add("stream")
     ignored = sorted(k for k in extra_body if k in built and k not in read)
     if ignored:
         warn_once(
             logger,
-            f"extra_body fields {ignored} are set by Inspect and are not sent as given.",
+            f"extra_body fields {ignored} are reserved by Inspect and are not sent as given.",
         )
     return {k: v for k, v in extra_body.items() if k not in read and k not in built}
 

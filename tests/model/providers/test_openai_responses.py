@@ -502,6 +502,7 @@ async def _generate_responses_with_mock(
     background: bool | None = None,
     capture_request: dict | None = None,
     create_error: Exception | None = None,
+    batcher: Any = None,
 ):
     """Run generate_responses() against a mocked client returning mock_response (or raising create_error)."""
     from unittest.mock import AsyncMock, MagicMock
@@ -542,11 +543,135 @@ async def _generate_responses_with_mock(
         responses_store=None,
         synthesize_phase=False,
         model_info=model_info,
-        batcher=None,
+        batcher=batcher,
     )
     if capture_request is not None:
-        capture_request.update(client.responses.create.call_args.kwargs)
+        captured = (
+            batcher.generate_for_request.call_args.args[0]
+            if batcher is not None
+            else client.responses.create.call_args.kwargs
+        )
+        capture_request.update(captured)
     return result
+
+
+def _completed_response():
+    from openai.types.responses import Response
+
+    return Response.model_construct(
+        id="resp_test",
+        created_at=0.0,
+        model="gpt-4o",
+        object="response",
+        output=[],
+        tools=[],
+        status="completed",
+    )
+
+
+async def test_responses_api_sends_unknown_extra_body_fields() -> None:
+    """`GenerateConfig.extra_body` fields the request does not read are sent as given."""
+    captured: dict = {}
+    await _generate_responses_with_mock(
+        _completed_response(),
+        config=GenerateConfig(
+            extra_body={"access_programs": ["default"], "metadata": {"run": "1"}}
+        ),
+        capture_request=captured,
+    )
+
+    # the field the request does not model is sent, and the one it reads is not
+    # repeated in extra_body, where the SDK would let it replace Inspect's value
+    assert captured["extra_body"] == {"access_programs": ["default"]}
+
+
+@pytest.mark.parametrize("request_streams", [False, True])
+def test_raw_extra_body_never_sends_stream(request_streams: bool) -> None:
+    """`stream` belongs to Inspect on both a streaming and a non-streaming request."""
+    from inspect_ai.model._providers.openai_responses import _raw_extra_body
+
+    request = {"stream": True} if request_streams else {}
+    assert _raw_extra_body({"stream": True, "access_programs": ["x"]}, request) == {
+        "access_programs": ["x"]
+    }
+
+
+async def test_responses_api_does_not_send_stream_from_extra_body() -> None:
+    captured: dict = {}
+    await _generate_responses_with_mock(
+        _completed_response(),
+        config=GenerateConfig(extra_body={"stream": True, "access_programs": ["x"]}),
+        capture_request=captured,
+    )
+
+    assert captured["extra_body"] == {"access_programs": ["x"]}
+
+
+async def test_responses_api_merges_config_and_caller_extra_body() -> None:
+    """The caller's own fields win, and the config's other fields survive."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from openai._types import NOT_GIVEN
+
+    from inspect_ai.model._providers.openai_responses import generate_responses
+    from inspect_ai.model._providers.util.hooks import HttpxHooks
+
+    client = MagicMock()
+    client.responses = MagicMock()
+    client.responses.create = AsyncMock(return_value=_completed_response())
+    http_hooks = MagicMock(spec=HttpxHooks)
+    http_hooks.request = MagicMock(return_value=nullcontext("req_1"))
+    http_hooks.end_request = MagicMock(return_value=None)
+    model_info = MagicMock()
+    model_info.is_o_series.return_value = False
+    model_info.is_gpt.return_value = True
+    model_info.is_gpt_5.return_value = False
+
+    await generate_responses(
+        client=client,
+        http_hooks=http_hooks,
+        model_name="gpt-4o",
+        input=[],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(
+            extra_body={"access_programs": ["config"], "routing": {"order": ["a"]}}
+        ),
+        background=None,
+        service_tier=None,
+        prompt_cache_key=NOT_GIVEN,
+        prompt_cache_retention=NOT_GIVEN,
+        safety_identifier=NOT_GIVEN,
+        responses_store=None,
+        synthesize_phase=False,
+        model_info=model_info,
+        batcher=None,
+        extra_body={"access_programs": ["caller"], "tools_v2": True},
+    )
+
+    assert client.responses.create.call_args.kwargs["extra_body"] == {
+        "access_programs": ["caller"],
+        "routing": {"order": ["a"]},
+        "tools_v2": True,
+    }
+
+
+async def test_responses_api_flattens_extra_body_for_batch_requests() -> None:
+    """A batched request carries the fields at the body root, not under extra_body."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    batcher = MagicMock()
+    batcher.generate_for_request = AsyncMock(return_value=_completed_response())
+    captured: dict = {}
+    await _generate_responses_with_mock(
+        _completed_response(),
+        config=GenerateConfig(extra_body={"access_programs": ["default"]}),
+        capture_request=captured,
+        batcher=batcher,
+    )
+
+    assert "extra_body" not in captured
+    assert captured["access_programs"] == ["default"]
 
 
 async def test_responses_api_terminal_error_block_code_converts() -> None:
