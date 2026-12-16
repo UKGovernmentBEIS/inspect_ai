@@ -206,6 +206,18 @@ def _cli_kwargs(env: dict[str, str]) -> dict[str, Any]:
 def test_retry_attempts_env_var_accepts_both_spellings() -> None:
     assert _cli_kwargs({"INSPECT_EVAL_RETRY_ATTEMPTS": "3"})["retry_attempts"] == 3
     assert _cli_kwargs({"INSPECT_EVAL_RETRY_ATTEMPS": "3"})["retry_attempts"] == 3
+    assert (
+        _cli_kwargs(
+            {"INSPECT_EVAL_RETRY_ATTEMPTS": "3", "INSPECT_EVAL_RETRY_ATTEMPS": "4"}
+        )["retry_attempts"]
+        == 3
+    )
+    assert (
+        _cli_kwargs(
+            {"INSPECT_EVAL_RETRY_ATTEMPTS": "", "INSPECT_EVAL_RETRY_ATTEMPS": "4"}
+        )["retry_attempts"]
+        == 4
+    )
 
 
 # each row is one environment, and the fields it is expected to decide. The
