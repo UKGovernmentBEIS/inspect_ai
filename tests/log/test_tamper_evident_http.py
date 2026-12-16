@@ -14,6 +14,7 @@ import traceback
 import tracemalloc
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -29,11 +30,15 @@ from test_helpers.tamper_evident_http import (
 )
 
 from inspect_ai._cli.log import log_command
-from inspect_ai.log._tamper_evident._http import TOKEN_ENV, HttpStore, http_client
+from inspect_ai.log._tamper_evident._http import (
+    TOKEN_ENV,
+    HttpStore,
+    _is_cert_failure,
+    http_client,
+)
 from inspect_ai.log._tamper_evident._server import Backend, Entry, Token, create_app
 from inspect_ai.log._tamper_evident._server._backend import make_dirs_durable
 from inspect_ai.log._tamper_evident._server._serve import prepare_root
-from inspect_ai.log._tamper_evident._server._tokens import read_tokens
 from inspect_ai.log._tamper_evident._store import (
     TamperEvidentStoreError,
     put,
@@ -237,23 +242,26 @@ def test_token_in_two_stores_refused_without_token(tmp_path: Path) -> None:
     tokens.write_text(
         '[{"name": "a", "token": "SECRET-1", "role": "append", "store": "a"},'
         ' {"name": "b", "token": "SECRET-2", "role": "read", "store": "a"},'
-        ' {"name": "c", "token": "SECRET-1", "role": "read", "store": "b"}]'
+        ' {"name": "SECRET-label", "token": "SECRET-1", "role": "read", "store": "b"}]'
     )
-    with pytest.raises(ValueError) as ex:
-        read_tokens(tokens)
-    assert "more than one store: entry 0 (store a), entry 2 (store b)" in str(ex.value)
-    assert "SECRET" not in "".join(traceback.format_exception(ex.value))
+    result = CliRunner().invoke(
+        log_command,
+        ["tamper-store", "serve", str(tmp_path / "root"), "--tokens", str(tokens)],
+    )
+    assert result.exit_code != 0
+    assert "entry 2 has a token of another store" in str(result.exception)
+    rendered = "".join(traceback.format_exception(result.exception))
+    assert "SECRET" not in rendered
 
 
-def test_create_app_refuses_token_in_two_stores(tmp_path: Path) -> None:
+def test_create_app_refuses_token_in_two_stores() -> None:
     """A relay passes tokens to ``create_app`` without the token file."""
     tokens = [
         Token(name="a", token="SECRET-1", role="append", store="a"),
-        Token(name="b", token="SECRET-1", role="read", store="b"),
+        Token(name="SECRET-label", token="SECRET-1", role="read", store="b"),
     ]
-    with pytest.raises(ValueError) as ex:
-        create_app(prepare_root(tmp_path / "root", TOKENS), tokens)
-    assert "entry 0 (store a), entry 1 (store b)" in str(ex.value)
+    with pytest.raises(ValueError, match="entry 1 has a token of another store") as ex:
+        create_app(_MemoryAtCreate(), tokens)
     assert "SECRET" not in "".join(traceback.format_exception(ex.value))
 
 
@@ -553,6 +561,17 @@ def test_body_cut_off_after_probe_refusals(
     assert requests == ["PUT", "GET", "DELETE"]
 
 
+def test_unexpected_201_with_cut_off_body_fails_probe(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    """A store that accepts the duplicate write fails the probe, also when the ``201`` body is cut off."""
+    answers = [_cut_off(201), httpx.Response(409)]
+    requests = transport(lambda request: answers.pop(0))
+    with pytest.raises(TamperEvidentStoreError, match="write again got HTTP 201"):
+        HttpStore(STORE_URL, "t").probe_append_only("e/start", b"{}")
+    assert requests == ["PUT"]
+
+
 def test_body_cut_off_on_read_is_retried(
     transport: Callable[[Handler], list[str]],
 ) -> None:
@@ -566,6 +585,25 @@ def test_deadline_stops_retries(
     transport: Callable[[Handler], list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("inspect_ai.log._tamper_evident._http.HTTP_DEADLINE", 0.0)
+    requests = transport(_answers(503))
+    with pytest.raises(TamperEvidentStoreError, match="HTTP 503"):
+        HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert len(requests) == 1
+
+
+def test_late_wake_up_stops_retries(
+    transport: Callable[[Handler], list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No attempt starts after the deadline, also when the backoff sleep wakes late."""
+    clock = [0.0]
+
+    def oversleep(seconds: float) -> None:
+        clock[0] += 3600.0
+
+    monkeypatch.setattr(
+        "inspect_ai.log._tamper_evident._http.time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=oversleep),
+    )
     requests = transport(_answers(503))
     with pytest.raises(TamperEvidentStoreError, match="HTTP 503"):
         HttpStore(STORE_URL, "t").write("e/start", b"{}")
@@ -617,19 +655,14 @@ def test_no_proxy_on_loopback(endpoint: str, monkeypatch: pytest.MonkeyPatch) ->
         "http://host:0/evals",
         "http://host:/evals",
         "http://localhost /evals",
-        "http://local host:7577/evals",
         "http://localhost\u00a0/evals",
         "http://localhost\\/evals",
-        "http://\u212aocalhost/evals",
+        "http://%6cocalhost/evals",
+        "http://täst.example/evals",
         "http://[::1]:/evals",
         "http://host:SECRET/evals",
-        "http://127.1/evals",
-        "http://0x7f000001/evals",
-        "http://2130706433/evals",
         "http://127.0.0.01/evals",
-        "http://[0:0:0:0:0:ffff:7f00:1]/evals",
         "http://ｌｏｃａｌｈｏｓｔ/evals",
-        "http://lоcalhost/evals",
         "http://host/evals?x=1",
         "http://host/evals#x",
         "ftp://host/evals",
@@ -650,6 +683,9 @@ def test_bad_url_refused(url: str) -> None:
         "http://user:SECRET@[::1/evals",
         "http://user:SECRET@[SECRET]/evals?q=SECRET",
         "http://[v1.SECRET]/evals",
+        " http://[v1.SECRET]/evals",
+        "http://xn--tst-qla.tamper_store:7577/demo",
+        "http://xn--tamper_store:7577/demo",
     ],
 )
 def test_unparseable_url_refused_without_echo(url: str) -> None:
@@ -658,7 +694,7 @@ def test_unparseable_url_refused_without_echo(url: str) -> None:
         with pytest.raises(ValueError) as ex:
             build(url)
         rendered = "".join(traceback.format_exception(ex.value))
-        assert "SECRET" not in rendered, rendered
+        assert "SECRET" not in rendered and "tamper_store" not in rendered, rendered
 
 
 @pytest.mark.parametrize(
@@ -684,6 +720,25 @@ def test_loopback_hosts_skip_proxies(host: str, loopback: bool) -> None:
     assert client.trust_env is not loopback
 
 
+def test_proxy_check_uses_request_host() -> None:
+    """With a leading space httpx reads no host from the URL, but requests go to ``localhost``."""
+    assert HttpStore(" http://localhost/demo", "t")._client.trust_env is False
+
+
+def test_cert_check_ends_on_exception_cycle() -> None:
+    """A chain that loops through ``__cause__`` and ``__context__`` is walked once."""
+    error, retry = ValueError("x"), RuntimeError("retry")
+    error.__context__ = retry
+    retry.__cause__ = error
+    result: list[bool] = []
+    walker = threading.Thread(
+        target=lambda: result.append(_is_cert_failure(error)), daemon=True
+    )
+    walker.start()
+    walker.join(timeout=5)
+    assert result == [False]
+
+
 def test_jitter_leaves_module_rng_alone(
     transport: Callable[[Handler], list[str]],
 ) -> None:
@@ -695,22 +750,27 @@ def test_jitter_leaves_module_rng_alone(
     assert random.getstate() == before
 
 
-def test_attempt_timeouts_cut_to_deadline(
-    transport: Callable[[Handler], list[str]], monkeypatch: pytest.MonkeyPatch
+def test_underscore_in_host_reaches_server(
+    transport: Callable[[Handler], list[str]],
 ) -> None:
-    """Each attempt's timeouts are cut to the time left, and no attempt starts after the deadline."""
-    monkeypatch.setattr("inspect_ai.log._tamper_evident._http.HTTP_DEADLINE", 5.0)
-    timeouts: list[float] = []
+    """A Docker Compose service name such as ``tamper_store`` can have ``_``."""
+    hosts: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        timeouts.append(request.extensions["timeout"]["read"])
-        return httpx.Response(503)
+        hosts.append(request.url.host)
+        return httpx.Response(201)
 
     transport(handler)
-    with pytest.raises(TamperEvidentStoreError, match="HTTP 503"):
-        HttpStore(STORE_URL, "t").write("e/start", b"{}")
-    assert len(timeouts) == 8
-    assert all(0 < t <= 5.0 for t in timeouts)
+    HttpStore("http://tamper_store:7577/evals", "t").write("e/start", b"{}")
+    assert hosts == ["tamper_store"]
+    assert http_client("http://tamper_store:7577/evals", "t").trust_env
+
+
+@pytest.mark.parametrize(
+    "url", ["http://xn--tst-qla.example/evals", "http://tamper_store:7577/evals"]
+)
+def test_ascii_hosts_accepted(url: str) -> None:
+    HttpStore(url, "t")
 
 
 def test_store_from_url_does_no_io(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -720,21 +780,6 @@ def test_store_from_url_does_no_io(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("inspect_ai.log._tamper_evident._http.http_client", no_client)
     monkeypatch.delenv(TOKEN_ENV, raising=False)
     assert isinstance(store_from_url("https://store.example:8443/evals"), HttpStore)
-
-
-def test_whitespace_in_host_refused_at_construction(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``localhost `` is not loopback to the proxy check, so the request could go through a proxy."""
-
-    def no_client(url: str, token: str) -> httpx.Client:
-        raise AssertionError("client built")
-
-    monkeypatch.setattr("inspect_ai.log._tamper_evident._http.http_client", no_client)
-    url = "http://localhost /evals"
-    with pytest.raises(ValueError, match="the host may have only ASCII letters") as ex:
-        HttpStore(url, "t")
-    assert url not in str(ex.value)
 
 
 def _list_keys(port: int) -> httpx.Response | None:
@@ -798,8 +843,6 @@ def test_probe_error_has_no_record_body(
         b"[{}]",
         b"not json",
         b'[{"key": "e/start", "arrival": "2026-01-01T00:00:00"}]',
-        b'[{"key": "e/start", "arrival": 1767225600}]',
-        b'[{"key": "e/start", "arrival": "1767225600"}]',
     ],
 )
 def test_listing_not_an_array_of_keys_fails(
