@@ -260,7 +260,7 @@ The generated Compose configuration also limits each container to 1 CPU (`cpu_pe
 
 - CPU use above the limit is throttled. The container still reports the host's CPU count.
 - On a host with swap, Docker also lets the container use up to 2 GB of swap. Beyond that, a process inside the container is killed (exit code 137) and the container keeps running.
-- Where Docker cannot enforce a CPU limit (for example, some rootless Docker setups), it discards the limit with a warning and starts the container without it.
+- On a host where Docker cannot enforce one of these limits (for example, some rootless Docker setups), the container starts without that limit. This is why the CPU limit uses `cpu_period` and `cpu_quota`: on such a host Docker refuses to start a container that sets `cpus`.
 
 Supplying a custom Compose configuration — whether a Compose file or `ComposeConfig` — *replaces* the generated configuration rather than extending it, including its `network_mode: none` and resource limits. Docker Compose's default is a project-scoped network with outbound Internet access, so include `network_mode: none` in your own configuration unless the evaluation requires networking.
 

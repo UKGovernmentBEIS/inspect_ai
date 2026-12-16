@@ -1016,8 +1016,12 @@ def test_generated_compose_sets_resource_limits(
 
 @skip_if_no_docker
 @pytest.mark.slow
-async def test_docker_default_sandbox_resource_limits(request) -> None:
+async def test_docker_default_sandbox_resource_limits(
+    request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Docker applies the generated Compose file's CPU and memory limits."""
+    # with no config, the Compose file is resolved from the working directory
+    monkeypatch.chdir(tmp_path)
     task_name = f"{__name__}_{request.node.name}"
 
     await DockerSandboxEnvironment.task_init(task_name=task_name, config=None)
