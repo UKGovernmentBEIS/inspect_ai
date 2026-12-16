@@ -12,11 +12,7 @@ from inspect_ai import Task, eval, eval_set
 from inspect_ai._eval.score import resolve_scorers
 from inspect_ai._util.constants import HTTP
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.registry import (
-    create_registry_object,
-    redact_model_dicts,
-    registry_value,
-)
+from inspect_ai._util.registry import redact_model_dicts, registry_value
 from inspect_ai.agent import Agent, AgentState, agent
 from inspect_ai.agent._bridge.util import _same_request_config
 from inspect_ai.dataset import MemoryDataset, Sample
@@ -35,16 +31,7 @@ from inspect_ai.model._model_config import (
     model_to_model_config,
 )
 from inspect_ai.model._providers.util.hooks import HttpxHooks
-from inspect_ai.scorer import (
-    Metric,
-    SampleScore,
-    Score,
-    Scorer,
-    Target,
-    accuracy,
-    metric,
-    scorer,
-)
+from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import Generate, Solver, SolverSpec, TaskState, generate, solver
 from inspect_ai.tool import MCPServerConfigHTTP
 from inspect_ai.tool._mcp._config import (
@@ -105,7 +92,7 @@ def test_credentials_are_not_written_to_logs(
         api_key="KEY-SECRET",
         base_url="https://user:MAIN-URL-SECRET@redaction-test.invalid",
         streaming=False,
-        default_headers={"X-Gateway-Key": "NESTED-SECRET", "X-Region": "eu"},
+        default_headers={"X-Gateway-Key": "NESTED-SECRET", "X-Team": "evals"},
         config=GenerateConfig(
             max_tokens=32,
             max_retries=0,
@@ -177,7 +164,7 @@ def test_credentials_are_not_written_to_logs(
     }
     assert log.eval.model_args["default_headers"] == {
         "X-Gateway-Key": REDACTED,
-        "X-Region": "eu",
+        "X-Team": "evals",
     }
     assert "api_key" not in log.eval.model_args
     eval_headers = {"Authorization": REDACTED, "X-Trace-Id": "trace"}
@@ -226,7 +213,7 @@ def test_credentials_are_not_written_to_logs(
     eval_set_info = json.loads((tmp_path / "logs" / "eval-set.json").read_text())
     assert eval_set_info["tasks"][0]["model_args"]["default_headers"] == {
         "X-Gateway-Key": REDACTED,
-        "X-Region": "eu",
+        "X-Team": "evals",
     }
 
 
@@ -696,7 +683,9 @@ def test_mcp_server_config_nested_in_an_object_is_recorded_as_given() -> None:
 
 
 @scorer(metrics=[accuracy()])
-def _scored_with_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Scorer:
+def _scored_with_mcp_servers(
+    servers: list[MCPServerConfigHTTP], name: str = "", type: str = "", url: str = ""
+) -> Scorer:
     async def score(state: TaskState, target: Target) -> Score:
         return Score(value=1)
 
@@ -705,8 +694,11 @@ def _scored_with_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Scorer:
 
 @pytest.mark.parametrize("from_results", [False, True])
 @pytest.mark.parametrize("credential", ["header", "url", "none"])
+@pytest.mark.parametrize(
+    "sibling_args", [False, True], ids=["plain_args", "sibling_config_keys"]
+)
 def test_scorers_with_redacted_mcp_servers_are_not_rebuilt_from_a_log(
-    tmp_path: Path, credential: str, from_results: bool
+    tmp_path: Path, credential: str, from_results: bool, sibling_args: bool
 ) -> None:
     server = MCPServerConfigHTTP(
         name="vault",
@@ -718,10 +710,13 @@ def test_scorers_with_redacted_mcp_servers_are_not_rebuilt_from_a_log(
         if credential == "header"
         else None,
     )
+    args: dict[str, Any] = {"servers": [server]}
+    if sibling_args:
+        args.update(name="outer", type="http", url="https://outer.example.com/mcp")
     log = eval(
         Task(
             dataset=[Sample(input="Hello", target="Hello")],
-            scorer=_scored_with_mcp_servers([server]),
+            scorer=_scored_with_mcp_servers(**args),
         ),
         log_dir=str(tmp_path),
         model="mockllm/model",
@@ -744,14 +739,6 @@ def test_scorers_with_redacted_mcp_servers_are_not_rebuilt_from_a_log(
         )
 
 
-@metric
-def _metric_with_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Metric:
-    def compute(scores: list[SampleScore]) -> float:
-        return 1.0
-
-    return compute
-
-
 @pytest.mark.parametrize(
     "url",
     [
@@ -760,19 +747,12 @@ def _metric_with_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Metric:
         "https://mcp.example.com/#label=<redacted>",
     ],
 )
-def test_mcp_server_url_marker_outside_credentials_is_restored(url: str) -> None:
-    # redact_url() leaves a parameter that isn't a credential as it is, so the
-    # marker there is the user's own value, not a credential a log removed
+def test_mcp_server_url_marker_is_detected_regardless_of_parameter_name(
+    url: str,
+) -> None:
     server = MCPServerConfigHTTP(name="labelled", type="http", url=url)
     assert mcp_server_config_for_log(server).url == url
-    assert redacted_mcp_server_names([server.model_dump()]) == []
-    restored = create_registry_object(
-        "metric", "_metric_with_mcp_servers", {"servers": [server.model_dump()]}
-    )
-    assert restored is not None
-    # a credential parameter with the marker is still refused
-    redacted = server.model_copy(update={"url": f"{url}&token=%3Credacted%3E"})
-    assert redacted_mcp_server_names([redacted.model_dump()]) == ["labelled"]
+    assert redacted_mcp_server_names([server.model_dump()]) == ["labelled"]
 
 
 @pytest.mark.parametrize("transport", ["http", "sse"])

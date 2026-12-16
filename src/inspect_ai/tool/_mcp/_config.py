@@ -101,14 +101,16 @@ def mcp_server_config_for_log(config: MCPServerConfigHTTP) -> MCPServerConfigHTT
 def redacted_mcp_server_names(value: Any) -> list[str]:
     """Names of saved HTTP MCP server configs whose credentials are redacted.
 
-    Descends dicts, lists and tuples. A saved config is a dict with type
-    `http` or `sse` and string `name` and `url`; headers are optional. It
-    counts when a header value is the redaction marker or its URL has the
-    marker where `redact_url()` puts it. A user's header value equal to the
-    marker cannot be distinguished from a redacted credential.
+    Descends dicts, lists and tuples. Recognises `MCPServerConfigHTTP`
+    instances and saved config dicts with type `http` or `sse` and string
+    `name` and `url`; headers are optional. A header value or URL userinfo,
+    query or fragment parameter equal to the marker counts, whatever its
+    name: the credential-name rules can differ across Inspect versions.
     """
-    from inspect_ai._util.redact import REDACTED, has_redacted_url_credentials
+    from inspect_ai._util.redact import REDACTED, is_redacted_url
 
+    if isinstance(value, MCPServerConfigHTTP):
+        value = value.model_dump()
     if isinstance(value, dict):
         if (
             value.get("type") in ("http", "sse")
@@ -118,9 +120,8 @@ def redacted_mcp_server_names(value: Any) -> list[str]:
             headers = value.get("headers")
             if (
                 isinstance(headers, dict) and REDACTED in headers.values()
-            ) or has_redacted_url_credentials(value["url"]):
+            ) or is_redacted_url(value["url"]):
                 return [value["name"]]
-            return []
         return [name for v in value.values() for name in redacted_mcp_server_names(v)]
     elif isinstance(value, (list, tuple)):
         return [name for v in value for name in redacted_mcp_server_names(v)]
