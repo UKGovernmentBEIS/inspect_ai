@@ -402,11 +402,19 @@ disk while appending, a compression error) is a failure to persist the log, as
 a failure writing the record is today, not an artifact error the sample can
 record: by then the sample has finished (decision: Ransom, 2026-12-15).
 
-**Cancellation follows the streamed write.** The append runs under the
-recorder's existing shield, as the streamed body write does today: an append
-that completes is published with its members by the next flush, whether or not
-the attempt was cancelled meanwhile; one interrupted before it completes is
-rolled back by the failed-append rule below (decision: Ransom, 2026-12-16).
+**Cancellation follows the streamed write.** An append that completes under
+the recorder's existing shield, as the streamed body write does today, commits
+the record, its summary and its members, and the next flush publishes them,
+whether or not the attempt was cancelled meanwhile; one interrupted before it
+completes is rolled back by the failed-append rule below (decision: Ransom,
+2026-12-16). Cancellation before the append takes the zip writer, or during a
+cancellable copy from a remote source, can keep the record from committing,
+and the runner's bookkeeping after the append (its pending-flush and completion
+updates) stays subject to cancellation as today. However an append ends, the
+recorder keeps exclusive ownership of the zip until all work touching it,
+including work moved off the event loop, has stopped, before it rolls back,
+releases the private copies, starts another append or publishes; how it waits
+is the implementation's choice.
 
 **A failed append publishes nothing.** A record and its members, from the
 attempt's copies or carried from another log, are appended as one unit: a
@@ -694,8 +702,10 @@ file and replaces the output only at the end.
 `sample_artifacts(sample).read(name)` reads one artifact of a sample read from
 an `.eval` log (`read_eval_log`, `read_eval_log_sample`,
 `read_eval_log_samples`, or the samples of the `EvalLog` that `eval()`
-returns): it reads only that member's bytes from the sample's source, where
-the filesystem serves ranges without fetching the whole file, returns no more
+returns): where the filesystem serves ranges without fetching the whole file,
+it opens and decodes only that member from the sample's source, with the
+metadata reads every single-member read makes today (a directory read can
+fetch incidental bytes of neighbouring members), returns no more
 than the listed size, and verifies length and digest. The returned content
 needs memory proportional to the artifact's size, which the log declares; the
 listed size is not an independent memory budget. It succeeds when the member
@@ -736,8 +746,10 @@ Writing such logs with an older Inspect loses artifacts: a whole rewrite
 (re-scoring, `write_eval_log`) drops listing and members; a seed that copies
 the prior log keeps every `artifacts/` member, excluded ones included; a seed
 that rebuilds the log keeps the listings and drops the members; and
-`inspect log recover` copies a flushed sample body raw, keeping its listing
-without its members, so the recovered record's listing dangles.
+`inspect log recover` either copies a flushed sample body raw, keeping its
+listing without its members, so `read(name)` raises `ValueError`, or, in its
+parse-and-relog fallback, drops the listing with the older sample schema, so
+`read(name)` raises `KeyError`.
 
 So retrying, recovering, re-scoring or rewriting logs that have artifacts needs
 this release or later; the docs say so, and nothing enforces it for older
@@ -766,8 +778,10 @@ a shard directory leaves its artifacts behind and `--delete-shards` deletes
 them, a later `merge-shards` rebuild drops artifacts written into a merged
 output, and a `.json` retry from an artifact prior fails without guaranteeing
 the prior is kept, and that a sample recovered after a crash before its record
-was published can keep its scores and its `saved` events without a listing,
-so the listing is what says an artifact is available. The viewer shows
+was published can keep its scores and its `saved` events without a listing.
+The listing is the stored reference to an artifact, and a successful `read()`
+is what confirms its content is available, since an inherited listing can
+name a member that is missing. The viewer shows
 nothing new; `inspect log dump` prints the listing with each sample.
 
 ## Alternatives considered
@@ -918,10 +932,11 @@ a missing listing as no artifacts.
   viewer applies to it as to any log of that size ([Names and
   limits](#names-and-limits)); artifacts saved early are copied again by every
   later flush that copies the whole log, and raising `log_buffer` lowers that
-  count. Specific to artifacts: each one is held twice on the local temp disk
-  until its record is written, each artifact member adds a central-directory
-  entry, and appending large members, or copying a remote source's members for
-  a later admission, holds the zip writer while it runs.
+  count. Specific to artifacts: each one's private copy uses local temp disk
+  from `write()` until its record is logged, and while the record is appended
+  the private copy and the compressed member coexist; each artifact member adds
+  a central-directory entry, and appending large members, or copying a remote
+  source's members for a later admission, holds the zip writer while it runs.
 - **Downstream.** inspect_swarm's saved-hub and saved-history steps use the new
   API and raise their `inspect-ai` floor to the release that has it; the
   companion swarm edit changes the swarm design's synchronous `swarm_diff()`
@@ -974,8 +989,9 @@ a missing listing as no artifacts.
   Protected](../docs/tamper-evident-logs.qmd#what-is-not-protected)), so they
   protect neither the listing nor the content. The digest detects corruption,
   not a coordinated edit of a member and its listing.
-- **Size.** Nothing caps artifact size; a sample can fill the temp disk (twice
-  over until its record is written) or the log's storage, as it can today with
+- **Size.** Nothing caps artifact size; a sample can fill the temp disk (its
+  private copies, plus the compressed members while they are appended) or the
+  log's storage, as it can today with
   metadata.
 
 ## Test environment
