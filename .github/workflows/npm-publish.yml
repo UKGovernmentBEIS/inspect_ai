@@ -101,9 +101,9 @@ jobs:
         working-directory: src/inspect_ai/_view/ts-mono
         run: pnpm --filter @meridianlabs/log-viewer --fail-if-no-match check-all
 
-      # The publish job uploads a tarball, which runs no lifecycle scripts,
-      # so the package's prepublishOnly (publishability check and library
-      # build) runs here instead.
+      # The publish job runs no lifecycle scripts (--ignore-scripts), so the
+      # package's prepublishOnly (publishability check and library build)
+      # runs here instead.
       - name: Build library
         working-directory: src/inspect_ai/_view/ts-mono
         run: pnpm --filter @meridianlabs/log-viewer --fail-if-no-match run prepublishOnly
@@ -159,7 +159,8 @@ jobs:
           path: npm-package/
 
       # The build job chose the name and version; publish only the release
-      # being run (or, for a prerelease, a beta version).
+      # being run (or, for a prerelease, a beta version). The tarball is read
+      # once: npm publishes the directory this step unpacked and checked.
       - name: Check the package
         id: package
         env:
@@ -168,29 +169,24 @@ jobs:
         run: |
           fail() { echo "::error::$1"; exit 1; }
           shopt -s nullglob
-          # Absolute: npm reads a bare `dir/file.tgz` as a GitHub shorthand.
-          TARBALLS=("$PWD"/npm-package/*.tgz)
+          TARBALLS=(npm-package/*.tgz)
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
-          # npm drops each member's first path component when it reads the
-          # tarball, so package/package.json must be the only manifest in it.
-          # A file, not $(...), keeps an empty last member name.
-          MEMBERS=$(mktemp)
-          trap 'rm -f "$MEMBERS"' EXIT
-          tar -tzf "${TARBALLS[0]}" > "$MEMBERS"
-          BAD=$(awk '
-            !/^package\// { print "Tarball member outside package/: " $0; exit }
-            /(^|\/)\.\.(\/|$)/ { print "Tarball member with a .. component: " $0; exit }
-            seen[$0]++ { print "Duplicate tarball member: " $0; exit }
-            /(^|\/)package\.json\/?$/ && $0 != "package/package.json" {
-              print "Unexpected package.json in tarball: " $0; exit
-            }' "$MEMBERS")
-          [ -z "$BAD" ] || fail "$BAD"
-          MANIFEST=$(tar -xOzf "${TARBALLS[0]}" package/package.json)
+          # Outside the working directory, so npm never runs inside it.
+          DIR="$RUNNER_TEMP/npm-unpacked"
+          mkdir "$DIR"
+          tar -xzf "${TARBALLS[0]}" -C "$DIR" || fail "Could not unpack ${TARBALLS[0]}"
+          # Only regular files and directories: no links of any kind.
+          BAD=$(cd "$DIR" && find . ! -type d ! \( -type f -links 1 \) -print -quit)
+          [ -z "$BAD" ] || fail "Tarball member is not a regular file or directory: ${BAD#./}"
+          OUTSIDE=$(cd "$DIR" && find . -mindepth 1 -maxdepth 1 ! -name package -print -quit)
+          [ -z "$OUTSIDE" ] || fail "Tarball member outside package/: ${OUTSIDE#./}"
+          MANIFEST="$DIR/package/package.json"
+          [ -f "$MANIFEST" ] || fail "Tarball has no package/package.json"
           # Only the workflow chooses the registry and dist-tag.
-          SETTINGS=$(jq 'has("publishConfig") or has("tag")' <<< "$MANIFEST")
+          SETTINGS=$(jq 'has("publishConfig") or has("tag")' "$MANIFEST")
           [ "$SETTINGS" = false ] || fail "package.json must not set publishConfig or tag"
-          NAME=$(jq -r .name <<< "$MANIFEST")
-          VERSION=$(jq -r .version <<< "$MANIFEST")
+          NAME=$(jq -r .name "$MANIFEST")
+          VERSION=$(jq -r .version "$MANIFEST")
           [ "$NAME" = "@meridianlabs/log-viewer" ] || fail "Unexpected package name '$NAME'"
           if [ "$PRERELEASE" = "true" ]; then
             [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] ||
@@ -199,7 +195,7 @@ jobs:
             [ "$VERSION" = "$TAG" ] || fail "Package version '$VERSION' does not match release tag '$TAG'"
           fi
           {
-            echo "tarball=${TARBALLS[0]}"
+            echo "package=$DIR/package"
             echo "name=$NAME"
             echo "version=$VERSION"
           } >> "$GITHUB_OUTPUT"
@@ -218,8 +214,11 @@ jobs:
             echo "published=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Publishing a directory runs its lifecycle scripts and, when run from
+      # inside it, reads its .npmrc: --ignore-scripts and the default working
+      # directory (outside $RUNNER_TEMP) prevent both.
       - name: Publish to NPM
         if: ${{ steps.npm-version.outputs.published != 'true' }}
         env:
-          TARBALL: ${{ steps.package.outputs.tarball }}
-        run: npm publish "$TARBALL" --ignore-scripts --access public --registry https://registry.npmjs.org/ ${{ inputs.prerelease && '--tag beta' || '' }}
+          PACKAGE: ${{ steps.package.outputs.package }}
+        run: npm publish "$PACKAGE" --ignore-scripts --access public --registry https://registry.npmjs.org/ ${{ inputs.prerelease && '--tag beta' || '' }}
