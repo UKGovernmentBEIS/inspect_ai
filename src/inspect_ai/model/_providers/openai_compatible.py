@@ -3,7 +3,6 @@ from collections.abc import AsyncIterable
 from logging import getLogger
 from typing import Any, Literal, NamedTuple, cast
 
-import httpx2
 from openai import (
     APIError,
     APIStatusError,
@@ -31,6 +30,10 @@ from inspect_ai.model._openai import (
     openai_classify_retry,
 )
 from inspect_ai.model._openai_responses import ResponsesModelInfo
+from inspect_ai.model._providers._openai_timeout import (
+    openai_client_timeout,
+    openai_http_timeout,
+)
 from inspect_ai.model._providers.openai_responses import generate_responses
 from inspect_ai.model._providers.util.chatapi import (
     ChatAPIHandler,
@@ -42,7 +45,7 @@ from inspect_ai.model._providers.util.llama31 import Llama31Handler
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util._json import JSON_SCHEMA_EXTENDED_FIELDS
 
-from ..._util.http_defaults_httpx2 import connect_timeout, default_client_kwargs
+from ..._util.http_defaults_httpx2 import default_client_kwargs
 from .._chat_message import ChatMessage, ChatMessageTool
 from .._generate_config import GenerateConfig
 from .._model import ModelAPI, RetryDecision
@@ -175,7 +178,9 @@ class OpenAICompatibleAPI(ModelAPI):
         self.strict_tools = strict_tools
 
         # store client_timeout for http client creation
-        self.client_timeout = client_timeout
+        self.client_timeout = openai_client_timeout(
+            client_timeout, model_args.pop("timeout", None)
+        )
 
         # store http_client and model_args for reinitialization
         self.http_client = model_args.pop("http_client", self._create_http_client())
@@ -190,18 +195,9 @@ class OpenAICompatibleAPI(ModelAPI):
         # than hand-building one: a client and its config objects must be the
         # same httpx flavor — a mismatch silently corrupts the timeout config
         # (#4837). Our kwargs win over its setdefaults.
-        if self.client_timeout is not None:
-            # client_timeout is the overall budget and must not shorten the
-            # connect deadline.
-            return DefaultAsyncHttpxClient(
-                **default_client_kwargs(
-                    timeout=httpx2.Timeout(
-                        timeout=self.client_timeout,
-                        connect=max(self.client_timeout, connect_timeout()),
-                    )
-                )
-            )
-        return DefaultAsyncHttpxClient(**default_client_kwargs())
+        return DefaultAsyncHttpxClient(
+            **default_client_kwargs(timeout=openai_http_timeout(self.client_timeout))
+        )
 
     def _create_client(self) -> AsyncOpenAI:
         return AsyncOpenAI(

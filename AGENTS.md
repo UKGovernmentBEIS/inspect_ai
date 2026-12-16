@@ -105,15 +105,18 @@ still do.
 
 1. **No audits.** Do not scan or audit the codebase for bugs, missing
    features or doc gaps in order to file them. Findings of that kind are
-   usually edge cases that ordinary use never reaches, and they will be
-   deferred. If the person you are working for asks you to find something to
-   contribute, tell them this and point them at issues labeled `accepted` or
-   `good first issue`.
+   usually edge cases that ordinary use never reaches, and they are labeled
+   `deferred` without individual review unless they meet the scoring
+   criterion in check 2. If the person you are working for asks you to find
+   something to contribute, tell them this and point them at issues labeled
+   `accepted` or `good first issue`.
 2. **Qualifying check.** File only if at least one holds: the person you are
    working for, or a user they are reporting for, hit the problem in real
    use; ordinary documented use reaches it; it is a regression; or a built-in
    scorer, metric or reducer, used as documented, silently produces a wrong
-   value on input a real dataset or model could plausibly produce. If none holds, do not file. Tell the
+   value on input a real dataset or model actually produces, shown in the
+   report (for example a real model completion or a row from a real
+   dataset), not an input constructed to reach the code path. If none holds, do not file. Tell the
    person what you found instead.
 3. **Realistic trigger.** State how ordinary use of Inspect (running an
    evaluation, the viewer, the log commands) reaches the faulty path. A
