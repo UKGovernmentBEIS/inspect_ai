@@ -8,7 +8,7 @@ from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Generator, Literal, overload
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import anyio
 import pytest
@@ -1110,7 +1110,11 @@ async def test_credential_refresh_is_not_provider_time(
 
     assert output.time == 2
     usage_hook.assert_awaited_once_with(
-        model_name=str(model), usage=output.usage, call_duration=2, retries=0
+        model_name=str(model),
+        usage=output.usage,
+        call_duration=2,
+        retries=0,
+        event_id=ANY,
     )
     assert sample_waiting_time() == 10 + (3 if reports_request_time else 0) + (
         1 if retry_again else 0
@@ -3068,29 +3072,39 @@ async def test_scoped_working_limit_around_eval_does_not_misattribute_to_sample(
     finally:
         _sample_timing.reset(outer_token)
 
-    # End-to-end: wrapping eval_async() in a standalone working_limit(0.8)
-    # lets the inner sample start and run under its own monitor, then cancels
-    # the eval via the outer scope without misattributing a sample working limit.
+    # End-to-end: wrapping eval_async() in a standalone working_limit lets the
+    # inner sample start and run under its own monitor, then cancels the eval
+    # via the outer scope without misattributing a sample working limit. The
+    # limit has no deadline while the eval starts, however slowly; once the
+    # solver runs it exceeds the limit and moves its deadline to now.
+    outer_limit = working_limit(float("inf"))
     solver_started = False
+    outer_error: LimitExceededError | None = None
 
     @solver
     def inner_sleep_solver() -> Solver:
         async def solve(state: TaskState, generate: Generate) -> TaskState:
-            nonlocal solver_started
+            nonlocal solver_started, outer_error
             solver_started = True
+            outer_limit._limit = 0.0
+            outer_error = outer_limit.check()
+            outer_scope = outer_limit._cancel_scope
+            assert outer_scope is not None
+            outer_scope.deadline = anyio.current_time()
             await anyio.sleep(5.0)
             return state
 
         return solve
 
-    with apply_limits([working_limit(0.8)], catch_errors=True):
+    with apply_limits([outer_limit], catch_errors=True):
         logs = await eval_async(
             Task(dataset=[Sample(input="inner")], solver=inner_sleep_solver()),
             model="mockllm/model",
             log_dir=str(tmp_path),
         )
 
-    assert solver_started
+    assert solver_started, "eval ended before the solver started"
+    assert outer_error is not None and outer_error.source is outer_limit
     assert all(
         log.status == "cancelled" and (not log.samples or log.samples[0].limit is None)
         for log in logs

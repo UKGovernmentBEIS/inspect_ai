@@ -73,7 +73,9 @@ report is correct. We accept issues that meet at least one of these:
   Tell us the last version that worked.
 - **It silently gives a wrong score.** A built-in scorer, metric or reducer,
   used as documented, produces a wrong value without an error, on input that
-  a real dataset or model could plausibly produce. We take these even when
+  a real dataset or model actually produces. Show that input in the report,
+  for example a real model completion or a row from a real dataset; an input
+  constructed to reach the code path does not count. We take these even when
   nobody has reported hitting one, because a silently wrong score is the
   failure nobody can report. Crashes, hangs, usage accounting, custom
   scorers and crafted inputs are judged by the other criteria.
@@ -82,8 +84,10 @@ Reports that are technically correct but meet none of these are usually
 labeled `deferred`. That covers most findings from reading or scanning the
 code: edge cases that need a mock model or a hand-built input to trigger,
 inconsistencies with no visible effect, and small gaps between the docs and
-the code. Deferred is not rejected. If you later hit the problem in real use,
-comment with what happened and we will look again.
+the code. Findings from reading or scanning the code are labeled `deferred`
+without individual review unless they meet the silently-wrong-score
+criterion above. Deferred is not rejected. If you later hit the problem in
+real use, comment with what happened and we will look again.
 
 Some changes make things worse even when they are correct. Tutorials and
 onboarding pages are simplified on purpose, and an extra option or warning

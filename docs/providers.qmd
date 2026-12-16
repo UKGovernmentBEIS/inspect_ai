@@ -683,8 +683,10 @@ For other model families, the default `max_tokens` on the `bedrock` provider is:
 | OpenAI GPT-OSS | 64,000 |
 | Amazon Nova 2 | 32,000 (no limit with `reasoning_effort="high"`, which Nova requires) |
 | Other Amazon Nova models | 10,000 |
-| Llama 3 | 4,096 (2,048 for the 8B and 70B models) |
-| Llama 4, Mistral Large, Mistral 7B | 8,192 |
+| Mistral Large 3 | 32,768 |
+| Llama 3.1 8B and 70B, Llama 3.3 70B | 8,192 |
+| Other Llama 3 models | 4,096 (2,048 for Llama 3 8B and 70B) |
+| Llama 4, other Mistral Large models, Mistral 7B | 8,192 |
 | Mixtral | 4,096 |
 | Writer Palmyra X4, X5 | 8,192 |
 | Any other family | no limit sent |
@@ -1541,7 +1543,7 @@ The `nnterp` provider works with Hugging Face models. For example:
 inspect eval arc.py --model nnterp/openai-community/gpt2
 ```
 
-The `nnterp` provider supports the following custom model args (other model args are forwarded to the constructor of the `StandardizedTransformer` class):
+The `nnterp` provider supports the following custom model args (other model args are forwarded to the constructor of the `StandardizedTransformer` class; `do_sample` is used for generation):
 
 | Model Arg | Description | Default |
 |--------------------|--------------------------|--------------------------|
@@ -1549,6 +1551,7 @@ The `nnterp` provider supports the following custom model args (other model args
 | `device_map` | Model device map. | "auto" |
 | `dtype` | Torch data type | float16 |
 | `hidden_states` | Provide hidden states in `ModelOutput.metadata` | False |
+| `do_sample` | Sample from the model distribution. Set to `False` for greedy decoding. | True |
 
 : {tbl-colwidths="\[30,45,25\]"}
 
@@ -1569,6 +1572,12 @@ eval(
     model="nnterp/openai-community/gpt2", 
     model_args={"device_map": 0, "hidden_states": True}
 )
+```
+
+To run greedily (for example with `temperature=0`), set `do_sample=false`:
+
+``` bash
+inspect eval arc.py --model nnterp/openai-community/gpt2 -M do_sample=false
 ```
 
 ## TransformerLens {#transformer-lens}
