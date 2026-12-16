@@ -4647,6 +4647,8 @@ def _record_with(kind: str, passed: dict[str, Any]) -> SentinelEvent:
         recorder.cancelled(context, "factory", step, "n", **passed)
     elif kind == "bypassed":
         recorder.bypassed(context, "factory", step, "n", **passed)
+    elif kind == "abstained":
+        recorder.abstained(context, "factory", step, "n", "f", **passed)
     else:
         recorder.superseded(context, "factory", step, decision, **passed)
 
@@ -4690,7 +4692,16 @@ FETCHED = (
 
 
 @pytest.mark.parametrize(
-    "kind", ["record", "observation", "failed", "cancelled", "bypassed", "superseded"]
+    "kind",
+    [
+        "record",
+        "observation",
+        "failed",
+        "cancelled",
+        "bypassed",
+        "superseded",
+        "abstained",
+    ],
 )
 @pytest.mark.parametrize("fetched", [FETCHED, ()], ids=["two calls", "no calls"])
 def test_an_event_has_the_fetches_the_runner_passes_with_its_record(
@@ -4722,6 +4733,9 @@ def test_an_event_has_the_fetches_the_runner_passes_with_its_record(
         ]
     else:
         assert event.fetches is None
+    if kind == "abstained":
+        # no function, so that an Inspect from before the status reads the log
+        assert (event.status, event.function) == ("abstained", None)
 
 
 @pytest.mark.parametrize(("action", "kept"), [("reject", 0), ("terminate", 1)])

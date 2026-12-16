@@ -311,15 +311,35 @@ def resolve_sentinel_endpoints(endpoints: SentinelEndpoints) -> dict[str, Any]:
     from inspect_sentinel._integration import read_endpoints
 
     if isinstance(endpoints, str):
-        if not exists(local_path(endpoints)):
+        # a `file://` URI is read by its decoded path, as it is looked for
+        path = local_path(endpoints)
+        if not exists(path):
             raise PrerequisiteError(
                 f"The sentinel endpoints file '{endpoints}' does not exist."
             )
         try:
-            return dict(read_endpoints(endpoints))
+            return dict(read_endpoints(path))
         except ValueError as ex:
-            raise PrerequisiteError(str(ex)) from ex
+            raise PrerequisiteError(_endpoints_file_error(endpoints, ex)) from None
     return dict(endpoints)
+
+
+def _endpoints_file_error(file: str, ex: ValueError) -> str:
+    # PyYAML's message quotes the line it stopped at, which may hold a header's
+    # value: say what is wrong and where, without the file's text
+    import yaml
+
+    cause = ex.__cause__
+    if not isinstance(cause, yaml.YAMLError):
+        return str(ex)
+    said = f"{file}: could not parse the file"
+    if isinstance(cause, yaml.MarkedYAMLError):
+        if cause.problem:
+            said += f": {cause.problem}"
+        if cause.problem_mark is not None:
+            mark = cause.problem_mark
+            said += f" (line {mark.line + 1}, column {mark.column + 1})"
+    return said
 
 
 def merge_sentinel_endpoints(

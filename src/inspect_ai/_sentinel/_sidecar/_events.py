@@ -139,8 +139,11 @@ def record_sidecar_reports(
             )
             continue
         # the questions go with the root's report, and not with the record of
-        # a function of the root that abstained after calling endpoints
-        reports = [r for r in step.recorded if r.get("kind") != "abstained"]
+        # a function of the root that abstained after calling endpoints,
+        # unless the step has no other record
+        reports = [
+            r for r in step.recorded if r.get("kind") != "abstained"
+        ] or step.recorded
         reviewed = next(
             (r for r in reports if r.get("path", "") == ""),
             reports[-1] if reports else None,

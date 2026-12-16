@@ -1176,7 +1176,9 @@ class _Recorder:
         # inspect_sentinel's runner calls this (its `AbstainedRecorder`) for a
         # function that returned None after calling `Host.fetch`, so the calls
         # are recorded with it. The event names no function: an Inspect from
-        # before this status refuses a function on a status it does not know
+        # before this status refuses a function on a status it does not know.
+        # That Inspect reads the log, but replays a root's abstained event as
+        # a step whose judging didn't finish
         self._emit(
             context, factory, step, _factory_kind(factory), "abstained", times=times
         )

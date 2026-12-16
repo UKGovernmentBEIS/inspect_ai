@@ -5979,6 +5979,36 @@ def test_a_sidecars_abstained_record_is_an_abstained_event_with_its_fetches(
     assert _review_ids(events) == [None, None, ["q_1"]]
 
 
+def test_a_step_with_only_an_abstained_record_keeps_its_question() -> None:
+    # a protocol that asked a person, called an endpoint and returned None
+    judgment = _fetching_judgment(trimmed=False)
+    [step] = judgment["steps"]
+    step["decision"] = {"action": "proceed"}
+    step["recorded"] = [
+        {
+            "kind": "abstained",
+            "path": "",
+            "factory": "asks_first",
+            "name": "asks_first",
+            "function": "ask",
+            "family": "decision",
+            "fetches": step["recorded"][0]["fetches"][:1],
+        }
+    ]
+    judgment.pop("proposed")
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(calls=[("call_1", "weather", {"city": "Oslo"})], judgment=judgment),
+            Turn(),
+        ]
+    )
+
+    events = _sentinel_events(_run_agent(stand_in))
+
+    assert [e.status for e in events] == ["abstained"]
+    assert _review_ids(events) == [["q_1"]]
+
+
 @pytest.mark.parametrize(
     ("field", "value", "error"),
     [
