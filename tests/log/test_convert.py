@@ -1482,6 +1482,40 @@ def test_s3_destination_whose_key_changes_is_refused(
             )
 
 
+@pytest.mark.parametrize("slash", ["", "/"])
+@pytest.mark.parametrize("converter", ["atif", "eee"])
+def test_s3_bucket_root_converts(
+    tmp_path: pathlib.Path, mock_s3: None, converter: str, slash: str
+) -> None:
+    """`s3://bucket` names the bucket root, as `s3://bucket/` does."""
+    log = inspect_eval(
+        Task(dataset=[Sample(input="hi", target="x")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )[0]
+    assert log.location
+    bucket = f"root-{converter}{'-slash' if slash else ''}"
+    s3 = boto3.client("s3")
+    s3.create_bucket(
+        Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": "us-west-1"}
+    )
+    s3.upload_file(log.location, bucket, "run.eval")
+    output_dir = tmp_path / "out"
+    convert_eval_logs(
+        f"s3://{bucket}{slash}",
+        "atif"
+        if converter == "atif"
+        else EEEOptions(
+            organization_name="Acme",
+            evaluator_relationship="other",
+            model_developer="Mock",
+        ),
+        str(output_dir),
+    )
+    assert any(p.suffix == ".json" for p in output_dir.rglob("*"))
+
+
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 @pytest.mark.parametrize("converter", ["atif", "eee"])
 def test_s3_source_whose_key_changes_is_refused(

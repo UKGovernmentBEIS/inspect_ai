@@ -38,6 +38,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
+from inspect_ai.model._model import MEDIA_PLACEHOLDERS
 from inspect_ai.tool._tool import ToolResult
 from inspect_ai.tool._tool_info import ToolInfo
 
@@ -223,18 +224,35 @@ def _answer_saved(event: ModelEvent, saved: set[str]) -> bool:
 def _serving_model(event: ModelEvent) -> str:
     """The model that served a call: the requested model unless the response names another.
 
-    An Anthropic refusal fallback names its model in `output.fallback`. A
-    Bedrock prompt router names the model it invoked as the output's model,
-    which is otherwise the requested one.
+    An Anthropic refusal fallback names its model in `output.fallback`. When
+    the requested name is a route or a deployment (`_ROUTES`), the output's
+    model is the one that served the call. The name keeps the requested
+    provider (and service) prefix. A direct call keeps the requested name,
+    even when the output names a dated snapshot of it.
     """
-    provider, _, requested = event.model.partition("/")
+    provider = event.model.partition("/")[0]
     if event.output.fallback is not None:
         served = event.output.fallback.fallback_model
-    elif provider == "bedrock":
-        served = event.output.model
-    else:
+        return f"{provider}/{served}" if served else event.model
+    route = next(
+        (m for pattern in _ROUTES if (m := pattern.fullmatch(event.model))), None
+    )
+    reported = event.output.model
+    if route is None or not reported or reported == route["name"]:
         return event.model
-    return event.model if served in ("", requested) else f"{provider}/{served}"
+    return f"{route['prefix']}{reported}"
+
+
+_ROUTES = [
+    # a prompt router reports the model it invoked
+    re.compile(r"(?P<prefix>bedrock/)(?P<name>.+)"),
+    # routers (openrouter/auto) and fallback lists; `:free` names a variant
+    re.compile(r"(?P<prefix>openrouter/)(?P<name>[^:]+)(:.*)?"),
+    re.compile(r"(?P<prefix>fireworks/)(?P<name>.*/routers/.+)"),
+    # a deployment name need not name the model it serves
+    re.compile(r"(?P<prefix>(openai|anthropic)/azure/)(?P<name>.+)"),
+    re.compile(r"(?P<prefix>azureai/)(?P<name>.+)"),
+]
 
 
 def _alternatives(
@@ -472,8 +490,9 @@ class _SpanBuilder:
         seen: set[str],
         open_calls: dict[str, _Draft],
     ) -> None:
-        self._join_bridged(event.input, open_calls)
-        drafts.extend(_input_steps(event.input, seen, self.context.images))
+        messages = _restore_tool_media(event.input)
+        self._join_bridged(messages, open_calls)
+        drafts.extend(_input_steps(messages, seen, self.context.images))
         if _call_failed(event) or not event.output.choices:
             return
 
@@ -642,20 +661,69 @@ def _message_key(message: ChatMessage) -> str:
     return message.id or f"{message.role}:{message.text}"
 
 
+def _restore_tool_media(messages: list[ChatMessage]) -> list[ChatMessage]:
+    """`messages` with the tool media that a provider moved to a user message put back.
+
+    A provider that takes no media in tool results replaces each image or
+    document with a placeholder and moves it, in order, to a user message
+    with `tool_call_id` after the results (see
+    `tool_result_media_as_user_message()`). Merging consecutive user messages
+    can add the user's own content after it. Each item goes back in place of
+    its placeholder, and the user message keeps the rest, if any.
+    """
+    restored = list(messages)
+    for index, message in enumerate(messages):
+        if not (
+            isinstance(message, ChatMessageUser)
+            and message.tool_call_id
+            and isinstance(message.content, list)
+        ):
+            continue
+        media = list(message.content)
+        start = index
+        while start > 0 and isinstance(messages[start - 1], ChatMessageTool):
+            start -= 1
+        for position in range(start, index):
+            tool = restored[position]
+            assert isinstance(tool, ChatMessageTool)
+            if tool.tool_call_id not in message.tool_call_id or not isinstance(
+                tool.content, list
+            ):
+                continue
+            content: list[Content] = []
+            for part in tool.content:
+                media_type = (
+                    _MEDIA_TYPES.get(part.text)
+                    if isinstance(part, ContentText)
+                    else None
+                )
+                if (
+                    media_type is not None
+                    and media
+                    and isinstance(media[0], media_type)
+                ):
+                    content.append(media.pop(0))
+                else:
+                    content.append(part)
+            restored[position] = tool.model_copy(update={"content": content})
+        restored[index] = message.model_copy(update={"content": media})
+    return [
+        message
+        for message in restored
+        if not (isinstance(message, ChatMessageUser) and message.content == [])
+    ]
+
+
+_MEDIA_TYPES = {placeholder: kind for kind, placeholder in MEDIA_PLACEHOLDERS.items()}
+
+
 def _input_steps(
     messages: list[ChatMessage], seen: set[str], images: dict[str, bytes]
 ) -> list[_Draft]:
-    """Steps for the system and user messages not seen before in this trajectory.
-
-    A user message that names tool calls (`tool_call_id`) is not the user's:
-    a provider that takes no media in tool results moves it there (see
-    `tool_result_media_as_user_message()`), and the tool's result keeps it.
-    """
+    """Steps for the system and user messages not seen before in this trajectory."""
     drafts: list[_Draft] = []
     for message in messages:
-        if not isinstance(message, ChatMessageSystem | ChatMessageUser) or (
-            isinstance(message, ChatMessageUser) and message.tool_call_id
-        ):
+        if not isinstance(message, ChatMessageSystem | ChatMessageUser):
             continue
         key = _message_key(message)
         if key in seen:

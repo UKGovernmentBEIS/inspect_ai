@@ -73,7 +73,10 @@ from inspect_ai.model import (
     ModelUsage,
     get_model,
 )
-from inspect_ai.model._model import tool_result_media_as_user_message
+from inspect_ai.model._model import (
+    collapse_consecutive_user_messages,
+    tool_result_media_as_user_message,
+)
 from inspect_ai.model._openrouter_reasoning import (
     OPENROUTER_REASONING_DETAILS_SIGNATURE,
 )
@@ -836,7 +839,16 @@ def test_atif_references_a_deepagent_subagent_once(
     assert references == [(["agent"], "Dispatched AGENT-1." if background else "sub")]
 
 
-def test_atif_keeps_tool_media_on_the_tool_result(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("shape", ["tool-event", "bridged", "merged-question"])
+def test_atif_keeps_tool_media_on_the_tool_result(
+    tmp_path: pathlib.Path, shape: str
+) -> None:
+    """A provider moves tool media to a user message linked by `tool_call_id`.
+
+    With no `ToolEvent` (a bridged agent's own tool), only the later model
+    input holds the screenshot. Bedrock merges that message with the user's
+    next one.
+    """
     image = f"data:image/png;base64,{PNG}"
     user = ChatMessageUser(
         content=[ContentText(text="Look."), ContentImage(image=image)]
@@ -846,14 +858,26 @@ def test_atif_keeps_tool_media_on_the_tool_result(tmp_path: pathlib.Path) -> Non
         ContentText(text="Screenshot:"),
         ContentImage(image=image),
     ]
+    question = [ChatMessageUser(content="What color is it?")]
     sent = tool_result_media_as_user_message(
-        [user, call, ChatMessageTool(content=result, tool_call_id="c1")],
+        [
+            user,
+            call,
+            ChatMessageTool(content=result, tool_call_id="c1"),
+            *(question if shape == "merged-question" else []),
+        ],
         (ContentImage,),
     )
+    if shape == "merged-question":
+        sent = collapse_consecutive_user_messages(sent)
     assert isinstance(sent[-1], ChatMessageUser) and sent[-1].tool_call_id == ["c1"]
     events: list[Event] = [
         model_event([user], call),
-        tool_event("c1", result, function="screenshot"),
+        *(
+            []
+            if shape == "bridged"
+            else [tool_event("c1", result, function="screenshot")]
+        ),
         model_event(sent, assistant("done")),
     ]
     steps = convert(tmp_path, events)["steps"]
@@ -867,7 +891,12 @@ def test_atif_keeps_tool_media_on_the_tool_result(tmp_path: pathlib.Path) -> Non
     ]
     path = f"images/{hashlib.sha256(PNG_BYTES).hexdigest()}.png"
     assert images == [("user", path), ("agent", path)]
-    assert [s["source"] for s in steps] == ["user", "agent", "agent"]
+    [observation] = results(steps[1])
+    assert observation["source_call_id"] == "c1"
+    assert [(s["source"], s["message"]) for s in steps[2:]] == [
+        *([("user", "What color is it?")] if shape == "merged-question" else []),
+        ("agent", "done"),
+    ]
 
 
 def test_atif_names_the_model_that_served_a_call(tmp_path: pathlib.Path) -> None:
@@ -914,6 +943,10 @@ def test_atif_names_the_model_that_served_a_call(tmp_path: pathlib.Path) -> None
             bedrock_output("amazon.nova-lite-v1:0", None),
         ),
         ("openai/gpt-4o", snapshot),
+        *(
+            (requested, ModelOutput.from_content(reported, "hi"))
+            for requested, reported, _ in ROUTES
+        ),
     ]
     events: list[Event] = [
         ModelEvent(
@@ -932,7 +965,42 @@ def test_atif_names_the_model_that_served_a_call(tmp_path: pathlib.Path) -> None
         f"bedrock/{invoked}",
         "bedrock/amazon.nova-lite-v1:0",
         "openai/gpt-4o",
+        *(served for _, _, served in ROUTES),
     ]
+
+
+# requested model, model the response reports, model the step names; from
+# the provider cases in tests/model/test_canonical_names.py
+ROUTES = [
+    (
+        "openrouter/openrouter/auto",
+        "anthropic/claude-sonnet-4",
+        "openrouter/anthropic/claude-sonnet-4",
+    ),
+    ("openrouter/openai/gpt-4o:free", "openai/gpt-4o", "openrouter/openai/gpt-4o:free"),
+    (
+        "fireworks/accounts/fireworks/routers/kimi-fast-latest",
+        "accounts/fireworks/models/kimi-k3-fast",
+        "fireworks/accounts/fireworks/models/kimi-k3-fast",
+    ),
+    (
+        "fireworks/accounts/fireworks/models/kimi-k3",
+        "kimi-k3",
+        "fireworks/accounts/fireworks/models/kimi-k3",
+    ),
+    (
+        "openai/azure/my-deployment",
+        "gpt-4o-mini-2024-07-18",
+        "openai/azure/gpt-4o-mini-2024-07-18",
+    ),
+    ("openai/azure/my-deployment", "my-deployment", "openai/azure/my-deployment"),
+    ("anthropic/azure/my-claude", "claude-opus-5-5", "anthropic/azure/claude-opus-5-5"),
+    (
+        "azureai/my-deployment",
+        "gpt-4o-mini-2024-07-18",
+        "azureai/gpt-4o-mini-2024-07-18",
+    ),
+]
 
 
 @pytest.mark.parametrize(
