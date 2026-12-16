@@ -538,7 +538,9 @@ eval with no closing record is inconclusive, also after a retry closes.
     the host as httpx parses it: `localhost`, a name under `.localhost`, or
     a loopback IP, IPv4-mapped included. Any `409` fails, also after a
     retry, as any `412` does on S3; after a retry the error says the record
-    may be the eval's own write. A transport failure, after any
+    may be the eval's own write. The status decides once the headers
+    arrive: only a `200` read or listing reads the body, so a body cut off
+    after a `201` or a refusal does not repeat the request. A transport failure, after any
     retries, is a store error that names only the request and the
     exception class, with a fixed hint and no retry when a certificate
     check failed. An explicit port must be 1–65535: a server may take

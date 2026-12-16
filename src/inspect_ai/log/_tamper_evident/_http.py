@@ -88,7 +88,7 @@ def _wait_to_retry(attempt: int, deadline: float) -> bool:
     if time.monotonic() + wait >= deadline:
         return False
     time.sleep(wait)
-    return True
+    return time.monotonic() < deadline
 
 
 def _is_cert_failure(ex: BaseException) -> bool:
@@ -164,15 +164,21 @@ class HttpStore(TamperEvidentStore):
                 f"cannot have (allowed: letters, digits and ._~+/=-). Check "
                 f"{TOKEN_ENV} for a trailing newline or space."
             )
-        return http_client(self.url, token)
+        return http_client(self._base, token)
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> "_Response":
+    def _request(
+        self, method: str, path: str, read_body: bool = False, **kwargs: Any
+    ) -> "_Response":
         """``method`` with retries on a network error, a timeout or a 5xx.
 
         At most ``HTTP_MAX_ATTEMPTS`` attempts, with exponential backoff and
         jitter. No attempt or wait starts after ``HTTP_DEADLINE`` seconds, but
         an attempt that starts before it can end after it, by up to its
         timeouts. A ``4xx`` is not retried.
+
+        The status decides once the headers arrive. The body is read only for
+        a ``200`` when ``read_body``; any other response is closed unread, so
+        a body cut off after a ``201`` or a refusal does not repeat the request.
 
         Raises:
            TamperEvidentStoreError: A transport failure, after any retries. Its
@@ -184,9 +190,17 @@ class HttpStore(TamperEvidentStore):
         while True:
             attempt += 1
             try:
-                response = self._client.request(
-                    method, f"{self._base}/{path}", **kwargs
+                response = self._client.send(
+                    self._client.build_request(
+                        method, f"{self._base}/{path}", **kwargs
+                    ),
+                    stream=True,
                 )
+                try:
+                    if read_body and response.status_code == 200:
+                        response.read()
+                finally:
+                    response.close()
             except httpx.HTTPError as ex:
                 cert_failure = _is_cert_failure(ex)
                 if cert_failure or not (
@@ -252,7 +266,7 @@ class HttpStore(TamperEvidentStore):
 
     def versions(self) -> list[RecordVersion]:
         """Every key in the store, each with no version: a key's value never changes."""
-        r = self._request("GET", "keys")
+        r = self._request("GET", "keys", read_body=True)
         if r.status != 200:
             raise TamperEvidentStoreError(
                 f"Tamper-evident store listing failed: {r.describe()}"
@@ -267,7 +281,7 @@ class HttpStore(TamperEvidentStore):
 
     def read(self, key: str, version: str | None) -> bytes:
         """The record's bytes. ``version`` is always None: ``versions()`` lists none."""
-        r = self._request("GET", "records", params={"key": key})
+        r = self._request("GET", "records", read_body=True, params={"key": key})
         if r.status != 200:
             raise TamperEvidentStoreError(
                 f"Tamper-evident store read of '{key}' failed: {r.describe()}"

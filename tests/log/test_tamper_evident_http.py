@@ -14,6 +14,7 @@ import traceback
 import tracemalloc
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -342,6 +343,16 @@ async def test_put_of_small_chunks_assembled_in_one_buffer() -> None:
     assert peak - before < 4 * size
 
 
+def test_get_of_folder_or_through_record_is_404(endpoint: str) -> None:
+    """``e`` names a folder and ``e/start/extra`` passes through a record: no record, not a server error."""
+    HttpStore(f"{endpoint}/{STORE}", APPEND_TOKEN).write("e/start", b"x")
+    for key in ["e", "e/start/extra"]:
+        r = httpx.get(
+            _records(endpoint), params={"key": key}, headers=_auth(READ_TOKEN)
+        )
+        assert r.status_code == 404, key
+
+
 @pytest.mark.skipif(
     sys.platform == "win32" or os.geteuid() == 0,
     reason="needs POSIX permissions that bind the user",
@@ -526,6 +537,35 @@ def _cut_off(status: int) -> httpx.Response:
     return httpx.Response(status, stream=_CutOffBody())
 
 
+def test_body_cut_off_after_201_is_a_write(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    """The ``201`` headers confirm the write: no retry, which would get ``409``."""
+    requests = transport(lambda request: _cut_off(201))
+    HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert requests == ["PUT"]
+
+
+def test_body_cut_off_after_probe_refusals(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    statuses = {"PUT": 409, "GET": 403, "DELETE": 405}
+    requests = transport(lambda request: _cut_off(statuses[request.method]))
+    HttpStore(STORE_URL, "t").probe_append_only("e/start", b"{}")
+    assert requests == ["PUT", "GET", "DELETE"]
+
+
+def test_unexpected_201_with_cut_off_body_fails_probe(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    """A store that accepts the duplicate write fails the probe, also when the ``201`` body is cut off."""
+    answers = [_cut_off(201), httpx.Response(409)]
+    requests = transport(lambda request: answers.pop(0))
+    with pytest.raises(TamperEvidentStoreError, match="write again got HTTP 201"):
+        HttpStore(STORE_URL, "t").probe_append_only("e/start", b"{}")
+    assert requests == ["PUT"]
+
+
 def test_body_cut_off_on_read_is_retried(
     transport: Callable[[Handler], list[str]],
 ) -> None:
@@ -539,6 +579,25 @@ def test_deadline_stops_retries(
     transport: Callable[[Handler], list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("inspect_ai.log._tamper_evident._http.HTTP_DEADLINE", 0.0)
+    requests = transport(_answers(503))
+    with pytest.raises(TamperEvidentStoreError, match="HTTP 503"):
+        HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert len(requests) == 1
+
+
+def test_late_wake_up_stops_retries(
+    transport: Callable[[Handler], list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No attempt starts after the deadline, also when the backoff sleep wakes late."""
+    clock = [0.0]
+
+    def oversleep(seconds: float) -> None:
+        clock[0] += 3600.0
+
+    monkeypatch.setattr(
+        "inspect_ai.log._tamper_evident._http.time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=oversleep),
+    )
     requests = transport(_answers(503))
     with pytest.raises(TamperEvidentStoreError, match="HTTP 503"):
         HttpStore(STORE_URL, "t").write("e/start", b"{}")
@@ -646,6 +705,11 @@ def test_loopback_hosts_skip_proxies(host: str, loopback: bool) -> None:
     netloc = f"[{host}]" if ":" in host else host
     client = http_client(f"http://{netloc}:8000/evals", "t")
     assert client.trust_env is not loopback
+
+
+def test_proxy_check_uses_request_host() -> None:
+    """With a leading space httpx reads no host from the URL, but requests go to ``localhost``."""
+    assert HttpStore(" http://localhost/demo", "t")._client.trust_env is False
 
 
 def test_jitter_leaves_module_rng_alone(
