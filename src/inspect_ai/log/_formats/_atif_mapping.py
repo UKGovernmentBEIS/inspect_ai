@@ -4,7 +4,7 @@ import base64
 import hashlib
 import posixpath
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import version as package_version
 from logging import getLogger
@@ -26,6 +26,7 @@ from inspect_ai.event._timeline import (
     timeline_build,
 )
 from inspect_ai.event._tool import ToolEvent
+from inspect_ai.event._tree import EventTreeNode, EventTreeSpan, event_tree
 from inspect_ai.log._file import read_eval_log_async
 from inspect_ai.log._log import EvalLog, EvalSample
 from inspect_ai.model._chat_message import (
@@ -123,8 +124,17 @@ def sample_trajectory(
     to the trajectory file).
     """
     version = header.eval.packages.get(PKG_NAME) or package_version(PKG_NAME)
+    events = _without_scorer_steps(sample.events)
+    root = timeline_build(events).root
+    root.content.extend(_unwrapped_events(events, root))
     built = _SpanBuilder(
-        timeline_build(_without_scorer_steps(sample.events)).root, version, images
+        root,
+        _Context(
+            version=version,
+            images=images,
+            positions={id(event): index for index, event in enumerate(events)},
+            saved={message.id for message in sample.messages if message.id},
+        ),
     )
     steps = built.steps()
     if not steps:
@@ -156,6 +166,50 @@ def sample_trajectory(
     )
 
 
+def _unwrapped_events(events: list[Event], root: TimelineSpan) -> list[TimelineEvent]:
+    """The solver's own events that the timeline leaves out.
+
+    When the solvers hold a single agent, the timeline makes that agent the
+    root and leaves out the events of the solver spans around it, such as a
+    solver's own model calls before and after it runs the agent. They belong
+    to the root. Agent and tool spans are not searched: the timeline keeps
+    their events.
+    """
+    solvers = next(
+        (
+            item
+            for item in event_tree(events)
+            if isinstance(item, EventTreeSpan) and item.name == "solvers"
+        ),
+        None,
+    )
+    if solvers is None:
+        return []
+    kept = {id(event) for event in _timeline_events(root)}
+    return [
+        TimelineEvent(event=event)
+        for event in _own_events(solvers.children)
+        if isinstance(event, ModelEvent | ToolEvent | CompactionEvent)
+        and id(event) not in kept
+    ]
+
+
+def _own_events(items: Sequence[EventTreeNode]) -> Iterator[Event]:
+    for item in items:
+        if not isinstance(item, EventTreeSpan):
+            yield item
+        elif item.type not in ("agent", "tool"):
+            yield from _own_events(item.children)
+
+
+def _timeline_events(span: TimelineSpan) -> Iterator[Event]:
+    for item in [*span.content, *span.branches]:
+        if isinstance(item, TimelineSpan):
+            yield from _timeline_events(item)
+        else:
+            yield item.event
+
+
 def _without_scorer_steps(events: list[Event]) -> list[Event]:
     """`events` without scorer step regions.
 
@@ -180,6 +234,19 @@ def _agent_name(header: EvalLog) -> str:
     return eval_plan_agent_name(header.plan) or PKG_NAME
 
 
+@dataclass(frozen=True)
+class _Context:
+    """What the spans of one sample's timeline share."""
+
+    version: str
+    images: dict[str, bytes]
+    """Images held inline in the sample, by path relative to the trajectory file."""
+    positions: dict[int, int]
+    """The position in the transcript of each event, by `id()`."""
+    saved: set[str]
+    """The ids of the messages of the sample's conversation."""
+
+
 @dataclass
 class _Draft:
     """A step under construction."""
@@ -191,12 +258,12 @@ class _Draft:
 class _SpanBuilder:
     """The steps and subagents of one agent span of a timeline."""
 
-    def __init__(
-        self, span: TimelineSpan, version: str, images: dict[str, bytes]
-    ) -> None:
-        self.version = version
-        self.images = images
-        self.items = _flatten(span.content)
+    def __init__(self, span: TimelineSpan, context: _Context) -> None:
+        self.context = context
+        self.items = sorted(
+            _flatten(span.content, context.saved),
+            key=lambda item: _position(item, context.positions),
+        )
         self.tools: dict[str, ToolInfo] = {}
         self.subagents: list[atif.Trajectory] = []
         self.subagent_ids: set[str] = set()
@@ -208,7 +275,7 @@ class _SpanBuilder:
                     self.subagent_ids.add(item.id)
 
     def _subagent(self, span: TimelineSpan) -> atif.Trajectory | None:
-        built = _SpanBuilder(span, self.version, self.images)
+        built = _SpanBuilder(span, self.context)
         steps = built.steps()
         if not steps:
             return None
@@ -217,7 +284,7 @@ class _SpanBuilder:
             trajectory_id=span.id,
             agent=atif.Agent(
                 name=span.name,
-                version=self.version,
+                version=self.context.version,
                 tool_definitions=_tool_definitions(built.tools),
             ),
             steps=steps,
@@ -285,7 +352,7 @@ class _SpanBuilder:
         open_calls: dict[str, _Draft],
     ) -> None:
         self._join_bridged(event.input, open_calls)
-        drafts.extend(_input_steps(event.input, seen, self.images))
+        drafts.extend(_input_steps(event.input, seen, self.context.images))
         if _call_failed(event) or not event.output.choices:
             return
 
@@ -302,7 +369,7 @@ class _SpanBuilder:
                 "source": "agent",
                 "timestamp": event.timestamp.isoformat(),
                 "model_name": event.model,
-                "message": _content(message.content, self.images),
+                "message": _content(message.content, self.context.images),
                 "reasoning_content": readable_reasoning(message),
                 "reasoning_effort": event.config.reasoning_effort,
                 "tool_calls": [
@@ -339,7 +406,7 @@ class _SpanBuilder:
                     source_call_id=call_id,
                     content=reply.error.message
                     if reply.error is not None and not reply.text
-                    else _content(reply.content, self.images),
+                    else _content(reply.content, self.context.images),
                 )
             )
 
@@ -361,7 +428,9 @@ class _SpanBuilder:
         draft.results.append(
             atif.ObservationResult(
                 source_call_id=call_id,
-                content=_content(content, self.images) if content is not None else None,
+                content=_content(content, self.context.images)
+                if content is not None
+                else None,
                 subagent_trajectory_ref=ref,
             )
         )
@@ -382,7 +451,7 @@ class _SpanBuilder:
             context["boundary"] = "replace"
             results = [
                 atif.ObservationResult(
-                    content=_content(message.content, self.images),
+                    content=_content(message.content, self.context.images),
                     extra={"role": message.role},
                 )
                 for message in later.input
@@ -395,25 +464,48 @@ class _SpanBuilder:
 
 
 def _flatten(
-    content: Sequence[TimelineEvent | TimelineSpan],
+    content: Sequence[TimelineEvent | TimelineSpan], saved: set[str]
 ) -> list[TimelineEvent | TimelineSpan]:
-    """The agent's own items in order.
+    """The agent's own items.
 
-    Utility spans, init and scoring spans and branches give no steps. Other
-    spans that are not agent spans are flattened into the agent.
+    Init and scoring spans and branches give no steps. A utility span gives
+    only the model calls whose answer is in the conversation (`saved`): the
+    timeline takes a real answer under `max_tokens=1` for a cache warmup.
+    Other spans that are not agent spans are flattened into the agent.
     """
     items: list[TimelineEvent | TimelineSpan] = []
     for item in content:
-        if isinstance(item, TimelineSpan):
-            if item.utility or item.span_type in ("init", "scorers", "branch"):
-                continue
-            if item.span_type == "agent":
-                items.append(item)
-            else:
-                items.extend(_flatten(item.content))
+        if not isinstance(item, TimelineSpan):
+            items.append(item)
+        elif item.utility:
+            items.extend(
+                TimelineEvent(event=event)
+                for event in _timeline_events(item)
+                if isinstance(event, ModelEvent)
+                and event.output.choices
+                and event.output.message.id in saved
+            )
+        elif item.span_type in ("init", "scorers", "branch"):
             continue
-        items.append(item)
+        elif item.span_type == "agent":
+            items.append(item)
+        else:
+            items.extend(_flatten(item.content, saved))
     return items
+
+
+def _position(item: TimelineEvent | TimelineSpan, positions: dict[int, int]) -> int:
+    """An item's position in the transcript (a span's is its first event's).
+
+    The timeline does not keep transcript order: it puts a solver's events
+    before the agents it runs.
+    """
+    if isinstance(item, TimelineEvent):
+        return positions.get(id(item.event), len(positions))
+    return min(
+        (_position(child, positions) for child in item.content),
+        default=len(positions),
+    )
 
 
 def _is_agent_call(event: ModelEvent) -> bool:

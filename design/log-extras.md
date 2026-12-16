@@ -209,7 +209,7 @@ samples file and no `detailed_evaluation_results`, with a warning unless
 Every `metadata`, `additional_details` and tool-call argument value in EEE is
 a string. Inspect values that are not strings are JSON-encoded. EEE files are
 strict JSON: a metric whose value is NaN or infinite gives no result, with a
-warning.
+warning. Its uncertainty estimates then become their own results.
 
 | EEE | From Inspect |
 |---|---|
@@ -220,7 +220,7 @@ warning.
 | `eval_library` | `inspect_ai` and its version from the log; `eval_id` in `additional_details` |
 | `model_info` | `name` is the Inspect model name; `id` and `developer` as in [Model identity](#model-identity); `additional_details` has `deployment_type` and `model_availability`, both `"unknown"` |
 | `evaluation_results[]` | One per metric of each entry in `results.scores`, except the uncertainty metrics below. `evaluation_name` is the task name. `evaluation_result_id` is `<scorer>[/<key>][/<reducer>]/<metric>`: `<key>` is the entry name when it differs from the scorer (a dict-valued score), `<reducer>` is set when the entry has one. Duplicate ids raise |
-| `score_details.uncertainty` | `stderr` (method `analytic`), else `bootstrap_stderr` (method `bootstrap`), as `standard_error`, and `std` as `standard_deviation`, of the entry's `accuracy` or `mean` result, each the first of its name. Other estimates (a second `stderr`, such as `stderr(cluster=...)`, or a `bootstrap_stderr` beside `stderr`) are their own results, as are all of them in an entry with neither |
+| `score_details.uncertainty` | `stderr` (method `analytic`), else `bootstrap_stderr` (method `bootstrap`), as `standard_error`, and `std` as `standard_deviation`, of the entry's `accuracy` or `mean` result when that result is finite, each the first of its name. Other estimates (a second `stderr`, such as `stderr(cluster=...)`, or a `bootstrap_stderr` beside `stderr`) are their own results, as are all of them in an entry with neither |
 | `evaluation_results[].source_data` | `source_type: "other"`; `dataset_name` is `eval.dataset.name`, else the task name; the dataset location in `additional_details` |
 | `metric_config` | `metric_name` is the Inspect metric name. `lower_is_better` is required by EEE, but Inspect metrics carry no direction. How each metric gets one is open (see [EvalEval open questions](#evaleval-eee), 3) |
 | Instance row | One per sample, epoch and `results.scores` entry, under the entry's first result that covers all of its samples (an entry with no such result gives no rows): that epoch's own score for the entry's scorer, its transcript, and `metadata.epoch`. For a dict value, the row takes the key that the result's `aggregate()` metric records (alone, inside `grouped()` or around it), else the entry's key; a sample whose score lacks that key gets no row for the result, with a warning that names the result. Each row carries `schema_version`, the aggregate's `evaluation_id` and `model_info.id` (as `model_id`), the result's `evaluation_result_id` and `evaluation_name`, and the sample id as a string. Rows are per epoch and need not average to the aggregate |
@@ -305,6 +305,20 @@ keeps a bridged call that its agent marked as utility (`ModelEvent.utility`)
 as an agent turn; the converter drops it too, unless it issued tool calls (as
 the viewer does). A utility call that neither detects becomes an agent step.
 
+The converter corrects the timeline in three ways:
+
+- Steps follow the transcript. The timeline puts a solver's own events
+  before the agents the solver chain runs, so with a critic agent between two
+  `generate()` solvers the revision came before the critique.
+- When the solvers hold a single agent, the timeline makes that agent the
+  root and leaves out the events of the solver spans around it, such as a
+  solver's own model calls before and after `run()`. The converter adds them
+  back to the root.
+- The timeline takes a model call with `max_tokens=1` and a one-word prompt
+  for a cache warmup and marks it utility. The converter keeps such a call
+  when its answer is in the sample's messages, so a real one-token answer
+  survives and a warmup does not.
+
 | Inspect | ATIF |
 |---|---|
 | A system or user message, the first time its id is in a call's input | `source: "system"` / `"user"` step |
@@ -364,7 +378,8 @@ whether readable text is the full reasoning or a provider's summary
 
 ### Lost
 
-- Scorer calls, utility calls without tool calls and replayed branches;
+- Scorer calls, utility calls without tool calls (except a one-token answer
+  in the sample's messages) and replayed branches;
   sandbox, state, store and info events.
 - Attempts before a sample's last error retry (`sample.error_retries`).
 - Cache-write tokens and reasoning tokens as separate counts; reasoning token

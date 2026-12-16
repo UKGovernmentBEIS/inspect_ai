@@ -16,7 +16,16 @@ from inspect_ai._cli.log import convert_command
 from inspect_ai._util.content import ContentImage, ContentReasoning, ContentText
 from inspect_ai._util.error import EvalError
 from inspect_ai._util.file import filesystem
-from inspect_ai.agent import as_tool, handoff, react
+from inspect_ai.agent import (
+    Agent,
+    AgentState,
+    agent,
+    as_solver,
+    as_tool,
+    handoff,
+    react,
+    run,
+)
 from inspect_ai.dataset import Sample
 from inspect_ai.event import (
     CompactionEvent,
@@ -59,6 +68,7 @@ from inspect_ai.model._openrouter_reasoning import (
     OPENROUTER_REASONING_DETAILS_SIGNATURE,
 )
 from inspect_ai.scorer import Score, includes
+from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
 from inspect_ai.tool import ToolCall, ToolCallError, ToolInfo, ToolParams, tool
 
 SYSTEM = ChatMessageSystem(content="You are helpful.")
@@ -535,6 +545,133 @@ def test_atif_as_tool_and_handoff_subagents(tmp_path: pathlib.Path) -> None:
         assert result.get("subagent_trajectory_ref") == (
             [{"trajectory_id": subagent["trajectory_id"]}] if referenced else None
         )
+
+
+@agent
+def critic() -> Agent:
+    async def execute(state: AgentState) -> AgentState:
+        state.messages.append(ChatMessageUser(content="Critique it."))
+        state.output = await get_model().generate(state.messages)
+        state.messages.append(state.output.message)
+        return state
+
+    return execute
+
+
+def run_trajectory(
+    tmp_path: pathlib.Path, solver: Any, outputs: list[str], input: str = "1+2?"
+) -> dict[str, Any] | None:
+    log = eval(
+        Task(dataset=[Sample(input=input)], solver=solver),
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=[
+                ModelOutput.from_content("mockllm/model", o) for o in outputs
+            ],
+        ),
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )[0]
+    paths = write_atif(log.location, str(tmp_path / "out"))
+    return read_trajectory(paths[0]) if paths else None
+
+
+def agent_turns(trajectory: dict[str, Any]) -> list[str]:
+    """The main agent's turns: each message, or "subagent" for a dispatch."""
+    return [
+        "subagent"
+        if any("subagent_trajectory_ref" in r for r in results(s))
+        else s["message"]
+        for s in trajectory["steps"]
+        if s["source"] == "agent"
+    ]
+
+
+@pytest.mark.parametrize(
+    "solver,outputs,turns",
+    [
+        (
+            [generate(), as_solver(critic()), generate()],
+            ["draft", "critique", "revision"],
+            ["draft", "critique", "revision"],
+        ),
+        (
+            [
+                generate(),
+                as_solver(critic()),
+                generate(),
+                as_solver(critic()),
+                generate(),
+            ],
+            ["draft", "critique", "revision", "critique 2", "revision 2"],
+            ["draft", "subagent", "revision", "subagent", "revision 2"],
+        ),
+    ],
+    ids=["one-agent", "two-agents"],
+)
+def test_atif_keeps_transcript_order_of_solvers_and_agents(
+    tmp_path: pathlib.Path, solver: list[Any], outputs: list[str], turns: list[str]
+) -> None:
+    trajectory = run_trajectory(tmp_path, solver, outputs)
+    assert trajectory is not None
+    assert agent_turns(trajectory) == turns
+    times = [s["timestamp"] for s in trajectory["steps"] if "timestamp" in s]
+    assert times == sorted(times)
+
+
+def test_atif_keeps_a_solver_s_own_turns_around_an_agent(
+    tmp_path: pathlib.Path,
+) -> None:
+    @solver
+    def revise() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            state = await generate(state)
+            critiqued = await run(critic(), state.messages)
+            state.messages = list(critiqued.messages)
+            return await generate(state)
+
+        return solve
+
+    trajectory = run_trajectory(tmp_path, revise(), ["draft", "critique", "revision"])
+    assert trajectory is not None
+    assert agent_turns(trajectory) == ["draft", "critique", "revision"]
+
+
+def test_atif_keeps_a_one_token_answer_but_not_a_cache_warmup(
+    tmp_path: pathlib.Path,
+) -> None:
+    @solver
+    def answer_then_explain() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            state = await generate(state, max_tokens=1)
+            state.messages.append(ChatMessageUser(content="Explain."))
+            return await generate(state)
+
+        return solve
+
+    @solver
+    def warm_then_answer() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await get_model().generate("Hi", config=GenerateConfig(max_tokens=1))
+            return await generate(state)
+
+        return solve
+
+    trajectory = run_trajectory(
+        tmp_path / "answer", answer_then_explain(), ["4", "Because."], "2+2?"
+    )
+    assert trajectory is not None
+    assert agent_turns(trajectory) == ["4", "Because."]
+    trajectory = run_trajectory(
+        tmp_path / "single", generate(max_tokens=1), ["4"], "2+2?"
+    )
+    assert trajectory is not None
+    assert agent_turns(trajectory) == ["4"]
+    trajectory = run_trajectory(
+        tmp_path / "warmup", warm_then_answer(), ["ok", "4"], "2+2?"
+    )
+    assert trajectory is not None
+    assert agent_turns(trajectory) == ["4"]
 
 
 def test_atif_agent_span_no_tool_started(tmp_path: pathlib.Path) -> None:
