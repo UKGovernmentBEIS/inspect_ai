@@ -18,6 +18,13 @@ import anyio
 import boto3
 import pytest
 from botocore.exceptions import ClientError
+from test_helpers.tamper_evident_http import (
+    APPEND_TOKEN,
+    BOTH_TOKEN,
+    READ_TOKEN,
+    STORE,
+    http_tamper_evident_server,
+)
 from test_helpers.tamper_evident_moto import (
     BUCKET,
     NO_LOCK_BUCKET,
@@ -30,6 +37,7 @@ from test_helpers.tamper_evident_moto import (
 
 from inspect_ai import Task, eval
 from inspect_ai.dataset import Sample
+from inspect_ai.log._tamper_evident._http import TOKEN_ENV, HttpStore
 from inspect_ai.log._tamper_evident._s3 import S3Store
 from inspect_ai.log._tamper_evident._store import (
     RecordVersion,
@@ -245,6 +253,55 @@ def _policy(*statements: dict[str, Any]) -> str:
     return json.dumps({"Version": "2012-10-17", "Statement": list(statements)})
 
 
+# ---------------------------------------------------------------- HTTP
+
+
+class HttpBackend:
+    """The folder server, with one store and its tokens (``tamper_evident_http``)."""
+
+    def __init__(self, endpoint: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.url = f"{endpoint}/{STORE}"
+        self._monkeypatch = monkeypatch
+
+    def host(self, url: str | None = None) -> TamperEvidentStore:
+        return HttpStore(url or self.url, APPEND_TOKEN)
+
+    def checker(self, url: str | None = None) -> TamperEvidentStore:
+        return HttpStore(url or self.url, READ_TOKEN)
+
+    def host_env(self) -> dict[str, str]:
+        return {TOKEN_ENV: APPEND_TOKEN}
+
+    def wrong_host(self, problem: HostProblem) -> TamperEvidentStore:
+        if problem != "can_read":
+            pytest.skip(f"No {problem} setup on the HTTP store.")
+        return HttpStore(self.url, BOTH_TOKEN)
+
+    def wrong_settings(
+        self, problem: SettingsProblem
+    ) -> AbstractContextManager[tuple[TamperEvidentStore, str]]:
+        pytest.skip("The HTTP store has no settings.")
+
+    def overwrite(self, key: str, body: bytes) -> None:
+        pytest.skip("The HTTP store keeps no versions.")
+
+    def delete(self, key: str) -> None:
+        pytest.skip("The HTTP store keeps no versions.")
+
+    def paged(self) -> Backend:
+        pytest.skip("The HTTP store keeps no versions and lists in one page.")
+
+    @contextmanager
+    def offline(self) -> Iterator[None]:
+        def no_client(url: str, token: str) -> Any:
+            raise ConnectionError("offline")
+
+        with self._monkeypatch.context() as m:
+            m.setenv(TOKEN_ENV, APPEND_TOKEN)
+            m.setattr("inspect_ai.log._tamper_evident._http.http_client", no_client)
+            yield
+
+
 # ------------------------------------------------------------- fixtures
 
 
@@ -254,14 +311,21 @@ def moto() -> Iterator[MotoStore]:
         yield store
 
 
-@pytest.fixture(params=["s3"])
+@pytest.fixture(params=["s3", "http"])
 def backend(
-    request: pytest.FixtureRequest, moto: MotoStore, monkeypatch: pytest.MonkeyPatch
-) -> Backend:
+    request: pytest.FixtureRequest,
+    moto: MotoStore,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[Backend]:
     match request.param:
         case "s3":
-            return S3Backend(moto, monkeypatch)
-    raise AssertionError(request.param)
+            yield S3Backend(moto, monkeypatch)
+        case "http":
+            with http_tamper_evident_server(tmp_path_factory.mktemp("store")) as url:
+                yield HttpBackend(url, monkeypatch)
+        case _:
+            raise AssertionError(request.param)
 
 
 def _live(versions: list[RecordVersion], key: str) -> list[RecordVersion]:
@@ -384,7 +448,13 @@ async def test_earliest_and_current_across_pages(backend: Backend) -> None:
 
 
 async def test_sibling_prefix_not_listed(backend: Backend) -> None:
-    """A store at ``.../evals`` does not list ``.../evalsx``."""
+    """A store at ``.../evals`` does not list ``.../evalsx``.
+
+    The HTTP store has no prefixes: a token covers one store
+    (``test_tamper_evident_http.py``).
+    """
+    if isinstance(backend, HttpBackend):
+        pytest.skip("The HTTP store has no prefixes.")
     await put(backend.host(), "e/start", b"{}")
     await put(backend.host(f"{backend.url}x"), "e/start", b"{}")
     assert [v.key for v in backend.checker().versions()] == ["e/start"]

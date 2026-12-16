@@ -484,6 +484,12 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         help="One or more arguments for the registered monitor or protocol named by --sentinel (e.g. --sentinel-arg key=value).",
     )
     @click.option(
+        "--sentinel-endpoints",
+        type=str,
+        envvar="INSPECT_EVAL_SENTINEL_ENDPOINTS",
+        help="YAML or JSON file of the named HTTP endpoints the sentinel's monitors may call (requires inspect_sentinel).",
+    )
+    @click.option(
         "--sentinel-proxy",
         type=click.Choice(["auto", "required", "off"]),
         envvar="INSPECT_EVAL_SENTINEL_PROXY",
@@ -494,7 +500,7 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         "--tamper-evident-store",
         type=str,
         default=None,
-        help="URL of the tamper-evident store (s3://bucket/prefix). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental.",
+        help="URL of the tamper-evident store (s3://bucket/prefix, or http(s)://host:port/store with a token in INSPECT_TAMPER_EVIDENT_TOKEN). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental.",
     )
     @click.option(
         "--notification",
@@ -1249,6 +1255,7 @@ def _eval_command_impl(
     sentinel: str | None,
     sentinel_arg: tuple[str, ...] | None,
     sentinel_proxy: SentinelProxy | None,
+    sentinel_endpoints: str | None,
     tamper_evident_store: str | None,
     notification: bool | str | None,
     sandbox: str | None,
@@ -1393,6 +1400,7 @@ def _eval_command_impl(
         sentinel=sentinel,
         sentinel_arg=sentinel_arg,
         sentinel_proxy=sentinel_proxy,
+        sentinel_endpoints=sentinel_endpoints,
         tamper_evident_store=tamper_evident_store,
         notification=notification,
         sandbox=sandbox,
@@ -1559,6 +1567,7 @@ def eval_set_command(
     sentinel: str | None,
     sentinel_arg: tuple[str, ...] | None,
     sentinel_proxy: SentinelProxy | None,
+    sentinel_endpoints: str | None,
     tamper_evident_store: str | None,
     notification: bool | str | None,
     model: str | None,
@@ -1748,6 +1757,7 @@ def eval_set_command(
             sentinel=sentinel,
             sentinel_arg=sentinel_arg,
             sentinel_proxy=sentinel_proxy,
+            sentinel_endpoints=sentinel_endpoints,
             tamper_evident_store=tamper_evident_store,
             notification=notification,
             sandbox=sandbox,
@@ -2170,6 +2180,7 @@ def eval_exec(
     sentinel: str | None,
     sentinel_arg: tuple[str, ...] | None,
     sentinel_proxy: SentinelProxy | None,
+    sentinel_endpoints: str | None,
     tamper_evident_store: str | None,
     notification: bool | str | None,
     sandbox: str | None,
@@ -2351,6 +2362,7 @@ def eval_exec(
             review=review,
             sentinel=eval_sentinel,
             sentinel_proxy=sentinel_proxy,
+            sentinel_endpoints=sentinel_endpoints,
             tamper_evident_store=tamper_evident_store,
             notification=notification,
             sandbox=parse_sandbox(sandbox),
@@ -2867,10 +2879,16 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
     help="Whether to look for a sentinel sidecar behind each model's proxy, as for eval. Defaults to what the log records.",
 )
 @click.option(
+    "--sentinel-endpoints",
+    type=str,
+    envvar="INSPECT_EVAL_SENTINEL_ENDPOINTS",
+    help="Endpoints file that gives again the endpoints whose headers the log does not record, as for eval.",
+)
+@click.option(
     "--tamper-evident-store",
     type=str,
     default=None,
-    help="URL of the tamper-evident store (s3://bucket/prefix), as for eval. The log doesn't record it, so a retry is told again.",
+    help="URL of the tamper-evident store (s3://bucket/prefix, or http(s)://host:port/store with a token in INSPECT_TAMPER_EVIDENT_TOKEN), as for eval. The log doesn't record it, so a retry is told again.",
 )
 # `-M`, `--extra-headers` and `--model-role` take credentials. A retry sends
 # them to the model endpoint recorded in the log, and a log can come from
@@ -2941,6 +2959,7 @@ def eval_retry_command(
     incomplete_max: float | None,
     model_cost_config: str | None,
     sentinel_proxy: SentinelProxy | None,
+    sentinel_endpoints: str | None,
     tamper_evident_store: str | None,
     m: tuple[str, ...] | None,
     extra_headers: str | None,
@@ -3107,6 +3126,7 @@ def eval_retry_command(
                 incomplete_max=incomplete_max,
                 model_cost_config=model_cost_config,
                 sentinel_proxy=sentinel_proxy,
+                sentinel_endpoints=sentinel_endpoints,
                 tamper_evident_store=tamper_evident_store,
                 extra_headers=(
                     parse_extra_headers(extra_headers) if extra_headers else None

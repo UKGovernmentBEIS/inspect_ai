@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -17,6 +18,7 @@ from typing import IO, Any, AsyncIterator, ContextManager, Generator, TextIO, ca
 import anyio
 import fastapi.testclient
 import fsspec  # type: ignore
+import httpx
 import pytest
 from starlette.requests import Request
 from starlette.testclient import TestClient
@@ -1501,6 +1503,55 @@ def test_api_pending_sample_data_with_buffer(view_client: ViewTestClient) -> Non
     body = resp.json()
     assert len(body["events"]) == 1
     assert body["events"][0]["event"] == {"message": "hello"}
+
+
+async def test_pending_sample_data_uses_middleware_filesystem(
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = "s3://test-bucket/logs/pending.eval"
+    _create_multi_segment_sample_buffer(log, 3)
+    shared = AsyncFilesystem()
+    read_file = shared.read_file
+    request_thread = threading.get_ident()
+    reads: list[str] = []
+
+    async def read(path: str) -> bytes:
+        assert threading.get_ident() == request_thread
+        reads.append(path)
+        return await read_file(path)
+
+    monkeypatch.setattr(shared, "read_file", read)
+    app = fastapi_server.AsyncFilesystemMiddleware(
+        fastapi_server.view_server_app(), shared
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get(
+                "/pending-sample-data",
+                params={"log": log, "id": "sample1", "epoch": 0, "last-event-id": 1},
+            )
+            response.raise_for_status()
+    finally:
+        await shared.close()
+
+    assert [event["id"] for event in response.json()["events"]] == [2, 3]
+    prefix = "s3://test-bucket/logs/.buffer/pending/"
+    assert sorted(reads) == [
+        prefix + name for name in ("manifest.json", "segment.1.zip", "segment.2.zip")
+    ]
+
+
+async def test_pending_sample_data_preserves_literal_s3_key(mock_s3: None) -> None:
+    log = "s3://test-bucket/logs#2/pending.eval"
+    _create_multi_segment_sample_buffer(log, 2)
+    store = inspect_ai.log._recorders.buffer.filestore.SampleBufferFilestore(
+        log, create=False
+    )
+    expected = store.get_sample_data("sample1", 0)
+    assert expected is not None
+    assert await store.get_sample_data_async("sample1", 0) == expected
 
 
 def test_api_pending_sample_data_preserves_non_finite_scores(
@@ -3834,3 +3885,38 @@ def test_view_server_startup_direct(
     log_dir = _view_server_preflight(f"{target.url}/{fname}", monkeypatch)
     assert log_dir == f"{target.url}/{fname}"
     assert target.requests
+
+
+def test_view_server_serves_log_dir_given_with_parent_segments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    # _view_server_preflight() replaces standalone_view_app until teardown
+    standalone_view_app = fastapi_server.standalone_view_app
+    logs = tmp_path / "logs"
+    work = tmp_path / "work"
+    logs.mkdir()
+    work.mkdir()
+    log_file = write_eval_log(logs, "run.eval")
+    monkeypatch.chdir(work)
+
+    # as in `inspect view --log-dir ../logs`
+    log_dir = _view_server_preflight("../logs", monkeypatch)
+    fs = inspect_ai._util.file.filesystem(log_file)
+    assert log_dir == fs.path_as_uri(os.path.realpath(logs))
+
+    app = standalone_view_app(
+        log_dir=log_dir,
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7575),
+    )
+    with fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575") as client:
+        listed_dir = client.get("/api/log-dir")
+        listed_files = client.get("/api/log-files")
+        names = [f["name"] for f in listed_files.json()["files"]]
+        size = client.get(f"/api/log-size/{urllib.parse.quote(names[0], safe='')}")
+
+    assert listed_dir.status_code == 200
+    assert listed_files.status_code == 200
+    assert names == [f"{log_dir}/run.eval"]
+    assert size.status_code == 200

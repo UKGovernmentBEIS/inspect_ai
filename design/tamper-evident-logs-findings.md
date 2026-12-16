@@ -49,9 +49,9 @@ Compatibility: the checker reads every store format version from 1 to its
 own `STORE_VERSION`, record by record, so one store (and one rescore chain)
 can hold records of several versions. A change to a record's format raises
 `STORE_VERSION` and keeps the reading of the earlier versions. A record with
-a later version stops the checker (`NewerStoreVersionError`; the CLI says
-to upgrade inspect_ai), since it cannot read it; eval-host keys can stop
-the checker this way, as with any record it cannot read or parse (see
+a later version is an `unreadable_record` finding (`NewerStoreVersionError`;
+the message says to upgrade inspect_ai), since the checker cannot read it,
+as with any record it cannot read or parse (see
 [What the checker checks](#what-the-checker-checks)).
 `test_store_version_1_has_no_findings` checks saved
 version 1 records and their `.eval` file
@@ -306,17 +306,25 @@ Store checks:
   writes; it is not read), `unlisted_attempt` (an attempt the eval closing
   record does not list), `record_count` (a closed attempt's records not
   numbered 1 to its count), and `late_event_version`.
-- A record that the checker cannot read or parse (an S3 refusal or
-  server error, a body that is not JSON, a record of the wrong type or with
-  no valid `version`), or an attempt whose events cannot be rebuilt from
-  its records, stops the checker with an error that names the key or the
-  attempt (`UnreadableRecordError`). It exits non-zero; it does not report no findings. Eval-host
-  keys can cause this, for example with a record in an archive storage
-  class or under another KMS key, so the checker does not report the
-  other evals under the prefix. The docs' bucket policy has a statement
-  (`DenyEncryptionHeaders`) that refuses a put naming SSE-S3, SSE-KMS or
-  DSSE-KMS encryption, so each record gets the bucket's default
-  encryption.
+- `unreadable_record`: a record that the checker cannot read or parse (an
+  S3 refusal or server error, a body that is not JSON, a record of the
+  wrong type or with no valid or a later `version`), or an attempt whose
+  events cannot be rebuilt from its records. The finding names the key or
+  the attempt, and the reason. The checker checks nothing else of that eval
+  or rescore (its `.eval` file is not compared; a sample that names the
+  rescore gets `missing_rescore`), and goes on with the other evals, so
+  one record added with eval-host keys (for example in an archive storage
+  class or under another KMS key) does not leave the other evals under the
+  prefix unchecked. A readable start record's `prior_eval_id` and nonce
+  are kept, so the eval's retries stay linked (`prior_without_file`,
+  reused samples, settled samples) and its rescores are checked against
+  the nonce. Its readable sample closing records with that nonce still
+  settle stopped samples of earlier evals. A later retry's copy of a
+  sample that the eval closed itself (it has a sample closing key) is
+  `unstored_sample`, naming the eval.
+  The docs' bucket policy has a statement (`DenyEncryptionHeaders`) that
+  refuses a put naming SSE-S3, SSE-KMS or DSSE-KMS encryption, so each
+  record gets the bucket's default encryption.
 
 `.eval` checks, for every `.eval` file in the log directory with the eval's
 id:
@@ -482,8 +490,8 @@ eval with no closing record is inconclusive, also after a retry closes.
     name only rescores of evals that its copy came through, and there is no
     eval start record to check their nonce against. Each rescore is still
     read: one with no rescore start record gives `missing_start`, and an
-    unreadable record stops the checker.
-22. **A provider interface, with S3 as its only provider.** `TamperEvidentStore`
+    unreadable record gives `unreadable_record`.
+22. **A provider interface, with S3 and HTTP as its providers.** `TamperEvidentStore`
     in `log/_tamper_evident/_store.py` is an ABC with five synchronous methods:
     `write` and `probe_append_only` for the eval host, and `setup_problems`, `versions`
     and `read` for the checker. A provider is one subclass and one `case`
@@ -498,6 +506,62 @@ eval with no closing record is inconclusive, also after a retry closes.
     `tests/log/test_tamper_evident_store_contract.py` on its emulator. An emulator
     cannot prove the WORM property, so a provider also needs a run against
     the real service before it ships.
+23. **An HTTP store whose only write creates a record**
+    (`log/_tamper_evident/_http.py`, server in `_server/`).
+    `http(s)://host[:port]/<store>`, one path segment. The token is in
+    `INSPECT_TAMPER_EVIDENT_TOKEN`, never in the URL or an option: an
+    append token for the eval host, a read token for the checker. The key
+    is a query parameter, so it is encoded once. There is no overwrite or
+    delete request, so no precondition header and no versions:
+    `versions()` lists each key with version None. The probe expects `409`
+    for the write again, `403` for a read and `403` or `405` for a delete;
+    `setup_problems()` is empty.
+24. **The HTTP server does not check the nonce** (Eric). It never parses a
+    record body; the checker reports a wrong nonce. A later server can
+    refuse a record whose nonce differs from its eval's start record with no
+    client change, since a refusal is a failed write.
+25. **A token covers one exact store, and each store has its own folder.**
+    Nested or empty prefixes would let two stores' keys collide. A token
+    for store `a` cannot list or read store `ab`. Store names are lowercase,
+    so two names never share a folder on a case-insensitive filesystem.
+26. **The HTTP client: no redirects, no proxy for a loopback URL, its own
+    retries.** Up to 8 attempts on a network error, a timeout or a 5xx,
+    with exponential backoff and jitter (at most 20 s a wait). No attempt
+    or wait starts after 10 minutes. This is not a hard bound: each network
+    operation of a slow attempt (the connect 10 s, and each read or write
+    60 s) can take up to its timeout, so the attempt can end after the 10
+    minutes. There is no whole-request
+    watchdog: it is not worth its machinery. The jitter comes from its own
+    `random.Random`, drawn only before a retry, so store writes do not
+    change the module RNG that an eval may seed and use. `SSL_CERT_FILE`
+    and `SSL_CERT_DIR` apply also when proxies are ignored. Loopback is
+    the host as httpx parses it: `localhost`, a name under `.localhost`, or
+    a loopback IP, IPv4-mapped included. Any `409` fails, also after a
+    retry, as any `412` does on S3; after a retry the error says the record
+    may be the eval's own write. The status decides once the headers
+    arrive: only a `200` read or listing reads the body, so a body cut off
+    after a `201` or a refusal does not repeat the request. A transport failure, after any
+    retries, is a store error that names only the request and the
+    exception class, with a fixed hint and no retry when a certificate
+    check failed. An explicit port must be 1–65535: a server may take
+    `0` as any free port, and the client would send to the scheme's
+    default.
+27. **The folder server: `os.link` for create-once, fsync to the store
+    folder.** The app collects the body under the size cap (64 MiB by
+    default); the folder backend writes and fsyncs a temp file in
+    `ROOT/tmp`; `os.link` to the key fails if the key exists, so
+    concurrent writes need no lock; then the key's folder and every
+    ancestor up to the store folder are fsynced before `201`, and the temp
+    file is removed. Temp files are outside the record tree, so a key
+    segment that starts with a dot works. There is no root lock and no
+    cleanup at start (Eric): a temp file is left only when the server is
+    killed during a write, and can be deleted while it is stopped. Key segments must match `[A-Za-z0-9_.~%-]{1,255}` (the
+    output alphabet of `quote(safe="")`, within the usual file name
+    limit) and not be `.` or `..`. A key has at most four segments, the depth of Inspect's deepest keys, so a token holder cannot make deeper folders.
+28. **One `Backend` and `create_app(backend, tokens)` for relays.** Auth,
+    key rules and the size cap are in the app; a backend has
+    `create(store, key, body)`, `read(store, key)` and `list(store)`. A relay is its own script in an
+    extension package that calls `create_app` and runs uvicorn.
 
 ## Honest runs with no findings
 
@@ -744,15 +808,39 @@ Not handled:
 
 - Merged shard logs, and samples removed during the run.
 - Cost of a check: the checker reads every record of every eval under the
-  prefix, with one S3 request per record.
-- A forged event row that is not JSON, or not a JSON object, and that a
-  later version of the same event replaced, is not parsed by
-  `rebuild_events`.
-  `_event_version_problems` then raises outside `UnreadableRecordError`, so
-  `inspect log tamper-check` exits with 1 and a traceback, not an error that names
-  the record.
+  prefix, with one request per record.
 - The sentinel sidecar's output and timing updates can be late versions when
   sub-agents of one sample run at once (code reading, not run).
+
+HTTP store:
+
+- The folder server's operator, and anyone who controls its folder or token
+  file, can change any record. The server has no equivalent of COMPLIANCE
+  retention, and no versions, so the checker cannot report an overwrite or
+  a delete there.
+- Each key segment is a file name: the server refuses a segment over 255
+  bytes (about 29 CJK characters of sample id), which fails the write and
+  stops the eval. On a case-insensitive filesystem, two sample ids that
+  differ only in case map to one file, and the second write gets `409`.
+  On Windows, a sample id that is a reserved device name (`con`, `nul`,
+  ...) cannot be stored.
+- `ROOT/tmp` and `ROOT/stores` must be on one filesystem with hard links.
+  On Windows the server does not fsync folders, so a power loss can lose a
+  confirmed record there.
+- A local process that listens on the loopback port before the server
+  starts receives the tokens sent to it. `https` on loopback prevents this.
+- One maximum record size; no quotas. A full disk fails writes and stops
+  evals. The app holds each body in memory, so server memory can reach the
+  maximum record size times the number of writes at once, and briefly
+  twice that for a write while it copies the received body into the
+  record.
+- A key segment is a file or a folder: an append-token holder can create a
+  record where a later key (a rescore's, say) needs a folder, and that
+  write fails. Denial of service within one store, like creating another
+  eval's keys first; it stays after the token is removed.
+- A stolen append token can add keys to its store until it is removed from
+  the token file and the server restarts. Rotation is manual.
+- Plain `http` across a network sends tokens and nonces in clear text.
 
 ## Probe results
 

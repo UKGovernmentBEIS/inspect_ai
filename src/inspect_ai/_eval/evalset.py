@@ -70,9 +70,12 @@ from inspect_ai._eval.task.scan import (
     verify_selection_scan_dir,
 )
 from inspect_ai._sentinel._config import (
+    SentinelEndpoints,
     SentinelProxy,
     SentinelSpec,
+    resolve_sentinel_endpoints,
     resolve_sentinel_spec,
+    sentinel_host_endpoints,
 )
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.azure import call_with_azure_auth_fallback
@@ -138,6 +141,7 @@ from .eval import eval, eval_init, eval_resolve_tasks
 from .eval_set_manifest import (
     INSPECT_EVAL_SET_CAPTURE,
     EvalSetCaptureScan,
+    TaskLogVerdict,
     build_eval_set_capture,
     eval_set_capture_requested,
     samples_selected,
@@ -208,10 +212,16 @@ def _applied(value: _T, override: "_T | None") -> _T:
     return value if override is None else override
 
 
-def _validate_sentinel(sentinel: SentinelSpec | None) -> None:
+def _validate_sentinel(
+    sentinel: SentinelSpec | None, sentinel_endpoints: SentinelEndpoints | None
+) -> None:
     # after task resolution, so names registered by task files resolve
     if sentinel is not None:
         resolve_sentinel_spec(sentinel)
+    # built and discarded, so an endpoint that can't be called fails before
+    # the set starts (its connections are made at the first call)
+    if sentinel_endpoints is not None:
+        sentinel_host_endpoints(resolve_sentinel_endpoints(sentinel_endpoints))
 
 
 def _refuse_shard_companions(log_files: list[EvalLogInfo]) -> None:
@@ -405,6 +415,7 @@ def eval_set(
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
     tamper_evident_store: str | None = None,
+    sentinel_endpoints: SentinelEndpoints | None = None,
     *,
     log_convert: list[Literal["atif"] | EEEOptions] | None = None,
     log_convert_dir: str | None = None,
@@ -586,7 +597,9 @@ def eval_set(
             A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting.
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
-        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
+        sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+            A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. Merged over the task's endpoints by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
         log_convert: Convert each task's log when the task ends with a `success`
             log, to each target: `"atif"` (Agent Trajectory Interchange Format)
             or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
@@ -664,9 +677,23 @@ def eval_set(
         | list[PreviousTask]
         | list[ResolvedTask | PreviousTask],
         eval_set_tasks: list[str],
-        selection_mode: bool = False,
+        selection_completion: Literal["runner", "definition"] | None = None,
+        keep_acp_transport: bool = False,
         solver_override: Solver | None = None,
     ) -> list[EvalLog]:
+        if selection_completion is None:
+            retries = task_retry_attempts
+        elif selection_completion == "runner":
+            retries = 0
+        else:
+            # a worker does no batch retry, so it retries immediately; batch
+            # retry's `retry_attempts` counts the first attempt
+            retries = (
+                num_retry_attempts
+                if retry_immediate
+                else max(num_retry_attempts - 1, 0)
+            )
+
         # run evals
         results = eval(
             tasks=tasks,
@@ -691,6 +718,7 @@ def eval_set(
             sentinel=sentinel,
             sentinel_proxy=sentinel_proxy,
             tamper_evident_store=tamper_evident_store,
+            sentinel_endpoints=sentinel_endpoints,
             notification=notification,
             log_level=log_level,
             log_level_transcript=log_level_transcript,
@@ -700,7 +728,7 @@ def eval_set(
             sample_id=sample_id,
             sample_shuffle=sample_shuffle,
             epochs=epochs,
-            fail_on_error=False if selection_mode else fail_on_error,
+            fail_on_error=False if selection_completion == "runner" else fail_on_error,
             continue_on_fail=continue_on_fail,
             retry_on_error=retry_on_error,
             score_on_error=score_on_error,
@@ -730,7 +758,7 @@ def eval_set(
             score=score,
             score_display=score_display,
             eval_set_id=eval_set_id,
-            task_retry_attempts=0 if selection_mode else task_retry_attempts,
+            task_retry_attempts=retries,
             # On in selection mode, and not an override a definition can
             # decline. A selection-mode worker is detached: human input
             # dispatches ACP -> Textual panel -> console, and with no display
@@ -742,8 +770,14 @@ def eval_set(
             # to the caller: of the definition shapes an external runner drives,
             # only some can pass the flag at all. A failed bind fails the
             # worker (see `acp_server`) rather than degrading, because the
-            # channel it would degrade to is the dead end above.
-            acp_server=True if selection_mode else acp_server,
+            # channel it would degrade to is the dead end above. Under the
+            # selection's `acp_transport="definition"` the definition's
+            # transport is kept, so a runner can reach the worker.
+            acp_server=(
+                ((acp_server or True) if keep_acp_transport else True)
+                if selection_completion is not None
+                else acp_server
+            ),
             # Demoted to a plain on/off: eval-set owns the keep-alive park
             # itself (after the display closes), so the inner eval() must
             # not park inside the task display. See the park below.
@@ -807,10 +841,13 @@ def eval_set(
         max_tasks=max_tasks,
         # error handling as the definition asked for it, so a runner can see
         # what selection mode honours (retry_on_error) and what it overrides
-        # (fail_on_error) rather than guessing.
+        # under `completion="runner"` (fail_on_error) rather than guessing.
         fail_on_error=fail_on_error,
         continue_on_fail=continue_on_fail,
         retry_on_error=retry_on_error,
+        # `completion="definition"` refuses "error", so a runner needs to see
+        # it before it starts workers
+        incomplete_action=incomplete_action,
         # whether the definition scans. workers scan record-only, so a runner
         # needs to learn this at enumeration time to lay the scan directory
         # down before its first worker starts (the serialized spec it does
@@ -916,6 +953,12 @@ def eval_set(
         log_refusals=log_refusals,
         **kwargs,
     )
+    # below `definition_options`, so a capture reports a definition that named
+    # no log_dir as naming none. Not made absolute as eval() does: that would
+    # change the recorded location of every relative log_dir already in use
+    if log_dir is None:
+        log_dir = os.environ.get("INSPECT_LOG_DIR", "./logs")
+
     # capture mode: resolve tasks, write the manifest, and exit the process
     # without running anything. deliberately placed before any log_dir side
     # effects (mkdir, .eval-set-id, eval-set.json) and before eval-set hooks.
@@ -943,7 +986,7 @@ def eval_set(
             raise PrerequisiteError(
                 "Error: No inspect tasks were found at the specified paths."
             )
-        _validate_sentinel(sentinel)
+        _validate_sentinel(sentinel, sentinel_endpoints)
         # the definition's scanner configuration, serialized so a runner can
         # own the scan directory's lifecycle without executing the definition
         # (workers scan record-only in selection mode).
@@ -953,18 +996,19 @@ def eval_set(
             if captured is not None
             else None
         )
+        capture_args = EvalSetArgsInTaskIdentifier(
+            config=capture_config,
+            solver=solver,
+            message_limit=message_limit,
+            token_limit=token_limit,
+            turn_limit=turn_limit,
+            time_limit=time_limit,
+            working_limit=working_limit,
+            cost_limit=cost_limit,
+        )
         capture = build_eval_set_capture(
             capture_tasks,
-            EvalSetArgsInTaskIdentifier(
-                config=capture_config,
-                solver=solver,
-                message_limit=message_limit,
-                token_limit=token_limit,
-                turn_limit=turn_limit,
-                time_limit=time_limit,
-                working_limit=working_limit,
-                cost_limit=cost_limit,
-            ),
+            capture_args,
             epochs=epochs,
             limit=limit,
             sample_id=sample_id,
@@ -972,20 +1016,19 @@ def eval_set(
             options=definition_options,
             overrides=overrides,
             scan=capture_scan,
+            task_logs=_captured_task_logs(
+                capture_tasks,
+                capture_args,
+                log_dir,
+                epochs=epochs,
+                limit=limit,
+                sample_id=sample_id,
+                sample_shuffle=sample_shuffle,
+            ),
         )
         with file(capture_path, mode="wb") as f:
             f.write(to_json_safe(capture))
         raise SystemExit(0)
-
-    # resolve log_dir, matching eval(). deliberately below the capture branch,
-    # which exits before any log_dir side effect: a capture manifest records
-    # the options *the definition passed*, so a definition that named no
-    # directory must be reported as having named none rather than as having
-    # named this default. absolute_file_path() is likewise not applied -- eval()
-    # does it, but doing it here would change the recorded location of every
-    # relative log_dir an eval set already uses
-    if log_dir is None:
-        log_dir = os.environ.get("INSPECT_LOG_DIR", "./logs")
 
     # ensure log_dir
     fs = filesystem(log_dir)
@@ -1035,7 +1078,7 @@ def eval_set(
                 raise PrerequisiteError(
                     "Error: No inspect tasks were found at the specified paths."
                 )
-            _validate_sentinel(sentinel)
+            _validate_sentinel(sentinel, sentinel_endpoints)
             return resolved
 
         selection_args = EvalSetArgsInTaskIdentifier(
@@ -1048,6 +1091,14 @@ def eval_set(
             working_limit=working_limit,
             cost_limit=cost_limit,
         )
+
+        if selection.completion == "definition" and incomplete_action != "retry":
+            raise PrerequisiteError(
+                '[bold]ERROR[/bold]: A selection with `completion="definition"` '
+                f'cannot run an eval set with `incomplete_action="{incomplete_action}"`: '
+                "a worker recovers a crashed `resume` log with the default "
+                "disposition."
+            )
 
         # same run-boundary cleanup the eval-set path does in its own `finally`
         # below: the inner eval() runs with eval_set_id set, so it leaves both
@@ -1062,7 +1113,8 @@ def eval_set(
                     worker_eval_set_id,
                     worker_tasks,
                     resolved_task_names(resolved),
-                    selection_mode=True,
+                    selection_completion=selection.completion or "runner",
+                    keep_acp_transport=selection.acp_transport == "definition",
                     # after matching, which used the definition's solver
                     solver_override=empty_attempt()
                     if selection.empty_attempt
@@ -1211,7 +1263,7 @@ def eval_set(
             raise PrerequisiteError(
                 "Error: No inspect tasks were found at the specified paths."
             )
-        _validate_sentinel(sentinel)
+        _validate_sentinel(sentinel, sentinel_endpoints)
 
         # list all logs currently in the log directory (update manifest if there are some)
         nonlocal first_listing
@@ -1794,7 +1846,8 @@ def _run_eval_set_selection(
     Reads the selection, narrows the eval set's resolved tasks to it, and runs
     just those through the ordinary `eval()` path. No eval-set orchestration is
     performed: the external runner that wrote the selection owns the log
-    directory, its metadata, and every retry decision.
+    directory, its metadata, and, under `completion="runner"`, every retry
+    decision.
 
     Args:
         selection: The selection document read from `INSPECT_EVAL_SET_SELECTION` (any operational overrides it carries have already been applied by the caller).
@@ -2160,6 +2213,50 @@ def log_samples_complete(
     if log.header.results.total_samples < planned:
         return False
     return True
+
+
+def _captured_task_logs(
+    resolved_tasks: list[ResolvedTask],
+    eval_set_args: EvalSetArgsInTaskIdentifier,
+    log_dir: str,
+    *,
+    epochs: int | Epochs | None,
+    limit: int | tuple[int, int] | None,
+    sample_id: str | int | list[str] | list[int] | list[str | int] | None,
+    sample_shuffle: bool | int | None,
+) -> dict[str, TaskLogVerdict]:
+    """Each task's log in `log_dir` and whether the eval-set path counts it complete, by task identifier.
+
+    Reads `log_dir` only: no cleanup and no recovery, so a crashed log counts as incomplete.
+    """
+    all_tasks = [
+        (task_identifier(task, eval_set_args), task) for task in resolved_tasks
+    ]
+    identifiers = {identifier for identifier, _ in all_tasks}
+    # shard logs and logs of other tasks are skipped where the eval-set path
+    # refuses them: refusing is the runner's call
+    log_files = [
+        info for info in list_eval_logs(log_dir) if _shard_companion(info.name) is None
+    ]
+    logs = [
+        log
+        for log in list_all_eval_logs(log_dir, log_files=log_files)
+        if log.task_identifier in identifiers
+        and not shuffle_changed(sample_shuffle, log.header.eval.config, limit)
+    ]
+    complete_logs, incomplete_logs = list_latest_eval_logs(
+        all_tasks,
+        logs,
+        epochs=epochs,
+        limit=limit,
+        sample_id=sample_id,
+        cleanup_older=False,
+    )
+    return {
+        log.task_identifier: TaskLogVerdict(log.info.name, complete)
+        for complete, group in ((True, complete_logs), (False, incomplete_logs))
+        for log in group
+    }
 
 
 def shuffle_changed(

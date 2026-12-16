@@ -1584,8 +1584,9 @@ def test_uvicorn_shutdown_mirror_is_current() -> None:
         inspect.getattr_static(uvicorn.server.Server, "should_exit", None), property
     )
     accepted = {
-        # uvicorn 0.54.0, 0.55.0 (asyncio.timeout in place of wait_for)
-        "shutdown": {"248c7bf71a637115", "2ce3eb89b04d05a7"},
+        # uvicorn 0.54.0, 0.55.0 (asyncio.timeout in place of wait_for),
+        # 0.57.0 (opt-in lame-duck phase; off unless timeout_lame_duck > 0)
+        "shutdown": {"248c7bf71a637115", "2ce3eb89b04d05a7", "7b1754afd5ad610e"},
         "main_loop": {"c50e6ef76aa27676"},
     }
     changed = {

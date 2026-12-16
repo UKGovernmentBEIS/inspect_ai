@@ -63,6 +63,7 @@ from inspect_ai.log import (
     EvalLog,
 )
 from inspect_ai.log._condense import (
+    AttachmentKeyConflictError,
     attachment_refs_from_object,
     attachment_state,
     escape_literal_event_refs,
@@ -114,6 +115,7 @@ from inspect_ai.util._display import (
 from inspect_ai.util._span import SCORER_SPAN_TYPE, SCORERS_SPAN_NAME, span
 from inspect_ai.util._store import init_subtask_store
 
+from .task.hf import HF_SCORER_METADATA, hf_scorer_from_log
 from .task.log import resolve_eval_scorers
 from .task.results import ScorerInfo, eval_results
 
@@ -161,7 +163,7 @@ def score(
        action: Whether to append or overwrite this score
        display: Progress/status display
        copy: Whether to deepcopy the log before scoring.
-       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`) of a
+       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`) of a
            tamper-evident log, as `eval()` takes it. The rescore writes its
            new scores and events there, so tamper-check finds no
            evidence of tampering in the rescored log.
@@ -319,7 +321,7 @@ async def score_async(
          Function to read samples from the log, which accepts the
          sample index and async yields an EvalSample. Can be used to
          stream samples without loading the entire log into memory.
-       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`) of a
+       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`) of a
          tamper-evident log, as `eval()` takes it. The rescore writes its new
          scores and events there before each sample is yielded back, so
          tamper-check finds no evidence of tampering in the rescored log.
@@ -405,7 +407,7 @@ async def score_async(
         if model is not None
         else get_model(
             model=log.eval.model,
-            config=log.plan.config.merge(log.eval.model_generate_config),
+            config=log.eval.model_generate_config.merge(log.plan.config),
             base_url=log.eval.model_base_url,
             **log.eval.model_args,
         )
@@ -802,11 +804,11 @@ async def _run_score_task(
         if attachment_state(sample) == "condensed":
             new_events = escape_literal_event_refs(new_events, attachments)
         call_refs = attachment_refs_from_object(new_events)
-        attachments.update(
-            (hash, value)
-            for hash, value in scoring_transcript.attachments.items()
-            if hash in call_refs
-        )
+        for hash, value in scoring_transcript.attachments.items():
+            if hash in call_refs and attachments.setdefault(hash, value) != value:
+                raise AttachmentKeyConflictError(
+                    f"Attachment key {hash} is already stored with different content."
+                )
         sample.attachments = attachments
 
     if tamper_evident is not None:
@@ -1114,7 +1116,8 @@ def resolve_scorers(
 
     Scorer names recorded in the log are looked up in the registry only, never
     as paths. A recorded name or bare `scorer` name the registry cannot build
-    falls back to importing the log's task file.
+    falls back to importing the log's task file. Recorded scorers that a
+    Hugging Face task built from its `eval.yaml` are rebuilt with the same rules.
 
     Args:
         log: EvalLog object containing evaluation configuration and results
@@ -1139,7 +1142,9 @@ def resolve_scorers(
     # See if we can create scorers from the eval itself
     elif log.eval.scorers is not None:
         return [
-            scorer_from_log_name(score.name, task_path, **(score.options or {}))
+            hf_scorer_from_log(log.eval.task, score.name, score.options or {})
+            if (score.metadata or {}).get(HF_SCORER_METADATA) is True
+            else scorer_from_log_name(score.name, task_path, **(score.options or {}))
             for score in log.eval.scorers
         ]
 
