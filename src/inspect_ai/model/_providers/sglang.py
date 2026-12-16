@@ -439,7 +439,10 @@ class SGLangAPI(OpenAICompatibleAPI):
 
             if "context length" in content:
                 return ModelOutput.from_content(
-                    self.model_name, content=content, stop_reason="model_length"
+                    self.model_name,
+                    content=content,
+                    stop_reason="model_length",
+                    error=content,
                 )
         return ex
 

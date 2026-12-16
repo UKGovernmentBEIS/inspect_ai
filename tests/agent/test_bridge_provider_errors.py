@@ -39,7 +39,9 @@ from inspect_ai.agent._agent import AgentState
 from inspect_ai.agent._bridge import bridge as bridge_module
 from inspect_ai.agent._bridge import util as bridge_util
 from inspect_ai.agent._bridge._errors import (
+    CONTEXT_LENGTH_EXCEEDED_CODE,
     PROVIDER_ERROR_KEY,
+    BridgeContextLengthError,
     ResponseFilterError,
     provider_error_payload,
 )
@@ -3447,3 +3449,183 @@ def test_enclosing_time_limit_during_bridge_shutdown_wins(
     [error] = outcome.outer_errors
     assert error is not None and error.type == "time"
     _assert_error_replies(outcome.replies)
+
+
+# ---------- Rejected oversized prompts (context length overflow) ----------
+
+
+def test_provider_error_payload_preserves_context_length_code() -> None:
+    ex = BridgeContextLengthError("prompt is too long: 528239 tokens > 200000 maximum")
+    payload = provider_error_payload(ex)
+    assert payload == {
+        "status": 400,
+        "message": "prompt is too long: 528239 tokens > 200000 maximum",
+        "code": CONTEXT_LENGTH_EXCEEDED_CODE,
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("dialect", "json_data"),
+    [
+        (
+            "anthropic",
+            {
+                "model": "inspect",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+        (
+            "completions",
+            {
+                "model": "inspect",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+        (
+            "responses",
+            {
+                "model": "inspect",
+                "input": "hi",
+            },
+        ),
+        (
+            "google",
+            {
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            },
+        ),
+    ],
+)
+async def test_bridge_forwards_rejected_model_length_as_context_overflow_error(
+    dialect: str, json_data: dict[str, JsonValue]
+) -> None:
+    """A provider-rejected prompt (model_length + error) becomes a 400 overflow error."""
+    from inspect_ai.agent._bridge.anthropic_api import inspect_anthropic_api_request
+    from inspect_ai.agent._bridge.completions import inspect_completions_api_request
+    from inspect_ai.agent._bridge.google_api import inspect_google_api_request
+    from inspect_ai.agent._bridge.responses import inspect_responses_api_request
+
+    overflow_msg = "prompt is too long: 528239 tokens > 200000 maximum"
+    overflow_output = ModelOutput.from_content(
+        model="mockllm/model",
+        content=overflow_msg,
+        stop_reason="model_length",
+        error=overflow_msg,
+    )
+    model = get_model("mockllm/model", custom_outputs=[overflow_output])
+    bridge = SandboxAgentBridge(
+        state=AgentState(messages=[]),
+        filter=None,
+        retry_refusals=None,
+        compaction=None,
+        port=13131,
+        model=None,
+        model_aliases={"inspect": model},
+    )
+
+    async def call_dialect(
+        data: dict[str, JsonValue], headers: dict[str, str] | None = None
+    ) -> dict[str, JsonValue]:
+        if dialect == "anthropic":
+            res = await inspect_anthropic_api_request(data, headers, {}, {}, bridge)
+            return cast(dict[str, JsonValue], res.model_dump(mode="json"))
+        if dialect == "completions":
+            res = await inspect_completions_api_request(data, headers, bridge)
+            return cast(dict[str, JsonValue], res.model_dump(mode="json"))
+        if dialect == "responses":
+            res = await inspect_responses_api_request(data, headers, {}, {}, bridge)
+            return cast(dict[str, JsonValue], res.model_dump(mode="json"))
+        res_g = await inspect_google_api_request(
+            data, {}, {}, bridge, requested_model="inspect"
+        )
+        return cast(dict[str, JsonValue], res_g)
+
+    wrapped = _forward_provider_errors(call_dialect, bridge)
+    result = await wrapped(json_data, None)
+
+    assert PROVIDER_ERROR_KEY in result
+    assert result[PROVIDER_ERROR_KEY] == {
+        "status": 400,
+        "message": overflow_msg,
+        "code": CONTEXT_LENGTH_EXCEEDED_CODE,
+    }
+
+
+@pytest.mark.anyio
+async def test_bridge_preserves_in_band_model_length_without_error() -> None:
+    """In-band context-window truncation (error=None, e.g. Bedrock/Grok) stays a normal reply."""
+    from inspect_ai.agent._bridge.anthropic_api import inspect_anthropic_api_request
+
+    truncated_output = ModelOutput.from_content(
+        model="mockllm/model",
+        content="Partial generated answer before hitting window",
+        stop_reason="model_length",
+    )
+    assert truncated_output.error is None
+    model = get_model("mockllm/model", custom_outputs=[truncated_output])
+    bridge = SandboxAgentBridge(
+        state=AgentState(messages=[]),
+        filter=None,
+        retry_refusals=None,
+        compaction=None,
+        port=13131,
+        model=None,
+        model_aliases={"inspect": model},
+    )
+
+    async def call_anthropic(
+        data: dict[str, JsonValue], headers: dict[str, str] | None = None
+    ) -> dict[str, JsonValue]:
+        res = await inspect_anthropic_api_request(data, headers, {}, {}, bridge)
+        return cast(dict[str, JsonValue], res.model_dump(mode="json"))
+
+    wrapped = _forward_provider_errors(call_anthropic, bridge)
+    result = await wrapped(
+        {
+            "model": "inspect",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        None,
+    )
+
+    assert PROVIDER_ERROR_KEY not in result
+    assert result["stop_reason"] == "max_tokens"
+
+
+def test_rejected_model_length_providers_set_error_field() -> None:
+    """Rejected-request model_length conversions set `error` across providers."""
+    from inspect_ai.model._openai import openai_refusal_model_output
+    from inspect_ai.model._providers._litellm_proxy_errors import (
+        litellm_error_model_output,
+    )
+
+    openai_out = openai_refusal_model_output(
+        "gpt-4o",
+        code="context_length_exceeded",
+        error_type="invalid_request_error",
+        message="This model's maximum context length is 128000 tokens.",
+    )
+    assert openai_out is not None
+    assert openai_out.stop_reason == "model_length"
+    assert openai_out.error is not None
+
+    # Content-policy refusals are not context overflows and keep error=None.
+    refusal_out = openai_refusal_model_output(
+        "gpt-4o",
+        code="content_policy_violation",
+        error_type="invalid_request_error",
+        message="Blocked by policy",
+    )
+    assert refusal_out is not None
+    assert refusal_out.stop_reason == "content_filter"
+    assert refusal_out.error is None
+
+    litellm_out = litellm_error_model_output(
+        "openai/gpt-4o", "context_length_exceeded: maximum context length reached"
+    )
+    assert litellm_out is not None
+    assert litellm_out.stop_reason == "model_length"
+    assert litellm_out.error is not None
