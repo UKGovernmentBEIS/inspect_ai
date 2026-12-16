@@ -663,6 +663,7 @@ class OpenAIAPI(ModelAPI):
                     batcher=self._responses_batcher,
                     streaming=streaming,
                     supports_explicit_prompt_cache=supports_explicit_prompt_cache,
+                    extra_body=config.extra_body,
                 )
                 if use_responses
                 else generate_completions(

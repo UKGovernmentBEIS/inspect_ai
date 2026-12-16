@@ -273,6 +273,7 @@ class OpenAICompatibleAPI(ModelAPI):
                 handle_bad_request=self.handle_bad_request,
                 handle_stream_error=self.handle_stream_error,
                 streaming=self.resolve_stream(config),
+                extra_body=config.extra_body,
             )
 
         else:
