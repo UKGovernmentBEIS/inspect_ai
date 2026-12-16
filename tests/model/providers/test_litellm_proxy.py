@@ -4253,9 +4253,9 @@ def test_web_search_built_in_only_fails(alias: str) -> None:
 
 
 @skip_if_no_openai_package
-@pytest.mark.parametrize("external", ["tavily", "exa", "google"])
+@pytest.mark.parametrize("external", ["tavily", "exa"])
 def test_web_search_external_provider_passes(
-    external: Literal["tavily", "exa", "google"],
+    external: Literal["tavily", "exa"],
 ) -> None:
     _resolve_search_tools(
         _search_provider("claude-sonnet-5"), web_search(["anthropic", external])

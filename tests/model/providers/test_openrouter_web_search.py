@@ -213,11 +213,7 @@ def test_resolve_tools_sends_server_tool_without_parameters(
     assert tools[0].options[RESPONSES_VERBATIM] == {"type": "openrouter:web_search"}
 
 
-def test_resolve_tools_sends_server_tool_by_default(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("GOOGLE_CSE_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_CSE_ID", raising=False)
+def test_resolve_tools_sends_server_tool_by_default() -> None:
     tdef = ToolDef(web_search())
     tool = ToolInfo(
         name=tdef.name,

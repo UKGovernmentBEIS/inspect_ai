@@ -1,3 +1,4 @@
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -34,12 +35,10 @@ class TestNormalizeConfig:
         "providers,expected_result",
         [
             # External providers only - returns only what's specified
-            ("google", {"google": {}}),
             ("tavily", {"tavily": {}}),
             ("exa", {"exa": {}}),
-            (["google"], {"google": {}}),
             (["tavily"], {"tavily": {}}),
-            (["google", "tavily"], {"google": {}, "tavily": {}}),
+            (["tavily", "exa"], {"tavily": {}, "exa": {}}),
             # External provider with options
             ({"tavily": True}, {"tavily": {}}),
             ({"tavily": {"max_results": 5}}, {"tavily": {"max_results": 5}}),
@@ -48,17 +47,17 @@ class TestNormalizeConfig:
             ([{"tavily": {"max_results": 5}}], {"tavily": {"max_results": 5}}),
             # Multiple external providers
             (
-                [{"tavily": {"max_results": 5}}, {"google": {}}],
-                {"tavily": {"max_results": 5}, "google": {}},
+                [{"tavily": {"max_results": 5}}, {"exa": {}}],
+                {"tavily": {"max_results": 5}, "exa": {}},
             ),
             (
-                ["google", {"tavily": {"max_results": 5}}],
-                {"google": {}, "tavily": {"max_results": 5}},
+                ["exa", {"tavily": {"max_results": 5}}],
+                {"exa": {}, "tavily": {"max_results": 5}},
             ),
             # Mixed external and internal - only specified providers returned
             (
-                ["google", {"tavily": None}, {"openai": {"model": "gpt-4o"}}],
-                {"google": {}, "tavily": {}, "openai": {"model": "gpt-4o"}},
+                ["tavily", {"exa": None}, {"openai": {"model": "gpt-4o"}}],
+                {"tavily": {}, "exa": {}, "openai": {"model": "gpt-4o"}},
             ),
             (
                 ["openai", "tavily"],
@@ -147,29 +146,8 @@ class TestNormalizeConfig:
         "deprecated_provider,deprecated_args,expected_result",
         [
             # Basic deprecated providers
-            ("google", {}, {"google": {}}),
             ("tavily", {}, {"tavily": {}}),
-            # Google with various deprecated args
-            ("google", {"num_results": 5}, {"google": {"num_results": 5}}),
-            (
-                "google",
-                {"max_provider_calls": 3},
-                {"google": {"max_provider_calls": 3}},
-            ),
-            ("google", {"max_connections": 10}, {"google": {"max_connections": 10}}),
-            ("google", {"model": "gpt-4o"}, {"google": {"model": "gpt-4o"}}),
-            # Google with multiple deprecated args
-            (
-                "google",
-                {"num_results": 5, "max_provider_calls": 3, "model": "gpt-4o"},
-                {
-                    "google": {
-                        "num_results": 5,
-                        "max_provider_calls": 3,
-                        "model": "gpt-4o",
-                    }
-                },
-            ),
+            ("exa", {}, {"exa": {}}),
             # Tavily with various deprecated args
             ("tavily", {"num_results": 5}, {"tavily": {"max_results": 5}}),
             ("tavily", {"max_connections": 10}, {"tavily": {"max_connections": 10}}),
@@ -179,6 +157,8 @@ class TestNormalizeConfig:
                 {"num_results": 5, "max_connections": 10},
                 {"tavily": {"max_results": 5, "max_connections": 10}},
             ),
+            # Exa with deprecated args
+            ("exa", {"max_connections": 10}, {"exa": {"max_connections": 10}}),
         ],
     )
     def test_normalize_config_deprecated_args(
@@ -197,37 +177,49 @@ class TestNormalizeConfig:
     def test_both_provider_and_providers_error(self) -> None:
         """Test that using both provider and providers raises an error."""
         with pytest.raises(ValueError, match=r"`provider` is deprecated"):
-            _normalize_config(["google"], provider="tavily")
+            _normalize_config(["tavily"], provider="tavily")
 
     def test_invalid_provider_in_list(self) -> None:
         """Test handling of invalid provider names."""
         with pytest.raises(ValueError, match=r"Invalid provider: 'invalid_provider'"):
             _normalize_config(["invalid_provider"])  # type: ignore
 
+    def test_google_provider_removed(self) -> None:
+        """The external Google provider was removed."""
+        with pytest.raises(ValueError, match=r"Invalid provider: 'google'"):
+            _normalize_config(cast(Any, ["google"]))
+        with pytest.raises(ValueError, match=r"Invalid provider: 'google'"):
+            _normalize_config(cast(Any, {"google": {}}))
+
+    def test_deprecated_google_provider_rejected(self) -> None:
+        """The deprecated provider argument no longer accepts Google."""
+        with pytest.raises(ValueError, match=r"Invalid provider: 'google'"):
+            _normalize_config(None, provider=cast(Any, "google"))
+
     def test_direct_providers_dict(self) -> None:
         """Test passing a Providers dict directly."""
         # Copy the dict to avoid modification
-        providers_dict: WebSearchProviders = {"google": {}}
+        providers_dict: WebSearchProviders = {"tavily": {}}
         result = _normalize_config(providers_dict)
         assert result == providers_dict
 
     @patch("inspect_ai.tool._tools._web_search._web_search._get_config_via_back_compat")
-    def test_google_options_creation(self, mock_get_config_via_back_compat) -> None:
+    def test_deprecated_options_creation(self, mock_get_config_via_back_compat) -> None:
         """Test that the deprecated provider flow calls _get_config_via_back_compat."""
         # Set up the mock to return a predictable value
-        mock_get_config_via_back_compat.return_value = {"google": {"num_results": 5}}
+        mock_get_config_via_back_compat.return_value = {"tavily": {"max_results": 5}}
 
-        result = _normalize_config(None, provider="google", num_results=5)
+        result = _normalize_config(None, provider="tavily", num_results=5)
 
         # Check _get_config_via_back_compat was called with correct parameters
         mock_get_config_via_back_compat.assert_called_once_with(
-            "google",
+            "tavily",
             num_results=5,
             max_provider_calls=None,
             max_connections=None,
             model=None,
         )
-        assert result == {"google": {"num_results": 5}}
+        assert result == {"tavily": {"max_results": 5}}
 
 
 class TestHasExternalProvider:
@@ -235,7 +227,7 @@ class TestHasExternalProvider:
 
     def test_external_providers_constant(self) -> None:
         """Verify the EXTERNAL_PROVIDERS constant contains expected values."""
-        assert set(EXTERNAL_PROVIDERS) == {"tavily", "google", "exa"}
+        assert set(EXTERNAL_PROVIDERS) == {"tavily", "exa"}
 
     @pytest.mark.parametrize(
         "providers,expected",
@@ -248,23 +240,22 @@ class TestHasExternalProvider:
             (["openai", "anthropic", "gemini"], False),
             # External providers
             (["tavily"], True),
-            (["google"], True),
             (["exa"], True),
             # Mixed
             (["openai", "tavily"], True),
-            (["anthropic", "google", "gemini"], True),
+            (["anthropic", "exa", "gemini"], True),
             # Dict format - external
             ([{"tavily": {}}], True),
-            ([{"google": {"num_results": 5}}], True),
+            ([{"exa": {"text": True}}], True),
             # Dict format - internal
             ([{"openai": {}}], False),
             ([{"anthropic": {"model": "claude"}}], False),
             # Dict format - False should not count as external
             ([{"tavily": False}], False),
-            ([{"google": False}], False),
+            ([{"exa": False}], False),
             # Mixed dict and string
             (["openai", {"tavily": {}}], True),
-            ([{"openai": {}}, "google"], True),
+            ([{"openai": {}}, "exa"], True),
             # External set to False with internal - still no external
             ([{"tavily": False}, "openai"], False),
         ],
@@ -302,20 +293,6 @@ class TestCreateExternalProvider:
     def test_tavily_provider_with_bogus_config(self, mock_environ_get) -> None:
         with pytest.raises(ValidationError):
             _create_external_provider({"tavily": {"max_results": "bogus"}})
-
-    @patch(
-        "inspect_ai.tool._tools._web_search._google.maybe_get_google_api_keys",
-        return_value=("fake-key", "fake-cse-id"),
-    )
-    def test_google_provider_with_normal_config(self, mock_google_api_keys) -> None:
-        assert callable(_create_external_provider({"google": {"max_results": 5}}))
-
-    @patch(
-        "inspect_ai.tool._tools._web_search._google.maybe_get_google_api_keys",
-        return_value=("fake-key", "fake-cse-id"),
-    )
-    def test_google_provider_with_none(self, mock_google_api_keys) -> None:
-        assert callable(_create_external_provider({"google": {}}))
 
     @patch(
         "os.environ.get",
@@ -358,19 +335,8 @@ class TestOldSignatureVariants:
     signature that used `provider`, `num_results`, etc. parameters.
 
     When deprecated parameters are used without an explicit provider, the code
-    falls back to Google CSE only if the Google environment variables are set.
+    ignores them and returns all internal providers.
     """
-
-    @patch(
-        "inspect_ai.tool._tools._web_search._web_search.maybe_get_google_api_keys",
-        return_value=("fake-key", "fake-cse-id"),
-    )
-    @patch("inspect_ai.tool._tools._web_search._web_search.deprecation_warning")
-    def test_bug_report_cse(self, mock_warning, mock_google_keys):
-        """Test deprecated params without provider falls back to Google when env vars set."""
-        assert _providers(web_search(model="NA", num_results=1)) == {
-            "google": {"model": "NA", "num_results": 1}
-        }
 
     def test_no_parameters(self):
         """Test web_search() with no parameters returns all internal providers."""
@@ -379,63 +345,30 @@ class TestOldSignatureVariants:
     @patch("inspect_ai.tool._tools._web_search._web_search.deprecation_warning")
     def test_only_provider_parameter(self, mock_warning):
         """Test deprecated provider parameter works."""
-        assert _providers(web_search(provider="google")) == {"google": {}}
         assert _providers(web_search(provider="tavily")) == {"tavily": {}}
+        assert _providers(web_search(provider="exa")) == {"exa": {}}
 
     @patch("inspect_ai.tool._tools._web_search._web_search.deprecation_warning")
     def test_provider_with_num_results(self, mock_warning):
         """Test deprecated provider + num_results parameters."""
-        assert _providers(web_search(provider="google", num_results=10)) == {
-            "google": {"num_results": 10}
-        }
         assert _providers(web_search(provider="tavily", num_results=10)) == {
             "tavily": {"max_results": 10}
         }
 
-    @patch(
-        "inspect_ai.tool._tools._web_search._web_search.maybe_get_google_api_keys",
-        return_value=("fake-key", "fake-cse-id"),
-    )
-    @patch("inspect_ai.tool._tools._web_search._web_search.deprecation_warning")
-    def test_num_results_only(self, mock_warning, mock_google_keys):
-        """Test deprecated num_results without provider falls back to Google when env vars set."""
-        assert _providers(web_search(num_results=10)) == {"google": {"num_results": 10}}
+    def test_deprecated_params_without_provider(self):
+        """Deprecated params without a provider are ignored."""
+        assert _providers(web_search(num_results=10)) == ALL_INTERNAL_PROVIDERS
 
-    def test_deprecated_params_without_google_env_vars(self):
-        """Test deprecated params without provider and without Google env vars.
+    def test_google_cse_env_vars_no_longer_select_google(self, monkeypatch):
+        """GOOGLE_CSE_* environment variables no longer select a provider."""
+        monkeypatch.setenv("GOOGLE_CSE_ID", "fake-cse-id")
+        monkeypatch.setenv("GOOGLE_CSE_API_KEY", "fake-key")
 
-        When deprecated parameters like num_results are used without a provider,
-        and Google CSE environment variables are not set, the deprecated params
-        are ignored and all internal providers are returned.
-        """
-        # Ensure Google env vars are not set for this test
-        with patch(
-            "inspect_ai.tool._tools._web_search._web_search.maybe_get_google_api_keys",
-            return_value=None,
-        ):
-            # num_results is ignored, returns all internal providers
-            assert _providers(web_search(num_results=10)) == ALL_INTERNAL_PROVIDERS
+        assert _providers(web_search(num_results=10)) == ALL_INTERNAL_PROVIDERS
 
     @patch("inspect_ai.tool._tools._web_search._web_search.deprecation_warning")
     def test_provider_with_multiple_parameters(self, mock_warning):
         """Test deprecated provider with multiple deprecated parameters."""
-        assert _providers(
-            web_search(
-                provider="google",
-                num_results=10,
-                max_provider_calls=5,
-                max_connections=15,
-                model="gpt-4o",
-            )
-        ) == {
-            "google": {
-                "num_results": 10,
-                "max_provider_calls": 5,
-                "max_connections": 15,
-                "model": "gpt-4o",
-            }
-        }
-
         assert _providers(
             web_search(provider="tavily", num_results=10, max_connections=15)
         ) == {"tavily": {"max_results": 10, "max_connections": 15}}
@@ -443,4 +376,4 @@ class TestOldSignatureVariants:
     def test_conflict_between_old_and_new_signatures(self):
         """Test that using both provider and providers raises an error."""
         with pytest.raises(ValueError, match=r"`provider` is deprecated"):
-            web_search(["google"], provider="tavily")
+            web_search(["tavily"], provider="tavily")
