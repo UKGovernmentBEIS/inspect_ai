@@ -32,7 +32,7 @@ import anyio
 from checkpoint.docker_projects import record_docker_projects
 from checkpoint.transcript_store_cache import redirect_transcript_store_cache_dir
 from inspect_ai import Task, eval, eval_retry, task
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key
 from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
 from inspect_ai.log import read_eval_log
@@ -154,7 +154,7 @@ def literal_reply() -> str | None:
     """Text that names the attachment turn 0's bash command is pooled in, when `LITERAL_ENV` is set."""
     if os.environ.get(LITERAL_ENV) != "1":
         return None
-    return f"attachment://{mm3_hash(WRITE_CMD)}"
+    return f"attachment://{content_key(WRITE_CMD)}"
 
 
 def crash_signal() -> signal.Signals:

@@ -63,6 +63,7 @@ from inspect_ai.log import (
     EvalLog,
 )
 from inspect_ai.log._condense import (
+    AttachmentKeyConflictError,
     attachment_refs_from_object,
     attachment_state,
     escape_literal_event_refs,
@@ -803,11 +804,11 @@ async def _run_score_task(
         if attachment_state(sample) == "condensed":
             new_events = escape_literal_event_refs(new_events, attachments)
         call_refs = attachment_refs_from_object(new_events)
-        attachments.update(
-            (hash, value)
-            for hash, value in scoring_transcript.attachments.items()
-            if hash in call_refs
-        )
+        for hash, value in scoring_transcript.attachments.items():
+            if hash in call_refs and attachments.setdefault(hash, value) != value:
+                raise AttachmentKeyConflictError(
+                    f"Attachment key {hash} is already stored with different content."
+                )
         sample.attachments = attachments
 
     if tamper_evident is not None:
