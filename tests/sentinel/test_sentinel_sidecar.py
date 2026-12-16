@@ -2099,7 +2099,7 @@ async def test_a_restart_found_while_monitor_state_is_copied_stops_the_copy() ->
     sidecars = TaskSidecars("required", _FACTS)
     sidecar = await sidecars.sidecar(_model(stand_in).api)
     assert sidecar is not None
-    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1)
+    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1, taken_by=stand_in)
     store = Store()
     failed: list[Exception] = []
 
