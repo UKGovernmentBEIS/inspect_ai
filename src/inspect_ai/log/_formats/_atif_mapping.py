@@ -138,7 +138,7 @@ def sample_trajectory(
             images=images,
             positions={id(event): index for index, event in enumerate(events)},
             saved=saved,
-            alternatives=_alternatives(event_tree(events)),
+            alternatives=_alternatives(event_tree(events), _calls(root, saved)),
         ),
     )
     steps = built.steps()
@@ -237,12 +237,15 @@ def _serving_model(event: ModelEvent) -> str:
     return event.model if served in ("", requested) else f"{provider}/{served}"
 
 
-def _alternatives(tree: Sequence[EventTreeNode]) -> set[int]:
+def _alternatives(
+    tree: Sequence[EventTreeNode], calls: Iterator[ModelEvent]
+) -> set[int]:
     """The events, by `id()`, of turns that a branch tried as an alternative.
 
     An event belongs to the nearest agent span around it (or to the solvers).
     A branch between them makes it an alternative when that agent has model
-    calls outside branches, which are its conversation. Otherwise the branch
+    calls outside branches that can give steps (`calls`, see `_calls()`),
+    which are its conversation. Otherwise the branch
     is the conversation, as for a forked background subagent, which opens its
     span before the branch. Agents run inside a branch keep their turns.
 
@@ -250,16 +253,29 @@ def _alternatives(tree: Sequence[EventTreeNode]) -> set[int]:
     inside a solver span into the agent.
     """
     owned = list(_owned(tree, None, False))
+    turns = {id(call) for call in calls}
     conversations = {
-        owner
-        for event, owner, branched in owned
-        if isinstance(event, ModelEvent) and not branched
+        owner for event, owner, branched in owned if id(event) in turns and not branched
     }
     return {
         id(event)
         for event, owner, branched in owned
         if branched and owner in conversations
     }
+
+
+def _calls(span: TimelineSpan, saved: set[str]) -> Iterator[ModelEvent]:
+    """The model calls of a span and its agents that can give agent steps.
+
+    These are the calls `_SpanBuilder` turns into steps, before it leaves
+    out the turns a branch tried: no scorer calls, cache warmups or other
+    utility calls.
+    """
+    for item in _flatten([*span.content, *span.branches], saved):
+        if isinstance(item, TimelineSpan):
+            yield from _calls(item, saved)
+        elif isinstance(item.event, ModelEvent) and _is_agent_call(item.event):
+            yield item.event
 
 
 def _owned(
@@ -629,10 +645,17 @@ def _message_key(message: ChatMessage) -> str:
 def _input_steps(
     messages: list[ChatMessage], seen: set[str], images: dict[str, bytes]
 ) -> list[_Draft]:
-    """Steps for the system and user messages not seen before in this trajectory."""
+    """Steps for the system and user messages not seen before in this trajectory.
+
+    A user message that names tool calls (`tool_call_id`) is not the user's:
+    a provider that takes no media in tool results moves it there (see
+    `tool_result_media_as_user_message()`), and the tool's result keeps it.
+    """
     drafts: list[_Draft] = []
     for message in messages:
-        if not isinstance(message, ChatMessageSystem | ChatMessageUser):
+        if not isinstance(message, ChatMessageSystem | ChatMessageUser) or (
+            isinstance(message, ChatMessageUser) and message.tool_call_id
+        ):
             continue
         key = _message_key(message)
         if key in seen:

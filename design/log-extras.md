@@ -322,7 +322,8 @@ The converter corrects the timeline in four ways:
   answer the conversation holds.
 - A branch (`timeline_branch()`) is read with the agent that holds it. Its
   turns are an alternative and give no steps when that agent has model calls
-  outside branches. Otherwise the branch is the agent's conversation, as for
+  outside branches that can give steps (not scorer calls, cache warmups or
+  other utility calls). Otherwise the branch is the agent's conversation, as for
   a forked background deepagent subagent, which opens its span before the
   branch. An agent run inside a branch is a subagent like any other. The
   converter reads the spans of the log, because the timeline unrolls a
@@ -330,7 +331,7 @@ The converter corrects the timeline in four ways:
 
 | Inspect | ATIF |
 |---|---|
-| A system or user message, the first time its id is in a call's input | `source: "system"` / `"user"` step |
+| A system or user message, the first time its id is in a call's input | `source: "system"` / `"user"` step. A user message with `tool_call_id` gives none: it holds tool media that a provider moved out of the tool result (`tool_result_media_as_user_message()`), which the tool's result keeps |
 | `ModelEvent` in an agent span's `content` | `source: "agent"` step: `message`, `reasoning_content`, `reasoning_effort`, `tool_calls`, `model_name`, `metrics`. `model_name` is the requested model, except that a model the response names as serving the call replaces its name after the provider: an Anthropic fallback (`output.fallback`) or the model a Bedrock prompt router invoked (`output.model`) |
 | `ModelUsage` | `prompt_tokens` = input + cache read + cache write; `cached_tokens` = cache read; `completion_tokens` (includes reasoning tokens); `cost_usd`, except for a read from Inspect's model output cache (`ModelEvent.cache == "read"`), which made no provider call |
 | Tool call ids | The id the agent received: `ModelEvent.agent_tool_call_ids` where the bridge set it, else the model's |

@@ -13,7 +13,12 @@ from click.testing import CliRunner
 
 from inspect_ai import Task, eval
 from inspect_ai._cli.log import convert_command
-from inspect_ai._util.content import ContentImage, ContentReasoning, ContentText
+from inspect_ai._util.content import (
+    Content,
+    ContentImage,
+    ContentReasoning,
+    ContentText,
+)
 from inspect_ai._util.error import EvalError
 from inspect_ai._util.file import filesystem
 from inspect_ai.agent import (
@@ -68,10 +73,11 @@ from inspect_ai.model import (
     ModelUsage,
     get_model,
 )
+from inspect_ai.model._model import tool_result_media_as_user_message
 from inspect_ai.model._openrouter_reasoning import (
     OPENROUTER_REASONING_DETAILS_SIGNATURE,
 )
-from inspect_ai.scorer import Score, includes
+from inspect_ai.scorer import Score, includes, model_graded_qa
 from inspect_ai.solver import (
     Generate,
     Solver,
@@ -571,10 +577,14 @@ def critic() -> Agent:
 
 
 def run_trajectory(
-    tmp_path: pathlib.Path, solver: Any, outputs: list[str], input: str = "1+2?"
+    tmp_path: pathlib.Path,
+    solver: Any,
+    outputs: list[str],
+    input: str = "1+2?",
+    scorer: Any = None,
 ) -> dict[str, Any] | None:
     log = eval(
-        Task(dataset=[Sample(input=input)], solver=solver),
+        Task(dataset=[Sample(input=input, target="4")], solver=solver, scorer=scorer),
         model=get_model(
             "mockllm/model",
             custom_outputs=[
@@ -745,6 +755,32 @@ def test_atif_leaves_a_branch_out_of_the_conversation(
         assert agent_turns(subagent) == ["critique"]
 
 
+@pytest.mark.parametrize("other_call", ["grader", "warmup"])
+def test_atif_keeps_an_answer_made_in_a_branch(
+    tmp_path: pathlib.Path, other_call: str
+) -> None:
+    @solver
+    def answer_in_a_branch() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            if other_call == "warmup":
+                await get_model().generate("Hi", config=GenerateConfig(max_tokens=1))
+            async with timeline_branch(name="answer", from_anchor=""):
+                return await generate(state)
+
+        return solve
+
+    grader = other_call == "grader"
+    trajectory = run_trajectory(
+        tmp_path,
+        answer_in_a_branch(),
+        ["4", "GRADE: C"] if grader else ["ok", "4"],
+        "2+2?",
+        scorer=model_graded_qa() if grader else None,
+    )
+    assert trajectory is not None
+    assert agent_turns(trajectory) == ["4"]
+
+
 @pytest.mark.parametrize("background", [False, True])
 @pytest.mark.parametrize("fork", [False, True])
 def test_atif_references_a_deepagent_subagent_once(
@@ -798,6 +834,40 @@ def test_atif_references_a_deepagent_subagent_once(
         == [{"trajectory_id": subagent["trajectory_id"]}]
     ]
     assert references == [(["agent"], "Dispatched AGENT-1." if background else "sub")]
+
+
+def test_atif_keeps_tool_media_on_the_tool_result(tmp_path: pathlib.Path) -> None:
+    image = f"data:image/png;base64,{PNG}"
+    user = ChatMessageUser(
+        content=[ContentText(text="Look."), ContentImage(image=image)]
+    )
+    call = assistant("calling", [("c1", "screenshot")])
+    result: list[Content] = [
+        ContentText(text="Screenshot:"),
+        ContentImage(image=image),
+    ]
+    sent = tool_result_media_as_user_message(
+        [user, call, ChatMessageTool(content=result, tool_call_id="c1")],
+        (ContentImage,),
+    )
+    assert isinstance(sent[-1], ChatMessageUser) and sent[-1].tool_call_id == ["c1"]
+    events: list[Event] = [
+        model_event([user], call),
+        tool_event("c1", result, function="screenshot"),
+        model_event(sent, assistant("done")),
+    ]
+    steps = convert(tmp_path, events)["steps"]
+    images = [
+        (step["source"], part["source"]["path"])
+        for step in steps
+        for content in [step["message"], *(r["content"] for r in results(step))]
+        if isinstance(content, list)
+        for part in content
+        if part["type"] == "image"
+    ]
+    path = f"images/{hashlib.sha256(PNG_BYTES).hexdigest()}.png"
+    assert images == [("user", path), ("agent", path)]
+    assert [s["source"] for s in steps] == ["user", "agent", "agent"]
 
 
 def test_atif_names_the_model_that_served_a_call(tmp_path: pathlib.Path) -> None:
