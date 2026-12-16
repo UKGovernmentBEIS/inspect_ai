@@ -133,6 +133,8 @@ services:
     init: true
     network_mode: none
     stop_grace_period: 1s
+    cpus: 1.0
+    mem_limit: 2g
 """
 
 COMPOSE_DOCKERFILE_YAML = f"""{COMPOSE_COMMENT}
@@ -145,6 +147,8 @@ services:
     init: true
     network_mode: none
     stop_grace_period: 1s
+    cpus: 1.0
+    mem_limit: 2g
 """
 
 

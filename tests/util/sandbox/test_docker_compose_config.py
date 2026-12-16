@@ -31,6 +31,8 @@ from inspect_ai.util._sandbox.docker.compose import (
     compose_up,
 )
 from inspect_ai.util._sandbox.docker.config import (
+    COMPOSE_DOCKERFILE_YAML,
+    COMPOSE_GENERIC_YAML,
     auto_compose_dir,
     is_auto_compose_file,
 )
@@ -992,6 +994,49 @@ async def test_docker_sandbox_with_compose_config(request) -> None:
         )
         await DockerSandboxEnvironment.task_cleanup(
             task_name=task_name, config=config, cleanup=True
+        )
+
+
+@pytest.mark.parametrize(
+    "generated",
+    [COMPOSE_GENERIC_YAML, COMPOSE_DOCKERFILE_YAML.format(dockerfile="Dockerfile")],
+    ids=["generic", "dockerfile"],
+)
+def test_generated_compose_sets_resource_limits(generated: str) -> None:
+    service = yaml.safe_load(generated)["services"]["default"]
+    assert service["cpus"] == 1.0
+    assert service["mem_limit"] == "2g"
+
+
+@skip_if_no_docker
+@pytest.mark.slow
+async def test_docker_default_sandbox_resource_limits(request) -> None:
+    """Docker applies the generated Compose file's CPU and memory limits."""
+    task_name = f"{__name__}_{request.node.name}"
+
+    await DockerSandboxEnvironment.task_init(task_name=task_name, config=None)
+    environments = await DockerSandboxEnvironment.sample_init(
+        task_name=task_name, config=None, metadata={}
+    )
+
+    try:
+        sandbox = environments["default"].as_type(DockerSandboxEnvironment)
+        (container,) = await _project_containers(sandbox._project.name)
+        result = await anyio.run_process(
+            ["docker", "inspect", "--format", "{{json .HostConfig}}", container]
+        )
+        host_config = json.loads(result.stdout)
+        assert host_config["NanoCpus"] == 1_000_000_000
+        assert host_config["Memory"] == 2 * 1024**3
+    finally:
+        await DockerSandboxEnvironment.sample_cleanup(
+            task_name=task_name,
+            config=None,
+            environments=environments,
+            interrupted=False,
+        )
+        await DockerSandboxEnvironment.task_cleanup(
+            task_name=task_name, config=None, cleanup=True
         )
 
 
