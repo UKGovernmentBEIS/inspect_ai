@@ -110,6 +110,7 @@ from inspect_ai.event._sample_init import SampleInitEvent
 from inspect_ai.event._sample_limit import SampleLimitEvent
 from inspect_ai.event._score import ScoreEvent
 from inspect_ai.log import (
+    EvalBranch,
     EvalConfig,
     EvalError,
     EvalLog,
@@ -196,8 +197,12 @@ from inspect_ai.util._checkpoint._layout import (
     delete_eval_checkpoints_dir,
     delete_sample_checkpoints_dir,
     eval_checkpoints_dir_from_config,
+    sample_checkpoints_dir,
 )
-from inspect_ai.util._checkpoint._resume_copy import copy_resume_payloads
+from inspect_ai.util._checkpoint._resume_copy import (
+    copy_branch_payload,
+    copy_resume_payloads,
+)
 from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
 from inspect_ai.util._checkpoint.checkpointer_factory import create_checkpointer
 from inspect_ai.util._checkpoint.config import (
@@ -367,6 +372,9 @@ class EvalSampleSource(NamedTuple):
     `prior_created` is the prior log's `eval.created` (None with no prior
     log): the attempt's own `created` is made later than it, which keeps
     generated sample ids from repeating (see `dynamic_id_token`).
+    `branch` makes the run a branch of the prior eval rather than an attempt
+    of it: the startup copy replicates only the branched sample's dir, up to
+    the branch checkpoint, and that sample resumes from it.
     `prior_eval_id` is the prior log's eval id: the eval a reused sample
     comes from (the tamper-evident store's start record holds it).
     """
@@ -375,6 +383,7 @@ class EvalSampleSource(NamedTuple):
     seed: SeedSource | None = None
     prior_checkpoints_dir: str | None = None
     prior_created: str | None = None
+    branch: EvalBranch | None = None
     prior_eval_id: str | None = None
 
 
@@ -1362,10 +1371,24 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
         and eval_checkpoints_dir is not None
     ):
         try:
-            await copy_resume_payloads(
-                source_eval_dir=sample_source.prior_checkpoints_dir,
-                destination_eval_dir=eval_checkpoints_dir,
-            )
+            if (branch := sample_source.branch) is not None:
+                # the run's one sample (and epoch) starts at the branch checkpoint
+                await copy_branch_payload(
+                    source_sample_dir=sample_checkpoints_dir(
+                        sample_source.prior_checkpoints_dir,
+                        branch.sample_id,
+                        branch.epoch,
+                    ),
+                    destination_sample_dir=sample_checkpoints_dir(
+                        eval_checkpoints_dir, branch.sample_id, 1
+                    ),
+                    checkpoint_id=branch.checkpoint_id,
+                )
+            else:
+                await copy_resume_payloads(
+                    source_eval_dir=sample_source.prior_checkpoints_dir,
+                    destination_eval_dir=eval_checkpoints_dir,
+                )
         except Exception as ex:
             raise RuntimeError(
                 "checkpoint startup copy failed (from "
@@ -1941,7 +1964,10 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                             if not isinstance(previous_sample, InvalidatedPrior):
                                 async with checkpoint_probe_limit:
                                     resume_checkpoint = await resolve_resume_checkpoint(
-                                        eval_checkpoints_dir, sample_id, epoch
+                                        eval_checkpoints_dir,
+                                        sample_id,
+                                        epoch,
+                                        logger.eval.branch,
                                     )
                             if resume_checkpoint is None:
                                 async with checkpoint_probe_limit:
@@ -3361,6 +3387,7 @@ async def _task_run_sample_attempt(
                         ),
                         sample_id,
                         state.epoch,
+                        logger.eval.branch if logger is not None else None,
                     )
                     active.checkpointer = create_checkpointer(
                         config=resolved_checkpoint,

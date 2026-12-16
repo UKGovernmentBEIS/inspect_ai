@@ -133,6 +133,9 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
         # open. Gates ``current()`` so a borrowed session isn't handed out
         # (and fired through) after the scope — and its span machinery — closes.
         self._entered = False
+        # The resume's message for the agent's conversation, held from the
+        # agent's entry (when it restores the conversation) until taken.
+        self._resume_message: str | None = None
         # The limit the restored usage already exceeds, until ``__aexit__``
         # raises it.
         self._spent: LimitExceededError | None = None
@@ -171,6 +174,7 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
             restore_sentinel_stats(None, recorded=False)
         restored: ResumeReport | None = None
         if resume is not None:
+            self._resume_message = resume.message
             if self._config.on_resume is not None:
                 state = sample_state()
                 if state is None:
@@ -240,7 +244,16 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
         # gate on ``_entered``, not ``_cached``.
         return self._cached if self._entered else None
 
+    def take_resume_message(self) -> str | None:
+        message, self._resume_message = self._resume_message, None
+        return message
+
     def close(self) -> None:
+        if self._resume_message is not None:
+            logger.warning(
+                "The resume's message was not added to the conversation: the "
+                "agent opened no agent channel after it resumed."
+            )
         if self._cached is not None:
             self._cached.close()
             self._cached = None
