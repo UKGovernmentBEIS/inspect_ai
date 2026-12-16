@@ -434,6 +434,8 @@ class AgentBridge:
         """Ids of handed replies none of whose executions links (`_unlink`)."""
         self._operator_keys: set[str] = set()
         self._warned_request_settings: set[str] = set()
+        self._responses_output_items: dict[str, dict[str, Any]] = {}
+        """Responses output items returned by this bridge, keyed by item id, to resolve `item_reference` inputs."""
 
     state: AgentState
     """State updated from messages traveling over the bridge."""

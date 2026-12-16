@@ -15,6 +15,7 @@ from ._dataframe.evals.columns import (
     EvalModel,
     EvalResults,
     EvalScores,
+    EvalSentinelStats,
     EvalTask,
 )
 from ._dataframe.evals.table import evals_df
@@ -23,6 +24,7 @@ from ._dataframe.events.columns import (
     EventInfo,
     EventTiming,
     ModelEventColumns,
+    SentinelEventColumns,
     ToolEventColumns,
 )
 from ._dataframe.events.table import events_df
@@ -37,6 +39,7 @@ from ._dataframe.samples.columns import (
     SampleColumn,
     SampleMessages,
     SampleScores,
+    SampleSentinelStats,
     SampleSummary,
 )
 from ._dataframe.samples.table import samples_df
@@ -60,11 +63,13 @@ __all__ = [
     "EvalDataset",
     "EvalResults",
     "EvalScores",
+    "EvalSentinelStats",
     "samples_df",
     "SampleColumn",
     "SampleSummary",
     "SampleScores",
     "SampleMessages",
+    "SampleSentinelStats",
     "messages_df",
     "MessageColumn",
     "MessageContent",
@@ -77,6 +82,7 @@ __all__ = [
     "EventTiming",
     "ModelEventColumns",
     "ToolEventColumns",
+    "SentinelEventColumns",
     "Column",
     "ColumnType",
     "ColumnError",

@@ -1,16 +1,29 @@
 import contextlib
+import functools
 import hashlib
 import logging
 import os
+import re
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Set, TypeVar, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    NamedTuple,
+    ParamSpec,
+    Set,
+    TypeVar,
+    cast,
+)
 
 import rich
 from pydantic import BaseModel
+from rich.markup import escape
 from rich.status import Status
 from shortuuid import uuid
 from tenacity import (
@@ -28,6 +41,7 @@ from inspect_ai._control.eval_state import (
     register_completed_eval,
     reset_run_registries,
     task_gracefully_resolved,
+    task_retry_abandoned,
 )
 from inspect_ai._control.server import (
     control_server,
@@ -56,9 +70,12 @@ from inspect_ai._eval.task.scan import (
     verify_selection_scan_dir,
 )
 from inspect_ai._sentinel._config import (
+    SentinelEndpoints,
     SentinelProxy,
     SentinelSpec,
+    resolve_sentinel_endpoints,
     resolve_sentinel_spec,
+    sentinel_host_endpoints,
 )
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.azure import call_with_azure_auth_fallback
@@ -71,7 +88,9 @@ from inspect_ai._util.file import (
     filesystem,
 )
 from inspect_ai._util.json import to_json_safe
+from inspect_ai._util.log_layout import _SHARDS_SUFFIX
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
+from inspect_ai._util.registry import redact_model_dicts
 from inspect_ai.agent._agent import Agent, is_agent
 from inspect_ai.agent._as_solver import as_solver
 from inspect_ai.approval._policy import ApprovalPolicy, ApprovalPolicyConfig
@@ -93,7 +112,7 @@ from inspect_ai.model import (
     Model,
     ModelRoles,
 )
-from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._generate_config import GenerateConfig, generate_config_for_log
 from inspect_ai.model._model import ModelName
 from inspect_ai.model._model_config import (
     model_args_for_log,
@@ -108,9 +127,8 @@ from inspect_ai.solver._solver import Solver, SolverSpec
 from inspect_ai.util import DisplayType, SandboxEnvironmentType
 from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._display import (
-    display_type_initialized,
     display_type_plain,
-    init_display_type,
+    init_call_display_type,
 )
 from inspect_ai.util._limit import (
     TokenLimit,
@@ -122,6 +140,7 @@ from .eval import eval, eval_init, eval_resolve_tasks
 from .eval_set_manifest import (
     INSPECT_EVAL_SET_CAPTURE,
     EvalSetCaptureScan,
+    TaskLogVerdict,
     build_eval_set_capture,
     eval_set_capture_requested,
     samples_selected,
@@ -147,9 +166,10 @@ from .eval_set_selection import (
     eval_set_selection_requested,
     read_eval_set_selection,
 )
-from .loader import resolve_task_args, solver_from_spec
+from .loader import resolve_task_args, shuffle_requested, solver_from_spec
 from .task import Epochs
 from .task.resolved import ResolvedTask, resolved_task_names
+from .task.sample_source import HANDLE_DATASET_NAME
 from .task.scan import scan_context
 from .task.task import PreviousTask, resolve_epochs, resolve_task_epochs
 from .task.task_source import TaskSource
@@ -162,6 +182,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+_P = ParamSpec("_P")
 
 
 class Log(NamedTuple):
@@ -190,10 +211,71 @@ def _applied(value: _T, override: "_T | None") -> _T:
     return value if override is None else override
 
 
-def _validate_sentinel(sentinel: SentinelSpec | None) -> None:
+def _validate_sentinel(
+    sentinel: SentinelSpec | None, sentinel_endpoints: SentinelEndpoints | None
+) -> None:
     # after task resolution, so names registered by task files resolve
     if sentinel is not None:
         resolve_sentinel_spec(sentinel)
+    # built and discarded, so an endpoint that can't be called fails before
+    # the set starts (its connections are made at the first call)
+    if sentinel_endpoints is not None:
+        sentinel_host_endpoints(resolve_sentinel_endpoints(sentinel_endpoints))
+
+
+def _refuse_shard_companions(log_files: list[EvalLogInfo]) -> None:
+    """Refuse an eval set whose listed logs include shard logs.
+
+    `eval_set()` does not merge shards: no current caller needs it, and a
+    retry at startup would run samples outside a launcher's per-instance
+    placement (decision: Ransom with JJ Allaire, 2026-11-18).
+
+    Raises:
+        PrerequisiteError: A listed log is a shard log (see `_shard_companion`).
+    """
+    companions = {
+        companion
+        for info in log_files
+        if (companion := _shard_companion(info.name)) is not None
+    }
+    if companions:
+        raise PrerequisiteError(
+            "[bold]ERROR[/bold]: The log directory holds shards: "
+            f"{', '.join(escape(c) for c in sorted(companions))}. eval_set() "
+            "does not merge shards. Merge them with `inspect log merge-shards` "
+            "(or `merge_eval_log_shards()`). If samples failed or are missing, "
+            "retry each incomplete shard in its own numbered directory with "
+            "the same selection, run samples no shard selected as new shards, "
+            "and merge again. Then move the .shards directory out of the log "
+            "directory, or delete it with `inspect log merge-shards "
+            "--delete-shards` (or `delete_shards=True`), before you run an eval "
+            "set there."
+        )
+
+
+def _shard_companion(name: str) -> str | None:
+    """The `<name>.shards` directory of a listed shard log, or `None`.
+
+    A log is a shard log when its parent directory is all ASCII digits and
+    the directory above it ends in `.shards`, or when its parent directory
+    ends in `.shards` (a stray file the merge refuses). Only the name's last
+    path components are read, split on slashes and backslashes, so the rule
+    does not depend on how a provider lists the log directory. It also
+    matches when the log directory is a companion or a shard directory, and
+    a companion nested in a shard's ancillary directory (decision: Ransom,
+    2026-11-18).
+    """
+    parts = re.split(r"[/\\]", name)
+    if len(parts) >= 2 and parts[-2].endswith(_SHARDS_SUFFIX):
+        return _parent(name)
+    shard = parts[-2] if len(parts) >= 3 else ""
+    if shard.isascii() and shard.isdigit() and parts[-3].endswith(_SHARDS_SUFFIX):
+        return _parent(_parent(name))
+    return None
+
+
+def _parent(path: str) -> str:
+    return path[: max(path.rfind("/"), path.rfind("\\"))]
 
 
 def _overridden_selection(
@@ -243,6 +325,24 @@ def _overridden_epochs(
     return epochs
 
 
+def _in_copied_context(fn: Callable[_P, _T]) -> Callable[_P, _T]:
+    """Run `fn` in a copy of the caller's context.
+
+    `eval_set()` sets up the eval (`eval_init`, `eval_resolve_tasks`)
+    synchronously in its caller's context, which sets the active model,
+    generate config, model roles and other context variables. Running in a
+    copy keeps those settings from staying in the caller's context after it
+    returns, as `eval()` does by running on its own event loop.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        return copy_context().run(fn, *args, **kwargs)
+
+    return wrapper
+
+
+@_in_copied_context
 def eval_set(
     tasks: Tasks,
     log_dir: str | None = None,
@@ -313,6 +413,8 @@ def eval_set(
     embed_viewer: bool = False,
     sentinel: SentinelSpec | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    tamper_evident_store: str | None = None,
+    sentinel_endpoints: SentinelEndpoints | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> tuple[bool, list[EvalLog]]:
     r"""Evaluate a set of tasks.
@@ -453,15 +555,23 @@ def eval_set(
             memory per task. When exceeded, samples are paged to a temporary
             file on disk (defaults to None, which keeps all samples in memory).
         max_tasks: Maximum number of tasks to run in parallel
-            (defaults to the greater of 10 and the number of models being evaluated)
+            (defaults to the greater of 10 and the number of models being
+            evaluated). A task cancelled before it starts (`inspect ctl task
+            cancel` or `drain`) is started outside this limit and ends at once
+            with an error log reporting the cancellation, so it never takes a
+            slot.
         max_subprocesses: Maximum number of subprocesses to
             run in parallel (default is the number of processors available to the eval)
         max_sandboxes: Maximum number of sandboxes (per-provider)
             to run in parallel.
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-            even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+            (retained unless `False`; when `False`, inline bytes are replaced with
+            a placeholder). Controls retention only, not media fetching: media
+            referenced by path or URL in fixed task input is materialized for
+            the model (and logged as bytes unless `False`), while unresolved
+            references added at runtime stay as given.
         log_model_api: Log raw model api requests and responses. Note that error requests/responses are always logged.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -483,6 +593,9 @@ def eval_set(
             A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting.
             Overrides the task's sentinel. Defaults to no sentinel.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
+        sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+            A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. Merged over the task's endpoints by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
         **kwargs: Model generation options.
 
     Returns:
@@ -554,9 +667,23 @@ def eval_set(
         | list[PreviousTask]
         | list[ResolvedTask | PreviousTask],
         eval_set_tasks: list[str],
-        selection_mode: bool = False,
+        selection_completion: Literal["runner", "definition"] | None = None,
+        keep_acp_transport: bool = False,
         solver_override: Solver | None = None,
     ) -> list[EvalLog]:
+        if selection_completion is None:
+            retries = task_retry_attempts
+        elif selection_completion == "runner":
+            retries = 0
+        else:
+            # a worker does no batch retry, so it retries immediately; batch
+            # retry's `retry_attempts` counts the first attempt
+            retries = (
+                num_retry_attempts
+                if retry_immediate
+                else max(num_retry_attempts - 1, 0)
+            )
+
         # run evals
         results = eval(
             tasks=tasks,
@@ -580,6 +707,8 @@ def eval_set(
             review=review,
             sentinel=sentinel,
             sentinel_proxy=sentinel_proxy,
+            tamper_evident_store=tamper_evident_store,
+            sentinel_endpoints=sentinel_endpoints,
             notification=notification,
             log_level=log_level,
             log_level_transcript=log_level_transcript,
@@ -589,7 +718,7 @@ def eval_set(
             sample_id=sample_id,
             sample_shuffle=sample_shuffle,
             epochs=epochs,
-            fail_on_error=False if selection_mode else fail_on_error,
+            fail_on_error=False if selection_completion == "runner" else fail_on_error,
             continue_on_fail=continue_on_fail,
             retry_on_error=retry_on_error,
             score_on_error=score_on_error,
@@ -617,7 +746,7 @@ def eval_set(
             score=score,
             score_display=score_display,
             eval_set_id=eval_set_id,
-            task_retry_attempts=0 if selection_mode else task_retry_attempts,
+            task_retry_attempts=retries,
             # On in selection mode, and not an override a definition can
             # decline. A selection-mode worker is detached: human input
             # dispatches ACP -> Textual panel -> console, and with no display
@@ -629,8 +758,14 @@ def eval_set(
             # to the caller: of the definition shapes an external runner drives,
             # only some can pass the flag at all. A failed bind fails the
             # worker (see `acp_server`) rather than degrading, because the
-            # channel it would degrade to is the dead end above.
-            acp_server=True if selection_mode else acp_server,
+            # channel it would degrade to is the dead end above. Under the
+            # selection's `acp_transport="definition"` the definition's
+            # transport is kept, so a runner can reach the worker.
+            acp_server=(
+                ((acp_server or True) if keep_acp_transport else True)
+                if selection_completion is not None
+                else acp_server
+            ),
             # Demoted to a plain on/off: eval-set owns the keep-alive park
             # itself (after the display closes), so the inner eval() must
             # not park inside the task display. See the park below.
@@ -639,8 +774,15 @@ def eval_set(
         )
         run_ids.update(log.eval.run_id for log in results)
 
-        # check for cancelled
-        if evals_cancelled(results):
+        # check for cancelled: a cancelled log, or a requested task with no
+        # log (it was still queued when the run was cancelled). A task whose
+        # retry an operator abandoned in an earlier pass is ended with no log
+        # and no attempt; that is not a cancellation of the run.
+        returned = {log.eval.task_id for log in results}
+        if evals_cancelled(results) or any(
+            task.id not in returned and not task_retry_abandoned(task.id)
+            for task in tasks
+        ):
             raise KeyboardInterrupt
 
         # return results
@@ -687,10 +829,13 @@ def eval_set(
         max_tasks=max_tasks,
         # error handling as the definition asked for it, so a runner can see
         # what selection mode honours (retry_on_error) and what it overrides
-        # (fail_on_error) rather than guessing.
+        # under `completion="runner"` (fail_on_error) rather than guessing.
         fail_on_error=fail_on_error,
         continue_on_fail=continue_on_fail,
         retry_on_error=retry_on_error,
+        # `completion="definition"` refuses "error", so a runner needs to see
+        # it before it starts workers
+        incomplete_action=incomplete_action,
         # whether the definition scans. workers scan record-only, so a runner
         # needs to learn this at enumeration time to lay the scan directory
         # down before its first worker starts (the serialized spec it does
@@ -777,9 +922,11 @@ def eval_set(
                 },
             )
 
-    # initialise display (otherwise eval_init will set it to full)
-    if not display_type_initialized():
-        display = init_display_type(display)
+    # initialise display: the given one, else the configured default (not the
+    # display an earlier call chose). An explicit conversation display is
+    # refused before it is applied.
+    if display != "conversation":
+        display = init_call_display_type(display)
     if display == "conversation":
         raise RuntimeError("eval_set cannot be used with conversation display.")
 
@@ -794,6 +941,12 @@ def eval_set(
         log_refusals=log_refusals,
         **kwargs,
     )
+    # below `definition_options`, so a capture reports a definition that named
+    # no log_dir as naming none. Not made absolute as eval() does: that would
+    # change the recorded location of every relative log_dir already in use
+    if log_dir is None:
+        log_dir = os.environ.get("INSPECT_LOG_DIR", "./logs")
+
     # capture mode: resolve tasks, write the manifest, and exit the process
     # without running anything. deliberately placed before any log_dir side
     # effects (mkdir, .eval-set-id, eval-set.json) and before eval-set hooks.
@@ -821,7 +974,7 @@ def eval_set(
             raise PrerequisiteError(
                 "Error: No inspect tasks were found at the specified paths."
             )
-        _validate_sentinel(sentinel)
+        _validate_sentinel(sentinel, sentinel_endpoints)
         # the definition's scanner configuration, serialized so a runner can
         # own the scan directory's lifecycle without executing the definition
         # (workers scan record-only in selection mode).
@@ -831,18 +984,19 @@ def eval_set(
             if captured is not None
             else None
         )
+        capture_args = EvalSetArgsInTaskIdentifier(
+            config=capture_config,
+            solver=solver,
+            message_limit=message_limit,
+            token_limit=token_limit,
+            turn_limit=turn_limit,
+            time_limit=time_limit,
+            working_limit=working_limit,
+            cost_limit=cost_limit,
+        )
         capture = build_eval_set_capture(
             capture_tasks,
-            EvalSetArgsInTaskIdentifier(
-                config=capture_config,
-                solver=solver,
-                message_limit=message_limit,
-                token_limit=token_limit,
-                turn_limit=turn_limit,
-                time_limit=time_limit,
-                working_limit=working_limit,
-                cost_limit=cost_limit,
-            ),
+            capture_args,
             epochs=epochs,
             limit=limit,
             sample_id=sample_id,
@@ -850,20 +1004,19 @@ def eval_set(
             options=definition_options,
             overrides=overrides,
             scan=capture_scan,
+            task_logs=_captured_task_logs(
+                capture_tasks,
+                capture_args,
+                log_dir,
+                epochs=epochs,
+                limit=limit,
+                sample_id=sample_id,
+                sample_shuffle=sample_shuffle,
+            ),
         )
         with file(capture_path, mode="wb") as f:
             f.write(to_json_safe(capture))
         raise SystemExit(0)
-
-    # resolve log_dir, matching eval(). deliberately below the capture branch,
-    # which exits before any log_dir side effect: a capture manifest records
-    # the options *the definition passed*, so a definition that named no
-    # directory must be reported as having named none rather than as having
-    # named this default. absolute_file_path() is likewise not applied -- eval()
-    # does it, but doing it here would change the recorded location of every
-    # relative log_dir an eval set already uses
-    if log_dir is None:
-        log_dir = os.environ.get("INSPECT_LOG_DIR", "./logs")
 
     # ensure log_dir
     fs = filesystem(log_dir)
@@ -913,7 +1066,7 @@ def eval_set(
                 raise PrerequisiteError(
                     "Error: No inspect tasks were found at the specified paths."
                 )
-            _validate_sentinel(sentinel)
+            _validate_sentinel(sentinel, sentinel_endpoints)
             return resolved
 
         selection_args = EvalSetArgsInTaskIdentifier(
@@ -926,6 +1079,14 @@ def eval_set(
             working_limit=working_limit,
             cost_limit=cost_limit,
         )
+
+        if selection.completion == "definition" and incomplete_action != "retry":
+            raise PrerequisiteError(
+                '[bold]ERROR[/bold]: A selection with `completion="definition"` '
+                f'cannot run an eval set with `incomplete_action="{incomplete_action}"`: '
+                "a worker recovers a crashed `resume` log with the default "
+                "disposition."
+            )
 
         # same run-boundary cleanup the eval-set path does in its own `finally`
         # below: the inner eval() runs with eval_set_id set, so it leaves both
@@ -940,7 +1101,8 @@ def eval_set(
                     worker_eval_set_id,
                     worker_tasks,
                     resolved_task_names(resolved),
-                    selection_mode=True,
+                    selection_completion=selection.completion or "runner",
+                    keep_acp_transport=selection.acp_transport == "definition",
                     # after matching, which used the definition's solver
                     solver_override=empty_attempt()
                     if selection.empty_attempt
@@ -1056,6 +1218,12 @@ def eval_set(
             status.stop()
             status = None
 
+    # refuse shards before the viewer and scan contexts read or write the
+    # directory; the first attempt pairs from this listing
+    listed = list_eval_logs(log_dir)
+    _refuse_shard_companions(listed)
+    first_listing: list[EvalLogInfo] | None = listed
+
     # function which will be called repeatedly to attempt to complete
     # the evaluations. for this purpose we will divide tasks into:
     #   - tasks with no log at all (they'll be attempted for the first time)
@@ -1083,10 +1251,16 @@ def eval_set(
             raise PrerequisiteError(
                 "Error: No inspect tasks were found at the specified paths."
             )
-        _validate_sentinel(sentinel)
+        _validate_sentinel(sentinel, sentinel_endpoints)
 
         # list all logs currently in the log directory (update manifest if there are some)
-        all_logs = list_all_eval_logs(log_dir)
+        nonlocal first_listing
+        if first_listing is not None:
+            log_files = first_listing
+            first_listing = None
+        else:
+            log_files = list_eval_logs(log_dir)
+        all_logs = list_all_eval_logs(log_dir, log_files=log_files)
         if len(all_logs) > 0:
             write_log_dir_manifest(log_dir)
 
@@ -1186,6 +1360,9 @@ def eval_set(
             _register_reused_logs(success_logs)
 
             if not tasks_to_run:
+                # no eval() builds the display, so build it here to apply its
+                # console settings (e.g. quiet for "none") to the summary
+                display_manager()
                 return [log.header for log in success_logs]
 
         # run the tasks
@@ -1607,7 +1784,7 @@ def _recover_crashed_log(
                     cleanup="finalized",
                     incomplete_action=incomplete_action,
                     incomplete_max=incomplete_max,
-                    _untrusted_metrics="warn",
+                    untrusted_metrics="warn",
                 )
             except RecoveryThresholdExceeded as ex:
                 logger.warning(
@@ -1615,7 +1792,7 @@ def _recover_crashed_log(
                     f"falling back to recover-and-retry: {ex}"
                 )
                 recovered = recover_eval_log(
-                    eval_log.location, cleanup=False, _untrusted_metrics="warn"
+                    eval_log.location, cleanup=False, untrusted_metrics="warn"
                 )
             if recovered.location:
                 log_info = log_info.model_copy(update={"name": recovered.location})
@@ -1657,7 +1834,8 @@ def _run_eval_set_selection(
     Reads the selection, narrows the eval set's resolved tasks to it, and runs
     just those through the ordinary `eval()` path. No eval-set orchestration is
     performed: the external runner that wrote the selection owns the log
-    directory, its metadata, and every retry decision.
+    directory, its metadata, and, under `completion="runner"`, every retry
+    decision.
 
     Args:
         selection: The selection document read from `INSPECT_EVAL_SET_SELECTION` (any operational overrides it carries have already been applied by the caller).
@@ -1798,7 +1976,17 @@ def _resumed_task(task: ResolvedTask, identifier: str, resume: str) -> PreviousT
 
 
 def all_evals_succeeded(logs: list[EvalLog]) -> bool:
-    return all([log.status == "success" and not log.invalidated for log in logs])
+    """Whether every log succeeded, leaving out tasks fed through a handle.
+
+    Every fed log is skipped, however deeply nested, so only logs that are
+    not fed decide the result. A fed task's failure counts only if it makes
+    a task that is not fed fail.
+    """
+    return all(
+        log.status == "success" and not log.invalidated
+        for log in logs
+        if log.eval.dataset.name != HANDLE_DATASET_NAME
+    )
 
 
 # filter for determining when we are done
@@ -1817,9 +2005,22 @@ def return_last_value(retry_state: RetryCallState) -> list[EvalLog]:
 # list all eval logs
 # recursive=False and progress are used by inspect_flow
 def list_all_eval_logs(
-    log_dir: str, recursive: bool = True, progress: ReadEvalLogsProgress | None = None
+    log_dir: str,
+    recursive: bool = True,
+    progress: ReadEvalLogsProgress | None = None,
+    log_files: list[EvalLogInfo] | None = None,
 ) -> list[Log]:
-    log_files = list_eval_logs(log_dir, recursive=recursive)
+    """Read the headers of the logs in `log_dir`.
+
+    Args:
+        log_dir: Log directory.
+        recursive: List recursively.
+        progress: Progress reporter for the header reads.
+        log_files: Logs already listed from `log_dir`; when given, their
+            headers are read and the directory is not listed again.
+    """
+    if log_files is None:
+        log_files = list_eval_logs(log_dir, recursive=recursive)
     log_headers = read_eval_log_headers(log_files, progress)
     task_identifiers = [task_identifier(log_header, None) for log_header in log_headers]
     return [
@@ -2002,6 +2203,50 @@ def log_samples_complete(
     return True
 
 
+def _captured_task_logs(
+    resolved_tasks: list[ResolvedTask],
+    eval_set_args: EvalSetArgsInTaskIdentifier,
+    log_dir: str,
+    *,
+    epochs: int | Epochs | None,
+    limit: int | tuple[int, int] | None,
+    sample_id: str | int | list[str] | list[int] | list[str | int] | None,
+    sample_shuffle: bool | int | None,
+) -> dict[str, TaskLogVerdict]:
+    """Each task's log in `log_dir` and whether the eval-set path counts it complete, by task identifier.
+
+    Reads `log_dir` only: no cleanup and no recovery, so a crashed log counts as incomplete.
+    """
+    all_tasks = [
+        (task_identifier(task, eval_set_args), task) for task in resolved_tasks
+    ]
+    identifiers = {identifier for identifier, _ in all_tasks}
+    # shard logs and logs of other tasks are skipped where the eval-set path
+    # refuses them: refusing is the runner's call
+    log_files = [
+        info for info in list_eval_logs(log_dir) if _shard_companion(info.name) is None
+    ]
+    logs = [
+        log
+        for log in list_all_eval_logs(log_dir, log_files=log_files)
+        if log.task_identifier in identifiers
+        and not shuffle_changed(sample_shuffle, log.header.eval.config, limit)
+    ]
+    complete_logs, incomplete_logs = list_latest_eval_logs(
+        all_tasks,
+        logs,
+        epochs=epochs,
+        limit=limit,
+        sample_id=sample_id,
+        cleanup_older=False,
+    )
+    return {
+        log.task_identifier: TaskLogVerdict(log.info.name, complete)
+        for complete, group in ((True, complete_logs), (False, incomplete_logs))
+        for log in group
+    }
+
+
 def shuffle_changed(
     sample_shuffle: bool | int | None,
     config: EvalConfig,
@@ -2010,6 +2255,9 @@ def shuffle_changed(
     # shuffle only matters when there's a limit constraining which samples run
     if limit is None:
         return False
+    # compare by meaning, since 0 is a seed but 0 == False
+    if shuffle_requested(sample_shuffle) != shuffle_requested(config.sample_shuffle):
+        return True
     return sample_shuffle != config.sample_shuffle
 
 
@@ -2227,6 +2475,11 @@ def validate_eval_set_prerequisites(
         else:
             task_identifiers.add(identifier)
 
+    # logs of tasks fed through a handle belong to the tasks that added them
+    all_logs = [
+        log for log in all_logs if log.header.eval.dataset.name != HANDLE_DATASET_NAME
+    ]
+
     # do all logs in the log directory correspond to task identifiers?
     if log_dir_allow_dirty:
         return [log for log in all_logs if log.task_identifier in task_identifiers]
@@ -2279,7 +2532,7 @@ def resolve_solver(
 # set) does not warrant a bump — prove it by exercising the new field in
 # tests/test_task_identifier_version.py against the current version's pinned
 # hash.
-TASK_IDENTIFIER_VERSION = 3
+TASK_IDENTIFIER_VERSION = 5
 
 
 def task_identifier(
@@ -2294,6 +2547,10 @@ def task_identifier(
     within an eval set (solver plan, generate config, model args, model roles,
     task version, and execution limits), excluding runtime/transport options
     that don't affect model output (e.g. `max_retries`, `max_connections`).
+
+    A task fed through its handle (its dataset is named
+    `samples_from_handle`) is identified by its task id instead:
+    `{task_file}@{task_name}#samples_from_handle/{model}/{task_id}`.
 
     The same identifier is computed from a `ResolvedTask` (before running) and
     from the `EvalLog` that running it produces — `eval_set()` uses this to
@@ -2336,6 +2593,18 @@ def task_identifier(
         if tokens is not None and type is not None and type != "all":
             return f"{type}:{tokens}"
         return tokens
+
+    # a fed task's settings resolve before the run's, so they are left out:
+    # its task id alone makes the identifier unique and the same on both sides
+    if isinstance(task, ResolvedTask):
+        if task.task.dataset.name == HANDLE_DATASET_NAME:
+            return _fed_task_identifier(
+                task.task_file, task.task.name, str(task.model), task.id
+            )
+    elif task.eval.dataset.name == HANDLE_DATASET_NAME:
+        return _fed_task_identifier(
+            task.eval.task_file, task.eval.task, str(task.eval.model), task.eval.task_id
+        )
 
     if isinstance(task, ResolvedTask):
         assert eval_set_args is not None, (
@@ -2386,7 +2655,7 @@ def task_identifier(
         model_roles = task.eval.model_roles or {}
         eval_plan = task.plan
         additional_hash_fields = AdditionalHashFields(
-            model_args=task.eval.model_args,
+            model_args=model_args_for_log(task.eval.model_args),
             version=task.eval.task_version,
             message_limit=task.eval.config.message_limit,
             token_limit=token_limit_hash_value(
@@ -2401,12 +2670,20 @@ def task_identifier(
     # strip args from eval_plan as we've changed the way this is serialized
     # and we want to be compatible with older logs. this effectively uses
     # 'params_passed' as the basis of comparison as opposed to 'params' which
-    # in newer logs includes the fully resolve params
+    # in newer logs includes the fully resolve params. a model passed as a
+    # solver argument is hashed as logs record it now, so a log written before
+    # credentials were redacted still matches its task
     eval_plan = eval_plan.model_copy(
         update={
             "finish": None,
             "steps": [
-                step.model_copy(update={"params": None}) for step in eval_plan.steps
+                step.model_copy(
+                    update={
+                        "params": None,
+                        "params_passed": redact_model_dicts(step.params_passed),
+                    }
+                )
+                for step in eval_plan.steps
             ],
         }
     )
@@ -2422,7 +2699,7 @@ def task_identifier(
 
     # hash for model generate config
     additional_hash_input += to_json_safe(
-        model_generate_config,
+        generate_config_for_log(model_generate_config),
         exclude=GENERATE_CONFIG_FIELDS_TO_EXCLUDE,
     )
 
@@ -2454,6 +2731,14 @@ def task_identifier(
         return f"{task_file}@{task_name}#{args_hash}/{model}/{additional_hash}"
     else:
         return f"{task_name}#{args_hash}/{model}/{additional_hash}"
+
+
+def _fed_task_identifier(
+    task_file: str | None, task_name: str, model: str, task_id: str
+) -> str:
+    """The identifier of a task fed through its handle, built from its task id."""
+    prefix = f"{task_file}@" if task_file else ""
+    return f"{prefix}{task_name}#{HANDLE_DATASET_NAME}/{model}/{task_id}"
 
 
 class ModelList:
@@ -2519,7 +2804,7 @@ def to_eval_set_task(
 ) -> EvalSetTask:
     # resolve core model info
     model_name = str(ModelName(task.model))
-    model_args = task.model.model_args
+    model_args = model_args_for_log(task.model.model_args)
 
     # resolve model roles to names; a list-valued role is comma-joined (the
     # same syntax --model-role accepts, so the value round-trips through a flag)

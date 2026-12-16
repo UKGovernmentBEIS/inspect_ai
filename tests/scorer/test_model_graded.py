@@ -38,6 +38,7 @@ from inspect_ai.scorer._model import (
     _PERMISSIVE_GRADE_PATTERN,
     DEFAULT_GRADE_PATTERN,
     _trailing_verdict_disagrees,
+    default_instructions,
     neutralize_structural_delimiters,
 )
 from inspect_ai.solver._task_state import TaskState
@@ -1157,6 +1158,91 @@ def test_custom_instructions_are_authoritative() -> None:
     assert scores["model_graded_qa"].value == PARTIAL
 
 
+_CUSTOM_INSTRUCTIONS = "Answer GRADE: C, GRADE: P, or GRADE: I."
+
+
+@pytest.mark.parametrize(
+    "grader_output",
+    [
+        pytest.param("GRADE: CI", id="multi_letter"),
+        pytest.param("GRADE: Cannot determine", id="non_grade_word_c"),
+        pytest.param("GRADE: Contradicts the expert answer", id="non_grade_word_c2"),
+        pytest.param("GRADE: Partially correct", id="non_grade_word_p"),
+        pytest.param("GRADE: X", id="off_menu_letter"),
+        pytest.param("GRADE: 7", id="digit"),
+        pytest.param("GRADE: Incomplete", id="non_grade_word_i"),
+        pytest.param(
+            "It looks right, GRADE: C.\n\nGRADE: Cannot determine",
+            id="non_grade_word_after_earlier_correct",
+        ),
+        pytest.param("Earlier GRADE: C.\nGRADE: X", id="letter_after_earlier"),
+        pytest.param("Earlier GRADE: C.\nGRADE: 7", id="digit_after_earlier"),
+        pytest.param("Earlier GRADE: C.\nGRADE:", id="empty_after_earlier"),
+        pytest.param("Earlier GRADE: C.\nGRADE: !", id="punctuation_after_earlier"),
+    ],
+)
+def test_custom_instructions_reject_non_grade_verdict(grader_output: str) -> None:
+    # Custom instructions skip the offered-grade check, but a verdict word that
+    # is not a grade is still unscored rather than scored by its first letter.
+    score = _graded_value(grader_output, instructions=_CUSTOM_INSTRUCTIONS)
+    assert isinstance(score.value, float) and math.isnan(score.value), (
+        f"expected unscored (NaN) for {grader_output!r}, got {score.value!r}"
+    )
+    assert score.reason == "grader_failed"
+
+
+@pytest.mark.parametrize(
+    ("grader_output", "expected"),
+    [
+        pytest.param("GRADE: C", CORRECT, id="letter_c"),
+        pytest.param("GRADE: I", INCORRECT, id="letter_i"),
+        pytest.param("GRADE: P", PARTIAL, id="letter_p_without_partial_credit"),
+        pytest.param("grade: c", CORRECT, id="lowercase"),
+        pytest.param("GRADE: Correct", CORRECT, id="spelled_out"),
+        pytest.param("GRADE: **I**", INCORRECT, id="markdown_emphasis"),
+        pytest.param("GRADE: __I__", INCORRECT, id="underscore_emphasis"),
+        pytest.param("GRADE: Incorrect", INCORRECT, id="spelled_out_incorrect"),
+        pytest.param("GRADE: Partial", PARTIAL, id="spelled_out_partial"),
+        pytest.param(
+            "GRADE: Cannot determine\nGRADE: C", CORRECT, id="invalid_then_valid"
+        ),
+        pytest.param(
+            "GRADE: C\nGrade - I", CORRECT, id="trailing_verdict_guard_default_only"
+        ),
+    ],
+)
+def test_custom_instructions_keep_grade_verdicts(
+    grader_output: str, expected: str
+) -> None:
+    score = _graded_value(
+        grader_output, instructions=_CUSTOM_INSTRUCTIONS, partial_credit=False
+    )
+    assert score.value == expected
+
+
+def test_custom_instructions_copied_default_text_reject_non_grade_word() -> None:
+    # Passing the default instruction text explicitly takes the custom path.
+    score = _graded_value(
+        "GRADE: Cannot determine", instructions=default_instructions(False)
+    )
+    assert isinstance(score.value, float) and math.isnan(score.value)
+    assert score.reason == "grader_failed"
+
+
+@pytest.mark.parametrize("instructions", [None, _CUSTOM_INSTRUCTIONS])
+def test_empty_grade_pattern_falls_back_to_default_pattern(
+    instructions: str | None,
+) -> None:
+    # An empty grade_pattern has always meant DEFAULT_GRADE_PATTERN.
+    score = _graded_value("GRADE: C", grade_pattern="", instructions=instructions)
+    assert score.value == CORRECT
+
+
+def test_default_instructions_keep_single_letter_fallback() -> None:
+    # U+0131 (dotless i) upper-cases to "I"; the default path has always accepted it.
+    assert _graded_value("GRADE: \u0131").value == INCORRECT
+
+
 @pytest.mark.parametrize(
     "grader_output",
     [
@@ -1369,7 +1455,7 @@ def _grade_once(
     *,
     input: str | list[ChatMessage] = "What is 1 + 1?",
     answer: str = "2",
-    target: str = "2",
+    target: str | list[str] = "2",
     metadata: dict[str, Any] | None = None,
 ) -> str:
     messages: list[ChatMessage] = (
@@ -1607,6 +1693,28 @@ def test_chat_history_without_nonce_is_unchanged() -> None:
         "Tool (search) (3f9a1c7e): result\n\nUser (3f9a1c7e): And?\n\n"
         "Assistant (3f9a1c7e): A"
     )
+
+
+_CRITERION_FIELDS = [
+    pytest.param(model_graded_fact, "EXPERT ANSWER", id="fact"),
+    pytest.param(model_graded_qa, "CRITERION", id="qa"),
+]
+
+
+@pytest.mark.parametrize(["scorer_cls", "field"], _CRITERION_FIELDS)
+def test_multiple_targets_are_separated_in_criterion(
+    scorer_cls: Callable[..., Scorer], field: str
+) -> None:
+    prompt = _grade_once(scorer_cls(model=_grader()), target=["Paris", "City of Light"])
+    assert _fields(prompt, _nonce(prompt))[field] == "Paris\nCity of Light"
+
+
+@pytest.mark.parametrize(["scorer_cls", "field"], _CRITERION_FIELDS)
+def test_single_target_criterion_is_unchanged(
+    scorer_cls: Callable[..., Scorer], field: str
+) -> None:
+    prompt = _grade_once(scorer_cls(model=_grader()), target="Paris")
+    assert _fields(prompt, _nonce(prompt))[field] == "Paris"
 
 
 @pytest.fixture

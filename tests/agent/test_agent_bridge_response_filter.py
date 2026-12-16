@@ -611,12 +611,17 @@ _SANDBOX_SCAFFOLD_SCRIPT = (
     "    try:\n"
     "        print(urllib.request.urlopen(request).read().decode())\n"
     "        break\n"
+    "    except urllib.error.HTTPError:\n"
+    "        raise\n"
     "    except urllib.error.URLError:\n"
     "        if attempt == 29:\n"
     "            raise\n"
     "        time.sleep(0.5)\n"
 )
-"""Scaffold run in the container: one chat completion through the model proxy."""
+"""Scaffold run in the container: one chat completion through the model proxy.
+
+It retries only until the proxy accepts connections; an error response ends it.
+"""
 
 
 def _run_sandbox_eval_with_response_filter(
@@ -1433,8 +1438,9 @@ def test_sandbox_response_filter_limit_with_termination_terminates(
 ) -> None:
     """A filter's concurrent limit and termination end the sample as a termination.
 
-    `_apply_response_filter` raises the group's first control-flow leaf (the
-    limit) with the group as its context. The service dispatcher finds the
+    `_apply_response_filter` raises the combined error of the group's limits
+    (its first leaf is a limit), with the group as its cause. The service
+    dispatcher finds the
     termination in that history before routing the limit to the sample, so it
     answers the RPC once and propagates the termination: the sample ends with
     the operator reason, not a token limit, and the monitor is not signalled.
@@ -3878,7 +3884,7 @@ def test_live_response_filter_completions(tmp_path: Path, mode: LiveFilterMode) 
 @skip_if_no_openai
 @pytest.mark.parametrize("mode", get_args(LiveFilterMode))
 def test_live_response_filter_responses(tmp_path: Path, mode: LiveFilterMode) -> None:
-    _run_live_response_filter("openai/gpt-5-mini", "responses", mode, tmp_path)
+    _run_live_response_filter("openai/gpt-6-luna", "responses", mode, tmp_path)
 
 
 @skip_if_no_anthropic

@@ -6,6 +6,7 @@ from typing import Any, NamedTuple, Sequence
 import anyio
 from pydantic import BaseModel, Field
 
+from inspect_ai._util.error import exception_message
 from inspect_ai.tool import Tool, ToolDef, ToolInfo, ToolSource
 from inspect_ai.util._checkpoint import Checkpointer
 from inspect_ai.util._checkpoint.checkpointer_noop import _NoopCheckpointer
@@ -13,8 +14,10 @@ from inspect_ai.util._checkpoint.checkpointer_noop import _NoopCheckpointer
 from .._call_tools import get_tools_info, resolve_tools
 from .._chat_message import ChatMessage, ChatMessageUser
 from .._model import (
+    CollectedGeneration,
     Model,
     collapse_consecutive_messages_for_api,
+    collect_model_events,
     get_model,
 )
 from .._model_info import get_model_input_tokens
@@ -138,12 +141,6 @@ def compaction(
     threshold: int | None = None
     memory_warning_threshold: int = 0
 
-    # helper to get message ID (assert away id == None)
-    def message_id(message: ChatMessage) -> str:
-        if message.id is None:
-            raise RuntimeError("Message must have an ID")
-        return message.id
-
     async def record_output_fn(input: list[ChatMessage], output: ModelOutput) -> None:
         """Record output from generate call to calibrate token baseline."""
         input_tokens = output_input_context_tokens(output)
@@ -155,7 +152,7 @@ def compaction(
             # concurrent bridge use `state.compacted_input` may already
             # reflect a later call
             state.baseline_tokens = input_tokens
-            state.baseline_message_ids = {message_id(m) for m in input}
+            state.baseline_message_ids = {_message_id(m) for m in input}
 
     async def compact_fn(
         messages: list[ChatMessage],
@@ -185,12 +182,12 @@ def compaction(
             # we allow unprocessed messages to accumulate in the input until
             # the compaction 'threshold' is reached.
             unprocessed: list[ChatMessage] = [
-                m for m in messages if message_id(m) not in state.processed_message_ids
+                m for m in messages if _message_id(m) not in state.processed_message_ids
             ]
 
             # estimate total tokens using the most accurate method available
             target_messages = state.compacted_input + unprocessed
-            target_message_ids = {message_id(m) for m in target_messages}
+            target_message_ids = {_message_id(m) for m in target_messages}
 
             if (
                 state.baseline_tokens is not None
@@ -203,7 +200,7 @@ def compaction(
                 new_since_baseline = [
                     m
                     for m in target_messages
-                    if message_id(m) not in state.baseline_message_ids
+                    if _message_id(m) not in state.baseline_message_ids
                 ]
                 new_tokens = (
                     await target_model.count_tokens(new_since_baseline)
@@ -217,85 +214,60 @@ def compaction(
                 total_tokens = tool_tokens + message_tokens
 
             if force or total_tokens > threshold:
-                # perform compaction (with iteration if needed)
-                compaction_result = await _perform_compaction(
-                    strategy=strategy,
-                    messages=target_messages,
-                    tools=tools_info,
-                    model=target_model,
-                    threshold=threshold,
-                    tool_tokens=tool_tokens,
-                    prefix_tokens=prefix_tokens,
-                )
-                c_input = compaction_result.outcome.input
-                c_message = compaction_result.outcome.message
+                metadata: dict[str, Any] = {
+                    "strategy": strategy.__class__.__name__,
+                    "messages_before": len(target_messages),
+                }
+                # perform compaction (with iteration if needed) and everything
+                # else that can fail before the handler's state changes, so a
+                # failed compaction leaves the conversation as it was
+                with collect_model_events() as model_calls:
+                    try:
+                        compaction_result = await _perform_compaction(
+                            strategy=strategy,
+                            messages=target_messages,
+                            tools=tools_info,
+                            model=target_model,
+                            threshold=threshold,
+                            tool_tokens=tool_tokens,
+                            prefix_tokens=prefix_tokens,
+                        )
+                        c_input, c_message = _compacted_input(
+                            compaction_result.outcome, prefix, target_model
+                        )
+                        compacted_tokens = await target_model.count_tokens(c_input)
+                    except Exception as ex:
+                        metadata["trigger"] = "forced" if force else "threshold"
+                        metadata["error"] = exception_message(ex)
+                        if model_calls:
+                            metadata["model_events"] = _event_ids(model_calls)
+                        transcript()._event(
+                            CompactionEvent(
+                                type=strategy.type,
+                                role=target_model.role,
+                                source="inspect",
+                                tokens_before=total_tokens,
+                                metadata=metadata,
+                            )
+                        )
+                        raise
 
                 # track all messages that were processed in this compaction pass
                 for m in state.compacted_input + unprocessed:
-                    state.processed_message_ids.add(message_id(m))
+                    state.processed_message_ids.add(_message_id(m))
 
                 # c_message is a compaction side effect to append to the history
                 # (e.g. a summary). track it as processed as well
                 if c_message is not None:
-                    state.processed_message_ids.add(message_id(c_message))
-
-                # Filter by id in both branches — the system-only rule below
-                # would be safe if native were the only producer, but a
-                # delegating strategy can emit summary output (which does
-                # carry system messages) on the same handler.
-                input_ids = {message_id(m) for m in c_input}
-                candidates = [m for m in prefix if message_id(m) not in input_ids]
-                if not compaction_result.outcome.preserve_prefix:
-                    candidates = [m for m in candidates if m.role == "system"]
-
-                # Splice rather than concatenate so a restored input message
-                # cannot land ahead of a system message already in c_input.
-                lead = 0
-                while lead < len(c_input) and c_input[lead].role == "system":
-                    lead += 1
-                pre_collapse_input = (
-                    [m for m in candidates if m.role == "system"]
-                    + c_input[:lead]
-                    + [m for m in candidates if m.role != "system"]
-                    + c_input[lead:]
-                )
-                # #3886 nulls c_message when a collapse absorbs the summary:
-                # the merged message inherits the summary metadata and stays
-                # replaceable, so the caller must not append a second copy.
-                # That holds only when the strategy's own output caused the
-                # merge. When a prefix message we spliced in absorbed the
-                # summary, the caller still needs to record it.
-                strategy_absorbed_c_message = False
-                if c_message is not None and any(
-                    m is c_message for m in compaction_result.outcome.input
-                ):
-                    collapsed_output = collapse_consecutive_messages_for_api(
-                        list(compaction_result.outcome.input), target_model.api
-                    )
-                    strategy_absorbed_c_message = not any(
-                        m is c_message for m in collapsed_output
-                    )
-
-                c_input = collapse_consecutive_messages_for_api(
-                    pre_collapse_input, target_model.api
-                )
-                if strategy_absorbed_c_message:
-                    c_message = None
+                    state.processed_message_ids.add(_message_id(c_message))
 
                 # update input
                 state.compacted_input.clear()
                 state.compacted_input.extend(c_input)
 
                 # log compaction
-                compacted_tokens = await target_model.count_tokens(
-                    state.compacted_input
-                )
-                metadata: dict[str, Any] = {
-                    "strategy": strategy.__class__.__name__,
-                    "messages_before": len(target_messages),
-                    "messages_after": len(state.compacted_input),
-                    "trigger": "forced" if force else "threshold",
-                }
+                metadata["messages_after"] = len(state.compacted_input)
+                metadata["trigger"] = "forced" if force else "threshold"
                 outcome = compaction_result.outcome
                 if outcome.applied != strategy.__class__.__name__:
                     metadata["strategy_applied"] = outcome.applied
@@ -306,6 +278,8 @@ def compaction(
                     metadata["fallback_reason"] = compaction_result.fallback_reason
                 if len(set(compaction_result.passes)) > 1:
                     metadata["passes"] = list(compaction_result.passes)
+                if model_calls:
+                    metadata["model_events"] = _event_ids(model_calls)
 
                 transcript()._event(
                     CompactionEvent(
@@ -331,7 +305,7 @@ def compaction(
             else:
                 # track unprocessed messages as now processed
                 for m in unprocessed:
-                    state.processed_message_ids.add(message_id(m))
+                    state.processed_message_ids.add(_message_id(m))
 
                 # extend input with unprocessed messages
                 state.compacted_input.extend(unprocessed)
@@ -345,7 +319,7 @@ def compaction(
                 ):
                     memory_message = memory_warning_message()
                     state.compacted_input.append(memory_message)
-                    state.processed_message_ids.add(message_id(memory_message))
+                    state.processed_message_ids.add(_message_id(memory_message))
                     state.memory_warning_issued = True
 
                 # return
@@ -384,6 +358,72 @@ def compaction(
 
 
 DEFAULT_CONTEXT_WINDOW = 128_000
+
+
+def _message_id(message: ChatMessage) -> str:
+    if message.id is None:
+        raise RuntimeError("Message must have an ID")
+    return message.id
+
+
+class _CompactedInput(NamedTuple):
+    input: list[ChatMessage]
+    message: ChatMessageUser | None
+
+
+def _compacted_input(
+    outcome: CompactionResult, prefix: list[ChatMessage], model: Model
+) -> _CompactedInput:
+    """The handler's new input and the message to append, from a strategy's outcome.
+
+    Restores the prefix messages the strategy dropped and collapses
+    consecutive messages for the model's API. Changes no handler state.
+    """
+    c_input = outcome.input
+    c_message = outcome.message
+
+    # Filter by id in both branches — the system-only rule below
+    # would be safe if native were the only producer, but a
+    # delegating strategy can emit summary output (which does
+    # carry system messages) on the same handler.
+    input_ids = {_message_id(m) for m in c_input}
+    candidates = [m for m in prefix if _message_id(m) not in input_ids]
+    if not outcome.preserve_prefix:
+        candidates = [m for m in candidates if m.role == "system"]
+
+    # Splice rather than concatenate so a restored input message
+    # cannot land ahead of a system message already in c_input.
+    lead = 0
+    while lead < len(c_input) and c_input[lead].role == "system":
+        lead += 1
+    pre_collapse_input = (
+        [m for m in candidates if m.role == "system"]
+        + c_input[:lead]
+        + [m for m in candidates if m.role != "system"]
+        + c_input[lead:]
+    )
+    # #3886 nulls c_message when a collapse absorbs the summary:
+    # the merged message inherits the summary metadata and stays
+    # replaceable, so the caller must not append a second copy.
+    # That holds only when the strategy's own output caused the
+    # merge. When a prefix message we spliced in absorbed the
+    # summary, the caller still needs to record it.
+    strategy_absorbed_c_message = False
+    if c_message is not None and any(m is c_message for m in outcome.input):
+        collapsed_output = collapse_consecutive_messages_for_api(
+            list(outcome.input), model.api
+        )
+        strategy_absorbed_c_message = not any(m is c_message for m in collapsed_output)
+
+    c_input = collapse_consecutive_messages_for_api(pre_collapse_input, model.api)
+    if strategy_absorbed_c_message:
+        c_message = None
+    return _CompactedInput(c_input, c_message)
+
+
+def _event_ids(calls: list[CollectedGeneration]) -> list[str]:
+    """The ids of a compaction's `ModelEvent`s, for `CompactionEvent.metadata`."""
+    return [call.event.uuid for call in calls if call.event.uuid is not None]
 
 
 async def _perform_compaction(

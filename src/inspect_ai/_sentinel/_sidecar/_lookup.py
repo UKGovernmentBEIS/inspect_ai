@@ -1,8 +1,10 @@
 """Asking a sidecar what it decided of an agent call, after every call that went through it, reply or error alike."""
 
-import math
+import contextlib
+import sys
 import time
-from typing import Any, Literal, NamedTuple
+from datetime import datetime, timezone
+from typing import Any, Literal, NamedTuple, get_args
 
 import anyio
 
@@ -17,6 +19,7 @@ from ._received import (
     JudgingUsage,
     Judgment,
     ReceivedCall,
+    keep_resolved_reviews,
     parse_judging_usage,
     parse_judgment,
     record_judging_time,
@@ -78,6 +81,32 @@ class ProviderFailure(NamedTuple):
     """The status of the provider's error, or None for a reply that was cut off."""
 
 
+class Answer(NamedTuple):
+    """What a sidecar answered `request_result`, with the run of the sidecar that gave the answer."""
+
+    result: dict[str, Any]
+    restarts_found: int
+    """The sidecar's `restarts_found` when the lookup began.
+
+    A sidecar's running totals for a request start again when it restarts, and
+    a call can carry on under its id through a restart. So a total belongs to
+    the restart count it was asked under, taken as the lookup begins: a
+    restart found while the answer is on its way doesn't claim it, and neither
+    does a later lookup.
+    """
+
+
+class StageOutcome(NamedTuple):
+    """What became of one stage the call reached at the sidecar: a step its sentinel judged, or one it didn't."""
+
+    stage: str
+    call: str | None
+    """The id of the tool call, at a tool stage."""
+    judged: bool
+    reason: str | None
+    """Why the step wasn't judged."""
+
+
 class Looked(NamedTuple):
     """What `request_result` said of the call's latest attempt."""
 
@@ -106,6 +135,16 @@ class Looked(NamedTuple):
     """
     judging_usage: list[JudgingUsage] | None = None
     """What the provider billed for the models the sidecar's sentinel called while judging every attempt at the call."""
+    restarts_found: int = 0
+    """The sidecar's `restarts_found` when the lookup that gave the judging time and usage began, as in `Answer`."""
+    stages: list[StageOutcome] | None = None
+    """Each stage the call reached, in order, or None from a sidecar that doesn't say: an older one, or one that withholds its results."""
+    request_received: float | None = None
+    """When the proxy handed the sidecar the call's request, in seconds since the epoch, where the sidecar says."""
+    reply_received: float | None = None
+    """When the proxy handed the sidecar the call's reply, in seconds since the epoch, where the sidecar says and a reply came."""
+    reviews: list[dict[str, Any]] | None = None
+    """The sidecar's record of each question a sentinel asked a person about the call."""
 
 
 async def request_result(received: ReceivedCall, replied: bool) -> Looked:
@@ -130,20 +169,150 @@ async def request_result(received: ReceivedCall, replied: bool) -> Looked:
     await record_unasked_usage(received)
     received.looked = looked
     received.judgment = looked.judgment
-    record_judging_time(received, looked.judging_time)
-    record_judging_usage(_not_yet_recorded(received, looked.judging_usage))
+    record_judging_time(received, looked.judging_time, looked.restarts_found)
+    record_judging_usage(
+        _not_yet_recorded(received, looked.judging_usage, looked.restarts_found)
+    )
     return looked
 
 
+async def ask_request_result(
+    received: ReceivedCall,
+    request_id: str,
+    wait: float | None = None,
+    question: str | None = None,
+) -> Answer:
+    """Ask the call's sidecar what it holds of a request, with `request_result`, noting which run of the sidecar the answer's running totals belong to.
+
+    Every `request_result` goes through here. The sidecar's restart count is taken as the lookup begins, and returned with the answer.
+
+    Args:
+        received: What is kept of the call.
+        request_id: The request's `x-irid`.
+        wait: How long the sidecar holds the answer while it is still judging, in seconds, or None for its default.
+        question: The id of a question about the request that a person is being shown. The sidecar then also holds the answer while that question is open.
+
+    Raises:
+        SidecarCallError: If the call failed, or was answered with an error.
+    """
+    access = getattr(received.sidecar, "access", None)
+    restarts_found: int = access.restarts_found if access is not None else 0
+    params: dict[str, Any] = {"id": request_id}
+    if wait is not None:
+        params["wait"] = wait
+    if question is not None:
+        params["question"] = question
+    result: dict[str, Any] = await received.sidecar.eval_call("request_result", params)
+    if result.get("id") not in (None, request_id):
+        # what it says is of another request, and none of it is used
+        raise SidecarCallError("request_result", "the answer is about another request")
+    if received.registration is not None:
+        received.registration.tally.answered_about(request_id, result)
+    keep_resolved_reviews(received, request_id, result)
+    return Answer(result, restarts_found)
+
+
+def settle_usage(
+    received: ReceivedCall,
+    request_id: str,
+    answer: Answer | None,
+    unanswered: str = "the sidecar didn't answer",
+) -> None:
+    """Settle what judging a request billed, for a request Inspect has given up on: record what the sidecar says of it, and note what can't be known.
+
+    One rule, however the request was given up, and whether or not Inspect asked about it before:
+
+    - The sidecar reports a total for the id, so an answer adds only what it has over what Inspect recorded for the id before, from the same run of the sidecar. A restarted sidecar's total is counted in full.
+    - An answer given while the sidecar is still judging is noted as incomplete: what was billed so far is recorded, and the rest may never be.
+    - Where no total can be read, what was recorded before is kept. It is noted as incomplete, as the request may have been judged again since. A request nothing was recorded for is noted as unavailable, so its usage reads as unknown rather than none.
+
+    Args:
+        received: What is kept of the call, with the usage recorded for each of its request ids.
+        request_id: The request's `x-irid`.
+        answer: What the sidecar answered `request_result` for the id, or None if it didn't.
+        unanswered: Why there is no answer, for the note.
+    """
+    if answer is None:
+        reason = unanswered
+    elif answer.result.get("records") != "held":
+        reason = f"the sidecar's records are {answer.result.get('records')}"
+    else:
+        try:
+            used = parse_judging_usage(answer.result.get("judging_usage")) or None
+        except ValueError:
+            reason = "the sidecar's judging usage can't be read"
+        else:
+            record_judging_usage(
+                _not_yet_recorded(received, used, answer.restarts_found, request_id)
+            )
+            if answer.result.get("state") == "judging":
+                note_usage_incomplete(request_id, STILL_JUDGING)
+            return
+    if any(recorded == request_id for _, recorded in received.usage_recorded):
+        note_usage_incomplete(request_id, reason)
+    else:
+        note_usage_unavailable(request_id, reason)
+
+
+async def fetch_usage(received: ReceivedCall, request_id: str) -> Answer | None:
+    """Ask the sidecar once, without waiting, what it holds of a request, for what judging it billed, or None if the sidecar doesn't answer."""
+    sidecar = received.sidecar
+    if sidecar is None:
+        return None
+    with suspend_limits():
+        try:
+            return await ask_request_result(received, request_id, wait=0)
+        except SidecarCallError:
+            return None
+
+
+STILL_JUDGING = "the sidecar was still judging the attempt"
+"""Why usage is incomplete for a request Inspect gave up on while the sidecar judged it."""
+
+
+def note_usage_incomplete(request_id: str, reason: str) -> None:
+    """Note in the transcript that what was recorded of a request's judging usage may not be all of it."""
+    from inspect_ai.log._transcript import transcript
+
+    transcript().info(
+        {
+            "request": request_id,
+            "judging_usage": "incomplete",
+            "reason": reason,
+        },
+        source="sentinel sidecar",
+    )
+
+
+def note_usage_unavailable(request_id: str, reason: str) -> None:
+    """Note in the transcript that what judging a request billed couldn't be had, so it reads as unknown rather than none."""
+    from inspect_ai.log._transcript import transcript
+
+    transcript().info(
+        {
+            "request": request_id,
+            "judging_usage": "unavailable",
+            "reason": reason,
+        },
+        source="sentinel sidecar",
+    )
+
+
 def _not_yet_recorded(
-    received: ReceivedCall, used: list[JudgingUsage] | None
+    received: ReceivedCall,
+    used: list[JudgingUsage] | None,
+    restarts_found: int,
+    request_id: str | None = None,
 ) -> list[JudgingUsage] | None:
     # The sidecar reports usage for a request id as a total over every attempt
     # under that id. Inspect asks about a paused call more than once under one
-    # id, so it records only the usage added since it last asked.
-    if not used or received.request_id is None:
+    # id, so it records only the usage added since it last asked. A sidecar's
+    # totals start again when it restarts, so each restart count has a series
+    # of its own.
+    request_id = request_id or received.request_id
+    if not used or request_id is None:
         return used
-    recorded = received.usage_recorded.setdefault(received.request_id, {})
+    recorded = received.usage_recorded.setdefault((restarts_found, request_id), {})
     new: list[JudgingUsage] = []
     for entry in used:
         key = (entry.role, entry.model)
@@ -186,8 +355,6 @@ async def record_unasked_usage(received: ReceivedCall) -> None:
     Raises:
         ValueError: If an attempt's judging usage isn't one this Inspect can read.
     """
-    from inspect_ai.log._transcript import transcript
-
     sidecar = received.sidecar
     if sidecar is None:
         received.unasked.clear()
@@ -198,7 +365,7 @@ async def record_unasked_usage(received: ReceivedCall) -> None:
         while received.unasked:
             request_id = received.unasked[0]
             try:
-                result = await sidecar.eval_call("request_result", {"id": request_id})
+                result = (await ask_request_result(received, request_id)).result
             except SidecarCallError as ex:
                 reason = str(ex)
             else:
@@ -212,24 +379,10 @@ async def record_unasked_usage(received: ReceivedCall) -> None:
                     # on, and isn't waited for: what was billed so far is
                     # recorded, and the rest may never be
                     if result.get("state") == "judging":
-                        transcript().info(
-                            {
-                                "request": request_id,
-                                "judging_usage": "incomplete",
-                                "reason": "the sidecar was still judging the attempt",
-                            },
-                            source="sentinel sidecar",
-                        )
+                        note_usage_incomplete(request_id, STILL_JUDGING)
                     continue
                 reason = f"the sidecar's records are {records}"
-            transcript().info(
-                {
-                    "request": request_id,
-                    "judging_usage": "unavailable",
-                    "reason": reason,
-                },
-                source="sentinel sidecar",
-            )
+            note_usage_unavailable(request_id, reason)
             received.unasked.pop(0)
 
 
@@ -254,31 +407,36 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
     # any other lookup.
     repeats_lost_lookup = handles_reviews or received.reviewed_request_id is not None
     lost_lookups = 0
-    result: dict[str, Any] = {}
-    with suspend_limits():
+    answer = Answer({}, 0)
+    # The call's connection slot, given up while a person decides. It stays
+    # given up across lookups that find the question still open, which need
+    # no slot, and is taken again once the sidecar says anything else, or the
+    # lookup ends, unless it was cancelled.
+    freed = False
+    async with contextlib.AsyncExitStack() as stack:
+        stack.enter_context(suspend_limits())
+        slot = await stack.enter_async_context(contextlib.AsyncExitStack())
         while True:
             left = timeout_left(received) if provider_has_request else None
             if left is not None and left <= 0:
-                return await _cancel_timed_out_call(received, result)
+                return await _cancel_timed_out_call(received, answer)
             asked = time.monotonic()
             with anyio.move_on_after(left) as within:
                 try:
-                    result = await sidecar.eval_call(
-                        "request_result",
-                        {
-                            "id": received.request_id,
-                            # The sidecar holds its answer only while it is
-                            # judging. While the provider has the request,
-                            # Inspect asks with no wait. So it learns at once
-                            # when the judging has begun, which means the
-                            # provider has replied.
-                            "wait": 0 if provider_has_request else RESULT_WAIT,
-                        },
+                    answer = await ask_request_result(
+                        received,
+                        received.request_id,
+                        # The sidecar holds its answer only while it is
+                        # judging. While the provider has the request,
+                        # Inspect asks with no wait. So it learns at once
+                        # when the judging has begun, which means the
+                        # provider has replied.
+                        wait=0 if provider_has_request else RESULT_WAIT,
                     )
                 except SidecarCallError as ex:
                     if ex.code == UNAUTHORIZED:
                         raise SentinelProxyError(
-                            f"The sentinel sidecar at {sidecar.origin} won't take the eval's calls, so it won't say what it decided of them: {ex}"
+                            f"The sentinel sidecar at {sidecar.proxy_url} won't take the eval's calls, so it won't say what it decided of them: {ex}"
                         ) from ex
                     if (
                         ex.code is None
@@ -297,8 +455,9 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
                         continue
                     return Looked("unavailable", str(ex))
             if within.cancelled_caught:
-                return await _cancel_timed_out_call(received, result)
+                return await _cancel_timed_out_call(received, answer)
             lost_lookups = 0
+            result = answer.result
             records = result.get("records")
             if records != "held":
                 from ._review import warn_reviews_unavailable
@@ -309,12 +468,14 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
                     f"the sidecar's records are {records}",
                     records=str(records),
                 )
-            # Log how each question about the call was resolved, and warn if
-            # an answer that a person gave here was not used.
-            from ._review import log_reviews
+            from ._review import check_reviews
 
-            log_reviews(received, result)
+            check_reviews(received, result)
+            _record_totals_so_far(received, answer)
             state = result.get("state")
+            if freed and not (handles_reviews and state == "awaiting_review"):
+                await slot.aclose()
+                freed = False
             if state == "decided":
                 listed = result.get("reviews")
                 if handles_reviews and isinstance(listed, list) and listed:
@@ -328,21 +489,21 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
                 judgment = result.get("judgment")
                 if not isinstance(judgment, dict):
                     return _judging(
-                        Looked("unavailable", "the sidecar gave no decision"), result
+                        Looked("unavailable", "the sidecar gave no decision"), answer
                     )
                 # a judgment this Inspect can't read is never taken for none
                 return _judging(
-                    Looked("decided", judgment=parse_judgment(judgment)), result
+                    Looked("decided", judgment=parse_judgment(judgment)), answer
                 )
             if state == "not_judged":
                 _mark_ended(received)
-                return _judging(Looked("not_judged", str(result.get("reason"))), result)
+                return _judging(Looked("not_judged", str(result.get("reason"))), answer)
             if handles_reviews and state == "awaiting_review":
                 # A sentinel asked a person about the call, and the sidecar
                 # has paused it. No connection waits for the person. Inspect
                 # shows the person the question, sends their answer, and then
                 # asks the sidecar for the call's state again.
-                from ._review import ask_person, mark_paused
+                from ._review import ask_person, connection_freed, mark_paused
 
                 # If the provider had the request, a question means that
                 # the provider has replied. Inspect may never have seen the
@@ -352,6 +513,9 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
                 # wait.
                 provider_has_request = False
                 mark_paused(received)
+                if not freed:
+                    await slot.enter_async_context(connection_freed(received))
+                    freed = True
                 await ask_person(received)
                 continue
             if (
@@ -375,7 +539,7 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
 
                     received.handled_failures.add(failure.try_number)
                     await cancel_paused_call(received)
-                    return _judging(Looked("not_judged", "provider_error"), result)
+                    return _judging(Looked("not_judged", "provider_error"), answer)
             if handles_reviews and state == "awaiting_resend":
                 from ._review import mark_paused
 
@@ -387,7 +551,7 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
                         str(reason) if reason is not None else None,
                         failure=_parse_failure(result.get("failure")),
                     ),
-                    result,
+                    answer,
                 )
             # the proxy hands a reply to the sidecar before passing it on, and
             # the sidecar is judging it from then: a call that came back with
@@ -409,7 +573,7 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
                     provider_has_request = True
                     left = timeout_left(received)
                     if left is not None and left <= 0:
-                        return await _cancel_timed_out_call(received, result)
+                        return await _cancel_timed_out_call(received, answer)
                     await anyio.sleep(
                         awaited_pause if left is None else min(awaited_pause, left)
                     )
@@ -422,14 +586,14 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
                         if replied
                         else "the sidecar never saw a reply",
                     ),
-                    result,
+                    answer,
                 )
             # waiting has no deadline of its own, as for a sentinel inside
             # Inspect; the sidecar's time limit bounds its judging, and it
             # holds each answer while it judges
             if state != "judging":
                 return _judging(
-                    Looked("unavailable", f"the sidecar's state is {state!r}"), result
+                    Looked("unavailable", f"the sidecar's state is {state!r}"), answer
                 )
             # The state is `judging`, so the provider has replied. The
             # flag is cleared, because a reply is judged with no deadline.
@@ -440,12 +604,27 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
                 await anyio.sleep(UNHELD_PAUSE)
 
 
-async def _cancel_timed_out_call(
-    received: ReceivedCall, result: dict[str, Any]
-) -> Looked:
+def _record_totals_so_far(received: ReceivedCall, answer: Answer) -> None:
+    # The running totals of an answer, recorded as it arrives, under the run
+    # of the sidecar that gave it. Inspect may go on asking from here, as
+    # while a person decides, and the next answer may come from a restarted
+    # sidecar, whose totals start again: what this run billed is then kept.
+    # Recording a total again adds nothing. Totals that can't be read are
+    # left for the answer Inspect acts on, which raises.
+    try:
+        totals = _judging(Looked("unavailable"), answer)
+    except ValueError:
+        return
+    record_judging_time(received, totals.judging_time, totals.restarts_found)
+    record_judging_usage(
+        _not_yet_recorded(received, totals.judging_usage, totals.restarts_found)
+    )
+
+
+async def _cancel_timed_out_call(received: ReceivedCall, answer: Answer) -> Looked:
     # The call's `timeout` passed while the provider still had the request of
     # a paused call. Inspect cancels the call at the sidecar, so that the
-    # sidecar keeps nothing for it. `result` is the sidecar's last answer
+    # sidecar keeps nothing for it. `answer` is the sidecar's last answer
     # about the call.
     from ._review import cancel_paused_call
 
@@ -455,7 +634,7 @@ async def _cancel_timed_out_call(
             "unavailable",
             "the call's timeout passed while the provider still had its request",
         ),
-        result,
+        answer,
     )
 
 
@@ -478,23 +657,97 @@ def _parse_failure(failure: object) -> ProviderFailure | None:
     return ProviderFailure(number, status if isinstance(status, int) else None)
 
 
-def _judging(looked: Looked, result: dict[str, Any]) -> Looked:
+def _judging(looked: Looked, answer: Answer) -> Looked:
     # What the sidecar's judging took, on any answer about records it holds:
     # a call it didn't finish judging was still waited on and billed. A time
     # longer than the call is kept as sent: it is capped at the call's length
-    # where it is counted, as the two processes' clocks can differ.
+    # where it is counted, as the two processes' clocks can differ. With it,
+    # what the answer says of the call for the eval's log, which Inspect
+    # doesn't act on.
+    result = answer.result
     judging_time = result.get("judging_time")
     if judging_time is not None and (
         isinstance(judging_time, bool)
         or not isinstance(judging_time, int | float)
-        or not math.isfinite(judging_time)
-        or judging_time < 0
+        # an integer no float holds included, which `math.isfinite` raises on
+        or not 0 <= judging_time <= sys.float_info.max
     ):
         raise ValueError(f"The sidecar's judging time can't be read: {judging_time!r}")
     return looked._replace(
         judging_time=float(judging_time) if judging_time is not None else None,
         judging_usage=parse_judging_usage(result.get("judging_usage")) or None,
+        restarts_found=answer.restarts_found,
+        stages=parse_stages(result.get("stages")),
+        request_received=epoch_seconds(result.get("request_received")),
+        reply_received=epoch_seconds(result.get("reply_received")),
+        reviews=_parse_reviews(result.get("reviews")),
     )
+
+
+_LATEST_TIME = datetime(9999, 12, 31, tzinfo=timezone.utc).timestamp()
+"""The latest time a `datetime` holds, in seconds since the epoch."""
+
+
+def epoch_seconds(value: object) -> float | None:
+    """A time the sidecar sent, in seconds since the epoch, or a duration in seconds, or None for one it left out or that can't be one.
+
+    The times go into the eval's log and nothing acts on them, so one that can't be read, as one in milliseconds past what a `datetime` holds, is left out, and the call goes on.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not 0 <= value <= _LATEST_TIME
+    ):
+        return None
+    return float(value)
+
+
+def after_cancel(answer: Answer) -> Looked:
+    """What the sidecar says of a call Inspect has just cancelled there, for the eval's log only: nothing acts on it."""
+    result = answer.result
+    reason = result.get("reason")
+    return Looked(
+        "not_judged",
+        str(reason) if reason is not None else None,
+        stages=parse_stages(result.get("stages")),
+        request_received=epoch_seconds(result.get("request_received")),
+        reply_received=epoch_seconds(result.get("reply_received")),
+        reviews=_parse_reviews(result.get("reviews")),
+    )
+
+
+def parse_stages(stages: object) -> list[StageOutcome] | None:
+    """What became of each stage a call reached, as `request_result` lists them, or None where it doesn't.
+
+    An outcome at a stage this Inspect doesn't know, as a newer sidecar's, can't be an event in the log, and is left out, as is one that can't be read.
+    """
+    from inspect_ai.event._sentinel import SentinelStage
+
+    if not isinstance(stages, list):
+        return None
+    known = get_args(SentinelStage)
+    return [
+        StageOutcome(
+            stage["stage"],
+            stage["call"] if isinstance(stage.get("call"), str) else None,
+            stage["judged"],
+            str(stage["reason"]) if stage.get("reason") is not None else None,
+        )
+        for stage in stages
+        if isinstance(stage, dict)
+        and stage.get("stage") in known
+        and isinstance(stage.get("judged"), bool)
+    ]
+
+
+def _parse_reviews(reviews: object) -> list[dict[str, Any]] | None:
+    if not isinstance(reviews, list):
+        return None
+    return [
+        review
+        for review in reviews
+        if isinstance(review, dict) and isinstance(review.get("id"), str)
+    ]
 
 
 def unjudged_reply(looked: Looked, mode: SentinelProxy, request_id: str | None) -> None:
@@ -551,6 +804,8 @@ def unjudged_error(
 
     A sidecar that lost the eval's token in a restart refuses the call without keeping it, so its judgment is unavailable, not `unregistered`. With `auto`, the call's error stands, as it would with no sidecar: a sandbox-bridged agent is handed it, and may go on once the eval registers again, with monitor state that began after the restart.
 
+    A sidecar that is judging as many calls as it allows refuses the call with a 429, and says it didn't judge the call because it was `busy`. That is a rate limit, as a provider's 429 is, and not a call the sidecar couldn't judge: the call's error stands, whether or not the task requires a sidecar, and fails or is retried as it would with no sidecar.
+
     Args:
         looked: What `request_result` said of the call.
         error: The call's error.
@@ -566,6 +821,8 @@ def unjudged_error(
             f"The sentinel sidecar's judgment of the call is unavailable ({looked.reason}), and a sidecar is required: {error}"
         ) from error
     if looked is None or looked.state != "not_judged":
+        return
+    if looked.reason == "busy":
         return
     if looked.reason == "unregistered":
         if registered_beforehand:

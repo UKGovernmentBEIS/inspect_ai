@@ -12,6 +12,7 @@ initial inspect_ai package load — only at sample-run time, via the
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import shutil
 import tempfile
 import time
@@ -30,6 +31,7 @@ from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
+from inspect_ai._sentinel._stats import restore_sentinel_stats
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.appdirs import inspect_cache_dir
 from inspect_ai._util.file import write_text_atomic
@@ -50,6 +52,7 @@ from inspect_ai.util._checkpoint.sample_runtime import (
     dump_sample_runtime,
     restore_sample_runtime,
 )
+from inspect_ai.util._limit import LimitExceededError
 from inspect_ai.util._restic import (
     ResticBackupSummary,
     run_backup,
@@ -130,6 +133,9 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
         # open. Gates ``current()`` so a borrowed session isn't handed out
         # (and fired through) after the scope — and its span machinery — closes.
         self._entered = False
+        # The limit the restored usage already exceeds, until ``__aexit__``
+        # raises it.
+        self._spent: LimitExceededError | None = None
 
     async def __aenter__(self) -> Checkpointer:
         if self._cached is not None:
@@ -144,27 +150,40 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
         )
         if result.host.assistant_internal is not None:
             init_sample_assistant_internal(result.host.assistant_internal)
+        resume = self._resume_checkpoint
         if result.host.sample_runtime is not None:
-            restore_sample_runtime(
-                result.host.sample_runtime,
-                check=self._resume_checkpoint is not None
-                and self._resume_checkpoint.attempt == "resume",
-            )
+            try:
+                restore_sample_runtime(
+                    result.host.sample_runtime,
+                    check=resume is not None and resume.attempt == "resume",
+                )
+            except LimitExceededError as ex:
+                # only a resume checks limits
+                assert resume is not None
+                # Raising here would end the sample before the agent restores
+                # its tracked state, and it would be scored on an empty
+                # conversation. The agent restores and returns, as for a
+                # scoring resume, and `__aexit__` raises the limit.
+                self._spent = ex
+                resume = dataclasses.replace(resume, attempt="resume_for_scoring")
+        elif resume is not None:
+            # a checkpoint from before it recorded the sample's runtime
+            restore_sentinel_stats(None, recorded=False)
         restored: ResumeReport | None = None
-        if self._resume_checkpoint is not None:
+        if resume is not None:
             if self._config.on_resume is not None:
                 state = sample_state()
                 if state is None:
                     raise RuntimeError("on_resume requires active sample state")
                 restored = resolve_resume_report(
-                    await self._config.on_resume(state, self._resume_checkpoint.attempt)
+                    await self._config.on_resume(state, resume.attempt)
                 )
             transcript()._event(
                 InfoEvent(
                     source="checkpoint",
                     data={
                         "event": "resume",
-                        "attempt": self._resume_checkpoint.attempt,
+                        "attempt": resume.attempt,
                         "report": restored.model_dump(mode="json")
                         if restored
                         else None,
@@ -174,7 +193,7 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
         self._cached = _EnteredCheckpointer(
             config=self._config,
             hydration=result,
-            resume_checkpoint=self._resume_checkpoint,
+            resume_checkpoint=resume,
             restored=restored,
         )
         self._entered = True
@@ -189,6 +208,11 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
         # `exc[0]` is the propagating exception type (or None on a clean exit),
         # per the context-manager protocol.
         exc_type = exc[0] if exc else None
+        # The agent has restored its tracked state by now, so the sample is
+        # scored on it. Its own exception, if one is propagating, wins.
+        spent, self._spent = self._spent, None
+        if spent is not None and exc_type is None:
+            raise spent
         # Fire a final "agent_complete" checkpoint iff:
         #
         # - the cm was actually entered (hydrate ran),
@@ -653,7 +677,9 @@ class _EnteredCheckpointer:
                         continue
                     seeded_event_ids.add(event.uuid)
                     if not self._transcript_store.has_event(event.uuid):
-                        self._transcript_store.merge_event(event, attachment_lookup)
+                        self._transcript_store.merge_event(
+                            event, attachment_lookup, condensed=True
+                        )
             history = ts.history
             if history.resident_events_truncated:
                 history_provider = history.provider
@@ -677,13 +703,15 @@ class _EnteredCheckpointer:
     def _ensure_transcript_subscription(self) -> None:
         if self._transcript_subscription is not None:
             return
-        self._transcript_subscription = transcript()._subscribe(
+        self._transcript_subscription = transcript()._subscribe_store(
             self._track_transcript_event
         )
 
-    def _track_transcript_event(self, event: Event) -> None:
+    def _track_transcript_event(
+        self, event: Event, call_attachments: Mapping[str, str]
+    ) -> None:
         self._transcript_store.merge_event(
-            event, self._attachment_lookup(transcript().attachments)
+            event, self._attachment_lookup(call_attachments)
         )
 
     def _attachment_lookup(

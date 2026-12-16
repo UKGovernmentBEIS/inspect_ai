@@ -1,11 +1,13 @@
 """Steps rebuilt from a log (`steps_from_events`) equal the steps live, field by field."""
 
+import base64
 import bisect
 import dataclasses
 import json
 import logging
 import random
-from collections.abc import Callable, Iterator, Sequence
+import re
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
@@ -15,19 +17,39 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 import anyio
 import pytest
 import tenacity
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter
 from shortuuid import uuid
-from test_helpers.utils import collide_murmur3
+from test_helpers.utils import collide_murmur3, recorded_kind
 
 from inspect_ai import Task, eval
 from inspect_ai._sentinel._integration import (
     EvalInfo,
     MalformedLogError,
+    ReviewedResult,
+    call_digest,
+    covers,
+    result_execution,
     steps_from_events,
 )
-from inspect_ai._sentinel._steps import ListView, PoolView
+from inspect_ai._sentinel._provenance import (
+    BridgedReviews,
+    Reviews,
+    completes,
+    result_digest,
+)
+from inspect_ai._sentinel._steps import (
+    ConversationRecord,
+    ListView,
+    PoolView,
+    content_key,
+)
 from inspect_ai._util._async import tg_collect
-from inspect_ai._util.content import ContentImage, ContentReasoning, ContentText
+from inspect_ai._util.content import (
+    Content,
+    ContentImage,
+    ContentReasoning,
+    ContentText,
+)
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai.agent import (
     Agent,
@@ -56,6 +78,7 @@ from inspect_ai.event import (
     ApprovalEvent,
     Event,
     ModelEvent,
+    ReviewEvent,
     SentinelEvent,
     SpanBeginEvent,
     SpanEndEvent,
@@ -64,6 +87,7 @@ from inspect_ai.event import (
     TimelineEvent,
     TimelineSpan,
     ToolEvent,
+    timeline_build,
 )
 from inspect_ai.event._pool import condense_model_event_inputs
 from inspect_ai.event._sentinel import SentinelStage
@@ -83,6 +107,8 @@ from inspect_ai.model import (
     ChatMessageTool,
     ChatMessageUser,
     GenerateConfig,
+    GenerateInput,
+    Model,
     ModelAPI,
     ModelOutput,
     ModelRefusalError,
@@ -91,6 +117,10 @@ from inspect_ai.model import (
     modelapi,
 )
 from inspect_ai.model._call_tools import TOOL_CALLS_FAIL_FAST, execute_tools
+from inspect_ai.model._compaction import CompactionEdit
+from inspect_ai.model._compaction.edit import TOOL_RESULT_REMOVED
+from inspect_ai.model._compaction.types import CompactionStrategy
+from inspect_ai.model._message_ids import same_content
 from inspect_ai.model._providers.mockllm import MockLLM
 from inspect_ai.review import Review, Reviewer, ReviewPolicy, reviewer
 from inspect_ai.scorer import Score, Scorer, Target, scorer
@@ -101,6 +131,7 @@ from inspect_ai.tool import (
     ToolCallContent,
     ToolCallError,
     ToolCallView,
+    ToolChoice,
     ToolError,
     ToolInfo,
     ToolResult,
@@ -116,6 +147,14 @@ from inspect_ai.util._span import (
     span_id_provider,
 )
 
+from .test_sentinel_bridge import (
+    bridge_modify,
+    bridge_reject_nth,
+    dialect_round_trip,
+    openai_scaffold,
+    rejecting_approver,
+)
+from .test_sentinel_bridge import calls_output as bridge_calls_output
 from .test_sentinel_dispatch import (
     _RetriedError,
     _RetryingMockLLM,
@@ -148,11 +187,13 @@ if TYPE_CHECKING:
         Decision,
         Escalations,
         HumanAnswer,
+        HumanDecision,
         MonitorGroup,
         Observation,
         Protocol,
         ProtocolGroup,
         ReplayStep,
+        Reported,
         monitor,
         protocol,
     )
@@ -166,11 +207,13 @@ else:
         Decision,
         Escalations,
         HumanAnswer,
+        HumanDecision,
         MonitorGroup,
         Observation,
         Protocol,
         ProtocolGroup,
         ReplayStep,
+        Reported,
         monitor,
         protocol,
     )
@@ -185,8 +228,10 @@ ABSENT: dict[str, set[str]] = {"AfterToolCall": {"output"}}
 
 
 @monitor
-def r7_probe(seen: dict[str, Step], copies: bool = False) -> MonitorGroup:
-    """Record every step it is handed, under a token its observation carries, or with `copies` a copy of its messages as they were then (`as_seen`)."""
+def r7_probe(
+    seen: dict[str, Step], copies: bool = False, results: bool = True
+) -> MonitorGroup:
+    """Record every step it is handed, under a token its observation carries, or with `copies` a copy of its messages as they were then (`as_seen`); without `results`, it doesn't watch `AfterToolCall`."""
 
     def probe(step: Step) -> Observation:
         token = str(len(seen))
@@ -209,6 +254,8 @@ def r7_probe(seen: dict[str, Step], copies: bool = False) -> MonitorGroup:
     async def after_call(context: Context, step: AfterToolCall) -> Observation | None:
         return probe(step)
 
+    if not results:
+        return MonitorGroup(before_generate, after_generate, before_call)
     return MonitorGroup(before_generate, after_generate, before_call, after_call)
 
 
@@ -330,19 +377,70 @@ def assert_logged_replay_equals_live(
         assert_step_equals_live(key, rebuilt[key], step, differences)
     assert_inferred(log, replay, inferred)
     if not old_log_differs:
-        old = replay_events(log, without_execution_ids(logged_sample(log).events))
-        assert replay_record(old) == replay_record(replay)
+        sample = logged_sample(log)
+        old = steps_from_events(
+            untagged(sample.messages),
+            without_execution_ids(sample.events),
+            [],
+            sample_uuid=sample.uuid or "",
+            eval_info=EvalInfo.from_eval(log.eval),
+        )
+        assert replay_record(old) == replay_record(without_reviews(replay))
     return replay
 
 
 def without_execution_ids(events: Sequence[Event]) -> list[Event]:
-    """The events as a log written before `execution_id` holds them."""
+    """The events as a log written before `execution_id` holds them: none on an event or a model input's tool message, and no `SentinelEvent.call_digest`."""
+
+    def stripped(event: Event) -> Event:
+        if isinstance(event, SentinelEvent):
+            return event.model_copy(update={"execution_id": None, "call_digest": None})
+        if isinstance(event, ToolEvent | ApprovalEvent):
+            return event.model_copy(update={"execution_id": None})
+        if isinstance(event, ModelEvent) and any(
+            isinstance(m, ChatMessageTool) and m.execution_id for m in event.input
+        ):
+            return event.model_copy(update={"input": untagged(event.input)}, deep=False)
+        return event
+
+    return [stripped(event) for event in events]
+
+
+def untagged(messages: Sequence[ChatMessage]) -> list[ChatMessage]:
+    """The messages with no tool message recording its execution."""
     return [
-        event.model_copy(update={"execution_id": None})
-        if isinstance(event, ToolEvent | ApprovalEvent | SentinelEvent)
-        else event
-        for event in events
+        m.model_copy(update={"execution_id": None})
+        if isinstance(m, ChatMessageTool) and m.execution_id is not None
+        else m
+        for m in messages
     ]
+
+
+def without_reviews(replay: list["ReplayStep"]) -> list["ReplayStep"]:
+    """The steps as an older log replays them (`as_old_log`)."""
+    return [dataclasses.replace(s, step=as_old_log(s.step)) for s in replay]
+
+
+def as_old_log(step: Step) -> Step:
+    """A step as a log written before `execution_id` replays it: no tool message records its execution, so none is a reviewed result (`reviewed_results` is empty)."""
+    return dataclasses.replace(
+        step,
+        **{
+            f.name: untagged_value(getattr(step, f.name))
+            for f in dataclasses.fields(step)
+            if f.name != "reviewed_results"
+        },
+        reviewed_results=[],
+    )
+
+
+def untagged_value(value: Any) -> Any:
+    if isinstance(value, ChatMessageTool):
+        return untagged([value])[0]
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes):
+        if any(isinstance(item, ChatMessageTool) for item in value):
+            return untagged(list(value))
+    return value
 
 
 def replay_record(replay: list["ReplayStep"]) -> list[Any]:
@@ -611,22 +709,29 @@ def test_a_media_result_moved_out_of_the_tool_message_replays_as_it_ran() -> Non
 
 
 @solver
-def clears_the_result() -> Solver:
-    """Run a tool, then clear its result in the conversation under the same id."""
+def clears_the_result(
+    at_turn: int = 2, in_place: bool = False, update: dict[str, Any] | None = None
+) -> Solver:
+    """Run a tool, then change its result in the conversation under the same id before the model call `at_turn` (1: before the result is first sent): its content cleared, or `update` applied."""
+    changes = update if update is not None else {"content": "[cleared]"}
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         model = get_model()
         tools = [returns("original result")]
         for turn in range(3):
-            if turn == 2:
+            if turn == at_turn:
                 [index] = [
                     i
                     for i, message in enumerate(state.messages)
                     if isinstance(message, ChatMessageTool)
                 ]
-                state.messages[index] = state.messages[index].model_copy(
-                    update={"content": "[cleared]"}
-                )
+                if in_place:
+                    for name, value in changes.items():
+                        setattr(state.messages[index], name, value)
+                else:
+                    state.messages[index] = state.messages[index].model_copy(
+                        update=changes
+                    )
             output = await model.generate(state.messages, tools)
             state.messages.append(output.message)
             if output.message.tool_calls:
@@ -644,6 +749,41 @@ def test_a_result_cleared_later_replays_as_it_ran() -> None:
     [after] = [step for step in replay if step.stage == "tool_result"]
     assert isinstance(after.step, AfterToolCall)
     assert after.step.result.text == "original result"
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"content": "[cleared]"},
+        {"error": ToolCallError("unknown", "[failed]")},
+        {"tool_call_id": "other"},
+    ],
+    ids=["content", "error", "call_id"],
+)
+def test_a_result_changed_before_it_was_sent_replays_as_it_ran(
+    in_place: bool, update: dict[str, Any]
+) -> None:
+    """The log holds only the changed copy under the result's id, so replay rebuilds the result the step saw from its `ToolEvent`, keeping its message id."""
+    replay = assert_replay_equals_live(
+        clears_the_result(at_turn=1, in_place=in_place, update=update),
+        outputs(call("returns"), done(), done()),
+    )
+    [after] = [step for step in replay if step.stage == "tool_result"]
+    assert isinstance(after.step, AfterToolCall)
+    shown = after.step.result
+    assert (shown.text, shown.error, shown.tool_call_id) == (
+        "original result",
+        None,
+        after.step.call.id,
+    )
+    # the model was only ever sent the changed copy, under the result's id
+    [_, second, _] = [step for step in replay if step.stage == "model_input"]
+    assert isinstance(second.step, BeforeGenerate)
+    [sent] = [m for m in second.step.input if isinstance(m, ChatMessageTool)]
+    assert sent.id == shown.id
+    for name, value in update.items():
+        assert getattr(sent, name) == value
 
 
 def helper(model: Any) -> Agent:
@@ -744,27 +884,42 @@ def test_a_call_from_a_cache_hit_replays_by_its_call_id(
 
 
 @pytest.mark.parametrize("report", [False, True])
-def test_a_host_call_of_a_log_with_no_sentinel_is_skipped_with_a_warning(
+def test_a_host_call_of_a_log_with_no_sentinel_is_rebuilt_without_a_warning(
     report: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # a host call's tool steps are skipped whether or not the scaffold
-    # reported its result, as with a sentinel
+    # a host call's tool steps are rebuilt from the conversation: the call as
+    # the model wrote it, and its result where the scaffold's next request
+    # carried it; with no live sentinel there is nothing to differ from
     log = run_logged(
         as_solver(r7_runs_a_bridged_host_tool(report=report)),
         outputs(call("mcp__host__addition", x=1, y=1), done()),
     )
-    [ran] = [e for e in logged_sample(log).events if isinstance(e, ToolEvent)]
+    events = logged_sample(log).events
+    [ran] = [e for e in events if isinstance(e, ToolEvent)]
+    [turn, *_] = [e for e in events if isinstance(e, ModelEvent)]
     assert ran.call_message_id is not None
     assert (ran.message_id is not None) == report
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         replay = replayed(log)
-    assert [s.stage for s in replay] == ["model_input", "model_output"] * (
-        2 if report else 1
-    )
-    assert list(dict.fromkeys(replay_warnings(caplog))) == [
-        BRIDGE_SKIP_WARNING.format(ran.id)
+    assert [(s.stage, s.id) for s in replay] == [
+        ("model_input", turn.uuid),
+        ("model_output", turn.uuid),
+        ("tool_call", f"{turn.uuid}/{ran.id}"),
+        *(
+            [
+                ("tool_result", f"{turn.uuid}/{ran.id}"),
+                ("model_input", replay[4].id),
+                ("model_output", replay[4].id),
+            ]
+            if report
+            else []
+        ),
     ]
+    assert [called(replay[2])] == turn.output.message.tool_calls
+    if report:
+        assert resulted(replay[3]).text == "2"
+    assert replay_warnings(caplog) == []
 
 
 def test_a_configured_system_message_replays_as_it_ran() -> None:
@@ -1449,6 +1604,17 @@ def r7_fails_after_the_person(stage: str) -> ProtocolGroup:
     return ProtocolGroup(stages[stage])
 
 
+def as_before_failures_ended_the_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run evals as inspect_ai did before a sentinel failure ended the sample.
+
+    A scaffold that caught the failure then carried on, so its later steps
+    were checked; replay still reads logs written that way.
+    """
+    monkeypatch.setattr(
+        "inspect_ai._sentinel._dispatch.fail_sample", lambda failure: None
+    )
+
+
 @solver
 def r7_carries_on_after_a_failed_turn() -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -1490,10 +1656,122 @@ def test_a_person_s_answer_reaches_the_conversation_s_next_turn(
     assert root_errors(log) == []
 
 
+@pytest.mark.parametrize("status", ["unjudged", "paused"])
+def test_a_person_s_answer_at_a_step_whose_root_status_is_not_a_finished_one_is_not_published(
+    status: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `unjudged`, or a status a later release adds, means the step didn't
+    # finish, as `cancelled` does
+    Panel("approve").install(monkeypatch)
+    log = run_logged(
+        tool_loop(addition()),
+        agent_model(),
+        sentinel=[h_ask("tool_call", h_choices("tool_call"))],
+    )
+    sample = logged_sample(log)
+    [answered] = [
+        e
+        for e in sample.events
+        if isinstance(e, SentinelEvent) and e.factory == "inspect_sentinel/human"
+    ]
+    # the step's root, recorded after the person's answer
+    root = SentinelEvent.model_validate(
+        {
+            **answered.model_dump(
+                exclude={
+                    "uuid",
+                    "function",
+                    "action",
+                    "references",
+                    "modified",
+                    # only a reported decision names what was decided on
+                    "call_digest",
+                    "result_digest",
+                }
+            ),
+            "path": "",
+            "status": status,
+            "reason": "the monitor timed out" if status == "unjudged" else None,
+        }
+    )
+    at = sample.events.index(answered) + 1
+    events: list[Event] = [*sample.events[:at], root, *sample.events[at:]]
+
+    replay = steps_from_events(
+        sample.messages,
+        events,
+        [],
+        sample_uuid=sample.uuid or "",
+        eval_info=EvalInfo.from_eval(log.eval),
+    )
+    last = [step for step in replay if step.stage == "model_input"][-1]
+    assert last.step.human_decisions == ()
+
+
+def test_a_person_s_answer_at_a_step_whose_root_abstained_is_published(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a root that returned None after calling an endpoint finished the step
+    # without deciding, so `abstained` is not a step whose judging didn't finish
+    Panel("approve").install(monkeypatch)
+    log = run_logged(
+        tool_loop(addition()),
+        agent_model(),
+        sentinel=[h_ask("tool_call", h_choices("tool_call"))],
+    )
+    sample = logged_sample(log)
+    [answered] = [
+        e
+        for e in sample.events
+        if isinstance(e, SentinelEvent) and e.factory == "inspect_sentinel/human"
+    ]
+    root = SentinelEvent.model_validate(
+        {
+            **answered.model_dump(
+                exclude={
+                    "uuid",
+                    "function",
+                    "action",
+                    "explanation",
+                    "references",
+                    "modified",
+                    "call_digest",
+                    "result_digest",
+                    "covered_message",
+                }
+            ),
+            "path": "",
+            "status": "abstained",
+            "fetches": [
+                {
+                    "endpoint": "classifier",
+                    "method": "POST",
+                    "status": 200,
+                    "attempts": 1,
+                    "time": 0.1,
+                }
+            ],
+        }
+    )
+    at = sample.events.index(answered) + 1
+    events: list[Event] = [*sample.events[:at], root, *sample.events[at:]]
+
+    replay = steps_from_events(
+        sample.messages,
+        events,
+        [],
+        sample_uuid=sample.uuid or "",
+        eval_info=EvalInfo.from_eval(log.eval),
+    )
+    last = [step for step in replay if step.stage == "model_input"][-1]
+    assert [d.stage for d in last.step.human_decisions or []] == ["tool_call"]
+
+
 @pytest.mark.parametrize("stage", ["tool_call", "tool_result", "model_output"])
 def test_a_person_s_answer_before_a_sentinel_failure_the_scaffold_caught_is_not_published(
     stage: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    as_before_failures_ended_the_sample(monkeypatch)
     Panel("approve").install(monkeypatch)
     seen: dict[str, Step] = {}
     log = run_logged(
@@ -2157,15 +2435,26 @@ def r7_runs_a_bridged_host_tool(
     return execute
 
 
-def test_a_bridged_host_tool_calls_steps_are_not_replayed(
+HOST_DIFFERENCES = [
+    "tool_call.call",
+    "tool_call.view",
+    "tool_result.call",
+    "tool_result.view",
+]
+"""Where a host call's rebuilt steps differ from live: replay shows the call as the model wrote it, under the name the scaffold declared the tool by (`mcp__host__addition`), and live the call as the host tool it runs (`addition`)."""
+
+
+def test_a_bridged_host_tool_call_s_steps_equal_live(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     seen: dict[str, Step] = {}
-    log = run_logged(
-        as_solver(r7_runs_a_bridged_host_tool(report=True)),
-        outputs(call("mcp__host__addition", x=1, y=1), done()),
-        sentinel=[r7_probe(seen)],
-    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        log = run_logged(
+            as_solver(r7_runs_a_bridged_host_tool(report=True)),
+            outputs(call("mcp__host__addition", x=1, y=1), done()),
+            sentinel=[r7_probe(seen, copies=True)],
+        )
     events = logged_sample(log).events
     [turn, _] = [e for e in events if isinstance(e, ModelEvent)]
     [ran] = [e for e in events if isinstance(e, ToolEvent)]
@@ -2184,20 +2473,2971 @@ def test_a_bridged_host_tool_calls_steps_are_not_replayed(
         "model_input",
         "model_output",
     ]
-    # the log doesn't record where the bridge handed the call over and
-    # received its result, so replay skips the tool steps, and says so once
+    # replay shows the call as the model wrote it, under the scaffold's name
+    # for the host tool, where live showed the host tool's; the rest equals live
+    replay = assert_replay_rebuilds_bridge_steps(
+        log, seen, bridge_differences=HOST_DIFFERENCES
+    )
+    [call_step, result_step] = bridged_steps(log, replay)
+    assert [called(call_step)] == turn.output.message.tool_calls
+    assert called(result_step) == called(call_step)
+    assert called(call_step).function == "mcp__host__addition"
+    assert ran.function == "addition"
+    assert resulted(result_step).text == "2"
+    assert replay_warnings(caplog) == []
+
+
+# A bridged scaffold's own tools (as Claude Code runs its own): replay shows
+# each call as the model wrote it, and each result as the model next received
+# it.
+
+
+def read(path: str, id: str) -> ToolCall:
+    return ToolCall(id=id, function="read_file", arguments={"path": path})
+
+
+@agent(name="anthropic_scaffold")
+def anthropic_scaffold() -> Agent:
+    """A Claude Code-style tool loop over the Anthropic client: it runs `Read` and `Bash` itself, and sends each result as a `tool_result` block."""
+
+    async def execute(state: AgentState) -> AgentState:
+        from anthropic import AsyncAnthropic
+
+        tools: list[Any] = [
+            {
+                "name": name,
+                "description": f"The {name} tool.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {argument: {"type": "string"}},
+                },
+            }
+            for name, argument in [("Read", "file_path"), ("Bash", "command")]
+        ]
+        async with agent_bridge(state) as bridge:
+            messages: list[Any] = [{"role": "user", "content": "What is 1 + 1?"}]
+            async with AsyncAnthropic(api_key="sk-test") as client:
+                for _ in range(3):
+                    response = await client.messages.create(
+                        model="inspect", max_tokens=1024, messages=messages, tools=tools
+                    )
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": [
+                                block.model_dump(exclude_none=True)
+                                for block in response.content
+                            ],
+                        }
+                    )
+                    uses = [b for b in response.content if b.type == "tool_use"]
+                    if not uses:
+                        break
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": use.id,
+                                    "content": f"{use.name} output",
+                                }
+                                for use in uses
+                            ],
+                        }
+                    )
+            return bridge.state
+
+    return execute
+
+
+def scaffold_log(
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *turns: ModelOutput,
+    scaffold: Agent | None = None,
+    sentinel: Sequence[Any] | None = (),
+    **task_kwargs: Any,
+) -> tuple[EvalLog, dict[str, Step]]:
+    """Run `scaffold` (`openai_scaffold()` by default) on the `turns` under `backend`, with a probe watching every stage and then the instances `sentinel`, or no sentinel where it is None."""
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    seen: dict[str, Step] = {}
+    if sentinel is not None:
+        task_kwargs["sentinel"] = [r7_probe(seen, copies=True), *sentinel]
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(scaffold or openai_scaffold()),
+        **task_kwargs,
+    )
+    log = eval(task, model=outputs(*turns, done()))[0]
+    assert log.status == "success", log.error
+    return log, seen
+
+
+def assert_bridged_steps_follow_the_conversation(
+    log: EvalLog, replay: Sequence["ReplayStep"]
+) -> list["ReplayStep"]:
+    """Assert each of a bridge's rebuilt tool steps shows its call as its model call's output has it, under the id the agent received it under (`agent_tool_call_ids`, else the model's), with that model call's input and output message as the agent received it (`assistant_message`, one object for the model call's steps, holding the step's call, with the step's `message_id`), and its result as the first later bridged request that carries the call's id has it; return those steps."""
+    events = logged_sample(log).events
+    turns = [
+        (index, e)
+        for index, e in enumerate(events)
+        if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    rebuilt = bridged_steps(log, replay)
+    shared: dict[str, ChatMessageAssistant] = {}
+    for step in rebuilt:
+        made_by, _, call_id = step.id.partition("/")
+        [(at, turn)] = [(i, e) for i, e in turns if e.uuid == made_by]
+        calls = turn.output.message.tool_calls or []
+        ids = turn.agent_tool_call_ids or [c.id for c in calls]
+        [proposed] = [replace(c, id=id) for c, id in zip(calls, ids) if id == call_id]
+        assert called(step) == proposed
+        assert comparable(step.step.input) == comparable(turn.input)
+        message = tool_step(step).assistant_message
+        assert message is not None
+        assert [c.id for c in message.tool_calls or []] == ids
+        # the agent's message differs from the model's only in its call ids,
+        # their Google reasoning anchors, and, where they differ, its own
+        # message id
+        ids_left_out = {"id": None, "tool_calls": None, "content": None}
+        assert comparable(message.model_copy(update=ids_left_out)) == comparable(
+            turn.output.message.model_copy(update=ids_left_out)
+        )
+        assert message.text == turn.output.message.text
+        assert [replace(c, id="") for c in message.tool_calls or []] == [
+            replace(c, id="") for c in calls
+        ]
+        assert (message.id == turn.output.message.id) == (
+            turn.agent_tool_call_ids is None
+        )
+        assert message.id == tool_step(step).message_id
+        assert proposed in (message.tool_calls or [])
+        assert message is shared.setdefault(made_by, message)
+        if step.stage == "tool_result":
+            received = next(
+                m
+                for i, e in turns
+                if i > at
+                for m in e.input
+                if isinstance(m, ChatMessageTool) and m.tool_call_id == call_id
+            )
+            assert comparable(resulted(step)) == comparable(received)
+    return rebuilt
+
+
+@pytest.mark.parametrize("client", ["openai", "anthropic"])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_scaffold_s_own_tool_calls_steps_equal_live(
+    client: str,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # two calls in one response, then one more
+    if client == "openai":
+        turns = [
+            r7_tool_calls(read("a.txt", "read_1"), read("b.txt", "read_2")),
+            r7_tool_calls(read("c.txt", "read_3")),
+        ]
+    else:
+        turns = [
+            r7_tool_calls(
+                ToolCall(id="toolu_1", function="Read", arguments={"file_path": "a"}),
+                ToolCall(id="toolu_2", function="Bash", arguments={"command": "ls"}),
+            ),
+            r7_tool_calls(
+                ToolCall(id="toolu_3", function="Bash", arguments={"command": "pwd"})
+            ),
+        ]
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        assert [step.stage for step in replayed(log)] == [
-            "model_input",
-            "model_output",
-            "model_input",
-            "model_output",
+        log, seen = scaffold_log(
+            backend,
+            monkeypatch,
+            *turns,
+            scaffold=anthropic_scaffold() if client == "anthropic" else None,
+        )
+        # the scaffold ran its calls itself: the log records no ToolEvent
+        assert not any(isinstance(e, ToolEvent) for e in logged_sample(log).events)
+        replay = assert_replay_rebuilds_bridge_steps(log, seen)
+    rebuilt = assert_bridged_steps_follow_the_conversation(log, replay)
+    ids = [c.id for turn in turns for c in turn.message.tool_calls or []]
+    assert in_order(
+        [("bridge", s.stage, s.id.split("/")[1]) for s in rebuilt]
+    ) == in_order(
+        [
+            ("bridge", stage, id)
+            for stage, id in [
+                ("tool_call", ids[0]),
+                ("tool_call", ids[1]),
+                ("tool_result", ids[0]),
+                ("tool_result", ids[1]),
+                ("tool_call", ids[2]),
+                ("tool_result", ids[2]),
+            ]
         ]
-    [warning] = [
-        r.getMessage() for r in caplog.records if "Replay skipped" in r.message
+    )
+    assert replay_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_call_under_a_reused_id_carries_the_message_the_agent_received(
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # the model reuses read_1 for another call: the bridge hands it over under
+    # a fresh id and records it. Replay shows the call under that id, with
+    # its own result and the message the bridge handed over, as live does.
+    # The first call's result under read_1 has no step: two calls were
+    # proposed under read_1, and the log doesn't show which one a result
+    # under it answers
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        log, seen = scaffold_log(
+            backend,
+            monkeypatch,
+            r7_tool_calls(read("a.txt", "read_1")),
+            r7_tool_calls(read("b.txt", "read_1")),
+        )
+        replay = replayed(log)
+    rebuilt = assert_bridged_steps_follow_the_conversation(log, replay)
+    live = [s for s in seen.values() if isinstance(s, BeforeToolCall | AfterToolCall)]
+    fresh = live[2].call.id
+    assert fresh != "read_1"
+    assert [(s.stage, s.id.split("/")[1]) for s in rebuilt] == [
+        ("tool_call", "read_1"),
+        ("tool_call", fresh),
+        ("tool_result", fresh),
     ]
-    assert f"({ran.id})" in warning
+    assert isinstance(live[1], AfterToolCall) and live[1].call.id == "read_1"
+    paired = [live[0], live[2], live[3]]
+    assert [(type(s).__name__, s.call) for s in paired] == [
+        (type(s.step).__name__, called(s)) for s in rebuilt
+    ]
+    assert [comparable(s.result) for s in paired if isinstance(s, AfterToolCall)] == [
+        comparable(resulted(s)) for s in rebuilt if s.stage == "tool_result"
+    ]
+    # each step carries the message live's does: for the second call, the
+    # message the bridge handed over, with the fresh call id and its own
+    # message id
+    handed = live[2].assistant_message
+    assert handed is not None and handed.id == live[2].message_id
+    assert [c.id for c in handed.tool_calls or []] == [fresh]
+    for step, check in zip(rebuilt, paired):
+        written = tool_step(step).assistant_message
+        assert written is not None and check.assistant_message is not None
+        assert written.id == check.assistant_message.id
+        assert tool_step(step).message_id == check.message_id
+        assert comparable(written) == comparable(check.assistant_message)
+    model_message = next(
+        e.output.message
+        for e in logged_sample(log).events
+        if isinstance(e, ModelEvent) and e.agent_tool_call_ids == [fresh]
+    )
+    assert handed.id != model_message.id
+    assert replay_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_log_with_no_sentinel_replays_without_a_warning(
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    turns = [
+        r7_tool_calls(read("a.txt", "read_1"), read("b.txt", "read_2")),
+        r7_tool_calls(read("c.txt", "read_3")),
+    ]
+    log, _ = scaffold_log(backend, monkeypatch, *turns, sentinel=None)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        replay = replayed(log)
+    rebuilt = assert_bridged_steps_follow_the_conversation(log, replay)
+    assert [(s.stage, s.id.split("/")[1]) for s in rebuilt] == [
+        ("tool_call", "read_1"),
+        ("tool_call", "read_2"),
+        ("tool_result", "read_1"),
+        ("tool_result", "read_2"),
+        ("tool_call", "read_3"),
+        ("tool_result", "read_3"),
+    ]
+    assert replay_warnings(caplog) == []
+
+
+@agent(name="resending_scaffold")
+def resending_scaffold() -> Agent:
+    """An OpenAI-client tool loop that sends its first request twice and uses the second response, then answers each turn's calls with `t<turn>:<call id>`."""
+
+    async def execute(state: AgentState) -> AgentState:
+        from openai import AsyncOpenAI
+
+        tools: list[Any] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        async with agent_bridge(state) as bridge:
+            messages: list[Any] = [{"role": "user", "content": "What is 1 + 1?"}]
+            async with AsyncOpenAI(api_key="sk-test") as client:
+                await client.chat.completions.create(
+                    model="inspect", messages=messages, tools=tools
+                )
+                for turn in range(4):
+                    completion = await client.chat.completions.create(
+                        model="inspect", messages=messages, tools=tools
+                    )
+                    message = completion.choices[0].message
+                    messages.append(message.model_dump(exclude_none=True))
+                    if not message.tool_calls:
+                        break
+                    for call in message.tool_calls:
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": f"t{turn}:{call.id}",
+                            }
+                        )
+            return bridge.state
+
+    return execute
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_bridged_calls_under_an_id_proposed_again_get_no_result(
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # the first two model calls answer one request (the agent uses the
+    # second's), and the model reuses the call id for the same call over the
+    # next two turns
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        log, _ = scaffold_log(
+            backend,
+            monkeypatch,
+            *[r7_tool_calls(read("a.txt", "read_1"))] * 4,
+            scaffold=resending_scaffold(),
+        )
+        replay = replayed(log)
+    events = logged_sample(log).events
+    made = [
+        e.uuid
+        for e in events
+        if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    assert len(made) == 5
+    # the conversation proposed four calls under read_1, so none has a result
+    rebuilt = bridged_steps(log, replay)
+    assert [
+        (s.stage, made.index(s.id.split("/")[0]), s.id.split("/")[1]) for s in rebuilt
+    ] == [
+        ("tool_call", 0, "read_1"),
+        ("tool_call", 1, "read_1"),
+        ("tool_call", 2, "read_1"),
+        ("tool_call", 3, "read_1"),
+    ]
+    assert replay_warnings(caplog) == []
+
+
+@agent(name="retrying_scaffold")
+def retrying_scaffold(
+    client: str,
+    retry: bool = True,
+    compaction: CompactionStrategy | None = None,
+    padding: str = "",
+    side: Literal["agent", "helper"] | None = None,
+    turns: int = 10,
+    nudge: bool = False,
+) -> Agent:
+    """A tool loop over the OpenAI or the Anthropic client, bridged with `compaction`, that loses its first response to each request and sends the request again (unless not `retry`), as a client does after a timeout or a dropped connection; it answers each call with `t<turn>:<call id>` and `padding`, until a response has none or it has sent `turns` requests.
+
+    With `side`, it sends a request with its own history and no tools before each of those requests, as Claude Code's permission classifier or opencode's title request does: from the agent, or under `model_origin("helper")`. With `nudge`, it follows each turn's results with the same reminder, as a scaffold nudges the model to keep working.
+    """
+
+    async def execute(state: AgentState) -> AgentState:
+        from anthropic import AsyncAnthropic
+        from openai import AsyncOpenAI
+
+        title: list[Any] = [{"role": "user", "content": "Name this conversation."}]
+        reminder = "Continue working until the task is complete."
+
+        async def side_request(create: Callable[[], Awaitable[object]]) -> None:
+            if side == "helper":
+                with model_origin("helper"):
+                    await create()
+            elif side is not None:
+                await create()
+
+        async with agent_bridge(state, compaction=compaction) as bridge:
+            messages: list[Any] = [{"role": "user", "content": "What is 1 + 1?"}]
+            if client == "openai":
+                tools: list[Any] = [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "description": "Read a file.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"path": {"type": "string"}},
+                            },
+                        },
+                    }
+                ]
+                async with AsyncOpenAI(api_key="sk-test") as openai:
+
+                    async def openai_title() -> object:
+                        return await openai.chat.completions.create(
+                            model="inspect", messages=title
+                        )
+
+                    for turn in range(turns):
+                        if retry:
+                            await side_request(openai_title)
+                            await openai.chat.completions.create(
+                                model="inspect", messages=messages, tools=tools
+                            )
+                        await side_request(openai_title)
+                        completion = await openai.chat.completions.create(
+                            model="inspect", messages=messages, tools=tools
+                        )
+                        message = completion.choices[0].message
+                        messages.append(message.model_dump(exclude_none=True))
+                        if not message.tool_calls:
+                            break
+                        for call in message.tool_calls:
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.id,
+                                    "content": f"t{turn}:{call.id}{padding}",
+                                }
+                            )
+                        if nudge:
+                            messages.append({"role": "user", "content": reminder})
+            else:
+                tools = [
+                    {
+                        "name": "read_file",
+                        "description": "Read a file.",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                        },
+                    }
+                ]
+                async with AsyncAnthropic(api_key="sk-test") as anthropic:
+
+                    async def anthropic_title() -> object:
+                        return await anthropic.messages.create(
+                            model="inspect", max_tokens=1024, messages=title
+                        )
+
+                    for turn in range(turns):
+                        if retry:
+                            await side_request(anthropic_title)
+                            await anthropic.messages.create(
+                                model="inspect",
+                                max_tokens=1024,
+                                messages=messages,
+                                tools=tools,
+                            )
+                        await side_request(anthropic_title)
+                        response = await anthropic.messages.create(
+                            model="inspect",
+                            max_tokens=1024,
+                            messages=messages,
+                            tools=tools,
+                        )
+                        messages.append(
+                            {
+                                "role": "assistant",
+                                "content": [
+                                    block.model_dump(exclude_none=True)
+                                    for block in response.content
+                                ],
+                            }
+                        )
+                        uses = [b for b in response.content if b.type == "tool_use"]
+                        if not uses:
+                            break
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "tool_result",
+                                        "tool_use_id": use.id,
+                                        "content": f"t{turn}:{use.id}{padding}",
+                                    }
+                                    for use in uses
+                                ]
+                                + (
+                                    [{"type": "text", "text": reminder}]
+                                    if nudge
+                                    else []
+                                ),
+                            }
+                        )
+            return bridge.state
+
+    return execute
+
+
+def generated_ids(prefix: str | None, *turns: ModelOutput) -> Any:
+    """A mock model answering with `turns` in order, giving each call a new id, as a provider generates one per response (unless `prefix` is None, keeping the turns' ids); it answers a request without tools with a title."""
+    ids = iter(range(1, 100))
+    remaining = iter(turns)
+
+    def generate(_: Any, tools: list[ToolInfo], *__: Any) -> ModelOutput:
+        if not tools:
+            return done("A title")
+        output = next(remaining).model_copy(deep=True)
+        for call in output.message.tool_calls or []:
+            if prefix is not None:
+                call.id = f"{prefix}{next(ids)}"
+        return output
+
+    return get_model("mockllm/model", custom_outputs=generate, memoize=False)
+
+
+@pytest.mark.parametrize("side", [None, "agent", "helper"])
+@pytest.mark.parametrize("client", ["openai", "anthropic"])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_cached_retry_s_call_gets_no_result(
+    side: Literal["agent", "helper"] | None,
+    client: str,
+    backend: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # the agent loses each response and sends its request again: the model
+    # cache answers the retry with the lost response, under the same call ids;
+    # with `side`, a request with its own history comes before each request.
+    # Each id is proposed twice, so its calls have no result step; live checked
+    # the two results the agent sent
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    prefix = "call_" if client == "openai" else "toolu_"
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(retrying_scaffold(client, side=side)),
+        sentinel=[r7_probe(seen, copies=True)],
+        config=GenerateConfig(cache=True),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        [log] = eval(
+            task,
+            model=generated_ids(
+                prefix,
+                r7_tool_calls(read("a.txt", "")),
+                r7_tool_calls(read("b.txt", "")),
+                done(),
+            ),
+        )
+        assert log.status == "success", log.error
+        assert_replay_rebuilds_bridge_steps(log, seen, unbuilt=2)
+    assert replay_warnings(caplog) == []
+    events = logged_sample(log).events
+    made = [
+        e for e in events if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    sides = [e for e in made if not e.tools]
+    assert [e.origin for e in sides] == ([side] * 6 if side is not None else [])
+    made = [e for e in made if e.tools]
+    assert [e.cache for e in made] == ["write", "read"] * 3
+    assert [[c.id for c in e.output.message.tool_calls or []] for e in made] == [
+        [f"{prefix}1"],
+        [f"{prefix}1"],
+        [f"{prefix}2"],
+        [f"{prefix}2"],
+        [],
+        [],
+    ]
+    uuids = [e.uuid for e in made]
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = replayed_inputs(log, inputs)
+        rebuilt = bridged_steps(log, replay)
+        assert [
+            (s.stage, uuids.index(s.id.split("/")[0]), s.id.split("/")[1])
+            for s in rebuilt
+        ] == [
+            ("tool_call", 0, f"{prefix}1"),
+            ("tool_call", 1, f"{prefix}1"),
+            ("tool_call", 2, f"{prefix}2"),
+            ("tool_call", 3, f"{prefix}2"),
+        ], inputs
+        assert replay_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("nudge", [False, True], ids=["plain", "nudged"])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_side_requests_keep_finding_bridged_results_linear(
+    backend: str, nudge: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # after Ransom's review of #6624: a request with its own history before
+    # each turn, as Claude Code's permission classifier sends, is the request
+    # the next turn's results are found against, which made replay read the
+    # agent's whole history again at each turn. `nudged` follows each turn's
+    # results with the same reminder under a new message id, which kept the
+    # lookup reading the history in 391c4072a
+    from inspect_ai._sentinel._steps import PoolView
+
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    reads = 0
+    row, getitem = PoolView.row, PoolView.__getitem__
+
+    def counting_row(self: PoolView, position: int) -> int:
+        nonlocal reads
+        reads += 1
+        return row(self, position)
+
+    def counting_getitem(self: PoolView, index: Any) -> Any:
+        nonlocal reads
+        reads += 1
+        return getitem(self, index)
+
+    work: list[int] = []
+    for turns in (20, 40):
+        task = Task(
+            dataset=[Sample(input="What is 1 + 1?", target="2")],
+            solver=as_solver(
+                retrying_scaffold(
+                    "anthropic",
+                    retry=False,
+                    side="helper",
+                    turns=turns + 1,
+                    nudge=nudge,
+                )
+            ),
+        )
+        calls = [r7_tool_calls(read(f"{n}.txt", "")) for n in range(turns)]
+        [log] = eval(task, model=generated_ids("toolu_", *calls, done()))
+        assert log.status == "success", log.error
+        for inputs in ["expanded", "pooled"]:
+            reads = 0
+            with monkeypatch.context() as patch:
+                patch.setattr(PoolView, "row", counting_row)
+                patch.setattr(PoolView, "__getitem__", counting_getitem)
+                replay = replayed_inputs(log, inputs)
+            results = [
+                s for s in bridged_steps(log, replay) if s.stage == "tool_result"
+            ]
+            assert len(results) == turns, inputs
+            work.append(reads)
+    assert work[2] <= 2.2 * work[0] and work[3] <= 2.2 * work[1], work
+
+
+@agent
+def classified_batch_scaffold(
+    shown: Literal["own", "latest", "history"] = "own",
+) -> Agent:
+    """A bridged OpenAI client loop that runs the calls of one response one at a time, sending a request before each call, as Claude Code's permission classifier does in auto mode, and then the results.
+
+    The request before each call has its own one-message history (`own`), or also the proposing response and the latest result (`latest`), or the agent's messages so far (`history`).
+    """
+
+    async def execute(state: AgentState) -> AgentState:
+        from openai import AsyncOpenAI
+
+        tools: list[Any] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        async with agent_bridge(state) as bridge:
+            async with AsyncOpenAI(api_key="sk-test") as client:
+                messages: list[Any] = [{"role": "user", "content": "Read the files."}]
+                completion = await client.chat.completions.create(
+                    model="inspect", messages=messages, tools=tools
+                )
+                message = completion.choices[0].message
+                messages.append(message.model_dump(exclude_none=True))
+                for call in message.tool_calls or []:
+                    question = f"Is call {call.id} safe to run?"
+                    asked: list[Any] = [{"role": "user", "content": question}]
+                    if shown == "history":
+                        asked = [*messages, *asked]
+                    elif shown == "latest" and len(messages) > 2:
+                        asked = [messages[1], messages[-1], *asked]
+                    with model_origin("helper"):
+                        await client.chat.completions.create(
+                            model="inspect", messages=asked
+                        )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.id,
+                            "content": f"result:{call.id}",
+                        }
+                    )
+                await client.chat.completions.create(
+                    model="inspect", messages=messages, tools=tools
+                )
+            return bridge.state
+
+    return execute
+
+
+@pytest.mark.parametrize("shown", ["own", "latest", "history"])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_classifier_request_per_parallel_call_keeps_finding_results_linear(
+    backend: str,
+    shown: Literal["own", "latest", "history"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # after the pre-push review of 95a93d974: a response proposes many calls
+    # and a request comes before each one runs; each of those requests looked
+    # up every awaiting call id, so replay was quadratic in the calls of one
+    # response. Counts each id looked up, each scan of an input's tool rows
+    # and each tool row that scan reads
+    from inspect_ai._sentinel import _replay
+
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    last_held = _replay._PooledInput.last_held
+    held_from = _replay._PooledInput.held_from
+    attempts = 0
+
+    def counting(self: Any, *args: Any) -> int | None:
+        nonlocal attempts
+        attempts += 1
+        return last_held(self, *args)
+
+    def counting_held(self: Any, *args: Any) -> list[tuple[int, int, int]] | None:
+        nonlocal attempts
+        held = held_from(self, *args)
+        attempts += 1 + sum(end - first for _, first, end in held or [])
+        return held
+
+    work: list[int] = []
+    for calls in (20, 40):
+        task = Task(
+            dataset=[Sample(input="Read the files.")],
+            solver=as_solver(classified_batch_scaffold(shown)),
+        )
+        output = r7_tool_calls(*(read(f"{n}.py", f"call_{n}") for n in range(calls)))
+        [log] = eval(task, model=generated_ids(None, output, done()))
+        assert log.status == "success", log.error
+        for inputs in ["expanded", "pooled"]:
+            attempts = 0
+            with monkeypatch.context() as patch:
+                patch.setattr(_replay._PooledInput, "last_held", counting)
+                patch.setattr(_replay._PooledInput, "held_from", counting_held)
+                replay = replayed_inputs(log, inputs)
+            results = [
+                s for s in bridged_steps(log, replay) if s.stage == "tool_result"
+            ]
+            assert [(s.id.partition("/")[2], resulted(s).text) for s in results] == [
+                (f"call_{n}", f"result:call_{n}") for n in range(calls)
+            ], inputs
+            work.append(attempts)
+    assert work[2] <= 2.2 * work[0] and work[3] <= 2.2 * work[1], work
+
+
+@pytest.mark.parametrize("side", ["agent", "helper"])
+@pytest.mark.parametrize("client", ["openai", "anthropic"])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_side_request_before_a_retry_of_a_reused_id_gives_the_lost_call_no_result(
+    side: Literal["agent", "helper"],
+    client: str,
+    backend: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # the model reuses the call id for the same call, the agent loses each
+    # response and sends its request again, and a request with its own
+    # history comes between. The previous turn's result looks new against the
+    # side request, but the id was proposed more than once, so no call under
+    # it takes a result
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(retrying_scaffold(client, side=side)),
+        config=GenerateConfig(cache=True),
+    )
+    [log] = eval(
+        task,
+        model=generated_ids(
+            None, *[r7_tool_calls(read("a.txt", "read_1"))] * 3, done()
+        ),
+    )
+    assert log.status == "success", log.error
+    events = logged_sample(log).events
+    made = [
+        e for e in events if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    assert [(e.origin, bool(e.tools)) for e in made] == [
+        (side, False),
+        ("agent", True),
+    ] * 8
+    assert [e.cache for e in made if e.tools] == ["write", "read"] * 4
+    uuids = [e.uuid for e in made]
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = replayed_inputs(log, inputs)
+        results = [
+            (uuids.index(s.id.split("/")[0]), resulted(s).text)
+            for s in bridged_steps(log, replay)
+            if s.stage == "tool_result"
+        ]
+        assert results == [], inputs
+        assert replay_warnings(caplog) == []
+
+
+@agent(name="gemini_scaffold")
+def gemini_scaffold(
+    retry: bool = False,
+    side: bool = False,
+    gemini_cli: bool = False,
+    loop_check: int | None = None,
+    compaction: CompactionStrategy | None = None,
+    padding: str = "",
+    turns: int = 10,
+) -> Agent:
+    """A Gemini CLI-style tool loop over the Google client, bridged with `compaction`: it keeps each response's content as history and answers each call with a `functionResponse` carrying the call's id, `t<turn>:<index>` and `padding`, until a response has no calls or it has had `turns` responses.
+
+    With `retry`, it loses its first response to each request and sends the request again. With `side`, it sends a request with its own history and no tools before each of its requests. With `gemini_cli`, it records each response as Gemini CLI does (`geminiChat.ts`), with adjacent text parts merged. With `loop_check`, before the request of that turn it sends a request with its own history (as Gemini CLI's `web_fetch` does), then a request as Gemini CLI's LLM loop check builds it (`loopDetectionService.ts`): the original request in a wrapper, the last 20 history entries without the trailing call turn and its results, and the check's prompt.
+    """
+
+    async def execute(state: AgentState) -> AgentState:
+        from google import genai
+        from google.genai import types
+
+        def recorded(content: types.Content) -> types.Content:
+            if not gemini_cli:
+                return content
+            parts: list[types.Part] = []
+            for part in content.parts or []:
+                if parts and text_only(parts[-1]) and text_only(part):
+                    parts[-1] = types.Part(
+                        text=(parts[-1].text or "") + (part.text or "")
+                    )
+                else:
+                    parts.append(part)
+            return types.Content(role=content.role, parts=parts)
+
+        def text_only(part: types.Part) -> bool:
+            return (
+                part.text is not None
+                and not part.thought
+                and part.function_call is None
+            )
+
+        config = types.GenerateContentConfig(
+            tools=[
+                types.Tool(
+                    function_declarations=[
+                        types.FunctionDeclaration(
+                            name="read_file",
+                            description="Read a file.",
+                            parameters_json_schema={
+                                "type": "object",
+                                "properties": {"path": {"type": "string"}},
+                            },
+                        )
+                    ]
+                )
+            ]
+        )
+        async with agent_bridge(state, compaction=compaction) as bridge:
+            client = genai.Client(api_key="inspect")
+            contents: list[types.Content] = [
+                types.Content(role="user", parts=[types.Part(text="What is 1 + 1?")])
+            ]
+            title = [types.Content(role="user", parts=[types.Part(text="Title?")])]
+
+            async def side_request() -> None:
+                if side:
+                    await client.aio.models.generate_content(
+                        model="inspect", contents=title
+                    )
+
+            for turn in range(turns):
+                if turn == loop_check:
+                    await client.aio.models.generate_content(
+                        model="inspect",
+                        contents=[
+                            types.Content(
+                                role="user", parts=[types.Part(text="Fetch?")]
+                            )
+                        ],
+                    )
+                    await client.aio.models.generate_content(
+                        model="inspect",
+                        contents=[
+                            types.Content(
+                                role="user",
+                                parts=[
+                                    types.Part(
+                                        text="<original_user_request>What is 1 + 1?</original_user_request>"
+                                    )
+                                ],
+                            ),
+                            *contents[1:-2][-20:],
+                            types.Content(
+                                role="user", parts=[types.Part(text="Loop?")]
+                            ),
+                        ],
+                    )
+                if retry:
+                    await side_request()
+                    await client.aio.models.generate_content(
+                        model="inspect", contents=contents, config=config
+                    )
+                await side_request()
+                response = await client.aio.models.generate_content(
+                    model="inspect",
+                    contents=contents,
+                    config=config,
+                )
+                assert response.candidates and response.candidates[0].content
+                contents.append(recorded(response.candidates[0].content))
+                calls = response.function_calls or []
+                if not calls:
+                    break
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part(
+                                function_response=types.FunctionResponse(
+                                    id=call.id,
+                                    name=call.name,
+                                    response={"output": f"t{turn}:{index}{padding}"},
+                                )
+                            )
+                            for index, call in enumerate(calls)
+                        ],
+                    )
+                )
+            return bridge.state
+
+    return execute
+
+
+def gemini_turns() -> list[ModelOutput]:
+    """Gemini's turns for `gemini_scaffold`: a text part and signed reasoning (the bridge's `<think>` part, next to the text) before the second turn's calls move their parts, and the third reads `a.txt` again at the first part, as the first turn did."""
+    return [
+        r7_tool_calls(read("a.txt", "read_1"), read("b.txt", "read_2")),
+        ModelOutput(
+            model="mockllm/model",
+            choices=[
+                ChatCompletionChoice(
+                    message=ChatMessageAssistant(
+                        content=[
+                            ContentText(text="Reading again."),
+                            ContentReasoning(reasoning="c2lnbmF0dXJl", redacted=True),
+                        ],
+                        tool_calls=[read("a.txt", "read_3"), read("c.txt", "read_4")],
+                    ),
+                    stop_reason="tool_calls",
+                )
+            ],
+        ),
+        r7_tool_calls(read("a.txt", "read_5")),
+        done(),
+    ]
+
+
+@pytest.mark.parametrize("gemini_cli", [False, True])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_google_bridge_result_goes_to_its_call_with_a_sentinel(
+    gemini_cli: bool,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # with a sentinel, the Google bridge hands each call over under its id and
+    # reads its result back under it; with `gemini_cli`, the second turn's text
+    # and `<think>` parts are merged, which moves its calls' parts
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(gemini_scaffold(gemini_cli=gemini_cli)),
+        sentinel=[r7_probe(seen, copies=True)],
+    )
+    [log] = eval(task, model=get_model("mockllm/model", custom_outputs=gemini_turns()))
+    assert log.status == "success", log.error
+    events = logged_sample(log).events
+    made = [
+        e for e in events if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    assert len(made) == 4
+    with caplog.at_level(logging.WARNING):
+        assert_replay_rebuilds_bridge_steps(log, seen)
+    assert replay_warnings(caplog) == []
+    uuids = [e.uuid for e in made]
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = replayed_inputs(log, inputs)
+        rebuilt = bridged_steps(log, replay)
+        assert [
+            (s.stage, uuids.index(s.id.split("/")[0]), s.id.split("/")[1])
+            for s in rebuilt
+        ] == [
+            ("tool_call", 0, "read_1"),
+            ("tool_call", 0, "read_2"),
+            ("tool_result", 0, "read_1"),
+            ("tool_result", 0, "read_2"),
+            ("tool_call", 1, "read_3"),
+            ("tool_call", 1, "read_4"),
+            ("tool_result", 1, "read_3"),
+            ("tool_result", 1, "read_4"),
+            ("tool_call", 2, "read_5"),
+            ("tool_result", 2, "read_5"),
+        ], inputs
+        # each result as the model next received it
+        results = [
+            (uuids.index(s.id.split("/")[0]), resulted(s))
+            for s in rebuilt
+            if s.stage == "tool_result"
+        ]
+        assert [r.text for _, r in results] == [
+            '{"output": "t0:0"}',
+            '{"output": "t0:1"}',
+            '{"output": "t1:0"}',
+            '{"output": "t1:1"}',
+            '{"output": "t2:0"}',
+        ], inputs
+        for turn, result in results:
+            assert result in made[turn + 1].input, inputs
+        assert replay_warnings(caplog) == []
+
+
+def anchored_calls(*calls: ToolCall) -> ModelOutput:
+    """Gemini's response with `calls`, each after a signed reasoning anchor naming its id, as the Google provider records them."""
+    return ModelOutput(
+        model="mockllm/model",
+        choices=[
+            ChatCompletionChoice(
+                message=ChatMessageAssistant(
+                    content=[
+                        ContentText(text="Reading."),
+                        *[
+                            ContentReasoning(
+                                reasoning=base64.b64encode(
+                                    f"signature {index}".encode()
+                                ).decode(),
+                                redacted=True,
+                                internal={"gemini_function_call_id": call.id},
+                            )
+                            for index, call in enumerate(calls)
+                        ],
+                    ],
+                    tool_calls=list(calls),
+                ),
+                stop_reason="tool_calls",
+            )
+        ],
+    )
+
+
+@pytest.mark.parametrize("reuse", ["in_one_response", "across_turns"])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_google_bridge_call_under_a_fresh_id_carries_the_message_the_agent_received(
+    reuse: str,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # the Google bridge hands calls sharing an id in one response, or reusing
+    # an earlier call's, over under fresh ids, and renames their reasoning
+    # anchors to match. Replay's steps carry the message the agent received,
+    # anchors included, and the result the agent sent for each renamed call,
+    # as live. Across turns, the first call's result under read_1 has no step,
+    # as two calls were proposed under read_1
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    seen: dict[str, Step] = {}
+    turns = (
+        [anchored_calls(read("a.txt", "null"), read("b.txt", "null")), done()]
+        if reuse == "in_one_response"
+        else [
+            anchored_calls(read("a.txt", "read_1")),
+            anchored_calls(read("b.txt", "read_1")),
+            done(),
+        ]
+    )
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(gemini_scaffold()),
+        sentinel=[r7_probe(seen, copies=True)],
+    )
+    [log] = eval(task, model=get_model("mockllm/model", custom_outputs=turns))
+    assert log.status == "success", log.error
+    made = [
+        e
+        for e in logged_sample(log).events
+        if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    [renamed] = [e for e in made if e.agent_tool_call_ids is not None]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        replay = assert_replay_rebuilds_bridge_steps(
+            log, seen, unbuilt=0 if reuse == "in_one_response" else 1
+        )
+    assert replay_warnings(caplog) == []
+    rebuilt = assert_bridged_steps_follow_the_conversation(log, replay)
+    assert [s.stage for s in rebuilt] == (
+        ["tool_call"] * 2 + ["tool_result"] * 2
+        if reuse == "in_one_response"
+        else ["tool_call", "tool_call", "tool_result"]
+    )
+    fresh = [s for s in rebuilt if s.id.startswith(f"{renamed.uuid}/")]
+    assert {called(s).id for s in fresh} <= set(renamed.agent_tool_call_ids or [])
+    for step in fresh:
+        message = tool_step(step).assistant_message
+        assert message is not None and not isinstance(message.content, str)
+        anchors = [
+            part.internal["gemini_function_call_id"]
+            for part in message.content
+            if isinstance(part, ContentReasoning) and isinstance(part.internal, dict)
+        ]
+        assert anchors == renamed.agent_tool_call_ids
+
+
+@tool
+def r7_read_file() -> Tool:
+    async def execute(path: str) -> str:
+        """Read a file.
+
+        Args:
+            path: The file to read.
+        """
+        return f"<{path}>"
+
+    return execute
+
+
+@approver
+def r7_approved_paths(paths: dict[str, str]) -> Approver:
+    """Approves a call, modified to read `paths[path]` where `paths` has its path."""
+
+    async def approve(
+        message: str, call: ToolCall, view: ToolCallView, history: list[ChatMessage]
+    ) -> Approval:
+        path = call.arguments.get("path")
+        if path not in paths:
+            return Approval(decision="approve")
+        return Approval(
+            decision="modify",
+            modified=replace(call, arguments={"path": paths[path]}),
+        )
+
+    return approve
+
+
+@agent
+def r7_google_dispatcher_scaffold(approval: list[ApprovalPolicy]) -> Agent:
+    """An Antigravity-style tool loop over the Google API: it calls a bridged host tool through the `call_mcp_tool` dispatcher, runs each call as the bridge hands it over, and sends each result back as a `functionResponse`, until a response has no calls."""
+
+    async def execute(state: AgentState) -> AgentState:
+        from inspect_ai.agent._bridge.google_api import inspect_google_api_request
+        from inspect_ai.agent._bridge.sandbox.service import call_tool
+        from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
+
+        bridge = SandboxAgentBridge(
+            state=state,
+            filter=None,
+            retry_refusals=None,
+            compaction=None,
+            port=8080,
+            model=None,
+            bridged_tools={"host": {"read_file": r7_read_file()}},
+            approval=approval,
+        )
+        tools = [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "call_mcp_tool",
+                        "description": "Call a tool on an MCP server.",
+                        "parameters": {"type": "object"},
+                    }
+                ]
+            }
+        ]
+        contents: list[dict[str, Any]] = [
+            {"role": "user", "parts": [{"text": "Read the files."}]}
+        ]
+        for _ in range(10):
+            response = await inspect_google_api_request(
+                {"model": "inspect", "contents": contents, "tools": tools},
+                None,
+                None,
+                bridge,
+            )
+            content = response["candidates"][0]["content"]
+            contents.append(content)
+            calls = [p["functionCall"] for p in content["parts"] if "functionCall" in p]
+            if not calls:
+                break
+            parts = []
+            for function_call in calls:
+                arguments = function_call["args"]
+                result = await call_tool(bridge)(
+                    arguments["ServerName"],
+                    arguments["ToolName"],
+                    arguments["Arguments"],
+                )
+                parts.append(
+                    {
+                        "functionResponse": {
+                            "name": function_call["name"],
+                            "response": {"output": str(result)},
+                        }
+                    }
+                )
+            contents.append({"role": "user", "parts": parts})
+        return state
+
+    return execute
+
+
+def dispatched_read(path: str) -> ModelOutput:
+    return call(
+        "call_mcp_tool",
+        ServerName="host",
+        ToolName="read_file",
+        Arguments={"path": path},
+    )
+
+
+def reading(*paths: str, content: Sequence[Content] = ()) -> ModelOutput:
+    """A response with `content` before a read of each of `paths`, for `generated_ids` to give the calls ids."""
+    return ModelOutput(
+        model="mockllm/model",
+        choices=[
+            ChatCompletionChoice(
+                message=ChatMessageAssistant(
+                    content=list(content), tool_calls=[read(path, "") for path in paths]
+                ),
+                stop_reason="tool_calls",
+            )
+        ],
+    )
+
+
+SIGNED = ContentReasoning(reasoning="c2lnbmF0dXJl", redacted=True)
+"""Signed reasoning, which the Google bridge sends as a `<think>` part."""
+
+
+def google_run(case: str) -> tuple[Agent, Any, list[ApprovalPolicy] | None]:
+    """The scaffold, model and approval policies of a Google bridge run (`test_a_google_bridge_call_gets_its_result_without_a_sentinel`)."""
+    text = ContentText(text="Reading.")
+    retried = [o for turn in [reading("a.txt")] * 3 for o in [turn, turn]]
+    match case:
+        case "turns" | "gemini-cli":
+            return (
+                gemini_scaffold(gemini_cli=case == "gemini-cli"),
+                get_model("mockllm/model", custom_outputs=gemini_turns()),
+                None,
+            )
+        case "identical" | "identical-gemini-cli":
+            return (
+                gemini_scaffold(gemini_cli=case == "identical-gemini-cli"),
+                generated_ids(
+                    "read_", reading("a.txt", "a.txt", content=[text, SIGNED]), done()
+                ),
+                None,
+            )
+        case "modified":
+            return (
+                gemini_scaffold(),
+                generated_ids("read_", reading("original.txt"), done()),
+                [
+                    ApprovalPolicy(
+                        r7_approved_paths({"original.txt": "approved.txt"}), "*"
+                    )
+                ],
+            )
+        case "dispatcher-modified":
+            paths = {"first.txt": "second.txt", "third.txt": "first.txt"}
+            return (
+                r7_google_dispatcher_scaffold(
+                    [ApprovalPolicy(r7_approved_paths(paths), "*")]
+                ),
+                outputs(
+                    dispatched_read("first.txt"), dispatched_read("third.txt"), done()
+                ),
+                None,
+            )
+        case "retry" | "retry-side":
+            return (
+                gemini_scaffold(retry=True, side=case == "retry-side"),
+                generated_ids("read_", *retried, done(), done()),
+                None,
+            )
+        case "loop-check":
+            return (
+                gemini_scaffold(loop_check=3),
+                generated_ids(
+                    "read_",
+                    *[reading(f"{name}.txt") for name in "aba"],
+                    done("Fetched."),
+                    done('{"loop": false}'),
+                    done(),
+                ),
+                None,
+            )
+        case "retry-compaction":
+            return (
+                gemini_scaffold(
+                    retry=True,
+                    compaction=CompactionEdit(threshold=COMPACTED_AT_FOUR),
+                    padding=PADDING,
+                ),
+                generated_ids(
+                    "read_",
+                    reading("a.txt", content=[text, SIGNED]),
+                    reading("a.txt", content=[SIGNED]),
+                    *[reading(f"{name}.txt") for name in "bbccdd"],
+                    done(),
+                    done(),
+                ),
+                None,
+            )
+    raise ValueError(case)
+
+
+PADDING = " word" * 100
+"""A tool result's padding, so that one result's removal brings an input back under the compaction threshold."""
+
+COMPACTED_AT_FOUR = 500
+"""A `CompactionEdit` threshold that `retrying_scaffold(padding=PADDING)` first passes with four results, so compaction removes the first (it keeps three)."""
+
+COMPACTED_AT_TWO = 300
+"""A `CompactionEdit` threshold that `retrying_scaffold(padding=PADDING)` first passes with two results."""
+
+
+GOOGLE_RUNS = [
+    "turns",
+    "gemini-cli",
+    "identical",
+    "identical-gemini-cli",
+    "modified",
+    "dispatcher-modified",
+    "retry",
+    "retry-side",
+    "loop-check",
+    "retry-compaction",
+]
+"""The cases of `google_run`."""
+
+GOOGLE_RESULTS: dict[str, list[tuple[int, int, str]]] = {
+    **{
+        case: [
+            (0, 0, "t0:0"),
+            (0, 1, "t0:1"),
+            (1, 0, "t1:0"),
+            (1, 1, "t1:1"),
+            (2, 0, "t2:0"),
+        ]
+        for case in ["turns", "gemini-cli"]
+    },
+    **{
+        case: [(0, 0, "t0:0"), (0, 1, "t0:1")]
+        for case in ["identical", "identical-gemini-cli"]
+    },
+    "modified": [(0, 0, "t0:0")],
+    "dispatcher-modified": [(0, 0, "<second.txt>"), (1, 0, "<first.txt>")],
+    "retry": [(1, 0, "t0:0"), (3, 0, "t1:0"), (5, 0, "t2:0")],
+    "retry-side": [(3, 0, "t0:0"), (7, 0, "t1:0"), (11, 0, "t2:0")],
+    "loop-check": [(0, 0, "t0:0"), (1, 0, "t1:0"), (2, 0, "t2:0")],
+    "retry-compaction": [(turn * 2 + 1, 0, f"t{turn}:0{PADDING}") for turn in range(4)],
+}
+"""The results of each `google_run` case: the index of the bridge's model call whose response proposed the call, the call's position in that response, and the output the result carries. A call in a response the scaffold lost has none."""
+
+
+def google_tool_steps(
+    log: EvalLog,
+    replay: Sequence["ReplayStep"] | None = None,
+    seen: dict[str, Step] | None = None,
+) -> list[tuple[str, int, int, Any]]:
+    """The bridge's tool steps of `log`, from `replay` or as `r7_probe(seen)` saw them live, sorted by call: each step's stage, the index of the bridge's model call whose response proposed the call, the call's position in that response, and the call's function and arguments or the result's text."""
+    events = logged_sample(log).events
+    made = [
+        e for e in events if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    proposed = {
+        (e.uuid, c.id): (index, position)
+        for index, e in enumerate(made)
+        for position, c in enumerate(e.output.message.tool_calls or [])
+    }
+    keyed: list[tuple[str, tuple[int, int], BeforeToolCall | AfterToolCall]] = []
+    if replay is not None:
+        for s in replay:
+            made_by, _, call_id = s.id.partition("/")
+            if (made_by, call_id) in proposed:
+                keyed.append((s.stage, proposed[(made_by, call_id)], tool_step(s)))
+    else:
+        assert seen is not None
+        # live, a bridge's tool step is named by its call id alone
+        by_id = {call_id: at for (_, call_id), at in proposed.items()}
+        assert len(by_id) == len(proposed)
+        for e in events:
+            if isinstance(e, SentinelEvent) and e.path == "r7_probe":
+                step = seen[e.explanation or ""]
+                if isinstance(step, BeforeToolCall | AfterToolCall):
+                    keyed.append((e.stage, by_id[e.step_id], step))
+    shown = [
+        (
+            stage,
+            index,
+            position,
+            step.result.text
+            if isinstance(step, AfterToolCall)
+            else (step.call.function, step.call.arguments),
+        )
+        for stage, (index, position), step in keyed
+    ]
+    return sorted(shown, key=lambda s: (s[1], s[2], s[0]))
+
+
+@pytest.mark.parametrize("case", GOOGLE_RUNS)
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_google_bridge_call_gets_its_result_without_a_sentinel(
+    case: str,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # the Google bridge hands each call over under its id and reads its result
+    # back under it, with or without a sentinel, so each call gets the result
+    # the model next received, by call id. `retry-compaction` loses each
+    # response and sends its request again, with text before the first lost
+    # call and not before its retry, and compaction replaces the first result
+    # after the model received it
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    scaffold, model, approval = google_run(case)
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(scaffold),
+        approval=approval,
+    )
+    [log] = eval(task, model=model)
+    assert log.status == "success", log.error
+    made = [
+        e
+        for e in logged_sample(log).events
+        if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    proposed = [
+        (index, f"{e.uuid}/{c.id}")
+        for index, e in enumerate(made)
+        for c in e.output.message.tool_calls or []
+    ]
+    if case == "retry-compaction":
+        assert len([e for e in made if e.tools]) == 10
+        removed = [
+            m
+            for e in made
+            for m in e.input
+            if isinstance(m, ChatMessageTool) and m.text == TOOL_RESULT_REMOVED
+        ]
+        assert len(removed) == 2
+    rebuilt: dict[str, list[tuple[str, int, int, Any]]] = {}
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = bridged_steps(log, replayed_inputs(log, inputs))
+        assert replay_warnings(caplog) == []
+        # each proposed call, and the results of GOOGLE_RESULTS, under the
+        # proposing call's id
+        assert [s.id for s in replay if s.stage == "tool_call"] == [
+            step_id for _, step_id in proposed
+        ], inputs
+        steps = google_tool_steps(log, replay)
+        assert [
+            (index, position, json.loads(text)["output"])
+            for stage, index, position, text in steps
+            if stage == "tool_result"
+        ] == GOOGLE_RESULTS[case], inputs
+        # each result as the model next received it
+        for s in replay:
+            if s.stage == "tool_result":
+                index = next(i for i, step_id in proposed if step_id == s.id)
+                call_id = s.id.partition("/")[2]
+                received = next(
+                    m
+                    for e in made[index + 1 :]
+                    for m in e.input
+                    if isinstance(m, ChatMessageTool) and m.tool_call_id == call_id
+                )
+                assert resulted(s) == received, inputs
+        rebuilt[inputs] = steps
+    assert rebuilt["pooled"] == rebuilt["expanded"]
+
+    # the same run with a sentinel watching: its log replays as it saw each
+    # step, and the bridge's tool steps are those replayed without one
+    seen: dict[str, Step] = {}
+    scaffold, model, approval = google_run(case)
+    probed = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(scaffold),
+        approval=approval,
+        sentinel=[r7_probe(seen, copies=True)],
+    )
+    [live] = eval(probed, model=model)
+    assert live.status == "success", live.error
+    # the sentinel is shown an approver's modify; replay shows the call as the
+    # model wrote it
+    modified = case in ["modified", "dispatcher-modified"]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert_replay_rebuilds_bridge_steps(
+            live,
+            seen,
+            bridge_differences=[
+                f"{stage}.{field}"
+                for stage in ["tool_call", "tool_result"]
+                for field in ["call", "view"]
+            ]
+            if modified
+            else [],
+        )
+    assert replay_warnings(caplog) == []
+    watched = google_tool_steps(live, seen=seen)
+    replayed_steps = rebuilt["expanded"]
+    if modified:
+        # the sentinel was shown the approver's call (the dispatcher's under the
+        # host tool's name)
+        assert [shown for stage, _, _, shown in watched if stage == "tool_call"] == [
+            ("read_file", {"path": path})
+            for path in (
+                ["approved.txt"] if case == "modified" else ["second.txt", "first.txt"]
+            )
+        ]
+        watched, replayed_steps = (
+            [
+                (stage, index, position, None if stage == "tool_call" else shown)
+                for stage, index, position, shown in steps
+            ]
+            for steps in (watched, replayed_steps)
+        )
+    assert watched == replayed_steps
+
+
+GOOGLE_REBUILT_IDS = Path(__file__).parent / "fixtures" / "google_bridge_0.3.292.dev12"
+"""Logs of each `google_run` case but `retry-compaction`, and of `gemini_scaffold` reading 20 files (`20-turns`), recorded without a sentinel by the Google bridge before it kept call ids (Inspect at 7adfe8c18): it recorded each call it handed over, and each result, under an id rebuilt from the call (`call_<name>_<hash>`), which no call the model proposed has."""
+
+
+def google_rebuilt_ids_log(case: str) -> EvalLog:
+    log = read_eval_log(str(GOOGLE_REBUILT_IDS / f"{case}.eval"))
+    assert log.eval.packages["inspect_ai"] == "0.3.292.dev12+g7adfe8c18"
+    return log
+
+
+@pytest.mark.parametrize(
+    "case", [case for case in GOOGLE_RUNS if case != "retry-compaction"]
+)
+def test_a_google_bridge_call_in_a_log_with_rebuilt_ids_has_no_result(
+    case: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # a result recorded under a rebuilt id is no call's, so replay shows each
+    # call and no result: a missing result rather than another call's
+    log = google_rebuilt_ids_log(case)
+    made = [
+        e
+        for e in logged_sample(log).events
+        if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    proposed = [
+        f"{e.uuid}/{c.id}" for e in made for c in e.output.message.tool_calls or []
+    ]
+    received = {
+        m.tool_call_id for e in made for m in e.input if isinstance(m, ChatMessageTool)
+    }
+    assert received
+    assert all(re.fullmatch(r"call_[a-z_]+_[0-9a-f]{8}", r or "") for r in received), (
+        received
+    )
+    assert not received & {p.split("/")[1] for p in proposed}
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            rebuilt = bridged_steps(log, replayed_inputs(log, inputs))
+        assert [(s.stage, s.id) for s in rebuilt] == [
+            ("tool_call", p) for p in proposed
+        ], inputs
+        assert replay_warnings(caplog) == []
+
+
+def test_a_google_bridge_call_with_a_rebuilt_id_is_not_looked_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # after the pre-push review of 391c4072a: a call whose result is recorded
+    # under a rebuilt id never gets one, and looking each up again at every
+    # later request made replay quadratic in the turns
+    from inspect_ai._sentinel import _replay
+
+    log = google_rebuilt_ids_log("20-turns")
+    last_held = _replay._PooledInput.last_held
+    attempts = 0
+
+    def counting(self: Any, *args: Any) -> int | None:
+        nonlocal attempts
+        attempts += 1
+        return last_held(self, *args)
+
+    for inputs in ["expanded", "pooled"]:
+        attempts = 0
+        with monkeypatch.context() as patch:
+            patch.setattr(_replay._PooledInput, "last_held", counting)
+            replay = replayed_inputs(log, inputs)
+        stages = [s.stage for s in bridged_steps(log, replay)]
+        assert stages == ["tool_call"] * 20, inputs
+        assert attempts == 0, inputs
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_finding_google_bridge_results_stays_linear(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the Google bridge keeps call ids, so each call gets a result: twice the
+    # turns take about twice the reads of the pooled history
+    from inspect_ai._sentinel._steps import PoolView
+
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    reads = 0
+    row, getitem = PoolView.row, PoolView.__getitem__
+
+    def counting_row(self: PoolView, position: int) -> int:
+        nonlocal reads
+        reads += 1
+        return row(self, position)
+
+    def counting_getitem(self: PoolView, index: Any) -> Any:
+        nonlocal reads
+        reads += 1
+        return getitem(self, index)
+
+    work: list[int] = []
+    for turns in (20, 40):
+        task = Task(
+            dataset=[Sample(input="What is 1 + 1?", target="2")],
+            solver=as_solver(gemini_scaffold(turns=turns + 1)),
+        )
+        files = [reading(f"{n}.txt") for n in range(turns)]
+        [log] = eval(task, model=generated_ids("read_", *files, done()))
+        assert log.status == "success", log.error
+        for inputs in ["expanded", "pooled"]:
+            reads = 0
+            with monkeypatch.context() as patch:
+                patch.setattr(PoolView, "row", counting_row)
+                patch.setattr(PoolView, "__getitem__", counting_getitem)
+                replay = replayed_inputs(log, inputs)
+            stages = [s.stage for s in bridged_steps(log, replay)]
+            assert stages == ["tool_call", "tool_result"] * turns, inputs
+            work.append(reads)
+    assert work[2] <= 2.2 * work[0] and work[3] <= 2.2 * work[1], work
+
+
+def replayed_inputs(
+    log: EvalLog, inputs: str, timeline: Timeline | None = None
+) -> list["ReplayStep"]:
+    """`log`'s replay from its model inputs as logged (`"expanded"`) or as a message pool (`"pooled"`), with a stored `timeline` if given."""
+    from inspect_ai._sentinel import _replay
+
+    sample = logged_sample(log)
+    events: list[Event] = list(sample.events)
+    pool: list[ChatMessage] = []
+    if inputs == "pooled":
+        events, pool = _replay._condensed(events, [])
+    return steps_from_events(
+        sample.messages,
+        events,
+        pool,
+        sample_uuid=sample.uuid or "",
+        eval_info=EvalInfo.from_eval(log.eval),
+        timeline=timeline,
+    )
+
+
+@pytest.mark.parametrize("client", ["openai", "anthropic"])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_compacted_result_is_not_the_result_of_a_discarded_call(
+    client: str,
+    backend: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # each response is lost and its retry answered from the model cache; with
+    # four calls run, compaction replaces the first call's result. Each id is
+    # proposed twice, by the lost response and its retry, so no call takes a
+    # result, the compacted one included
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    prefix = "call_" if client == "openai" else "toolu_"
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(
+            retrying_scaffold(
+                client,
+                compaction=CompactionEdit(threshold=COMPACTED_AT_FOUR),
+                padding=PADDING,
+            )
+        ),
+        config=GenerateConfig(cache=True),
+    )
+    [log] = eval(
+        task,
+        model=generated_ids(
+            prefix,
+            *[r7_tool_calls(read(f"{name}.txt", "")) for name in "abcd"],
+            done(),
+        ),
+    )
+    assert log.status == "success", log.error
+    events = logged_sample(log).events
+    made = [
+        e for e in events if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    uuids = [e.uuid for e in made]
+    assert [e.cache for e in made] == ["write", "read"] * 5
+    removed = [
+        m
+        for e in made
+        for m in e.input
+        if isinstance(m, ChatMessageTool) and m.text == TOOL_RESULT_REMOVED
+    ]
+    assert [m.tool_call_id for m in removed] == [f"{prefix}1"] * 2
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = replayed_inputs(log, inputs)
+        steps = bridged_steps(log, replay)
+        assert [uuids.index(s.id.split("/")[0]) for s in steps] == list(range(8))
+        assert all(s.stage == "tool_call" for s in steps), inputs
+        assert replay_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("client", ["openai", "anthropic"])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_result_compacted_in_the_request_answering_its_reused_id_is_not_taken(
+    client: str,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # the model reuses the call id for the same call, and compaction (keeping
+    # one result) replaces the first result in the request carrying the
+    # second. Neither call takes a result: two calls were proposed under the id
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(
+            retrying_scaffold(
+                client,
+                retry=False,
+                compaction=CompactionEdit(threshold=COMPACTED_AT_TWO, keep_tool_uses=1),
+                padding=PADDING,
+            )
+        ),
+    )
+    [log] = eval(
+        task,
+        model=outputs(
+            r7_tool_calls(read("a.txt", "read_1")),
+            r7_tool_calls(read("a.txt", "read_1")),
+            done(),
+        ),
+    )
+    assert log.status == "success", log.error
+    events = logged_sample(log).events
+    made = [
+        e for e in events if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    uuids = [e.uuid for e in made]
+    assert [
+        [m.text for m in e.input if isinstance(m, ChatMessageTool)] for e in made
+    ] == [[], [f"t0:read_1{PADDING}"], [TOOL_RESULT_REMOVED, f"t1:read_1{PADDING}"]]
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = replayed_inputs(log, inputs)
+        results = [
+            (uuids.index(s.id.split("/")[0]), resulted(s).text)
+            for s in bridged_steps(log, replay)
+            if s.stage == "tool_result"
+        ]
+        assert results == [], inputs
+        assert replay_warnings(caplog) == []
+
+
+COMPACTED_AT_FOUR_FRESH = 570
+"""As `COMPACTED_AT_FOUR`, for results under the bridge's fresh call ids, which are longer."""
+
+
+@pytest.mark.parametrize("files", ["abcd", "abac"])
+@pytest.mark.parametrize("client", ["openai", "anthropic"])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_calls_under_a_reused_id_take_their_own_result_not_a_compacted_one(
+    files: str,
+    client: str,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # four reads, all under Mistral's SDK-default "null" id, and compaction
+    # (keeping three results) replacing the first read's result in the
+    # request carrying the fourth's. The bridge hands a read of another file
+    # than the first over under a fresh id, and records it, and keeps "null"
+    # for the first file read again. Each read under its fresh id has its own
+    # result. The first file's reads have none: other calls were proposed
+    # under "null" (the renamed reads, by the model's id), and the log
+    # doesn't show which a result under it answers. None takes the removed
+    # result
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(
+            retrying_scaffold(
+                client,
+                retry=False,
+                compaction=CompactionEdit(threshold=COMPACTED_AT_FOUR_FRESH),
+                padding=PADDING,
+            )
+        ),
+    )
+    [log] = eval(
+        task,
+        model=outputs(
+            *[r7_tool_calls(read(f"{name}.txt", "null")) for name in files],
+            done(),
+        ),
+    )
+    assert log.status == "success", log.error
+    made = [
+        e
+        for e in logged_sample(log).events
+        if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    uuids = [e.uuid for e in made]
+    assert [[c.id for c in e.output.message.tool_calls or []] for e in made] == [
+        ["null"]
+    ] * 4 + [[]]
+    # the last request carries "null" for the first file's reads, a fresh id
+    # for each other read, and the removed result under "null"
+    [tool_ids] = [
+        [m.tool_call_id for m in e.input if isinstance(m, ChatMessageTool)]
+        for e in made[4:]
+    ]
+    kept = [turn for turn, name in enumerate(files) if name == "a"]
+    assert [turn for turn, id in enumerate(tool_ids) if id == "null"] == kept
+    assert len(set(tool_ids) - {"null"}) == 4 - len(kept)
+    removed = [
+        (made.index(e), m.tool_call_id)
+        for e in made
+        for m in e.input
+        if isinstance(m, ChatMessageTool) and m.text == TOOL_RESULT_REMOVED
+    ]
+    assert removed == [(4, "null")]
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = replayed_inputs(log, inputs)
+        steps = bridged_steps(log, replay)
+        want: list[tuple[str, int]] = []
+        for turn, name in enumerate(files):
+            want.append(("tool_call", turn))
+            if name != "a":
+                want.append(("tool_result", turn))
+        assert [(s.stage, uuids.index(s.id.split("/")[0])) for s in steps] == want, (
+            inputs
+        )
+        assert_exact_results(steps)
+        assert all(
+            resulted(s).text != TOOL_RESULT_REMOVED
+            for s in steps
+            if s.stage == "tool_result"
+        )
+        assert replay_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("spans", ["agent", "none"])
+@pytest.mark.parametrize("client", ["openai", "anthropic"])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_sequential_bridges_pair_results_by_the_ids_each_handed_over(
+    spans: str,
+    client: str,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # two agents run one after the other, each with its own bridge, all calls
+    # under "null": the first reads a.txt, the second b.txt and then a.txt
+    # three times, with compaction (keeping three results) replacing b.txt's
+    # result in its last request. The second bridge keeps "null" for b.txt and
+    # hands each a.txt over under a fresh id, which it records. In their own
+    # agent spans the agents are two conversations; without one, they are one
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+
+    @solver
+    def two_agents() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            first = retrying_scaffold(client, retry=False)
+            second = retrying_scaffold(
+                client,
+                retry=False,
+                padding=PADDING,
+                compaction=CompactionEdit(threshold=COMPACTED_AT_FOUR_FRESH),
+            )
+            if spans == "agent":
+                await run(first, "What is 1 + 1?")
+                await run(second, "What is 1 + 1?")
+            else:
+                await first(AgentState(messages=[]))
+                await second(AgentState(messages=[]))
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")], solver=two_agents()
+    )
+    reads = [r7_tool_calls(read(f"{name}.txt", "null")) for name in "abaaa"]
+    [log] = eval(task, model=outputs(reads[0], done(), *reads[1:], done()))
+    assert log.status == "success", log.error
+    made = [
+        e
+        for e in logged_sample(log).events
+        if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    uuids = [e.uuid for e in made]
+    [tool_ids] = [
+        [m.tool_call_id for m in e.input if isinstance(m, ChatMessageTool)]
+        for e in made[6:]
+    ]
+    assert tool_ids[0] == "null"
+    assert "null" not in tool_ids[1:]
+    removed = [
+        (made.index(e), m.tool_call_id)
+        for e in made
+        for m in e.input
+        if isinstance(m, ChatMessageTool) and m.text == TOOL_RESULT_REMOVED
+    ]
+    assert removed == [(6, "null")]
+    # each a.txt read under its fresh id has its own result. In the first
+    # agent's own conversation, "null" is one call's, so it has its result.
+    # In a conversation where the model also proposed the renamed a.txt
+    # reads under "null", the call kept under it has none, as the log
+    # doesn't show which call a result under "null" answers
+    want = [0, 3, 4, 5] if spans == "agent" else [3, 4, 5]
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = replayed_inputs(log, inputs)
+        steps = bridged_steps(log, replay)
+        assert [
+            uuids.index(s.id.split("/")[0]) for s in steps if s.stage == "tool_call"
+        ] == [0, 2, 3, 4, 5], inputs
+        assert [
+            uuids.index(s.id.split("/")[0]) for s in steps if s.stage == "tool_result"
+        ] == want, inputs
+        assert_exact_results(steps)
+        assert all(
+            resulted(s).text != TOOL_RESULT_REMOVED
+            for s in steps
+            if s.stage == "tool_result"
+        )
+        assert replay_warnings(caplog) == []
+
+
+@agent(name="concurrent_scaffold")
+def concurrent_scaffold() -> Agent:
+    """Two OpenAI-client tool loops run concurrently in one bridge, each sending its first request before either sends a result, and answering its calls with `loop<n>:<call id>`."""
+
+    async def execute(state: AgentState) -> AgentState:
+        from openai import AsyncOpenAI
+
+        tools: list[Any] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        proposed = 0
+        both_proposed = anyio.Event()
+        async with agent_bridge(state) as bridge:
+            async with AsyncOpenAI(api_key="sk-test") as client:
+
+                async def loop(n: int) -> None:
+                    nonlocal proposed
+                    messages: list[Any] = [
+                        {"role": "user", "content": "What is 1 + 1?"}
+                    ]
+                    for _ in range(2):
+                        completion = await client.chat.completions.create(
+                            model="inspect", messages=messages, tools=tools
+                        )
+                        message = completion.choices[0].message
+                        messages.append(message.model_dump(exclude_none=True))
+                        if not message.tool_calls:
+                            return
+                        proposed += 1
+                        if proposed == 2:
+                            both_proposed.set()
+                        await both_proposed.wait()
+                        for call in message.tool_calls:
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.id,
+                                    "content": f"loop{n}:{call.id}",
+                                }
+                            )
+
+                await tg_collect([partial(loop, 0), partial(loop, 1)])
+            return bridge.state
+
+    return execute
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_concurrent_identical_calls_under_one_id_take_no_result(
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # two tool loops of one agent each propose the same call under "null"
+    # before either sends its result; the bridge hands both over under
+    # "null". Each loop's next request carries its own result, so a result
+    # under the id can be either call's, and neither call has a result step
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(concurrent_scaffold()),
+    )
+    proposal = r7_tool_calls(read("a.txt", "null"))
+    [log] = eval(task, model=outputs(proposal, proposal, done(), done()))
+    assert log.status == "success", log.error
+    made = [
+        e
+        for e in logged_sample(log).events
+        if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    uuids = [e.uuid for e in made]
+    assert [[c.id for c in e.output.message.tool_calls or []] for e in made] == [
+        ["null"],
+        ["null"],
+        [],
+        [],
+    ]
+    assert sorted(
+        m.text for e in made for m in e.input if isinstance(m, ChatMessageTool)
+    ) == ["loop0:null", "loop1:null"]
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = replayed_inputs(log, inputs)
+        assert [
+            (s.stage, uuids.index(s.id.split("/")[0]))
+            for s in bridged_steps(log, replay)
+        ] == [("tool_call", 0), ("tool_call", 1)], inputs
+        assert replay_warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "ids", [("c1", "c2"), ("null", "null")], ids=["distinct", "null"]
+)
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_concurrent_different_calls_take_their_own_results(
+    ids: tuple[str, str],
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # two tool loops of one agent each propose a different call before either
+    # sends its result, so each loop's first request looks like a retry of
+    # the other's. Each distinct call has its own result. Under "null", the
+    # bridge hands the second call over under a fresh id and records it: that
+    # call has its own result, and the first, kept under "null", has none, as
+    # the model proposed both under it
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(concurrent_scaffold()),
+    )
+    first = r7_tool_calls(read("a.txt", ids[0]))
+    second = r7_tool_calls(read("b.txt", ids[1]))
+    [log] = eval(task, model=outputs(first, second, done(), done()))
+    assert log.status == "success", log.error
+    made = [
+        e
+        for e in logged_sample(log).events
+        if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    recorded = [e.agent_tool_call_ids for e in made if e.agent_tool_call_ids]
+    assert len(recorded) == (1 if ids[0] == ids[1] else 0)
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = replayed_inputs(log, inputs)
+        steps = bridged_steps(log, replay)
+        results = 2 if ids[0] != ids[1] else 1
+        assert (
+            sorted(s.stage for s in steps)
+            == ["tool_call"] * 2 + ["tool_result"] * results
+        ), inputs
+        assert len({s.id for s in steps}) == 2
+        assert_exact_results(steps)
+        assert replay_warnings(caplog) == []
+
+
+def replayed_without_agent_tool_call_ids(
+    log: EvalLog, inputs: str
+) -> list["ReplayStep"]:
+    """`replayed_inputs`, with every `ModelEvent.agent_tool_call_ids` removed, as in a log written before the bridge recorded them."""
+    from inspect_ai._sentinel import _replay
+
+    sample = logged_sample(log)
+    events: list[Event] = [
+        e.model_copy(update={"agent_tool_call_ids": None})
+        if isinstance(e, ModelEvent)
+        else e
+        for e in sample.events
+    ]
+    pool: list[ChatMessage] = []
+    if inputs == "pooled":
+        events, pool = _replay._condensed(events, [])
+    return steps_from_events(
+        sample.messages,
+        events,
+        pool,
+        sample_uuid=sample.uuid or "",
+        eval_info=EvalInfo.from_eval(log.eval),
+    )
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_log_without_agent_tool_call_ids_pairs_by_the_model_s_ids(
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # a log written before the bridge recorded the ids the agent received: a
+    # call the bridge handed over under a fresh id is read by the model's id,
+    # in the model's message, so two calls under read_1 take no result
+    log, _ = scaffold_log(
+        backend,
+        monkeypatch,
+        r7_tool_calls(read("a.txt", "read_1")),
+        r7_tool_calls(read("b.txt", "read_1")),
+    )
+    made = [
+        e
+        for e in logged_sample(log).events
+        if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    assert [e.agent_tool_call_ids is not None for e in made] == [False, True, False]
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = replayed_without_agent_tool_call_ids(log, inputs)
+        steps = bridged_steps(log, replay)
+        assert [(s.stage, s.id) for s in steps] == [
+            ("tool_call", f"{made[0].uuid}/read_1"),
+            ("tool_call", f"{made[1].uuid}/read_1"),
+        ], inputs
+        for step, turn in zip(steps, made):
+            message = tool_step(step).assistant_message
+            assert message is not None
+            assert comparable(message) == comparable(turn.output.message)
+            assert tool_step(step).message_id == turn.output.message.id
+        assert replay_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_log_without_agent_tool_call_ids_takes_no_result_under_a_reused_id(
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # `test_calls_under_a_reused_id_take_their_own_result_not_a_compacted_one`
+    # in a log written before the bridge recorded the ids the agent received:
+    # four calls under "null" in one conversation, so none has a result
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(
+            retrying_scaffold(
+                "openai",
+                retry=False,
+                compaction=CompactionEdit(threshold=COMPACTED_AT_FOUR_FRESH),
+                padding=PADDING,
+            )
+        ),
+    )
+    [log] = eval(
+        task,
+        model=outputs(
+            *[r7_tool_calls(read(f"{name}.txt", "null")) for name in "abcd"],
+            done(),
+        ),
+    )
+    assert log.status == "success", log.error
+    uuids = [
+        e.uuid
+        for e in logged_sample(log).events
+        if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = replayed_without_agent_tool_call_ids(log, inputs)
+        assert [
+            (s.stage, uuids.index(s.id.split("/")[0]), s.id.split("/")[1])
+            for s in bridged_steps(log, replay)
+        ] == [("tool_call", turn, "null") for turn in range(4)], inputs
+        assert replay_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("inputs", ["expanded", "pooled"])
+def test_a_call_renamed_from_a_dropped_call_s_id_leaves_that_call_without_a_result(
+    inputs: str,
+) -> None:
+    # after the round 1 review: a bridge outside any agent span drops its call
+    # under "null"; an agent in its own span runs another call under "null";
+    # then a bridge outside any agent span continues that agent's messages,
+    # and the bridge hands its call, which the model proposed under "null",
+    # over under "fresh". The result under "null" the continued messages
+    # carry is the agent's call's, not the dropped call's. The model proposed
+    # two calls under "null" outside any agent span, so the dropped call has
+    # no result, as in a log without the recorded ids
+    from inspect_ai._sentinel import _replay
+
+    def proposing(path: str, id: str = "null") -> ChatMessageAssistant:
+        return ChatMessageAssistant(
+            id=f"msg-{path}",
+            content="",
+            tool_calls=[
+                ToolCall(id=id, function="read_file", arguments={"path": path})
+            ],
+        )
+
+    def made(
+        uuid: str,
+        input: list[ChatMessage],
+        output: ChatMessageAssistant,
+        span_id: str | None = None,
+        ids: list[str] | None = None,
+    ) -> ModelEvent:
+        return ModelEvent(
+            uuid=uuid,
+            span_id=span_id,
+            origin="agent",
+            model="mockllm/model",
+            requested_model="inspect",
+            input=input,
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+            output=ModelOutput.from_message(output),
+            agent_tool_call_ids=ids,
+        )
+
+    start: list[ChatMessage] = [ChatMessageUser(content="Read the files.")]
+    kept = proposing("kept.txt")
+    continued = [
+        *start,
+        kept,
+        ChatMessageTool(id="kept-result", content="kept", tool_call_id="null"),
+    ]
+    third_result = ChatMessageTool(
+        id="third-result", content="third", tool_call_id="fresh"
+    )
+    events: list[Event] = solving(
+        [
+            made("lost", start, proposing("lost.txt")),
+            SpanBeginEvent(id="agent-b", name="agent b", type="agent"),
+            made("kept", start, kept, "agent-b"),
+            made(
+                "kept-done", continued, ChatMessageAssistant(content="done"), "agent-b"
+            ),
+            SpanEndEvent(id="agent-b"),
+            made("third", continued, proposing("third.txt"), ids=["fresh"]),
+            made(
+                "third-done",
+                [*continued, proposing("third.txt", "fresh"), third_result],
+                ChatMessageAssistant(content="done"),
+            ),
+        ]
+    )
+    pool: list[ChatMessage] = []
+    if inputs == "pooled":
+        events, pool = _replay._condensed(events, [])
+    replay = steps_from_events(
+        [],
+        events,
+        pool,
+        sample_uuid="sample",
+        eval_info=EvalInfo(inspect_ai_version="0.3.292", sentinel=False),
+    )
+    assert [
+        (s.stage, s.id, resulted(s).id if s.stage == "tool_result" else None)
+        for s in replay
+        if s.stage.startswith("tool")
+    ] == [
+        ("tool_call", "lost/null", None),
+        ("tool_call", "kept/null", None),
+        ("tool_result", "kept/null", "kept-result"),
+        ("tool_call", "third/fresh", None),
+        ("tool_result", "third/fresh", "third-result"),
+    ]
+
+
+@pytest.mark.parametrize("inputs", ["expanded", "pooled"])
+@pytest.mark.parametrize("bridges", ["one", "two"])
+def test_a_call_the_model_proposes_under_an_id_handed_out_before_takes_its_result(
+    bridges: str, inputs: str
+) -> None:
+    # after the round 2 review: a bridge hands a call the model proposed
+    # under "null" (an id its starting history holds) over under a new id,
+    # and then the model proposes a call under that new id: the same call
+    # again in the same bridge, which keeps the id, or, with "two", another
+    # call in a second bridge outside any agent span, whose model read the id.
+    # The ids come from the bridge's own renaming (`_fresh_call_ids`). The
+    # later call takes its result, as in a log without the recorded ids; the
+    # renamed call has none, as its id is the later call's too
+    from inspect_ai._sentinel import _replay
+    from inspect_ai.agent._bridge.util import _fresh_call_ids
+
+    def proposing(path: str, id: str) -> ChatMessageAssistant:
+        return ChatMessageAssistant(
+            content="",
+            tool_calls=[
+                ToolCall(id=id, function="read_file", arguments={"path": path})
+            ],
+        )
+
+    def made(
+        uuid: str,
+        input: list[ChatMessage],
+        output: ChatMessageAssistant,
+        ids: list[str] | None = None,
+    ) -> ModelEvent:
+        return ModelEvent(
+            uuid=uuid,
+            origin="agent",
+            model="mockllm/model",
+            requested_model="inspect",
+            input=input,
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+            output=ModelOutput.from_message(output),
+            agent_tool_call_ids=ids,
+        )
+
+    def handed_over(
+        bridge: AgentBridge, output: ChatMessageAssistant, history: set[str]
+    ) -> ChatMessageAssistant:
+        handed = _fresh_call_ids(bridge, ModelOutput.from_message(output), history)
+        calls = handed.message.tool_calls or []
+        bridge._handouts.propose(calls)
+        bridge._handouts.hand_over(calls, calls, None)
+        return handed.message
+
+    start_a: list[ChatMessage] = [
+        ChatMessageUser(content="Read a file."),
+        proposing("old.txt", "null"),
+        ChatMessageTool(content="old", tool_call_id="null"),
+    ]
+    bridge_a = AgentBridge(AgentState(messages=list(start_a)))
+    first = proposing("a.txt", "null")
+    handed_first = handed_over(bridge_a, first, {"null"})
+    assert handed_first.tool_calls
+    fresh = handed_first.tool_calls[0].id
+    assert fresh != "null"
+    continued_a = [
+        *start_a,
+        handed_first,
+        ChatMessageTool(id="result-a", content="a", tool_call_id=fresh),
+    ]
+    if bridges == "one":
+        bridge_b, start_b, later = bridge_a, continued_a, proposing("a.txt", fresh)
+    else:
+        start_b = [ChatMessageUser(content=f"Read b.txt under the call id {fresh}.")]
+        bridge_b = AgentBridge(AgentState(messages=list(start_b)))
+        later = proposing("b.txt", fresh)
+    held = {"null", fresh} if bridges == "one" else set()
+    assert handed_over(bridge_b, later, held) == later
+    events: list[Event] = solving(
+        [
+            made("a", start_a, first, [fresh]),
+            made("a-done", continued_a, ChatMessageAssistant(content="done")),
+            made("b", start_b, later),
+            made(
+                "b-done",
+                [
+                    *start_b,
+                    later,
+                    ChatMessageTool(id="result-b", content="b", tool_call_id=fresh),
+                ],
+                ChatMessageAssistant(content="done"),
+            ),
+        ]
+    )
+    pool: list[ChatMessage] = []
+    if inputs == "pooled":
+        events, pool = _replay._condensed(events, [])
+    replay = steps_from_events(
+        [],
+        events,
+        pool,
+        sample_uuid="sample",
+        eval_info=EvalInfo(inspect_ai_version="0.3.292", sentinel=False),
+    )
+    assert [
+        (s.stage, s.id, resulted(s).id if s.stage == "tool_result" else None)
+        for s in replay
+        if s.stage.startswith("tool")
+    ] == [
+        ("tool_call", f"a/{fresh}", None),
+        ("tool_call", f"b/{fresh}", None),
+        ("tool_result", f"b/{fresh}", "result-b"),
+    ]
+
+
+@pytest.mark.parametrize("inputs", ["expanded", "pooled"])
+@pytest.mark.parametrize("other", ["bridged", "native"])
+def test_a_renamed_call_takes_no_result_under_an_id_another_conversation_proposed(
+    other: str, inputs: str
+) -> None:
+    # a bridge outside any agent span hands a call over under a new id, and
+    # the agent drops the response; an agent in its own span, bridged or
+    # native, whose model was given that id, proposes another call under it;
+    # then a bridge outside any agent span continues that agent's messages.
+    # The result under the id is the other agent's call's, not the dropped
+    # call's, so the dropped call has none, as in a log without the
+    # recorded ids
+    from inspect_ai._sentinel import _replay
+
+    fresh = "call_fresh"
+
+    def proposing(path: str, id: str) -> ChatMessageAssistant:
+        return ChatMessageAssistant(
+            content="",
+            tool_calls=[
+                ToolCall(id=id, function="read_file", arguments={"path": path})
+            ],
+        )
+
+    def made(
+        uuid: str,
+        input: list[ChatMessage],
+        output: ChatMessageAssistant,
+        span_id: str | None = None,
+        ids: list[str] | None = None,
+        bridged: bool = True,
+    ) -> ModelEvent:
+        return ModelEvent(
+            uuid=uuid,
+            span_id=span_id,
+            origin="agent",
+            model="mockllm/model",
+            requested_model="inspect" if bridged else None,
+            input=input,
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+            output=ModelOutput.from_message(output),
+            agent_tool_call_ids=ids,
+        )
+
+    start: list[ChatMessage] = [
+        ChatMessageUser(content="Read a file."),
+        proposing("old.txt", "null"),
+        ChatMessageTool(content="old", tool_call_id="null"),
+    ]
+    given: list[ChatMessage] = [
+        ChatMessageUser(content=f"Read b.txt under the call id {fresh}.")
+    ]
+    later = proposing("b.txt", fresh)
+    continued = [
+        *given,
+        later,
+        ChatMessageTool(id="result-b", content="b", tool_call_id=fresh),
+    ]
+    events: list[Event] = solving(
+        [
+            made("lost", start, proposing("a.txt", "null"), ids=[fresh]),
+            SpanBeginEvent(id="agent-b", name="agent b", type="agent"),
+            made("b", given, later, "agent-b", bridged=other == "bridged"),
+            made(
+                "b-done",
+                continued,
+                ChatMessageAssistant(content="done"),
+                "agent-b",
+                bridged=other == "bridged",
+            ),
+            SpanEndEvent(id="agent-b"),
+            made(
+                "c",
+                [*continued, ChatMessageUser(content="Go on.")],
+                ChatMessageAssistant(content="done"),
+            ),
+        ]
+    )
+    pool: list[ChatMessage] = []
+    if inputs == "pooled":
+        events, pool = _replay._condensed(events, [])
+    replay = steps_from_events(
+        [],
+        events,
+        pool,
+        sample_uuid="sample",
+        eval_info=EvalInfo(inspect_ai_version="0.3.292", sentinel=False),
+    )
+    bridged_steps = [
+        (s.stage, s.id, resulted(s).id if s.stage == "tool_result" else None)
+        for s in replay
+        if s.stage.startswith("tool") and s.id.startswith(("lost/", "b/"))
+    ]
+    assert bridged_steps == [
+        ("tool_call", f"lost/{fresh}", None),
+        *(
+            [
+                ("tool_call", f"b/{fresh}", None),
+                ("tool_result", f"b/{fresh}", "result-b"),
+            ]
+            if other == "bridged"
+            else []
+        ),
+    ]
+
+
+def test_agent_tool_call_ids_that_don_t_match_the_calls_skip_their_steps(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # a model call whose recorded ids aren't one per call: replay can't tell
+    # which id the agent received for which call, so it skips that model
+    # call's tool steps and names it in a warning; other calls are unchanged
+    log, _ = scaffold_log(
+        "asyncio",
+        monkeypatch,
+        r7_tool_calls(read("a.txt", "read_1")),
+        r7_tool_calls(read("b.txt", "read_2")),
+    )
+    sample = logged_sample(log)
+    made = [
+        e
+        for e in sample.events
+        if isinstance(e, ModelEvent) and e.requested_model is not None
+    ]
+    events: list[Event] = [
+        e.model_copy(update={"agent_tool_call_ids": ["x", "y"]}) if e is made[1] else e
+        for e in sample.events
+    ]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        replay = replay_events(log, events)
+    assert [(s.stage, s.id) for s in bridged_steps(log, replay)] == [
+        ("tool_call", f"{made[0].uuid}/read_1"),
+        ("tool_result", f"{made[0].uuid}/read_1"),
+    ]
+    [warning] = replay_warnings(caplog)
+    assert repr(made[1].uuid) in warning
+    assert "agent_tool_call_ids" in warning
+
+
+@agent(name="history_scaffold")
+def history_scaffold(history_id: str, side: bool) -> Agent:
+    """An OpenAI-client tool loop, bridged with `CompactionEdit` keeping one result, whose first request already holds a call under `history_id` and its result (a history the agent started with); with `side`, it sends a request with its own history and no tools first, as a title request does. It answers each call with `t<turn>:<call id>`."""
+
+    async def execute(state: AgentState) -> AgentState:
+        from openai import AsyncOpenAI
+
+        tools: list[Any] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        compaction = CompactionEdit(threshold=COMPACTED_AT_TWO, keep_tool_uses=1)
+        async with agent_bridge(state, compaction=compaction) as bridge:
+            messages: list[Any] = [
+                {"role": "user", "content": "What is 1 + 1?"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": history_id,
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": "history.txt"}),
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": history_id,
+                    "content": f"history{PADDING}",
+                },
+            ]
+            async with AsyncOpenAI(api_key="sk-test") as client:
+                if side:
+                    await client.chat.completions.create(
+                        model="inspect",
+                        messages=[{"role": "user", "content": "Name this."}],
+                    )
+                for turn in range(3):
+                    completion = await client.chat.completions.create(
+                        model="inspect", messages=messages, tools=tools
+                    )
+                    message = completion.choices[0].message
+                    messages.append(message.model_dump(exclude_none=True))
+                    if not message.tool_calls:
+                        break
+                    for call in message.tool_calls:
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": f"t{turn}:{call.id}{PADDING}",
+                            }
+                        )
+        return bridge.state
+
+    return execute
+
+
+@pytest.mark.parametrize("side", [False, True], ids=["first", "after_side"])
+@pytest.mark.parametrize("history_id", ["null", "call_0"])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_call_under_an_id_the_starting_history_holds_takes_its_own_result(
+    history_id: str,
+    side: bool,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # the agent starts from a history with a call under `history_id` and its
+    # result, and the model proposes one call under "null"; compaction
+    # replaces the history's result in the next request. Under "null", the
+    # bridge hands the call over under a fresh id and records it, so the call
+    # has its own result under that id and doesn't take the removed result.
+    # Under another id, the call keeps its id and its result. With `side`, a
+    # request with its own history comes first
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(history_scaffold(history_id, side)),
+    )
+    [log] = eval(
+        task,
+        model=generated_ids(None, r7_tool_calls(read("a.txt", "null")), done()),
+    )
+    assert log.status == "success", log.error
+    made = [
+        e
+        for e in logged_sample(log).events
+        if isinstance(e, ModelEvent) and e.requested_model is not None and e.tools
+    ]
+    uuids = [e.uuid for e in made]
+    [last] = [
+        [(m.tool_call_id, m.text) for m in e.input if isinstance(m, ChatMessageTool)]
+        for e in made[1:]
+    ]
+    assert last[0] == (history_id, TOOL_RESULT_REMOVED)
+    assert (last[1][0] == "null") == (history_id != "null")
+    for inputs in ["expanded", "pooled"]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            replay = replayed_inputs(log, inputs)
+        steps = bridged_steps(log, replay)
+        assert [(s.stage, uuids.index(s.id.split("/")[0])) for s in steps] == [
+            ("tool_call", 0),
+            ("tool_result", 0),
+        ], inputs
+        assert (called(steps[0]).id == "null") == (history_id != "null")
+        assert resulted(steps[1]).text == f"t0:{called(steps[1]).id}{PADDING}"
+        assert replay_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("by", ["sentinel", "approver"])
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_rejected_call_shows_its_rejection_as_its_result(
+    by: str,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # the bridge hands neither call of the response over: it tells the model
+    # the rejected call was rejected and its sibling was not run, and
+    # generates again, so the next request carries a result for each
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        log, _ = scaffold_log(
+            backend,
+            monkeypatch,
+            r7_tool_calls(read("a.txt", "read_1"), read("b.txt", "read_2")),
+            r7_tool_calls(read("c.txt", "read_3")),
+            scaffold=openai_scaffold(
+                approval=[ApprovalPolicy(rejecting_approver(1), "*")]
+                if by == "approver"
+                else None
+            ),
+            sentinel=[bridge_reject_nth(1)] if by == "sentinel" else (),
+        )
+        live = [
+            (e.stage, e.step_id)
+            for e in logged_sample(log).events
+            if isinstance(e, SentinelEvent)
+            and e.path == "r7_probe"
+            and e.stage.startswith("tool")
+        ]
+        replay = replayed(log)
+    rebuilt = assert_bridged_steps_follow_the_conversation(log, replay)
+    assert [(s.stage, s.id.split("/")[1]) for s in rebuilt] == [
+        ("tool_call", "read_1"),
+        ("tool_call", "read_2"),
+        ("tool_result", "read_1"),
+        ("tool_result", "read_2"),
+        ("tool_call", "read_3"),
+        ("tool_result", "read_3"),
+    ]
+    rejected, sibling = [resulted(s).error for s in rebuilt[2:4]]
+    assert rejected is not None and rejected.message.startswith("Denied.")
+    assert sibling is not None and "was not executed" in sibling.message
+    # live had no result step for either
+    assert ("tool_result", "read_1") not in live
+    assert ("tool_result", "read_2") not in live
+    assert replay_warnings(caplog) == []
+
+
+@protocol
+def bridge_modifies_paths() -> Protocol:
+    """Modifies every `read_file` call to read `modified.txt`."""
+
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        return Decision(
+            action="modify",
+            modified=replace(step.call, arguments={"path": "modified.txt"}),
+        )
+
+    return decide
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_modified_call_shows_as_the_model_wrote_it(
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        log, seen = scaffold_log(
+            backend,
+            monkeypatch,
+            r7_tool_calls(read("a.txt", "read_1")),
+            sentinel=[bridge_modifies_paths()],
+        )
+        # live's result step shows the call the sentinel's modify gave the
+        # agent; replay's shows the model's
+        replay = assert_replay_rebuilds_bridge_steps(
+            log, seen, bridge_differences=["tool_result.call", "tool_result.view"]
+        )
+    rebuilt = assert_bridged_steps_follow_the_conversation(log, replay)
+    assert [(s.stage, called(s).arguments) for s in rebuilt] == [
+        ("tool_call", {"path": "a.txt"}),
+        ("tool_result", {"path": "a.txt"}),
+    ]
+    [live] = [step for step in seen.values() if isinstance(step, AfterToolCall)]
+    assert live.call.arguments == {"path": "modified.txt"}
+    assert bridged_call_ids(log, replay) == ["read_1"]
+    assert replay_warnings(caplog) == []
+
+
+async def redact_results(
+    model: Model,
+    messages: list[ChatMessage],
+    tools: list[ToolInfo],
+    tool_choice: Any,
+    config: GenerateConfig,
+) -> GenerateInput:
+    """A request filter that rewrites every tool message, keeping its id."""
+    return GenerateInput(
+        [
+            m.model_copy(update={"content": "[redacted]"})
+            if isinstance(m, ChatMessageTool)
+            else m
+            for m in messages
+        ],
+        tools,
+        tool_choice,
+        config,
+    )
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_result_a_request_filter_rewrote_shows_as_rewritten(
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        log, seen = scaffold_log(
+            backend,
+            monkeypatch,
+            r7_tool_calls(read("a.txt", "read_1")),
+            scaffold=openai_scaffold(filter=redact_results),
+        )
+        # live checked the result the scaffold sent; the model received the
+        # filter's rewrite
+        replay = assert_replay_rebuilds_bridge_steps(
+            log, seen, bridge_differences=["tool_result.result"]
+        )
+    [result] = [s for s in bridged_steps(log, replay) if s.stage == "tool_result"]
+    [live] = [step for step in seen.values() if isinstance(step, AfterToolCall)]
+    assert (live.result.text, resulted(result).text) == (
+        "file contents",
+        "[redacted]",
+    )
+    assert_bridged_steps_follow_the_conversation(log, replay)
+    assert bridged_call_ids(log, replay) == ["read_1"]
+    assert replay_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_call_a_token_limit_kept_from_the_agent_has_a_tool_call_step(
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # the model call records its output, then reaches the limit: the bridge
+    # never hands the call over, and live never checked it
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        log, _ = scaffold_log(
+            backend,
+            monkeypatch,
+            r7_tool_calls(read("a.txt", "read_1")),
+            token_limit=1,
+        )
+        replay = replayed(log)
+    events = logged_sample(log).events
+    [turn] = [e for e in events if isinstance(e, ModelEvent)]
+    # live checked only the model call's input; its model_output step is
+    # replay's for a recorded output, as without a bridge
+    assert [
+        (e.stage, e.step_id)
+        for e in events
+        if isinstance(e, SentinelEvent) and e.path == "r7_probe"
+    ] == [("model_input", turn.uuid)]
+    assert [(s.stage, s.id) for s in replay] == [
+        ("model_input", turn.uuid),
+        ("model_output", turn.uuid),
+        ("tool_call", f"{turn.uuid}/read_1"),
+    ]
+    assert logged_sample(log).limit is not None
+    assert_bridged_steps_follow_the_conversation(log, replay)
+    # the sentinel checked no bridged call, so nothing can differ from it
+    assert replay_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_result_a_message_limit_kept_from_the_model_has_no_step(
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # live checked the call and its result; the limit then ended the sample
+    # before the request carrying the result reached the model
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        log, seen = scaffold_log(
+            backend,
+            monkeypatch,
+            r7_tool_calls(read("a.txt", "read_1")),
+            message_limit=3,
+        )
+        live = [
+            (e.stage, e.step_id)
+            for e in logged_sample(log).events
+            if isinstance(e, SentinelEvent)
+            and e.path == "r7_probe"
+            and e.stage.startswith("tool")
+        ]
+        replay = assert_replay_rebuilds_bridge_steps(log, seen, unbuilt=1)
+    assert live == [("tool_call", "read_1"), ("tool_result", "read_1")]
+    assert [s.stage for s in bridged_steps(log, replay)] == ["tool_call"]
+    assert logged_sample(log).limit is not None
+    assert bridged_call_ids(log, replay) == ["read_1"]
+    assert replay_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_calls_under_one_id_in_one_bridged_response_are_skipped_with_a_warning(
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    log, _ = scaffold_log(
+        backend,
+        monkeypatch,
+        r7_tool_calls(read("a.txt", "dup"), read("b.txt", "dup")),
+        sentinel=None,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        replay = replayed(log)
+    assert [s.stage for s in replay] == ["model_input", "model_output"] * 2
+    assert replay_warnings(caplog) == [
+        "Replay skipped the tool steps of bridged call(s) 'dup': the model "
+        "response proposed several calls under each id."
+    ]
 
 
 def without_message_ids(events: Sequence[Event]) -> list[Event]:
@@ -2252,15 +5492,25 @@ def test_a_native_call_reusing_a_bridged_call_id_keeps_its_tool_steps(
         (("tool_call", "shared"), {"x": 5, "y": 5}),
         (("tool_result", "shared"), {"x": 5, "y": 5}),
     ]
-    # the bridge's checks are marked, so the native call keeps its own
-    replay = assert_replay_skips_bridge_steps(
-        log, seen, lambda step: step.call.arguments == {"x": 5, "y": 5}
+    # the bridge's checks are marked, so the native call keeps its own, and
+    # the host call's steps are rebuilt under its model call's uuid
+    replay = assert_replay_rebuilds_bridge_steps(
+        log,
+        seen,
+        lambda step: step.call.arguments == {"x": 5, "y": 5},
+        HOST_DIFFERENCES,
     )
-    assert [(stage, args) for stage, _, args in tool_step_calls(replay)] == [
-        ("tool_call", {"x": 5, "y": 5}),
-        ("tool_result", {"x": 5, "y": 5}),
+    assert [
+        (s.stage, s.id, s.step.call.arguments)
+        for s in replay
+        if isinstance(s.step, BeforeToolCall | AfterToolCall)
+        and s not in bridged_steps(log, replay)
+    ] == [
+        ("tool_call", "shared", {"x": 5, "y": 5}),
+        ("tool_result", "shared", {"x": 5, "y": 5}),
     ]
-    assert bridge_warning_ids(caplog) == ["shared"]
+    assert bridged_call_ids(log, replay) == ["shared"]
+    assert replay_warnings(caplog) == []
 
 
 @solver
@@ -2286,8 +5536,8 @@ def test_a_native_call_keeps_its_id_whether_a_host_call_under_it_ran_first(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     # a host call and a native call under one id, each checked at both stages:
-    # replay skips the host call's steps, and the native call's steps keep
-    # the call id live recorded, whichever ran first
+    # the native call's steps keep the call id live recorded, whichever ran
+    # first, and the host call's are rebuilt under its model call's uuid
     monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
     host = [as_solver(r7_runs_a_bridged_host_tool(report=True))]
     native = [r7_runs_a_native_call_aside()]
@@ -2345,8 +5595,11 @@ def test_a_native_call_keeps_its_id_whether_a_host_call_under_it_ran_first(
     ] == ([*host_steps, *native_steps] if host_first else [*native_steps, *host_steps])
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        replay = assert_replay_skips_bridge_steps(
-            log, seen, lambda step: step.call.arguments == {"x": 5, "y": 5}
+        replay = assert_replay_rebuilds_bridge_steps(
+            log,
+            seen,
+            lambda step: step.call.arguments == {"x": 5, "y": 5},
+            HOST_DIFFERENCES,
         )
     # the native call's steps keep the call id, whatever replay does with host steps
     assert [
@@ -2358,19 +5611,33 @@ def test_a_native_call_keeps_its_id_whether_a_host_call_under_it_ran_first(
         ("tool_call", "shared", {"x": 5, "y": 5}),
         ("tool_result", "shared", {"x": 5, "y": 5}),
     ]
-    # host steps are skipped, as on main
-    assert not [
-        s
+    # the host call's steps are named by its model call, the bridge's first
+    host_turn = next(
+        e for e in events if isinstance(e, ModelEvent) and e.requested_model
+    )
+    assert [
+        (s.stage, s.id, s.step.call.function, s.step.call.arguments)
         for s in replay
         if isinstance(s.step, BeforeToolCall | AfterToolCall)
         and s.step.call.function != "addition"
+    ] == [
+        (
+            "tool_call",
+            f"{host_turn.uuid}/shared",
+            "mcp__host__addition",
+            {"x": 1, "y": 1},
+        ),
+        (
+            "tool_result",
+            f"{host_turn.uuid}/shared",
+            "mcp__host__addition",
+            {"x": 1, "y": 1},
+        ),
     ]
-    assert list(dict.fromkeys(replay_warnings(caplog))) == [
-        BRIDGE_SKIP_WARNING.format("shared")
-    ]
+    assert replay_warnings(caplog) == []
 
 
-def test_a_person_s_decision_at_a_skipped_bridge_step_reaches_later_turns(
+def test_a_person_s_decision_at_a_bridge_check_reaches_later_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     Panel("approve", "allowed").install(monkeypatch)
@@ -2392,27 +5659,21 @@ def test_a_person_s_decision_at_a_skipped_bridge_step_reaches_later_turns(
             h_ask("tool_call", ["approve", "reject"]),
         ],
     )
-    live = [
-        seen[e.explanation or ""]
-        for e in logged_sample(log).events
-        if isinstance(e, SentinelEvent)
-        and e.path == "r7_probe"
-        and e.stage.startswith("model")
+    # the person approved the host call at the bridge's check, which replay
+    # does not pair with the rebuilt step; the steps after it still see the
+    # decision, as live
+    replay = assert_replay_rebuilds_bridge_steps(
+        log, seen, bridge_differences=HOST_DIFFERENCES
+    )
+    assert [(s.stage, len(s.step.human_decisions or [])) for s in replay] == [
+        ("model_input", 0),
+        ("model_output", 0),
+        ("tool_call", 0),
+        ("tool_result", 1),
+        ("model_input", 1),
+        ("model_output", 1),
     ]
-    replay = replayed(log)
-    assert [s.stage for s in replay] == [
-        "model_input",
-        "model_output",
-        "model_input",
-        "model_output",
-    ]
-    # the person approved the host call, whose steps replay skips; the turns
-    # after it still see the decision
-    assert [len(s.human_decisions or []) for s in live] == [0, 0, 1, 1]
-    for step, rebuilt in zip(live, replay):
-        assert comparable(rebuilt.step.human_decisions) == comparable(
-            step.human_decisions
-        )
+    assert all(not s.recorded_answers for s in replay)
 
 
 def r7_tool_calls(*calls: ToolCall) -> ModelOutput:
@@ -2609,10 +5870,52 @@ def test_a_bridge_checking_one_call_id_more_than_once_replays(case: str) -> None
     else:
         # the bridge checked a step under the call id more than once
         assert len(tool_checks) > len(set(tool_checks))
-    # the bridge's tool steps are not replayed, and the log replays
+    # replay rebuilds each call the model wrote, under the id the agent
+    # received it under, with the result the model next received under that
+    # id, whatever the bridge checked; a reused id's steps are live's checks
+    # but the first call's result: the model proposed two calls under c1, so
+    # the log doesn't show which a result under c1 answers
     steps = replayed(log)
     generates = [(stage, id) for stage, id, _ in checks if stage.startswith("model")]
-    assert [(step.stage, step.id) for step in steps] == generates
+    assert [
+        (step.stage, step.id) for step in steps if step.stage.startswith("model")
+    ] == generates
+    rebuilt = bridged_steps(log, steps)
+    assert len(rebuilt) == len([s for s in steps if s.stage.startswith("tool")])
+    if case.startswith("reused"):
+        assert [(s.stage, s.id.split("/")[1]) for s in rebuilt] == [
+            check for check in tool_checks if check != ("tool_result", "c1")
+        ]
+        fresh = tool_checks[-1][1]
+        assert fresh != "c1"
+    else:
+        fresh = "c1"
+    assert [(s.stage, s.id.split("/")[1], called(s).arguments) for s in rebuilt] == {
+        "reported_twice": [
+            ("tool_call", "c1", {"x": 1, "y": 1}),
+            ("tool_result", "c1", {"x": 1, "y": 1}),
+        ],
+        "reused_id": [
+            ("tool_call", "c1", {"text": "one"}),
+            ("tool_call", fresh, {"text": "two"}),
+            ("tool_result", fresh, {"text": "two"}),
+        ],
+        "reused_by_host": [
+            ("tool_call", "c1", {"text": "one"}),
+            ("tool_call", fresh, {"x": 1, "y": 1}),
+            ("tool_result", fresh, {"x": 1, "y": 1}),
+        ],
+        "retried": [
+            ("tool_call", "c1", {"text": "one"}),
+            ("tool_result", "c1", {"text": "one"}),
+        ],
+    }[case]
+    assert [resulted(s).text for s in rebuilt if s.stage == "tool_result"] == {
+        "reported_twice": ["2"],
+        "reused_id": ["two"],
+        "reused_by_host": ["2"],
+        "retried": ["one"],
+    }[case]
 
 
 @approver
@@ -2689,7 +5992,7 @@ REVIEWS_AS_HOST_TOOL = hasattr(AgentBridge, "reviewed_calls")
 
 
 def assert_bridged_approval_replays(log: EvalLog, decision: str) -> ToolCall:
-    """Assert the host tool ran the approved call, and replay gives live's steps; return the approved call."""
+    """Assert the host tool ran the approved call, and replay rebuilds its `tool_call` step as the model wrote the call, with no approver's modify; return the approved call."""
     events = logged_sample(log).events
     [approval] = [e for e in events if isinstance(e, ApprovalEvent)]
     [ran] = [e for e in events if isinstance(e, ToolEvent)]
@@ -2700,12 +6003,16 @@ def assert_bridged_approval_replays(log: EvalLog, decision: str) -> ToolCall:
     assert ran.arguments == approved.arguments
     assert ran.function == "addition"
     live = [e.stage for e in events if isinstance(e, SentinelEvent)]
-    # the bridge checks the call it runs (an older log has no such checks), and
-    # replay skips those steps
+    # the bridge checks the call it runs (an older log has no such checks);
+    # replay shows the call as the model wrote it, and no result, as no later
+    # request carries one
     assert live[:2] == ["model_input", "model_output"]
     assert live[2:] in ([], ["tool_call"])
-    expected = [(step.stage, step.id) for step in replayed(log)]
-    assert [stage for stage, _ in expected] == live[:2]
+    [turn] = [e for e in events if isinstance(e, ModelEvent)]
+    steps = replayed(log)
+    expected = [(step.stage, step.id) for step in steps]
+    assert [stage for stage, _ in expected] == [*live[:2], "tool_call"]
+    assert [called(steps[2])] == turn.output.message.tool_calls
     for inputs in ["expanded", "pooled"]:
         for recorded in [events, without_origins(events)]:
             replay = replay_inputs(log, recorded, inputs)
@@ -2797,12 +6104,17 @@ def test_a_bridged_approval_reaches_the_requests_before_its_call_runs(
             replay = replay_inputs(
                 log, recorded, inputs, human_approvers=(approval.approver,)
             )
+            # the call's tool_call step comes right after its model call's
+            # output, before the bridge's approval; no request carries a result
             assert [(s.stage, s.id) for s in replay] == [
-                (stage, turn.uuid)
-                for turn in turns
-                for stage in ["model_input", "model_output"]
+                ("model_input", turns[0].uuid),
+                ("model_output", turns[0].uuid),
+                ("tool_call", f"{turns[0].uuid}/{approval.call.id}"),
+                ("model_input", turns[1].uuid),
+                ("model_output", turns[1].uuid),
             ]
-            for step in replay[2:]:
+            assert not replay[2].step.human_decisions
+            for step in replay[3:]:
                 decisions = step.step.human_decisions or []
                 assert [(d.step_id, d.decided.report.action) for d in decisions] == [
                     (approval.call.id, "proceed")
@@ -2911,13 +6223,16 @@ def test_concurrent_bridged_approvals_reach_their_own_agents(
     for inputs in ["expanded", "pooled"]:
         for recorded in [events, without_origins(events)]:
             replay = replay_inputs(log, recorded, inputs, human_approvers=approvers)
-            assert len(replay) == 8
+            # each agent's call has a tool_call step, right after its model
+            # call's output and before its approval
+            assert len(replay) == 10
             for step in replay:
                 decisions = step.step.human_decisions or []
+                made_by = step.id.split("/")[0]
                 assert [(d.step_id, d.decided.report.action) for d in decisions] == (
                     []
-                    if step.id in (turns[0].uuid, turns[1].uuid)
-                    else expected[agents[step.id]]
+                    if made_by in (turns[0].uuid, turns[1].uuid)
+                    else expected[agents[made_by]]
                 ), (inputs, step.stage)
     if not shared_id:
         return
@@ -2926,7 +6241,11 @@ def test_concurrent_bridged_approvals_reach_their_own_agents(
         e.model_copy(update={"span_id": None}) if e is first else e for e in events
     ]
     replay = replay_inputs(log, outside, "expanded", human_approvers=approvers)
-    for step in replay[4:]:
+    later = [
+        s for s in replay if s.id.split("/")[0] not in (turns[0].uuid, turns[1].uuid)
+    ]
+    assert len(later) == 4
+    for step in later:
         decisions = step.step.human_decisions or []
         assert [(d.step_id, d.decided.report.action) for d in decisions] == (
             expected[second.span_id] if agents[step.id] == second.span_id else []
@@ -3047,7 +6366,12 @@ def test_a_native_call_takes_only_its_own_agent_s_approval(other: str) -> None:
                 for s in replay
                 if s.id == native_turn.uuid and s.stage == "model_input"
             ]
-            tool_steps = [s for s in replay if s.stage.startswith("tool")]
+            # the native call's steps; a bridged call's are rebuilt apart
+            tool_steps = [
+                s
+                for s in replay
+                if s.stage.startswith("tool") and s not in bridged_steps(log, replay)
+            ]
             assert [s.stage for s in tool_steps] == ["tool_call", "tool_result"]
             for replayed_step in tool_steps:
                 step = replayed_step.step
@@ -3382,24 +6706,132 @@ def replay_events(
     )
 
 
-def assert_replay_skips_bridge_steps(
-    log: EvalLog, seen: dict[str, Step], native: Callable[[Step], bool]
+def bridged_uuids(events: Sequence[Event]) -> set[str]:
+    """The uuids of the model calls an agent bridge made for its agent (`ModelEvent.requested_model`)."""
+    return {
+        e.uuid
+        for e in events
+        if isinstance(e, ModelEvent) and e.requested_model is not None and e.uuid
+    }
+
+
+def bridged_call_id(step: "ReplayStep", uuids: set[str]) -> str | None:
+    """The call id of a bridge's rebuilt tool step (named `<model call uuid>/<call id>`), None for any other step."""
+    made_by, _, call_id = step.id.partition("/")
+    if step.stage.startswith("tool") and made_by in uuids:
+        return call_id
+    return None
+
+
+def bridged_steps(log: EvalLog, replay: Sequence["ReplayStep"]) -> list["ReplayStep"]:
+    """The bridge's rebuilt tool steps of `replay`."""
+    uuids = bridged_uuids(logged_sample(log).events)
+    return [s for s in replay if bridged_call_id(s, uuids) is not None]
+
+
+def bridged_call_ids(log: EvalLog, replay: Sequence["ReplayStep"]) -> list[str]:
+    """The call ids of the bridge's rebuilt `tool_call` steps of `replay`, in order."""
+    return [
+        s.id.partition("/")[2]
+        for s in bridged_steps(log, replay)
+        if s.stage == "tool_call"
+    ]
+
+
+def assert_exact_results(steps: Sequence["ReplayStep"]) -> None:
+    """Assert each bridged `tool_result` step's result is its own call's, where the scaffold answers each call naming the id it received the call under (`t<turn>:<id>`, or `loop<n>:<id>` from `concurrent_scaffold`)."""
+    for step in steps:
+        if step.stage == "tool_result":
+            text = resulted(step).text
+            match = re.match(r"(?:t|loop)\d+:(\S+?)(?:\s|$)", text)
+            assert match is not None, text
+            assert match.group(1) == called(step).id, (text, called(step).id)
+
+
+def tool_step(step: "ReplayStep") -> BeforeToolCall | AfterToolCall:
+    """A replayed tool step's step."""
+    assert isinstance(step.step, BeforeToolCall | AfterToolCall), step.stage
+    return step.step
+
+
+def called(step: "ReplayStep") -> ToolCall:
+    """The call a replayed tool step shows."""
+    assert isinstance(step.step, BeforeToolCall | AfterToolCall), step.stage
+    return step.step.call
+
+
+def resulted(step: "ReplayStep") -> ChatMessageTool:
+    """The result a replayed `tool_result` step shows."""
+    assert isinstance(step.step, AfterToolCall), step.stage
+    return step.step.result
+
+
+def in_order(keys: Sequence[tuple[str, ...]]) -> list[Any]:
+    """`keys` with each run of a bridge's `tool_result` steps as a set: the bridge checks one request's results concurrently, so live can record them in any order."""
+    ordered: list[Any] = []
+    for key in keys:
+        if key[0] == "bridge" and key[1] == "tool_result":
+            if ordered and isinstance(ordered[-1], frozenset):
+                ordered[-1] = ordered[-1] | {key}
+            else:
+                ordered.append(frozenset({key}))
+        else:
+            ordered.append(key)
+    return ordered
+
+
+def assert_replay_rebuilds_bridge_steps(
+    log: EvalLog,
+    seen: dict[str, Step],
+    native: Callable[[Step], bool] = lambda _: False,
+    bridge_differences: Sequence[str] = (),
+    unbuilt: int = 0,
+    extra: int = 0,
 ) -> list["ReplayStep"]:
-    """Rebuild the steps of a log `r7_probe(seen, copies=True)` watched: each equals live, but for the bridge's tool steps (those `native` rejects), which replay skips."""
+    """Rebuild the steps of a log `r7_probe(seen, copies=True)` watched, and compare with live in order: a step other than a bridge's tool step under its id, and a bridge's tool step (a live tool step `native` rejects; replay names it `<model call uuid>/<call id>`) with the live step of its stage and call id, but for the fields `bridge_differences` names (`"stage.field"`). `unbuilt` is the number of the bridge's live tool steps replay has none for, and `extra` the number of its rebuilt tool steps live has none for, each by the definition of a bridge's tool steps."""
     live = [
-        ((e.stage, e.step_id), seen[e.explanation or ""])
+        (
+            ("bridge", e.stage, e.step_id)
+            if isinstance(step, BeforeToolCall | AfterToolCall) and not native(step)
+            else (e.stage, e.step_id),
+            step,
+        )
         for e in logged_sample(log).events
         if isinstance(e, SentinelEvent) and e.path == "r7_probe"
-    ]
-    kept = [
-        (key, step)
-        for key, step in live
-        if not isinstance(step, BeforeToolCall | AfterToolCall) or native(step)
+        for step in [seen[e.explanation or ""]]
     ]
     replay = replayed(log)
-    assert [(s.stage, s.id) for s in replay] == [key for key, _ in kept]
-    for (key, step), rebuilt in zip(kept, replay):
-        assert_step_equals_live(key, rebuilt, step)
+    uuids = bridged_uuids(logged_sample(log).events)
+    keyed = [
+        (
+            (s.stage, s.id)
+            if (call_id := bridged_call_id(s, uuids)) is None
+            else ("bridge", s.stage, call_id),
+            s,
+        )
+        for s in replay
+    ]
+    rebuilt = {key for key, _ in keyed}
+    shown = {key for key, _ in live}
+    assert len([k for k, _ in live if k not in rebuilt]) == unbuilt
+    assert len([k for k, _ in keyed if k not in shown]) == extra
+    assert all(k[0] == "bridge" for k, _ in [*live, *keyed] if k not in rebuilt & shown)
+    assert in_order([k for k, _ in keyed if k in shown]) == in_order(
+        [k for k, _ in live if k in rebuilt]
+    )
+    # a key repeats for a call the bridge handed out twice (a cached retry):
+    # its steps pair in order
+    by_key: dict[tuple[str, ...], list[ReplayStep]] = {}
+    for key, s in keyed:
+        by_key.setdefault(key, []).append(s)
+    for key, step in live:
+        if key in by_key:
+            assert_step_equals_live(
+                key[-2:],
+                by_key[key].pop(0),
+                step,
+                bridge_differences if key[0] == "bridge" else (),
+            )
     return replay
 
 
@@ -3427,26 +6859,12 @@ UNRECORDED_CHECK = (
 )
 
 
-BRIDGE_SKIP_WARNING = (
-    "Replay skipped the tool steps of calls an agent bridge checked or ran ({}): "
-    "this log does not record where the bridge handed each call to the agent and "
-    "received its result."
-)
-
-
 def replay_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [
         record.getMessage()
         for record in caplog.records
         if record.name == "inspect_ai._sentinel._replay"
     ]
-
-
-def bridge_warning_ids(caplog: pytest.LogCaptureFixture) -> list[str]:
-    """The call ids the replay warning, that an agent bridge checked or ran them, names: each replay of the log warns alike (`run_logged` also replays it with its origins removed)."""
-    [warning] = dict.fromkeys(replay_warnings(caplog))
-    assert "an agent bridge checked or ran" in warning, warning
-    return warning.split("ran (")[1].split(")")[0].split(", ")
 
 
 # a log replay cannot read without guessing fails, naming the rule
@@ -3516,6 +6934,26 @@ def react_with_a_summary_compaction() -> tuple[Solver, Any]:
         )
     )
     return solver, outputs(*turns, *[done("summary")] * 3, *turns, done())
+
+
+def test_a_failed_compaction_does_not_start_a_segment() -> None:
+    # a failed compaction (`metadata["error"]`) left the conversation as it
+    # was, so the steps after it are in the same segment
+    from inspect_ai.event import CompactionEvent
+
+    solver, model = react_with_a_summary_compaction()
+    log = run_logged(solver, model)
+    events = list(logged_sample(log).events)
+    first = next(i for i, e in enumerate(events) if isinstance(e, CompactionEvent))
+    real = events[first]
+    assert isinstance(real, CompactionEvent)
+    failed = real.model_copy(
+        update={"uuid": "failed", "tokens_after": None, "metadata": {"error": "x"}}
+    )
+    recorded = replay_events(log, events)
+    with_failed = replay_events(log, [*events[:first], failed, *events[first:]])
+    assert [s.segment for s in with_failed] == [s.segment for s in recorded]
+    assert max(s.segment[1] for s in recorded) > 0
 
 
 def test_a_log_from_before_recorded_origins_replays_with_the_timeline_s_turns() -> None:
@@ -3820,8 +7258,12 @@ def r7_generates_again_after_a_failure() -> Solver:
     ids=["later-check-recorded", "later-check-abstains"],
 )
 def test_a_model_input_step_without_its_model_call_is_not_replayed_after_a_later_turn(
-    monitor_fails: Callable[[], Any], recorded: int, caplog: pytest.LogCaptureFixture
+    monitor_fails: Callable[[], Any],
+    recorded: int,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    as_before_failures_ended_the_sample(monkeypatch)
     task = Task(
         dataset=[Sample(input="What is 1 + 1?", target="2")],
         solver=r7_generates_again_after_a_failure(),
@@ -5892,7 +9334,8 @@ def answers_as_a_person(decision: str, monkeypatch: pytest.MonkeyPatch) -> None:
         ("approve", "proceed"),
         ("reject", "reject"),
         ("terminate", "terminate"),
-        ("modify", "modify"),
+        # The built-in human UI cannot offer modify.
+        ("modify", "reject"),
         ("escalate", None),
     ],
 )
@@ -5902,7 +9345,8 @@ def test_a_human_approver_s_decision_reaches_later_steps_in_a_log_without_origin
     from inspect_ai.approval import auto_approver, human_approver
 
     answers_as_a_person(decision, monkeypatch)
-    policies = [ApprovalPolicy(human_approver(), "*")]
+    offered: list[ApprovalDecision] = ["approve", "reject", "terminate", "escalate"]
+    policies = [ApprovalPolicy(human_approver(offered), "*")]
     if decision == "escalate":
         # the person passes the call on to the next approver
         policies.append(ApprovalPolicy(auto_approver(), "*"))
@@ -5935,9 +9379,9 @@ def test_a_human_approver_s_decision_reaches_later_steps_in_a_log_without_origin
     reported = decisions[0].decided
     assert (reported.name, reported.path) == ("human", "human")
     assert reported.report.action == action
-    if action == "modify":
-        assert reported.report.modified is not None
-        assert reported.report.modified.arguments["x"] == 7
+    if decision == "modify":
+        assert reported.report.modified is None
+        assert "unoffered decision" in (reported.report.explanation or "")
 
 
 def _historical_approval_events(
@@ -6023,9 +9467,10 @@ def test_modern_approval_tool_stages_use_recorded_arguments(
     later = next(
         step for step in replay if step.stage == "model_input" and step.id == "m2"
     )
-    assert [
-        decision.decided.report.action for decision in later.step.human_decisions or []
-    ] == ["modify"]
+    [recorded] = later.step.human_decisions or []
+    assert recorded.decided.report.action == "modify"
+    assert recorded.decided.report.modified is not None
+    assert recorded.decided.report.modified.arguments == {"x": 7, "y": 1}
     warnings = [
         record.message
         for record in caplog.records
@@ -6654,6 +10099,230 @@ def test_a_call_run_in_a_final_region_has_no_tool_steps() -> None:
     assert not [s for s in replay if s.stage.startswith("tool")]
 
 
+def r7_classifies_the_first_request_as_utility() -> Any:
+    """A bridge request filter that classifies the scaffold's first request as utility and the rest as the root agent's."""
+    from inspect_ai.agent._bridge.context import (
+        AgentBridgeContext,
+        set_agent_bridge_context,
+    )
+
+    requests = 0
+
+    async def classify(
+        model: Model,
+        messages: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: Any,
+        config: GenerateConfig,
+    ) -> None:
+        nonlocal requests
+        requests += 1
+        set_agent_bridge_context(
+            AgentBridgeContext("utility" if requests == 1 else "root")
+        )
+        return None
+
+    return classify
+
+
+def r7_bridged_utility_log(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> tuple[EvalLog, dict[str, Step]]:
+    """A bridged scaffold's log: a request classified as utility that calls a tool, then the agent's turn with its result."""
+    log, seen = scaffold_log(
+        backend,
+        monkeypatch,
+        r7_tool_calls(read("a.txt", "read_1")),
+        scaffold=openai_scaffold(filter=r7_classifies_the_first_request_as_utility()),
+    )
+    assert [
+        recorded_kind(e) for e in logged_sample(log).events if isinstance(e, ModelEvent)
+    ] == ["utility", "agent"]
+    return log, seen
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_utility_call_replays_as_checked_as_it_ran(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log, seen = r7_bridged_utility_log(backend, monkeypatch)
+    replay = assert_replay_rebuilds_bridge_steps(log, seen)
+    # both calls are checked at their generate stages, and the utility call's
+    # tool call at its tool stages, as live
+    assert [s.stage for s in replay if s.stage.startswith("model")] == [
+        "model_input",
+        "model_output",
+    ] * 2
+    assert sorted(s.stage for s in replay if s.stage.startswith("tool")) == [
+        "tool_call",
+        "tool_result",
+    ]
+
+
+def r7_conversations(replay: Sequence["ReplayStep"]) -> list[int]:
+    """Each step's conversation, numbered by first appearance (a stored timeline names its own)."""
+    named: dict[str, int] = {}
+    return [named.setdefault(s.step.conversation, len(named)) for s in replay]
+
+
+def r7_utility_wrappers(timeline: Timeline) -> list[TimelineSpan]:
+    """The spans a timeline made to hold one utility call each."""
+    from inspect_ai.event._timeline import is_utility_wrapper
+
+    found: list[TimelineSpan] = []
+
+    def walk(span: TimelineSpan) -> None:
+        for item in span.content:
+            if isinstance(item, TimelineSpan):
+                if is_utility_wrapper(item):
+                    found.append(item)
+                walk(item)
+
+    walk(timeline.root)
+    return found
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_utility_call_replays_in_its_conversation_with_a_stored_timeline(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log, seen = r7_bridged_utility_log(backend, monkeypatch)
+    stored = timeline_build(logged_sample(log).events)
+    # the utility call calls a tool, so the timeline keeps it in its agent's
+    # span rather than a utility span of its own
+    assert len(r7_utility_wrappers(stored)) == 0
+    # the steps replayed with the stored timeline fall into the conversations
+    # they ran in: the utility call's with its agent's
+    live = r7_conversations(assert_replay_rebuilds_bridge_steps(log, seen))
+    assert set(live) == {0}
+    assert r7_conversations(replayed(log, timeline=stored)) == live
+
+
+@solver
+def r7_makes_an_agent_call_the_timeline_wraps(
+    kind: Literal["warm-up", "helper"],
+) -> Solver:
+    """A tool loop with a call recorded as `"agent"` that the timeline shows as utility: a warm-up (`max_tokens=1`), or a helper call under another system prompt."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        system = ChatMessageSystem(content="Add numbers.")
+        messages: list[ChatMessage] = [system, *state.messages]
+        if kind == "warm-up":
+            await model.generate(
+                [system, ChatMessageUser(content="warmup")],
+                config=GenerateConfig(max_tokens=1),
+            )
+        output = await model.generate(messages, tools)
+        result = await execute_tools([*messages, output.message], tools)
+        messages = [*messages, output.message, *result.messages]
+        if kind == "helper":
+            await model.generate(
+                [ChatMessageSystem(content="Title the session."), *state.messages]
+            )
+        state.output = await model.generate(messages, tools)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("kind", ["warm-up", "helper"])
+def test_an_agent_call_the_timeline_wraps_replays_in_its_conversation_with_a_stored_timeline(
+    kind: Literal["warm-up", "helper"],
+) -> None:
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=r7_makes_an_agent_call_the_timeline_wraps(kind),
+        sentinel=[r7_probe(seen, copies=True)],
+    )
+    turn = call("addition", x=1, y=1)
+    model = (
+        outputs(done("."), turn, done())
+        if kind == "warm-up"
+        else outputs(turn, done("Adding"), done())
+    )
+    [log] = eval(task, model=model)
+    assert log.status == "success", log.error
+    assert log.location
+    [sample] = read_eval_log(log.location, resolve_attachments="full").samples or []
+    assert [e.origin for e in sample.events if isinstance(e, ModelEvent)] == [
+        "agent"
+    ] * 3
+    stored = timeline_build(sample.events)
+    # the timeline shows the call in a span of its own
+    assert len(r7_utility_wrappers(stored)) == 1
+    # recorded as an agent turn, the call is checked in its agent's
+    # conversation, live and replayed with the stored timeline
+    live = r7_conversations(
+        assert_logged_replay_equals_live(
+            log, seen, inferred="the call is inferred as utility, so not a turn"
+        )
+    )
+    assert set(live) == {0}
+    assert r7_conversations(replayed(log, timeline=stored)) == live
+
+
+@solver
+def r7_calls_outside_any_agent(warm_ups: Sequence[bool]) -> Solver:
+    """A solver's own model calls, outside any agent: each a warm-up (`max_tokens=1`), which the timeline wraps as utility, or an ordinary call."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        for warm_up in warm_ups:
+            await get_model().generate(
+                [ChatMessageUser(content="warmup" if warm_up else "What is next?")],
+                config=GenerateConfig(max_tokens=1 if warm_up else None),
+            )
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("inputs", ["expanded", "pooled"])
+@pytest.mark.parametrize("position", ["before", "after"])
+@pytest.mark.parametrize(
+    "warm_ups", [(True, True), (False, True), (True, False)], ids=str
+)
+def test_calls_made_outside_the_agent_keep_their_stored_timeline_conversations(
+    warm_ups: tuple[bool, bool], position: Literal["before", "after"], inputs: str
+) -> None:
+    seen: dict[str, Step] = {}
+    agent = as_solver(react(tools=[addition()]))
+    outside = r7_calls_outside_any_agent(warm_ups)
+    turns = [call("addition", x=1, y=1), call("submit", answer="2")]
+    before = position == "before"
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=[outside, agent] if before else [agent, outside],
+        sentinel=[r7_probe(seen, copies=True)],
+    )
+    model = (
+        outputs(done("."), done("."), *turns)
+        if before
+        else outputs(*turns, done("."), done("."))
+    )
+    [log] = eval(task, model=model)
+    assert log.status == "success", log.error
+    stored = timeline_build(logged_sample(log).events)
+    # the timeline makes the sole agent its root and puts the solver's calls
+    # beside the agent's, each warm-up in a span of its own
+    assert len(r7_utility_wrappers(stored)) == sum(warm_ups)
+    calls = [
+        s.step.conversation
+        for s in replayed_inputs(log, inputs, stored)
+        if s.stage == "model_input"
+    ]
+    made_outside = calls[:2] if before else calls[-2:]
+    [in_agent] = set(calls[2:] if before else calls[:-2])
+    # the stored timeline names the conversations, as before utility calls
+    # were wrapped into their agent's: a warm-up the solver made is not the
+    # agent's, so its wrapper keeps a conversation of its own and stays out
+    # of the agent's history, and the solver's ordinary call is in the root
+    assert [c == in_agent for c in made_outside] == [not w for w in warm_ups]
+    assert len(set(calls)) == 1 + sum(warm_ups)
+
+
 @scorer(metrics=[])
 def r7_scores_with_a_tool_loop() -> Scorer:
     async def score(state: TaskState, target: Target) -> Score:
@@ -6953,6 +10622,26 @@ def test_a_rescored_log_replays_its_tool_stages(
         assert (after.samples or [])[0].store == {"answer": 2}
     assert stages(after) == before
     assert stages(after, versioned=False) == stages(log, versioned=False)
+
+
+@pytest.mark.parametrize("inputs", ["expanded", "pooled"])
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+def test_a_rescored_log_keeps_a_turn_approvals_record(
+    monkeypatch: pytest.MonkeyPatch,
+    action: Literal["append", "overwrite"],
+    inputs: str,
+) -> None:
+    """Rescoring moves each `ToolEvent` after its tool span's end, where replay completes an execution with no result check or reviewer; the execution's attempt, which takes the turn approval, still comes first, so the record survives."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop(),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        [h_ask("model_output", ["approve"])],
+        results=False,
+    )
+    assert len(reviewed(p_last_input(replay))) == 1
+    after = replay_sample(rescored(log, action), True, inputs)
+    assert len(reviewed(p_last_input(after))) == 1
 
 
 @pytest.mark.parametrize("action", [None, "append", "overwrite"])
@@ -7690,14 +11379,29 @@ def test_an_approvals_view_replays_when_only_a_sentinel_changes_the_call(
 
 
 def test_a_result_is_the_message_the_tool_event_names() -> None:
+    """The logged copy under the event's message id that holds the event's result; else one rebuilt from the event, under its message id, never a copy that differs."""
     from inspect_ai._sentinel._replay import _Driver
 
     logged = ChatMessageTool(
-        id="m1", content="as the model saw it", tool_call_id="c1", function="f"
+        id="m1", content="as the call returned it", tool_call_id="c1", function="f"
     )
     driver = _Driver([], [], [logged], "sample", EvalInfo(None, True), None, ())
-    event = ToolEvent(id="c1", function="f", arguments={}, result="", message_id="m1")
+    event = ToolEvent(
+        id="c1",
+        function="f",
+        arguments={},
+        result="as the call returned it",
+        message_id="m1",
+    )
     assert driver._result(event) is logged
+    edited = event.model_copy(update={"result": "before an edit"})
+    rebuilt = driver._result(edited)
+    assert rebuilt is not logged
+    assert (rebuilt.id, rebuilt.text, rebuilt.tool_call_id) == (
+        "m1",
+        "before an edit",
+        "c1",
+    )
     unknown = event.model_copy(update={"message_id": "m2", "result": "rebuilt"})
     rebuilt = driver._result(unknown)
     assert (rebuilt.id, rebuilt.text) == ("m2", "rebuilt")
@@ -8168,11 +11872,23 @@ def test_a_person_s_approval_of_a_bridged_host_call_reaches_later_turns() -> Non
         eval_info=EvalInfo.from_eval(log.eval),
         human_approvers=(approver_name,),
     )
-    # replay skips the host call's tool steps, but the turn after it sees the
-    # person's approval
-    assert [s.stage for s in replay] == ["model_input", "model_output"] * 2
-    [decision] = replay[2].step.human_decisions or []
-    assert (decision.step_id, decision.decided.report.action) == ("host", "proceed")
+    # the host call's tool steps are rebuilt from the conversation, and the
+    # steps after the person's approval see it
+    assert [s.stage for s in replay] == [
+        "model_input",
+        "model_output",
+        "tool_call",
+        "tool_result",
+        "model_input",
+        "model_output",
+    ]
+    assert not replay[2].step.human_decisions
+    for step in replay[3:]:
+        [decision] = step.step.human_decisions or []
+        assert (decision.step_id, decision.decided.report.action) == (
+            "host",
+            "proceed",
+        )
 
 
 async def r7_host_bridge(state: AgentState) -> tuple[Any, list[Any]]:
@@ -8313,11 +12029,16 @@ def test_a_native_call_run_while_a_bridged_call_waits_keeps_its_tool_steps(
     [_, turn, _] = [n for n, (key, _) in enumerate(live) if key[0] == "model_input"]
     assert bridged[0] < turn < native[0]
     assert (bridged[1] > native[1]) is native_first
-    replay = assert_replay_skips_bridge_steps(
-        log, seen, lambda step: step.call.arguments == {"x": 5, "y": 5}
+    replay = assert_replay_rebuilds_bridge_steps(
+        log,
+        seen,
+        lambda step: step.call.arguments == {"x": 5, "y": 5},
+        HOST_DIFFERENCES,
     )
-    assert len(tool_step_calls(replay)) == 2
-    assert bridge_warning_ids(caplog) == ["shared"]
+    assert len(tool_step_calls(replay)) == 4
+    assert len(bridged_steps(log, replay)) == 2
+    assert bridged_call_ids(log, replay) == ["shared"]
+    assert replay_warnings(caplog) == []
 
 
 @agent
@@ -8415,14 +12136,26 @@ def test_a_native_call_under_a_filtered_bridge_proposal_s_id_keeps_its_tool_step
     assert native_report > interleaved_event
     assert any(message.text == "INTERLEAVED" for message in native.history)
 
-    steps = assert_replay_skips_bridge_steps(
-        log, seen, lambda step: step.call.arguments == {"x": 5, "y": 5}
+    # replay shows the call the model wrote ("raw"), not the response filter's
+    # replacement the bridge checked ("shared")
+    steps = assert_replay_rebuilds_bridge_steps(
+        log,
+        seen,
+        lambda step: step.call.arguments == {"x": 5, "y": 5},
+        unbuilt=1,
+        extra=1,
     )
-    assert [(stage, args) for stage, _, args in tool_step_calls(steps)] == [
-        ("tool_call", {"x": 5, "y": 5}),
-        ("tool_result", {"x": 5, "y": 5}),
+    assert [
+        (s.stage, s.id.split("/")[-1], called(s).arguments)
+        for s in steps
+        if s.stage.startswith("tool")
+    ] == [
+        ("tool_call", "raw", {"x": 1, "y": 1}),
+        ("tool_call", "shared", {"x": 5, "y": 5}),
+        ("tool_result", "shared", {"x": 5, "y": 5}),
     ]
-    assert bridge_warning_ids(caplog) == ["shared"]
+    assert bridged_call_ids(log, steps) == ["raw"]
+    assert replay_warnings(caplog) == []
 
 
 @agent(name="r10_handoff", description="Handle the requested task.")
@@ -8524,10 +12257,18 @@ def test_a_native_handoff_under_a_bridged_call_s_id_keeps_its_tool_steps(
     native = next(
         step for step in live if step.call.function == "transfer_to_r10_handoff"
     )
-    replay = assert_replay_skips_bridge_steps(
-        log, seen, lambda step: step.call.function == "transfer_to_r10_handoff"
+    replay = assert_replay_rebuilds_bridge_steps(
+        log,
+        seen,
+        lambda step: step.call.function == "transfer_to_r10_handoff",
+        HOST_DIFFERENCES,
     )
-    rebuilt = [step for step in replay if step.stage in ("tool_call", "tool_result")]
+    rebuilt = [
+        step
+        for step in replay
+        if step.stage in ("tool_call", "tool_result")
+        and step not in bridged_steps(log, replay)
+    ]
     assert native.call.arguments == {"task": "original"}
     if case == "modify":
         assert any(
@@ -8550,7 +12291,8 @@ def test_a_native_handoff_under_a_bridged_call_s_id_keeps_its_tool_steps(
         if case == "modify"
         else {"human": HumanAnswer(decision="approve", reason="handoff approved")}
     )
-    assert bridge_warning_ids(caplog) == ["shared"]
+    assert bridged_call_ids(log, replay) == ["shared"]
+    assert replay_warnings(caplog) == []
 
 
 @agent
@@ -8655,14 +12397,15 @@ def test_a_helper_handoff_never_takes_a_bridge_check(
             for step in all_replay
             for decision in step.step.human_decisions or []
         )
-    # live checks a call by the region that runs it, replay by its producer's
-    # (a known difference), so a handoff a turn proposed has a step with no
-    # check of its own
-    assert len(native) == (1 if native_origin == "agent" else 0)
+    # live checks a call by the region that runs it, which replay reads
+    # (`ToolEvent.origin`): a handoff a turn proposed, run in a helper region,
+    # has no step
+    assert native == []
     assert not any(step.recorded_answers for step in native)
     # the filter's other call under the id is handed over under a fresh one
-    warned = bridge_warning_ids(caplog)
-    assert warned[0] == "shared" and len(warned) == 2
+    bridged = bridged_call_ids(log, all_replay)
+    assert bridged[0] == "shared" and len(bridged) == 2
+    assert replay_warnings(caplog) == []
 
 
 @agent
@@ -8747,7 +12490,10 @@ def test_a_prefilled_native_call_beside_a_bridge_keeps_its_tool_steps(
     assert len(live) == 1 and live[0].input is None
     replay = replayed(log)
     native_steps = [
-        step for step in replay if step.stage in ("tool_call", "tool_result")
+        step
+        for step in replay
+        if step.stage in ("tool_call", "tool_result")
+        and step not in bridged_steps(log, replay)
     ]
     # under the bridge's id or its own
     assert [step.stage for step in native_steps] == ["tool_call", "tool_result"]
@@ -8757,7 +12503,9 @@ def test_a_prefilled_native_call_beside_a_bridge_keeps_its_tool_steps(
         assert dict(native_steps[0].recorded_answers) == {
             "human": HumanAnswer(decision="approve", reason="approved")
         }
-    assert bridge_warning_ids(caplog) == ["shared"]
+    # the bridge's call is the one the model wrote, not the filter's
+    assert [s.id.split("/")[-1] for s in bridged_steps(log, replay)] == ["raw"]
+    assert replay_warnings(caplog) == []
 
 
 def test_a_native_result_check_inside_its_invocation_is_replayed() -> None:
@@ -8949,14 +12697,24 @@ def test_a_native_call_under_a_host_call_s_id_keeps_its_tool_steps(
         ("tool_result", {"x": 5, "y": 5}),
         ("tool_result", {"x": 1, "y": 1}),
     ]
-    replay = assert_replay_skips_bridge_steps(
-        log, seen, lambda step: step.call.arguments == {"x": 5, "y": 5}
+    # a sentinel that ended the sample at the host call's result kept the
+    # result from the model, so the call has no result step
+    ended = bridge_outcome == "terminate"
+    replay = assert_replay_rebuilds_bridge_steps(
+        log,
+        seen,
+        lambda step: step.call.arguments == {"x": 5, "y": 5},
+        HOST_DIFFERENCES,
+        unbuilt=1 if ended else 0,
     )
     assert [(stage, args) for stage, _, args in tool_step_calls(replay)] == [
+        ("tool_call", {"x": 1, "y": 1}),
         ("tool_call", {"x": 5, "y": 5}),
         ("tool_result", {"x": 5, "y": 5}),
+        *([] if ended else [("tool_result", {"x": 1, "y": 1})]),
     ]
-    assert bridge_warning_ids(caplog) == ["shared"]
+    assert bridged_call_ids(log, replay) == ["shared"]
+    assert replay_warnings(caplog) == []
 
 
 @agent
@@ -9044,13 +12802,24 @@ def test_a_scaffold_result_never_becomes_a_failed_native_call_s_result(
             ("tool_result", "echo"),
         ]
         caplog.clear()
-        replay = assert_replay_skips_bridge_steps(
-            log, seen, lambda step: step.call.function == "explodes"
+        ended = outcome == "terminate"
+        replay = assert_replay_rebuilds_bridge_steps(
+            log,
+            seen,
+            lambda step: step.call.function == "explodes",
+            unbuilt=1 if ended else 0,
         )
+        # the failed native call has no result step; the scaffold's result is
+        # its own call's, where it reached the model
         assert [
             (stage, function) for stage, function, _ in tool_step_calls(replay)
-        ] == [("tool_call", "explodes")]
-        assert bridge_warning_ids(caplog) == ["shared"]
+        ] == [
+            ("tool_call", "echo"),
+            ("tool_call", "explodes"),
+            *([] if ended else [("tool_result", "echo")]),
+        ]
+        assert bridged_call_ids(log, replay) == ["shared"]
+        assert replay_warnings(caplog) == []
 
 
 def test_a_result_only_sentinel_s_bridge_check_never_becomes_a_native_result(
@@ -9073,12 +12842,16 @@ def test_a_result_only_sentinel_s_bridge_check_never_becomes_a_native_result(
         if isinstance(event, SentinelEvent) and event.stage.startswith("tool")
     ]
     assert stages == ["tool_result"]
-    # the failed native call has no result step; the bridge's check is skipped
+    # the failed native call has no result step, and the scaffold's call none
+    # either, as the sentinel ended the sample before its result reached the
+    # model
     replay = replayed(log)
     assert [(stage, function) for stage, function, _ in tool_step_calls(replay)] == [
-        ("tool_call", "explodes")
+        ("tool_call", "echo"),
+        ("tool_call", "explodes"),
     ]
-    assert bridge_warning_ids(caplog) == ["shared"]
+    assert bridged_call_ids(log, replay) == ["shared"]
+    assert replay_warnings(caplog) == []
 
 
 @reviewer
@@ -9306,8 +13079,9 @@ def test_an_orphan_bridge_result_under_a_native_call_s_id_is_not_its_result(
         == 1
     )
 
-    replay = assert_replay_skips_bridge_steps(
-        log, seen, lambda step: step.call.function != ""
+    # no bridged model call proposed the orphan, so replay has no step for it
+    replay = assert_replay_rebuilds_bridge_steps(
+        log, seen, lambda step: step.call.function != "", unbuilt=1
     )
     assert [(stage, function) for stage, function, _ in tool_step_calls(replay)] == (
         [("tool_call", "addition"), ("tool_result", "addition")]
@@ -9323,7 +13097,8 @@ def test_an_orphan_bridge_result_under_a_native_call_s_id_is_not_its_result(
     assert [len(step.human_decisions or []) for step in model_steps] == (
         [0, 0, 2, 2] if held else [0, 0, 1, 1]
     )
-    assert bridge_warning_ids(caplog) == ["shared"]
+    # nothing was rebuilt from the bridge's model calls
+    assert replay_warnings(caplog) == []
 
 
 @protocol(name="inspect_sentinel/human")
@@ -9415,7 +13190,8 @@ def test_an_orphan_result_s_approval_never_reaches_a_native_result(
         if held == "terminating review"
         else [("tool_result", "shared", "orphan approval")]
     )
-    assert bridge_warning_ids(caplog) == ["shared"]
+    # no bridged model call proposed the orphan, so nothing was rebuilt
+    assert replay_warnings(caplog) == []
 
 
 @agent
@@ -9621,6 +13397,262 @@ def test_native_checks_replay_under_a_span_id_provider_that_yields(
     }
 
 
+@protocol
+def r7_fails_a_call() -> Protocol:
+    async def check(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        raise PermissionError("sentinel denied")
+
+    return check
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_call_whose_check_fails_is_logged_under_a_span_id_provider_that_yields(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(r7_allocates_span_ids_with_a_yield(False, False)),
+        sentinel=[r7_fails_a_call()],
+    )
+    log = eval(task, model=outputs(calls(("ordered_addition", {"x": 1, "y": 10}))))[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the failure cancels the sample before the failed call's tool span is
+    # allocated; the call is logged all the same, and replay rebuilds its step
+    [event] = [e for e in sample.events if isinstance(e, ToolEvent)]
+    assert event.function == "ordered_addition" and event.failed
+    assert [
+        (step.stage, step.step.call.id)
+        for step in replayed(log)
+        if isinstance(step.step, BeforeToolCall)
+    ] == [("tool_call", event.id)]
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_failed_check_does_not_wait_on_a_span_id_provider_its_failure_cancelled(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    # the provider holds each tool span until all three calls arrive, and the
+    # first failure cancels the other two before they do
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(r7_allocates_span_ids_with_a_yield(False, True)),
+        sentinel=[r7_fails_a_call()],
+        time_limit=5,
+    )
+    log = eval(task, model=outputs(PARALLEL_NATIVE_CALLS))[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    assert sample.limit is None
+    failed = [e for e in sample.events if isinstance(e, ToolEvent) and e.failed]
+    assert len(failed) >= 1
+
+
+@solver
+def r7_shielded_scaffold_retries_a_failed_call() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        tool = ordered_addition()
+        output = await get_model().generate(state.messages, tools=[tool])
+        state.messages.append(output.message)
+        with anyio.CancelScope(shield=True):
+            for _ in range(2):
+                try:
+                    await execute_tools(state.messages, [tool])
+                except Exception:
+                    pass
+        return state
+
+    return solve
+
+
+def test_a_call_refused_after_a_sentinel_failure_replays_no_check() -> None:
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=r7_shielded_scaffold_retries_a_failed_call(),
+        sentinel=[r7_fails_a_call()],
+    )
+    log = eval(task, model=outputs(calls(("ordered_addition", {"x": 1, "y": 10}))))[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the retry was refused without its check running: it is logged as a
+    # failed call, and replay rebuilds only the check that ran
+    assert [e.failed for e in sample.events if isinstance(e, ToolEvent)] == [
+        True,
+        True,
+    ]
+    assert len([e for e in sample.events if isinstance(e, SentinelEvent)]) == 1
+    assert [step.stage for step in replayed(log) if step.stage == "tool_call"] == [
+        "tool_call"
+    ]
+
+
+@tool(parallel=True)
+def r8_calls_itself() -> Tool:
+    async def execute(depth: int) -> str:
+        """Run this call again once a sentinel failure is recorded.
+
+        Args:
+            depth: How many calls enclose this one.
+        """
+        from inspect_ai.log._samples import sample_active
+
+        active = sample_active()
+        assert active is not None
+        with anyio.CancelScope(shield=True):
+            while active.sentinel_failure is None:
+                await anyio.sleep(0.01)
+            again = ChatMessageAssistant(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="outer", function="r8_calls_itself", arguments={"depth": 0}
+                    )
+                ],
+            )
+            try:
+                await execute_tools([again], [r8_calls_itself()])
+            except Exception:
+                pass
+        return "done"
+
+    return execute
+
+
+@protocol
+def r8_fails_ordered_addition() -> Protocol:
+    async def check(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        if step.call.function == "ordered_addition":
+            raise PermissionError("sentinel denied")
+        return None
+
+    return check
+
+
+def test_a_refused_call_to_the_tool_that_encloses_it_replays_no_check() -> None:
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=[use_tools(r8_calls_itself(), ordered_addition()), generate()],
+        sentinel=[r8_fails_ordered_addition()],
+    )
+    log = eval(
+        task,
+        model=outputs(
+            r7_tool_calls(
+                ToolCall(
+                    id="outer", function="r8_calls_itself", arguments={"depth": 0}
+                ),
+                ToolCall(
+                    id="fails", function="ordered_addition", arguments={"x": 1, "y": 10}
+                ),
+            )
+        ),
+    )[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the call the tool made was refused without its check running, and is
+    # logged inside the tool's own span; replay must not read that span as
+    # the refused call's
+    assert [e.id for e in sample.events if isinstance(e, ToolEvent)] == [
+        "outer",
+        "fails",
+        "outer",
+    ]
+    assert [
+        step.step.call.id
+        for step in replayed(log)
+        if isinstance(step.step, BeforeToolCall)
+    ] == ["outer", "fails"]
+
+
+@protocol
+def r9_counts_outputs(seen: list[str]) -> Protocol:
+    async def check(
+        context: Context, step: AfterGenerate, escalations: Escalations
+    ) -> Decision | None:
+        seen.append(step.output.completion)
+        return None
+
+    return check
+
+
+@solver
+def r9_generates_shielded_beside_a_failing_call() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        tool = ordered_addition()
+        output = await get_model().generate(state.messages, tools=[tool])
+        state.messages.append(output.message)
+
+        async def in_flight() -> None:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await get_model().generate("Again?")
+                except Exception:
+                    pass
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(in_flight)
+            tg.start_soon(execute_tools, state.messages, [tool])
+        return state
+
+    return solve
+
+
+def test_an_output_returned_after_a_sentinel_failure_is_checked_as_replay_reads_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.log._samples import sample_active
+
+    provider_generate = MockLLM.generate
+    requests = 0
+
+    async def returns_after_the_failure(
+        self: MockLLM, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal requests
+        requests += 1
+        if requests == 2:
+            # the provider's request is in flight, shielded, as the sibling
+            # call's check fails the sample
+            active = sample_active()
+            assert active is not None
+            while active.sentinel_failure is None:
+                await anyio.sleep(0.01)
+        return await provider_generate(self, *args, **kwargs)
+
+    monkeypatch.setattr(MockLLM, "generate", returns_after_the_failure)
+    seen: list[str] = []
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=r9_generates_shielded_beside_a_failing_call(),
+        sentinel=[r9_counts_outputs(seen), r8_fails_ordered_addition()],
+    )
+    log = eval(
+        task,
+        model=outputs(calls(("ordered_addition", {"x": 1, "y": 10})), done("late")),
+    )[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the late output is logged as a completed model call, so its check runs
+    # live as replay rebuilds it
+    assert seen == ["", "late"]
+    assert [
+        step.step.output.completion
+        for step in replayed(log)
+        if isinstance(step.step, AfterGenerate)
+    ] == seen
+
+
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
 def test_native_checks_under_a_span_id_provider_that_yields_beside_a_bridge_replay(
     monkeypatch: pytest.MonkeyPatch,
@@ -9637,12 +13669,16 @@ def test_native_checks_under_a_span_id_provider_that_yields_beside_a_bridge_repl
     sample = logged_sample(log)
     assert native_checks_apart(sample) == {"tool_call", "tool_result"}
     with caplog.at_level(logging.WARNING):
-        replay = assert_replay_skips_bridge_steps(
-            log, seen, lambda step: step.call.function == "ordered_addition"
+        replay = assert_replay_rebuilds_bridge_steps(
+            log,
+            seen,
+            lambda step: step.call.function == "ordered_addition",
+            HOST_DIFFERENCES,
         )
-    assert len(tool_step_calls(replay)) == 6
+    assert len(tool_step_calls(replay)) == 6 + len(bridged_steps(log, replay))
     [host] = [e.id for e in sample.events if isinstance(e, ToolEvent) and e.metadata]
-    assert bridge_warning_ids(caplog) == [host]
+    assert bridged_call_ids(log, replay) == [host]
+    assert replay_warnings(caplog) == []
 
 
 @agent
@@ -9724,7 +13760,14 @@ def test_human_decision_at_shared_id_result_reaches_later_replay_steps(
     ]
     replay = replayed(log)
     model_steps = [step.step for step in replay if step.stage.startswith("model")]
-    assert not any(isinstance(step.step, AfterToolCall) for step in replay)
+    # the failed native call has no result step; the scaffold's call has its
+    # own, rebuilt from the conversation
+    assert [
+        (s.stage, s.id.split("/")[-1])
+        for s in replay
+        if isinstance(s.step, AfterToolCall)
+    ] == [("tool_result", "shared")]
+    assert bridged_steps(log, replay)[-1].stage == "tool_result"
     assert [len(step.human_decisions or []) for step in live] == [0, 0, 0, 0, 1, 1]
     assert [len(step.human_decisions or []) for step in model_steps] == [
         0,
@@ -9848,8 +13891,17 @@ def test_a_person_s_decision_at_a_host_call_run_outside_its_producer_s_span_reac
         log, events, **({"timeline": timeline} if stored_timeline else {})
     )
     # a timeline that does not place the decision gives it the conversation
-    # of the model call that proposed the host call
-    assert [len(s.step.human_decisions or []) for s in replay] == [0, 0, 1, 1]
+    # of the model call that proposed the host call; the rebuilt result step
+    # comes before the request that carries the result, after the bridge's
+    # check of it settled
+    assert [(s.stage, len(s.step.human_decisions or [])) for s in replay] == [
+        ("model_input", 0),
+        ("model_output", 0),
+        ("tool_call", 0),
+        ("tool_result", 1),
+        ("model_input", 1),
+        ("model_output", 1),
+    ]
     assert {s.step.conversation for s in replay} == {
         "target" if stored_timeline else producer
     }
@@ -9884,9 +13936,18 @@ def test_a_person_s_decision_at_a_host_call_stays_in_the_branch_a_timeline_place
         if isinstance(item, TimelineEvent)
     )
     replay = replay_events(log, events, timeline=timeline)
+    # the host call's result reached the model in another conversation, so
+    # its call has no result step
     assert [
-        (s.step.conversation, len(s.step.human_decisions or [])) for s in replay
-    ] == [("first", 0), ("first", 0), ("second", 0), ("second", 0)]
+        (s.stage, s.step.conversation, len(s.step.human_decisions or []))
+        for s in replay
+    ] == [
+        ("model_input", "first", 0),
+        ("model_output", "first", 0),
+        ("tool_call", "first", 0),
+        ("model_input", "second", 0),
+        ("model_output", "second", 0),
+    ]
 
 
 class NumberedPanel:
@@ -10112,13 +14173,25 @@ def test_native_calls_handed_to_a_bridge_keep_their_own_checks(
         and e.step_id in handed.bridge_calls
     } == {"sentinel_bridge"}
 
-    replay = assert_replay_skips_bridge_steps(
-        log, seen, lambda step: step.call.id in native_ids
+    # a scaffold call's rebuilt result step comes before the request carrying
+    # the result, so after the person's decision at the bridge's check of it,
+    # which live's step preceded
+    replay = assert_replay_rebuilds_bridge_steps(
+        log,
+        seen,
+        lambda step: step.call.id in native_ids,
+        ["tool_result.human_decisions"],
     )
+    scaffold = bridged_steps(log, replay)
+    assert [s.id.split("/")[-1] for s in scaffold] == [
+        call_id for call_id in handed.bridge_calls for _ in ("call", "result")
+    ]
+    assert not any(step.recorded_answers for step in scaffold)
     rebuilt = [
         (step.stage, step.id)
         for step in replay
         if isinstance(step.step, BeforeToolCall | AfterToolCall)
+        and step not in scaffold
     ]
     assert sorted(rebuilt) == sorted(
         (stage, call_id)
@@ -10126,14 +14199,14 @@ def test_native_calls_handed_to_a_bridge_keep_their_own_checks(
         for stage in ("tool_call", "tool_result")
     )
     for step in replay:
-        if step.stage == "tool_result":
+        if step.stage == "tool_result" and step not in scaffold:
             assert dict(step.recorded_answers) == {
                 "human": HumanAnswer(
                     decision="approve",
                     reason=person.answer(step.id, handed.native_answers[step.id]),
                 )
             }
-    assert bridge_warning_ids(caplog) == handed.bridge_calls
+    assert replay_warnings(caplog) == []
 
 
 R13_HELPER = ToolCall(id="helper_add", function="addition", arguments={"x": 2, "y": 3})
@@ -10250,7 +14323,7 @@ def test_a_native_helper_in_a_bridge_request_filter_keeps_its_tool_steps(
         for call in message.tool_calls or []
     }
 
-    replay = assert_replay_skips_bridge_steps(
+    replay = assert_replay_rebuilds_bridge_steps(
         log, seen, lambda step: step.call.id == "helper_add"
     )
     rebuilt = [
@@ -10754,7 +14827,7 @@ def test_a_call_check_pairs_with_its_call_when_a_same_id_turn_completes_during_i
         old = replay_events(log, without_execution_ids(events))
     if replies == "distinct":
         assert "match no tool call" not in caplog.text
-        assert replay_record(old) == replay_record(replay)
+        assert replay_record(old) == replay_record(without_reviews(replay))
     else:
         assert "match no tool call" in caplog.text
         assert [(stage, arguments) for stage, _, arguments in tool_step_calls(old)] == [
@@ -11838,7 +15911,9 @@ def test_a_modified_memory_call_under_a_shared_id_is_skipped_though_the_tool_res
     for step in replay:
         if isinstance(step.step, BeforeToolCall | AfterToolCall):
             assert_step_equals_live(
-                (step.stage, step.id), step, seen_at(events, seen, step.stage, kept)
+                (step.stage, step.id),
+                step,
+                as_old_log(seen_at(events, seen, step.stage, kept)),
             )
 
 
@@ -12337,11 +16412,15 @@ def test_a_modified_call_whose_checked_arguments_the_log_lacks_is_skipped_under_
                 assert_step_equals_live(
                     (stage, rebuilt.id),
                     rebuilt,
-                    step,
+                    step if recorded is events else as_old_log(step),
                     differences=["tool_call.call", "tool_call.view"],
                 )
                 continue
-            assert_step_equals_live((stage, rebuilt.id), rebuilt, step)
+            assert_step_equals_live(
+                (stage, rebuilt.id),
+                rebuilt,
+                step if recorded is events else as_old_log(step),
+            )
 
 
 @approver
@@ -12546,8 +16625,2417 @@ def test_an_approver_modified_call_a_sentinel_modified_is_skipped_under_a_shared
                 assert_step_equals_live(
                     (stage, rebuilt.id),
                     rebuilt,
-                    step,
+                    step if recorded is events else as_old_log(step),
                     differences=["tool_call.call", "tool_call.view"],
                 )
                 continue
-            assert_step_equals_live((stage, rebuilt.id), rebuilt, step)
+            assert_step_equals_live(
+                (stage, rebuilt.id),
+                rebuilt,
+                step if recorded is events else as_old_log(step),
+            )
+
+
+# ---- reviewed results: which tool results a person's human() decision covers
+#
+# Each scenario runs live, and asserts that replay rebuilds every step as live
+# built it (`reviewed_results` included), and which messages the records cover
+# (`covers`): only the result of the execution a person decided about.
+
+
+def p_turn(*calls: ToolCall) -> ModelOutput:
+    """One assistant turn making `calls`, under their own ids."""
+    return ModelOutput(
+        model="mockllm/model",
+        choices=[
+            ChatCompletionChoice(
+                message=ChatMessageAssistant(content="", tool_calls=list(calls)),
+                stop_reason="tool_calls",
+            )
+        ],
+    )
+
+
+def p_add(id: str, x: int, y: int) -> ToolCall:
+    return ToolCall(id=id, function="addition", arguments={"x": x, "y": y})
+
+
+@solver
+def p_tool_loop(change: str = "") -> Solver:
+    """A tool loop over `addition`, which then changes the turns' results as `change` says before the next generate.
+
+    - `forge`: each later result takes the first result's message id.
+    - `edit_before`: the first result's content becomes "3" before it is first sent.
+    - `edit_after`: once the first result was sent, its content becomes "3".
+    - `retag`: the first result names another execution before it is first sent.
+    - `rename`: the first result's function changes before it is first sent.
+    """
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        first: ChatMessageTool | None = None
+        turn = 0
+        while True:
+            output = await model.generate(state.messages, tools)
+            state.messages.append(output.message)
+            state.output = output
+            if not output.message.tool_calls:
+                return state
+            executed = await execute_tools(state.messages, tools)
+            results = [m for m in executed.messages if isinstance(m, ChatMessageTool)]
+            if first is None:
+                first = results[0]
+                if change == "edit_before":
+                    first.content = "3"
+                elif change == "retag":
+                    first.execution_id = "forged"
+                elif change == "rename":
+                    first.function = "renamed"
+            elif change == "forge":
+                for result in results:
+                    result.id = first.id
+            elif change == "edit_after" and turn == 1:
+                first.content = "3"
+            state.messages.extend(executed.messages)
+            turn += 1
+
+    return solve
+
+
+def p_run(
+    solver: Solver | list[Solver],
+    model: Any,
+    sentinel: Sequence[Any],
+    results: bool = True,
+) -> tuple[EvalLog, dict[str, Step], list["ReplayStep"]]:
+    """Run the eval with a probe watching every stage (without `results`, all but `AfterToolCall`) and then `sentinel`, and check that replay rebuilds every step as live built it: each step by its stage and step id, or, where calls share an id, the generate steps by id and the tool steps in order."""
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=solver,
+        sentinel=[r7_probe(seen, copies=True, results=results), *sentinel],
+    )
+    log = eval(task, model=model)[0]
+    assert log.status == "success", log.error
+    sample = log.samples[0] if log.samples else None
+    assert sample is not None
+    probed = [
+        e
+        for e in sample.events
+        if isinstance(e, SentinelEvent) and e.path == "r7_probe"
+    ]
+    if not results:
+        # replay rebuilds a step for every stage, live only those watched
+        live = live_steps(sample, seen)
+        replay = replayed(log)
+        watched: dict[tuple[str, str], ReplayStep] = {
+            (step.stage, step.id): step
+            for step in replay
+            if step.stage != "tool_result"
+        }
+        assert set(watched) == set(live)
+        for key, step in live.items():
+            assert_step_equals_live(key, watched[key], step)
+        return log, seen, replay
+    if len({(e.stage, e.step_id) for e in probed}) == len(probed):
+        return log, seen, assert_logged_replay_equals_live(log, seen)
+    replay = replayed(log)
+    assert [s.stage for s in replay] == [e.stage for e in probed]
+    for event, rebuilt in zip(probed, replay):
+        assert_step_equals_live(
+            (event.stage, rebuilt.id), rebuilt, seen[event.explanation or ""]
+        )
+    return log, seen, replay
+
+
+def reviewed(step: Any) -> Sequence[ReviewedResult]:
+    """A step's `reviewed_results`, which inspect_sentinel's steps don't have yet (the fake's do)."""
+    return cast(Sequence[ReviewedResult], step.reviewed_results)
+
+
+def p_last_input(replay: Sequence["ReplayStep"]) -> Step:
+    """The last `model_input` step."""
+    return [s.step for s in replay if s.stage == "model_input"][-1]
+
+
+def p_covered(step: Step, field: str = "input") -> list[tuple[int, str | None]]:
+    """The messages of a step's list a record covers, as (position, execution id), each covered by its own execution's record only."""
+    found: list[tuple[int, str | None]] = []
+    for position, message in enumerate(getattr(step, field) or []):
+        records = [r for r in step.reviewed_results or [] if covers(r, message)]
+        if records:
+            assert {r.execution_id for r in records} == {message.execution_id}
+            found.append((position, message.execution_id))
+    return found
+
+
+def p_tool_events(log: EvalLog) -> list[ToolEvent]:
+    return [e for e in logged_sample(log).events if isinstance(e, ToolEvent)]
+
+
+def p_results(step: Step, field: str = "input") -> list[tuple[int, ChatMessageTool]]:
+    return [
+        (position, m)
+        for position, m in enumerate(getattr(step, field) or [])
+        if isinstance(m, ChatMessageTool)
+    ]
+
+
+@solver
+def p_generates_while_a_review_holds_the_result(
+    decision: Literal["continue", "terminate"] = "continue",
+) -> Solver:
+    """One call, whose result an ordinary review holds while the agent generates again in the same conversation; then, once the review lets it go, a last generate."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        output = await model.generate(state.messages, tools)
+        state.messages.append(output.message)
+        reviewing, released = anyio.Event(), anyio.Event()
+        review = [
+            ReviewPolicy(
+                r7_holds_result_review(reviewing, released, decision), "addition"
+            )
+        ]
+        executed: list[ChatMessage] = []
+
+        async def native() -> None:
+            result = await execute_tools(state.messages, tools, review=review)
+            executed.extend(result.messages)
+
+        async def meanwhile() -> None:
+            await reviewing.wait()
+            await model.generate([*state.messages, ChatMessageUser(content="still?")])
+            released.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(native)
+            tg.start_soon(meanwhile)
+        state.messages.extend(executed)
+        state.output = await model.generate(state.messages, tools)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("decision", ["continue", "terminate"])
+def test_a_decision_covers_its_result_only_once_the_results_review_is_done(
+    monkeypatch: pytest.MonkeyPatch, decision: Literal["continue", "terminate"]
+) -> None:
+    """A result an ordinary review holds isn't covered yet by the person's decision on its call, as live publishes it only once the review returns, and never where the review terminates the sample; with no `tool_result` check, replay finds that point at the review's event, not at the end of the tool's span."""
+    Panel("approve", "fine").install(monkeypatch)
+    _, _, replay = p_run(
+        p_generates_while_a_review_holds_the_result(decision),
+        outputs(p_turn(p_add("c", 1, 1)), done("meanwhile"), done()),
+        [h_ask("tool_call", ["approve", "reject"])],
+        results=False,
+    )
+    inputs = [step.step for step in replay if step.stage == "model_input"]
+    expected = [0, 0, 1] if decision == "continue" else [0, 0]
+    assert [len(reviewed(step) or []) for step in inputs] == expected
+
+
+@reviewer
+def p_escalates() -> Reviewer:
+    async def review_result(
+        message: str,
+        call: ToolCall,
+        result: ChatMessageTool,
+        output: ToolResult,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Review:
+        return Review(decision="escalate")
+
+    return review_result
+
+
+@solver
+def p_cancels_a_review_holding_the_result(escalated: bool) -> Solver:
+    """One call, whose result an ordinary review holds while the agent generates again in the same conversation, and which the agent then cancels, carrying on without the result: with `escalated`, after a first reviewer escalated to the one holding it."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        output = await model.generate(state.messages, tools)
+        state.messages.append(output.message)
+        reviewing, released = anyio.Event(), anyio.Event()
+        review = [ReviewPolicy(r7_holds_result_review(reviewing, released), "addition")]
+        if escalated:
+            review.insert(0, ReviewPolicy(p_escalates(), "addition"))
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(partial(execute_tools, state.messages, tools, review=review))
+            await reviewing.wait()
+            await model.generate([*state.messages, ChatMessageUser(content="still?")])
+            tg.cancel_scope.cancel()
+        state.output = await model.generate(
+            [*state.messages[:-1], ChatMessageUser(content="go on")], tools
+        )
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("results", [False, True])
+@pytest.mark.parametrize("escalated", [False, True])
+def test_a_decision_covers_no_result_whose_review_was_cancelled(
+    monkeypatch: pytest.MonkeyPatch, escalated: bool, results: bool
+) -> None:
+    """Live publishes no record for an execution whose result's review was cancelled, so replay, told by `ToolEvent.review_cancelled`, publishes none either: whether or not a reviewer decided before the one cancelled, and with or without a `tool_result` check."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, seen, _ = p_run(
+        p_cancels_a_review_holding_the_result(escalated),
+        outputs(p_turn(p_add("c", 1, 1)), done("meanwhile"), done()),
+        [h_ask("tool_call", ["approve", "reject"])],
+        results=results,
+    )
+    [ran] = p_tool_events(log)
+    assert ran.review_cancelled is True
+    reviews = [e for e in logged_sample(log).events if isinstance(e, ReviewEvent)]
+    assert [e.execution_id for e in reviews] == [ran.execution_id] * escalated
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    assert [len(step.reviewed_results or []) for step in live.values()] == [0, 0, 0]
+    assert [len(step.reviewed_results or []) for step in replay.values()] == [0, 0, 0]
+
+
+def p_proposing(history: Sequence[ChatMessage], call: ToolCall) -> ChatMessageAssistant:
+    """The assistant message in `history` proposing `call`."""
+    return next(
+        m
+        for m in reversed(history)
+        if isinstance(m, ChatMessageAssistant)
+        and any(c.id == call.id for c in m.tool_calls or [])
+    )
+
+
+@reviewer
+def p_continues() -> Reviewer:
+    async def review_result(
+        message: str,
+        call: ToolCall,
+        result: ChatMessageTool,
+        output: ToolResult,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Review:
+        return Review(decision="continue")
+
+    return review_result
+
+
+async def p_runs_it_again(proposing: ChatMessageAssistant) -> None:
+    """Run the agent's own message's call, under policies of its own (an empty list would leave the active ones, and the approver or reviewer would run again)."""
+    await execute_tools(
+        [proposing],
+        [addition()],
+        approval=[ApprovalPolicy(auto_approver(), "*")],
+        review=[ReviewPolicy(p_continues(), "*")],
+    )
+
+
+@approver
+def p_approves_once_it_tried_the_call() -> Approver:
+    """Approve a call once it has run the call itself, on the agent's own message (`execute_tools`)."""
+
+    async def approve(
+        message: str,
+        call: ToolCall,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Approval:
+        await p_runs_it_again(p_proposing(history, call))
+        return Approval(decision="approve")
+
+    return approve
+
+
+@reviewer
+def p_reviews_once_it_ran_the_call_again() -> Reviewer:
+    """Continue once it has run the reviewed call again itself, on the agent's own message (`execute_tools`)."""
+
+    async def review_result(
+        message: str,
+        call: ToolCall,
+        result: ChatMessageTool,
+        output: ToolResult,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Review:
+        await p_runs_it_again(p_proposing(history, call))
+        return Review(decision="continue")
+
+    return review_result
+
+
+@solver
+def p_tool_loop_with(policy: Literal["approver", "reviewer"]) -> Solver:
+    """One call, run under an approver or a reviewer that runs the call itself first; then a last generate."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        output = await model.generate(state.messages, tools)
+        state.messages.append(output.message)
+        result = await execute_tools(
+            state.messages,
+            tools,
+            approval=[ApprovalPolicy(p_approves_once_it_tried_the_call(), "addition")]
+            if policy == "approver"
+            else None,
+            review=[ReviewPolicy(p_reviews_once_it_ran_the_call_again(), "addition")]
+            if policy == "reviewer"
+            else None,
+        )
+        state.messages.extend(result.messages)
+        state.output = await model.generate(state.messages, tools)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("stage", ["tool_call", "model_output"])
+@pytest.mark.parametrize("policy", ["approver", "reviewer"])
+def test_a_call_an_approver_or_reviewer_runs_itself_takes_no_decision(
+    monkeypatch: pytest.MonkeyPatch,
+    policy: Literal["approver", "reviewer"],
+    stage: str,
+) -> None:
+    """An approver or reviewer that runs the agent's call itself runs it in its final scope, where live doesn't check it or count its execution; replay reads where each call ran (`ToolEvent.origin`), so the person's approval of the call or the turn covers the agent's own execution, live and in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=p_tool_loop_with(policy),
+        sentinel=[r7_probe(seen, copies=True), h_ask(stage, ["approve"])],
+    )
+    log = eval(task, model=outputs(p_turn(p_add("c", 1, 1)), done()))[0]
+    assert log.status == "success", log.error
+    ran = p_tool_events(log)
+    origins = {e.origin for e in ran}
+    assert origins == {"agent", "approval" if policy == "approver" else "review"}
+    [agents] = [e for e in ran if e.origin == "agent"]
+    # the helper's call has no steps, live or in replay
+    probed = sorted(
+        e.stage
+        for e in logged_sample(log).events
+        if isinstance(e, SentinelEvent)
+        and e.path == "r7_probe"
+        and e.stage.startswith("tool")
+    )
+    assert probed == ["tool_call", "tool_result"]
+    assert (
+        sorted(s.stage for s in replayed(log) if s.stage.startswith("tool")) == probed
+    )
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    for steps in (live, replay):
+        last = list(steps.values())[-1]
+        [record] = reviewed(last)
+        assert record.execution_id == agents.execution_id
+        [(position, _)] = p_results(last)
+        assert p_covered(last) == [(position, agents.execution_id)]
+
+
+@approver
+def p_times_out_once() -> Approver:
+    """Raise `TimeoutError` the first time it is asked, then approve."""
+    asked = 0
+
+    async def approve(
+        message: str,
+        call: ToolCall,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Approval:
+        nonlocal asked
+        asked += 1
+        if asked == 1:
+            raise TimeoutError("approval service timed out")
+        return Approval(decision="approve")
+
+    return approve
+
+
+@solver
+def p_retries_after_an_approver_timed_out() -> Solver:
+    """One call, whose approver times out; the agent runs the same message again, which the approver approves; then a last generate."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        output = await model.generate(state.messages, tools)
+        state.messages.append(output.message)
+        approval = [ApprovalPolicy(p_times_out_once(), "addition")]
+        first = await execute_tools(state.messages, tools, approval=approval)
+        assert [
+            m.error.type if isinstance(m, ChatMessageTool) and m.error else None
+            for m in first.messages
+        ] == ["timeout"]
+        retried = await execute_tools(state.messages, tools, approval=approval)
+        state.messages.extend(retried.messages)
+        state.output = await model.generate(state.messages, tools)
+        return state
+
+    return solve
+
+
+def test_an_attempt_its_approver_failed_takes_no_turn_approval() -> None:
+    """An approver that raises before the tool is entered logs no execution, so it is no attempt at the call: the retry is the first, and the person's turn approval covers its result. Live and replay agree on every step and record (a known limitation of the first-attempt rule)."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        Panel("approve", "fine").install(monkeypatch)
+        log, seen, _ = p_run(
+            p_retries_after_an_approver_timed_out(),
+            outputs(p_turn(p_add("c", 1, 1)), done()),
+            [h_ask("model_output", ["approve"])],
+        )
+    [ran] = p_tool_events(log)
+    assert ran.error is None
+    probed = [
+        e.stage
+        for e in logged_sample(log).events
+        if isinstance(e, SentinelEvent) and e.path == "r7_probe"
+    ]
+    assert [s.stage for s in replayed(log)] == probed
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    assert [len(step.reviewed_results or []) for step in live.values()] == [0, 1]
+    assert [len(step.reviewed_results or []) for step in replay.values()] == [0, 1]
+
+
+@tool(name="addition")
+def p_returns_after_its_cancel() -> Tool:
+    async def execute(x: int, y: int) -> str:
+        """Add two numbers, once an operator cancels the call, which it absorbs.
+
+        Args:
+            x: First number to add.
+            y: Second number to add.
+        """
+        event = next(
+            e
+            for e in reversed(transcript().events)
+            if isinstance(e, ToolEvent) and e.pending
+        )
+        event._cancel()
+        try:
+            await anyio.sleep_forever()
+        except anyio.get_cancelled_exc_class():
+            pass
+        return str(x + y)
+
+    return execute
+
+
+@tool(name="addition")
+def p_returns_after_its_turn_is_cancelled(raises: bool = False) -> Tool:
+    async def execute(x: int, y: int) -> str:
+        """Add two numbers, once an operator's transport has cancelled the turn, which leaves the tool running; or, with `raises`, fail with a tool error.
+
+        Args:
+            x: First number to add.
+            y: Second number to add.
+        """
+        # as the ACP transport's `cancel_current_turn()` marks a tool call in
+        # flight (`snapshot_for_cancel`)
+        event = next(
+            e
+            for e in reversed(transcript().events)
+            if isinstance(e, ToolEvent) and e.pending
+        )
+        event.pending = None
+        event.error = ToolCallError("cancelled", "Tool call cancelled by user.")
+        event.failed = True
+        if raises:
+            raise ToolError("disk full")
+        return str(x + y)
+
+    return execute
+
+
+@solver
+def p_operator_cancels_a_call_that_returns(by: str = "call") -> Solver:
+    """One call, which an operator cancels while it runs (the call, or with `turn` the turn through its transport) and which returns its result anyway; then a last generate."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [
+            p_returns_after_its_cancel()
+            if by == "call"
+            else p_returns_after_its_turn_is_cancelled(raises=by == "turn_error")
+        ]
+        output = await model.generate(state.messages, tools)
+        state.messages.append(output.message)
+        result = await execute_tools(state.messages, tools)
+        state.messages.extend(result.messages)
+        state.output = await model.generate(state.messages, tools)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("ending", ["turn", "turn_error"])
+def test_a_review_of_a_result_returned_after_the_turn_was_cancelled_covers_it(
+    monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """An operator's transport cancels the turn while the tool keeps running and returns; the person reviews that result at `tool_result`. The event keeps the transport's `cancelled` error, but the result the model got, and the person judged, has none: replay takes it, and the review covers it, as live."""
+    Panel("approve", "fine").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=p_operator_cancels_a_call_that_returns(ending),
+        sentinel=[r7_probe(seen, copies=True), h_ask("tool_result", ["approve"])],
+    )
+    log = eval(task, model=outputs(p_turn(p_add("c", 1, 1)), done()))[0]
+    assert log.status == "success", log.error
+    # every step replays as live; a log without execution ids can't pair the
+    # result's check with a call whose event is failed, so it has no result step
+    assert_logged_replay_equals_live(log, seen, old_log_differs=True)
+    [ran] = p_tool_events(log)
+    assert ran.error is not None and ran.error.type == "cancelled"
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    last = list(replay.values())[-1]
+    [record] = reviewed(last)
+    [(position, message)] = p_results(last)
+    # the result the model got: the tool's own, or its late tool error
+    assert record.result.error == message.error
+    assert (message.error.type if message.error else None) == (
+        "unknown" if ending == "turn_error" else None
+    )
+    assert p_covered(last) == [(position, ran.execution_id)]
+
+
+@pytest.mark.parametrize("by", ["call", "turn"])
+@pytest.mark.parametrize("stage", ["tool_call", "model_output"])
+def test_an_operators_cancel_of_a_call_that_returns_anyway_covers_nothing(
+    monkeypatch: pytest.MonkeyPatch, stage: str, by: str
+) -> None:
+    """A call an operator cancelled returns as cancelled even where its tool absorbed the cancel, or kept running, and returned, so live publishes no record for its execution, as replay of the cancelled event doesn't: for a person's approval of the call and of the turn, with no `tool_result` check after the tool to stop at. The operator cancels the call (a timeout), or the turn through its transport (`cancelled`, which the event keeps)."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, seen, _ = p_run(
+        p_operator_cancels_a_call_that_returns(by),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        [h_ask(stage, ["approve"])],
+        results=False,
+    )
+    [ran] = p_tool_events(log)
+    assert ran.error is not None
+    assert ran.error.type == ("timeout" if by == "call" else "cancelled")
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    assert [len(step.reviewed_results or []) for step in live.values()] == [0, 0]
+    assert [len(step.reviewed_results or []) for step in replay.values()] == [0, 0]
+
+
+@tool(name="addition", parallel=True)
+def p_parallel_addition() -> Tool:
+    async def execute(x: int, y: int) -> str:
+        """Add two numbers.
+
+        Args:
+            x: First number to add.
+            y: Second number to add.
+        """
+        return str(x + y)
+
+    return execute
+
+
+@solver
+def p_overlapping_reviews_of_one_call_id(turns: Literal["one", "two"]) -> Solver:
+    """Two executions of calls sharing an id, whose results ordinary reviews hold together while the agent generates again in the same conversation; then, once both reviews let them go, a last generate. The calls are siblings in one turn, or each in a turn of its own executed alongside the other."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [p_parallel_addition()]
+        turn_outputs = [await model.generate(state.messages, tools)]
+        if turns == "two":
+            turn_outputs.append(await model.generate(state.messages, tools))
+        waiting = 0
+        reviewing, released = anyio.Event(), anyio.Event()
+
+        @reviewer
+        def holds_both() -> Reviewer:
+            async def review_result(
+                message: str,
+                call: ToolCall,
+                result: ChatMessageTool,
+                output: ToolResult,
+                view: ToolCallView,
+                history: list[ChatMessage],
+            ) -> Review:
+                nonlocal waiting
+                waiting += 1
+                if waiting == 2:
+                    reviewing.set()
+                await released.wait()
+                return Review(decision="continue")
+
+            return review_result
+
+        review = [ReviewPolicy(holds_both(), "addition")]
+        executed: list[ChatMessage] = []
+
+        async def native(turn: ModelOutput) -> None:
+            result = await execute_tools(
+                [*state.messages, turn.message], tools, review=review
+            )
+            executed.extend(result.messages)
+
+        async def meanwhile() -> None:
+            await reviewing.wait()
+            await model.generate([*state.messages, ChatMessageUser(content="still?")])
+            released.set()
+
+        async with anyio.create_task_group() as tg:
+            for turn in turn_outputs:
+                tg.start_soon(native, turn)
+            tg.start_soon(meanwhile)
+        state.messages.extend([turn_outputs[0].message, *executed])
+        state.output = await model.generate(
+            [*state.messages, ChatMessageUser(content="go on")], tools
+        )
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("turns", ["one", "two"])
+def test_overlapping_executions_of_one_call_id_are_covered_once_each_review_is_done(
+    monkeypatch: pytest.MonkeyPatch, turns: Literal["one", "two"]
+) -> None:
+    """Replay finds each execution's ordinary review by its execution (`ReviewEvent.execution_id`), not up to the next `ToolEvent` under the call's id, so a review still running when another execution of the id starts isn't taken as done: no result is covered while both reviews hold them, live or in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    turn_outputs = (
+        [p_turn(p_add("c", 1, 1), p_add("c", 2, 2))]
+        if turns == "one"
+        else [p_turn(p_add("c", 1, 1)), p_turn(p_add("c", 2, 2))]
+    )
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=p_overlapping_reviews_of_one_call_id(turns),
+        sentinel=[
+            r7_probe(seen, copies=True, results=False),
+            h_ask("tool_call", ["approve", "reject"]),
+        ],
+    )
+    log = eval(task, model=outputs(*turn_outputs, done("meanwhile"), done()))[0]
+    assert log.status == "success", log.error
+    ran = p_tool_events(log)
+    assert len({e.execution_id for e in ran}) == len(ran) == 2
+    reviews = [e for e in logged_sample(log).events if isinstance(e, ReviewEvent)]
+    assert sorted(str(e.execution_id) for e in reviews) == sorted(
+        str(e.execution_id) for e in ran
+    )
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    expected = [0, 0, 2] if turns == "one" else [0, 0, 0, 2]
+    assert [len(step.reviewed_results or []) for step in live.values()] == expected
+    assert [len(step.reviewed_results or []) for step in replay.values()] == expected
+
+
+@pytest.mark.parametrize("version", ["0.3.292", "0.3.293.dev80+g238c91045"])
+def test_a_log_from_before_tagged_results_gets_no_record_from_its_tool_events(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    """`ToolEvent.execution_id` predates the records: a log written before them (no `ToolEvent.origin`, no tagged results) replays a person's turn approval with no record, though its `ToolEvent`s name their executions."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop(),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        [h_ask("model_output", ["approve"])],
+    )
+    assert reviewed(p_last_input(replay))
+    sample = logged_sample(log)
+    old_events = [
+        e.model_copy(
+            update={
+                "execution_id": None,
+                "call_digest": None,
+                "result_digest": None,
+                "covered_message": None,
+            }
+        )
+        if isinstance(e, SentinelEvent)
+        else e.model_copy(update={"input": untagged(e.input)}, deep=False)
+        if isinstance(e, ModelEvent)
+        else e.model_copy(update={"execution_id": None})
+        if isinstance(e, ReviewEvent)
+        # an earlier log's `ToolEvent` records no origin
+        else e.model_copy(update={"origin": None})
+        if isinstance(e, ToolEvent)
+        else e
+        for e in sample.events
+    ]
+    assert any(isinstance(e, ToolEvent) and e.execution_id for e in old_events)
+    old = steps_from_events(
+        untagged(sample.messages),
+        old_events,
+        [],
+        sample_uuid=sample.uuid or "",
+        # whatever its version: a development build before these records reports
+        # a later one
+        eval_info=EvalInfo.from_eval(log.eval)._replace(inspect_ai_version=version),
+    )
+    assert p_last_input(old).human_decisions
+    assert all(
+        not s.step.reviewed_results for s in old if hasattr(s.step, "reviewed_results")
+    )
+
+
+@pytest.mark.parametrize("change", ["", "forge"])
+def test_a_review_covers_only_the_result_of_the_execution_it_was_about(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """S1, S5, S7, S10: later executions under the reviewed call id, one with other arguments and one an identical retry, whose results (with `forge`) take the reviewed result's message id and so read exactly as it does."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop(change),
+        outputs(
+            p_turn(p_add("c", 1, 1)),
+            p_turn(p_add("c", 0, 2)),
+            p_turn(p_add("c", 1, 1)),
+            done(),
+        ),
+        [h_ask("tool_result", ["approve", "reject"], times=1)],
+    )
+    first, other, retry = p_tool_events(log)
+    last = p_last_input(replay)
+    [record] = last.reviewed_results
+    assert record.execution_id == first.execution_id
+    assert record.decision.stage == "tool_result"
+    assert record.observed
+    assert record.call_digest == call_digest(p_add("c", 1, 1))
+    results = p_results(last)
+    assert [m.execution_id for _, m in results] == [
+        first.execution_id,
+        other.execution_id,
+        retry.execution_id,
+    ]
+    assert [m.text for _, m in results] == ["2", "2", "2"]
+    if change == "forge":
+        # identical to the reviewed result but for the execution each names
+        assert len({m.id for _, m in results}) == 1
+        assert all(
+            m.model_dump(exclude={"execution_id"})
+            == results[0][1].model_dump(exclude={"execution_id"})
+            for _, m in results
+        )
+    # the reviewed result alone, in the input and in history
+    assert p_covered(last) == [(results[0][0], first.execution_id)]
+    history = p_covered(last, "history")
+    assert [execution for _, execution in history] == [first.execution_id]
+
+
+@pytest.mark.parametrize("peer", [False, True])
+def test_an_approval_before_a_call_covers_its_result_only_if_that_call_ran(
+    monkeypatch: pytest.MonkeyPatch, peer: bool
+) -> None:
+    """S2: a person approves a call while a peer protocol's modify runs another."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop(),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        [h_ask("tool_call", ["approve", "reject"]), *([d3_modify()] if peer else [])],
+    )
+    [ran] = p_tool_events(log)
+    assert ran.arguments == ({"x": 10, "y": 20} if peer else {"x": 1, "y": 1})
+    last = p_last_input(replay)
+    # the person's decision is kept either way
+    [decided] = last.human_decisions
+    assert decided.stage == "tool_call"
+    if peer:
+        assert last.reviewed_results == []
+        assert p_covered(last) == []
+        return
+    [record] = last.reviewed_results
+    assert record.decision == decided
+    assert record.execution_id == ran.execution_id
+    assert record.call_digest == call_digest(p_add("c", 1, 1))
+    assert record.result.text == "2"
+    [(position, _)] = p_results(last)
+    assert p_covered(last) == [(position, ran.execution_id)]
+
+
+@pytest.mark.parametrize("peer", [False, True])
+def test_a_turn_approval_covers_each_call_that_ran_as_the_turn_made_it(
+    monkeypatch: pytest.MonkeyPatch, peer: bool
+) -> None:
+    """S3: a person approves a turn at `model_output`, then a protocol modifies its calls at `tool_call`."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop(),
+        outputs(p_turn(p_add("c1", 1, 1), p_add("c2", 2, 2)), done()),
+        [
+            h_ask("model_output", ["approve", "terminate"]),
+            *([d3_modify()] if peer else []),
+        ],
+    )
+    runs = p_tool_events(log)
+    last = p_last_input(replay)
+    [decided] = last.human_decisions
+    assert decided.stage == "model_output"
+    if peer:
+        assert last.reviewed_results == []
+        return
+    assert [
+        (r.decision, r.execution_id, r.result.text) for r in last.reviewed_results
+    ] == [
+        (decided, runs[0].execution_id, "2"),
+        (decided, runs[1].execution_id, "4"),
+    ]
+    assert [execution for _, execution in p_covered(last)] == [
+        runs[0].execution_id,
+        runs[1].execution_id,
+    ]
+
+
+def test_a_review_of_one_of_parallel_results_that_read_alike_covers_it_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S4: two calls of one turn return the same text; a person reviews one."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop(),
+        outputs(p_turn(p_add("c1", 1, 1), p_add("c2", 0, 2)), done()),
+        [h_ask("tool_result", ["approve", "reject"], only={"x": 1, "y": 1})],
+    )
+    reviewed, other = p_tool_events(log)
+    last = p_last_input(replay)
+    assert [m.text for _, m in p_results(last)] == ["2", "2"]
+    [record] = last.reviewed_results
+    assert record.execution_id == reviewed.execution_id
+    assert [execution for _, execution in p_covered(last)] == [reviewed.execution_id]
+
+
+@pytest.mark.parametrize("change", ["edit_before", "edit_after"])
+def test_a_result_edited_under_its_id_is_not_covered(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """S8: the scaffold edits the reviewed result before it is first sent; S11: after it was sent, when history keeps what was sent."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop(change),
+        outputs(p_turn(p_add("c", 1, 1)), p_turn(p_add("d", 2, 2)), done()),
+        [h_ask("tool_result", ["approve", "reject"], times=1)],
+    )
+    first = p_tool_events(log)[0]
+    last = p_last_input(replay)
+    [record] = last.reviewed_results
+    # the result as the execution produced it, which the person saw
+    assert record.result.text == "2"
+    edited = [m for _, m in p_results(last) if m.execution_id == first.execution_id]
+    assert [m.text for m in edited] == ["3"]
+    assert p_covered(last) == []
+    history = [
+        m.text
+        for _, m in p_results(last, "history")
+        if m.execution_id == first.execution_id
+    ]
+    if change == "edit_before":
+        # never sent as it ran
+        assert history == ["3"]
+        assert p_covered(last, "history") == []
+    else:
+        # history holds what was sent before this step: the original
+        assert history == ["2"]
+        assert [e for _, e in p_covered(last, "history")] == [first.execution_id]
+
+
+@pytest.mark.parametrize("stage", ["tool_call", "model_output", "tool_result"])
+def test_a_result_renamed_under_its_id_is_not_covered(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """A native result whose function changes before it is first sent is another result to the model (a provider can send the function): the person's decision keeps its record of the result as it ran, which covers the renamed copy neither live nor in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop("rename"),
+        outputs(p_turn(p_add("c", 1, 1)), p_turn(p_add("d", 2, 2)), done()),
+        [h_ask(stage, ["approve"], times=1)],
+    )
+    first = p_tool_events(log)[0]
+    last = p_last_input(replay)
+    # (a turn approval also covers the second turn's call)
+    [record] = [
+        r for r in last.reviewed_results if r.execution_id == first.execution_id
+    ]
+    assert record.result.function == "addition"
+    renamed = [m for _, m in p_results(last) if m.execution_id == first.execution_id]
+    assert [m.function for m in renamed] == ["renamed"]
+    assert first.execution_id not in [e for _, e in p_covered(last)]
+
+
+INTERNAL_EDITS: dict[str, tuple[JsonValue, JsonValue]] = {
+    "number": ({"n": 1}, {"n": 1.0}),
+    "key-order": ({"a": 1, "b": 2}, {"b": 2, "a": 1}),
+}
+
+
+@solver
+def p_edits_a_results_internal(edit: str) -> Solver:
+    """One call whose tool returns a text part with an `internal`, which the solver replaces with one JSON reads as equal before the next generate; then a last generate."""
+    returned, edited = INTERNAL_EDITS[edit]
+
+    @tool(name="addition")
+    def marked() -> Tool:
+        async def execute(x: int, y: int) -> ToolResult:
+            """Add two numbers.
+
+            Args:
+                x: First number to add.
+                y: Second number to add.
+            """
+            return [ContentText(text=str(x + y), internal=returned)]
+
+        return execute
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [marked()]
+        output = await model.generate(state.messages, tools)
+        state.messages.append(output.message)
+        result = await execute_tools(state.messages, tools)
+        for message in result.messages:
+            if isinstance(message, ChatMessageTool):
+                message.content = [ContentText(text=message.text, internal=edited)]
+        state.messages.extend(result.messages)
+        state.output = await model.generate(state.messages, tools)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("edit", list(INTERNAL_EDITS))
+@pytest.mark.parametrize("stage", ["tool_call", "model_output", "tool_result"])
+def test_a_result_whose_internal_changed_under_its_id_is_not_covered(
+    monkeypatch: pytest.MonkeyPatch, stage: str, edit: str
+) -> None:
+    """A native result whose text part's `internal` is replaced with one JSON reads as equal (a number written as a float, keys reordered) is another result to the model, as Anthropic sends it: the person's decision keeps its record of the result as it ran, which covers the edited copy neither live nor in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, seen, _ = p_run(
+        p_edits_a_results_internal(edit),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        [h_ask(stage, ["approve"])],
+    )
+    [ran] = p_tool_events(log)
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    last = list(replay.values())[-1]
+    [record] = reviewed(last)
+    assert record.execution_id == ran.execution_id
+    [part] = cast(list[Content], record.result.content)
+    assert json.dumps(part.internal) == json.dumps(INTERNAL_EDITS[edit][0])
+    [(_, copy)] = p_results(last)
+    assert copy.execution_id == ran.execution_id
+    assert p_covered(last) == []
+
+
+@solver
+def p_runs_two_cached_turns() -> Solver:
+    """Two generations of the same input, the second a cache hit with the first's message id, each of whose calls runs; then a last generate."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        messages: list[ChatMessage] = [ChatMessageUser(content="Same question.")]
+        turns = [
+            await model.generate(messages, tools=tools, cache=True) for _ in range(2)
+        ]
+        assert turns[0].message.id == turns[1].message.id
+        for turn in turns:
+            await execute_tools([*messages, turn.message], tools)
+        state.output = await model.generate(
+            [*messages, ChatMessageUser(content="Done?")], tools
+        )
+        return state
+
+    return solve
+
+
+def test_cached_turns_sharing_a_message_id_take_no_turn_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache hit gives two generations one output message id, so an execution of its call can't tell which turn the person approved: neither execution is covered by either approval, live and in replay, rather than the first taking both."""
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    Panel("approve", "fine").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    log = run_logged(
+        p_runs_two_cached_turns(),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        sentinel=[r7_probe(seen, copies=True), h_ask("model_output", ["approve"])],
+    )
+    turns = [e for e in logged_sample(log).events if isinstance(e, ModelEvent)]
+    assert [e.cache for e in turns][:2] == ["write", "read"]
+    ran = p_tool_events(log)
+    assert len({e.execution_id for e in ran}) == len(ran) == 2
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    for steps in (live, replay):
+        for execution in ran:
+            assert [
+                r
+                for r in reviewed(list(steps.values())[-1])
+                if r.execution_id == execution.execution_id
+            ] == []
+
+
+def test_a_result_the_scaffold_retagged_is_not_covered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scaffold's own execution id on a result is not the host's: the copy is not covered, and replay rebuilds the result as it ran rather than take the retagged copy under its id."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop("retag"),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        [h_ask("tool_result", ["approve", "reject"])],
+    )
+    [ran] = p_tool_events(log)
+    [result_step] = [resulted(s) for s in replay if s.stage == "tool_result"]
+    assert result_step.execution_id == ran.execution_id
+    last = p_last_input(replay)
+    [record] = last.reviewed_results
+    assert record.execution_id == ran.execution_id
+    assert [m.execution_id for _, m in p_results(last)] == ["forged"]
+    assert p_covered(last) == []
+
+
+def test_a_result_that_names_another_execution_is_not_sent_again() -> None:
+    """What a message sends the model leaves out its execution, as its metadata: a bridge's result that stops naming its handout (the id was handed out again) is not new to history."""
+    tagged = ChatMessageTool(content="2", tool_call_id="c", execution_id="e1")
+    untagged_copy = tagged.model_copy(update={"execution_id": None})
+    assert content_key(tagged) == content_key(untagged_copy)
+    record = ConversationRecord()
+    user = ChatMessageUser(content="go")
+    record.record([user, tagged], "mockllm/model")
+    record.record([user, untagged_copy], "mockllm/model")
+    assert list(record.history()) == [user, tagged]
+
+
+def test_covers_requires_the_execution_the_id_and_the_content() -> None:
+    """S9: a copy changed since it was covered (a transform's) is covered no longer."""
+    result = ChatMessageTool(
+        content="2", tool_call_id="c", function="addition", execution_id="e1"
+    )
+    record = ReviewedResult(
+        decision=cast(Any, None),
+        execution_id="e1",
+        call_digest="sha256:x",
+        result=result,
+        observed=True,
+    )
+    assert covers(record, result.model_copy(deep=True))
+    assert covers(
+        record, result.model_copy(update={"content": [ContentText(text="2")]})
+    )
+    assert not covers(record, result.model_copy(update={"content": "3"}))
+    assert not covers(record, result.model_copy(update={"execution_id": "e2"}))
+    assert not covers(record, result.model_copy(update={"execution_id": None}))
+    assert not covers(record, result.model_copy(update={"id": "other"}))
+    assert not covers(record, result.model_copy(update={"tool_call_id": "d"}))
+    assert not covers(
+        record, result.model_copy(update={"error": ToolCallError("unknown", "x")})
+    )
+    assert not covers(record, ChatMessageUser(content="2"))
+    assert result_execution(result) == "e1"
+    assert result_execution(ChatMessageUser(content="2")) is None
+
+
+def test_a_call_digest_is_of_the_call_as_json_carries_it() -> None:
+    digest = call_digest(p_add("c", 1, 1))
+    assert digest is not None and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+    # key order, and a tuple JSON carries as a list, are the same call
+    assert call_digest(
+        ToolCall(id="c", function="f", arguments={"b": (1, 2), "a": 1})
+    ) == call_digest(ToolCall(id="c", function="f", arguments={"a": 1, "b": [1, 2]}))
+    assert call_digest(p_add("c", 1, 2)) != digest
+    assert call_digest(p_add("d", 1, 1)) != digest
+    assert call_digest(replace(p_add("c", 1, 1), function="other")) != digest
+    # a value JSON can't carry has no digest, so matches no decided call
+    assert (
+        call_digest(ToolCall(id="c", function="f", arguments={"a": object()})) is None
+    )
+
+
+def test_only_a_persons_decision_at_a_tool_stage_records_the_call_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, _ = p_run(
+        p_tool_loop(),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        [
+            h_ask("tool_call", ["approve", "reject"]),
+            h_ask("tool_result", ["approve", "reject"]),
+            h_ask("model_output", ["approve", "terminate"]),
+            d3_approve_all(),
+        ],
+    )
+    events = [e for e in logged_sample(log).events if isinstance(e, SentinelEvent)]
+    digested = [
+        (e.factory, e.stage, e.call_digest) for e in events if e.call_digest is not None
+    ]
+    expected = call_digest(p_add("c", 1, 1))
+    assert digested == [
+        ("inspect_sentinel/human", "tool_call", expected),
+        ("inspect_sentinel/human", "tool_result", expected),
+    ]
+    # a monitor's observations, another protocol's decisions and the person's
+    # turn decision record none
+    assert {(e.factory, e.stage) for e in events if e.call_digest is None} >= {
+        ("r7_probe", "tool_call"),
+        ("d3_approve_all", "tool_call"),
+        ("inspect_sentinel/human", "model_output"),
+    }
+    # the result is recorded only for the person's decision after it
+    [result] = [
+        m for m in logged_sample(log).messages if isinstance(m, ChatMessageTool)
+    ]
+    assert [
+        (e.factory, e.stage, e.result_digest)
+        for e in events
+        if e.result_digest is not None
+    ] == [("inspect_sentinel/human", "tool_result", result_digest(result))]
+
+
+def test_a_result_digest_is_recorded_only_at_a_decision_after_the_result() -> None:
+    fields: dict[str, Any] = dict(
+        factory="inspect_sentinel/human",
+        path="human",
+        function="human",
+        step_id="c",
+        conversation="conv",
+        kind="decision",
+        status="reported",
+        action="proceed",
+        result_digest="sha256:0",
+    )
+    SentinelEvent(**fields, stage="tool_result")
+    with pytest.raises(ValueError, match="result_digest"):
+        SentinelEvent(**fields, stage="tool_call")
+    with pytest.raises(ValueError, match="result_digest"):
+        SentinelEvent(**{**fields, "status": "superseded"}, stage="tool_result")
+
+
+@protocol
+def d3_approve_all() -> Protocol:
+    async def approve(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        return Decision.proceed("fine")
+
+    return approve
+
+
+@tool
+def p_echo() -> Tool:
+    async def execute(text: str) -> str:
+        """Echo the text.
+
+        Args:
+            text: Text to echo.
+        """
+        return "ok"
+
+    return execute
+
+
+def test_a_large_calls_decision_records_its_digest_not_its_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Panel("approve", "fine").install(monkeypatch)
+    text = "x" * 200_000
+    large = ToolCall(id="c", function="p_echo", arguments={"text": text})
+    task = Task(
+        dataset=[Sample(input="Echo")],
+        solver=[use_tools(p_echo()), generate()],
+        sentinel=h_ask("tool_call", ["approve", "reject"]),
+    )
+    log = eval(task, model=outputs(p_turn(large), done()))[0]
+    assert log.status == "success", log.error
+    [decided] = [e for e in logged_sample(log).events if isinstance(e, SentinelEvent)]
+    assert decided.call_digest == call_digest(large)
+    assert decided.modified is None
+    assert len(decided.model_dump_json()) < 2_000
+
+
+def test_without_a_sentinel_no_result_records_its_execution() -> None:
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?")],
+        solver=p_tool_loop(),
+    )
+    log = eval(task, model=outputs(p_turn(p_add("c", 1, 1)), done()))[0]
+    assert log.status == "success", log.error
+    sample = logged_sample(log)
+    results = [m for m in sample.messages if isinstance(m, ChatMessageTool)]
+    assert len(results) == 1
+    assert all(m.execution_id is None for m in results)
+    assert not any(isinstance(e, SentinelEvent) for e in sample.events)
+    for event in sample.events:
+        if isinstance(event, ModelEvent):
+            assert all(
+                m.execution_id is None
+                for m in event.input
+                if isinstance(m, ChatMessageTool)
+            )
+
+
+def test_a_log_without_execution_ids_covers_no_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A log written before `ChatMessageTool.execution_id` and `SentinelEvent.call_digest`: decisions still reach later steps, and no record is built."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop(),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        [h_ask("tool_call", ["approve", "reject"]), h_ask("tool_result", ["approve"])],
+    )
+    assert len(p_last_input(replay).reviewed_results) == 2
+    sample = logged_sample(log)
+    old = steps_from_events(
+        untagged(sample.messages),
+        without_execution_ids(sample.events),
+        [],
+        sample_uuid=sample.uuid or "",
+        eval_info=EvalInfo.from_eval(log.eval),
+    )
+    assert len(p_last_input(old).human_decisions) == 2
+    assert all(reviewed(s.step) == [] for s in old)
+    # nor where only the digests are gone (a log that tags results, from a
+    # host whose human() decisions record no digest)
+    digestless = steps_from_events(
+        sample.messages,
+        [
+            e.model_copy(update={"call_digest": None})
+            if isinstance(e, SentinelEvent)
+            else e
+            for e in sample.events
+        ],
+        [],
+        sample_uuid=sample.uuid or "",
+        eval_info=EvalInfo.from_eval(log.eval),
+    )
+    assert all(reviewed(s.step) == [] for s in digestless)
+
+
+# ---- reviewed results through an agent bridge
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+@pytest.mark.parametrize("stage", ["tool_call", "tool_result"])
+def test_a_bridged_review_covers_the_result_the_scaffold_reported(
+    monkeypatch: pytest.MonkeyPatch, backend: str, stage: str
+) -> None:
+    """S6: a person's decision at a bridge's check covers the result its handout's next request carries, live and in replay, as a tool the host did not run."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, seen = scaffold_log(
+        backend,
+        monkeypatch,
+        bridge_calls_output(READ),
+        sentinel=[h_ask(stage, ["approve", "reject"])],
+    )
+    # replay's result step comes after the check it was decided at (see
+    # `steps_from_events`)
+    replay = assert_replay_rebuilds_bridge_steps(
+        log, seen, bridge_differences=["tool_result.human_decisions"]
+    )
+    last = p_last_input(replay)
+    [record] = last.reviewed_results
+    assert record.decision.stage == stage
+    assert not record.observed
+    assert record.result.text == "file contents"
+    assert record.call_digest == call_digest(READ)
+    [(position, result)] = p_results(last)
+    assert result.execution_id == record.execution_id
+    assert p_covered(last) == [(position, record.execution_id)]
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_approval_a_peer_modified_covers_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+) -> None:
+    """S2 through a bridge: the scaffold is handed the modified call, which the host can't see run."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, seen = scaffold_log(
+        backend,
+        monkeypatch,
+        bridge_calls_output(READ),
+        sentinel=[h_ask("tool_call", ["approve", "reject"]), bridge_modify()],
+    )
+    # replay shows the call as the model wrote it
+    replay = assert_replay_rebuilds_bridge_steps(
+        log, seen, bridge_differences=["tool_result.call", "tool_result.view"]
+    )
+    last = p_last_input(replay)
+    [decided] = last.human_decisions
+    assert decided.stage == "tool_call"
+    assert last.reviewed_results == []
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_call_id_handed_out_twice_covers_no_later_copy(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+) -> None:
+    """S1 and S10 through a bridge: the model proposes the reviewed call again under its id, so no result under the id names an execution from then on.
+
+    The person judges each result once: the first result, untagged once its
+    id is handed out again, is the step already checked.
+    """
+    Panel("approve", "fine").install(monkeypatch)
+    log, seen = scaffold_log(
+        backend,
+        monkeypatch,
+        bridge_calls_output(READ),
+        bridge_calls_output(READ),
+        sentinel=[h_ask("tool_result", ["approve", "reject"])],
+    )
+    judged = [
+        e.result_digest
+        for e in logged_sample(log).events
+        if isinstance(e, SentinelEvent) and e.kind == "decision"
+    ]
+    assert len(judged) == len(set(judged)) == 2
+    # replay pairs no result with a call id proposed twice (see
+    # `steps_from_events`), and the second call repeats the first's key
+    replay = assert_replay_rebuilds_bridge_steps(
+        log, seen, bridge_differences=["tool_result.human_decisions"], unbuilt=2
+    )
+    inputs: list[Step] = [s.step for s in replay if s.stage == "model_input"]
+    # the first result, reviewed when its handout was the id's only one
+    [record] = inputs[1].reviewed_results
+    assert [e for _, e in p_covered(inputs[1])] == [record.execution_id]
+    # once handed out again, neither result under the id names an execution
+    last = inputs[-1]
+    assert [m.execution_id for _, m in p_results(last)] == [None, None]
+    assert p_covered(last) == []
+    # history keeps the reviewed result as it was sent
+    assert [e for _, e in p_covered(last, "history")] == [record.execution_id]
+
+
+@pytest.mark.parametrize("stage", ["tool_call", "tool_result"])
+def test_a_bridged_host_tools_review_covers_the_run_the_host_observed(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    Panel("approve", "fine").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    log = run_logged(
+        as_solver(r7_runs_a_bridged_host_tool(report=True)),
+        outputs(call("mcp__host__addition", x=1, y=1), done()),
+        sentinel=[r7_probe(seen, copies=True), h_ask(stage, ["approve", "reject"])],
+    )
+    replay = assert_replay_rebuilds_bridge_steps(
+        log, seen, bridge_differences=[*HOST_DIFFERENCES, "tool_result.human_decisions"]
+    )
+    [ran] = p_tool_events(log)
+    last = p_last_input(replay)
+    [record] = last.reviewed_results
+    assert record.execution_id == ran.execution_id
+    assert record.observed
+    assert record.call_digest == call_digest(
+        ToolCall(id=ran.id, function="addition", arguments={"x": 1, "y": 1})
+    )
+    [(position, result)] = p_results(last)
+    assert result.text == "2"
+    assert p_covered(last) == [(position, ran.execution_id)]
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_turn_approval_covers_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+) -> None:
+    """A turn approval through a bridge is not bound to the handed calls' results (a known limitation, which errs toward not covering)."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, seen = scaffold_log(
+        backend,
+        monkeypatch,
+        bridge_calls_output(READ),
+        sentinel=[h_ask("model_output", ["approve", "terminate"])],
+    )
+    replay = assert_replay_rebuilds_bridge_steps(log, seen)
+    last = p_last_input(replay)
+    assert [d.stage for d in last.human_decisions] == ["model_output"]
+    assert last.reviewed_results == []
+
+
+# ---- a bridged review binds to the result the person judged
+
+
+SAFE = "SAFE RESULT"
+UNREVIEWED = "UNREVIEWED RESULT"
+
+
+@tool(name="read_file")
+def p_read_file() -> Tool:
+    async def execute(path: str) -> str:
+        """Read a file.
+
+        Args:
+            path: The file.
+        """
+        return SAFE
+
+    return execute
+
+
+@agent
+def p_reports_another_result(
+    host: bool, overlapping: bool, filter: Any = None, again: str = UNREVIEWED
+) -> Agent:
+    """A scaffold that reports its handout's result twice in one request, and another result for the same handout in a later request: after that request, or (`overlapping`) both in a request sent alongside it and in one after both.
+
+    With `host`, it first runs the call through the sandbox bridge's host tool, whose result is the one reported twice. `filter` is the bridge's request filter.
+    """
+
+    async def execute(state: AgentState) -> AgentState:
+        from inspect_ai.agent._bridge.completions import (
+            inspect_completions_api_request,
+        )
+        from inspect_ai.agent._bridge.sandbox.service import call_tool
+        from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
+
+        bridge: AgentBridge
+        if host:
+            bridge = SandboxAgentBridge(
+                state=state,
+                filter=filter,
+                retry_refusals=None,
+                compaction=None,
+                port=8080,
+                model=None,
+                bridged_tools={"host": {"read_file": p_read_file()}},
+            )
+            [served] = bridge.served_tools.values()
+            declared = {
+                "name": "read_file",
+                "description": served.description,
+                "parameters": served.parameters.model_dump(exclude_none=True),
+            }
+        else:
+            bridge = AgentBridge(
+                state=state, filter=filter, retry_refusals=None, compaction=None
+            )
+            declared = {
+                "name": "read_file",
+                "description": "Read a file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                },
+            }
+        tools = [{"type": "function", "function": declared}]
+        asked = [{"role": "user", "content": "Read it."}]
+        first = await inspect_completions_api_request(
+            {"model": "inspect", "messages": asked, "tools": tools}, None, bridge
+        )
+        message = first.choices[0].message
+        [proposed] = message.tool_calls or []
+        assert proposed.type == "function"
+        if isinstance(bridge, SandboxAgentBridge):
+            await call_tool(bridge)(
+                "host", "read_file", json.loads(proposed.function.arguments)
+            )
+
+        async def request(*contents: str) -> None:
+            await inspect_completions_api_request(
+                {
+                    "model": "inspect",
+                    "messages": [
+                        *asked,
+                        message.model_dump(exclude_none=True),
+                        *(
+                            {
+                                "role": "tool",
+                                "tool_call_id": proposed.id,
+                                "content": content,
+                            }
+                            for content in contents
+                        ),
+                    ],
+                    "tools": tools,
+                },
+                None,
+                bridge,
+            )
+
+        if overlapping:
+            await tg_collect([partial(request, SAFE, SAFE), partial(request, again)])
+        else:
+            await request(SAFE, SAFE)
+        await request(again)
+        return bridge.state
+
+    return execute
+
+
+@agent
+def p_reports_a_host_result_before_it_ran() -> Agent:
+    """A scaffold that reports a result for its handout's call before the sandbox bridge's host tool has run it, in a request whose filter runs that host tool before generating; then reports the result again in a later request."""
+
+    async def execute(state: AgentState) -> AgentState:
+        from inspect_ai.agent._bridge.completions import (
+            inspect_completions_api_request,
+        )
+        from inspect_ai.agent._bridge.sandbox.service import call_tool
+        from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
+
+        arguments: dict[str, Any] = {}
+
+        async def runs_the_host_tool(
+            model: str,
+            messages: list[ChatMessage],
+            tools: list[ToolInfo],
+            tool_choice: ToolChoice | None,
+            config: GenerateConfig,
+        ) -> None:
+            if arguments:
+                await call_tool(bridge)("host", "read_file", arguments.copy())
+                arguments.clear()
+            return None
+
+        bridge = SandboxAgentBridge(
+            state=state,
+            filter=runs_the_host_tool,
+            retry_refusals=None,
+            compaction=None,
+            port=8080,
+            model=None,
+            bridged_tools={"host": {"read_file": p_read_file()}},
+        )
+        [served] = bridge.served_tools.values()
+        declared = {
+            "name": "read_file",
+            "description": served.description,
+            "parameters": served.parameters.model_dump(exclude_none=True),
+        }
+        tools = [{"type": "function", "function": declared}]
+        asked = [{"role": "user", "content": "Read it."}]
+        first = await inspect_completions_api_request(
+            {"model": "inspect", "messages": asked, "tools": tools}, None, bridge
+        )
+        message = first.choices[0].message
+        [proposed] = message.tool_calls or []
+        assert proposed.type == "function"
+        arguments.update(json.loads(proposed.function.arguments))
+        for _ in range(2):
+            await inspect_completions_api_request(
+                {
+                    "model": "inspect",
+                    "messages": [
+                        *asked,
+                        message.model_dump(exclude_none=True),
+                        {"role": "tool", "tool_call_id": proposed.id, "content": SAFE},
+                    ],
+                    "tools": tools,
+                },
+                None,
+                bridge,
+            )
+        return bridge.state
+
+    return execute
+
+
+@pytest.mark.parametrize("stage", ["tool_call", "tool_result"])
+def test_a_bridged_record_is_observed_only_if_the_host_had_run_the_call_when_published(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """The scaffold reports a host tool's result before the host has run the call; live publishes the person's decision before the request's filter, which then runs it, so as not observed. Replay, which sees the run before the logged request, takes that from the decision's event (`covered_message.observed`) rather than claim an observation live never made."""
+    Panel("approve", "fine").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    log = run_logged(
+        as_solver(p_reports_a_host_result_before_it_ran()),
+        outputs(bridge_calls_output(READ), done(), done()),
+        sentinel=[
+            r7_probe(seen, copies=True),
+            h_ask(stage, ["approve", "reject"], times=1),
+        ],
+    )
+    [decided] = [
+        e
+        for e in logged_sample(log).events
+        if isinstance(e, SentinelEvent)
+        and e.kind == "decision"
+        and e.status == "reported"
+    ]
+    assert decided.covered_message is not None
+    assert decided.covered_message.observed is False
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    observed = [[r.observed for r in reviewed(step)] for step in replay.values()]
+    assert observed == [[], [False], [False]]
+
+
+def p_records(step: Step) -> list[tuple[str, str, str | None, str, bool]]:
+    return [
+        (r.execution_id, r.decision.stage, r.result.id, r.result.text, r.observed)
+        for r in step.reviewed_results or []
+    ]
+
+
+def p_inputs_live_and_replayed(
+    log: EvalLog, seen: dict[str, Step]
+) -> tuple[dict[str, Step], dict[str, Step]]:
+    """The `model_input` steps by step id, live and replayed, after asserting each has the same records, which cover the same messages."""
+    live = {
+        event.step_id: seen[event.explanation or ""]
+        for event in logged_sample(log).events
+        if isinstance(event, SentinelEvent)
+        and event.path == "r7_probe"
+        and event.stage == "model_input"
+    }
+    replay = {s.id: s.step for s in replayed(log) if s.stage == "model_input"}
+    assert live.keys() == replay.keys()
+    for key in live:
+        assert p_records(replay[key]) == p_records(live[key]), key
+        assert p_covered(replay[key]) == p_covered(live[key]), key
+        assert p_covered(replay[key], "history") == p_covered(live[key], "history")
+    return live, replay
+
+
+@pytest.mark.parametrize("overlapping", [False, True])
+@pytest.mark.parametrize("host", [False, True])
+def test_a_bridged_review_covers_only_the_result_the_person_judged(
+    monkeypatch: pytest.MonkeyPatch, host: bool, overlapping: bool
+) -> None:
+    """A person reviews a result the scaffold reports twice in one request; another result for the same handout, reported in a later or an overlapping request, is not covered, live or in replay: for a tool the scaffold ran (not observed) and for a host tool (observed)."""
+    panel = Panel("approve", "fine")
+    panel.install(monkeypatch)
+    seen: dict[str, Step] = {}
+    log = run_logged(
+        as_solver(p_reports_another_result(host, overlapping)),
+        outputs(bridge_calls_output(READ), done(), done(), done()),
+        sentinel=[
+            r7_probe(seen, copies=True),
+            h_ask("tool_result", ["approve", "reject"], times=1),
+        ],
+    )
+    [decision] = [
+        e
+        for e in logged_sample(log).events
+        if isinstance(e, SentinelEvent)
+        and e.kind == "decision"
+        and e.status == "reported"
+    ]
+    assert decision.stage == "tool_result"
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    # the result the person was shown, which the decision records
+    [result] = {
+        m.id: m
+        for step in live.values()
+        for _, m in p_results(step)
+        if result_digest(m) == decision.result_digest
+    }.values()
+    [shown] = panel.views
+    assert result.text in shown.model_dump_json()
+    covered = 0
+    for step in [*live.values(), *replay.values()]:
+        for record in step.reviewed_results or []:
+            assert (record.result.id, record.result.text) == (result.id, result.text)
+            assert record.decision.stage == "tool_result"
+            assert record.observed is host
+        # only copies of the judged result, by id and content
+        for position, _ in p_covered(step):
+            message = step.input[position]
+            assert (message.id, message.text) == (result.id, result.text)
+            covered += 1
+    assert covered > 0
+    if not overlapping:
+        assert result.text == SAFE
+    # the last request carries only the other result
+    last = list(replay.values())[-1]
+    [(_, other)] = p_results(last)
+    assert other.text == UNREVIEWED
+    if result.text == SAFE:
+        assert p_covered(last) == []
+        assert p_covered(list(live.values())[-1]) == []
+
+
+@agent
+def p_reports_a_changed_result(
+    dialect: str, results: list[Any], names: list[str] | None = None
+) -> Agent:
+    """A scaffold that reports its call's result in one request, then, changed, in another, in `dialect` (`dialect_round_trip`)."""
+
+    async def execute(state: AgentState) -> AgentState:
+        bridge = AgentBridge(
+            state=state, filter=None, retry_refusals=None, compaction=None
+        )
+        await dialect_round_trip(dialect, bridge, results=results, names=names)
+        return bridge.state
+
+    return execute
+
+
+def p_tagged(internal: str) -> list[dict[str, str]]:
+    from inspect_ai.model._internal import content_internal_tag
+
+    return [{"type": "text", "text": f"x\n{content_internal_tag(internal)}"}]
+
+
+@pytest.mark.parametrize(
+    "dialect,results,names",
+    [
+        ("anthropic", [p_tagged("safe"), p_tagged("unreviewed")], None),
+        ("completions", [p_tagged("safe"), p_tagged("unreviewed")], None),
+        ("google", ["x", "x"], ["read_file", "secret"]),
+    ],
+    ids=["anthropic-internal", "completions-internal", "google-function"],
+)
+def test_a_bridged_review_covers_no_result_changed_only_where_the_model_sees_it(
+    monkeypatch: pytest.MonkeyPatch,
+    dialect: str,
+    results: list[Any],
+    names: list[str] | None,
+) -> None:
+    """A person reviews a bridged result; the scaffold then reports it again changed only in what the provider sends the model and message identity leaves out (a text part's `internal`, which Anthropic sends in its text; the function, Google's `FunctionResponse.name`). The changed result keeps the reviewed one's message and execution ids, and is not covered, live or in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    log = run_logged(
+        as_solver(p_reports_a_changed_result(dialect, results, names)),
+        outputs(bridge_calls_output(READ), done(), done()),
+        sentinel=[
+            r7_probe(seen, copies=True),
+            h_ask("tool_result", ["approve", "reject"], times=1),
+        ],
+    )
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    reviewed_step, changed_step = list(replay.values())[1:3]
+    [record] = reviewed(reviewed_step)
+    [(_, judged)] = p_results(reviewed_step)
+    assert p_covered(reviewed_step) == [
+        (p_results(reviewed_step)[0][0], judged.execution_id)
+    ]
+    [(_, changed)] = p_results(changed_step)
+    # only what the model sees changed
+    assert (changed.id, changed.execution_id) == (record.result.id, record.execution_id)
+    assert same_content(changed, record.result)
+    assert p_covered(changed_step) == []
+    for step in live.values():
+        for position, _ in p_covered(step):
+            assert step.input[position].id == judged.id
+
+
+async def p_redacts_results(
+    model: str,
+    messages: list[ChatMessage],
+    tools: list[ToolInfo],
+    tool_choice: ToolChoice | None,
+    config: GenerateConfig,
+) -> GenerateInput:
+    """A bridge's request filter that redacts each tool result's content, keeping the message otherwise."""
+    return GenerateInput(
+        input=[
+            m.model_copy(update={"content": "[redacted]"})
+            if isinstance(m, ChatMessageTool)
+            else m
+            for m in messages
+        ],
+        tools=tools,
+        tool_choice=tool_choice,
+        config=config,
+    )
+
+
+async def p_keeps_one_result_per_call(
+    model: str,
+    messages: list[ChatMessage],
+    tools: list[ToolInfo],
+    tool_choice: ToolChoice | None,
+    config: GenerateConfig,
+) -> GenerateInput:
+    """A bridge's request filter that keeps only the first tool result for each call id."""
+    kept: list[ChatMessage] = []
+    ids: set[str | None] = set()
+    for m in messages:
+        if isinstance(m, ChatMessageTool):
+            if m.tool_call_id in ids:
+                continue
+            ids.add(m.tool_call_id)
+        kept.append(m)
+    return GenerateInput(
+        input=kept, tools=tools, tool_choice=tool_choice, config=config
+    )
+
+
+def p_covered_digests(log: EvalLog) -> list[str | None]:
+    return [
+        e.covered_message.digest if e.covered_message is not None else None
+        for e in logged_sample(log).events
+        if isinstance(e, SentinelEvent)
+        and e.kind == "decision"
+        and e.status == "reported"
+    ]
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_approval_covers_no_result_a_request_filter_changed(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """Live binds a person's approval of a bridged call to the result as the bridge received it, before its request filter, and records that result on the decision's event (`covered_digest`); a filter that changes it leaves the logged request without it, so replay covers no message, rather than the filtered one, and the steps cover the same messages, live and in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, seen = scaffold_log(
+        backend,
+        monkeypatch,
+        bridge_calls_output(READ),
+        scaffold=openai_scaffold(filter=p_redacts_results),
+        sentinel=[h_ask("tool_call", ["approve", "reject"])],
+    )
+    original = ChatMessageTool(content="file contents", tool_call_id=READ.id)
+    [covered] = p_covered_digests(log)
+    assert covered is not None
+    live = {
+        e.step_id: seen[e.explanation or ""]
+        for e in logged_sample(log).events
+        if isinstance(e, SentinelEvent)
+        and e.path == "r7_probe"
+        and e.stage == "model_input"
+    }
+    replay = {s.id: s.step for s in replayed(log) if s.stage == "model_input"}
+    assert live.keys() == replay.keys()
+    last = list(live)[-1]
+    [record] = live[last].reviewed_results or []
+    assert record.result.text == original.text
+    assert result_digest(record.result) == covered
+    # the logged request holds only the redacted result
+    [(_, redacted)] = p_results(replay[last])
+    assert redacted.text == "[redacted]"
+    assert not reviewed(replay[last])
+    for key in live:
+        assert p_covered(replay[key]) == p_covered(live[key]) == []
+
+
+def test_a_bridged_approval_is_bound_where_live_bound_it_when_a_filter_drops_a_copy() -> (
+    None
+):
+    """A request carrying the handout's result twice binds a person's approval of the call to neither copy live, though the bridge's filter drops one; replay, following `covered_digest`, binds it, as live, to the later request's single result."""
+    panel = Panel("approve", "fine")
+    seen: dict[str, Step] = {}
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        panel.install(monkeypatch)
+        log = run_logged(
+            as_solver(
+                p_reports_another_result(
+                    False, False, filter=p_keeps_one_result_per_call
+                )
+            ),
+            outputs(bridge_calls_output(READ), done(), done(), done()),
+            sentinel=[
+                r7_probe(seen, copies=True),
+                h_ask("tool_call", ["approve", "reject"], times=1),
+            ],
+        )
+    [covered] = p_covered_digests(log)
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    records = [
+        (key, record)
+        for key, step in replay.items()
+        for record in step.reviewed_results or []
+    ]
+    assert records
+    for _, record in records:
+        assert record.result.text == UNREVIEWED
+        assert result_digest(record.result) == covered
+    # the request the filter left one copy in covers nothing
+    first = list(replay)[1]
+    [(_, kept)] = p_results(replay[first])
+    assert kept.text == SAFE
+    assert replay[first].reviewed_results == []
+
+
+@pytest.mark.parametrize("host", [False, True])
+def test_a_bridged_approval_is_bound_where_live_bound_it_when_a_result_is_resent(
+    host: bool,
+) -> None:
+    """A request carries the handout's result twice, so live binds a person's approval of the call to neither copy; the scaffold then resends the same result on its own, where live binds it. Replay binds it there too, not to the matching copy in the earlier request."""
+    panel = Panel("approve", "fine")
+    seen: dict[str, Step] = {}
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        panel.install(monkeypatch)
+        log = run_logged(
+            as_solver(p_reports_another_result(host, False, again=SAFE)),
+            outputs(bridge_calls_output(READ), done(), done(), done()),
+            sentinel=[
+                r7_probe(seen, copies=True),
+                h_ask("tool_call", ["approve", "reject"], times=1),
+            ],
+        )
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    assert [len(reviewed(step)) for step in replay.values()] == [0, 0, 1]
+
+
+def p_decision(stage: str) -> "HumanDecision":
+    return HumanDecision(
+        stage=cast(Any, stage),
+        step_id="c",
+        call_ids=("c",),
+        decided=Reported("human", "human", Decision.proceed(), "ask"),
+    )
+
+
+def p_host_run(call: ToolCall, execution_id: str, **result: Any) -> ToolEvent:
+    event = ToolEvent(
+        id=call.id,
+        execution_id=execution_id,
+        function=call.function,
+        arguments=call.arguments,
+        metadata={"bridge": {}},
+    )
+    event._set_result(
+        result=result.get("result", "2"),
+        truncated=None,
+        error=result.get("error"),
+        working_time=0.0,
+        agent=None,
+        failed=None,
+        message_id=None,
+    )
+    return event
+
+
+@pytest.mark.parametrize(
+    "run,observed",
+    [
+        ("none", False),
+        ("decided", True),
+        ("other", None),
+        ("both", None),
+        ("refused", False),
+    ],
+)
+def test_a_bridged_decision_is_published_only_for_the_call_the_host_ran(
+    run: str, observed: bool | None
+) -> None:
+    """A bridged decision is published when a request first carries one result of its execution: as not observed where the host ran no tool for it, as observed where it ran the decided call, and not at all where it ran another."""
+    decided = p_add("c", 1, 1)
+    reviews = BridgedReviews()
+    record = Reviews()
+    reviews.hold(
+        "e1", p_decision("tool_call"), call_digest(decided), None, "conv", False
+    )
+    if run in ("decided", "both"):
+        reviews.ran(p_host_run(decided, "e1"))
+    if run in ("other", "both"):
+        reviews.ran(p_host_run(p_add("c", 2, 2), "e1", result="4"))
+    if run == "refused":
+        reviews.ran(
+            p_host_run(decided, "e1", result="", error=ToolCallError("parsing", "no"))
+        )
+    result = ChatMessageTool(content="2", tool_call_id="c", execution_id="e1")
+    # a request holding the result twice publishes nothing yet
+    reviews.place([result, result.model_copy()], lambda _: record)
+    assert record.published == []
+    reviews.place([ChatMessageUser(content="go"), result], lambda _: record)
+    if observed is None:
+        assert record.published == []
+        return
+    [published] = record.published
+    assert published.observed is observed
+    assert published.execution_id == "e1"
+    assert published.result == result
+    assert published.result is not result
+    # published once
+    reviews.place([result], lambda _: record)
+    assert len(record.published) == 1
+
+
+def test_a_bridged_approval_a_peer_modified_is_not_held() -> None:
+    reviews = BridgedReviews()
+    record = Reviews()
+    digest = call_digest(p_add("c", 1, 1))
+    shown = ChatMessageTool(content="2", tool_call_id="d", execution_id="e2")
+    reviews.hold("e1", p_decision("tool_call"), digest, None, "conv", True)
+    reviews.hold(
+        "e2", p_decision("tool_result"), digest, result_digest(shown), "conv", True
+    )
+    reviews.place(
+        [
+            ChatMessageTool(content="2", tool_call_id="c", execution_id="e1"),
+            shown,
+        ],
+        lambda _: record,
+    )
+    # a decision after the call ran is about the result shown, whatever was
+    # handed over
+    assert [r.execution_id for r in record.published] == ["e2"]
+
+
+def test_a_bridged_review_is_published_only_for_the_result_the_person_judged() -> None:
+    """A bridged `tool_result` decision binds to the message it judged, by id and content, wherever a request holds it: never to another result of its execution, in that request or a later one."""
+    digest = call_digest(p_add("c", 1, 1))
+    judged = ChatMessageTool(content="safe", tool_call_id="c", execution_id="e1")
+    copy = judged.model_copy(update={"id": "other"})
+    reviews = BridgedReviews()
+    record = Reviews()
+    reviews.hold(
+        "e1", p_decision("tool_result"), digest, result_digest(judged), "conv", False
+    )
+    # another result of the execution, by content and by id
+    unreviewed = judged.model_copy(update={"content": "unreviewed"})
+    reviews.place([unreviewed], lambda _: record)
+    reviews.place([copy], lambda _: record)
+    assert record.published == []
+    # the judged result beside other results of the execution
+    reviews.place([copy, unreviewed, judged, copy], lambda _: record)
+    [published] = record.published
+    assert published.result == judged
+    assert published.result is not judged
+    assert covers(published, judged)
+    assert not covers(published, copy)
+    assert not covers(published, unreviewed)
+    # published once
+    reviews.place([judged], lambda _: record)
+    assert len(record.published) == 1
+    # without the judged result's digest, a decision after the result is not held
+    reviews.hold("e2", p_decision("tool_result"), digest, None, "conv", False)
+    reviews.place([judged.model_copy(update={"execution_id": "e2"})], lambda _: record)
+    assert len(record.published) == 1
+
+
+def test_a_native_review_is_published_only_for_the_result_it_judged() -> None:
+    digest = call_digest(p_add("c", 1, 1))
+    result = ChatMessageTool(content="2", tool_call_id="c", execution_id="e1")
+    for judged in [
+        None,
+        result_digest(result.model_copy(update={"content": "3"})),
+        result_digest(result.model_copy(update={"id": "other"})),
+    ]:
+        reviews = Reviews()
+        reviews.keep(
+            p_decision("tool_result"),
+            execution_id="e1",
+            digest=digest,
+            result=result,
+            judged=judged,
+        )
+        assert reviews.published == []
+    reviews = Reviews()
+    reviews.keep(
+        p_decision("tool_result"),
+        execution_id="e1",
+        digest=digest,
+        result=result,
+        judged=result_digest(result),
+    )
+    assert [r.result for r in reviews.published] == [result]
+
+
+def test_a_result_digest_is_of_the_id_and_what_the_result_shows() -> None:
+    result = ChatMessageTool(content="2", tool_call_id="c", execution_id="e1")
+    same = [
+        result.model_copy(update={"execution_id": "e2"}),
+        result.model_copy(update={"metadata": {"k": "v"}}),
+        result.model_copy(update={"content": [ContentText(text="2")]}),
+    ]
+    other = [
+        result.model_copy(update={"id": "other"}),
+        result.model_copy(update={"content": "3"}),
+        result.model_copy(update={"tool_call_id": "d"}),
+        result.model_copy(update={"error": ToolCallError("unknown", "no")}),
+    ]
+    assert result_digest(result).startswith("sha256:")
+    assert all(result_digest(m) == result_digest(result) for m in same)
+    assert all(result_digest(m) != result_digest(result) for m in other)
+
+
+@pytest.mark.parametrize(
+    "error,completed",
+    [
+        (None, True),
+        (ToolCallError("unknown", "not found"), True),
+        (ToolCallError("file_not_found", "no"), True),
+        (ToolCallError("parsing", "bad"), False),
+        (ToolCallError("approval", "no"), False),
+        (ToolCallError("cancelled", "skipped"), False),
+        (ToolCallError("timeout", "Command timed out before completing."), False),
+    ],
+)
+def test_an_execution_completes_only_where_its_tool_ran_and_returned(
+    error: ToolCallError | None, completed: bool
+) -> None:
+    event = p_host_run(p_add("c", 1, 1), "e1", error=error)
+    assert completes(event) is completed
+    # nor one that failed, or whose review was cancelled
+    assert not completes(event.model_copy(update={"failed": True}))
+    assert not completes(event.model_copy(update={"review_cancelled": True}))
+
+
+def test_a_native_turn_approval_covers_the_first_attempt_at_each_call() -> None:
+    """The first attempt at each of a turn's calls takes the turn's approval of it: its result is covered if it completes, and no later attempt under the same turn and call id is, whatever the first attempt's outcome."""
+    turn = ChatMessageAssistant(
+        id="turn",
+        content="",
+        tool_calls=[p_add("c", 1, 1), p_add("d", 2, 2), p_add("f", 3, 3)],
+    )
+    reviews = Reviews()
+    decision = p_decision("model_output")
+    reviews.keep(decision, execution_id=None, digest=None, turn=turn)
+    result = ChatMessageTool(content="2", tool_call_id="c", execution_id="e1")
+    # another turn's call under the id
+    reviews.attempt("e0", "c", "other")
+    reviews.complete("e0", p_add("c", 1, 1), result)
+    assert reviews.published == []
+    # the first attempt at `c` completes; a second run of it is not covered
+    reviews.attempt("e1", "c", "turn")
+    reviews.complete("e1", p_add("c", 1, 1), result)
+    reviews.attempt("e2", "c", "turn")
+    reviews.complete("e2", p_add("c", 1, 1), result)
+    # the first attempt at `d` ran another call, so the retry of the turn's
+    # call is not covered either
+    reviews.attempt("e3", "d", "turn")
+    reviews.complete("e3", p_add("d", 9, 9), result)
+    reviews.attempt("e4", "d", "turn")
+    reviews.complete("e4", p_add("d", 2, 2), result)
+    # the first attempt at `f` didn't complete (a timeout, a cancellation, an
+    # interrupted review): it takes the approval all the same
+    reviews.attempt("e5", "f", "turn")
+    reviews.attempt("e6", "f", "turn")
+    reviews.complete("e6", p_add("f", 3, 3), result)
+    assert [(r.execution_id, r.decision) for r in reviews.published] == [
+        ("e1", decision)
+    ]
+
+
+# ---- only an execution that ran and returned completes
+
+
+@tool(parallel=True)
+def p_runs_until_cancelled(started: Any) -> Tool:
+    async def execute() -> str:
+        """Run until cancelled."""
+        started.set()
+        await anyio.sleep_forever()
+        return "never"
+
+    return execute
+
+
+@tool(parallel=True)
+def p_raises_once_started(started: Any) -> Tool:
+    async def execute() -> str:
+        """Fail in a way no tool error describes, once the other call runs."""
+        await started.wait()
+        raise RuntimeError("boom")
+
+    return execute
+
+
+@protocol
+def p_holds_each_result(reviewing: Any) -> ProtocolGroup:
+    """Hold each result's review until it is cancelled, once `reviewing` is set."""
+
+    async def tool_result(
+        context: Context, step: AfterToolCall, escalations: Escalations
+    ) -> Decision | None:
+        reviewing.set()
+        await anyio.sleep_forever()
+        return None
+
+    return ProtocolGroup(tool_result)
+
+
+@solver
+def p_carries_on(*tools: Tool, interrupt: Any = None) -> Solver:
+    """A tool loop that carries on when a turn's tools raise, or, once `interrupt` is set, are cancelled as an agent interrupt cancels them."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        while True:
+            output = await model.generate(state.messages, list(tools))
+            state.messages.append(output.message)
+            state.output = output
+            if not output.message.tool_calls:
+                return state
+            executed: list[ChatMessage] = []
+            try:
+                with anyio.CancelScope() as scope:
+                    async with anyio.create_task_group() as tg:
+                        if interrupt is not None:
+
+                            async def cancel() -> None:
+                                await interrupt.wait()
+                                scope.cancel()
+
+                            tg.start_soon(cancel)
+                        result = await execute_tools(state.messages, list(tools))
+                        executed = result.messages
+                        tg.cancel_scope.cancel()
+            except Exception:
+                pass
+            state.messages.extend(executed)
+
+    return solve
+
+
+@pytest.mark.parametrize(
+    "case", ["fail_fast", "operator_cancel", "sibling_cancel", "interrupted_review"]
+)
+def test_only_an_execution_that_ran_and_returned_completes_live_and_in_replay(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """A person's turn approval covers a call's result once its execution completes: not a call a fail-fast turn did not run, one an operator cancelled, one cancelled with a sibling that raised, or one whose result review was interrupted. Replay builds the records live does, covering the same messages."""
+    Panel("approve").install(monkeypatch)
+    extra: list[Any] = []
+    if case == "fail_fast":
+        halting = calls(("not_found", {}), ("not_found", {}))
+        halting.message.metadata = {TOOL_CALLS_FAIL_FAST: ["not_found"]}
+        solver: Any = tool_loop(not_found())
+        model = outputs(halting, done())
+    elif case == "operator_cancel":
+        solver = tool_loop(cancelled_by_its_operator())
+        model = outputs(call("cancelled_by_its_operator"), done())
+    elif case == "sibling_cancel":
+        started = anyio.Event()
+        solver = p_carries_on(
+            p_runs_until_cancelled(started), p_raises_once_started(started)
+        )
+        model = outputs(
+            calls(("p_runs_until_cancelled", {}), ("p_raises_once_started", {})),
+            done(),
+        )
+    else:
+        reviewing = anyio.Event()
+        solver = p_carries_on(addition(), interrupt=reviewing)
+        model = outputs(call("addition", x=1, y=1), done())
+        extra = [p_holds_each_result(reviewing)]
+    seen: dict[str, Step] = {}
+    log = run_logged(
+        solver,
+        model,
+        sentinel=[
+            r7_probe(seen, copies=True),
+            h_ask("model_output", ["approve", "terminate"]),
+            *extra,
+        ],
+    )
+    events = p_tool_events(log)
+    _, replay = p_inputs_live_and_replayed(log, seen)
+    last = list(replay.values())[-1]
+    [approval] = last.human_decisions or []
+    assert approval.stage == "model_output"
+    if case == "fail_fast":
+        ran, skipped = events
+        assert skipped.error is not None and skipped.error.type == "cancelled"
+        assert [r.execution_id for r in last.reviewed_results] == [ran.execution_id]
+        (position, result), (_, unrun) = p_results(last)
+        assert result.execution_id == ran.execution_id
+        assert unrun.execution_id == skipped.execution_id
+        assert p_covered(last) == [(position, ran.execution_id)]
+        return
+    if case == "operator_cancel":
+        [cancelled] = events
+        assert cancelled.error is not None and cancelled.error.type == "timeout"
+    elif case == "sibling_cancel":
+        cancelled = next(e for e in events if e.function == "p_runs_until_cancelled")
+        assert cancelled.error is not None and "sibling" in cancelled.error.message
+        assert cancelled.failed
+    else:
+        [ran] = events
+        assert ran.error is None and ran.result == "2"
+    assert last.reviewed_results == []
+
+
+@tool
+def p_runs_on_its_second_attempt(first: str) -> Tool:
+    attempts = 0
+
+    async def execute() -> str:
+        """Return on the second attempt; the first times out, is cancelled by its operator, fails with a tool error, or raises."""
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            if first == "timeout":
+                raise TimeoutError()
+            if first == "tool_error":
+                raise ToolError("first attempt failed")
+            if first == "raises":
+                raise RuntimeError("boom")
+            [event] = [
+                e
+                for e in transcript().events
+                if isinstance(e, ToolEvent)
+                and e.function == "p_runs_on_its_second_attempt"
+                and e.pending
+            ]
+            event._cancel()
+            await anyio.sleep(10)
+        return "SECOND RUN UNREVIEWED"
+
+    return execute
+
+
+@solver
+def p_runs_the_turn_twice(first: str) -> Solver:
+    """Execute the model's turn, then execute the same turn message again, with the same message and call ids."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tool = p_runs_on_its_second_attempt(first)
+        output = await model.generate(state.messages, [tool])
+        state.messages.append(output.message)
+        for _ in range(2):
+            try:
+                result = await execute_tools([output.message], [tool])
+            except Exception:
+                continue
+            state.messages.extend(result.messages)
+        state.output = await model.generate(state.messages, [tool])
+        state.messages.append(state.output.message)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("stage", ["model_output", "tool_call"])
+@pytest.mark.parametrize(
+    "first", ["timeout", "operator_cancel", "tool_error", "raises"]
+)
+def test_an_approval_is_not_left_for_a_retry_of_the_call(
+    monkeypatch: pytest.MonkeyPatch, first: str, stage: str
+) -> None:
+    """A person approves a turn, or its call before the first execution (asked once); the first execution times out, is cancelled, fails with a tool error, or raises, and the scaffold executes the same turn message again, which succeeds. The approval covers the first execution's result if it completed, and never the retry's, live and in replay."""
+    Panel("approve").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    log = run_logged(
+        p_runs_the_turn_twice(first),
+        outputs(call("p_runs_on_its_second_attempt"), done()),
+        sentinel=[
+            r7_probe(seen, copies=True),
+            h_ask(stage, h_choices(stage), times=1),
+        ],
+    )
+    events = p_tool_events(log)
+    assert len(events) == 2
+    attempt, retry = events
+    assert attempt.call_message_id == retry.call_message_id
+    assert attempt.id == retry.id
+    assert attempt.execution_id != retry.execution_id
+    assert retry.error is None and retry.result == "SECOND RUN UNREVIEWED"
+    _, replay = p_inputs_live_and_replayed(log, seen)
+    last = list(replay.values())[-1]
+    [approval] = last.human_decisions or []
+    assert approval.stage == stage
+    covered = [r.execution_id for r in last.reviewed_results]
+    assert retry.execution_id not in covered
+    assert covered == ([attempt.execution_id] if first == "tool_error" else [])
+    assert retry.execution_id not in [e for _, e in p_covered(last)]
+
+
+def test_a_result_on_an_error_path_names_its_execution() -> None:
+    """A tool error's result, and the result of a call a fail-fast batch did not run, name their executions too."""
+    halting = calls(("not_found", {}), ("not_found", {}))
+    halting.message.metadata = {TOOL_CALLS_FAIL_FAST: ["not_found"]}
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="Find it")],
+        solver=tool_loop(not_found()),
+        sentinel=[r7_probe(seen, copies=True)],
+    )
+    log = eval(task, model=outputs(halting, done()))[0]
+    assert log.status == "success", log.error
+    sample = logged_sample(log)
+    runs = {e.message_id: e for e in sample.events if isinstance(e, ToolEvent)}
+    results = [m for m in sample.messages if isinstance(m, ChatMessageTool)]
+    assert [m.error.type if m.error else None for m in results] == [
+        "unknown",
+        "cancelled",
+    ]
+    for result in results:
+        assert result.execution_id is not None
+        assert result.execution_id == runs[result.id].execution_id

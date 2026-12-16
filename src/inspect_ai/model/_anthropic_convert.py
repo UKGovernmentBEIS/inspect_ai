@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, Union, cast
 
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageSystem
 
@@ -43,14 +43,45 @@ async def model_output_from_anthropic(
     """
     validate_anthropic_client("model_output_from_anthropic()")
 
+    from anthropic._models import construct_type
     from anthropic.types import Message
+    from anthropic.types.beta import BetaMessage
 
     from inspect_ai.model._providers.anthropic import model_output_from_message
 
     if isinstance(message, dict):
-        message = Message.model_validate(message)
+        if _has_advisor_blocks(message):
+            # the non-beta schema has no advisor blocks: validate against the
+            # beta one, then build the object the Anthropic client returns
+            validated = BetaMessage.model_validate(message)
+            message = cast(
+                Message,
+                construct_type(
+                    value=validated.model_dump(
+                        mode="json", by_alias=True, exclude_unset=True
+                    ),
+                    type_=Message,
+                ),
+            )
+        else:
+            message = Message.model_validate(message)
 
     model_output, _ = await model_output_from_message(
         client=None, model=None, message=message, tools=[]
     )
     return model_output
+
+
+def _has_advisor_blocks(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    return isinstance(content, list) and any(
+        isinstance(block, dict)
+        and (
+            block.get("type") == "advisor_tool_result"
+            or (
+                block.get("type") == "server_tool_use"
+                and block.get("name") == "advisor"
+            )
+        )
+        for block in content
+    )

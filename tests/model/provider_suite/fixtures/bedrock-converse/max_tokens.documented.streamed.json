@@ -1,0 +1,87 @@
+{
+  "wire": "bedrock-converse",
+  "case": "max_tokens",
+  "mode": "streamed",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-04",
+    "url": "https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html#conversation-inference-call-response-converse-stream",
+    "evidence": "'ConverseStream response': the guide's partial example response, which ends with stopReason max_tokens. Its events are kept in order with their payloads verbatim; the events the example elides ('. . .') are left out. Each event is one event-stream message whose :event-type is the member name. The content type is the one Bedrock sends with a stream: 'For streaming, the content type in the response is always set to application/vnd.amazon.eventstream' (https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModelWithResponseStream.html#API_runtime_InvokeModelWithResponseStream_Examples)."
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/vnd.amazon.eventstream"
+    },
+    "events": [
+      {
+        "event": "messageStart",
+        "message_type": "event",
+        "data": {
+          "role": "assistant"
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "delta": {
+            "text": ""
+          },
+          "contentBlockIndex": 0
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "delta": {
+            "text": " Title"
+          },
+          "contentBlockIndex": 0
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "delta": {
+            "text": ":"
+          },
+          "contentBlockIndex": 0
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "delta": {
+            "text": " The"
+          },
+          "contentBlockIndex": 0
+        }
+      },
+      {
+        "event": "messageStop",
+        "message_type": "event",
+        "data": {
+          "stopReason": "max_tokens"
+        }
+      },
+      {
+        "event": "metadata",
+        "message_type": "event",
+        "data": {
+          "usage": {
+            "inputTokens": 47,
+            "outputTokens": 20,
+            "totalTokens": 67
+          },
+          "metrics": {
+            "latencyMs": 100.0
+          }
+        }
+      }
+    ]
+  }
+}

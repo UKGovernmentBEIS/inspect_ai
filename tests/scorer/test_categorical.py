@@ -71,8 +71,8 @@ def test_frequency_no_categories_reports_observed_only() -> None:
 
 def test_frequency_declared_plus_unexpected_value() -> None:
     # values outside the declared domain are appended after declared categories
-    result = call(frequency(categories=Verdict), [ss("yes"), ss("no"), ss("weird")])
-    assert list(result) == ["yes", "no", "unsure", "weird"]
+    result = call(frequency(categories=Verdict), [ss("weird"), ss("yes"), ss("other")])
+    assert list(result) == ["yes", "no", "unsure", "other", "weird"]
     assert result["unsure"] == 0.0
     assert result["weird"] == pytest.approx(1 / 3)
 

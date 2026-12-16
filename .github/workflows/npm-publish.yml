@@ -58,7 +58,7 @@ jobs:
       # Release builds resolve every dependency from the lockfile and the
       # registry; they never restore or save a shared dependency cache.
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.x"
           package-manager-cache: false
@@ -138,7 +138,7 @@ jobs:
       # No checkout: nothing from the repository is installed or run in the
       # job that holds the publishing id-token.
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.x"
           registry-url: "https://registry.npmjs.org"
@@ -171,7 +171,24 @@ jobs:
           # Absolute: npm reads a bare `dir/file.tgz` as a GitHub shorthand.
           TARBALLS=("$PWD"/npm-package/*.tgz)
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
+          # npm drops each member's first path component when it reads the
+          # tarball, so package/package.json must be the only manifest in it.
+          # A file, not $(...), keeps an empty last member name.
+          MEMBERS=$(mktemp)
+          trap 'rm -f "$MEMBERS"' EXIT
+          tar -tzf "${TARBALLS[0]}" > "$MEMBERS"
+          BAD=$(awk '
+            !/^package\// { print "Tarball member outside package/: " $0; exit }
+            /(^|\/)\.\.(\/|$)/ { print "Tarball member with a .. component: " $0; exit }
+            seen[$0]++ { print "Duplicate tarball member: " $0; exit }
+            /(^|\/)package\.json\/?$/ && $0 != "package/package.json" {
+              print "Unexpected package.json in tarball: " $0; exit
+            }' "$MEMBERS")
+          [ -z "$BAD" ] || fail "$BAD"
           MANIFEST=$(tar -xOzf "${TARBALLS[0]}" package/package.json)
+          # Only the workflow chooses the registry and dist-tag.
+          SETTINGS=$(jq 'has("publishConfig") or has("tag")' <<< "$MANIFEST")
+          [ "$SETTINGS" = false ] || fail "package.json must not set publishConfig or tag"
           NAME=$(jq -r .name <<< "$MANIFEST")
           VERSION=$(jq -r .version <<< "$MANIFEST")
           [ "$NAME" = "@meridianlabs/log-viewer" ] || fail "Unexpected package name '$NAME'"
@@ -205,4 +222,4 @@ jobs:
         if: ${{ steps.npm-version.outputs.published != 'true' }}
         env:
           TARBALL: ${{ steps.package.outputs.tarball }}
-        run: npm publish "$TARBALL" --ignore-scripts --access public ${{ inputs.prerelease && '--tag beta' || '' }}
+        run: npm publish "$TARBALL" --ignore-scripts --access public --registry https://registry.npmjs.org/ ${{ inputs.prerelease && '--tag beta' || '' }}

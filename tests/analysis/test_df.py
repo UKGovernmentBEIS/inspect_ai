@@ -1,19 +1,23 @@
 import gc
+import io
+import json
 import tempfile
 import weakref
 from pathlib import Path
+from typing import Any, Callable
 
 import pandas as pd
 import pytest
 from pydantic import JsonValue
 
-from inspect_ai import eval
+from inspect_ai import Epochs, eval
 from inspect_ai._eval.task.task import Task
 from inspect_ai.analysis import (
     EvalColumn,
     EvalInfo,
     EvalModel,
     EvalResults,
+    EvalScores,
     EventInfo,
     EventTiming,
     MessageColumns,
@@ -48,7 +52,7 @@ from inspect_ai.log import (
 )
 from inspect_ai.model import ChatMessage, ChatMessageUser, ModelOutput, get_model
 from inspect_ai.model._model import requested_model
-from inspect_ai.scorer import Score, Scorer, Target, scorer
+from inspect_ai.scorer import Score, Scorer, Target, accuracy, mean, scorer
 from inspect_ai.solver import Generate, TaskState, generate, solver, use_tools
 from inspect_ai.tool import Tool, tool
 
@@ -68,6 +72,88 @@ def test_evals_df_total_samples_falls_back_to_header():
     log.total_samples = 20
     df = evals_df([log])
     assert df.iloc[0]["total_samples"] == 20
+
+
+def _dict_judge(
+    name: str, key: str = "quality", *, extra_metric: bool = False
+) -> Callable[[float], Scorer]:
+    @scorer(
+        name=name, metrics={key: [mean(), accuracy()] if extra_metric else [mean()]}
+    )
+    def judge(value: float) -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            return Score(value={key: value * state.epoch})
+
+        return score
+
+    return judge
+
+
+def _eval_score_columns(
+    tmp_path: Path, scorers: list[Scorer], epochs: Epochs | None = None
+) -> dict[str, float]:
+    eval(
+        Task(dataset=[Sample(input="a")], scorer=scorers, epochs=epochs),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path),
+    )
+    df = evals_df(tmp_path, columns=EvalScores, quiet=True)
+    return {
+        column: df[column].iloc[0]
+        for column in df
+        if isinstance(column, str) and column.startswith("score_")
+    }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_evals_df_scores_with_shared_dict_key(tmp_path: Path, reverse: bool) -> None:
+    scorers = [_dict_judge("strict_judge")(0.0), _dict_judge("lenient_judge")(1.0)]
+    if reverse:
+        scorers.reverse()
+
+    assert _eval_score_columns(tmp_path, scorers) == {
+        "score_strict_judge_quality_mean": 0.0,
+        "score_lenient_judge_quality_mean": 1.0,
+    }
+
+
+def test_evals_df_scores_with_repeated_dict_scorer(tmp_path: Path) -> None:
+    judge = _dict_judge("judge")
+
+    assert _eval_score_columns(tmp_path, [judge(0.0), judge(1.0)]) == {
+        "score_judge_quality_mean": 0.0,
+        "score_judge1_quality_mean": 1.0,
+    }
+
+
+@pytest.mark.parametrize("multiple_scorers", [False, True])
+def test_evals_df_scores_without_collisions_keep_names(
+    tmp_path: Path, multiple_scorers: bool
+) -> None:
+    scorers = [_dict_judge("judge")(0.0)]
+    expected = {"score_quality_mean": 0.0}
+    if multiple_scorers:
+        scorers.append(_dict_judge("other_judge", "helpfulness")(1.0))
+        expected["score_helpfulness_mean"] = 1.0
+
+    assert _eval_score_columns(tmp_path, scorers) == expected
+
+
+def test_evals_df_scores_with_shared_dict_key_and_reducers(tmp_path: Path) -> None:
+    scorers = [
+        _dict_judge("strict_judge", extra_metric=True)(0.0),
+        _dict_judge("lenient_judge")(1.0),
+    ]
+
+    assert _eval_score_columns(tmp_path, scorers, Epochs(2, ["mean", "max"])) == {
+        "score_strict_judge_quality_mean_mean": 0.0,
+        "score_strict_judge_quality_max_mean": 0.0,
+        "score_lenient_judge_quality_mean_mean": 1.5,
+        "score_lenient_judge_quality_max_mean": 2.0,
+        "score_quality_mean_accuracy": 0.0,
+        "score_quality_max_accuracy": 0.0,
+    }
 
 
 def test_evals_df_scores_with_reducers():
@@ -612,6 +698,20 @@ def test_samples_df_eval_log():
     assert len(df) == 3
 
 
+@pytest.mark.parametrize("reader", [samples_df, messages_df, events_df])
+def test_sample_readers_do_not_reread_location_from_stream_content(
+    reader: Callable[..., Any],
+) -> None:
+    """A header read from a stream has no location for a reader to re-read."""
+    with open(SECURITY_GUIDE_LOG, "rb") as f:
+        content = {**json.load(f), "location": str(SECURITY_GUIDE_LOG)}
+    log = read_eval_log(io.BytesIO(json.dumps(content).encode()), header_only=True)
+
+    assert log.location == ""
+    with pytest.raises(ValueError, match="No recorder for location"):
+        reader(log)
+
+
 def test_samples_df_multiple_eval_logs():
     logs = list_eval_logs(str(LOGS_DIR))
     logs = [read_eval_log(log) for log in logs]
@@ -630,6 +730,54 @@ def test_evals_df_multiple_eval_logs():
     logs = [read_eval_log(log) for log in logs]
     df = evals_df(logs)
     assert len(df) == 4
+
+
+def test_dataframes_resolve_eval_log_attachments(tmp_path: Path):
+    text = " ".join(["attachment content"] * 100)
+    log = eval(
+        Task(dataset=[Sample(input=text)]),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+
+    assert log.samples is not None
+    assert log.samples[0].attachments
+
+    path_content = messages_df(log.location, quiet=True)["content"].iloc[0]
+    object_content = messages_df(log, quiet=True)["content"].iloc[0]
+    assert object_content == path_content
+    assert "attachment://" not in object_content
+
+    path_input = events_df(
+        log.location,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+        quiet=True,
+    )["model_event_input"].iloc[0]
+    object_input = events_df(
+        log,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+        quiet=True,
+    )["model_event_input"].iloc[0]
+    assert object_input == path_input
+    assert "attachment://" not in object_input
+
+    path_call = events_df(
+        log.location,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+        quiet=True,
+    )["model_event_call"].iloc[0]
+    object_call = events_df(
+        log,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+        quiet=True,
+    )["model_event_call"].iloc[0]
+    assert object_call == path_call
+    assert "attachment://" not in object_call
 
 
 def test_messages_df_eval_log():
@@ -699,20 +847,29 @@ def test_score_details_includes_reason() -> None:
     assert "other_reason" not in details
 
 
+def test_resolve_logs_directory_leaves_out_excluded_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    filename = "2026-01-01T00-00-00_task_id.eval"
+    for subdir in ["", "artifacts/sample"]:
+        (tmp_path / subdir).mkdir(parents=True, exist_ok=True)
+        (tmp_path / subdir / filename).touch()
+    monkeypatch.setenv("INSPECT_LOG_EXCLUDE_DIRS", "artifacts")
+
+    listed = [log.name for log in list_eval_logs(str(tmp_path))]
+    assert len(listed) == 1
+    assert resolve_logs(str(tmp_path)) == listed
+
+
 def test_dataframe_functions_empty_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     log_dir = str(tmp_path)
+    monkeypatch.setenv("INSPECT_LOG_DIR", log_dir)
     eval(
         Task(),
         model="mockllm/model",
         log_dir=log_dir,
-    )
-    # list_eval_logs() reads INSPECT_LOG_DIR at import, so setting the env var
-    # here has no effect; point the default listing at log_dir directly
-    monkeypatch.setattr(
-        "inspect_ai.analysis._dataframe.util.list_eval_logs",
-        lambda: list_eval_logs(log_dir),
     )
     assert len(resolve_logs(None)) > 0
 

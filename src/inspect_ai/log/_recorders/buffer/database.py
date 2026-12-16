@@ -18,6 +18,7 @@ from typing import (
     Iterable,
     Iterator,
     Literal,
+    Mapping,
     TypeAlias,
     TypeVar,
 )
@@ -60,7 +61,8 @@ from ..._condense import (
     ATTACHMENT_PROTOCOL,
     WalkContext,
     attachment_refs_from_value,
-    attachments_content_fn,
+    events_attachment_fn,
+    existing_attachments_content_fn,
     walk_chat_message,
     walk_events,
     walk_input,
@@ -78,16 +80,24 @@ from .filestore import (
     SampleSegment,
     Segment,
     SegmentFile,
+    SharedBufferUnavailable,
     sample_segment_cursor,
+    uses_pinned_buffer_directory,
 )
 from .types import (
     AttachmentData,
+    BufferAttachmentRow,
+    BufferEventRow,
+    BufferPoolRow,
+    BufferRowMarks,
+    BufferRows,
     CallPoolData,
     EventData,
     JsonData,
     MessagePoolData,
     SampleBuffer,
     SampleData,
+    SampleRowsAfter,
     Samples,
     parse_sample_metadata,
 )
@@ -148,7 +158,7 @@ class SyncPhase(Enum):
     DRAINING = "draining"
     """close() stopped syncing with an upload requested; the worker runs it now, then stops."""
     STOPPED = "stopped"
-    """close() or cleanup() stopped syncing; no further uploads."""
+    """Shutdown or loss of the shared buffer stopped further uploads."""
 
     def accepts_requests(self) -> bool:
         """Whether a write may request an upload."""
@@ -242,6 +252,7 @@ class SampleBufferDatabase(SampleBuffer):
         read_only: bool = False,
         log_images: bool = True,
         log_shared: int | None = None,
+        wait_for_log: bool = False,
         update_interval: int = 2,
         db_dir: Path | None = None,
     ):
@@ -258,13 +269,15 @@ class SampleBufferDatabase(SampleBuffer):
                 Incompatible with ``create``.
             log_images: Log image attachments.
             log_shared: Sync interval for shared log directories.
+            wait_for_log: Defer local POSIX uploads until the recorder publishes its header.
             update_interval: Version update interval.
             db_dir: Override the database directory (defaults to the
                 inspect data dir).
         """
         if create and read_only:
             raise ValueError("read_only is incompatible with create")
-        self.location = filesystem(location).path_as_uri(location)
+        fs = filesystem(location)
+        self.location = fs.path_as_uri(location)
         self._read_only = read_only
         self.log_images = log_images
         self.log_shared = log_shared
@@ -358,6 +371,11 @@ class SampleBufferDatabase(SampleBuffer):
             if log_shared
             else None
         )
+        self.waiting_for_log = (
+            wait_for_log
+            and self._sync_filestore is not None
+            and uses_pinned_buffer_directory(fs)
+        )
         self._sync_time = time.monotonic()
         self._sync_lock = threading.Lock()
         self._sync_wakeup = threading.Condition(self._sync_lock)
@@ -375,7 +393,25 @@ class SampleBufferDatabase(SampleBuffer):
                 (str(sample.id), sample.epoch, to_json_str_safe(sample)),
             )
 
-    def log_events(self, events: list[SampleEvent]) -> None:
+    def log_events(
+        self,
+        events: list[SampleEvent],
+        call_attachments: Mapping[str, str] | None = None,
+    ) -> None:
+        """Buffer sample events.
+
+        The events hold raw values, except `ModelEvent.call`, which is
+        condensed as a transcript gives it to subscribers that keep their
+        own attachment store (see `Transcript._subscribe_store`). Literal
+        text that begins with `attachment://` or `tc://` in the raw values is
+        stored as an attachment of its own, so it reads back as written.
+
+        Args:
+            events: Events to buffer.
+            call_attachments: The attachments the events' model calls
+                reference. A reference missing from it is kept as it is: it
+                names an attachment an earlier notification gave.
+        """
         # `None` mark = the index didn't exist before this batch (pop on restore)
         index_snapshots: dict[tuple[str, int], tuple[int | None, int | None]] = {}
 
@@ -412,7 +448,7 @@ class SampleBufferDatabase(SampleBuffer):
                                 None if call_index is None else call_index.mark(),
                             )
 
-                    event = self._condense_event(conn, event)
+                    event = self._condense_event(conn, event, call_attachments or {})
                     values.extend(
                         (
                             event.event.uuid or uuid(),
@@ -431,6 +467,76 @@ class SampleBufferDatabase(SampleBuffer):
 
                 # Insert all rows
                 conn.execute(sql, values)
+
+    def sample_row_marks(self, id: str | int, epoch: int) -> BufferRowMarks:
+        """The highest row id per table that ``id``/``epoch`` has now."""
+        with self._get_connection() as conn:
+            return BufferRowMarks(
+                *(
+                    conn.execute(
+                        f"SELECT COALESCE(MAX(id), 0) FROM {table} "
+                        "WHERE sample_id = ? AND sample_epoch = ?",
+                        (str(id), epoch),
+                    ).fetchone()[0]
+                    for table in _ROW_TABLES
+                )
+            )
+
+    def sample_rows_after(
+        self, id: str | int, epoch: int, marks: BufferRowMarks
+    ) -> SampleRowsAfter:
+        """The rows ``id``/``epoch`` inserted after ``marks``, in insertion order.
+
+        The tables are only inserted into while a sample runs, so the rows
+        after a mark are exactly what the sample recorded since that mark.
+        """
+        with self._get_connection() as conn:
+            conn.execute("BEGIN")
+            selected = [
+                conn.execute(
+                    f"SELECT id, {', '.join(columns)} FROM {table} "
+                    "WHERE sample_id = ? AND sample_epoch = ? AND id > ? ORDER BY id",
+                    (str(id), epoch, mark),
+                ).fetchall()
+                for (table, columns), mark in zip(_ROW_COLUMNS.items(), marks)
+            ]
+            conn.commit()
+        events, attachments, message_pool, call_pool = selected
+        rows = BufferRows(
+            events=[BufferEventRow(event_id=r[1], data=r[2]) for r in events],
+            attachments=[
+                BufferAttachmentRow(hash=r[1], content=r[2]) for r in attachments
+            ],
+            message_pool=[BufferPoolRow(key=r[1], data=r[2]) for r in message_pool],
+            call_pool=[BufferPoolRow(key=r[1], data=r[2]) for r in call_pool],
+        )
+        return SampleRowsAfter(
+            rows,
+            BufferRowMarks(
+                *(
+                    table_rows[-1][0] if table_rows else mark
+                    for table_rows, mark in zip(selected, marks)
+                )
+            ),
+        )
+
+    def insert_sample_rows(self, id: str | int, epoch: int, rows: BufferRows) -> None:
+        """Append rows read by ``sample_rows_after`` (to rebuild a sample)."""
+        with self._get_connection(write=True) as conn:
+            for (table, (key, content)), values in zip(
+                _ROW_COLUMNS.items(),
+                (
+                    [(r.event_id, r.data) for r in rows.events],
+                    [(r.hash, r.content) for r in rows.attachments],
+                    [(r.key, r.data) for r in rows.message_pool],
+                    [(r.key, r.data) for r in rows.call_pool],
+                ),
+            ):
+                conn.executemany(
+                    f"INSERT INTO {table} (sample_id, sample_epoch, {key}, {content}) "
+                    "VALUES (?, ?, ?, ?)",
+                    [(str(id), epoch, *value) for value in values],
+                )
 
     @contextmanager
     def _staged_attachment_marks(self) -> Iterator[None]:
@@ -715,6 +821,7 @@ class SampleBufferDatabase(SampleBuffer):
             self._sync_phase = (
                 SyncPhase.DRAINING
                 if drain
+                and not self.waiting_for_log
                 and self._sync_phase in (SyncPhase.REQUESTED, SyncPhase.DRAINING)
                 else SyncPhase.STOPPED
             )
@@ -1511,14 +1618,22 @@ class SampleBufferDatabase(SampleBuffer):
             True if the interval was updated, False if this buffer has no
             shared-log sync configured (nothing to retune).
         """
-        if self.log_shared is None or self._sync_filestore is None:
-            return False
         with self._sync_lock:
+            if self.log_shared is None or self._sync_filestore is None:
+                return False
             self.log_shared = max(1, seconds)
             self._sync_filestore.update_interval = self.log_shared
             # wake the worker so it recomputes its wait against the new interval
             self._sync_wakeup.notify_all()
         return True
+
+    def log_written(self) -> None:
+        """Allow the first shared upload, including writes queued before the header."""
+        with self._sync_lock:
+            self.waiting_for_log = False
+            pending = self._sync_phase is SyncPhase.REQUESTED
+        if pending:
+            self._sync()
 
     def _sync(self) -> None:
         sync_filestore = self._sync_filestore
@@ -1530,6 +1645,8 @@ class SampleBufferDatabase(SampleBuffer):
                 return
 
             self._sync_phase = SyncPhase.REQUESTED
+            if self.waiting_for_log:
+                return
 
             if self._sync_thread is None or not self._sync_thread.is_alive():
                 self._sync_thread = threading.Thread(
@@ -1568,6 +1685,19 @@ class SampleBufferDatabase(SampleBuffer):
             try:
                 with trace_action(logger, "Log Sync", self.location):
                     sync_to_filestore(self, sync_filestore)
+            except SharedBufferUnavailable as ex:
+                logger.warning(
+                    "%s. Shared updates stopped for this run. The local evaluation continues.",
+                    ex,
+                )
+                with self._sync_lock:
+                    self._sync_phase = SyncPhase.STOPPED
+                    self._sync_thread = None
+                    self.log_shared = None
+                with self._removed_since_sync_lock:
+                    self._track_removals = False
+                    self._removed_since_sync.clear()
+                return
             except Exception:
                 logger.exception("Log Sync failed for %s", self.location)
             except BaseException:
@@ -1852,9 +1982,16 @@ class SampleBufferDatabase(SampleBuffer):
             }
         )
 
-    def _condense_event(self, conn: Connection, event: SampleEvent) -> SampleEvent:
+    def _condense_event(
+        self,
+        conn: Connection,
+        event: SampleEvent,
+        call_attachments: Mapping[str, str],
+    ) -> SampleEvent:
         if isinstance(event.event, ModelEvent):
-            return self._condense_model_event(conn, event, event.event)
+            return self._condense_model_event(
+                conn, event, event.event, call_attachments
+            )
 
         # alias attachments
         attachments: dict[str, str] = {}
@@ -1869,7 +2006,11 @@ class SampleBufferDatabase(SampleBuffer):
         return event
 
     def _condense_model_event(
-        self, conn: Connection, event: SampleEvent, model_event: ModelEvent
+        self,
+        conn: Connection,
+        event: SampleEvent,
+        model_event: ModelEvent,
+        call_attachments: Mapping[str, str],
     ) -> SampleEvent:
         key = (str(event.id), event.epoch)
         if key in self._completed_samples:
@@ -1888,7 +2029,13 @@ class SampleBufferDatabase(SampleBuffer):
 
         attachments: dict[str, str] = {}
         content_fn = self._create_attachments_content_fn(attachments)
-        context = WalkContext(message_cache={}, only_core=False)
+        # the call holds references, which take the buffer's policy as the
+        # attachments they name (one missing from `call_attachments` is held
+        # already)
+        call_fn = existing_attachments_content_fn(
+            call_attachments.get, set(), content_fn, keep_missing=True
+        )
+        context = WalkContext(message_cache={}, only_core=False, call_fn=call_fn)
 
         # positions derive from index size: valid only because the condense
         # helper registers each add_message/add_call result in the index
@@ -1913,7 +2060,7 @@ class SampleBufferDatabase(SampleBuffer):
             messages=msg_index,
             calls=call_index,
             walk_message=lambda m: walk_chat_message(m, content_fn, context),
-            walk_call_message=lambda v: walk_json_value(v, content_fn, context),
+            walk_call_message=lambda v: walk_json_value(v, call_fn, context),
             add_message=add_message,
             add_call=add_call,
         )
@@ -1938,7 +2085,8 @@ class SampleBufferDatabase(SampleBuffer):
     def _create_attachments_content_fn(
         self, attachments: dict[str, str]
     ) -> Callable[[str], str]:
-        return attachments_content_fn(self.log_images, 100, attachments)
+        """Content function for raw values: pools long text and stores literal reference text as attachments."""
+        return events_attachment_fn(attachments, self.log_images, escape_refs=True)
 
     def _resolve_attachments_content_fn(self, conn: Connection) -> Callable[[str], str]:
         def content_fn(text: str) -> str:
@@ -2056,6 +2204,7 @@ def sync_to_filestore(
     # recorded for the next sync
     removed = db.take_removed_since_sync()
     try:
+        filestore.verify_sync_directory()
         _sync_samples_to_filestore(db, filestore, removed)
     except BaseException:
         db.restore_removed_since_sync(removed)
@@ -2292,6 +2441,16 @@ def maximum_ids(
 
 # stay safely under SQLite's historical 999 bound-parameter limit
 _SQLITE_MAX_VARIABLES = 500
+
+# the tables a sample only inserts into while it runs, with the columns that
+# hold a row's content (in BufferRowMarks order)
+_ROW_COLUMNS = {
+    "events": ("event_id", "data"),
+    "attachments": ("hash", "content"),
+    "message_pool": ("msg_id", "data"),
+    "call_pool": ("hash", "data"),
+}
+_ROW_TABLES = tuple(_ROW_COLUMNS)
 
 _T = TypeVar("_T")
 

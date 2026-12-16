@@ -1,4 +1,8 @@
-from inspect_ai._sentinel._config import SentinelConfig, SentinelEntry
+from inspect_ai._sentinel._config import (
+    SentinelConfig,
+    SentinelEndpointConfig,
+    SentinelEntry,
+)
 from inspect_ai._util.deprecation import relocated_module_attribute
 from inspect_ai._util.error import EvalError, WriteConflictError
 
@@ -17,7 +21,6 @@ from ._config_update import (
 )
 from ._convert import convert_eval_logs
 from ._disposition import (
-    DispositionResult,
     SampleSelector,
     exclude_samples,
     zero_samples,
@@ -89,6 +92,13 @@ from ._recover import (
 from ._resolve import resolve_sample_events_data
 from ._retry import retryable_eval_logs
 from ._score import edit_score
+from ._sentinel_stats import (
+    SentinelEvalStats,
+    SentinelHumanReviewCounts,
+    SentinelRemoteStats,
+    SentinelStats,
+    SentinelStepCounts,
+)
 from ._shards._api import (
     ShardMergeResult,
     merge_eval_log_shards,
@@ -111,6 +121,7 @@ __all__ = [
     "EvalConfig",
     "SentinelConfig",
     "SentinelEntry",
+    "SentinelEndpointConfig",
     "EvalError",
     "EvalDataset",
     "EvalLog",
@@ -137,6 +148,11 @@ __all__ = [
     "EvalSpec",
     "EvalStats",
     "EvalStatus",
+    "SentinelEvalStats",
+    "SentinelHumanReviewCounts",
+    "SentinelRemoteStats",
+    "SentinelStats",
+    "SentinelStepCounts",
     "EvalLogInfo",
     "WriteEvalLogResult",
     "HeadlineMetric",
@@ -182,7 +198,6 @@ __all__ = [
     "uninvalidate_samples",
     "exclude_samples",
     "zero_samples",
-    "DispositionResult",
     "SampleSelector",
     "recover_eval_log",
     "recoverable_eval_logs",

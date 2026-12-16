@@ -1,7 +1,8 @@
 """Tests for score editing functionality."""
 
+import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -25,10 +26,12 @@ from inspect_ai.scorer import (
     Target,
     accuracy,
     exact,
+    grouped,
     includes,
     match,
     mean,
     scorer,
+    stderr,
 )
 from inspect_ai.scorer._metric import ScoreEdit, score_is_excluded
 from inspect_ai.scorer._scorer import Scorer
@@ -581,6 +584,146 @@ async def test_recompute_metrics_when_task_has_no_scorers():
     assert log.results.scores[0].metrics["mean"].value == 0.75  # (0 + 1 + 1 + 1) / 4
 
 
+@solver
+def solver_relabels_category(set_score: bool = False) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        state.metadata["category"] = "relabelled"
+        if set_score:
+            state.scores = {"solver_score": _score_for_sample_one(state)}
+        return state
+
+    return solve
+
+
+def _score_for_sample_one(state: TaskState) -> Score:
+    return Score(value="C" if state.sample_id == 1 else "I")
+
+
+@scorer(metrics=[grouped(accuracy(), "category"), stderr(cluster="category")])
+def correct_for_sample_one() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return _score_for_sample_one(state)
+
+    return score
+
+
+def _category_task(**kwargs: Any) -> Task:
+    return Task(
+        dataset=MemoryDataset(
+            [
+                Sample(id=1, input="a", metadata={"category": "x"}),
+                Sample(id=2, input="b", metadata={"category": "y"}),
+            ]
+        ),
+        **kwargs,
+    )
+
+
+def _metric_values(log: EvalLog, index: int = 0) -> dict[str, float]:
+    assert log.results is not None
+    return {k: v.value for k, v in log.results.scores[index].metrics.items()}
+
+
+# grouped by the solver's category; the clustered stderr has one cluster
+FINAL_CATEGORY_METRICS = {"relabelled": 0.5, "all": 0.5, "stderr": 0.0}
+
+
+@pytest.mark.anyio
+async def test_recomputed_metrics_match_the_run_when_a_solver_changes_metadata():
+    """The run's metrics and recomputed ones group by the final metadata."""
+    task = _category_task(
+        solver=solver_relabels_category(), scorer=correct_for_sample_one()
+    )
+    log = (await eval_async(task, model="mockllm/model"))[0]
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
+
+    recompute_metrics(log)
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
+
+    # a score edit that changes no value leaves the metrics as they were
+    edit_score(log, 1, "correct_for_sample_one", ScoreEdit(explanation="clarified"))
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
+
+
+@pytest.mark.anyio
+async def test_posthoc_scores_match_the_run_when_a_solver_changes_metadata():
+    """score_async() reports the run's metrics, also for a key only the log has."""
+    task = _category_task(
+        solver=solver_relabels_category(), scorer=correct_for_sample_one()
+    )
+    log = (await eval_async(task, model="mockllm/model"))[0]
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
+    assert log.samples is not None
+    for sample in log.samples:
+        sample.metadata["tool_used"] = sample.id == 1
+
+    @scorer(metrics=[grouped(accuracy(), "tool_used")])
+    def tool_scorer() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            return _score_for_sample_one(state)
+
+        return score
+
+    rescored = await score_async(log, [correct_for_sample_one()], action="overwrite")
+    assert _metric_values(rescored) == FINAL_CATEGORY_METRICS
+    recompute_metrics(rescored)
+    assert _metric_values(rescored) == FINAL_CATEGORY_METRICS
+
+    appended = await score_async(rescored, [tool_scorer()], action="append")
+    tool_metrics = {"True": 1.0, "False": 0.0, "all": 0.5}
+    assert _metric_values(appended, -1) == tool_metrics
+    recompute_metrics(appended)
+    assert _metric_values(appended, -1) == tool_metrics
+
+
+@pytest.mark.anyio
+async def test_recomputed_metrics_of_solver_set_scores_use_final_metadata():
+    """A solver-set score's metrics get the final metadata, in the run and on recompute."""
+    task = _category_task(
+        solver=solver_relabels_category(set_score=True),
+        metrics=[grouped(accuracy(), "category")],
+    )
+    log = (await eval_async(task, model="mockllm/model"))[0]
+    expected = {"relabelled": 0.5, "all": 0.5}
+    assert _metric_values(log) == expected
+
+    recompute_metrics(log)
+    assert _metric_values(log) == expected
+
+
+@solver
+def solver_adds_bucket() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        state.metadata["bucket"] = "odd" if int(state.sample_id) % 2 else "even"
+        return state
+
+    return solve
+
+
+@scorer(metrics=[grouped(accuracy(), "bucket")])
+def correct_for_odd_ids() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value="C" if int(state.sample_id) % 2 else "I")
+
+    return score
+
+
+@pytest.mark.anyio
+async def test_run_grouped_by_a_key_a_solver_adds_completes():
+    """Metrics grouped by a key only the solver sets see it in a fresh run."""
+    task = Task(
+        dataset=MemoryDataset([Sample(id=1, input="a"), Sample(id=2, input="b")]),
+        solver=solver_adds_bucket(),
+        scorer=correct_for_odd_ids(),
+    )
+    log = (await eval_async(task, model="mockllm/model"))[0]
+    assert log.status == "success"
+    assert _metric_values(log) == {"odd": 1.0, "even": 0.0, "all": 0.5}
+
+    recompute_metrics(log)
+    assert _metric_values(log) == {"odd": 1.0, "even": 0.0, "all": 0.5}
+
+
 def test_resolve_scorers_info_loads_task_file_metrics_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -878,6 +1021,261 @@ async def test_score_edit_none_fields_round_trip(
     assert fields([e.edit for e in edit_events]) == fields(history[1:])
 
 
+def _score_edit_with_none(field: str) -> ScoreEdit:
+    values: dict[str, Any] = {"value": "C", field: None}
+    return ScoreEdit(**values)
+
+
+def _dump_score_edit_selection(
+    edit: ScoreEdit,
+    selection: Literal["include", "exclude"],
+    selected: Any,
+) -> dict[str, Any]:
+    kwargs = {selection: selected}
+    dumped = edit.model_dump(mode="json", exclude_none=True, **kwargs)
+    return dumped
+
+
+@pytest.mark.parametrize("field", ["answer", "explanation", "reason"])
+def test_score_edit_explicit_none_fields_serialize_as_null(field: str) -> None:
+    edit = _score_edit_with_none(field)
+
+    dumped = edit.model_dump(mode="json", exclude_none=True)
+
+    assert field in dumped
+    assert dumped[field] is None
+
+
+@pytest.mark.parametrize("field", ["answer", "explanation", "reason"])
+@pytest.mark.parametrize("serializer", ["model_dump", "model_dump_json"])
+@pytest.mark.parametrize("selection", ["exclude", "include"])
+def test_score_edit_none_fields_respect_field_selection(
+    field: str,
+    serializer: str,
+    selection: str,
+) -> None:
+    edit = _score_edit_with_none(field)
+    kwargs: dict[str, Any] = (
+        {"exclude": {field}} if selection == "exclude" else {"include": {"value"}}
+    )
+
+    if serializer == "model_dump":
+        dumped = edit.model_dump(mode="json", exclude_none=True, **kwargs)
+    else:
+        dumped = json.loads(edit.model_dump_json(exclude_none=True, **kwargs))
+
+    assert field not in dumped
+
+
+@pytest.mark.parametrize("field", ["answer", "explanation", "reason"])
+@pytest.mark.parametrize(
+    ("selection", "selected", "expected_present"),
+    [
+        ("exclude", False, True),
+        ("exclude", True, False),
+        ("include", False, True),
+        ("include", True, True),
+    ],
+)
+def test_score_edit_none_fields_respect_mapping_selection(
+    field: str,
+    selection: Literal["include", "exclude"],
+    selected: bool,
+    expected_present: bool,
+) -> None:
+    edit = _score_edit_with_none(field)
+    selected_fields = (
+        {"value": True, field: selected}
+        if selection == "include"
+        else {field: selected}
+    )
+    dumped = _dump_score_edit_selection(edit, selection, selected_fields)
+
+    assert (field in dumped) is expected_present
+
+
+@pytest.mark.parametrize("field", ["answer", "explanation", "reason"])
+@pytest.mark.parametrize(
+    ("selection", "selection_value", "expected_present"),
+    [
+        ("include", {"__all__": True}, True),
+        ("include", {"__all__": False}, True),
+        ("include", {"__all__"}, True),
+        ("exclude", {"__all__": True}, False),
+        ("exclude", {"__all__": False}, True),
+        ("exclude", {"__all__"}, False),
+    ],
+)
+def test_score_edit_none_fields_respect_all_selection(
+    field: str,
+    selection: Literal["include", "exclude"],
+    selection_value: Any,
+    expected_present: bool,
+) -> None:
+    edit = _score_edit_with_none(field)
+    dumped = _dump_score_edit_selection(edit, selection, selection_value)
+
+    assert (field in dumped) is expected_present
+
+
+@pytest.mark.parametrize("field", ["answer", "explanation", "reason"])
+@pytest.mark.parametrize(
+    ("selection", "selection_kind", "expected_present"),
+    [
+        ("include", "field", True),
+        ("include", "field_all", True),
+        ("exclude", "field_all", True),
+        ("exclude", "all_field", True),
+        ("exclude", "all_true_field_false", True),
+        ("exclude", "all_true_field_all", True),
+        ("exclude", "all_true_field_ellipsis", False),
+    ],
+)
+def test_score_edit_none_fields_respect_scalar_mapping_selection(
+    field: str,
+    selection: Literal["include", "exclude"],
+    selection_kind: str,
+    expected_present: bool,
+) -> None:
+    edit = _score_edit_with_none(field)
+    selection_cases: dict[str, dict[str, Any]] = {
+        "field": {field: False},
+        "field_all": {field: {"__all__": True}},
+        "all_field": {"__all__": {field: True}},
+        "all_true_field_false": {"__all__": True, field: False},
+        "all_true_field_all": {"__all__": True, field: {"__all__": True}},
+        "all_true_field_ellipsis": {"__all__": True, field: ...},
+    }
+    selected = selection_cases[selection_kind]
+
+    dumped = _dump_score_edit_selection(edit, selection, selected)
+
+    assert (field in dumped) is expected_present
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_present"),
+    [
+        (
+            {"include": {"history": {0: {"reason": True}}}},
+            True,
+        ),
+        (
+            {"include": {"history": {"__all__": {"reason": True}}}},
+            True,
+        ),
+        (
+            {"exclude": {"history": {0: {"reason": True}}}},
+            False,
+        ),
+        (
+            {"exclude": {"history": {"__all__": {"reason": True}}}},
+            False,
+        ),
+        (
+            {"exclude": {"history": {0: {"__all__": True, "reason": False}}}},
+            True,
+        ),
+    ],
+)
+def test_score_edit_none_reason_respects_nested_selection(
+    kwargs: dict[str, Any],
+    expected_present: bool,
+) -> None:
+    score = Score(
+        value="C",
+        history=[ScoreEdit(value="C", reason=None)],
+    )
+
+    dumped = score.model_dump(mode="json", exclude_none=True, **kwargs)
+    edit = dumped["history"][0]
+
+    assert ("reason" in edit) is expected_present
+
+
+def test_score_edit_none_reason_respects_nested_all_set() -> None:
+    score = Score(
+        value="C",
+        history=[ScoreEdit(value="C", reason=None)],
+    )
+
+    dumped = score.model_dump(
+        mode="json",
+        exclude_none=True,
+        exclude={"history": {"__all__"}},
+    )
+
+    assert dumped["history"] == []
+
+
+@pytest.mark.parametrize("mode", ["validation", "serialization"])
+def test_score_edit_json_schema_keeps_typed_fields(
+    mode: Literal["validation", "serialization"],
+) -> None:
+    schema = ScoreEdit.model_json_schema(mode=mode)
+
+    assert set(schema["properties"]) == {
+        "value",
+        "answer",
+        "explanation",
+        "reason",
+        "metadata",
+        "provenance",
+    }
+    assert "#/$defs/ScoreEdit" not in json.dumps(schema)
+
+
+def test_score_edit_default_reason_serializes_as_unchanged() -> None:
+    edit = ScoreEdit(value="C")
+
+    dumped = edit.model_dump(mode="json", exclude_none=True)
+
+    assert dumped["reason"] == "UNCHANGED"
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+@pytest.mark.anyio
+async def test_score_edit_explicit_none_reason_round_trip(
+    tmp_path: Path, log_format: str
+) -> None:
+    log = (await eval_async(single_metric_task(), model="mockllm/model"))[0]
+    assert log.samples
+    sample = log.samples[0]
+    sample_id = sample.id
+    assert sample.scores
+
+    sample.scores["single_metric_scorer"] = Score(
+        value=0,
+        reason="grader_failed",
+    )
+
+    edit_score(
+        log,
+        sample_id,
+        "single_metric_scorer",
+        ScoreEdit(
+            value=1,
+            reason=None,
+            provenance=ProvenanceData(author="test_editor"),
+        ),
+    )
+
+    log_file = (tmp_path / f"score-edit-reason.{log_format}").as_posix()
+    await write_eval_log_async(log, log_file)
+
+    restored = await read_eval_log_sample_async(log_file, id=sample_id, epoch=1)
+    assert restored.scores
+    restored_score = restored.scores["single_metric_scorer"]
+
+    assert restored_score.reason is None
+    assert restored_score.history[0].reason == "grader_failed"
+    assert restored_score.history[-1].reason is None
+
+    edit_events = [e for e in restored.events if isinstance(e, ScoreEditEvent)]
+    assert edit_events
+    assert edit_events[-1].edit.reason is None
+
+
 def test_score_edit_missing_fields_are_unchanged_outside_log_reads() -> None:
     assert ScoreEdit.model_validate({"value": 1}).answer == "UNCHANGED"
     assert ScoreEdit(value=1).reason == "UNCHANGED"
@@ -1004,10 +1402,8 @@ async def test_exclude_samples_edits_every_key():
     other_scores = log.samples[1].model_dump_json(include={"scores"})
 
     provenance = _provenance()
-    result = exclude_samples(log, ["a"], provenance)
+    exclude_samples(log, ["a"], provenance)
 
-    assert result.applied == [("a", 1)]
-    assert result.unchanged == []
     for name, original in originals.items():
         edited = sample.scores[name]
         assert score_is_excluded(edited), name
@@ -1045,12 +1441,50 @@ async def test_exclude_samples_errored_sample_without_scores():
     errored = log.samples[1]
     assert errored.error is not None and not errored.scores
 
-    result = exclude_samples(log, ["b"], _provenance())
+    exclude_samples(log, ["b"], _provenance())
 
-    assert result.applied == [("b", 1)]
     assert list(errored.scores) == ["match"]
     assert score_is_excluded(errored.scores["match"])
     assert errored.error is not None
+
+
+@scorer(metrics=[accuracy()])
+def scores_all_but(sample_id: str) -> Scorer:
+    """Scores `C`, and nothing for `sample_id`."""
+
+    async def score(state: TaskState, target: Target) -> Score | None:
+        return None if state.sample_id == sample_id else Score(value="C")
+
+    return score
+
+
+@pytest.mark.anyio
+async def test_exclude_samples_sample_without_scores_uses_recorded_score_name():
+    log = (
+        await eval_async(
+            Task(
+                dataset=MemoryDataset(
+                    [Sample(id="a", input=""), Sample(id="b", input="")]
+                ),
+                scorer=scores_all_but("b"),
+            ),
+            model="mockllm/model",
+        )
+    )[0]
+    log = await score_async(
+        log, {"strict": scores_all_but("b")}, action="overwrite", display="none"
+    )
+    unscored = log.samples[1]
+    assert not unscored.scores
+
+    exclude_samples(log, ["b"], _provenance())
+
+    assert list(unscored.scores) == ["strict"]
+    assert score_is_excluded(unscored.scores["strict"])
+    assert [e.score_name for e in unscored.events if isinstance(e, ScoreEditEvent)] == [
+        "strict"
+    ]
+    assert [score.name for score in log.results.scores] == ["strict"]
 
 
 @pytest.mark.anyio
@@ -1097,35 +1531,51 @@ async def test_exclude_samples_selectors():
         exclude_samples(log, [cast(Any, (1,))], _provenance())
 
     # a bare id covers every epoch, a string matches an int id, a pair one epoch
-    result = exclude_samples(log, [1, "2", (3, 2), (1, 1)], _provenance())
-    assert result.applied == [(1, 1), (1, 2), (2, 1), (2, 2), (3, 2)]
+    exclude_samples(log, [1, "2", (3, 2), (1, 1)], _provenance())
     excluded = {
         (s.id, s.epoch)
         for s in log.samples
         if score_is_excluded(s.scores["metadata_value_scorer"])
     }
-    assert excluded == set(result.applied)
+    assert excluded == {(1, 1), (1, 2), (2, 1), (2, 2), (3, 2)}
 
 
 @pytest.mark.anyio
-async def test_exclude_samples_unchanged():
+async def test_exclude_samples_reapplied():
+    """Excluding an excluded sample again records another edit."""
     log = (
         await eval_async(_value_task({"a": ["C"], "b": ["C"]}), model="mockllm/model")
     )[0]
     exclude_samples(log, ["a"], _provenance())
-    score = log.samples[0].scores["metadata_value_scorer"]
+    sample = log.samples[0]
+    score = sample.scores["metadata_value_scorer"]
     history = len(score.history)
+    events = sum(isinstance(e, ScoreEditEvent) for e in sample.events)
 
-    result = exclude_samples(log, ["a", "b"], _provenance())
-    assert result.applied == [("b", 1)]
-    assert result.unchanged == [("a", 1)]
-    assert len(score.history) == history
+    exclude_samples(log, ["a", "b"], _provenance("again"))
+    assert len(score.history) == history + 1
+    assert sum(isinstance(e, ScoreEditEvent) for e in sample.events) == events + 1
+    provenance = score.history[-1].provenance
+    assert provenance is not None and provenance.reason == "again"
+    assert score_is_excluded(score)
+    assert score_is_excluded(log.samples[1].scores["metadata_value_scorer"])
 
     # a later edit of the value means the score is no longer excluded
     edit_score(log, "a", "metadata_value_scorer", ScoreEdit(value=1))
-    result = exclude_samples(log, ["a"], _provenance())
-    assert result.applied == [("a", 1)]
+    exclude_samples(log, ["a"], _provenance())
     assert score_is_excluded(score)
+
+
+@pytest.mark.anyio
+async def test_exclude_samples_empty_selectors_resolve_metrics():
+    """No selector edits nothing, but an unbuildable metric is still refused."""
+    log = (await eval_async(_value_task({"a": ["C"]}), model="mockllm/model"))[0]
+    log.eval.scorers[0].metrics = [EvalMetricDefinition(name="no_such_metric")]
+    before = log.model_dump_json()
+
+    with pytest.raises(LookupError, match="no_such_metric"):
+        exclude_samples(log, [], _provenance())
+    assert log.model_dump_json() == before
 
 
 @pytest.mark.anyio

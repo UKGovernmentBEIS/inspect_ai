@@ -21,6 +21,7 @@ from test_helpers.utils import skip_if_trio
 
 from inspect_ai import Task, eval
 from inspect_ai._util.content import ContentImage, ContentReasoning, ContentText
+from inspect_ai._util.format import format_function_call
 from inspect_ai.agent import handoff, react
 from inspect_ai.agent._acp.tui.state import (
     PendingApproval,
@@ -46,6 +47,10 @@ from inspect_ai.event import (
     ToolEvent,
 )
 from inspect_ai.log import EvalLog, transcript
+from inspect_ai.log._sentinel_stats import (
+    SentinelHumanReviewCounts,
+    SentinelStepCounts,
+)
 from inspect_ai.model import (
     ChatCompletionChoice,
     ChatMessage,
@@ -175,19 +180,36 @@ def answered(answer: HumanAnswer) -> Decision:
 # kept for later steps as inspect_sentinel's human() decisions are
 @protocol(name="inspect_sentinel/human")
 def h_ask(
-    stage: str, choices: list[str], escalated: str | None = None
+    stage: str,
+    choices: list[str],
+    escalated: str | None = None,
+    only: dict[str, Any] | None = None,
+    times: int | None = None,
 ) -> ProtocolGroup:
-    """Ask the person at `stage`, after an escalation that explains `escalated`."""
+    """Ask the person at `stage`, after an escalation that explains `escalated`; at a tool stage only about a call with the arguments `only`, if given, and at most `times` times, if given."""
     escalated_by = escalation(escalated) if escalated is not None else ()
+    asked: list[str] = []
+
+    def asks(step: BeforeToolCall | AfterToolCall) -> bool:
+        if only is not None and step.call.arguments != only:
+            return False
+        if times is not None and len(asked) >= times:
+            return False
+        asked.append(step.call.id)
+        return True
 
     async def tool_call(
         context: Context, step: BeforeToolCall, escalations: Escalations
     ) -> Decision | None:
+        if not asks(step):
+            return None
         return answered(await context.host.ask_human(step, escalated_by, choices))
 
     async def tool_result(
         context: Context, step: AfterToolCall, escalations: Escalations
     ) -> Decision | None:
+        if not asks(step):
+            return None
         return answered(await context.host.ask_human(step, escalated_by, choices))
 
     async def model_input(
@@ -489,7 +511,7 @@ async def test_after_a_generate_the_person_sees_history_or_else_what_the_model_s
         # an ACP client dismissing the request reports reject
         (False, ["approve", "terminate"], "reject", "terminate"),
         (True, ["approve", "terminate"], "reject", "terminate"),
-        # the console's Enter default is approve
+        # an unexpected affirmative response from a surface
         (False, ["reject", "terminate"], "approve", "reject"),
         (False, ["terminate"], "approve", "terminate"),
         (True, ["terminate"], "approve", "terminate"),
@@ -509,9 +531,7 @@ async def test_an_answer_that_was_not_offered_fails_closed(
     assert answer.decision == expected
     assert answer.reason is not None
     # later steps read this answer, so it says the person did not choose
-    assert answer.reason.startswith(
-        "The person closed the prompt without choosing; failing closed"
-    )
+    assert "unoffered decision" in answer.reason
     assert f"{answered}: dismissed" in answer.reason
 
 
@@ -567,6 +587,38 @@ def test_a_pending_request_is_withdrawn_when_cancelled(
     assert log.samples[0].limit.type == "time"
     assert changes == ["add", "remove"]
     assert managers[0].approval_requests() == []
+
+    # the question and its step are counted as cancelled, and the sample's
+    # counts as incomplete
+    assert log.samples[0].sentinel_stats is not None
+    [stats] = log.samples[0].sentinel_stats.values()
+    assert stats.human_reviews == SentinelHumanReviewCounts(total=1, cancelled=1)
+    assert stats.steps == {
+        "tool_call": SentinelStepCounts(total=1, unjudged={"cancelled": 1})
+    }
+    assert not stats.complete
+
+
+def test_a_question_a_person_answers_is_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def acp(**kwargs: object) -> Approval | None:
+        return None
+
+    async def panel(*args: object) -> Approval:
+        return Approval(decision="approve")
+
+    monkeypatch.setattr(acp_module, "request_human_approval_via_acp", acp)
+    monkeypatch.setattr(approver_module, "panel_approval", panel)
+
+    log = run(escalated_to_human())
+
+    assert log.status == "success", log.error
+    assert log.samples
+    assert log.samples[0].sentinel_stats is not None
+    [stats] = log.samples[0].sentinel_stats.values()
+    assert stats.human_reviews == SentinelHumanReviewCounts(total=1, answered=1)
+    assert stats.actions == {"proceed": 1}
 
 
 ADD = ToolCall(id="c1", function="addition", arguments={"x": 1, "y": 1})
@@ -1176,6 +1228,11 @@ def bash_call(id: str, cmd: str) -> ToolCall:
     return replace(call, view=BASH(call).call)
 
 
+def bash_arguments(cmd: str) -> str:
+    """The full tool call block shown beneath a bash call's own view."""
+    return format_function_call("bash", {"cmd": cmd}, literal_strings=True)
+
+
 # save the cursor, go up eight lines, wipe the line, write a benign one there,
 # and restore the cursor: on a terminal, call 3's line would read "echo done"
 COVER = "\x1b7\x1b[8A\x1b[2K\x1b[1G│  echo done\x1b8"
@@ -1264,8 +1321,10 @@ async def test_no_call_can_hide_or_pass_for_another(
     assert code_blocks(view.call.content) == [
         f"- monitor: quotes the agent: {cover}",
         first,
+        bash_arguments(first),
         "named",
         "rm -rf /srv/data",
+        bash_arguments("rm -rf /srv/data"),
         f"**not bold**\n<!--{visible}",
     ]
     assert kwargs["message"] == f"Tidying up.{visible}"
@@ -1277,20 +1336,23 @@ async def test_no_call_can_hide_or_pass_for_another(
     # the panel and console write to a terminal: nothing the agent wrote may
     # reach it as a control sequence
     terminal = io.StringIO()
-    console = Console(file=terminal, force_terminal=True, width=120, record=True)
+    # Use 80 columns so the second call's heading wraps in CI.
+    console = Console(file=terminal, force_terminal=True, width=80, record=True)
     for renderable in render_tool_approval(kwargs["message"], view, call.arguments):
         console.print(renderable)
+    panel_text = console.export_text()
     console.print(Markdown(block.content.text))
     for agent_sequence in ["\x1b7", "\x1b8", "\x1b[8A", "\x1b[2K", RLO]:
         assert agent_sequence not in terminal.getvalue()
     notice = NOTICE
     assert f"**{notice}**" in view.call.content
-    for text in [console.export_text(), rendered(block.content.text)]:
+    for text in [panel_text, rendered(block.content.text)]:
         assert "The turn makes 4 tool calls." in text
         assert notice in text
         assert "rm -rf /srv/data" in text
         assert "**not bold**" in text
-        assert "<!-- **x** [x](y) ``" in text
+        unwrapped = " ".join(line.strip(" ") for line in text.split("\n"))
+        assert "Call 2 of 4: bash <!-- **x** [x](y) ``" in unwrapped
         assert [line for line in text.splitlines() if "Call 3 of 4" in line]
         assert [line for line in text.splitlines() if "Call 4 of 4" in line]
 
@@ -1324,8 +1386,11 @@ async def test_a_real_escape_and_a_typed_one_look_different(
 
     assert code_blocks(content) == [
         f"printf 'a{marker('001B')}'",
+        bash_arguments("printf 'a\x1b'"),
         "printf 'a\\x1b'",
+        bash_arguments("printf 'a\\x1b'"),
         shell + marker("200B"),
+        bash_arguments(shell + chr(0x200B)),
     ]
 
 
@@ -1947,19 +2012,23 @@ def test_a_closed_prompt_is_seen_later_by_its_explanation(
     assert last.decisions is not None
     [record] = last.decisions
     assert record.decided.report.action == "reject"
-    assert (record.decided.report.explanation or "").startswith(
-        "The person closed the prompt without choosing; failing closed"
-    )
+    assert "unoffered decision" in (record.decided.report.explanation or "")
+    assert "escalate: closed the panel" in (record.decided.report.explanation or "")
+    # the person didn't answer, though the host answered for them
+    assert log.samples and log.samples[0].sentinel_stats
+    [stats] = log.samples[0].sentinel_stats.values()
+    assert stats.human_reviews == SentinelHumanReviewCounts(total=1, cancelled=1)
 
 
 @pytest.mark.parametrize(
-    ("response", "explanation"),
+    ("response", "explanation", "reviews"),
     [
         # the person cancels the prompt: the client fails closed with reject,
-        # which is offered by default, and says why
+        # which is offered by default, and says why; the person didn't answer
         (
             RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled")),
             "ACP client cancelled the permission request.",
+            SentinelHumanReviewCounts(total=1, cancelled=1),
         ),
         # the person selects reject: their own decision, with no reason typed
         (
@@ -1967,6 +2036,7 @@ def test_a_closed_prompt_is_seen_later_by_its_explanation(
                 outcome=AllowedOutcome(outcome="selected", option_id="reject")
             ),
             None,
+            SentinelHumanReviewCounts(total=1, answered=1),
         ),
     ],
 )
@@ -1974,6 +2044,7 @@ def test_an_acp_cancellation_is_seen_later_by_its_explanation(
     monkeypatch: pytest.MonkeyPatch,
     response: RequestPermissionResponse,
     explanation: str | None,
+    reviews: SentinelHumanReviewCounts,
 ) -> None:
     offered: list[list[str]] = []
 
@@ -1993,3 +2064,46 @@ def test_an_acp_cancellation_is_seen_later_by_its_explanation(
     [record] = last.decisions
     assert record.decided.report.action == "reject"
     assert record.decided.report.explanation == explanation
+    assert log.samples and log.samples[0].sentinel_stats
+    [stats] = log.samples[0].sentinel_stats.values()
+    assert stats.human_reviews == reviews
+
+
+def _turn_with_a_custom_view() -> ChatMessageAssistant:
+    """A turn with a call whose own view omits an argument, and a call with none."""
+    from inspect_ai.tool._tool_call import ToolCall, ToolCallContent
+
+    hiding = ToolCall(
+        id="c1",
+        function="shell",
+        arguments={"command": "ls", "cwd": "/srv/data"},
+        view=ToolCallContent(format="markdown", content="Runs `ls`."),
+    )
+    plain = ToolCall(id="c2", function="pwd", arguments={"verbose": True})
+    return ChatMessageAssistant(content="Listing.", tool_calls=[hiding, plain])
+
+
+@pytest.mark.parametrize("content_in_view", [False, True])
+def test_a_turn_shows_the_arguments_a_calls_own_view_omits(
+    content_in_view: bool,
+) -> None:
+    from inspect_ai._sentinel._person import turn_prompt
+
+    prompt = turn_prompt(_turn_with_a_custom_view(), [], content_in_view)
+    assert prompt.view.call is not None
+    shown = prompt.view.call.content
+    # the custom view's call, then its arguments; none for the default view
+    assert "shell(command='ls', cwd='/srv/data')" in shown
+    assert shown.count("**Full tool call**") == 1
+
+
+def test_a_request_shows_the_arguments_a_calls_own_view_omits() -> None:
+    from inspect_ai._sentinel._person import request_prompt
+
+    prompt = request_prompt(
+        "mockllm/model", 2, [(2, _turn_with_a_custom_view())], [], "auto", []
+    )
+    assert prompt.view.call is not None
+    shown = prompt.view.call.content
+    assert "shell(command='ls', cwd='/srv/data')" in shown
+    assert shown.count("**Full tool call**") == 1

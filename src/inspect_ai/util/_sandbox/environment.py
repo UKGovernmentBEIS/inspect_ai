@@ -221,7 +221,9 @@ class RootAccess:
     reason: str
     """Why the probe reached ``state``, for traces and error messages."""
     error: Exception | None = None
-    """The probe's exception when it raised (always set for ``failed``)."""
+    """The exception of a ``failed`` probe, which the tools raise as their cause.
+
+    Other outcomes keep only ``reason``."""
 
 
 class SandboxEnvironment(abc.ABC):
@@ -572,6 +574,22 @@ class SandboxEnvironment(abc.ABC):
     ) -> None:
         """Called at task startup initialize resources.
 
+        Called once for each sandbox configuration in a run, when the first
+        task that needs it starts, while other tasks may be running. Runs in
+        the directory the eval was launched from, with the process's own
+        environment, as `sample_init` does. A relative config path that
+        exists under the task's directory (a string config, or a build
+        context in a `ComposeConfig`) arrives as an absolute path.
+
+        If a call raises, it gets no `task_cleanup`, so release whatever it
+        allocated before raising. If the call was for a task's seed samples,
+        the failure ends that task attempt, and `task_init` can be called
+        again for the same configuration in the same run (the task's retry,
+        or another task that needs it). If it was for samples added to a
+        running task, each of those samples gets an ordinary sample error,
+        and `task_init` is not called again for that configuration in the
+        run, including for later tasks' seed samples.
+
         Args:
           task_name: Name of task using the sandbox environment.
           config: Implementation defined configuration (optional).
@@ -593,12 +611,21 @@ class SandboxEnvironment(abc.ABC):
         sample metadata variable interpolation) and end up yielding different images
         that need their own init (e.g. 'docker pull').
 
+        The variables are not set in the process environment. Inspect passes them
+        only to the Docker provider's `task_init` (and its subclasses'). Any other
+        provider that returns variables fails setup with a `PrerequisiteError`:
+        put what `task_init` needs in the sandbox config instead, and pass
+        environment variables to the subprocesses it starts with
+        `subprocess(env=...)`.
+
+        Runs in the directory the eval was launched from.
+
         Args:
             config: Implementation defined configuration (optional).
             metadata: metadata: Sample `metadata` field
 
         Returns:
-            Environment variables to set for call to task_init.
+            Environment variables for the call to task_init.
         """
         return {}
 
@@ -647,6 +674,9 @@ class SandboxEnvironment(abc.ABC):
         cls, task_name: str, config: SandboxEnvironmentConfigType | None, cleanup: bool
     ) -> None:
         """Called at task exit as a last chance to cleanup resources.
+
+        Runs in the directory the eval was launched from, with the process's
+        own environment.
 
         Args:
           task_name: Name of task using the sandbox environment.

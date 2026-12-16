@@ -5,6 +5,7 @@ from collections import Counter, deque
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
+from functools import partial
 from logging import getLogger
 from typing import (
     TYPE_CHECKING,
@@ -110,6 +111,7 @@ from inspect_ai.model._providers._google_reasoning import (
     gemini_anchors_with_functions,
     gemini_shared_call_ids,
 )
+from inspect_ai.model._tool_search_policy import tool_search_tools_policy
 from inspect_ai.tool._tool import Tool
 from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
@@ -121,7 +123,7 @@ from inspect_ai.tool._tools._web_search._web_search import (
     _normalize_config,
 )
 from inspect_ai.util._json import JSONSchema
-from inspect_ai.util._limit import LimitExceededError
+from inspect_ai.util._limit import LimitExceededError, first_or_combined_limit
 from inspect_ai.util._span import current_agent_span_id, current_span_id
 
 if TYPE_CHECKING:
@@ -246,8 +248,9 @@ _ANNOTATIVE_SCHEMA_KEYWORDS = frozenset(
 def _unmodelled_schema_keywords(schema: Any) -> set[str]:
     """Collect keywords in a client schema that `JSONSchema` does not model.
 
-    `JSONSchema` is a pydantic model with the default `extra="ignore"`, so any
-    keyword it lacks a field for is dropped on validation rather than rejected.
+    `JSONSchema` keeps a keyword it lacks a field for as an extra field rather
+    than rejecting it, and `json_schema_dump` leaves extra fields out unless
+    asked, so the keyword is dropped from what most providers send.
     Walks the nested schema positions `JSONSchema` itself models; keys under
     `properties` are client-chosen property names rather than keywords, so only
     their values are inspected. Purely annotative keywords are not reported --
@@ -492,7 +495,8 @@ async def _apply_response_filter(
     Exceptions are classified after unwrapping by hand, not with `inner_exception`,
     which follows `__context__` and can pick the exception already being handled.
     A group of only limits, terminations and refusals (e.g. concurrent judges
-    through `collect()`) counts as its first. A group mixing them with any other
+    through `collect()`) counts as its first leaf, or as the combined error of
+    its limits when that leaf is a limit. A group mixing them with any other
     exception is a filter failure. Single-exception groups are unwrapped first only
     so that the `ResponseFilterError` message names the underlying exception.
 
@@ -520,9 +524,7 @@ async def _apply_response_filter(
         if isinstance(inner, ExceptionGroup):
             control, rest = inner.split(control_flow)
             if control is not None and rest is None:
-                inner = control
-                while isinstance(inner, ExceptionGroup):
-                    inner = inner.exceptions[0]
+                inner = cast(Exception, first_or_combined_limit(inner))
         if isinstance(inner, control_flow):
             raise_unwrapped(ex, inner)
         raise ResponseFilterError(f"{type(inner).__name__}: {inner}") from ex
@@ -1340,6 +1342,27 @@ def narrow_to_false(current: Any, value: Any) -> Any:
     return False if value is False and current is not False else None
 
 
+def _granted_discovered_tools(tools: list[Any], *, allow_remote_mcp: bool) -> list[Any]:
+    # imported here: it needs the OpenAI SDK, which only the Responses encoder
+    # that applies this policy requires
+    from inspect_ai.agent._bridge.responses_impl import granted_discovered_tools
+
+    return granted_discovered_tools(tools, allow_remote_mcp)
+
+
+def granted_tool_search_tools(allow_remote_mcp: bool) -> AbstractContextManager[None]:
+    """Serve only the granted tools of a tool search result, as bridged generations do.
+
+    Bound to the grant, not the bridge, so a retained context keeps no bridge
+    alive. The grant is part of the model-output cache key, so a cached answer
+    is not served under another grant, nor outside a bridge.
+    """
+    return tool_search_tools_policy(
+        partial(_granted_discovered_tools, allow_remote_mcp=allow_remote_mcp),
+        cache_key=f"allow_remote_mcp={allow_remote_mcp}",
+    )
+
+
 async def bridge_generate(
     bridge: AgentBridge,
     model: Model,
@@ -1411,6 +1434,9 @@ async def bridge_generate(
     with (
         bridged_request_scope(requested_model),
         bridge_request(),
+        # every dialect's history can reach the Responses encoder's replay of a
+        # tool search result, which declares its tools to the model
+        granted_tool_search_tools(bridge.allow_remote_mcp),
         # for what produced the response (the sentinel's tool steps), and the
         # calls the request's generations made (`_hold_replay_state`)
         observe_generations(generations.record),
@@ -1672,6 +1698,7 @@ async def _bridge_generate_impl(
         if producer is not None and fresh is not output:
             # a copy the steps share, as approval and the scaffold get `fresh`
             producer = replace(producer, handed=fresh.message.model_copy(deep=True))
+            _record_agent_tool_call_ids(producer.event, fresh)
         output = fresh
         bridge._handouts.propose(output.message.tool_calls or [])
         # each call's handout, named before review so its approvals and
@@ -1786,18 +1813,57 @@ def _fresh_call_ids(
         return output
     for call_id in reused:
         forget_tool_call(call_id)
-    generated = output
-    output = output.model_copy(deep=True)
-    message = output.message
+    ids = [
+        f"call_{uuid()}" if call.id in reused else call.id
+        for call in output.message.tool_calls or []
+    ]
+    renamed = output.model_copy(deep=True)
+    renamed.choices[0].message = with_agent_tool_call_ids(output.message, ids)
+    return renamed
+
+
+def with_agent_tool_call_ids(
+    message: ChatMessageAssistant,
+    ids: Sequence[str],
+    keep_provider_state: bool = True,
+) -> ChatMessageAssistant:
+    """`message` as the agent receives it, with its tool calls under `ids` in order.
+
+    The message the bridge hands over when it gives calls fresh ids
+    (`_fresh_call_ids`), and the one replay rebuilds from a logged output and
+    its `ModelEvent.agent_tool_call_ids`, so the two can't differ. A call
+    keeps its Google reasoning anchors (`_renamed_anchors`). A copy, under an
+    id derived from `message`'s (`with_edited_id`); a reader of a log passes
+    `keep_provider_state=False`, as it must not copy the provider state
+    recorded under `message`'s id.
+    """
+    renamed = message.model_copy(deep=True)
     fresh: dict[str, list[str]] = {}
-    for call in message.tool_calls or []:
-        if call.id in reused:
-            fresh.setdefault(call.id, []).append(f"call_{uuid()}")
-            call.id = fresh[call.id][-1]
-    if not isinstance(message.content, str):
-        message.content = _renamed_anchors(message.content, fresh)
-    with_edited_id(generated.message, message)
-    return output
+    for call, call_id in zip(renamed.tool_calls or [], ids, strict=True):
+        if call.id != call_id:
+            fresh.setdefault(call.id, []).append(call_id)
+            call.id = call_id
+    if not isinstance(renamed.content, str):
+        renamed.content = _renamed_anchors(renamed.content, fresh)
+    return with_edited_id(message, renamed, keep_provider_state)
+
+
+def _record_agent_tool_call_ids(event: "ModelEvent", fresh: ModelOutput) -> None:
+    """Record on `event` the id the agent receives for each of its output's calls (`ModelEvent.agent_tool_call_ids`).
+
+    `fresh` is the event's output with fresh call ids (`_fresh_call_ids`),
+    its calls in the same order, since the bridge records this only for a
+    response it passes to the agent as the event logged it
+    (`_Generations.producer`). Set before approval, as a rejected turn's
+    replayed results carry these ids too. The event has completed, so the
+    update is written as the bridge's other late updates are
+    (`_link_result_messages`); a model event sink that has not yet emitted
+    the event writes it with the ids.
+    """
+    from inspect_ai.log._transcript import transcript
+
+    event.agent_tool_call_ids = [call.id for call in fresh.message.tool_calls or []]
+    transcript()._event_updated(event)
 
 
 def _renamed_anchors(

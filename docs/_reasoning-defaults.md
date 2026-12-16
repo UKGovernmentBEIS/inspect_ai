@@ -6,6 +6,7 @@
 | anthropic/claude-haiku-5-5 | medium |
 | anthropic/claude-mythos-5 | high |
 | anthropic/claude-mythos-5-1 | high |
+| anthropic/claude-mythos-5-2 | high |
 | anthropic/claude-opus-4-6 | adaptive |
 | anthropic/claude-opus-4-7 | adaptive |
 | anthropic/claude-opus-4-8 | high |
@@ -75,6 +76,7 @@
 | openai/gpt-6-sol | medium |
 | openai/gpt-6.1-sol | medium |
 | openai/gpt-6.1-terra | medium |
+| openai/gpt-6.3-astra | medium |
 | z-ai/glm-5.3 | max |
 | z-ai/glm-5.3-flash | max |
 | zai-org/GLM-5.3-FP8 | max |

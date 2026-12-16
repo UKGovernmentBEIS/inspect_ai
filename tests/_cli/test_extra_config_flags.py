@@ -96,15 +96,58 @@ def test_a_url_like_value_is_refused_without_quoting_it() -> None:
     assert "SECRETTOKEN" not in ex.value.format_message()
 
 
-def test_non_string_key_is_refused() -> None:
-    with pytest.raises(click.BadParameter, match="key 1 is not a string"):
-        parse_config_mapping("{1: a}", "--extra-body")
+@pytest.mark.parametrize("tag", ["!!int", "!!float", "!!bool"])
+def test_a_scalar_its_yaml_tag_cannot_read_is_refused_without_quoting_it(
+    tag: str,
+) -> None:
+    with pytest.raises(click.BadParameter, match="JSON or YAML mapping") as ex:
+        parse_extra_headers(f"{{Authorization: {tag} TOKEN}}")
+    # PyYAML lowercases the scalar before reading it as a float or bool
+    message = ex.value.format_message().lower()
+    assert "authorization" not in message
+    assert "token" not in message
 
 
-def test_non_string_header_value_is_refused_without_quoting_it() -> None:
-    with pytest.raises(click.BadParameter, match="X-Retry") as ex:
-        parse_extra_headers("{X-Retry: 31337}")
-    assert "31337" not in ex.value.format_message()
+@pytest.mark.parametrize(
+    ("value", "typed"),
+    [
+        ("{31337: a}", ["31337"]),
+        ("{2024-01-01: TOKEN}", ["2024", "TOKEN"]),
+        ("{top_n: 1, 31337: TOKEN}", ["top_n", "31337", "TOKEN"]),
+    ],
+)
+def test_non_string_key_is_refused_without_quoting_it(
+    value: str, typed: list[str]
+) -> None:
+    with pytest.raises(click.BadParameter, match="every key must be a string") as ex:
+        parse_config_mapping(value, "--extra-body")
+    message = ex.value.format_message()
+    assert not [part for part in typed if part in message]
+
+
+@pytest.mark.parametrize(
+    ("value", "typed"),
+    [
+        ("{X-Attempt: 31337}", ["X-Attempt", "31337"]),
+        # no space after the colon: YAML reads one key with a null value
+        ("{Authorization:TOKEN}", ["Authorization", "TOKEN"]),
+        (
+            "{X-Trace-Id: abc, Authorization:TOKEN}",
+            ["X-Trace-Id", "abc", "Authorization", "TOKEN"],
+        ),
+        ("{Authorization: {Bearer: TOKEN}}", ["Authorization", "Bearer", "TOKEN"]),
+        ('{"Authorization": ["TOKEN"]}', ["Authorization", "TOKEN"]),
+    ],
+)
+def test_non_string_header_value_is_refused_without_quoting_it(
+    value: str, typed: list[str]
+) -> None:
+    with pytest.raises(
+        click.BadParameter, match="every header value must be a string"
+    ) as ex:
+        parse_extra_headers(value)
+    message = ex.value.format_message()
+    assert not [part for part in typed if part in message]
 
 
 def test_config_from_locals_parses_both() -> None:
@@ -179,11 +222,15 @@ def test_command_reads_the_environment_variables(
     assert received["extra_body"] == {"top_n": 3}
 
 
-def test_command_reports_a_bad_value(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_command_reports_a_bad_value_without_quoting_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     result, received = _invoke(
-        cli_eval.eval_command, ["--extra-headers", "{X-Retry: 3}"], monkeypatch
+        cli_eval.eval_command, ["--extra-headers", "{Authorization:TOKEN}"], monkeypatch
     )
     assert result.exit_code == 2, result.output
     assert "Invalid value for --extra-headers" in result.output
-    assert "X-Retry" in result.output
+    assert "every header value must be a string" in result.output
+    assert "Authorization" not in result.output
+    assert "TOKEN" not in result.output
     assert not received
