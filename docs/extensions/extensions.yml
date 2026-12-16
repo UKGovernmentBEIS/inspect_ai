@@ -399,3 +399,9 @@
     Tool-call scorer with result coverage, error and repetition rates, and source message indices for transcript review.
   author: "[apex-mochen](https://github.com/apex-mochen)"
   categories: ["Analysis"]
+
+- name: "[BF16 Model API](https://github.com/BF16-AI/inspect-bf16)"
+  description: |
+    Model API provider (`bf16/<model>`) for bf16.ai's OpenAI-compatible catalog of 1M-context uncensored open-weight models (DeepSeek V4.1 Flash, GLM-5.3, Kimi K3.1 Pro, Qwen4 35B-A3B) with tool calling, reasoning, vision, Responses API support, and zero prompt retention.
+  author: "[bf16.ai](https://bf16.ai)"
+  categories: ["Tooling"]
