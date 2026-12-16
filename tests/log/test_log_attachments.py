@@ -2589,3 +2589,92 @@ def test_condense_refuses_key_stored_with_other_content() -> None:
 
     with pytest.raises(AttachmentKeyConflictError):
         condense_sample(sample)
+
+
+def test_rewrite_keeps_reference_of_content_with_two_keys(tmp_path: Path) -> None:
+    """A log that holds one content under an mm3 key and a content key rewrites as before.
+
+    Rescoring such a log can add the content key (a retained grader request
+    that repeats an answer). The legacy completion, a copy of the first
+    choice's reference, must still resolve, and a stored literal completion
+    stays as written.
+    """
+    log = read_eval_log(
+        str(
+            Path(__file__).parent
+            / "test_list_logs"
+            / "2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
+        )
+    )
+    assert log.samples
+    sample = log.samples[0]
+    events = [e for e in sample.events if isinstance(e, ModelEvent)]
+    answer = sample.attachments[
+        events[0].output.completion.removeprefix(ATTACHMENT_PROTOCOL)
+    ]
+    sample.attachments[content_key(answer)] = answer
+    events[1].output.completion = "a stored literal completion"
+    expected = [answer, "a stored literal completion"]
+
+    rewritten = str(tmp_path / "rewritten.eval")
+    write_eval_log(log, rewritten)
+
+    for resolve in ("core", "full"):
+        reread = read_eval_log(rewritten, resolve_attachments=resolve)
+        assert reread.samples
+        completions = [
+            e.output.completion
+            for e in reread.samples[0].events
+            if isinstance(e, ModelEvent)
+        ]
+        assert completions == expected
+
+
+def test_rewrite_keeps_attachment_of_legacy_content_reference() -> None:
+    """A `tc://` reference keeps its attachment when the same content also has a content key.
+
+    Covers the model input and the model call, through core and full reads.
+    """
+    text = "legacy pooled text " * 10
+    old_key, new_key = mm3_hash(text), content_key(text)
+
+    def model_event(ref: str) -> ModelEvent:
+        return ModelEvent(
+            model="test-model",
+            input=[ChatMessageUser(content=ref)],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+            output=ModelOutput.from_content("test-model", "reply"),
+            call=ModelCall(
+                request={"messages": [{"role": "user", "content": ref}]},
+                response={},
+            ),
+        )
+
+    sample = EvalSample(
+        id="sample",
+        epoch=1,
+        input="input",
+        target="target",
+        events=[
+            model_event(f"tc://{old_key}"),
+            model_event(f"{ATTACHMENT_PROTOCOL}{old_key}"),
+            model_event(f"{ATTACHMENT_PROTOCOL}{new_key}"),
+        ],
+        attachments={old_key: text, new_key: text},
+    )
+
+    condensed = condense_sample(sample)
+
+    for resolved in (
+        resolve_sample_attachments(condensed, "full"),
+        resolve_sample_attachments(
+            resolve_sample_attachments(condensed, "core"), "full"
+        ),
+    ):
+        for event in resolved.events:
+            assert isinstance(event, ModelEvent)
+            assert event.input[0].text == text
+            assert event.call is not None
+            assert event.call.request["messages"] == [{"role": "user", "content": text}]

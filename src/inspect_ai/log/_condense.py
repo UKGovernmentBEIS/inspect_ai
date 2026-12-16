@@ -359,13 +359,16 @@ def condense_sample(sample: EvalSample, log_images: bool = True) -> EvalSample:
         attachments, log_images, escape_refs=True, existing_keys=existing_keys
     )
     condensed_fn = existing_attachments_content_fn(
-        existing_attachments.get, rewritten_attachments, events_policy
+        existing_attachments.get, rewritten_attachments, events_policy, keep_pooled=True
     )
     call_fn = events_policy if state == "full" else condensed_fn
     events_fn = condensed_fn if state == "condensed" else events_policy
     messages_fn = (
         existing_attachments_content_fn(
-            existing_attachments.get, rewritten_attachments, messages_policy
+            existing_attachments.get,
+            rewritten_attachments,
+            messages_policy,
+            keep_pooled=True,
         )
         if state == "condensed"
         else messages_policy
@@ -794,6 +797,7 @@ def existing_attachments_content_fn(
     rewritten_attachments: set[str],
     content_fn: Callable[[str], str],
     keep_missing: bool = False,
+    keep_pooled: bool = False,
 ) -> Callable[[str], str]:
     """Apply a content policy to values referenced by existing attachments.
 
@@ -811,6 +815,9 @@ def existing_attachments_content_fn(
             `tc://` as it is when it names no existing attachment. For
             content in which every such string is a reference (a model call
             a transcript condensed).
+        keep_pooled: Keep a reference as it is when the policy keeps its
+            value as an attachment. For a policy that writes to a map holding
+            the existing attachments, where one value can have several keys.
     """
 
     def fn(text: str) -> str:
@@ -819,6 +826,8 @@ def existing_attachments_content_fn(
             value = existing(hash)
             if value is not None:
                 rewritten = content_fn(value)
+                if keep_pooled and rewritten.startswith(ATTACHMENT_PROTOCOL):
+                    return text
                 if rewritten != text:
                     rewritten_attachments.add(hash)
                 return rewritten
