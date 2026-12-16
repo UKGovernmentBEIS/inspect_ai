@@ -125,7 +125,7 @@
 
 - name: "[Inspect Choice Probability](https://github.com/taziksh/inspect_choice_probability)"
   description: |
-    Uses `logprobs` to score multiple choice by the probability of the correct answer. With one epoch, it gives the accuracy that takes many epochs of `choice()` to measure.
+    Uses the model’s reported answer probabilities to estimate expected multiple-choice accuracy in one pass.
   author: "[Tazik Shahjahan](https://github.com/taziksh)"
   categories: ["Analysis"]
 
