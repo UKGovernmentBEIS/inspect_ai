@@ -123,6 +123,12 @@
   author: "[Hermes Labs](https://hermes-labs.ai)"
   categories: ["Analysis"]
 
+- name: "[Inspect Choice Probability](https://github.com/taziksh/inspect_choice_probability)"
+  description: |
+    Uses `logprobs` to score multiple choice by the probability of the correct answer. With one epoch, it gives the accuracy that takes many epochs of `choice()` to measure.
+  author: "[Tazik Shahjahan](https://github.com/taziksh)"
+  categories: ["Analysis"]
+
 - name: "[Scorio](https://github.com/mohsenhariri/scorio/blob/python-v0.2.4/docs/integrations/inspect.rst)"
   description: |
     Bayes@N posterior means and standard deviations for repeated binary scores.
