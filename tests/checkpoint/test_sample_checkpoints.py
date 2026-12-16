@@ -700,40 +700,6 @@ async def test_resume_lookup_refuses_link(tmp_path: Path, linked: str) -> None:
     assert _tree(outside) == before
 
 
-async def test_resume_lookup_refuses_path_whose_parent_steps_differ(
-    tmp_path: Path,
-) -> None:
-    """A ``..`` after a link names one dir to the OS and another to restic."""
-    if os.name != "posix":
-        pytest.skip("'..' after a link resolves through the link on POSIX only")
-    real = tmp_path / "real"
-    (real / "sub").mkdir(parents=True)
-    _symlink(tmp_path / "link", real / "sub")
-    for parent in (real, tmp_path):
-        (parent / "a.checkpoints" / "s__0").mkdir(parents=True)
-    eval_dir = f"{tmp_path}/link/../a.checkpoints"
-
-    with pytest.raises(UnsafePathError, match="different directory"):
-        await resolve_resume_checkpoint(eval_dir, "s", 0)
-
-
-async def test_resume_lookup_accepts_parent_step_naming_the_same_dir(
-    tmp_path: Path,
-) -> None:
-    """A ``..`` that the OS and restic resolve alike is used as is."""
-    (tmp_path / "sub").mkdir()
-    eval_dir = f"{tmp_path}/sub/../a.checkpoints"
-    sample_dir = await ensure_sample_checkpoints_dir(eval_dir, "s", 0)
-    await write_checkpoint_file(
-        sample_checkpoints_dir=sample_dir,
-        checkpoint=_checkpoint(
-            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
-        ),
-    )
-
-    assert await resolve_resume_checkpoint(eval_dir, "s", 0) is not None
-
-
 @pytest.mark.skipif(
     os.name != "posix" or os.geteuid() == 0, reason="POSIX modes, not as root"
 )
@@ -750,7 +716,7 @@ async def test_resume_lookup_propagates_unreadable_dir(tmp_path: Path) -> None:
         restic.chmod(0o700)
 
 
-@pytest.mark.parametrize("level", ["sample", "eval"])
+@pytest.mark.parametrize("level", ["sample", "eval", "eval_trailing_separator"])
 async def test_write_checkpoint_file_refuses_linked_dir(
     tmp_path: Path, level: str
 ) -> None:
@@ -764,10 +730,13 @@ async def test_write_checkpoint_file_refuses_linked_dir(
     else:
         (outside / "s__0").mkdir()
         _symlink(eval_dir, outside)
+    sample_dir = sample_checkpoints_dir(str(eval_dir), "s", 0)
+    if level == "eval_trailing_separator":
+        sample_dir += os.sep
 
     with pytest.raises(UnsafePathError, match="it is a link"):
         await write_checkpoint_file(
-            sample_checkpoints_dir=sample_checkpoints_dir(str(eval_dir), "s", 0),
+            sample_checkpoints_dir=sample_dir,
             checkpoint=_checkpoint(
                 checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
             ),
@@ -778,24 +747,30 @@ async def test_write_checkpoint_file_refuses_linked_dir(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+@pytest.mark.parametrize("mode,expected", [(0o600, 0o600), (0o664, 0o644)])
 async def test_write_checkpoint_file_keeps_mode_of_replaced_file(
-    tmp_path: Path,
+    tmp_path: Path, mode: int, expected: int
 ) -> None:
+    """A replaced file keeps its mode, less the bits the umask removes."""
     sample_dir = Path(
         await ensure_sample_checkpoints_dir(str(tmp_path / "a.checkpoints"), "s", 0)
     )
     existing = sample_dir / "ckpt-00001.json"
     existing.write_text("{}")
-    existing.chmod(0o600)
+    existing.chmod(mode)
 
-    await write_checkpoint_file(
-        sample_checkpoints_dir=str(sample_dir),
-        checkpoint=_checkpoint(
-            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
-        ),
-    )
+    prior_umask = os.umask(0o022)
+    try:
+        await write_checkpoint_file(
+            sample_checkpoints_dir=str(sample_dir),
+            checkpoint=_checkpoint(
+                checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+            ),
+        )
+    finally:
+        os.umask(prior_umask)
 
-    assert stat.S_IMODE(existing.stat().st_mode) == 0o600
+    assert stat.S_IMODE(existing.stat().st_mode) == expected
     assert Checkpoint.model_validate_json(existing.read_bytes()).checkpoint_id == 1
 
 
@@ -1144,19 +1119,16 @@ async def test_file_uri_eval_dir_keeps_sample_id_literal(
     }
 
 
-@pytest.mark.parametrize("spelling", ["local", "home", "file_uri"])
+@pytest.mark.parametrize("spelling", ["local", "file_uri"])
 async def test_location_spellings_create_and_delete_same_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
 ) -> None:
-    """Creation, lookup and deletion reach the dir fsspec writes for each spelling."""
+    """Creation, lookup and deletion reach the dir fsspec writes for each URI form."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     name = "a%41 #b.checkpoints"
     native = tmp_path / name
     location = {
         "local": f"local://{name}",
-        "home": f"~/{name}",
         "file_uri": "file://" + native.as_posix(),
     }[spelling]
 
@@ -1189,17 +1161,3 @@ def test_remote_sample_dir_is_derived_without_opening_its_filesystem(
     for eval_dir in ("gs://b/a.checkpoints", "memory://a.checkpoints"):
         assert sample_checkpoints_dir(eval_dir, "s", 0) == f"{eval_dir}/s__0"
     assert opened == []
-
-
-def test_drive_relative_location_takes_fsspec_rule() -> None:
-    """On Windows a drive-relative location resolves as fsspec resolves it."""
-    if sys.platform != "win32":
-        pytest.skip("drive-relative paths are Windows only")
-    from inspect_ai._util.file import filesystem
-    from inspect_ai.util._checkpoint._async_fs import local_checkpoint_path
-
-    location = f"{os.getcwd()[:2]}x.checkpoints"
-    assert local_checkpoint_path(location) == filesystem(location).fs._strip_protocol(
-        location
-    )
-    assert os.path.isabs(local_checkpoint_path(location))

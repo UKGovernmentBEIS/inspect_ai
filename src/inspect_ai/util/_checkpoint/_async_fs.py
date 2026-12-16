@@ -15,7 +15,7 @@ import anyio.to_thread
 
 from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import filesystem
-from inspect_ai._util.nofollow import Directory, UnsafePathError, iter_files
+from inspect_ai._util.nofollow import Directory, iter_files
 
 
 async def async_mkdir(path: str, *, exist_ok: bool = True) -> None:
@@ -42,41 +42,22 @@ def is_local_path(path: str) -> bool:
 
 
 def local_checkpoint_path(path: str) -> str:
-    """The OS path that fsspec's local filesystem uses for a local ``path``.
+    """The OS path that fsspec's local filesystem uses for a local URI.
 
     Checkpoint files are read and written through fsspec, which keeps a
-    ``file://`` URI literal (no percent-decoding, ``#`` and ``?`` kept),
-    expands a leading ``~`` and accepts ``local://``. Native operations on
-    the same tree (link checks, directory creation, deletion, staging) use
-    this so they reach the same directory.
+    ``file://`` URI literal (no percent-decoding, ``#`` and ``?`` kept) and
+    accepts ``local://``. Native operations on the same tree (link checks,
+    directory creation, deletion, staging) use this so they reach the same
+    directory.
 
-    A plain path (no scheme, no leading ``~``) is returned unchanged, as the OS
-    resolves it as fsspec does. A relative one stays relative: the result is
-    also passed back to fsspec, which would read a ``::`` taken on from the
-    working directory as a chained URL. On Windows a drive-relative path
-    (``C:x``) takes fsspec's rule. Any other URI is returned unchanged,
-    without constructing its filesystem.
-
-    Raises:
-        ValueError: resolving ``path`` put a ``::`` in it (from the working or
-            home directory), which fsspec would read as a chained URL.
+    Only ``file://`` and ``local://`` URIs are converted. Any other path or
+    URI is returned unchanged. For a leading ``~`` or a path containing
+    ``::``, native calls and fsspec can then address different directories
+    (fsspec expands ``~`` and reads ``::`` as a chained URL).
     """
-    if not (
-        path.startswith(("~", "file:", "local:"))
-        or (os.name == "nt" and _is_drive_relative(path))
-    ):
+    if not path.startswith(("file://", "local://")):
         return path
-    resolved = str(filesystem(path).fs._strip_protocol(path))
-    if "::" in resolved and "::" not in path:
-        raise ValueError(
-            f"Checkpoint location {path} resolves to {resolved}, which "
-            "contains '::'; use a path without it."
-        )
-    return resolved
-
-
-def _is_drive_relative(path: str) -> bool:
-    return len(path) >= 2 and path[1] == ":" and path[2:3] not in ("/", "\\")
+    return str(filesystem(path).fs._strip_protocol(path))
 
 
 def check_sample_tree(sample_dir: str) -> None:
@@ -91,8 +72,6 @@ def check_sample_tree(sample_dir: str) -> None:
 
     The step then uses the tree by path, as restic and the snapshot
     strategies do; a link put in place while it runs is not detected.
-    Restic cleans a path lexically, so a path whose ``..`` components
-    resolve to a different directory than the cleaned path is refused too.
     """
     path = local_checkpoint_path(sample_dir)
     # a trailing separator would make dirname() the dir itself
@@ -103,15 +82,3 @@ def check_sample_tree(sample_dir: str) -> None:
         except FileNotFoundError:
             return
     deque(iter_files(path), maxlen=0)
-    cleaned = os.path.normpath(path)
-    if cleaned != path and not _same_dir(path, cleaned):
-        raise UnsafePathError(
-            f"Refusing to use {path}: it names a different directory than {cleaned}."
-        )
-
-
-def _same_dir(a: str, b: str) -> bool:
-    try:
-        return os.path.samefile(a, b)
-    except FileNotFoundError:
-        return False

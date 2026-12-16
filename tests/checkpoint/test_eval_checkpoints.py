@@ -673,81 +673,41 @@ async def test_file_uri_eval_resumes_sample_with_uri_characters(
     assert not (tmp_path / "checkApoints").exists()
 
 
-async def test_home_relative_log_dir_deletes_checkpoints_on_success(
+async def test_relative_checkpoints_location_resumes_under_colon_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Hydration and retention use one checkpoints dir for ``log_dir="~/logs"``.
+    """A relative checkpoints location stays relative for checkpoint file I/O.
 
-    The recorder writes such a log under a literal ``~`` dir in the working
-    directory; its checkpoints go beside it and are deleted after success.
-    """
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.chdir(tmp_path)
-    attempts_file = tmp_path / "attempts.txt"
-    (log,) = await eval_async(
-        _checkpoint_store_task(str(attempts_file), ["s"], []),
-        model="mockllm/model",
-        log_dir="~/logs",
-    )
-    assert log.status == "success"
-    assert not (home / "logs").exists()
-    assert list(tmp_path.rglob("*.checkpoints")) == []
-    assert list((tmp_path / "~" / "logs").glob("*.eval"))
-
-
-@pytest.mark.parametrize(
-    "location", ["ckpts", "local://ckpts", "file://ckpts", "~/ckpts"]
-)
-async def test_relative_checkpoints_location_under_colon_cwd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
-) -> None:
-    """A checkpoints location never reaches fsspec with a ``::`` it did not have.
-
-    fsspec reads ``::`` as a chained URL. A plain relative location stays
-    relative and resumes. One that resolves under a working or home directory
-    holding ``::`` is refused before anything is written.
+    fsspec reads ``::`` in a path as a chained URL, so a relative location
+    must not take on a working directory that holds one.
     """
     if os.name == "nt":
         pytest.skip("':' is not allowed in Windows file names")
     cwd = tmp_path / "a::b"
     cwd.mkdir()
     monkeypatch.chdir(cwd)
-    monkeypatch.setenv("HOME", str(cwd))
     attempts_file = tmp_path / "attempts.txt"
     log_dir = str(tmp_path / "logs")
     (log,) = await eval_async(
-        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], location),
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], "ckpts"),
         model="mockllm/model",
         log_dir=log_dir,
     )
     assert log.status == "error"
-    if location != "ckpts":
-        assert log.error is not None and "contains '::'" in log.error.message
-        assert not (cwd / "ckpts").exists()
-        assert not attempts_file.exists()
-        return
     (retried,) = await eval_retry_async(log, log_dir=log_dir)
     assert retried.status == "success"
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
 
 
-@pytest.mark.parametrize("location", ["local://ckpts", "~/ckpts"])
-async def test_local_uri_and_home_checkpoints_location_resume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
+async def test_local_uri_checkpoints_location_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A ``local://`` or ``~`` checkpoints location copies and restores state."""
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
+    """A ``local://`` checkpoints location copies and restores state."""
     monkeypatch.chdir(tmp_path)
     attempts_file = tmp_path / "attempts.txt"
     log_dir = str(tmp_path / "logs")
     (log,) = await eval_async(
-        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], location),
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], "local://ckpts"),
         model="mockllm/model",
         log_dir=log_dir,
     )
@@ -755,7 +715,7 @@ async def test_local_uri_and_home_checkpoints_location_resume(
     (retried,) = await eval_retry_async(log, log_dir=log_dir)
     assert retried.status == "success"
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
-    root = tmp_path / "ckpts" if location.startswith("local") else home / "ckpts"
+    root = tmp_path / "ckpts"
     assert [p.name for p in root.glob("*.checkpoints/*")] == ["s__1"]
 
 

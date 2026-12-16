@@ -72,6 +72,9 @@ def _build_payload(sample_dir: Path, *, checkpoint_ids: list[int]) -> None:
     # contents are in the host repo)
     (sample_dir / "context").mkdir()
     (sample_dir / "context" / "events.json").write_text("[]")
+    # only the top-level context dir is excluded
+    (sample_dir / "sandboxes" / "bulk" / "context").mkdir()
+    (sample_dir / "sandboxes" / "bulk" / "context" / "item").write_text("nested")
     for n in checkpoint_ids:
         (sample_dir / f"ckpt-{n:05d}.json").write_text(_checkpoint_json(n))
 
@@ -85,6 +88,7 @@ def _assert_payload_copied(dest: Path, *, checkpoint_ids: list[int]) -> None:
     assert (
         dest / "sandboxes" / "bulk" / "archive" / "ckpt-00001.tar.gz"
     ).read_text() == "tarball"
+    assert (dest / "sandboxes" / "bulk" / "context" / "item").read_text() == "nested"
     assert (
         dest / "restic" / "restic-config.json"
     ).read_text() == '{"restic_password":"pw"}'
@@ -408,6 +412,21 @@ async def test_copy_payload_files_checks_eval_dir_above_trailing_separator(
     with pytest.raises(UnsafePathError, match="it is a link"):
         await resume_copy.copy_payload_files(str(source), f"{linked / 's1__1'}/")
     assert list((outside / "s1__1").iterdir()) == []
+
+
+async def test_copy_payload_files_refuses_link_at_source_eval_dir(
+    tmp_path: Path,
+) -> None:
+    """A direct sample copy checks the source eval dir above the sample dir."""
+    outside = tmp_path / "outside"
+    _build_payload(outside / "s1__1", checkpoint_ids=[1])
+    linked = tmp_path / "old.checkpoints"
+    _symlink(linked, outside)
+    destination = tmp_path / "new.checkpoints" / "s1__1"
+
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        await resume_copy.copy_payload_files(str(linked / "s1__1"), str(destination))
+    assert not destination.exists()
 
 
 async def test_copy_resume_payloads_makes_destination_dir_on_other_filesystems(

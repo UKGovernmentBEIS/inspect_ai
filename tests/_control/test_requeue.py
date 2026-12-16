@@ -642,19 +642,12 @@ async def test_requeue_dry_run_does_not_accept(
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
-@pytest.mark.parametrize(
-    "error",
-    [
-        UnsafePathError("Refusing to use /x/s1__1: it is a link."),
-        PermissionError(13, "Permission denied", "/x/s1__1/restic"),
-    ],
-    ids=["link", "unreadable"],
-)
 async def test_requeue_refused_checkpoint_path_is_rejected(
-    monkeypatch: pytest.MonkeyPatch, dry_run: bool, error: OSError
+    monkeypatch: pytest.MonkeyPatch, dry_run: bool
 ) -> None:
-    """A file error in the resume probe is a requeue rejection, and nothing is queued."""
+    """A link refused by the resume probe is a requeue rejection; nothing is queued."""
     _patch_active_samples(monkeypatch, [])
+    error = UnsafePathError("Refusing to use /x/s1__1: it is a link.")
     handle = _register_requeueable(
         prior=_errored_sample(), handle=_FakeRequeueHandle(checkpoint=error)
     )
@@ -666,13 +659,24 @@ async def test_requeue_refused_checkpoint_path_is_rejected(
     assert handle.accepts == []
 
 
+class _BackendError(Exception):
+    pass
+
+
 @pytest.mark.parametrize(
-    "error", [TimeoutError("read timed out"), ConnectionError("reset")]
+    "error",
+    [
+        PermissionError(13, "Permission denied", "/x/s1__1/restic"),
+        TimeoutError("read timed out"),
+        ConnectionError("reset"),
+        _BackendError("backend failure"),
+    ],
+    ids=["unreadable", "timeout", "connection", "backend"],
 )
-async def test_requeue_remote_probe_error_is_raised(
-    monkeypatch: pytest.MonkeyPatch, error: OSError
+async def test_requeue_other_probe_error_is_raised(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
-    """A transient remote error in the resume probe reaches the caller as before."""
+    """Any other error in the resume probe reaches the caller as before."""
     _patch_active_samples(monkeypatch, [])
     handle = _register_requeueable(
         prior=_errored_sample(), handle=_FakeRequeueHandle(checkpoint=error)

@@ -380,15 +380,22 @@ async def test_fresh_hydrate_refuses_unsafe_entry_in_reused_dir(
     assert sorted(p.name for p in outside.iterdir()) == ["kept"]
 
 
+@pytest.mark.parametrize("entry", ["in_context", "repo", "archive"])
 async def test_resume_hydrate_refuses_link_in_payload(
-    tmp_path: Path, outside: Path
+    tmp_path: Path, outside: Path, entry: str
 ) -> None:
     """Resume checks the sample dir before restoring anything from it."""
     log_location = str(tmp_path / "logs" / "foo.eval")
     sample_root = tmp_path / "logs" / "foo.checkpoints" / "s1__0"
-    (sample_root / "context").mkdir(parents=True)
+    sample_root.mkdir(parents=True)
     (sample_root / "ckpt-00001.json").write_text("{}")
-    _symlink(sample_root / "context" / "events.json", outside / "kept")
+    link = {
+        "in_context": sample_root / "context" / "events.json",
+        "repo": sample_root / "restic" / "host",
+        "archive": sample_root / "sandboxes" / "default" / "archive" / "ckpt.tar.gz",
+    }[entry]
+    link.parent.mkdir(parents=True, exist_ok=True)
+    _symlink(link, outside / "kept" if entry != "repo" else outside)
 
     with (
         patch("inspect_ai.util._checkpoint.hydrate._inherit_restic_config") as inherit,

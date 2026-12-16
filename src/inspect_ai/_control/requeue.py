@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Literal
 
 from typing_extensions import TypedDict
 
+from inspect_ai._util.nofollow import UnsafePathError
+
 if TYPE_CHECKING:
     from inspect_ai._control.eval_state import EvalState
     from inspect_ai._eval.task.scheduler import SampleQueueView, SampleRequeue
@@ -236,10 +238,7 @@ async def requeue_sample(
     )
     try:
         resume = await handle.checkpoint_available(prior.id, epoch)
-    except (TimeoutError, ConnectionError):
-        # a remote store's transient error keeps its own path to the caller
-        raise
-    except OSError as ex:
+    except UnsafePathError as ex:
         return _reject(f"sample {prior.id} (epoch {epoch}) cannot be requeued: {ex}")
     retries = len(prior.error_retries or [])
     detail: RequeueAccepted = {

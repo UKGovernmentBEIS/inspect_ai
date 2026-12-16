@@ -285,7 +285,7 @@ def test_drive_qualified_names_refused_on_windows(
 ) -> None:
     monkeypatch.setattr(nofollow, "_WINDOWS_NAMES", True)
     with Directory(work) as directory:
-        for name in ("C:x", "a\\b"):
+        for name in ("C:x", "name:stream", "a\\b"):
             with pytest.raises(ValueError, match="Invalid file name"):
                 directory.create_file(name)
             with pytest.raises(ValueError, match="Invalid file name"):

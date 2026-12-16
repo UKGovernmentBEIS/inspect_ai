@@ -399,7 +399,7 @@ Checkpointing enables restoration of the most important agent context after a cr
 
   The checks run when a step starts, not while it runs. On POSIX, an existing checkpoints directory that Inspect reuses must be owned by the current user. Storage that reports another owner, as some network or container mounts do, needs a different checkpoints location.
 
-  A checkpoints path with `..` after a link is refused when it names a different directory than the same path with the `..` removed lexically, because restic reads it the second way. Use the resolved path instead. A `~`, `local://` or `file://` location that resolves to a path containing `::` (from the home or working directory) is refused too, because fsspec reads `::` as a chained URL.
+  The checks and deletion use a plain path as the operating system reads it, and checkpoint metadata is read through fsspec. For a checkpoints location or log directory that starts with `~`, or a path containing `::`, the two can name different directories: fsspec expands `~` and reads `::` as a chained URL. Use an absolute path without `::` instead.
 
   On Windows, a sample whose checkpoint directory name contains `:` cannot be checkpointed, even to S3, because each sample also uses a local directory of that name. An id that is rewritten to a safe name (for example one containing `/`) is not affected.
 

@@ -278,14 +278,18 @@ async def _list_payload(source_dir: str) -> list[str]:
 def _list_local_files(root: str) -> list[str]:
     """Regular files under ``root``, relative to it, minus the excluded top-level dirs.
 
-    A link at ``root`` or below it, or an entry that is neither a regular
-    file nor a directory, raises ``UnsafePathError``; the excluded dirs
-    are not walked. A missing ``root`` has no files.
+    A link at ``root``, at the eval dir above it or below it, or an entry
+    that is neither a regular file nor a directory, raises
+    ``UnsafePathError``; the excluded dirs are not walked. A missing
+    ``root`` has no files.
     """
-    try:
-        Directory(root).close()
-    except FileNotFoundError:
-        return []
+    # a trailing separator would make dirname() the dir itself
+    root = root.rstrip("/\\") or root
+    for directory in (os.path.dirname(root) or ".", root):
+        try:
+            Directory(directory).close()
+        except FileNotFoundError:
+            return []
     return list(iter_files(root, skip=lambda rel: rel in _EXCLUDED_TOP_LEVEL))
 
 

@@ -373,6 +373,8 @@ def _write_local_file(directory: str, name: str, data: bytes) -> None:
     less any bits the umask removes. The new file can take the directory's
     default ACL and does not keep the old file's own ACL.
     """
+    # a trailing separator would make dirname() the dir itself
+    directory = directory.rstrip("/\\") or directory
     Directory(os.path.dirname(directory) or ".").close()
     with Directory(directory) as d:
         try:
