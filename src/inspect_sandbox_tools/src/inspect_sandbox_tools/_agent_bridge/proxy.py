@@ -724,6 +724,8 @@ def _http_reason_phrase(status: int) -> str:
 # separate shipped binary that cannot import inspect_ai, so the constant is
 # duplicated here — keep the two in sync.
 PROVIDER_ERROR_KEY = "__inspect_provider_error__"
+# Mirror of inspect_ai.agent._bridge._errors.CONTEXT_LENGTH_EXCEEDED_CODE.
+_CONTEXT_LENGTH_EXCEEDED_CODE = "context_length_exceeded"
 
 # Status used when the host could not recover a provider HTTP status (e.g. an
 # error raised by our own request translation rather than by the provider). 400
@@ -741,7 +743,10 @@ def _provider_error(result: Any) -> Optional[dict[str, Any]]:
 
 
 def _openai_error_body(
-    status: int, message: str, provider_body: Optional[dict[str, Any]] = None
+    status: int,
+    message: str,
+    provider_body: Optional[dict[str, Any]] = None,
+    code: Optional[str] = None,
 ) -> dict[str, Any]:
     """OpenAI-dialect error body (Chat Completions and Responses).
 
@@ -756,10 +761,12 @@ def _openai_error_body(
         "message": message,
         "type": "invalid_request_error" if 400 <= status < 500 else "api_error",
         "param": None,
-        "code": None,
+        "code": code,
     }
     if provider_body is not None:
         error.update(provider_body)
+        if code is not None and error.get("code") is None:
+            error["code"] = code
     return {"error": error}
 
 
@@ -784,7 +791,9 @@ _ANTHROPIC_ERROR_TYPES = {
 }
 
 
-def _anthropic_error_body(status: int, message: str) -> dict[str, Any]:
+def _anthropic_error_body(
+    status: int, message: str, code: Optional[str] = None
+) -> dict[str, Any]:
     """Anthropic-dialect error body.
 
     An unlisted 4xx keeps a CLIENT classification rather than degrading to
@@ -794,6 +803,12 @@ def _anthropic_error_body(status: int, message: str) -> dict[str, Any]:
     server error is the same defect the table above exists to prevent, one
     status further out.
     """
+    if (
+        code == _CONTEXT_LENGTH_EXCEEDED_CODE
+        and "prompt is too long" not in message.lower()
+        and "input is too long" not in message.lower()
+    ):
+        message = f"prompt is too long: {message}" if message else "prompt is too long"
     kind = _ANTHROPIC_ERROR_TYPES.get(status)
     if kind is None:
         kind = "invalid_request_error" if 400 <= status < 500 else "api_error"
@@ -818,8 +833,12 @@ _GOOGLE_ERROR_STATUS = {
 }
 
 
-def _google_error_body(status: int, message: str) -> dict[str, Any]:
+def _google_error_body(
+    status: int, message: str, code: Optional[str] = None
+) -> dict[str, Any]:
     """Google-dialect error body."""
+    if code == _CONTEXT_LENGTH_EXCEEDED_CODE and not message:
+        message = "input exceeds the maximum number of tokens"
     return {
         "error": {
             "code": status,
@@ -928,12 +947,14 @@ async def model_proxy_server(
             if error is not None:
                 status = error.get("status") or _DEFAULT_ERROR_STATUS
                 body = error.get("body")
+                code = error.get("code")
                 return {
                     "status": status,
                     "body": _openai_error_body(
                         status,
                         error.get("message") or "",
                         body if isinstance(body, dict) else None,
+                        code=code if isinstance(code, str) else None,
                     ),
                 }
 
@@ -1682,12 +1703,14 @@ async def model_proxy_server(
             if error is not None:
                 status = error.get("status") or _DEFAULT_ERROR_STATUS
                 body = error.get("body")
+                code = error.get("code")
                 return {
                     "status": status,
                     "body": _openai_error_body(
                         status,
                         error.get("message") or "",
                         body if isinstance(body, dict) else None,
+                        code=code if isinstance(code, str) else None,
                     ),
                 }
 
@@ -1956,9 +1979,14 @@ async def model_proxy_server(
                     error = _provider_error(completion)
                     if error is not None:
                         status = error.get("status") or _DEFAULT_ERROR_STATUS
+                        code = error.get("code")
                         yield _sse_anthropic(
                             "error",
-                            _anthropic_error_body(status, error.get("message") or ""),
+                            _anthropic_error_body(
+                                status,
+                                error.get("message") or "",
+                                code=code if isinstance(code, str) else None,
+                            ),
                         )
                         return
 
@@ -2252,10 +2280,13 @@ async def model_proxy_server(
                 error = _provider_error(completion)
                 if error is not None:
                     status = error.get("status") or _DEFAULT_ERROR_STATUS
+                    code = error.get("code")
                     return {
                         "status": status,
                         "body": _anthropic_error_body(
-                            status, error.get("message") or ""
+                            status,
+                            error.get("message") or "",
+                            code=code if isinstance(code, str) else None,
                         ),
                     }
                 return {"status": 200, "body": completion}
@@ -2300,9 +2331,14 @@ async def model_proxy_server(
             error = _provider_error(completion)
             if error is not None:
                 status = error.get("status") or _DEFAULT_ERROR_STATUS
+                code = error.get("code")
                 return {
                     "status": status,
-                    "body": _google_error_body(status, error.get("message") or ""),
+                    "body": _google_error_body(
+                        status,
+                        error.get("message") or "",
+                        code=code if isinstance(code, str) else None,
+                    ),
                 }
 
             resp = (

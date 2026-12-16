@@ -51,7 +51,11 @@ from inspect_ai.agent._bridge._approval import (
     bridge_approval_scope,
     terminate_for_repeated_rejections,
 )
-from inspect_ai.agent._bridge._errors import BridgePolicyError, ResponseFilterError
+from inspect_ai.agent._bridge._errors import (
+    BridgeContextLengthError,
+    BridgePolicyError,
+    ResponseFilterError,
+)
 from inspect_ai.agent._bridge._sentinel import (
     Produced,
     handed_targets,
@@ -1677,6 +1681,17 @@ async def _bridge_generate_impl(
             # raise from model.generate(), so fail_on_refusal is applied here
             if model._resolve_config(config).fail_on_refusal:
                 raise ModelRefusalError(output, str(model), model.role)
+
+        # A provider-rejected oversized prompt is converted to a `model_length`
+        # output with `error` set for Inspect's native agents, whereas bridged
+        # scaffolds speak a provider dialect where `model_length` renders as an
+        # output-token limit (`max_tokens` / `length` / `MAX_TOKENS`) and stops
+        # scaffolds such as Claude Code from compacting. Surface rejected
+        # requests as a 400 context-length error instead; genuine output
+        # truncations (including in-band context-window stops from Bedrock/Grok)
+        # leave `error` unset and continue to return as a normal reply.
+        if output.stop_reason == "model_length" and output.error is not None:
+            raise BridgeContextLengthError(output.message.text or output.error)
 
         # Approve the tool calls the scaffold is about to run. A rejection comes back
         # as the messages to replay to the model (the rejected call plus a result for
