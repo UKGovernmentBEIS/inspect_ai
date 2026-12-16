@@ -29,8 +29,8 @@ on:
 
 jobs:
   # Installs, checks and packs without id-token, so the workspace's
-  # dependencies never run in a job that can publish; the publish job only
-  # uploads the packed tarball.
+  # dependencies never run in a job that can publish. The publish job checks
+  # and publishes the unpacked directory.
   build:
     name: Build npm package
     # publish.yml likewise refuses pre-release GitHub Releases.
@@ -167,19 +167,31 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          fail() { echo "::error::$1"; exit 1; }
+          # Encoded as @actions/core does, so a file name stays in one message.
+          fail() {
+            local message=${1//%/%25}
+            message=${message//$'\r'/%0D}
+            message=${message//$'\n'/%0A}
+            echo "::error::$message"
+            exit 1
+          }
           shopt -s nullglob
           TARBALLS=(npm-package/*.tgz)
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
           # Outside the working directory, so npm never runs inside it.
           DIR="$RUNNER_TEMP/npm-unpacked"
-          mkdir "$DIR"
-          tar -xzf "${TARBALLS[0]}" -C "$DIR" || fail "Could not unpack ${TARBALLS[0]}"
+          mkdir "$DIR" || fail "$DIR already exists"
+          # tar lists each member's stored name, escaped onto one line, as it
+          # unpacks; it strips a leading / when writing, so check the list.
+          MEMBERS=$(mktemp)
+          trap 'rm -f "$MEMBERS"' EXIT
+          tar -xzvf "${TARBALLS[0]}" -C "$DIR" --quoting-style=escape --index-file="$MEMBERS" ||
+            fail "Could not unpack ${TARBALLS[0]}"
+          OUTSIDE=$(awk '!/^package\// { print "Tarball member outside package/: " $0; exit }' "$MEMBERS")
+          [ -z "$OUTSIDE" ] || fail "$OUTSIDE"
           # Only regular files and directories: no links of any kind.
           BAD=$(cd "$DIR" && find . ! -type d ! \( -type f -links 1 \) -print -quit)
           [ -z "$BAD" ] || fail "Tarball member is not a regular file or directory: ${BAD#./}"
-          OUTSIDE=$(cd "$DIR" && find . -mindepth 1 -maxdepth 1 ! -name package -print -quit)
-          [ -z "$OUTSIDE" ] || fail "Tarball member outside package/: ${OUTSIDE#./}"
           MANIFEST="$DIR/package/package.json"
           [ -f "$MANIFEST" ] || fail "Tarball has no package/package.json"
           # Only the workflow chooses the registry and dist-tag.

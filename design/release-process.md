@@ -159,16 +159,16 @@ packed tarball. Each publish job only checks the downloaded files against the
 release tag and uploads them; neither builds anything or installs the
 project's dependencies. The npm publish job reads the tarball once: it
 unpacks it with the system `tar` into a new directory under `$RUNNER_TEMP`,
-checks the unpacked `package/package.json`, and publishes that directory, so
-npm publishes the files the check read. It refuses a tarball that `tar`
-cannot unpack (`tar` refuses a member with a `..` component), an unpacked
-entry that is not a regular file or directory (a symbolic or hard link), an
-entry outside `package/`, and a manifest that sets `publishConfig` or `tag`.
-It runs `npm publish` with `--ignore-scripts`, so no lifecycle script runs,
-from the job's working directory, so npm does not read an `.npmrc` inside
-the package, and it always passes the npm registry. npm packs the directory
-again, applying `files` and `.npmignore`; the build job made the tarball
-with `npm pack`, so the published files are the same.
+checks the unpacked `package/package.json`, and publishes that directory. It
+refuses a tarball that `tar` cannot unpack (`tar` refuses a member with a
+`..` component), a member whose stored name does not start with `package/`,
+symbolic and hard links and other non-regular files in the unpacked tree,
+and a manifest that sets `publishConfig` or `tag`. It runs `npm publish`
+with `--ignore-scripts`, so no lifecycle script runs, from the job's working
+directory, so npm does not read an `.npmrc` inside the package, and it
+always passes the npm registry. npm repacks the checked directory using the
+package's file selection rules. The viewer build should produce the same
+files, although the archive bytes may differ.
 
 Trusted publishers: PyPI matches the workflow file that runs the publishing
 job, so `release.yml` and `publish.yml` each need a PyPI publisher. npm matches

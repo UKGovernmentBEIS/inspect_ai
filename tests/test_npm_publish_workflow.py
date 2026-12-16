@@ -172,7 +172,19 @@ class PackageCheck(NamedTuple):
     returncode: int
     stdout: str
     outputs: dict[str, str]
+    workspace: pathlib.Path
     unpacked: pathlib.Path
+
+
+Member = str | tuple[str, bytes]
+
+# Records each tar run, then moves the tarballs aside after a successful
+# one, so a second read of the tarball would fail.
+_TAR_WRAPPER = """#!/bin/sh
+echo "$*" >> "$TAR_LOG"
+"$REAL_TAR" "$@" || exit $?
+mv "$TAR_WORKSPACE/npm-package" "$TAR_WORKSPACE/npm-package.read"
+"""
 
 
 def run_package_check(
@@ -183,34 +195,42 @@ def run_package_check(
     name: str = "@meridianlabs/log-viewer",
     tarballs: int = 1,
     manifest: dict[str, Any] | None = None,
-    members: tuple[str, ...] = (),
+    members: tuple[Member, ...] = (),
     links: tuple[tuple[str, bytes, str], ...] = (),
+    root_manifest: bool = True,
+    occupied: bool = False,
 ) -> PackageCheck:
     """Run the publish job's "Check the package" script on packed tarballs.
 
-    ``members`` names extra files, or directories when ending in ``/``.
-    ``links`` adds ``(name, tarfile type, target)`` link members.
+    ``members`` names extra files, or directories when ending in ``/``; a
+    ``(name, content)`` pair gives a file's content. ``links`` adds
+    ``(name, tarfile type, target)`` link or special members. Without
+    ``root_manifest`` the helper writes no ``package/package.json``.
+    ``occupied`` creates the unpack directory before the check runs.
     """
     package = tmp_path / "package"
     package.mkdir()
-    (package / "package.json").write_text(
-        json.dumps({"name": name, "version": version, **(manifest or {})})
-    )
-    (tmp_path / "npm-package").mkdir()
+    if root_manifest:
+        (package / "package.json").write_text(
+            json.dumps({"name": name, "version": version, **(manifest or {})})
+        )
+    workspace = tmp_path / "workspace"
+    (workspace / "npm-package").mkdir(parents=True)
     for i in range(tarballs):
-        with tarfile.open(tmp_path / "npm-package" / f"pkg{i}.tgz", "w:gz") as tar:
+        with tarfile.open(workspace / "npm-package" / f"pkg{i}.tgz", "w:gz") as tar:
             tar.add(package, arcname="package")
             for member in members:
-                info = tarfile.TarInfo(member)
-                if member.endswith("/"):
+                path, content = (member, b"{}") if isinstance(member, str) else member
+                info = tarfile.TarInfo(path)
+                if isinstance(member, str) and member.endswith("/"):
                     info.type = tarfile.DIRTYPE
                     info.mode = 0o755
                     tar.addfile(info)
                 else:
-                    info.size = 2
-                    tar.addfile(info, io.BytesIO(b"{}"))
-            for name, kind, target in links:
-                info = tarfile.TarInfo(name)
+                    info.size = len(content)
+                    tar.addfile(info, io.BytesIO(content))
+            for link, kind, target in links:
+                info = tarfile.TarInfo(link)
                 info.type = kind
                 info.linkname = target
                 tar.addfile(info)
@@ -220,13 +240,26 @@ def run_package_check(
     scratch.mkdir()
     runner_temp = tmp_path / "runner_temp"
     runner_temp.mkdir()
+    unpacked = runner_temp / "npm-unpacked"
+    if occupied:
+        (unpacked / "package").mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "tar").write_text(_TAR_WRAPPER)
+    (bin_dir / "tar").chmod(0o755)
+    tar_log = tmp_path / "tar.log"
+    tar_log.touch()
 
     script = next(s for s in job_steps("publish") if s.get("id") == "package")["run"]
     result = subprocess.run(
         ["bash", "-e", "-c", script],
-        cwd=tmp_path,
+        cwd=workspace,
         env={
             **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "REAL_TAR": str(shutil.which("tar")),
+            "TAR_LOG": str(tar_log),
+            "TAR_WORKSPACE": str(workspace),
             "TAG": tag,
             "PRERELEASE": prerelease,
             "GITHUB_OUTPUT": str(output),
@@ -237,16 +270,20 @@ def run_package_check(
         text=True,
     )
     assert not any(scratch.iterdir()), "the check left temporary files behind"
+    tar_runs = len(tar_log.read_text().splitlines())
+    assert tar_runs <= 1, "the check read the tarball more than once"
+    if result.returncode == 0:
+        assert tar_runs == 1, "the check passed without unpacking the tarball"
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    return PackageCheck(
-        result.returncode, result.stdout, outputs, runner_temp / "npm-unpacked"
-    )
+    return PackageCheck(result.returncode, result.stdout, outputs, workspace, unpacked)
 
 
-_no_package_check = sys.platform == "win32" or shutil.which("jq") is None
+_no_package_check = (
+    sys.platform == "win32" or shutil.which("jq") is None or shutil.which("tar") is None
+)
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
 def test_package_check_hands_npm_the_unpacked_package(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -263,19 +300,31 @@ def test_package_check_hands_npm_the_unpacked_package(
     package = pathlib.Path(check.outputs["package"])
     assert package == check.unpacked / "package"
     assert package.is_absolute()
-    assert not package.is_relative_to(tmp_path / "npm-package")
+    assert not package.is_relative_to(check.workspace)
     assert (package / "lib" / "a.js").read_bytes() == b"{}"
     manifest = json.loads((package / "package.json").read_text())
     assert manifest["version"] == check.outputs["version"] == "0.3.285"
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+def test_package_check_refuses_an_occupied_unpack_directory(
+    tmp_path: pathlib.Path,
+) -> None:
+    check = run_package_check(tmp_path, "0.3.285", "0.3.285", occupied=True)
+    assert check.returncode != 0
+    assert f"::error::{check.unpacked} already exists" in check.stdout
+    assert check.outputs == {}
+    assert [p.name for p in check.unpacked.rglob("*")] == ["package"]
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
 @pytest.mark.parametrize(
     "version,tag,prerelease,ok",
     [
         ("0.3.285", "0.3.284", "", False),
         ("0.3.285", "main", "", False),
         ("0.3.285", "main", "true", False),
+        ("0.3.285", "0.3.285", "", True),
         ("0.3.286-beta.1761500000", "main", "true", True),
     ],
 )
@@ -284,9 +333,13 @@ def test_package_check_publishes_only_the_release_version(
 ) -> None:
     check = run_package_check(tmp_path, version, tag, prerelease)
     assert (check.returncode == 0) is ok, check.stdout
+    if ok:
+        # "Check npm for this version" looks up the name and version.
+        assert check.outputs["name"] == "@meridianlabs/log-viewer"
+        assert check.outputs["version"] == version
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
 @pytest.mark.parametrize(
     "name,tarballs,error",
     [
@@ -306,12 +359,13 @@ def test_package_check_rejects_anything_but_one_log_viewer_tarball(
     assert check.outputs == {}
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
 @pytest.mark.parametrize(
     "manifest,members,error",
     [
-        ({}, ("packages/a.js",), "Tarball member outside package/: packages"),
+        ({}, ("packages/a.js",), "Tarball member outside package/: packages/a.js"),
         ({}, ("a.js",), "Tarball member outside package/: a.js"),
+        ({}, ("/package/x.js",), "Tarball member outside package/: /package/x.js"),
         ({}, ("package/../x.js",), "Could not unpack"),
         ({}, ("",), "Could not unpack"),
         ({"publishConfig": None}, (), "package.json must not set publishConfig or tag"),
@@ -332,16 +386,80 @@ def test_package_check_rejects_other_manifests_and_publish_settings(
     assert check.outputs == {}
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@pytest.mark.parametrize(
+    "members", [(), ("package/package.json/",)], ids=["absent", "directory"]
+)
+def test_package_check_requires_a_root_manifest_file(
+    tmp_path: pathlib.Path, members: tuple[str, ...]
+) -> None:
+    check = run_package_check(
+        tmp_path, "0.3.285", "0.3.285", members=members, root_manifest=False
+    )
+    assert check.returncode != 0
+    assert "::error::Tarball has no package/package.json" in check.stdout
+    assert check.outputs == {}
+
+
+def _manifest(version: str) -> bytes:
+    return json.dumps({"name": "@meridianlabs/log-viewer", "version": version}).encode()
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@pytest.mark.parametrize("last,ok", [("0.3.285", True), ("0.3.284", False)])
+def test_package_check_reads_the_last_duplicate_manifest(
+    tmp_path: pathlib.Path, last: str, ok: bool
+) -> None:
+    # tar leaves the last copy on disk, and that file is checked and published.
+    first = "0.3.284" if ok else "0.3.285"
+    check = run_package_check(
+        tmp_path,
+        "0.3.285",
+        "0.3.285",
+        root_manifest=False,
+        members=(
+            ("package/package.json", _manifest(first)),
+            ("package/package.json", _manifest(last)),
+        ),
+    )
+    assert (check.returncode == 0) is ok, check.stdout
+    if ok:
+        assert check.outputs["version"] == last
+        staged = json.loads((check.unpacked / "package" / "package.json").read_text())
+        assert staged["version"] == last
+    else:
+        assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@pytest.mark.parametrize(
+    "nested",
+    [
+        ("package/lib/", ("package/lib/package.json", _manifest("9.9.9"))),
+        ("package/lib/", "package/lib/package.json/"),
+    ],
+    ids=["file", "directory"],
+)
+def test_package_check_reads_only_the_root_manifest(
+    tmp_path: pathlib.Path, nested: tuple[Member, ...]
+) -> None:
+    check = run_package_check(tmp_path, "0.3.285", "0.3.285", members=nested)
+    assert check.returncode == 0, check.stdout
+    assert check.outputs["name"] == "@meridianlabs/log-viewer"
+    assert check.outputs["version"] == "0.3.285"
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
 @pytest.mark.parametrize(
     "link",
     [
         ("package/lib", tarfile.SYMTYPE, "/tmp"),
         ("package/readme.md", tarfile.LNKTYPE, "package/package.json"),
+        ("package/pipe", tarfile.FIFOTYPE, ""),
     ],
-    ids=["symlink", "hardlink"],
+    ids=["symlink", "hardlink", "fifo"],
 )
-def test_package_check_rejects_links(
+def test_package_check_rejects_links_and_special_files(
     tmp_path: pathlib.Path, link: tuple[str, bytes, str]
 ) -> None:
     check = run_package_check(tmp_path, "0.3.285", "0.3.285", links=(link,))
@@ -349,6 +467,38 @@ def test_package_check_rejects_links(
     # A hard link names either of its paths.
     error = "::error::Tarball member is not a regular file or directory: package/"
     assert error in check.stdout
+    assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, tar and jq")
+@pytest.mark.parametrize(
+    "members,links,error",
+    [
+        (
+            ("a\n::warning::b%0Ac",),
+            (),
+            "Tarball member outside package/: a\\n::warning::b%250Ac",
+        ),
+        (
+            (),
+            (("package/a\n::warning::b%0Ac", tarfile.SYMTYPE, "/tmp"),),
+            "Tarball member is not a regular file or directory: "
+            "package/a%0A::warning::b%250Ac",
+        ),
+    ],
+    ids=["outside", "link"],
+)
+def test_package_check_reports_a_file_name_in_one_error_line(
+    tmp_path: pathlib.Path,
+    members: tuple[str, ...],
+    links: tuple[tuple[str, bytes, str], ...],
+    error: str,
+) -> None:
+    check = run_package_check(
+        tmp_path, "0.3.285", "0.3.285", members=members, links=links
+    )
+    assert check.returncode != 0
+    assert check.stdout.splitlines() == [f"::error::{error}"]
     assert check.outputs == {}
 
 
