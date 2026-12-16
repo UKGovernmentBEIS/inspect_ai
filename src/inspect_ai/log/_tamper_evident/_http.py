@@ -112,11 +112,11 @@ def _url_problem(url: str, parts: SplitResult) -> str | None:
     if not parts.hostname:
         return "it has no host"
     if not parts.netloc.isascii() or any(
-        c.isspace() or c == "\\" for c in parts.netloc
+        c.isspace() or c in "\\%" for c in parts.netloc
     ):
-        # either can send a request to a proxy despite NO_PROXY or loopback
+        # each can send a request to a proxy despite NO_PROXY or loopback
         return (
-            "the host must be ASCII with no whitespace or '\\' "
+            "the host must be ASCII with no whitespace, '\\' or '%' "
             "(use the punycode xn-- form of an international name)"
         )
     try:

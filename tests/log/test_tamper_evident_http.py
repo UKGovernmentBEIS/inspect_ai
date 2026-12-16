@@ -652,6 +652,7 @@ def test_no_proxy_on_loopback(endpoint: str, monkeypatch: pytest.MonkeyPatch) ->
         "http://localhost /evals",
         "http://localhost\u00a0/evals",
         "http://localhost\\/evals",
+        "http://%6cocalhost/evals",
         "http://täst.example/evals",
         "http://[::1]:/evals",
         "http://host:SECRET/evals",
