@@ -110,8 +110,8 @@ Rules for the `eee` and `atif` targets:
 - **Staleness.** An output is a snapshot of the log when it was converted:
   after `inspect log exclude`, re-scoring or other edits, convert again with
   `--overwrite`. ATIF files of samples that left the log, EEE files under an
-  earlier uuid (see [EvalEval open questions](#evaleval-eee)) stay until the
-  user removes them.
+  earlier uuid (see [EvalEval open questions](#evaleval-eee), 5) stay until
+  the user removes them.
 
 ## The `eee` target
 
@@ -187,12 +187,16 @@ eee-out/
   data/<collection>/<developer>/<model>/<uuid>_samples.jsonl
 ```
 
-`<collection>` is open (see [EvalEval open questions](#evaleval-eee), 1).
+`<collection>` is the task name without its package prefix, with each `/`
+replaced by `_` (decided pending Eric's OK; see
+[EvalEval open questions](#evaleval-eee), 1).
 
 This is the only layout that gives a schema-valid aggregate with instance
 rows: EEE requires `detailed_evaluation_results.file_path` to match
-`data/<a>/<b>/<c>/<uuid4>_samples.jsonl`. `<uuid>` must be UUID4-shaped; how
-it is chosen is open (see [EvalEval open questions](#evaleval-eee)).
+`data/<a>/<b>/<c>/<uuid4>_samples.jsonl`. `<uuid>` must be UUID4-shaped: it
+is the first 16 bytes of the SHA-256 of the log's `eval_id`, with the UUID4
+version and variant bits set, so converting one log again names the same files
+(decided pending Eric's OK; see [EvalEval open questions](#evaleval-eee), 5).
 `output_dir` is the root of a datastore checkout, ready to submit as a PR.
 
 The aggregate is written first, with the samples file's path, sha256
@@ -222,7 +226,7 @@ warning. Its uncertainty estimates then become their own results.
 | `evaluation_results[]` | One per metric of each entry in `results.scores`, except the uncertainty metrics below. `evaluation_name` is the task name. `evaluation_result_id` is `<scorer>[/<key>][/<reducer>]/<metric>`: `<key>` is the entry name when it differs from the scorer (a dict-valued score), `<reducer>` is set when the entry has one. Duplicate ids raise |
 | `score_details.uncertainty` | `stderr` (method `analytic`), else `bootstrap_stderr` (method `bootstrap`), as `standard_error`, and `std` as `standard_deviation`, of the entry's `accuracy` or `mean` result when that result is finite, each the first of its name. Other estimates (a second `stderr`, such as `stderr(cluster=...)`, or a `bootstrap_stderr` beside `stderr`) are their own results, as are all of them in an entry with neither |
 | `evaluation_results[].source_data` | `source_type: "other"`; `dataset_name` is `eval.dataset.name`, else the task name; the dataset location in `additional_details` |
-| `metric_config` | `metric_name` is the Inspect metric name. `lower_is_better` is required by EEE, but Inspect metrics carry no direction. How each metric gets one is open (see [EvalEval open questions](#evaleval-eee), 3) |
+| `metric_config` | `metric_name` is the Inspect metric name. `lower_is_better` is required by EEE, but Inspect metrics carry no direction. It is `true` only when the metric that computes the value (inside `aggregate()` or `grouped()`) is `perplexity_per_token` or `perplexity_per_seq`, else `false` (decided pending Eric's OK; see [EvalEval open questions](#evaleval-eee), 3) |
 | Instance row | One per sample, epoch and `results.scores` entry, under the entry's first result that covers all of its samples (an entry with no such result gives no rows): that epoch's own score for the entry's scorer, its transcript, and `metadata.epoch`. For a dict value, the row takes the key that the result's `aggregate()` metric records (alone, inside `grouped()` or around it), else the entry's key; a sample whose score lacks that key gets no row for the result, with a warning that names the result. Each row carries `schema_version`, the aggregate's `evaluation_id` and `model_info.id` (as `model_id`), the result's `evaluation_result_id` and `evaluation_name`, and the sample id as a string. Rows are per epoch and need not average to the aggregate |
 | `evaluation.score` | The value as a float: `C`/`I`/`P`/`N`, a bool, a number, or a numeric string. Other values (dicts with no entry key, lists, NaN, other strings) give no row |
 | `evaluation.is_correct` | `true` only for `C`, `True`, or the number 1 when an `accuracy` metric of the entry (alone or wrapped by `aggregate()` and `grouped()`, in either order) reads the row's field; else `false` |
@@ -322,8 +326,9 @@ The converter corrects the timeline in four ways:
   answer the conversation holds.
 - A branch (`timeline_branch()`) is read with the agent that holds it. Its
   turns are an alternative and give no steps when that agent has model calls
-  outside branches that can give steps (not scorer calls, cache warmups or
-  other utility calls). Otherwise the branch is the agent's conversation, as for
+  outside branches that can give steps (not scorer calls, cache warmups,
+  other utility calls or failed calls, so a retry in a branch after a failed
+  call is the conversation). Otherwise the branch is the agent's conversation, as for
   a forked background deepagent subagent, which opens its span before the
   branch. An agent run inside a branch is a subagent like any other. The
   converter reads the spans of the log, because the timeline unrolls a
@@ -338,7 +343,7 @@ The converter corrects the timeline in four ways:
 | `ToolEvent` results | `observation.results[]` on the step that issued the calls, with `source_call_id`. A result joins the latest open call with its call id. A failed call's content is its partial output (such as before a timeout), then its error message |
 | A tool call with no `ToolEvent` (a bridged agent's own tools) | The `ChatMessageTool` with the call's id in the first later call's input (its text, then its error message); none if no later call has it |
 | `ModelEvent.tools` | `agent.tool_definitions` (OpenAI function schema), by tool name; the last definition of a name wins |
-| An agent span a tool started (`as_tool()`, `handoff()`) | A `subagent_trajectories` entry; the call's result is its `ToolEvent` result (for a handoff, the transfer acknowledgment), with `subagent_trajectory_ref` from the span; an old nested `ToolEvent` gives the span's `agent_result` |
+| An agent span a tool started (`as_tool()`, `handoff()`) | A `subagent_trajectories` entry; the call's result is its `ToolEvent` result, with `subagent_trajectory_ref` when the `ToolEvent` names the span in `agent_span_id` (`as_tool()`). A handoff's `ToolEvent` names no span: its result is the transfer acknowledgment, with no reference, and nothing references the handoff's entry |
 | An agent span no tool started | A `subagent_trajectories` entry, referenced from an `agent` step with `llm_call_count: 0`. A span that a `ToolEvent` names in `agent_span_id` counts as started by that tool, as for a forked deepagent subagent |
 | `CompactionEvent` in the agent span | A `system` step (below) |
 | Scores, sample id, epoch, eval id, error, limit | Root `extra` (ATIF has no score field). NaN and infinite values are written as `null` |
@@ -544,8 +549,8 @@ Changing any of these later breaks users:
 
 1. The names in the table.
 2. The output layout: the ATIF directory per log stem, file per sample uuid
-   and `images/<sha256>`, and the EEE datastore layout with its file uuid
-   rule (see [EvalEval open questions](#evaleval-eee), 5).
+   and `images/<sha256>`, and the EEE datastore layout with its collection
+   and file uuid rules (see [EvalEval open questions](#evaleval-eee), 1 and 5).
 3. The identifiers inside the files that users join on: `evaluation_id`, the
    `evaluation_result_id` format, ATIF `session_id` and `trajectory_id`, and
    the ATIF root `extra` keys. Inspect changes them only when it moves to a
@@ -574,12 +579,16 @@ schema models and the mapping stay private.
 ### EvalEval (EEE)
 
 1. **Converter ownership.** Does EEE move its converter into Inspect and
-   deprecate its copy, or keep it for logs from older Inspect versions? And is
-   the collection directory the task name, or the HuggingFace dataset name?
+   deprecate its copy, or keep it for logs from older Inspect versions?
+   *Decided pending Eric's OK:* the collection directory is the task name
+   (see [Layout](#layout)), not the HuggingFace dataset name.
 2. **0.4.0.** Whether #374 lands as proposed, whether Inspect then writes
    0.4.0, 0.3.0 or both, and whether the datastore still accepts 0.3.0
    records after it moves to 0.4.0.
-3. **Metric direction.** EEE requires `metric_config.lower_is_better` for
+3. **Metric direction.** *Decided pending Eric's OK:* the first option
+   below, without the `EEEOptions.lower_is_better` list. Every metric is
+   higher-is-better except `perplexity_per_token` and `perplexity_per_seq`
+   (see [Field mapping](#field-mapping)). The options as considered: EEE requires `metric_config.lower_is_better` for
    every result, and Inspect metrics carry no direction. A few built-in
    metrics have a fixed one: `accuracy` (C is correct) and
    `krippendorff_alpha` are higher-is-better, `perplexity_per_token` and
@@ -604,8 +613,9 @@ schema models and the mapping stay private.
      on an EEE schema change.
 4. **`is_correct`.** Whether EEE settles its interim `is_correct` rule (0.4.0,
    as proposed, drops the field).
-5. **EEE file uuid.** The aggregate and samples files are named by a
-   UUID4-shaped `<uuid>`. Options:
+5. **EEE file uuid.** *Decided pending Eric's OK:* the first option below,
+   derived from `eval_id` (see [Layout](#layout)). The aggregate and samples
+   files are named by a UUID4-shaped `<uuid>`. Options:
    - Derive it from the log's `eval_id`. Converting the same log again
      overwrites the same files, so `--overwrite` works as it does for ATIF and
      no stale pair is left behind. But the value is not random: converting
