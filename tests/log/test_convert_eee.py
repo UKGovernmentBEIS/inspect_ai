@@ -685,20 +685,24 @@ def test_eee_model_directory_replaces_colon(tmp_path: pathlib.Path) -> None:
     assert aggregate["model_info"]["id"] == "mock/llama3:8b"
 
 
-def test_eee_non_finite_metric_gives_no_result(
+def test_eee_non_finite_primary_gives_no_result_but_keeps_its_stderr(
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    log = read_eval_log(run_log(tmp_path).location)
-    assert log.results
-    log.results.scores[0].metrics["accuracy"].value = math.nan
-    write_eval_log(log, log.location)
+    log = run_log(
+        tmp_path,
+        scorers=[number([-math.inf])],
+        samples=1,
+        metrics=[mean(), stderr()],
+    )
     with caplog.at_level(logging.WARNING):
-        aggregate, rows = read_files(
+        aggregate, _ = read_files(
             write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
         )
-    assert aggregate["evaluation_results"] == []
-    assert rows == []
-    assert "cannot represent" in caplog.text
+    assert [
+        (r["evaluation_result_id"], r["score_details"]["score"])
+        for r in aggregate["evaluation_results"]
+    ] == [("number/stderr", 0.0)]
+    assert "'number/mean' has value -inf" in caplog.text
 
 
 def test_eee_entry_without_accuracy_or_mean_gives_uncertainty_results(

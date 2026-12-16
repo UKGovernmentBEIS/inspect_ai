@@ -308,7 +308,11 @@ def evaluation_results(header: EvalLog, task: str) -> list[Result]:
             ),
             None,
         )
-        uncertainty = _uncertainty(metrics) if primary else _Uncertainty(None, set())
+        uncertainty = (
+            _uncertainty(metrics)
+            if primary and finite(metrics[primary].value) is not None
+            else _Uncertainty(None, set())
+        )
         has_rows = False
         for key, metric in entry.metrics.items():
             if key in uncertainty.keys:
