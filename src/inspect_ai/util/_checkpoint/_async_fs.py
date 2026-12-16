@@ -57,6 +57,18 @@ def local_checkpoint_path(path: str) -> str:
     """
     if not path.startswith(("file://", "local://")):
         return path
+    return fsspec_local_path(path)
+
+
+def fsspec_local_path(path: str) -> str:
+    """The absolute OS path fsspec's local filesystem reads and writes for ``path``.
+
+    Unlike :func:`local_checkpoint_path`, this also expands a leading ``~``
+    and makes a relative path absolute. Used where native code writes or
+    reads checkpoint metadata that fsspec also reads (the commit writer,
+    hydration's validation, the link check of that tree); the result is not
+    passed back to fsspec.
+    """
     return str(filesystem(path).fs._strip_protocol(path))
 
 
@@ -70,15 +82,45 @@ def check_sample_tree(sample_dir: str) -> None:
     :class:`~inspect_ai._util.nofollow.UnsafePathError`. A missing dir
     has nothing to check. Links above the parent are followed.
 
+    When fsspec reads checkpoint metadata from a different directory than
+    the native steps use (a leading ``~``), that directory is checked too.
+
     The step then uses the tree by path, as restic and the snapshot
     strategies do; a link put in place while it runs is not detected.
     """
-    path = local_checkpoint_path(sample_dir)
-    # a trailing separator would make dirname() the dir itself
-    path = path.rstrip("/\\") or path
-    for directory in (os.path.dirname(path) or ".", path):
+    native = local_checkpoint_path(sample_dir)
+    metadata = fsspec_local_path(sample_dir)
+    _check_tree(native)
+    if _normalized(metadata) != _normalized(native):
+        _check_tree(metadata)
+
+
+def _normalized(path: str) -> str:
+    return os.path.normpath(os.path.abspath(path))
+
+
+def strip_trailing_separator(path: str) -> str:
+    """``path`` without trailing separators of this OS, so ``dirname()`` is its parent."""
+    return path.rstrip(os.sep + (os.altsep or "")) or path
+
+
+def _check_tree(path: str) -> None:
+    """Check ``path`` as ``check_sample_tree`` describes.
+
+    A tree removed while it is scanned (a requeue's re-run deleting it) is
+    scanned again from the top, so a missing tree has nothing to check and
+    a partial scan never passes.
+    """
+    path = strip_trailing_separator(path)
+    for attempt in range(3):
         try:
-            Directory(directory).close()
-        except FileNotFoundError:
+            for directory in (os.path.dirname(path) or ".", path):
+                try:
+                    Directory(directory).close()
+                except FileNotFoundError:
+                    return
+            deque(iter_files(path), maxlen=0)
             return
-    deque(iter_files(path), maxlen=0)
+        except FileNotFoundError:
+            if attempt == 2:
+                raise

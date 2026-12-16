@@ -18,6 +18,7 @@ from test_helpers.checkpoint import foreign_owner
 
 from inspect_ai._util.asyncfiles import get_async_filesystem
 from inspect_ai._util.nofollow import UnsafePathError
+from inspect_ai.util._checkpoint._layout import staging_dir as staging_dir_module
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
     _read_restic_config,
@@ -38,6 +39,21 @@ from inspect_ai.util._checkpoint._layout.schemas import (
 )
 from inspect_ai.util._checkpoint._triggers import CheckpointTriggerKind
 from inspect_ai.util._checkpoint.resume import resolve_resume_checkpoint
+
+
+@pytest.fixture(autouse=True)
+def _staging_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Keep the staging dirs that sample deletion clears in a test-owned cache."""
+    root = tmp_path_factory.mktemp("staging-cache")
+
+    def cache_dir(subdir: str | None) -> Path:
+        d = root / (subdir or "")
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    monkeypatch.setattr(staging_dir_module, "inspect_cache_dir", cache_dir)
 
 
 def _info(
@@ -650,13 +666,25 @@ async def test_ensure_after_delete_recreates_sample_dir(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "linked",
-    ["eval", "sample", "restic", "checkpoint", "config", "pin", "special"],
+    [
+        "eval",
+        "sample",
+        "restic",
+        "checkpoint",
+        "config",
+        "pin",
+        "context",
+        "special",
+        "eval_file",
+        "sample_file",
+    ],
 )
 async def test_resume_lookup_refuses_link(tmp_path: Path, linked: str) -> None:
     """The lookup checks the sample tree, and the dirs above it, for links.
 
-    That includes the restic config and the strategy pin, which the lookup
-    itself does not read, and a special file.
+    That includes the restic config, the strategy pin and ``context/``, which
+    the lookup itself does not read, a special file, and a file where a dir
+    belongs. No checkpoint metadata is read before the refusal.
     """
     outside = tmp_path / "outside"
     (outside / "s__0" / "restic").mkdir(parents=True)
@@ -669,10 +697,20 @@ async def test_resume_lookup_refuses_link(tmp_path: Path, linked: str) -> None:
     eval_dir = tmp_path / "a.checkpoints"
     if linked == "eval":
         _symlink(eval_dir, outside)
+    elif linked == "eval_file":
+        eval_dir.write_text("not a dir")
     else:
         eval_dir.mkdir()
         if linked == "sample":
             _symlink(eval_dir / "s__0", outside / "s__0")
+        elif linked == "sample_file":
+            (eval_dir / "s__0").write_text("not a dir")
+        elif linked == "context":
+            (eval_dir / "s__0" / "context").mkdir(parents=True)
+            _symlink(
+                eval_dir / "s__0" / "context" / "events.json",
+                outside / "s__0" / "ckpt-00001.json",
+            )
         elif linked in ("restic", "checkpoint"):
             (eval_dir / "s__0").mkdir()
             rel = "restic" if linked == "restic" else "ckpt-00001.json"
@@ -694,9 +732,19 @@ async def test_resume_lookup_refuses_link(tmp_path: Path, linked: str) -> None:
                     outside / "s__0" / "ckpt-00001.json",
                 )
 
-    match = "not a regular file or directory" if linked == "special" else "it is a link"
-    with pytest.raises(UnsafePathError, match=match):
+    match = {
+        "special": "not a regular file or directory",
+        "eval_file": "not a directory",
+        "sample_file": "not a directory",
+    }.get(linked, "it is a link")
+    with (
+        patch(
+            "inspect_ai.util._checkpoint.resume.scan_latest_committed_checkpoint"
+        ) as scan,
+        pytest.raises(UnsafePathError, match=match),
+    ):
         await resolve_resume_checkpoint(str(eval_dir), "s", 0)
+    scan.assert_not_called()
     assert _tree(outside) == before
 
 
@@ -1161,3 +1209,148 @@ def test_remote_sample_dir_is_derived_without_opening_its_filesystem(
     for eval_dir in ("gs://b/a.checkpoints", "memory://a.checkpoints"):
         assert sample_checkpoints_dir(eval_dir, "s", 0) == f"{eval_dir}/s__0"
     assert opened == []
+
+
+@pytest.mark.parametrize("spelling", ["home", "single_colon"])
+async def test_checkpoint_write_lands_where_numbering_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
+) -> None:
+    """The commit writer uses fsspec's address, so the next id follows it.
+
+    A ``~`` location, and the ``local:/...`` form a scheme-only override
+    becomes, are read by fsspec at a different path than the OS gives them.
+    """
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+    sample_dir, fsspec_dir = {
+        "home": ("~/a.checkpoints/s__0", home / "a.checkpoints" / "s__0"),
+        "single_colon": (
+            f"local:{(tmp_path / 'b.checkpoints' / 's__0').as_posix()}",
+            tmp_path / "b.checkpoints" / "s__0",
+        ),
+    }[spelling]
+    fsspec_dir.mkdir(parents=True)
+
+    for checkpoint_id in (1, 2):
+        await write_checkpoint_file(
+            sample_checkpoints_dir=sample_dir,
+            checkpoint=_checkpoint(
+                checkpoint_id=checkpoint_id,
+                trigger="turn",
+                turn=checkpoint_id,
+                host=_info(f"snap-{checkpoint_id}"),
+            ),
+        )
+        found = await scan_latest_committed_checkpoint(sample_dir)
+        assert found is not None and found.checkpoint_id == checkpoint_id
+    assert sorted(p.name for p in fsspec_dir.iterdir()) == [
+        "ckpt-00001.json",
+        "ckpt-00002.json",
+    ]
+
+
+async def test_home_location_lookup_checks_the_metadata_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a ``~`` location the lookup also checks the tree fsspec reads."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (home / "a.checkpoints" / "s__0").mkdir(parents=True)
+    _symlink(home / "a.checkpoints" / "s__0" / "ckpt-00001.json", outside / "x")
+
+    with (
+        patch(
+            "inspect_ai.util._checkpoint.resume.scan_latest_committed_checkpoint"
+        ) as scan,
+        pytest.raises(UnsafePathError, match="it is a link"),
+    ):
+        await resolve_resume_checkpoint("~/a.checkpoints", "s", 0)
+    scan.assert_not_called()
+
+
+async def test_file_uri_lookup_checks_literal_dir_not_decoded(tmp_path: Path) -> None:
+    """A ``file://`` lookup checks the literal dir fsspec reads, before reading it."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    literal = tmp_path / "a%41.checkpoints" / "s__0"
+    literal.mkdir(parents=True)
+    _symlink(literal / "restic", outside)
+    decoded = tmp_path / "aA.checkpoints" / "s__0"
+    decoded.mkdir(parents=True)
+    (decoded / "ckpt-00001.json").write_text(
+        _checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ).model_dump_json()
+    )
+
+    with (
+        patch(
+            "inspect_ai.util._checkpoint.resume.scan_latest_committed_checkpoint"
+        ) as scan,
+        pytest.raises(UnsafePathError, match="it is a link"),
+    ):
+        await resolve_resume_checkpoint("file://" + literal.parent.as_posix(), "s", 0)
+    scan.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="'\\' is a separator on Windows")
+async def test_checkpoint_write_keeps_trailing_backslash_in_name(
+    tmp_path: Path,
+) -> None:
+    """On POSIX a backslash ending a dir name is part of the name."""
+    eval_dir = tmp_path / "a.checkpoints"
+    (eval_dir / "s").mkdir(parents=True)
+    (eval_dir / "s\\").mkdir()
+
+    await write_checkpoint_file(
+        sample_checkpoints_dir=str(eval_dir / "s\\"),
+        checkpoint=_checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ),
+    )
+    assert [p.name for p in (eval_dir / "s\\").iterdir()] == ["ckpt-00001.json"]
+    assert list((eval_dir / "s").iterdir()) == []
+
+
+@pytest.mark.parametrize("removed", [True, False])
+async def test_resume_lookup_rescans_a_tree_that_changes_during_the_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed: bool
+) -> None:
+    """A scan interrupted by a vanishing entry starts over; it never passes half done.
+
+    A tree deleted meanwhile (a requeue's fresh re-run) has nothing to resume.
+    """
+    import shutil
+
+    async_fs = importlib.import_module("inspect_ai.util._checkpoint._async_fs")
+    eval_dir = tmp_path / "a.checkpoints"
+    sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
+    await write_checkpoint_file(
+        sample_checkpoints_dir=str(sample_dir),
+        checkpoint=_checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ),
+    )
+    real_iter_files = async_fs.iter_files
+    calls: list[str] = []
+
+    def iter_files(root: str, **kwargs: Any) -> Any:
+        calls.append(root)
+        if len(calls) == 1:
+            if removed:
+                shutil.rmtree(sample_dir)
+            raise FileNotFoundError(2, "No such file or directory", root)
+        return real_iter_files(root, **kwargs)
+
+    monkeypatch.setattr(async_fs, "iter_files", iter_files)
+    found = await resolve_resume_checkpoint(str(eval_dir), "s", 0)
+    if removed:
+        assert found is None and len(calls) == 1
+    else:
+        assert found is not None and len(calls) == 2

@@ -72,7 +72,7 @@ from inspect_ai.util._sandbox.context import (
 )
 from inspect_ai.util._span import current_span_id
 
-from ._async_fs import check_sample_tree, local_checkpoint_path
+from ._async_fs import check_sample_tree, fsspec_local_path, local_checkpoint_path
 from ._host_egress import seed_manifest
 from ._layout import host_context
 from ._layout._paths import sample_dir_segment
@@ -919,7 +919,7 @@ def _validate_resume_state(
 
     Runs by default while the checkpoint code stabilizes.
     """
-    sample_dir = Path(local_checkpoint_path(sample_root))
+    sample_dir = Path(fsspec_local_path(sample_root))
     checkpoint_ids: list[int] = []
     for checkpoint_file in sample_dir.glob("ckpt-*.json"):
         filename_id = checkpoint_file_id(checkpoint_file.name)

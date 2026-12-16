@@ -54,7 +54,7 @@ from inspect_ai._util.asyncfiles import (
     is_s3_filename,
     s3_bucket_and_key,
 )
-from inspect_ai._util.file import dirname, filesystem
+from inspect_ai._util.file import dirname, filesystem, local_path
 from inspect_ai._util.nofollow import (
     Directory,
     UnsafePathError,
@@ -69,6 +69,7 @@ from ._async_fs import (
     check_sample_tree,
     is_local_path,
     local_checkpoint_path,
+    strip_trailing_separator,
 )
 from ._layout._paths import contained_component, contained_relative
 
@@ -111,7 +112,7 @@ async def copy_resume_payloads(
     absent. An existing one is used only if it is a directory owned by the
     current user, not a link; anything else raises ``UnsafePathError``.
     """
-    source_eval_dir = local_checkpoint_path(source_eval_dir)
+    source_eval_dir = _resume_source_dir(source_eval_dir)
     destination_eval_dir = local_checkpoint_path(destination_eval_dir)
     assert source_eval_dir != destination_eval_dir
 
@@ -139,6 +140,22 @@ async def copy_resume_payloads(
                     for name in sample_dirs
                 ]
             )
+
+
+def _resume_source_dir(source_eval_dir: str) -> str:
+    """The prior attempt's eval checkpoints dir, as a local path when local.
+
+    A ``file://`` URI is read literally, as fsspec reads it. An already-loaded
+    log can carry a percent-escaped URI (``%20`` for a space) whose literal
+    dir does not exist; its checkpoints are beside the decoded path, which is
+    used then.
+    """
+    literal = local_checkpoint_path(source_eval_dir)
+    if source_eval_dir.startswith("file://") and not os.path.lexists(literal):
+        decoded = local_path(source_eval_dir)
+        if os.path.lexists(decoded):
+            return decoded
+    return literal
 
 
 async def _copy_sample_dir(
@@ -283,8 +300,7 @@ def _list_local_files(root: str) -> list[str]:
     ``UnsafePathError``; the excluded dirs are not walked. A missing
     ``root`` has no files.
     """
-    # a trailing separator would make dirname() the dir itself
-    root = root.rstrip("/\\") or root
+    root = strip_trailing_separator(root)
     for directory in (os.path.dirname(root) or ".", root):
         try:
             Directory(directory).close()

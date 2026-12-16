@@ -292,6 +292,12 @@ def test_drive_qualified_names_refused_on_windows(
                 directory.write_file(name, b"")
             with pytest.raises(ValueError, match="Invalid file name"):
                 directory.open_file(f"sub/{name}")
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.replace(name, "ok")
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.replace("ok", name)
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.unlink(name)
     assert os.listdir(work) == []
 
 

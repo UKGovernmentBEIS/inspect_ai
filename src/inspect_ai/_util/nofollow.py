@@ -147,9 +147,11 @@ def iter_files(
 
     Entries are classified without following links. A link (a Windows
     junction included), or an entry that is neither a regular file nor a
-    directory, raises :class:`UnsafePathError`. An entry whose relative path
-    ``skip`` accepts is neither yielded nor descended into. ``root`` itself
-    is listed as given: the caller checks it.
+    directory, raises :class:`UnsafePathError`. On Windows any reparse point
+    counts as a link, including cloud-file placeholders and deduplicated
+    files. An entry whose relative path ``skip`` accepts is neither yielded
+    nor descended into. ``root`` itself is listed as given: the caller
+    checks it.
     """
     pending: list[tuple[str, str]] = [(str(root), "")]
     while pending:

@@ -397,9 +397,9 @@ Checkpointing enables restoration of the most important agent context after a cr
   - Resume and provisioning refuse a link in the sample's checkpoint directory or at the directory above it.
   - Deletion refuses a link at the directory it deletes, and removes links inside it without following them.
 
-  The checks run when a step starts, not while it runs. On POSIX, an existing checkpoints directory that Inspect reuses must be owned by the current user. Storage that reports another owner, as some network or container mounts do, needs a different checkpoints location.
+  The checks run when a step starts, not while it runs. On POSIX, an existing checkpoints directory that Inspect reuses must be owned by the current user. Storage that reports another owner, as some network or container mounts do, needs a different checkpoints location. On Windows, any entry marked as a reparse point is refused, including cloud-file placeholders (such as OneDrive files on demand) and deduplicated files, so keep checkpoints out of such folders.
 
-  The checks and deletion use a plain path as the operating system reads it, and checkpoint metadata is read through fsspec. For a checkpoints location or log directory that starts with `~`, or a path containing `::`, the two can name different directories: fsspec expands `~` and reads `::` as a chained URL. Use an absolute path without `::` instead.
+  Checkpoint files (`ckpt-NNNNN.json`) are written and checked where fsspec reads them. Directory creation, deletion and restic use a plain path as the operating system reads it. For a checkpoints location or log directory that starts with `~`, or a path containing `::`, the two can name different directories: fsspec expands `~` and reads `::` as a chained URL. Use an absolute path without `::` to keep a sample's checkpoints in one directory.
 
   On Windows, a sample whose checkpoint directory name contains `:` cannot be checkpointed, even to S3, because each sample also uses a local directory of that name. An id that is rewritten to a safe name (for example one containing `/`) is not affected.
 

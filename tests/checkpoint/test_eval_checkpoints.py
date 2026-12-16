@@ -719,6 +719,76 @@ async def test_local_uri_checkpoints_location_resumes(
     assert [p.name for p in root.glob("*.checkpoints/*")] == ["s__1"]
 
 
+@solver
+def _three_checkpoints_then_fail(attempts_file: str) -> Solver:
+    """Commit three checkpoints, then fail; a resume commits a fourth and fails."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        async with checkpointer() as cp:
+            with open(attempts_file, "a") as f:
+                f.write(f"{state.sample_id} {cp.attempt} {state.store.get('marker')}\n")
+            for n in range(1, 4) if cp.attempt == "initial" else [4]:
+                state.store.set("marker", f"stored-{n}")
+                await cp.checkpoint()
+            raise RuntimeError("fails after its checkpoints")
+
+    return solve
+
+
+async def test_home_checkpoints_location_numbers_and_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``~`` checkpoints location numbers commits 1, 2, 3 and resumes the last.
+
+    fsspec expands the ``~`` for checkpoint numbering and the resume lookup,
+    so the commit writer must put the checkpoint file there too.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        Task(
+            dataset=[Sample(id="s", input="x", target="x")],
+            solver=_three_checkpoints_then_fail(str(attempts_file)),
+            checkpoint=CheckpointConfig(checkpoints_location="~/ckpts"),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        retry_on_error=1,
+    )
+    assert log.status == "error"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-3"]
+    (sample_dir,) = (home / "ckpts").glob("*.checkpoints/s__1")
+    assert sorted(p.name for p in sample_dir.glob("ckpt-*.json")) == [
+        f"ckpt-0000{n}.json" for n in range(1, 5)
+    ]
+
+
+async def test_loaded_log_with_escaped_file_uri_resumes(tmp_path: Path) -> None:
+    """An ``EvalLog`` whose location is a percent-escaped ``file://`` URI resumes.
+
+    Its checkpoints are beside the decoded path, where the first attempt wrote.
+    """
+    attempts_file = tmp_path / "attempts.txt"
+    log_dir = tmp_path / "logs with space"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"]),
+        model="mockllm/model",
+        log_dir=str(log_dir),
+    )
+    assert log.status == "error"
+    loaded = log.model_copy(update={"location": Path(log.location).as_uri()})
+    assert "%20" in loaded.location
+
+    (retried,) = await eval_retry_async(loaded, log_dir=str(log_dir))
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+    assert not (tmp_path / "logs%20with%20space").exists()
+
+
 @pytest.mark.parametrize("caller", ["eval_retry", "eval_set"])
 def test_listed_file_uri_log_resumes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller: str

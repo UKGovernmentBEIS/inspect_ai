@@ -33,7 +33,13 @@ from pydantic import BaseModel, ValidationError
 from inspect_ai._util.asyncfiles import get_async_filesystem, is_s3_filename
 from inspect_ai._util.nofollow import Directory, UnsafePathError, ensure_dir, is_link
 
-from .._async_fs import async_mkdir, is_local_path, local_checkpoint_path
+from .._async_fs import (
+    async_mkdir,
+    fsspec_local_path,
+    is_local_path,
+    local_checkpoint_path,
+    strip_trailing_separator,
+)
 from ._paths import sample_dir_segment
 from .schemas import Checkpoint, ResticConfig
 from .staging_dir import clear_sample_staging_dir, restic_config_path, restic_dir
@@ -349,7 +355,9 @@ async def write_checkpoint_file(
     the file starts. A local file is written through a temporary file and
     a rename, so a link at its name is replaced rather than written through;
     a link at the sample dir or the eval dir above it raises
-    ``UnsafePathError``.
+    ``UnsafePathError``. The file goes where fsspec's checkpoint numbering
+    and resume lookup read it (a leading ``~`` expanded, see
+    ``fsspec_local_path``).
     """
     name = checkpoint_file_name(checkpoint.checkpoint_id)
     path = f"{sample_checkpoints_dir}/{name}"
@@ -358,7 +366,7 @@ async def write_checkpoint_file(
         return path
     await anyio.to_thread.run_sync(
         _write_local_file,
-        local_checkpoint_path(sample_checkpoints_dir),
+        fsspec_local_path(sample_checkpoints_dir),
         name,
         _model_json(checkpoint),
     )
@@ -373,8 +381,7 @@ def _write_local_file(directory: str, name: str, data: bytes) -> None:
     less any bits the umask removes. The new file can take the directory's
     default ACL and does not keep the old file's own ACL.
     """
-    # a trailing separator would make dirname() the dir itself
-    directory = directory.rstrip("/\\") or directory
+    directory = strip_trailing_separator(directory)
     Directory(os.path.dirname(directory) or ".").close()
     with Directory(directory) as d:
         try:

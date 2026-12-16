@@ -670,8 +670,9 @@ class _BackendError(Exception):
         TimeoutError("read timed out"),
         ConnectionError("reset"),
         _BackendError("backend failure"),
+        ValueError("bad value"),
     ],
-    ids=["unreadable", "timeout", "connection", "backend"],
+    ids=["unreadable", "timeout", "connection", "backend", "value"],
 )
 async def test_requeue_other_probe_error_is_raised(
     monkeypatch: pytest.MonkeyPatch, error: Exception
