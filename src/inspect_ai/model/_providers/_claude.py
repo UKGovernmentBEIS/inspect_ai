@@ -33,7 +33,11 @@ class ClaudeModel(NamedTuple):
     major: int
 
     minor: int | None
-    """None for `-latest` on a Claude 4 name (`claude-opus-4-latest`): the newest 4.x of that line."""
+    """None for a Claude 4 name that could be any 4.x: the newest 4.x of that line.
+
+    `claude-opus-4-latest` is one. So is a name with a label run on to the
+    major (`claude-opus-4x`).
+    """
 
 
 # a dot between the digits of a version: claude-sonnet-4.5, claude-3.5-sonnet
@@ -74,7 +78,7 @@ def standard_claude_name(name: str) -> str:
     )
 
 
-def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
+def _token_model(token: re.Match[str], name: str) -> ClaudeModel:
     """The release one Claude token of `name` refers to."""
     if token.re in (_CLAUDE_3, _CLAUDE_3_NO_LINE):
         return ClaudeModel(line=None, major=3, minor=int(token.group(1) or 0))
@@ -87,11 +91,12 @@ def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
         minor = _CLAUDE_4_MINOR.match(rest)
         if minor:
             return ClaudeModel(line, 4, int(minor.group(1)))
-        if not rest.startswith("-"):
-            return None
-        # a label that is no minor (`-prod`, `-v1:0`, `-2411`) leaves the base
-        # release
-        return ClaudeModel(line, 4, 0)
+        if rest.startswith("-"):
+            # a label that is no minor (`-prod`, `-v1:0`, `-2411`) leaves the
+            # base release
+            return ClaudeModel(line, 4, 0)
+        # a label run on to the major (`4x`) could be any 4.x
+        return ClaudeModel(line, 4, None)
     point = _POINT_RELEASE.match(rest)
     return ClaudeModel(line, major, int(point.group(1)) if point else 0)
 
@@ -149,12 +154,6 @@ class OptInThinking:
 
     adaptive: bool = False
     """Also accepts adaptive thinking at an effort, which `reasoning_effort` then uses."""
-
-    effort_as_budget: bool = True
-    """Whether `reasoning_effort` asks for a budget when it can't ask for adaptive thinking.
-
-    False where only `reasoning_tokens` turns thinking on.
-    """
 
 
 @dataclass(frozen=True)
@@ -227,8 +226,10 @@ class ThinkingBinding:
     on_bedrock: bool = False
     """Whether Bedrock offers the beta for the model.
 
-    The Claude API offers it for every model. Vertex and Foundry offer it for
-    none that has been verified.
+    AWS documents it for Fable 5.1 and 5.2, Mythos 5.2 and the 5.5 releases
+    (verified live on the 5.5 releases), and says the setting has no effect on
+    Mythos 5.1. The Claude API offers it for every model. Vertex and Foundry
+    offer it for none that has been verified.
     """
 
 
@@ -239,7 +240,7 @@ class ClaudeCapabilities:
     thinking: ThinkingSupport
 
     max_output_tokens: int
-    """Ceiling for the default `max_tokens`."""
+    """Ceiling for the default `max_tokens`, and the default at `xhigh` or `max` effort."""
 
     computer: ComputerUse
 
@@ -273,11 +274,40 @@ class ClaudeCapabilities:
     context_1m: bool = False
     """Whether the model's context window is 1M tokens."""
 
+    web_search: bool = False
+    """Whether the model takes the web search and web fetch tools."""
+
     web_search_filtering: bool = False
     """Whether the model takes the web search and web fetch tools with dynamic filtering."""
 
+    code_execution: bool = False
+    """Whether the model takes the code execution tool."""
+
+    memory: bool = False
+    """Whether the model takes the memory tool."""
+
+    memory_on_bedrock: bool = False
+    """Whether Bedrock takes the memory tool for the model.
+
+    Verified live for Sonnet 4.6, Opus 4.6 to 4.8, Sonnet 5, Sonnet 5.5 and
+    Opus 5.5. AWS documents that Sonnet 4.5 and Opus 4.1 reject it.
+    """
+
     mid_conversation_system: bool = False
     """Whether the model takes a `system` message after the first turn."""
+
+    forced_tool_choice: bool = True
+    """Whether the model takes a `tool_choice` that requires a tool call.
+
+    The others return a 400 for `any` and for a named tool.
+    """
+
+    sampling_params: bool = True
+    """Whether the model takes `temperature`, `top_p` and `top_k`.
+
+    One that does still rejects them while it thinks. Read by the Bedrock
+    provider: the anthropic provider sends them to no model.
+    """
 
     unknown_release: bool = False
     """Whether the provider treats the model as a new release it knows nothing of.
@@ -314,43 +344,51 @@ _CLAUDE_3_7 = ClaudeCapabilities(
     computer=_COMPUTER_2025_01,
     interleaved_thinking=False,
     text_editor="text_editor_20250124",
+    web_search=True,
+    code_execution=True,
 )
-CLAUDE_4 = ClaudeCapabilities(
-    OptInThinking(), max_output_tokens=64_000, computer=_COMPUTER_2025_01
+_CLAUDE_4 = ClaudeCapabilities(
+    OptInThinking(),
+    max_output_tokens=64_000,
+    computer=_COMPUTER_2025_01,
+    web_search=True,
+    code_execution=True,
+    memory=True,
 )
 """Claude 4.0 to 4.5: thinking on request, with a token budget."""
-_OPUS_4 = replace(CLAUDE_4, max_output_tokens=32_000)
+_OPUS_4 = replace(_CLAUDE_4, max_output_tokens=32_000)
 # Opus 4.5 was the first to take the `computer_20251124` tool
-_OPUS_4_5 = replace(CLAUDE_4, computer=_COMPUTER_2025_11)
+_OPUS_4_5 = replace(_CLAUDE_4, computer=_COMPUTER_2025_11)
 # 4.6 added adaptive thinking and the `max` effort, and still accepts a budget.
-# It also brought the 1M context window and web search with dynamic filtering.
+# It also brought the 128k output limit, the 1M context window and web search
+# with dynamic filtering.
 _CLAUDE_4_6 = replace(
-    CLAUDE_4,
+    _CLAUDE_4,
     thinking=OptInThinking(adaptive=True),
+    max_output_tokens=128_000,
     top_efforts=frozenset({"max"}),
     computer=_COMPUTER_2025_11,
     context_1m=True,
     web_search_filtering=True,
+    memory_on_bedrock=True,
 )
-_OPUS_4_6 = replace(_CLAUDE_4_6, max_output_tokens=128_000)
-# 4.7 removed `budget_tokens`, leaving adaptive thinking, and added the `xhigh` effort
+# 4.7 removed `budget_tokens`, leaving adaptive thinking, and the sampling
+# parameters. It added the `xhigh` effort
 _CLAUDE_4_7 = replace(
     _CLAUDE_4_6,
     thinking=AdaptiveOnly(off=Off("disabled")),
     top_efforts=frozenset({"xhigh", "max"}),
+    sampling_params=False,
 )
-_OPUS_4_7 = replace(_CLAUDE_4_7, max_output_tokens=128_000)
 # 4.8 added the computer toolset and mid-conversation system messages
 _CLAUDE_4_8 = replace(
     _CLAUDE_4_7, computer=_TOOLSET_ACCEPTED, mid_conversation_system=True
 )
-_OPUS_4_8 = replace(_CLAUDE_4_8, max_output_tokens=128_000)
 # a 4.x minor this table doesn't list is assumed to bind thinking blocks, as
 # the newest releases do
 _CLAUDE_4_UNLISTED = replace(
     _CLAUDE_4_8, binding=ThinkingBinding(), unknown_release=True
 )
-_OPUS_4_UNLISTED = replace(_OPUS_4_8, binding=ThinkingBinding(), unknown_release=True)
 
 # Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
 # a 400. A Claude 5 name with no row of its own is assumed to do the same.
@@ -361,7 +399,7 @@ _OPUS_4_UNLISTED = replace(_OPUS_4_8, binding=ThinkingBinding(), unknown_release
 # doesn't list.
 # The toolset is GA for Fable and Mythos, so they use it where it is offered.
 _CLAUDE_5 = replace(
-    _OPUS_4_8,
+    _CLAUDE_4_8,
     thinking=AdaptiveOnly(off=None),
     fallback=Fallback("claude-opus-4-8"),
     computer=_TOOLSET_DEFAULT,
@@ -380,8 +418,14 @@ _OPUS_5 = replace(
     computer=_TOOLSET_ACCEPTED,
 )
 # the 5.5 releases reject `computer_20251124` on the Claude API and Vertex,
-# and bind thinking blocks
-_OPUS_5_5 = replace(_CLAUDE_5, computer=_TOOLSET_ONLY, binding=ThinkingBinding())
+# and bind thinking blocks. Opus 5.5 and Sonnet 5.5 reject a forced tool
+# choice; Haiku 5.5 takes one.
+_OPUS_5_5 = replace(
+    _CLAUDE_5,
+    computer=_TOOLSET_ONLY,
+    binding=ThinkingBinding(on_bedrock=True),
+    forced_tool_choice=False,
+)
 # Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
 # thinking) as its lowest setting
 _SONNET_5_5 = replace(
@@ -389,15 +433,20 @@ _SONNET_5_5 = replace(
     thinking=AdaptiveOnly(Off("between_tools", "high")),
     fallback=Fallback("claude-sonnet-5"),
     computer=_TOOLSET_ONLY,
-    # the one model Bedrock has been verified to offer the beta for
     binding=ThinkingBinding(on_bedrock=True),
+    forced_tool_choice=False,
 )
 _HAIKU_5_5 = replace(
-    _OPUS_5, fallback=None, computer=_TOOLSET_ONLY, binding=ThinkingBinding()
+    _OPUS_5,
+    fallback=None,
+    computer=_TOOLSET_ONLY,
+    binding=ThinkingBinding(on_bedrock=True),
 )
 # Fable 5.1 and Mythos 5.2 bind thinking blocks. Mythos 5.1 doesn't, and is
-# opted in with them.
-_FABLE_5_1 = replace(_CLAUDE_5, binding=ThinkingBinding())
+# opted in with them. From 5.1, both lines reject a forced tool choice.
+_FABLE_5_1 = replace(
+    _CLAUDE_5, binding=ThinkingBinding(on_bedrock=True), forced_tool_choice=False
+)
 # Fable 5.2 rejects `computer_20251124` everywhere but Bedrock, so Foundry
 # offers it the toolset. Mythos 5.2 is documented alike but keeps the Mythos
 # 5.1 handling until that is verified live.
@@ -407,14 +456,12 @@ _FABLE_5_2 = replace(
 # Mythos and a Claude 5 line this table doesn't list get no fallback target
 _CLAUDE_5_NO_TARGET = replace(_CLAUDE_5, fallback=Fallback())
 _MYTHOS_5_1 = replace(_FABLE_5_1, fallback=Fallback())
-# a Claude 5 line this table doesn't list is assumed to bind thinking blocks
-_CLAUDE_5_UNLISTED = _MYTHOS_5_1
-
-UNPLACED_CLAUDE_4 = _OPUS_4_UNLISTED
-"""What the native provider assumes of a Claude 4 name whose version it can't read.
-
-`claude-opus-4x` is one. It is treated as an unlisted 4.x minor.
-"""
+# a Claude 5 line this table doesn't list is assumed to bind thinking blocks,
+# and to take a forced tool choice. Bedrock is not assumed to offer it the
+# binding beta.
+_CLAUDE_5_UNLISTED = replace(
+    _MYTHOS_5_1, binding=ThinkingBinding(), forced_tool_choice=True
+)
 
 UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     AdaptiveOnly(off=Off("disabled")),
@@ -424,35 +471,44 @@ UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     fallback=Fallback(),
     binding=ThinkingBinding(),
     context_1m=True,
+    web_search=True,
     web_search_filtering=True,
     mid_conversation_system=True,
     unknown_release=True,
 )
-"""What the native provider assumes of a name that is no Claude 3, 4 or 5 release.
+"""What a provider assumes of a name that is no Claude 3, 4 or 5 release.
 
 It is no release's row. The model is assumed to think adaptively, as every
 release since 4.7 does, and to accept each option such a model can be sent:
 `disabled`, the top efforts, fallbacks and the computer toolset. A new model
 therefore works before this table lists it, and the API rejects what the
-model doesn't support. It is also assumed to bind thinking blocks.
+model doesn't support. It is also assumed to bind thinking blocks. Of the
+server tools it is offered web search, and not code execution or memory.
 """
 
 NOT_CLAUDE = replace(UNRECOGNIZED_CLAUDE, binding=None)
-"""What the native provider assumes of a name with no `claude-<letter>` in it.
+"""What a provider assumes of a name with no `claude-<letter>` in it.
 
 A compatible endpoint serving another model is one. It gets no binding
 opt-in, because the opt-in sends a `thinking` setting.
 """
 
 
-def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
-    """What a release supports, or None if this table doesn't place it.
+_CLAUDE_NAME = re.compile(r"claude-[a-z]")
+
+
+def named_claude_capabilities(name: str) -> ClaudeCapabilities:
+    """What the model `name` supports, whatever the name is.
 
     The first matching case wins. A 4.x minor that isn't listed is treated as
     the newest 4.x that also binds thinking blocks, and a later point release
     of a Claude 5 line keeps the capabilities of the last one listed for it.
+
+    A name that is no Claude 3, 4 or 5 release gets `UNRECOGNIZED_CLAUDE`, so
+    new models work without a package update, and a name with no
+    `claude-<letter>` in it gets `NOT_CLAUDE`.
     """
-    match model:
+    match parse_claude_model(name):
         case ClaudeModel(line=None, major=3, minor=0):
             return _CLAUDE_3_0
         case ClaudeModel(line=None, major=3, minor=5):
@@ -464,24 +520,16 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
         case ClaudeModel(line="opus", major=4, minor=5):
             return _OPUS_4_5
         case ClaudeModel(major=4, minor=0 | 1 | 5):
-            return CLAUDE_4
+            return _CLAUDE_4
         # `claude-haiku-4-latest`: no Haiku 4.x follows Haiku 4.5
         case ClaudeModel(line="haiku", major=4, minor=None):
-            return CLAUDE_4
-        case ClaudeModel(line="opus", major=4, minor=6):
-            return _OPUS_4_6
+            return _CLAUDE_4
         case ClaudeModel(major=4, minor=6):
             return _CLAUDE_4_6
-        case ClaudeModel(line="opus", major=4, minor=7):
-            return _OPUS_4_7
         case ClaudeModel(major=4, minor=7):
             return _CLAUDE_4_7
-        case ClaudeModel(line="opus", major=4, minor=8):
-            return _OPUS_4_8
         case ClaudeModel(major=4, minor=8):
             return _CLAUDE_4_8
-        case ClaudeModel(line="opus", major=4):
-            return _OPUS_4_UNLISTED
         case ClaudeModel(major=4):
             return _CLAUDE_4_UNLISTED
         case ClaudeModel(line="opus", major=5, minor=minor) if (minor or 0) >= 5:
@@ -507,7 +555,48 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
         case ClaudeModel(major=5):
             return _CLAUDE_5_UNLISTED
         case _:
-            return None
+            if _CLAUDE_NAME.search(standard_claude_name(name)):
+                return UNRECOGNIZED_CLAUDE
+            return NOT_CLAUDE
+
+
+# --- models the rows don't tell apart ---------------------------------------
+#
+# The Claude 3 rows have no line, and Claude 2, Claude Instant and Claude
+# Mythos Preview have no row. What is known of them by name is stated here.
+# Every service has retired the Claude 2 and 3 models. A retired model can
+# still be served, as Bedrock does under a private arrangement, so each rule
+# decides what it always has. Each function takes a name in the form
+# `standard_claude_name` gives.
+
+_PREDATES_PROMPT_CACHE = ("claude-3-sonnet", "claude-2", "claude-instant")
+_NO_TEXT_EDITOR = ("claude-3-5-haiku", "claude-3-opus")
+
+
+def predates_prompt_cache(name: str) -> bool:
+    """Whether `name` is a Claude model from before prompt caching."""
+    return any(model in name for model in _PREDATES_PROMPT_CACHE)
+
+
+def lacks_text_editor(name: str) -> bool:
+    """Whether `name` is a Claude 3 model with no native text editor tool.
+
+    Matches a name that starts with the model's id, so not a Bedrock id.
+    """
+    return name.startswith(_NO_TEXT_EDITOR)
+
+
+def takes_mid_conversation_system(name: str) -> bool:
+    """Whether the model takes a `system` message after the first turn.
+
+    Claude Mythos Preview returns a 400 for one ("role 'system' is not
+    supported on this model"). It has no version in its name, so it is read
+    as a name that is no known release, whose row says yes.
+    """
+    return (
+        "mythos-preview" not in name
+        and named_claude_capabilities(name).mid_conversation_system
+    )
 
 
 # --- what a request does ----------------------------------------------------
@@ -584,13 +673,12 @@ def budget_tokens(caps: ClaudeCapabilities, config: GenerateConfig) -> int | Non
     """The thinking budget a config asks for.
 
     `reasoning_tokens` when set. Otherwise `reasoning_effort` as a token
-    count, on models that don't think adaptively (see
-    `OptInThinking.effort_as_budget`).
+    count, on models that don't think adaptively.
     """
     if config.reasoning_tokens is not None:
         return config.reasoning_tokens
     match caps.thinking:
-        case OptInThinking(adaptive=False, effort_as_budget=True) | NoThinking():
+        case OptInThinking(adaptive=False) | NoThinking():
             return effort_to_reasoning_tokens(config.reasoning_effort)
         case _:
             return None
@@ -623,9 +711,11 @@ def default_max_tokens(
 ) -> int:
     """`max_tokens` for a config that sets none.
 
-    The model's default plus room for the thinking the config asks for, at
-    least the 64k that Anthropic's migration guide recommends for
-    `xhigh`/`max` effort, capped at the model's output limit.
+    The model's output limit for a request that runs at `xhigh` or `max`
+    effort, where thinking can use more than the 64k Anthropic's migration
+    guide gives as a minimum. Otherwise the model's default plus room for the
+    thinking the config asks for, capped at that limit. A config whose
+    `effort` is `xhigh`/`max` gets at least 64k when the request runs lower.
 
     Args:
         caps: What the model supports.
@@ -634,17 +724,23 @@ def default_max_tokens(
             `resolve_thinking` (the Bedrock provider's does).
     """
     max_tokens = caps.max_tokens
+    effort = accepted_effort(caps, config.effort)
     if thinking is None:
         thinking = resolve_thinking(caps, config)
     match thinking:
-        case Adaptive(effort=effort):
-            max_tokens += ANTHROPIC_EFFORT_MAX_TOKENS[effort]
+        case Adaptive(effort=adaptive):
+            max_tokens += ANTHROPIC_EFFORT_MAX_TOKENS[adaptive]
+            effort = adaptive
         case Budget(tokens=tokens):
             max_tokens += tokens
+        case Off(max_effort=max_effort) if max_effort is not None:
+            effort = max_effort
         case Off() | Unset():
             pass
         case _:
             assert_never(thinking)
+    if effort in ("xhigh", "max"):
+        return caps.max_output_tokens
     if config.effort in ("xhigh", "max"):
         max_tokens = max(max_tokens, ANTHROPIC_HIGH_EFFORT_MAX_TOKENS)
     return min(max_tokens, caps.max_output_tokens)

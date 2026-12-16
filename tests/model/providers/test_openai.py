@@ -19,12 +19,16 @@ from inspect_ai._util.content import (
     ContentText,
 )
 from inspect_ai.dataset._dataset import Sample
+from inspect_ai.event import ModelEvent
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessage,
+    ChatMessageAssistant,
     ChatMessageTool,
     ChatMessageUser,
     GenerateConfig,
     Model,
+    ModelUsage,
     get_model,
 )
 from inspect_ai.model._chat_message import ChatMessageSystem
@@ -180,6 +184,495 @@ async def test_openai_compact_propagates_other_endpoint_errors() -> None:
             await model.compact([ChatMessageUser(content="hello")], [])
 
 
+async def test_openai_compact_records_model_event_with_call() -> None:
+    """The compaction's ModelEvent records its request, response and usage."""
+    body = {
+        "id": "resp_1",
+        "object": "response.compaction",
+        "created_at": 0,
+        "output": [{"id": "cmp_1", "type": "compaction", "encrypted_content": "enc"}],
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 1,
+            "total_tokens": 11,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        },
+    }
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=body, request=request)
+
+    init_transcript(Transcript())
+    http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler))
+    async with get_model(
+        "openai/test",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=http_client,
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        _, usage = await model.compact(
+            [ChatMessageUser(content="hello")], [], instructions="be brief"
+        )
+
+    (event,) = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    assert event.origin == "compaction"
+    assert event.output.usage == usage
+    assert usage is not None and usage.total_tokens == 11
+    assert event.call is not None
+    assert event.call.request["instructions"] == "be brief"
+    assert event.call.response is not None
+    assert event.call.response["id"] == "resp_1"
+
+
+async def test_openai_compact_unavailable_endpoint_records_failed_call() -> None:
+    """A compact request the endpoint refuses logs its event with the error."""
+    init_transcript(Transcript())
+    async with _openai_model_with_status_response(
+        404, "/v1/responses/compact"
+    ) as model:
+        with pytest.raises(NotImplementedError):
+            await model.compact([ChatMessageUser(content="hello")], [])
+
+    (event,) = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    assert event.error is not None
+    assert event.call is not None and event.call.error
+
+
+async def test_openai_native_compaction_is_not_a_conversation_turn() -> None:
+    """A compact response that keeps a user message adds no assistant turn.
+
+    Covers log recovery (stopping right after compaction and after the next
+    turn), the analysis messages and ACP replay.
+    """
+    from inspect_ai.agent._acp.event_mapping import replay_transcript
+    from inspect_ai.analysis._dataframe.samples.table import (
+        sample_messages_from_events,
+    )
+    from inspect_ai.log._recover._reconstruct import MessageAccumulator
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.native import CompactionNative
+
+    turns = 0
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal turns
+        body: dict[str, Any]
+        if request.url.path.endswith("/input_tokens"):
+            body = {"object": "response.input_tokens", "input_tokens": 100}
+        elif request.url.path.endswith("/compact"):
+            body = {
+                "id": "resp_compact",
+                "object": "response.compaction",
+                "created_at": 0,
+                "output": [
+                    {
+                        "id": "kept_user",
+                        "type": "message",
+                        "role": "user",
+                        "status": "completed",
+                        "content": [
+                            {"type": "input_text", "text": "Original question"}
+                        ],
+                    },
+                    {"id": "cmp_1", "type": "compaction", "encrypted_content": "enc"},
+                ],
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 10,
+                    "total_tokens": 110,
+                },
+            }
+        else:
+            turns += 1
+            body = {
+                "id": f"resp_{turns}",
+                "object": "response",
+                "created_at": 0,
+                "model": "test",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": f"msg_{turns}",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": f"Real answer {turns}",
+                                "annotations": [],
+                            }
+                        ],
+                    }
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            }
+        return httpx2.Response(200, json=body, request=request)
+
+    def assistant_texts(messages: list[ChatMessage]) -> list[str]:
+        return [m.text for m in messages if m.role == "assistant"]
+
+    init_transcript(Transcript())
+    http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler))
+    async with get_model(
+        "openai/test",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=http_client,
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        messages: list[ChatMessage] = [ChatMessageUser(content="Original question")]
+        first = await model.generate(messages)
+        messages.append(first.message)
+        handler_ = compaction(CompactionNative(threshold=1000), [], model=model)
+        compacted, _ = await handler_.compact_input(messages, force=True)
+
+        events = list(transcript().events)
+        (native,) = [
+            e for e in events if isinstance(e, ModelEvent) and e.origin == "compaction"
+        ]
+        assert native.output.empty
+        assert native.output.usage is not None
+        assert native.output.usage.total_tokens == 110
+
+        # recovery stopped right after the compaction
+        acc = MessageAccumulator()
+        acc.process_events(events)
+        recovered, recovered_output = acc.result()
+        assert assistant_texts(recovered) == [first.completion]
+        assert recovered_output.completion == first.completion
+
+        # analysis messages
+        analysis = sample_messages_from_events(events, None)
+        assert assistant_texts(analysis) == [first.completion]
+
+        # ACP replay sends no text for the compaction
+        chunks = [
+            n.update.content.text
+            for n in replay_transcript(events, "session")
+            if n.update.session_update == "agent_message_chunk"
+            and n.update.content.text
+        ]
+        assert chunks == [first.completion]
+
+        # recovery after the next turn
+        second = await model.generate(compacted)
+        acc = MessageAccumulator()
+        acc.process_events(list(transcript().events))
+        recovered, recovered_output = acc.result()
+        assert "Original question" not in assistant_texts(recovered)
+        assert recovered_output.completion == second.completion
+
+
+def _openai_chat_completions_model(paths: list[str]) -> Model:
+    """An OpenAI model off the Responses API (as for `openai/gpt-4o` by default).
+
+    Records the path of every request; chat completions answer with a summary.
+    """
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        paths.append(request.url.path)
+        if request.url.path.endswith("/input_tokens"):
+            body: dict[str, Any] = {
+                "object": "response.input_tokens",
+                "input_tokens": 100,
+            }
+            return httpx2.Response(200, json=body, request=request)
+        assert request.url.path == "/v1/chat/completions"
+        body = {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-4o",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Summary of work."},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35},
+        }
+        return httpx2.Response(200, json=body, request=request)
+
+    return get_model(
+        "openai/gpt-4o",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(respond)),
+        responses_api=False,
+        memoize=False,
+    )
+
+
+async def test_openai_compaction_off_the_responses_api_records_no_event() -> None:
+    """Native compaction off the Responses API sends nothing, so logs no event."""
+    paths: list[str] = []
+    init_transcript(Transcript())
+    async with _openai_chat_completions_model(paths) as model:
+        with pytest.raises(NotImplementedError, match="requires the Responses API"):
+            await model.compact([ChatMessageUser(content="hello")], [])
+
+    assert paths == []
+    assert [e for e in transcript().events if isinstance(e, ModelEvent)] == []
+
+
+async def test_openai_native_compaction_off_the_responses_api_fails_without_an_event() -> (
+    None
+):
+    """`CompactionNative` still raises `NotImplementedError`, and links no request."""
+    from inspect_ai.event import CompactionEvent
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.native import CompactionNative
+
+    paths: list[str] = []
+    init_transcript(Transcript())
+    async with _openai_chat_completions_model(paths) as model:
+        handler = compaction(CompactionNative(threshold=1000), [], model=model)
+        with pytest.raises(NotImplementedError, match="requires the Responses API"):
+            await handler.compact_input([ChatMessageUser(content="hello")], force=True)
+
+    assert "/v1/responses/compact" not in paths
+    events = transcript().events
+    assert [e for e in events if isinstance(e, ModelEvent)] == []
+    (failed,) = [e for e in events if isinstance(e, CompactionEvent)]
+    assert failed.metadata is not None
+    assert "requires the Responses API" in failed.metadata["error"]
+    assert "model_events" not in failed.metadata
+
+
+async def test_openai_auto_compaction_off_the_responses_api_logs_only_the_summary() -> (
+    None
+):
+    """`CompactionAuto` falls back to summary, which is its only logged request."""
+    from inspect_ai.event import CompactionEvent
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.auto import CompactionAuto
+
+    paths: list[str] = []
+    init_transcript(Transcript())
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content="Original question"),
+        ChatMessageAssistant(content="An answer."),
+        ChatMessageUser(content="A follow-up."),
+    ]
+    async with _openai_chat_completions_model(paths) as model:
+        handler = compaction(CompactionAuto(threshold=1000), [], model=model)
+        await handler.compact_input(messages, force=True)
+
+    assert "/v1/responses/compact" not in paths
+    assert paths.count("/v1/chat/completions") == 1
+    events = transcript().events
+    (summary,) = [e for e in events if isinstance(e, ModelEvent)]
+    assert summary.origin == "compaction"
+    assert summary.error is None
+    (event,) = [e for e in events if isinstance(e, CompactionEvent)]
+    assert event.metadata is not None
+    assert "error" not in event.metadata
+    assert event.metadata["model_events"] == [summary.uuid]
+    assert event.metadata["strategy_applied"] == "CompactionSummary"
+
+
+async def test_openai_failed_compaction_links_the_error_response() -> None:
+    """The failed compaction's event links the ModelEvent holding the error body."""
+    from inspect_ai.event import CompactionEvent
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.native import CompactionNative
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/input_tokens"):
+            body = {"object": "response.input_tokens", "input_tokens": 100}
+            return httpx2.Response(200, json=body, request=request)
+        assert request.url.path == "/v1/responses/compact"
+        return httpx2.Response(404, json={"detail": "HTTP 404"}, request=request)
+
+    init_transcript(Transcript())
+    http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(respond))
+    async with get_model(
+        "openai/test",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=http_client,
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        handler = compaction(CompactionNative(threshold=1000), [], model=model)
+        with pytest.raises(NotImplementedError):
+            await handler.compact_input([ChatMessageUser(content="hello")], force=True)
+
+    events = transcript().events
+    (failed,) = [e for e in events if isinstance(e, CompactionEvent)]
+    assert failed.metadata is not None
+    assert "endpoint not available" in failed.metadata["error"]
+    (event_id,) = failed.metadata["model_events"]
+    (event,) = [e for e in events if isinstance(e, ModelEvent) and e.uuid == event_id]
+    assert event.call is not None and event.call.error
+    assert "HTTP 404" in json.dumps(event.call.response)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        [],
+        [
+            {
+                "id": "kept_user",
+                "type": "message",
+                "role": "user",
+                "status": "completed",
+                "content": [{"type": "input_text", "text": "hello"}],
+            }
+        ],
+    ],
+    ids=["no-output", "no-compaction-item"],
+)
+@pytest.mark.parametrize("via", ["model", "native"])
+async def test_openai_compaction_without_a_compaction_item_counts_its_usage(
+    monkeypatch: pytest.MonkeyPatch, output: list[dict[str, Any]], via: str
+) -> None:
+    """A billed compact response with no compaction item fails, counting its usage once.
+
+    The error is a `ValueError`, as before its usage was recorded, from
+    `Model.compact()` and from `CompactionNative`. The usage reaches the
+    failed event, the token limit, the sample's model usage and the usage
+    hook.
+    """
+    from inspect_ai.event import CompactionEvent
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.native import CompactionNative
+    from inspect_ai.model._model import init_sample_model_usage, sample_model_usage
+    from inspect_ai.util import token_limit
+
+    compact_requests = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal compact_requests
+        if request.url.path.endswith("/input_tokens"):
+            body = {"object": "response.input_tokens", "input_tokens": 100}
+            return httpx2.Response(200, json=body, request=request)
+        assert request.url.path == "/v1/responses/compact"
+        compact_requests += 1
+        body = {
+            "id": "resp_compact",
+            "object": "response.compaction",
+            "created_at": 0,
+            "output": output,
+            "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110},
+        }
+        return httpx2.Response(200, json=body, request=request)
+
+    hooked: list[ModelUsage] = []
+
+    async def emit_model_usage(
+        model_name: str,
+        usage: ModelUsage,
+        call_duration: float,
+        retries: int,
+        event_id: str | None = None,
+    ) -> None:
+        hooked.append(usage)
+
+    monkeypatch.setattr("inspect_ai.hooks._hooks.emit_model_usage", emit_model_usage)
+    init_transcript(Transcript())
+    init_sample_model_usage()
+    http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(respond))
+    async with get_model(
+        "openai/test",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=http_client,
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        handler = compaction(CompactionNative(threshold=1000), [], model=model)
+        with token_limit(10_000) as limit:
+            with pytest.raises(ValueError, match="No ResponseCompactionItem") as raised:
+                if via == "model":
+                    await model.compact([ChatMessageUser(content="hello")], [])
+                else:
+                    await handler.compact_input(
+                        [ChatMessageUser(content="hello")], force=True
+                    )
+
+    assert not isinstance(raised.value, NotImplementedError)
+    assert compact_requests == 1
+    events = transcript().events
+    (event,) = [e for e in events if isinstance(e, ModelEvent)]
+    assert event.error is not None and "No ResponseCompactionItem" in event.error
+    assert event.output.empty
+    assert event.output.usage is not None
+    assert event.output.usage.total_tokens == 110
+    assert limit.usage == 110
+    assert sample_model_usage()["openai/test"].total_tokens == 110
+    assert [u.total_tokens for u in hooked] == [110]
+    if via == "native":
+        (failed,) = [e for e in events if isinstance(e, CompactionEvent)]
+        assert failed.metadata is not None
+        assert failed.metadata["model_events"] == [event.uuid]
+
+
+@pytest.mark.parametrize("logging", ["errors-only", "allowance-used"])
+async def test_openai_compaction_without_a_compaction_item_keeps_its_call(
+    logging: str,
+) -> None:
+    """A billed compact response with no compaction item is logged as an error call.
+
+    Its request and response are kept with errors-only logging
+    (`log_model_api=False`) and after the default allowance of logged calls
+    is used up (here by successful compactions).
+    """
+    from inspect_ai._util.constants import DEFAULT_LOG_MODEL_API_CALLS
+
+    succeeded = 0 if logging == "errors-only" else DEFAULT_LOG_MODEL_API_CALLS
+    compact_requests = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal compact_requests
+        assert request.url.path == "/v1/responses/compact"
+        compact_requests += 1
+        item = {"id": "cmp_1", "type": "compaction", "encrypted_content": "enc"}
+        body = {
+            "id": "resp_compact",
+            "object": "response.compaction",
+            "created_at": 0,
+            "output": [item] if compact_requests <= succeeded else [],
+            "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110},
+        }
+        return httpx2.Response(200, json=body, request=request)
+
+    init_transcript(
+        Transcript(log_model_api=False if logging == "errors-only" else None)
+    )
+    http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(respond))
+    async with get_model(
+        "openai/test",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=http_client,
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        for _ in range(succeeded):
+            await model.compact([ChatMessageUser(content="hello")], [])
+        with pytest.raises(ValueError, match="No ResponseCompactionItem"):
+            await model.compact([ChatMessageUser(content="hello")], [])
+
+    *ok, failed = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    assert len(ok) == succeeded
+    assert all(e.error is None and e.call is not None for e in ok)
+    assert failed.error is not None and "No ResponseCompactionItem" in failed.error
+    assert failed.call is not None and failed.call.error
+    assert failed.call.request["input"]
+    response = cast(dict[str, Any], failed.call.response)
+    assert response["id"] == "resp_compact"
+    assert response["output"] == []
+    assert response["usage"]["total_tokens"] == 110
+
+
 @pytest.mark.anyio
 @skip_if_no_openai
 async def test_openai_api() -> None:
@@ -228,7 +721,14 @@ def _chat_completions_params(model_name: str, **config: Any) -> dict[str, Any]:
         completion_params_completions,
     )
 
-    api = OpenAIAPI(model_name=model_name, api_key="test-key", responses_api=False)
+    api = OpenAIAPI(
+        model_name=model_name,
+        api_key="test-key",
+        base_url="https://test.openai.azure.com"
+        if model_name.startswith("azure/")
+        else None,
+        responses_api=False,
+    )
     return completion_params_completions(api, GenerateConfig(**config), tools=False)
 
 
@@ -244,9 +744,10 @@ def _chat_completions_params(model_name: str, **config: Any) -> dict[str, Any]:
         ("gpt-5.5", "none", True),
         ("gpt-6.2-sol", "low", False),
         ("o3", None, False),
-        # `-chat` models have no reasoning options
-        ("gpt-5-chat-latest", None, True),
-        ("gpt-5.2-chat-latest", "medium", True),
+        ("gpt-5", None, False),
+        ("gpt-6-sol", "none", True),
+        ("azure/gpt-5.4", "low", False),
+        ("azure/gpt-4o", None, True),
         ("bedrock/gpt-5.6-sol", None, False),
     ],
 )
@@ -259,16 +760,50 @@ def test_chat_completions_sampling_params_dropped_while_reasoning(
     with patch("inspect_ai.model._providers.openai_completions.warn_once") as mock_warn:
         params = _chat_completions_params(
             model_name,
+            temperature=0.5,
             top_p=0.9,
             logprobs=True,
             top_logprobs=2,
             reasoning_effort=effort,
         )
 
-    for param in ("top_p", "logprobs", "top_logprobs"):
+    for param in ("temperature", "top_p", "logprobs", "top_logprobs"):
         assert (param in params) is sent
         warned = any(f"'{param}'" in call.args[1] for call in mock_warn.call_args_list)
         assert warned is not sent
+
+
+@pytest.mark.parametrize(
+    "model_name,effort",
+    [
+        ("gpt-5-chat-latest", None),
+        ("gpt-5.2-chat-latest", "medium"),
+        ("azure/gpt-5.4", None),
+        ("azure/gpt-5.5", "none"),
+    ],
+)
+def test_chat_completions_temperature_left_out_where_not_verified(
+    model_name: str, effort: str | None
+) -> None:
+    """`-chat` models and Azure keep the other sampling params but not `temperature`."""
+    from unittest.mock import patch
+
+    with patch("inspect_ai.model._providers.openai_completions.warn_once") as mock_warn:
+        params = _chat_completions_params(
+            model_name,
+            temperature=0.5,
+            top_p=0.9,
+            logprobs=True,
+            top_logprobs=2,
+            reasoning_effort=effort,
+        )
+    assert "temperature" not in params
+    assert ["'temperature'" in call.args[1] for call in mock_warn.call_args_list] == [
+        True
+    ]
+    assert params["top_p"] == 0.9
+    assert params["logprobs"] is True
+    assert params["top_logprobs"] == 2
 
 
 @pytest.mark.parametrize(
@@ -279,6 +814,15 @@ def test_chat_completions_sampling_params_dropped_while_reasoning(
         ("gpt-5.6-sol", "max", "xhigh", True),
         ("gpt-6.2-sol", "max", "xhigh", True),
         ("gpt-5.6-sol", "xhigh", "xhigh", False),
+        # gpt-5.0 and gpt-5.1 top out at `high`
+        ("gpt-5.1", "max", "high", False),
+        ("gpt-5", "xhigh", "high", False),
+        ("gpt-5.2", "max", "xhigh", False),
+        # o3 takes `xhigh` on Chat Completions, though not on the Responses API
+        ("o3", "max", "xhigh", False),
+        ("o3", "xhigh", "xhigh", False),
+        # an Azure deployment name need not name its model
+        ("azure/gpt-5.1", "max", "xhigh", False),
         # Bedrock's takes it from GPT-5.6
         ("bedrock/gpt-5.5", "max", "xhigh", False),
         ("bedrock/gpt-5.6-sol", "max", "max", False),
@@ -307,6 +851,38 @@ async def test_chat_completions_reasoning_model_with_sampling_params() -> None:
     output = await model.generate([ChatMessageUser(content="Say hello.")])
     assert len(output.choices) == 2
     assert output.completion
+
+
+@skip_if_no_openai
+@pytest.mark.parametrize("responses_api", [True, False])
+@skip_if_no_openai_model("gpt-5.1")
+async def test_openai_max_reasoning_effort_on_model_that_tops_out_at_high(
+    responses_api: bool,
+) -> None:
+    model = get_model(
+        "openai/gpt-5.1",
+        responses_api=responses_api,
+        config=GenerateConfig(reasoning_effort="max"),
+    )
+    output = await model.generate([ChatMessageUser(content="Say hello.")])
+    assert output.completion
+
+
+@skip_if_no_openai
+def test_chat_completions_sends_temperature_when_not_reasoning() -> None:
+    # gpt-5.4 does not reason unless an effort is set, and then the API
+    # accepts `temperature`
+    log = eval(
+        Task(dataset=[Sample(input="Say hello.")]),
+        model="openai/gpt-5.4",
+        model_args={"responses_api": False},
+        temperature=0.5,
+    )[0]
+    assert log.status == "success"
+    assert log.samples is not None
+    call = next(e for e in log.samples[0].events if e.event == "model").call
+    assert call is not None
+    assert call.request["temperature"] == 0.5
 
 
 @skip_if_no_openai
@@ -1469,11 +2045,40 @@ async def test_openai_gpt_6_2_sol_reasoning_removed_warns() -> None:
     await _gpt_6_2_reasoning_removed_warns("gpt-6.2-sol")
 
 
+# -- GPT-6.3 Astra (live) --
+#
+# Always reasons like GPT-6.2 Astra, and drops replayed reasoning the same way.
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.3-astra")
+async def test_openai_gpt_6_3_astra_generate() -> None:
+    await _gpt_6_generate("gpt-6.3-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.3-astra")
+async def test_openai_gpt_6_3_astra_low_effort_with_temperature() -> None:
+    await _gpt_6_low_effort_with_temperature("gpt-6.3-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.3-astra")
+async def test_openai_gpt_6_3_astra_max_reasoning_effort() -> None:
+    await _gpt_6_max_effort("gpt-6.3-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.3-astra")
+async def test_openai_gpt_6_3_astra_reasoning_removed_warns() -> None:
+    await _gpt_6_2_reasoning_removed_warns("gpt-6.3-astra")
+
+
 async def _gpt_6_2_reasoning_removed_warns(model_name: str) -> None:
     """Editing a message before replayed reasoning makes the API remove it, and we warn.
 
     Turn 1 produces a reasoning item; turn 2 replays it after an edited user
-    message, which GPT-6.2 reports as a prefix_mismatch removal.
+    message, which GPT-6.2 and later report as a prefix_mismatch removal.
     """
     from unittest.mock import patch
 

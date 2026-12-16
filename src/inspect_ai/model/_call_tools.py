@@ -89,7 +89,7 @@ from inspect_ai.tool._tool_def import ToolDef, tool_def_fields, tool_defs
 from inspect_ai.tool._tool_info import parse_docstring
 from inspect_ai.tool._tool_params import ToolParams
 from inspect_ai.util import OutputLimitExceededError
-from inspect_ai.util._json import dataclass_fields
+from inspect_ai.util._json import dataclass_fields, without_extra_fields
 from inspect_ai.util._limit import (
     LimitExceededError,
     apply_limits,
@@ -287,6 +287,7 @@ async def _execute_tools_impl(
     message = messages[-1]
     if isinstance(message, ChatMessageAssistant) and message.tool_calls:
         from inspect_ai.event._tool import ToolEvent
+        from inspect_ai.log._tamper_evident import store_boundary
         from inspect_ai.log._transcript import transcript
 
         tool_calls = message.tool_calls
@@ -758,6 +759,10 @@ async def _execute_tools_impl(
                     transcript().info(
                         f"Tool call '{call.function}' was cancelled by operator."
                     )
+
+            # a tool can compromise the process, so store the response that
+            # requested this stage (and every earlier stage's output) first
+            await store_boundary()
 
             stage_exception: Exception | None = None
             try:
@@ -2334,7 +2339,7 @@ def tool_call_view(call: ToolCall, tdefs: list[ToolDef]) -> ToolCallContent | No
 def validate_tool_input(input: dict[str, Any], parameters: ToolParams) -> str | None:
     from jsonschema import Draft7Validator
 
-    schema = parameters.model_dump(exclude_none=True)
+    schema = without_extra_fields(parameters).model_dump(exclude_none=True)
     validator = Draft7Validator(schema)
     errors = list(validator.iter_errors(input))
     if errors:

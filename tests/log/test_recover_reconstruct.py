@@ -3,6 +3,7 @@
 import json
 from datetime import datetime, timezone
 
+import pytest
 from pydantic_core import to_jsonable_python
 
 from inspect_ai.event._compaction import CompactionEvent
@@ -633,6 +634,82 @@ def test_message_accumulator_compaction_across_chunks() -> None:
     assert messages[4].text == "[Summary]"
     assert messages[6].text == "6"
     assert output.choices[0].message.content == "6"
+
+
+@pytest.mark.parametrize("origin", ["compaction", "scorer", "sentinel"])
+def test_message_accumulator_skips_native_compaction_request(origin: str) -> None:
+    """A native compaction's ModelEvent (no output message) is not a turn.
+
+    Inside a final scope it keeps that scope's origin (e.g. "scorer").
+    """
+    user1 = ChatMessageUser(content="Hello")
+    event1 = _make_model_event([user1], "Hi there!")
+    assistant1 = ChatMessageAssistant(content="Hi there!")
+    native = ModelEvent(
+        model="mockllm/model",
+        origin=origin,
+        input=[user1, assistant1],
+        tools=[],
+        tool_choice="none",
+        config=GenerateConfig(),
+        output=ModelOutput(model="mockllm/model"),
+    )
+    compaction = CompactionEvent(type="summary")
+
+    acc = MessageAccumulator()
+    acc.process_events([event1, native, compaction])
+    messages, output = acc.result()
+
+    # recovery stopped right after the compaction keeps the last turn
+    assert [m.text for m in messages] == ["Hello", "Hi there!"]
+    assert output.completion == "Hi there!"
+
+
+@pytest.mark.parametrize("origin", ["agent", None])
+def test_message_accumulator_keeps_an_agent_turn_without_a_message(
+    origin: str | None,
+) -> None:
+    """An agent turn with no message (e.g. a sentinel's refusal) is still the latest turn.
+
+    So is an event from a log written before `origin` was recorded.
+    """
+    user1 = ChatMessageUser(content="Hello")
+    event1 = _make_model_event([user1], "Hi there!")
+    assistant1 = ChatMessageAssistant(content="Hi there!")
+    user2 = ChatMessageUser(content="Do the thing.")
+    refused = ModelEvent(
+        model="mockllm/model",
+        origin=origin,
+        input=[user1, assistant1, user2],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=ModelOutput(model="mockllm/model"),
+    )
+
+    acc = MessageAccumulator()
+    acc.process_events([event1, refused])
+    messages, output = acc.result()
+
+    assert [m.text for m in messages] == ["Hello", "Hi there!", "Do the thing."]
+    assert output.empty
+
+
+def test_message_accumulator_ignores_failed_compaction() -> None:
+    """A failed compaction left the conversation as it was: no boundary."""
+    user1 = ChatMessageUser(content="Hello")
+    event1 = _make_model_event([user1], "Hi there!")
+    assistant1 = ChatMessageAssistant(content="Hi there!")
+    failed = CompactionEvent(type="summary", metadata={"error": "provider failed"})
+    user2 = ChatMessageUser(content="What is 2+2?")
+    event2 = _make_model_event([user1, assistant1, user2], "4")
+
+    acc = MessageAccumulator()
+    acc.process_events([event1, failed, event2])
+    messages, output = acc.result()
+
+    assert [m.text for m in messages] == ["Hello", "Hi there!", "What is 2+2?", "4"]
+    assert output.completion == "4"
 
 
 def test_message_accumulator_multi_role_chunked() -> None:

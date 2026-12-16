@@ -30,17 +30,42 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - uses: meridianlabs-ai/actions/slack-approval-ping@ecd0304614b6f53087c247973a9f76422163b78c # main, 2026-11-02
+      - uses: meridianlabs-ai/actions/slack-approval-ping@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
           approvers: "jjallaire dragonstyle epatey"
           message: ":rocket: *${{ github.repository }}* ${{ github.ref_name }} — PyPI publish *awaiting approval*."
           run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
+  # The wheel ships the committed viewer bundle, so this job builds the viewer
+  # from the pinned ts-mono commit and fails unless the bundle is that build.
+  # That build runs npm code, so it has a job of its own: the build job below
+  # takes only this job's result and the commit it checked.
+  viewer:
+    name: Check viewer bundle
+    runs-on: ubuntu-latest
+    # No cache: a pull request could have written one, and a restored package
+    # store could make the build emit the committed bundle.
+    cache-mode: none
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - id: check
+        uses: ./.github/actions/check-viewer-dist
+
   # Builds without id-token so the build never holds publish credentials; the
   # publish job only uploads the verified artifacts.
   build:
     name: Build and verify
+    needs: viewer
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -84,6 +109,7 @@ jobs:
       - uses: ./.github/actions/build-dist
         with:
           version: ${{ github.ref_name }}
+          viewer-commit: ${{ needs.viewer.outputs.commit }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

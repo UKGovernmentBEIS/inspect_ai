@@ -185,3 +185,76 @@ def test_krippendorff_nominal_on_strings_does_not_warn():
 def test_krippendorff_invalid_level_raises():
     with pytest.raises(ValueError, match="unsupported level"):
         krippendorff_alpha(level="ratio")
+
+
+# ---------------------------------------------------------------------------
+# missing (NaN) ratings
+# ---------------------------------------------------------------------------
+
+NAN = float("nan")
+
+
+@pytest.mark.parametrize("level", ["nominal", "ordinal", "interval"])
+def test_krippendorff_nan_rating_is_missing(level):
+    # every non-missing rating agrees, so alpha is 1.0 at every level
+    alpha = krippendorff_alpha(level=level)
+    units = [[1.0, 1.0, NAN], [2.0, 2.0, 2.0], [3.0, 3.0, 3.0], [1.0, 1.0, 1.0]]
+    assert alpha(_sample_scores(units)) == 1.0
+
+
+@pytest.mark.parametrize("level", ["nominal", "ordinal", "interval"])
+def test_krippendorff_nan_rating_matches_omitting_it(level):
+    alpha = krippendorff_alpha(level=level)
+    with_nan = alpha(_sample_scores([[1, 1, 0, NAN], [0, NAN, 0], [2, 1]]))
+    without = alpha(_sample_scores([[1, 1, 0], [0, 0], [2, 1]]))
+    assert math.isclose(with_nan, without, rel_tol=0, abs_tol=1e-12)
+
+
+def test_krippendorff_nominal_string_labels_with_nan():
+    alpha = krippendorff_alpha()
+    units = [["C", "C", NAN], ["I", "I", "I"], ["C", "C", "C"], ["I", "I", "I"]]
+    assert alpha(_sample_scores(units)) == 1.0
+
+
+@pytest.mark.parametrize("level", ["ordinal", "interval"])
+def test_krippendorff_to_float_returning_nan_is_missing(level):
+    def skip_noanswer(value):
+        return NAN if value == "N" else value_to_float()(value)
+
+    alpha = krippendorff_alpha(level=level, to_float=skip_noanswer)
+    units = [["C", "C", "N"], ["I", "I", "I"], ["C", "C", "C"], ["I", "I", "I"]]
+    assert alpha(_sample_scores(units)) == 1.0
+
+
+@pytest.mark.parametrize("level", ["nominal", "ordinal", "interval"])
+def test_krippendorff_unit_with_fewer_than_two_valid_ratings_is_skipped(level):
+    alpha = krippendorff_alpha(level=level)
+    with patch("inspect_ai.scorer._metrics.krippendorff.logger") as mock_logger:
+        result = alpha(_sample_scores([[1.0, NAN, NAN], [2.0, 2.0], [3.0, 3.0]]))
+    assert result == 1.0
+    assert any(
+        "fewer than 2 non-missing ratings" in call.args[0]
+        for call in mock_logger.warning.call_args_list
+    )
+
+
+@pytest.mark.parametrize("level", ["nominal", "ordinal", "interval"])
+def test_krippendorff_all_ratings_missing_returns_nan(level):
+    alpha = krippendorff_alpha(level=level)
+    assert math.isnan(alpha(_sample_scores([[NAN, NAN], [NAN, NAN]])))
+
+
+def test_krippendorff_sub_two_after_raw_nan_skips_before_coercion():
+    alpha = krippendorff_alpha(level="interval")
+    scores = _sample_scores([["n/a", NAN], [1.0, 2.0], [3.0, 4.0]])
+    assert math.isclose(alpha(scores), 0.7, rel_tol=0, abs_tol=1e-12)
+
+
+@pytest.mark.parametrize("level", ["ordinal", "interval"])
+def test_krippendorff_sub_two_after_to_float_nan_is_skipped(level):
+    def skip_noanswer(value):
+        return NAN if value == "N" else value_to_float()(value)
+
+    alpha = krippendorff_alpha(level=level, to_float=skip_noanswer)
+    units = [["C", "N"], ["I", "I"], ["C", "C"]]
+    assert alpha(_sample_scores(units)) == 1.0

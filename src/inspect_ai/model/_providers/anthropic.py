@@ -1,7 +1,6 @@
 import functools
 import json
 import os
-import re
 import time
 from contextvars import ContextVar
 from copy import copy, deepcopy
@@ -12,6 +11,7 @@ from typing import (
     Collection,
     Iterable,
     Literal,
+    Mapping,
     NamedTuple,
     Sequence,
     Tuple,
@@ -203,7 +203,7 @@ from .._chat_message import (
     ChatMessageUser,
 )
 from .._generate_config import GenerateConfig, normalized_batch_config
-from .._model import ModelAPI, RetryDecision
+from .._model import CompactionNotApplied, ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
 from .._model_output import (
     ChatCompletionChoice,
@@ -234,9 +234,6 @@ from .._stream import (
 )
 from ._anthropic_batch import AnthropicBatcher
 from ._claude import (
-    NOT_CLAUDE,
-    UNPLACED_CLAUDE_4,
-    UNRECOGNIZED_CLAUDE,
     Adaptive,
     AdaptiveOnly,
     Budget,
@@ -246,12 +243,15 @@ from ._claude import (
     Thinking,
     Unset,
     accepted_effort,
-    claude_capabilities,
     default_max_tokens,
     is_thinking,
+    lacks_text_editor,
+    named_claude_capabilities,
     parse_claude_model,
+    predates_prompt_cache,
     resolve_thinking,
     standard_claude_name,
+    takes_mid_conversation_system,
 )
 from ._first_party import FRONTIER_MODELS
 from .util import (
@@ -261,7 +261,6 @@ from .util import (
     is_forced_tool_choice,
     model_base_url,
     normalize_stream_arg,
-    rejects_forced_tool_choice,
     require_azure_base_url,
     resolve_api_key,
 )
@@ -504,8 +503,6 @@ class _ResolvedCacheTtl(NamedTuple):
 
 _CACHE_DIAGNOSIS_BETA = "cache-diagnosis-2026-04-07"
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
-_CLAUDE_NAME = re.compile(r"claude-[a-zA-Z]")
-_CLAUDE_4_NAME = re.compile(r"claude-[a-zA-Z]+-4")
 _CACHE_MISS_WARNING = (
     "anthropic cache diagnostics: cache miss detected (reason: {reason})."
 )
@@ -1402,11 +1399,14 @@ class AnthropicAPI(ModelAPI):
                     ChatMessageUser(content="Please continue working."),
                 ], output.usage
             elif compaction is not None:
-                raise NotImplementedError(
-                    "Anthropic compaction triggered but failed to compact."
+                raise CompactionNotApplied(
+                    "Anthropic compaction triggered but failed to compact.",
+                    output.usage,
                 )
             else:
-                raise NotImplementedError("Anthropic compaction did not trigger.")
+                raise CompactionNotApplied(
+                    "Anthropic compaction did not trigger.", output.usage
+                )
         elif isinstance(output, BadRequestError):
             # Check if model doesn't support compaction
             error_msg = str(output)
@@ -1748,20 +1748,8 @@ class AnthropicAPI(ModelAPI):
         return params, extra_body, headers, betas
 
     def claude_capabilities(self) -> ClaudeCapabilities:
-        """What the configured model supports.
-
-        A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new
-        models work without a package update. A Claude 4 name whose version
-        can't be read gets `UNPLACED_CLAUDE_4`, and a name with no
-        `claude-<letter>` in it gets `NOT_CLAUDE`.
-        """
-        family = self.model_family()
-        caps = claude_capabilities(parse_claude_model(family))
-        if caps is not None:
-            return caps
-        if _CLAUDE_4_NAME.search(family):
-            return UNPLACED_CLAUDE_4
-        return UNRECOGNIZED_CLAUDE if _CLAUDE_NAME.search(family) else NOT_CLAUDE
+        """What the configured model supports."""
+        return named_claude_capabilities(self.model_family())
 
     def thinking(self, config: GenerateConfig) -> Thinking:
         """What `config` asks of the configured model's thinking."""
@@ -1834,8 +1822,9 @@ class AnthropicAPI(ModelAPI):
         remains the schema-enforcement path on Fable/Mythos 5.1, Opus 5.5, and
         Sonnet 5.5.
         """
-        if is_forced_tool_choice(tool_choice) and rejects_forced_tool_choice(
-            self.model_family()
+        if (
+            is_forced_tool_choice(tool_choice)
+            and not self.claude_capabilities().forced_tool_choice
         ):
             warn_once(
                 logger,
@@ -1900,13 +1889,7 @@ class AnthropicAPI(ModelAPI):
     def supports_mid_conversation_system(self) -> bool:
         if self.is_bedrock() or self.is_vertex():
             return False
-        # claude-mythos-preview is no listed release, so its row says yes, but
-        # the endpoint rejects role:"system" in messages with
-        # "role 'system' is not supported on this model" (verified 2026-06-10
-        # vs. claude-opus-4-8 which accepts it). Route via <system-reminder>.
-        if "mythos-preview" in self.model_family():
-            return False
-        return self.claude_capabilities().mid_conversation_system
+        return takes_mid_conversation_system(self.model_family())
 
     # https://platform.claude.com/docs/en/build-with-claude/cache-diagnostics
     # Claude API only; not Bedrock or Vertex. Enabled when the caller opts
@@ -1966,7 +1949,7 @@ class AnthropicAPI(ModelAPI):
 
         The capability checks in this provider read this, so a dotted or
         version-first name (see `standard_claude_name`) is one release to
-        the parser and to the checks that match name prefixes.
+        each of them.
         """
         return standard_claude_name(super().model_family())
 
@@ -1980,7 +1963,8 @@ class AnthropicAPI(ModelAPI):
             # Unknown future version: assume the current 1M frontier.
             return FRONTIER_MODELS["anthropic"]  # 1MM
         elif (
-            _is_claude_5(self.model_family())
+            (model := parse_claude_model(self.model_family())) is not None
+            and model.major == 5
             and _get_model_info_direct(self.canonical_name()) is None
         ):
             # A Claude 5 variant not yet registered in the model-info database
@@ -2140,14 +2124,8 @@ class AnthropicAPI(ModelAPI):
             cache_prompt = (
                 config.cache_prompt if isinstance(config.cache_prompt, bool) else True
             )
-            if cache_prompt:
-                model_name = self.model_family()
-                if (
-                    "claude-3-sonnet" in model_name
-                    or "claude-2" in model_name
-                    or "claude-instant" in model_name
-                ):
-                    cache_prompt = False
+            if cache_prompt and predates_prompt_cache(self.model_family()):
+                cache_prompt = False
             if cache_prompt:
                 marked = _count_cache_breakpoints(input)
                 if marked > MAX_CACHE_BREAKPOINTS:
@@ -2239,24 +2217,17 @@ class AnthropicAPI(ModelAPI):
         cache_prompt = (
             config.cache_prompt if isinstance(config.cache_prompt, bool) else True
         )
-
-        # only certain claude models qualify
-        if cache_prompt:
-            model_name = self.model_family()
-            if (
-                "claude-3-sonnet" in model_name
-                or "claude-2" in model_name
-                or "claude-instant" in model_name
-            ):
-                cache_prompt = False
+        if cache_prompt and predates_prompt_cache(self.model_family()):
+            cache_prompt = False
 
         if cache_prompt:
             # system
             if system_param:
                 add_cache_control(system_param[-1], cache_ttl)
             # tools
-            if tools_params:
-                add_cache_control(tools_params[-1], cache_ttl)
+            tools_breakpoint = last_cacheable_tool_param(tools_params)
+            if tools_breakpoint is not None:
+                add_cache_control(tools_breakpoint, cache_ttl)
             # mark the second-to-last cacheable block. auto-cache marks the
             # last; this write gives lookback a fallback when that block
             # changes (RAG, scorers, approvers, branching evals). harmless
@@ -2390,8 +2361,9 @@ class AnthropicAPI(ModelAPI):
         if system_param and not explicit_system_breakpoints and room > 0:
             add_cache_control(system_param[-1], cache_ttl)
             room -= 1
-        if tools_params and not existing_tool_breakpoints and room > 0:
-            add_cache_control(tools_params[-1], cache_ttl)
+        tools_breakpoint = last_cacheable_tool_param(tools_params)
+        if tools_breakpoint is not None and not existing_tool_breakpoints and room > 0:
+            add_cache_control(tools_breakpoint, cache_ttl)
 
         normalize_document_citations(message_params)
 
@@ -2427,13 +2399,17 @@ class AnthropicAPI(ModelAPI):
             )
         # Use a native tool implementation when available. Otherwise, use the
         # standard tool implementation
-        return self.maybe_native_tool_params(tool, config) or [
-            ToolParam(
-                name=tool.name,
-                description=tool.description,
-                input_schema=json_schema_dump(tool.parameters),
-            )
-        ]
+        native = self.maybe_native_tool_params(tool, config)
+        if native:
+            return native
+        param = ToolParam(
+            name=tool.name,
+            description=tool.description,
+            input_schema=json_schema_dump(tool.parameters, include_extra=True),
+        )
+        if is_deferred_tool_info(tool):
+            param["defer_loading"] = True
+        return [param]
 
     def mcp_server_param(
         self, mcp_server: MCPServerConfigHTTP
@@ -2560,8 +2536,7 @@ class AnthropicAPI(ModelAPI):
         | BetaToolTextEditor20250728Param
         | None
     ):
-        # See: https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/text-editor-tool#before-using-the-text-editor-tool
-        if self.model_family().startswith(("claude-3-5-haiku", "claude-3-opus")):
+        if lacks_text_editor(self.model_family()):
             return None
 
         # check for compatible 'text editor' tool
@@ -2611,10 +2586,7 @@ class AnthropicAPI(ModelAPI):
             tool.name == "web_search"
             and tool.options
             and "anthropic" in tool.options
-            and (
-                _supports_web_search(self.model_family())
-                or self.claude_capabilities().web_search_filtering
-            )
+            and self.claude_capabilities().web_search
         ):
             # Bedrock rejects the web search and web fetch tools with a 400
             if self.is_bedrock():
@@ -2647,7 +2619,9 @@ class AnthropicAPI(ModelAPI):
     ) -> BetaCodeExecutionTool20250825Param | None:
         if (
             tool.name == "code_execution"
-            and _supports_code_interpreter(self.model_family())
+            and self.claude_capabilities().code_execution
+            # Bedrock rejects the code execution tool with a 400
+            and not self.is_bedrock()
             and tool.options
             and "anthropic" in tool.options.get("providers", {})
         ):
@@ -2676,8 +2650,8 @@ class AnthropicAPI(ModelAPI):
                 ]
             )
         ):
-            # memory tool supported on Claude 4+ models
-            if _supports_memory(self.model_family()):
+            caps = self.claude_capabilities()
+            if caps.memory_on_bedrock if self.is_bedrock() else caps.memory:
                 return BetaMemoryTool20250818Param(
                     type="memory_20250818",
                     name="memory",
@@ -2709,51 +2683,6 @@ def _messages_contain_compaction(messages: list[ChatMessage]) -> bool:
                 if _is_compaction_content(content):
                     return True
     return False
-
-
-def _is_claude_5(model_name: str) -> bool:
-    """Check if a model name is a Claude 5 model.
-
-    Claude 5 model names carry no tier word (e.g. claude-fable-5,
-    claude-mythos-5); match any claude-<name>-5. This deliberately also matches
-    point-release, tier-named, and new-codename variants (claude-fable-5-1,
-    claude-opus-5, claude-saga-5) so they are treated as known Claude 5 models
-    without requiring a package update. Existing names with a digit before the
-    trailing -5 (claude-haiku-4-5, claude-3-5-*) do not match.
-    """
-    return re.search(r"claude-[a-zA-Z]+-5", model_name) is not None
-
-
-def _supports_web_search(model_name: str) -> bool:
-    """Check if the model supports Anthropic's native web search tool."""
-    # https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/web-search-tool#supported-models
-    # https://docs.anthropic.com/en/docs/about-claude/models/overview#model-aliases
-    # https://docs.anthropic.com/en/docs/about-claude/model-deprecations
-    return model_name.startswith(
-        ("claude-opus-4", "claude-sonnet-4", "claude-haiku-4", "claude-3-7-sonnet")
-    ) or model_name in ("claude-3-5-sonnet-latest", "claude-3-5-haiku-latest")
-
-
-def _supports_code_interpreter(model_name: str) -> bool:
-    # https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool#model-compatibility
-    # (all Claude 5 models — Opus, Sonnet, Fable, Mythos — support it)
-    return model_name.startswith(
-        (
-            "claude-opus-4",
-            "claude-sonnet-4",
-            "claude-haiku-4",
-            "claude-3-7-sonnet",
-            "claude-3-5-haiku-latest",
-        )
-    ) or _is_claude_5(model_name)
-
-
-def _supports_memory(model_name: str) -> bool:
-    """Check if the model supports Anthropic's native memory tool."""
-    # https://docs.claude.com/en/docs/agents-and-tools/tool-use/memory-tool
-    return model_name.startswith(
-        ("claude-sonnet-4", "claude-opus-4", "claude-haiku-4")
-    ) or _is_claude_5(model_name)
 
 
 _WEB_SEARCH_TOOL_TYPES = ("web_search_20250305", "web_search_20260209")
@@ -2946,6 +2875,35 @@ _ADVISOR_TOOL_OPTION = "anthropic_advisor"
 
 def is_advisor_tool(param: ToolParamDef) -> TypeGuard[BetaAdvisorTool20260301Param]:
     return param.get("type") == ADVISOR_TOOL_TYPE
+
+
+# `ToolInfo.options` key for a tool the model loads on demand through tool
+# search: the provider sends it with `defer_loading: true`.
+DEFER_LOADING_TOOL_OPTION = "defer_loading"
+
+
+def deferred_tool_options(param: Mapping[str, Any]) -> dict[str, Any] | None:
+    """`ToolInfo.options` for a client tool declaration that sets `defer_loading`."""
+    return {DEFER_LOADING_TOOL_OPTION: True} if param.get("defer_loading") else None
+
+
+def is_deferred_tool_info(tool: ToolInfo) -> bool:
+    return (tool.options or {}).get(DEFER_LOADING_TOOL_OPTION) is True
+
+
+def last_cacheable_tool_param(
+    tools_params: Sequence["ToolParamDef"],
+) -> "ToolParamDef | None":
+    """The tool that takes the automatic tools cache breakpoint.
+
+    The API rejects `cache_control` on a tool with `defer_loading`, so the
+    breakpoint goes on the last tool that is loaded up front. None when every
+    tool is deferred.
+    """
+    for param in reversed(tools_params):
+        if not cast(Mapping[str, Any], param).get("defer_loading"):
+            return param
+    return None
 
 
 def advisor_tool_info(param: BetaAdvisorTool20260301Param) -> ToolInfo:
@@ -3874,11 +3832,11 @@ async def assistant_message_block_params(
 
     # move the first instance of thinking to the front (we only need to do this
     # for claude 3 models as we enable interleaved thinking for claude 4)
-    if message.model and message.model.startswith("claude-3"):
+    model = parse_claude_model(message.model) if message.model else None
+    if model is not None and model.major == 3:
         for i, c in enumerate(block_params):
-            if c["type"] in ["thinking", "redacted_thinking"] and i > 0:
-                block_params.pop(i)
-                block_params.insert(0, c)
+            if c["type"] in ["thinking", "redacted_thinking"]:
+                block_params.insert(0, block_params.pop(i))
                 break
 
     # filter out empty text content (sometimes claude passes empty text
@@ -5550,13 +5508,35 @@ def _input_has_fallback(input: list[ChatMessage]) -> bool:
 def _warn_refusal_without_fallback(
     api: "AnthropicAPI", config: GenerateConfig, output: ModelOutput
 ) -> None:
-    """Suggest fallback_models when a rescuable classifier refusal occurs.
+    """Warn on a classifier refusal, tailored by refusal category.
 
-    Fires only when fallback could actually have been used: fallback_models
-    not configured, first-party non-batch API, and a requested model that
-    accepts the `fallbacks` param (Opus 4.7/4.8 emit the same refusal
-    stop_details but cannot fall back).
+    For `reasoning_extraction` refusals, always warn (once per model) that the
+    prompt asks the model to write its reasoning in the output — Anthropic's
+    docs recommend changing the prompt rather than using a fallback model.
+    For other classifier refusals, suggest `fallback_models` only when fallback
+    could actually have been used: fallback_models not configured, first-party
+    non-batch API, and a requested model that accepts the `fallbacks` param
+    (Opus 4.7/4.8 emit the same refusal stop_details but cannot fall back).
     """
+    # classifier refusal (stop_details.type == "refusal") distinguishes
+    # safety-classifier declines from other content_filter stops
+    choice = output.choices[0] if output.choices else None
+    if choice is None or choice.stop_reason != "content_filter":
+        return
+    details = choice.stop_details
+    if details is None or details.type != "refusal":
+        return
+    if details.category == "reasoning_extraction":
+        warn_once(
+            logger,
+            f"{output.model} declined this request with a safety classifier "
+            "refusal (category: reasoning_extraction). This usually happens "
+            "when the prompt asks the model to write its reasoning in the "
+            "output; change the prompt rather than relying on a fallback "
+            "model. Learn more at "
+            "https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback.",
+        )
+        return
     if config.fallback_models:
         return
     if api.is_bedrock() or api.is_vertex() or api.is_azure():
@@ -5565,14 +5545,6 @@ def _warn_refusal_without_fallback(
         return
     fallback = api.claude_capabilities().fallback
     if fallback is None:
-        return
-    # classifier refusal (stop_details.type == "refusal") distinguishes
-    # rescuable safety-classifier declines from other content_filter stops
-    choice = output.choices[0] if output.choices else None
-    if choice is None or choice.stop_reason != "content_filter":
-        return
-    details = choice.stop_details
-    if details is None or details.type != "refusal":
         return
     category = f" (category: {details.category})" if details.category else ""
     example = f" (e.g. --fallback-models {fallback.target})" if fallback.target else ""
@@ -5928,6 +5900,8 @@ def message_stop_reason(message: Message) -> tuple[StopReason, bool]:
             return message.stop_reason, False
         case "refusal":
             return "content_filter", False
+        case "model_context_window_exceeded":
+            return "model_length", False
         case _:
             return "unknown", message.stop_reason == "pause_turn"
 

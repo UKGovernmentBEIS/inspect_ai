@@ -115,10 +115,12 @@ class SandboxAgentBridge(AgentBridge):
         self.generation_limit: LimitExceededError | None = None
         """The limits the bridge has kept, as one error, which `sandbox_agent_bridge` raises once the agent has unwound.
 
-        A bridged generation's limit is kept: the first, unless a later one
-        encloses it, which replaces it. A host tool's limit that the call does
-        not own is added (`keep_limits()`). Several kept limits are held as
-        their combined error (see `LimitExceededError.limits`).
+        Every limit a bridged generation reaches is kept, and so is every
+        limit of a host tool's error that the call does not own
+        (`keep_limits()`), once per limit; none is replaced or dropped.
+        Several kept limits are held as their combined error (see
+        `LimitExceededError.limits`). Once a limit is kept, every new
+        generation and host-tool request is answered with this error.
         """
 
     port: int

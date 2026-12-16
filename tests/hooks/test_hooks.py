@@ -24,7 +24,7 @@ from inspect_ai._util.environ import environ_var
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.registry import _registry, registry_info, registry_lookup
 from inspect_ai.dataset._dataset import Sample
-from inspect_ai.event import InfoEvent, TimelineEvent, timeline_build
+from inspect_ai.event import InfoEvent, ModelEvent, TimelineEvent, timeline_build
 from inspect_ai.hooks._hooks import (
     ApiKeyOverride,
     BeforeModelGenerate,
@@ -307,6 +307,160 @@ def test_can_subscribe_to_events_with_multiple_hooks(
         assert len(h.sample_end_events) == 1
         assert len(h.model_usage_events) == 1
         assert len(h.before_model_generate_events) == 1
+
+
+def test_model_usage_hook_reports_http_retries(mock_hooks: MockHooks) -> None:
+    from inspect_ai._util.retry import report_http_retry
+    from inspect_ai.model import (
+        ChatMessage,
+        GenerateConfig,
+        ModelOutput,
+        ModelUsage,
+        get_model,
+    )
+    from inspect_ai.tool import ToolChoice, ToolInfo
+
+    def custom_output(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        # real providers report retries from inside generate()
+        report_http_retry()
+        report_http_retry()
+        output = ModelOutput.from_content(model="mockllm", content="ok")
+        output.usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+        return output
+
+    eval(
+        Task(dataset=[Sample("sample_1")]),
+        model=get_model("mockllm/model", custom_outputs=custom_output),
+    )
+
+    assert [event.retries for event in mock_hooks.model_usage_events] == [2]
+
+
+def test_model_usage_hook_counts_only_its_attempt_http_retries(
+    mock_hooks: MockHooks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai._util.retry import report_http_retry
+    from inspect_ai.model import ChatMessage, GenerateConfig, ModelOutput, get_model
+    from inspect_ai.model._providers.mockllm import MockLLM
+    from inspect_ai.tool import ToolChoice, ToolInfo
+
+    attempts = 0
+
+    def custom_output(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            report_http_retry()
+            report_http_retry()
+            raise TimeoutError("transient")
+        report_http_retry()
+        return ModelOutput.from_content(model="mockllm", content="ok")
+
+    monkeypatch.setattr(
+        MockLLM, "should_retry", lambda self, ex: isinstance(ex, TimeoutError)
+    )
+
+    log = eval(
+        Task(dataset=[Sample("sample_1")]),
+        model=get_model("mockllm/model", custom_outputs=custom_output),
+    )[0]
+
+    # not the failed attempt's two, nor the outer loop's retry between the attempts
+    assert [event.retries for event in mock_hooks.model_usage_events] == [1]
+    # the successful attempt's event, not the failed attempt's
+    assert log.samples
+    failed, succeeded = [
+        event for event in log.samples[0].events if isinstance(event, ModelEvent)
+    ]
+    assert failed.error is not None and succeeded.error is None
+    assert [event.event_id for event in mock_hooks.model_usage_events] == [
+        succeeded.uuid
+    ]
+
+
+def test_model_usage_hook_identifies_each_calls_model_event(
+    mock_hooks: MockHooks,
+) -> None:
+    @solver
+    def two_calls() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            state = await generate(state)
+            return await generate(state)
+
+        return solve
+
+    log = eval(
+        Task(dataset=[Sample("sample_1")], solver=two_calls()),
+        model="mockllm/model",
+    )[0]
+
+    assert log.samples
+    model_events = [
+        event.uuid for event in log.samples[0].events if isinstance(event, ModelEvent)
+    ]
+    assert len(model_events) == 2
+    assert [event.event_id for event in mock_hooks.model_usage_events] == model_events
+
+
+@pytest.mark.parametrize("applied", [True, False])
+def test_model_usage_hook_reports_compaction_http_retries(
+    mock_hooks: MockHooks, monkeypatch: pytest.MonkeyPatch, applied: bool
+) -> None:
+    from inspect_ai._util.retry import report_http_retry
+    from inspect_ai.model import ChatMessage, GenerateConfig, ModelUsage
+    from inspect_ai.model._model import CompactionNotApplied
+    from inspect_ai.model._providers.mockllm import MockLLM
+    from inspect_ai.tool import ToolInfo
+
+    usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+
+    async def compact(
+        self: MockLLM,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        config: GenerateConfig,
+        instructions: str | None = None,
+    ) -> tuple[list[ChatMessage], ModelUsage | None]:
+        # real providers report retries from inside compact()
+        report_http_retry()
+        report_http_retry()
+        if not applied:
+            # billed, but nothing compacted: its usage still reaches the hook
+            raise CompactionNotApplied("nothing compacted", usage)
+        return input, usage
+
+    monkeypatch.setattr(MockLLM, "compact", compact)
+
+    @solver
+    def compact_only() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with nullcontext() if applied else pytest.raises(CompactionNotApplied):
+                await get_model().compact(state.messages, [])
+            return state
+
+        return solve
+
+    log = eval(
+        Task(dataset=[Sample("sample_1")], solver=compact_only()),
+        model="mockllm/model",
+    )[0]
+
+    assert log.status == "success"
+    assert [event.retries for event in mock_hooks.model_usage_events] == [2]
+    assert log.samples
+    assert [event.event_id for event in mock_hooks.model_usage_events] == [
+        event.uuid for event in log.samples[0].events if isinstance(event, ModelEvent)
+    ]
 
 
 def test_model_retry_hook(mock_hooks: MockHooks) -> None:

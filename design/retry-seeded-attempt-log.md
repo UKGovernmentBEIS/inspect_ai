@@ -285,6 +285,12 @@ loop:
 - **nothing written** (the seed, the startup copy or the `log_start` flush
   failed): the same source the attempt ran with.
 
+The next in-process attempt starts with the previous attempt's cumulative
+`stats.model_usage` and `stats.role_usage`. If the log write fails,
+`_run_task()` captures usage from the attempt's context. A startup failure
+before any model calls carries forward the inherited totals. Reusing a
+completed sample adds no usage. Calls made on reruns contribute to the totals.
+
 Eval-set selects the newest log per task on disk, so an attempt that wrote
 nothing leaves the older log as the source. An abandoned attempt's
 destination holds the selected prior records and nothing new, and its

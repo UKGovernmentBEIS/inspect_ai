@@ -518,7 +518,12 @@ def test_explicit_null_read_timeout_is_rejected() -> None:
         (
             "global.anthropic.claude-opus-5-5",
             GenerateConfig(reasoning_effort="max"),
-            64_000,
+            128_000,
+        ),
+        (
+            "us.anthropic.claude-sonnet-4-6",
+            GenerateConfig(reasoning_effort="max"),
+            128_000,
         ),
         # a thinking budget adds the budget
         (
@@ -531,8 +536,14 @@ def test_explicit_null_read_timeout_is_rejected() -> None:
             GenerateConfig(reasoning_tokens=8000),
             32_000,
         ),
-        # the migration-guide floor for xhigh/max effort
-        ("us.anthropic.claude-opus-4-7", GenerateConfig(effort="max"), 64_000),
+        # a request at xhigh/max effort gets the model's output limit
+        ("us.anthropic.claude-opus-4-7", GenerateConfig(effort="max"), 128_000),
+        # this provider does not turn thinking off, so the effort is not lowered
+        (
+            "us.anthropic.claude-opus-5",
+            GenerateConfig(reasoning_effort="none", effort="max"),
+            128_000,
+        ),
         # reasoning_effort is sent as a budget before 4.6
         (
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -549,7 +560,7 @@ def test_explicit_null_read_timeout_is_rejected() -> None:
         (
             "us.anthropic.claude-opus-4-7",
             GenerateConfig(reasoning_tokens=2048, effort="max"),
-            64_000,
+            128_000,
         ),
         # other families have their own default
         ("amazon.nova-pro-v1:0", GenerateConfig(reasoning_effort="high"), 10_000),
@@ -651,10 +662,16 @@ def test_claude_read_timeout(
     [
         ("meta.llama3-1-405b-instruct-v1:0", 4096),
         ("us.meta.llama3-2-90b-instruct-v1:0", 4096),
+        # Bedrock accepts 8,192 for these three
+        ("meta.llama3-1-8b-instruct-v1:0", 8192),
+        ("meta.llama3-1-70b-instruct-v1:0", 8192),
+        ("us.meta.llama3-3-70b-instruct-v1:0", 8192),
         # the 8B and 70B Llama 3 models can output no more than 2,048 tokens
         ("meta.llama3-70b-instruct-v1:0", 2048),
         ("meta.llama3-8b-instruct-v1:0", 2048),
+        ("mistral.mistral-large-2402-v1:0", 8192),
         ("mistral.mistral-large-2407-v1:0", 8192),
+        ("mistral.mistral-large-3-675b-instruct", 32_768),
         ("amazon.nova-lite-v1:0", 10_000),
         ("us.amazon.nova-2-lite-v1:0", 32_000),
         # a Nova name that doesn't say which model it is may be a first Nova

@@ -901,6 +901,30 @@ async def test_native_compaction_without_usage_fails_under_cost_limit(
             await model.compact(messages, [])
 
 
+async def test_native_compaction_without_usage_logs_its_request_as_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The compaction request is logged as failed with the error, as generate's is."""
+
+    async def compact(*args: Any) -> tuple[list[ChatMessage], ModelUsage | None]:
+        return [ChatMessageUser(content="compacted")], None
+
+    monkeypatch.setattr(mockllm.MockLLM, "compact", compact)
+    model = get_model("mockllm/model")
+    log = Transcript()
+    init_transcript(log)
+
+    with priced_models({"model": 1.0}), cost_limit(1.0):
+        with pytest.raises(UnmeteredCallError):
+            await model.compact([ChatMessageUser(content="hi")], [])
+
+    (event,) = [e for e in log.events if isinstance(e, ModelEvent)]
+    assert event.origin == "compaction"
+    assert event.pending is None
+    assert event.error == _UNREPORTED_USAGE_MESSAGE
+    assert event.output.empty
+
+
 async def test_native_compaction_with_usage_charged_under_cost_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

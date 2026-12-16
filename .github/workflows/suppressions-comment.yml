@@ -66,7 +66,7 @@ jobs:
           filter: "blob:none"
 
       - name: Install uv
-        uses: meridianlabs-ai/actions/setup-uv@ecd0304614b6f53087c247973a9f76422163b78c # main, 2026-11-02
+        uses: meridianlabs-ai/actions/setup-uv@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
         with:
           python-version: "3.11"
           actions-cache: none

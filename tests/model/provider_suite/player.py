@@ -26,9 +26,10 @@ def bypass_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
     """Add the player's host to `NO_PROXY`, so no configured proxy sees its requests.
 
     Clients keep their production construction: they read the proxy
-    variables from the environment as they would in an eval.
+    variables from the environment as they would in an eval. gRPC reads
+    `no_grpc_proxy` before `no_proxy`, so it gets the host too.
     """
-    for name in ("NO_PROXY", "no_proxy"):
+    for name in ("NO_PROXY", "no_proxy", "no_grpc_proxy"):
         current = os.environ.get(name)
         value = f"{current},{LOOPBACK_HOSTS}" if current else LOOPBACK_HOSTS
         monkeypatch.setenv(name, value)
@@ -58,7 +59,14 @@ class Delivery:
         if self.fixture is None and self.fault != "drop":
             raise ValueError("only a dropped connection serves no fixture")
         if self.fault == "empty" and (
-            self.fixture is None or self.fixture.response.events is None
+            self.fixture is None
+            or (
+                self.fixture.response.events is None
+                and (
+                    self.fixture.response.grpc is None
+                    or self.fixture.response.grpc.chunks is None
+                )
+            )
         ):
             raise ValueError("the empty fault applies to a streamed fixture")
 

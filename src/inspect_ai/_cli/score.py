@@ -37,6 +37,7 @@ from inspect_ai._util.file import filesystem, local_path
 from inspect_ai._util.platform import platform_init
 from inspect_ai.log._log import EvalLog, EvalResults, EvalSample
 from inspect_ai.log._recorders import create_recorder_for_location
+from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model._model import Model, get_model
 from inspect_ai.scorer._metric import Metric, MetricSpec
 
@@ -119,6 +120,12 @@ from .common import CommonOptions, common_options, process_common_options
     help="Stream the samples through the scoring process instead of reading the entire log into memory. Useful for large logs. Set to an integer to limit the number of concurrent samples being scored.",
     envvar="INSPECT_SCORE_STREAM",
 )
+@click.option(
+    "--tamper-evident-store",
+    type=str,
+    default=None,
+    help="URL of the tamper-evident store (s3://bucket/prefix, or http(s)://host:port/store with a token in INSPECT_TAMPER_EVIDENT_TOKEN) of a tamper-evident log. The rescore writes its new scores and events there, so tamper-check finds no evidence of tampering in the rescored log. Requires the eval's nonce in the INSPECT_TAMPER_EVIDENT_NONCE environment variable (from `inspect log tamper-check --nonce`). Experimental.",
+)
 @common_options
 def score_command(
     log_file: str,
@@ -133,6 +140,7 @@ def score_command(
     metric: tuple[str, ...] | None,
     action: ScoreAction | None,
     stream: int | bool = False,
+    tamper_evident_store: str | None = None,
     **common: Unpack[CommonOptions],
 ) -> None:
     """Score a previous evaluation run.
@@ -160,6 +168,7 @@ def score_command(
             action=action,
             log_level=common["log_level"],
             stream=stream,
+            tamper_evident_store=tamper_evident_store,
         )
 
     anyio.run(run_score, backend=configured_async_backend())
@@ -180,6 +189,7 @@ async def score(
     m: tuple[str, ...] | None = None,
     model_role: tuple[str, ...] | None = None,
     stream: int | bool = False,
+    tamper_evident_store: str | None = None,
 ) -> None:
     platform_init()
 
@@ -247,6 +257,8 @@ async def score(
             "through. Score the log at the path it points to, or use "
             "--output-file to write the scored log to another file."
         )
+    if tamper_evident_store is not None:
+        check_supported(rescore_file=output_file)
     write_recorder = create_recorder_for_location(output_file, log_dir)
 
     read_sample = None
@@ -289,6 +301,7 @@ async def score(
         action=action,
         copy=False,
         samples=read_sample,
+        tamper_evident_store=tamper_evident_store,
         _log_scorers=scorer is None,
     )
 

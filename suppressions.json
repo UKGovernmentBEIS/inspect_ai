@@ -797,6 +797,9 @@
     "type: ignore": {
       "count": 1,
       "undescribed": 1
+    },
+    "type: ignore[import-not-found]": {
+      "count": 1
     }
   },
   "src/inspect_ai/model/_providers/util/bedrock_hosting.py": {
@@ -811,16 +814,6 @@
     },
     "type: ignore[unused-ignore]": {
       "count": 1
-    }
-  },
-  "src/inspect_ai/model/_providers/util/hooks.py": {
-    "type: ignore[assignment]": {
-      "count": 1,
-      "undescribed": 1
-    },
-    "type: ignore[method-assign]": {
-      "count": 1,
-      "undescribed": 1
     }
   },
   "src/inspect_ai/model/_providers/vllm.py": {

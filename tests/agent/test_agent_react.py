@@ -31,7 +31,7 @@ from inspect_ai.agent._types import (
     AgentSubmit,
 )
 from inspect_ai.dataset import Sample
-from inspect_ai.event import CompactionEvent, ModelEvent
+from inspect_ai.event import CompactionEvent, ModelEvent, ScoreEvent
 from inspect_ai.log import EvalLog, read_eval_log
 from inspect_ai.model import (
     ChatCompletionChoice,
@@ -55,11 +55,13 @@ from inspect_ai.model._compaction.native import CompactionNative
 from inspect_ai.model._compaction.trim import CompactionTrim
 from inspect_ai.scorer import (
     CORRECT,
+    INCORRECT,
     Score,
     Scorer,
     Target,
     accuracy,
     includes,
+    match,
     scorer,
 )
 from inspect_ai.solver import Generate, Solver, TaskState, solver
@@ -122,6 +124,58 @@ AGENT_CONTINUE_MESSAGE = "Please proceed."
 
 AGENT_SUBMIT_TOOL_NAME = "agent_submit"
 AGENT_SUBMIT_TOOL_DESCRIPTION = "Submit an answer."
+
+
+@pytest.mark.parametrize(
+    ("message_limit", "parallel", "answer", "attempts", "expected_limit"),
+    [
+        pytest.param(5, False, "42", 1, "message", id="single-submit"),
+        pytest.param(6, True, "42", 1, "message", id="parallel-submit"),
+        pytest.param(5, False, "41", 2, "message", id="incorrect-with-attempts"),
+        pytest.param(6, False, "42", 1, None, id="within-limit"),
+        pytest.param(5, False, None, 1, "message", id="no-submit"),
+    ],
+)
+async def test_react_submit_at_message_limit(
+    message_limit: int,
+    parallel: bool,
+    answer: str | None,
+    attempts: int,
+    expected_limit: str | None,
+) -> None:
+    model_name = "mockllm/model"
+    arguments = {"x": 6, "y": 36}
+    first = ModelOutput.for_tool_call(model_name, "addition", arguments, content="")
+    last = (
+        ModelOutput.for_tool_call(model_name, "addition", arguments, content="working")
+        if answer is None
+        else ModelOutput.for_tool_call(
+            model_name, "submit", {"answer": answer}, content=""
+        )
+    )
+    if parallel:
+        assert last.message.tool_calls is not None
+        last.message.tool_calls.insert(
+            0, ToolCall(id="extra", function="addition", arguments=arguments)
+        )
+    task = Task(
+        dataset=[Sample(input="What is 6 + 36?", target="42")],
+        solver=react(tools=[addition()], attempts=attempts),
+        scorer=match(),
+        message_limit=message_limit,
+    )
+    model = get_model(model_name, custom_outputs=[first, last])
+    log = (await eval_async(task, model=model))[0]
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert (sample.limit.type if sample.limit else None) == expected_limit
+    expected_completion = answer if answer is not None else "working"
+    assert sample.output.completion == expected_completion
+    assert sample.output.message.text == expected_completion
+    assert sample.scores
+    assert sample.scores["match"].value == (CORRECT if answer == "42" else INCORRECT)
+    assert sum(isinstance(event, ScoreEvent) for event in sample.events) == 1
 
 
 def run_react_agent(

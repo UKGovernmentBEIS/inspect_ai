@@ -483,11 +483,23 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         help="One or more arguments for the registered monitor or protocol named by --sentinel (e.g. --sentinel-arg key=value).",
     )
     @click.option(
+        "--sentinel-endpoints",
+        type=str,
+        envvar="INSPECT_EVAL_SENTINEL_ENDPOINTS",
+        help="YAML or JSON file of the named HTTP endpoints the sentinel's monitors may call (requires inspect_sentinel).",
+    )
+    @click.option(
         "--sentinel-proxy",
         type=click.Choice(["auto", "required", "off"]),
         envvar="INSPECT_EVAL_SENTINEL_PROXY",
         hidden=True,
         help="Whether to look for a sentinel sidecar behind each model's proxy: off (the default) never looks, auto uses one it finds, and required fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed.",
+    )
+    @click.option(
+        "--tamper-evident-store",
+        type=str,
+        default=None,
+        help="URL of the tamper-evident store (s3://bucket/prefix, or http(s)://host:port/store with a token in INSPECT_TAMPER_EVIDENT_TOKEN). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental.",
     )
     @click.option(
         "--notification",
@@ -1241,6 +1253,8 @@ def _eval_command_impl(
     sentinel: str | None,
     sentinel_arg: tuple[str, ...] | None,
     sentinel_proxy: SentinelProxy | None,
+    sentinel_endpoints: str | None,
+    tamper_evident_store: str | None,
     notification: bool | str | None,
     sandbox: str | None,
     no_sandbox_cleanup: bool | None,
@@ -1382,6 +1396,8 @@ def _eval_command_impl(
         sentinel=sentinel,
         sentinel_arg=sentinel_arg,
         sentinel_proxy=sentinel_proxy,
+        sentinel_endpoints=sentinel_endpoints,
+        tamper_evident_store=tamper_evident_store,
         notification=notification,
         sandbox=sandbox,
         no_sandbox_cleanup=no_sandbox_cleanup,
@@ -1545,6 +1561,8 @@ def eval_set_command(
     sentinel: str | None,
     sentinel_arg: tuple[str, ...] | None,
     sentinel_proxy: SentinelProxy | None,
+    sentinel_endpoints: str | None,
+    tamper_evident_store: str | None,
     notification: bool | str | None,
     model: str | None,
     model_base_url: str | None,
@@ -1731,6 +1749,8 @@ def eval_set_command(
             sentinel=sentinel,
             sentinel_arg=sentinel_arg,
             sentinel_proxy=sentinel_proxy,
+            sentinel_endpoints=sentinel_endpoints,
+            tamper_evident_store=tamper_evident_store,
             notification=notification,
             sandbox=sandbox,
             no_sandbox_cleanup=no_sandbox_cleanup,
@@ -1990,7 +2010,9 @@ def parse_run_config(
 
 
 def merge_run_config_params(
-    run_params: dict[str, Any], cli_params: dict[str, Any]
+    run_params: dict[str, Any],
+    cli_params: dict[str, Any],
+    solver_args: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     params = dict(run_params)
     for key, value in cli_params.items():
@@ -2002,8 +2024,22 @@ def merge_run_config_params(
             params[key] = params[key] | value
         elif key == "model_roles" and key in params:
             params[key] = params[key] | value
+        elif (
+            key == "epochs"
+            and isinstance(value, Epochs)
+            and value.reducer is None
+            and isinstance(file_epochs := params.get(key), Epochs)
+        ):
+            params[key] = Epochs(value.epochs, file_epochs.reducer)
         else:
             params[key] = value
+    if (
+        solver_args
+        and cli_params.get("solver") is None
+        and isinstance(file_solver := run_params.get("solver"), SolverSpec)
+    ):
+        args = file_solver.args | solver_args
+        params["solver"] = SolverSpec(file_solver.solver, args, args)
     return params
 
 
@@ -2134,6 +2170,8 @@ def eval_exec(
     sentinel: str | None,
     sentinel_arg: tuple[str, ...] | None,
     sentinel_proxy: SentinelProxy | None,
+    sentinel_endpoints: str | None,
+    tamper_evident_store: str | None,
     notification: bool | str | None,
     sandbox: str | None,
     no_sandbox_cleanup: bool | None,
@@ -2312,6 +2350,8 @@ def eval_exec(
             review=review,
             sentinel=eval_sentinel,
             sentinel_proxy=sentinel_proxy,
+            sentinel_endpoints=sentinel_endpoints,
+            tamper_evident_store=tamper_evident_store,
             notification=notification,
             sandbox=parse_sandbox(sandbox),
             sandbox_cleanup=sandbox_cleanup,
@@ -2357,7 +2397,9 @@ def eval_exec(
         | kwargs
     )
     params = (
-        merge_run_config_params(run_params, cli_params) if run_params else cli_params
+        merge_run_config_params(run_params, cli_params, solver_args=solver_args)
+        if run_params
+        else cli_params
     )
 
     # evaluate
@@ -2822,6 +2864,18 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
     hidden=True,
     help="Whether to look for a sentinel sidecar behind each model's proxy, as for eval. Defaults to what the log records.",
 )
+@click.option(
+    "--sentinel-endpoints",
+    type=str,
+    envvar="INSPECT_EVAL_SENTINEL_ENDPOINTS",
+    help="Endpoints file that gives again the endpoints whose headers the log does not record, as for eval.",
+)
+@click.option(
+    "--tamper-evident-store",
+    type=str,
+    default=None,
+    help="URL of the tamper-evident store (s3://bucket/prefix, or http(s)://host:port/store with a token in INSPECT_TAMPER_EVIDENT_TOKEN), as for eval. The log doesn't record it, so a retry is told again.",
+)
 # `-M`, `--extra-headers` and `--model-role` take credentials. A retry sends
 # them to the model endpoint recorded in the log, and a log can come from
 # someone else, so they are sent only when passed: none is read from the
@@ -2888,6 +2942,8 @@ def eval_retry_command(
     incomplete_max: float | None,
     model_cost_config: str | None,
     sentinel_proxy: SentinelProxy | None,
+    sentinel_endpoints: str | None,
+    tamper_evident_store: str | None,
     m: tuple[str, ...] | None,
     extra_headers: str | None,
     model_role: tuple[str, ...] | None,
@@ -3051,6 +3107,8 @@ def eval_retry_command(
                 incomplete_max=incomplete_max,
                 model_cost_config=model_cost_config,
                 sentinel_proxy=sentinel_proxy,
+                sentinel_endpoints=sentinel_endpoints,
+                tamper_evident_store=tamper_evident_store,
                 extra_headers=(
                     parse_extra_headers(extra_headers) if extra_headers else None
                 ),

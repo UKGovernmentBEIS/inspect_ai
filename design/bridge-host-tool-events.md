@@ -20,8 +20,10 @@ the logged `ModelEvent` may not contain.
 `metadata["bridge"]` on the event names the bridged server and tool, the name
 the model called it by, the proposing call and whether a proposal matched.
 While it runs the event is pending and the operator can cancel it. Errors
-and limits are classified, and text results truncated, as for a native tool
-call.
+are classified, and text results truncated, as for a native tool call. A
+limit the call owns is a tool error, as natively; one it does not own is
+also answered as a tool error, where a native call would propagate it, and
+the bridge keeps it until the agent unwinds.
 
 The code is [`host_tool.py`](../src/inspect_ai/agent/_bridge/sandbox/host_tool.py)
 (`execute_host_tool()`), the grant record in
@@ -363,7 +365,8 @@ level from the `ModelEvent` that generated its calls (see
 | Exempt, unproposed; arguments fail the schema | fresh | `exempt` | `parsing` | `ToolParsingError` |
 | Executed | proposing, or fresh (see Pairing), or fresh on an exempt server | `consumed` / `exempt` | none | the result, truncated as native |
 | Tool raised an error a native call maps (`tool_call_error()`) | as executed | as executed | the mapped error; its result truncated | the original exception's text |
-| Tool raised `LimitExceededError` | as executed | as executed | `limit` | `ToolError` with the mapped message |
+| Tool raised `LimitExceededError` | as executed | as executed | `limit` | `ToolError` with the mapped message (a limit the call does not own is also kept by the bridge) |
+| Bridge has already kept a limit | proposing, or fresh (see Pairing) | `consumed` / `exempt` | `limit` (tool not run) | `ToolError` naming the kept limit |
 | Decisive exception is a termination (bare or a group leaf), or unmapped with a termination in its history | as executed | as executed | `failed` | `Terminating: ...`; the sample ends |
 | Decisive exception is mapped (an error or a limit), with a termination in its cause or context | as executed | as executed | the mapped error | `Terminating: ...`; the sample ends |
 | Tool raised an unexpected exception | as executed | as executed | `failed` | the original text; the sample fails |
@@ -392,14 +395,20 @@ decisive leaf (`decisive_tool_exception()`) and classified with
   see Termination.)
 - **Limit.** A `LimitExceededError` that decides the outcome, bare or as a
   group's decisive leaf, is recorded as the mapped `limit` error and raised as
-  a `ToolError` with the same message (chained from the original). It does not
-  reach the service dispatcher's limit branch, which would end the sample, so
-  the agent's model reads it as a tool error and the agent continues, as
-  natively. A sample-level limit is then enforced at the agent's next bridged
-  generation, which records it for `sandbox_agent_bridge()` to raise once the
-  agent has unwound. A limit with a termination in its history propagates
-  unchanged, as a termination (below) (decision: Ransom, with Charles,
-  2026-10-27).
+  a `ToolError` with the mapped message for the primary limit (chained from
+  the original); several limits in a group decide as one combined error. It
+  does not reach the service dispatcher's limit branch, which would end the
+  sample, so the agent's model reads it as a tool error, whether or not the
+  call owns it ([ownership](limit-handling.md#ownership)). A limit the call
+  does not own is also kept by the bridge; what a kept limit does until the
+  agent unwinds is in
+  [limit-handling.md](limit-handling.md#the-sandbox-bridge). A limit with a
+  termination in its history propagates unchanged, as a termination (below)
+  (decision: Ransom, with Charles, 2026-10-27).
+- **Kept limit.** Once the bridge has kept a limit, a request that passes the
+  server, tool, depth and grant checks (and consumes its grant) is recorded as
+  a rejected call with a `limit` error and answered with it as a `ToolError`;
+  nothing runs ([limit-handling.md](limit-handling.md#the-sandbox-bridge)).
 - **Termination.** The event and the propagation are decided separately.
   The event is classified by the decisive leaf alone, which looks at group
   leaves, not causes or context. A termination that is the exception itself or
@@ -631,9 +640,11 @@ proposal, and fixing the pairing would mean keeping evicted grants.
 - 2026-10-14: on an exempt server, pairing is first come, first served; the
   limitation is documented and the matching is unchanged (decision: Ransom,
   2026-10-14).
-- 2026-10-27: a limit raised in a host tool is a tool error, as natively, and
-  does not end the sample; a termination in its history still does
-  (decision: Ransom, with Charles, 2026-10-27).
+- 2026-10-27: a limit raised in a host tool is a tool error; a termination
+  in its history still ends the sample (decision: Ransom, with Charles,
+  2026-10-27). A limit the call owns is handled as natively; one it does not
+  own, which a native call would propagate, is also kept by the bridge
+  ([limit-handling.md](limit-handling.md#the-sandbox-bridge)).
 
 ## Alternatives considered
 
@@ -667,7 +678,8 @@ proposal, and fixing the pairing would mean keeping evicted grants.
 - **Agent-facing behaviour.** Compared with a bridge that did not record
   events: arguments over 100 levels deep are rejected with the native depth
   error, text results are truncated at the native limit, and a limit raised
-  in a host tool is a tool error rather than the end of the sample. Error
+  in a host tool is answered as a tool error (one the call does not own is
+  also kept by the bridge, and later host-tool requests are refused). Error
   text for other failures is unchanged.
 - **API.** `register_tool_execution_grants()` takes a keyword `span_id` on the
   base `AgentBridge` hook, which `bridge_generate()` always passes, so an

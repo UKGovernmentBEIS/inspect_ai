@@ -378,9 +378,9 @@ def test_download_respects_umask(tmp_path: Path, umask: int, expected: int) -> N
     assert dest.stat().st_mode & 0o777 == expected
 
 
-_SECRETS = ("USERSECRET", "QUERYSECRET", "TARGETPATH", "TARGETSECRET")
+_SECRETS = ("USERSECRET", "QUERYSECRET", "TARGETSECRET")
 _SECRET_URL = "https://user:USERSECRET@files.example/data/f.bin?sig=QUERYSECRET"
-_SHOWN_URL = "https://<redacted>@files.example/data/f.bin?<redacted>"
+_SHOWN_URL = "https://<redacted>@files.example/data/f.bin?sig=<redacted>"
 
 
 def _transport_stream(
@@ -483,13 +483,16 @@ def test_status_error_after_exhausted_retries_omits_url_credentials(
     "location,target",
     [
         (
-            "https://cdn.example:8443/TARGETPATH/f.bin?sig=TARGETSECRET",
-            "https://cdn.example:8443",
+            "https://u:TARGETSECRET@cdn.example:8443/x/f.bin?jwt=TARGETSECRET&v=2",
+            "https://<redacted>@cdn.example:8443/x/f.bin?jwt=<redacted>&v=2",
         ),
-        ("/TARGETPATH/f.bin?sig=TARGETSECRET", "https://files.example"),
+        (
+            "/x/f.bin?sig=TARGETSECRET",
+            "https://<redacted>@files.example/x/f.bin?sig=<redacted>",
+        ),
     ],
 )
-def test_status_error_after_redirect_names_only_the_target_host(
+def test_status_error_after_redirect_omits_target_url_credentials(
     tmp_path: Path, location: str, target: str
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
