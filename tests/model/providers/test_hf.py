@@ -18,6 +18,7 @@ from test_helpers.utils import (
 
 from inspect_ai._util._async import tg_collect
 from inspect_ai.model import (
+    ChatMessageAssistant,
     ChatMessageUser,
     GenerateConfig,
     get_model,
@@ -400,6 +401,67 @@ def test_hf_chat_template_dict_methods() -> None:
     message = ChatMessageUser(content="Lorem ipsum dolor")
     chat = model.api.hf_chat([message], [])  # type: ignore[attr-defined]
     assert chat == "[user] Lorem ipsum dolor"
+
+
+@skip_if_no_transformers
+@skip_if_no_accelerate
+def test_hf_chat_continues_assistant_prefill(monkeypatch) -> None:
+    """A trailing assistant message (prefill) must be continued, not closed.
+
+    Regression test for #7330: `hf_chat` always rendered with
+    `add_generation_prompt=True`, so a prefilled assistant message was
+    closed with the template's end-of-turn tokens and a new assistant
+    turn was started, and generation did not continue the prefill.
+    """
+    from inspect_ai.model._providers.hf import HuggingFaceAPI
+
+    monkeypatch.setattr(
+        "transformers.AutoModelForCausalLM.from_pretrained",
+        lambda *a, **k: MagicMock(),
+    )
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained", lambda *a, **k: MagicMock()
+    )
+    api = HuggingFaceAPI(model_name="EleutherAI/pythia-70m")
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_apply_chat_template(messages, **kwargs):
+        calls.append(kwargs)
+        # ChatML rendering with transformers' semantics: the final message
+        # is closed unless `continue_final_message` is set, and
+        # `add_generation_prompt` appends a new assistant header.
+        rendered = ""
+        for index, message in enumerate(messages):
+            rendered += f"<|im_start|>{message['role']}\n{message['content']}"
+            if not (
+                index == len(messages) - 1 and kwargs.get("continue_final_message")
+            ):
+                rendered += "<|im_end|>\n"
+        if kwargs.get("add_generation_prompt"):
+            rendered += "<|im_start|>assistant\n"
+        return rendered
+
+    api.tokenizer = SimpleNamespace(
+        chat_template="chatml", apply_chat_template=fake_apply_chat_template
+    )
+
+    chat = api.hf_chat(
+        [
+            ChatMessageUser(content="What is 1+1?"),
+            ChatMessageAssistant(content="1+1="),
+        ],
+        [],
+    )
+    assert chat.endswith("<|im_start|>assistant\n1+1=")
+    assert calls[-1]["add_generation_prompt"] is False
+    assert calls[-1]["continue_final_message"] is True
+
+    # a conversation ending with the user still gets a generation prompt
+    chat = api.hf_chat([ChatMessageUser(content="What is 1+1?")], [])
+    assert chat.endswith("<|im_end|>\n<|im_start|>assistant\n")
+    assert calls[-1]["add_generation_prompt"] is True
+    assert not calls[-1].get("continue_final_message")
 
 
 async def test_hf_chat_template_does_not_double_bos(
