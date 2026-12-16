@@ -344,7 +344,9 @@ read like any other.
 content while copying it to the local temporary storage the recorder's temp zip
 uses. The copy is private to the process's user, made in bounded memory off the
 event loop, and held from `write()` until the call that logs the attempt's
-record returns, the attempt drops it, or the process exits. Its layout
+record returns, the attempt drops it, or the process exits; a successful
+replacement of a name releases the copy it supersedes, and a failed one keeps
+the earlier entry and its copy. Its layout
 is the implementer's choice, provided it holds no open file per artifact. When
 `write()` returns, the content is held for the attempt, and the swarm's `saved`
 means that the artifact will be in the attempt's record, written with it into
@@ -416,12 +418,14 @@ including work moved off the event loop, has stopped, before it rolls back,
 releases the private copies, starts another append or publishes; how it waits
 is the implementation's choice.
 
-**A failed append publishes nothing.** A record and its members, from the
-attempt's copies or carried from another log, are appended as one unit: a
-unit that fails or is cancelled partway leaves no entry that a later flush or
-the error finish publishes, and earlier records and their members stay as
-they were. Bytes it left in the file are dead until compaction, as after a
-failed sample write today.
+**A failed append publishes nothing.** A record with artifacts, its members
+(from the attempt's copies or carried from another log) and its summary
+journal entry are appended as one unit: a unit that fails or is cancelled
+partway leaves no entry that a later flush or the error finish publishes, so
+no body is published without its summary, any earlier committed record of the
+same key stays as it was, and the summary journal stays readable and usable
+for later appends and flushes. Bytes it left in the file are dead until
+compaction, as after a failed sample write today.
 
 The read surface is async only, like the sandbox and log APIs used from
 running code; inspect_swarm's `swarm_diff()` becomes async in the companion
@@ -449,7 +453,8 @@ A sample's record is logged for a successful sample or an errored one, with
 artifacts at once into the temp zip (above) and otherwise as today, and its
 listing is the attempt's sealed set, so a sample that fails still keeps what it
 saved (the swarm saves "whichever way the swarm ends"). Sample members and
-summaries are written as they are today, after the artifact members.
+summaries are written as they are today, after the artifact members, and for a
+record with artifacts within the one append unit above.
 
 **Flush cadence is unchanged.** Writing into the temp zip at log time adds no
 flush: a completed sample with artifacts is published by the next existing flush
@@ -776,13 +781,16 @@ the sharding docs say that a sharded run cannot save artifacts. The section
 also states the documented loss cases: a merge of an artifact log written into
 a shard directory leaves its artifacts behind and `--delete-shards` deletes
 them, a later `merge-shards` rebuild drops artifacts written into a merged
-output, and a `.json` retry from an artifact prior fails without guaranteeing
-the prior is kept, and that a sample recovered after a crash before its record
+output, and a `.json` retry fails when a record it re-logs carries a
+non-empty listing (not when the retry runs with `log_samples=False` or selects
+only records without artifacts) and then does not guarantee the prior is kept,
+and that a sample recovered after a crash before its record
 was published can keep its scores and its `saved` events without a listing.
 The listing is the stored reference to an artifact, and a successful `read()`
 is what confirms its content is available, since an inherited listing can
-name a member that is missing. The viewer shows
-nothing new; `inspect log dump` prints the listing with each sample.
+name a member that is missing. The viewer has no dedicated display: the
+listing appears in the sample's JSON view and download, as any sample field
+does, and `inspect log dump` prints it with each sample.
 
 ## Alternatives considered
 
@@ -927,16 +935,13 @@ a missing listing as no artifacts.
   write. In a sharded run, `write()` raises
   `ArtifactsUnsupportedError`. A sample read with `artifacts` excluded is
   written back without them, as with `events` today.
-- **Cost of large artifacts.** A log with artifacts is larger, and every
-  existing size, upload, download, memory and disk limit of Inspect and the
-  viewer applies to it as to any log of that size ([Names and
-  limits](#names-and-limits)); artifacts saved early are copied again by every
-  later flush that copies the whole log, and raising `log_buffer` lowers that
-  count. Specific to artifacts: each one's private copy uses local temp disk
-  from `write()` until its record is logged, and while the record is appended
-  the private copy and the compressed member coexist; each artifact member adds
-  a central-directory entry, and appending large members, or copying a remote
-  source's members for a later admission, holds the zip writer while it runs.
+- **Cost of large artifacts.** Existing limits apply to the larger log as in
+  [Names and limits](#names-and-limits). Specific to artifacts: each one's
+  private copy uses local temp disk from `write()` until its record is logged,
+  and while the record is appended the private copy and the compressed member
+  coexist; each artifact member adds a central-directory entry, and appending
+  large members, or copying a remote source's members for a later admission,
+  holds the zip writer while it runs.
 - **Downstream.** inspect_swarm's saved-hub and saved-history steps use the new
   API and raise their `inspect-ai` floor to the release that has it; the
   companion swarm edit changes the swarm design's synchronous `swarm_diff()`
