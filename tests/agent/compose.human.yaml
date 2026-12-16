@@ -4,3 +4,4 @@ services:
       context: .
       dockerfile: human.Dockerfile
     init: true
+    network_mode: none

@@ -326,7 +326,7 @@ services:
     network_mode: none
 ```
 
-Omit `network_mode: none` only when the task needs networking. If you'd like to view the model's interactions with the computer desktop in realtime, you will also need port mapping to enable a VNC connection with the container. See the [VNC Client](#vnc-client) section below for details.
+Omit `network_mode: none` only when the task needs networking, and then [allow internet access](sandboxing.qmd#internet-access). If you'd like to view the model's interactions with the computer desktop in realtime, you will also need port mapping to enable a VNC connection with the container. See the [VNC Client](#vnc-client) section below for details.
 
 The `aisiuk/inspect-computer-tool` image is based on the [ubuntu:22.04](https://hub.docker.com/layers/library/ubuntu/22.04/images/sha256-965fbcae990b0467ed5657caceaec165018ef44a4d2d46c7cdea80a9dff0d1ea?context=explore) image and includes the following additional applications pre-installed:
 
@@ -408,11 +408,14 @@ Two of the Inspect examples demonstrate basic computer use:
 You can use a [VNC](https://en.wikipedia.org/wiki/VNC) connection to the container to watch computer use in real-time. This requires some additional port-mapping in the Docker compose file. You can define dynamic port ranges for VNC (5900) and a browser based noVNC client (6080) with the following `ports` entries:
 
 ``` {.yaml filename="compose.yaml"}
+# These ports need a network that is not internal, which also permits
+# outbound Internet access (see Internet Access in the sandboxing docs).
+x-inspect_docker_sandbox:
+  allow_internet: true
+
 services:
   default:
     image: aisiuk/inspect-computer-tool
-    # network_mode is omitted because container networking is required for
-    # these ports. This also permits outbound Internet access.
     ports:
       - "127.0.0.1::5900"
       - "127.0.0.1::6080"
