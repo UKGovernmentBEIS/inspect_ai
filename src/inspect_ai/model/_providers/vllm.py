@@ -3,7 +3,7 @@ import logging
 import os
 import socket
 from subprocess import Popen
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse
 
 import anyio
@@ -492,8 +492,10 @@ class VLLMAPI(OpenAICompatibleAPI):
         )
 
         timeout = server_args.pop("timeout", None)
-        host = server_args.pop("host", "0.0.0.0")
+        host: str = server_args.pop("host", "0.0.0.0")
 
+        # the key is a str here: __init__ and the override paths set only strs
+        api_key = cast(str, self.api_key)
         cmd = [
             "vllm",
             "serve",
@@ -501,7 +503,7 @@ class VLLMAPI(OpenAICompatibleAPI):
             "--host",
             host,
             "--api-key",
-            self.api_key,
+            api_key,
         ]
 
         base_url, process, found_port = start_local_server(

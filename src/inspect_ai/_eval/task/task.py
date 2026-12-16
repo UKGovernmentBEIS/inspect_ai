@@ -26,7 +26,12 @@ if TYPE_CHECKING:
 from pydantic import BaseModel
 from typing_extensions import TypedDict, Unpack
 
-from inspect_ai._sentinel._config import SentinelSpec, resolve_sentinel_spec
+from inspect_ai._sentinel._config import (
+    SentinelEndpoints,
+    SentinelSpec,
+    resolve_sentinel_endpoints,
+    resolve_sentinel_spec,
+)
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
 from inspect_ai._util.registry import (
@@ -127,6 +132,7 @@ class Task:
         *,
         description: str | None = None,
         max_samples: int | None = None,
+        sentinel_endpoints: SentinelEndpoints | None = None,
         **kwargs: Unpack[TaskDeprecatedArgs],
     ) -> None:
         """Create a task.
@@ -224,6 +230,8 @@ class Task:
                 first metric of the first score.
             sentinel: Monitors and protocols that watch the agent's steps (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
                 A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting. Defaults to no sentinel.
+            sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+                A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. The eval's endpoints are merged over the task's by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
             **kwargs: Deprecated arguments.
         """
         # handle deprecated args
@@ -269,6 +277,11 @@ class Task:
         self.review = resolve_review(review)
         self.sentinel = (
             resolve_sentinel_spec(sentinel) if sentinel is not None else None
+        )
+        self.sentinel_endpoints = (
+            resolve_sentinel_endpoints(sentinel_endpoints)
+            if sentinel_endpoints is not None
+            else None
         )
         epochs = resolve_epochs(epochs)
         self.epochs = epochs.epochs if epochs else None
@@ -354,6 +367,7 @@ def task_with(
     | NotGiven = NOT_GIVEN,
     review: str | ReviewPolicyConfig | list[ReviewPolicy] | None | NotGiven = NOT_GIVEN,
     sentinel: SentinelSpec | None | NotGiven = NOT_GIVEN,
+    sentinel_endpoints: SentinelEndpoints | None | NotGiven = NOT_GIVEN,
     epochs: int | Epochs | None | NotGiven = NOT_GIVEN,
     fail_on_error: bool | float | None | NotGiven = NOT_GIVEN,
     continue_on_fail: bool | None | NotGiven = NOT_GIVEN,
@@ -424,6 +438,8 @@ def task_with(
             Either a path to a review policy config file, a ReviewPolicyConfig, or a list of review policies. Defaults to no review policy.
         sentinel: Monitors and protocols that watch the agent's steps (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
             A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting. Defaults to no sentinel.
+        sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+            A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. The eval's endpoints are merged over the task's by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
         epochs: Epochs to repeat samples for and optional score
             reducer function(s) used to combine sample scores (defaults to "mean")
         fail_on_error: `True` to fail on first sample error
@@ -510,6 +526,12 @@ def task_with(
     if not isinstance(sentinel, NotGiven):
         task.sentinel = (
             resolve_sentinel_spec(sentinel) if sentinel is not None else None
+        )
+    if not isinstance(sentinel_endpoints, NotGiven):
+        task.sentinel_endpoints = (
+            resolve_sentinel_endpoints(sentinel_endpoints)
+            if sentinel_endpoints is not None
+            else None
         )
     if not isinstance(epochs, NotGiven):
         epochs = resolve_epochs(epochs)

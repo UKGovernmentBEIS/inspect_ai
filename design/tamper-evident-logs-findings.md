@@ -527,21 +527,20 @@ eval with no closing record is inconclusive, also after a retry closes.
 26. **The HTTP client: no redirects, no proxy for a loopback URL, its own
     retries.** Up to 8 attempts on a network error, a timeout or a 5xx,
     with exponential backoff and jitter (at most 20 s a wait). No attempt
-    or wait starts after 10 minutes, and each attempt's timeouts are cut to
-    the time left when it starts: connect 10 s, read, write and pool 60 s.
-    This is not a hard bound: each network operation of a slow attempt
-    (the connect, and each read or write) can take up to its timeout, so
-    the attempt can end after the 10 minutes. There is no whole-request
+    or wait starts after 10 minutes. This is not a hard bound: each network
+    operation of a slow attempt (the connect 10 s, and each read or write
+    60 s) can take up to its timeout, so the attempt can end after the 10
+    minutes. There is no whole-request
     watchdog: it is not worth its machinery. The jitter comes from its own
     `random.Random`, drawn only before a retry, so store writes do not
     change the module RNG that an eval may seed and use. `SSL_CERT_FILE`
-    and `SSL_CERT_DIR` apply also when proxies are ignored. A
-    non-canonical IP host (`127.1`) is refused, so every loopback spelling
-    the client accepts skips proxies. Any `409` fails, also after a retry, as any `412` does on
-    S3; after a retry the error says the record may be the eval's own
-    write. The status decides once the headers arrive: only a `200` read
-    or listing reads the body, so a body cut off after a `201` or a
-    refusal does not repeat the request. A transport failure, after any
+    and `SSL_CERT_DIR` apply also when proxies are ignored. Loopback is
+    the host as httpx parses it: `localhost`, a name under `.localhost`, or
+    a loopback IP, IPv4-mapped included. Any `409` fails, also after a
+    retry, as any `412` does on S3; after a retry the error says the record
+    may be the eval's own write. The status decides once the headers
+    arrive: only a `200` read or listing reads the body, so a body cut off
+    after a `201` or a refusal does not repeat the request. A transport failure, after any
     retries, is a store error that names only the request and the
     exception class, with a fixed hint and no retry when a certificate
     check failed. An explicit port must be 1–65535: a server may take

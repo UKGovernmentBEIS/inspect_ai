@@ -1714,7 +1714,7 @@ requests = [
 
 [[package]]
 name = "google-genai"
-version = "3.9.0"
+version = "3.10.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -1728,9 +1728,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5e/9c/812fd7b95ce5d8f9ce30cb1bb0e53d5fb3a9d0dca9f5a88123054a026f3c/google_genai-3.9.0.tar.gz", hash = "sha256:959cf5e51d1efd1546d689b764a59a01149ce64264bbfc08289de05035e48b44", size = 925263, upload-time = "2026-12-10T00:04:06.397Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/54/30/c138a5864b28812f39ee13b043d4f8a7d4dbae498c9bf2d4b28bebee957c/google_genai-3.10.0.tar.gz", hash = "sha256:fc9f1ca10b061012292d29bc94e5f7926c98d335421f0092aa8244702d210ca5", size = 927041, upload-time = "2026-12-15T20:30:34.352Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3d/d2/93b4b34172ac771aa2dc3908f2f752fc9ca4a33828ad376964120ece275e/google_genai-3.9.0-py3-none-any.whl", hash = "sha256:d5366ff26f7849b3c3eaa65b3f2bc9ae8c0c81fee23ed4c1d1dc9e3e5cb9fae9", size = 1538904, upload-time = "2026-12-10T00:04:04.419Z" },
+    { url = "https://files.pythonhosted.org/packages/68/0b/64b50b9c89283c9583560af9800703bc68e5595466bd5982fcf30a5e5128/google_genai-3.10.0-py3-none-any.whl", hash = "sha256:f5666bce8ad11c4e0aa55de62a1d5a5f6d0e17d0d6cf6421bf42ee71eea67b31", size = 1539651, upload-time = "2026-12-15T20:30:32.574Z" },
 ]
 
 [[package]]
@@ -2296,7 +2296,7 @@ requires-dist = [
     { name = "huggingface-hub", marker = "extra == 'dev'", specifier = ">=1.6.0" },
     { name = "ijson", specifier = ">=3.2.0" },
     { name = "inspect-scout", marker = "extra == 'dev'", specifier = ">=0.5.5" },
-    { name = "inspect-sentinel", marker = "extra == 'dev'", specifier = ">=0.3.2" },
+    { name = "inspect-sentinel", marker = "extra == 'dev'", specifier = ">=0.5.0" },
     { name = "ipython", marker = "extra == 'dev'" },
     { name = "jsonlines", specifier = ">=3.0.0" },
     { name = "jsonpatch", specifier = ">=1.32" },
@@ -2431,19 +2431,21 @@ wheels = [
 
 [[package]]
 name = "inspect-sentinel"
-version = "0.4.1"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
+    { name = "click" },
+    { name = "httpx" },
     { name = "inspect-ai" },
     { name = "inspect-scout" },
     { name = "jinja2" },
     { name = "pydantic" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/09/ad/ebd5e4a7ac460e9eb908f46bb51a18d87ef6f6fe2907bdd51828b5f00ecf/inspect_sentinel-0.4.1.tar.gz", hash = "sha256:e5dc611efebfce28d69bc6a8df3b1092fe42de7e6a7f9737146da3ec81bc44b5", size = 453193, upload-time = "2026-12-01T17:49:13.26Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8c/d9/4a517547b8f7c41bdd284faf4f4358ce114bb44b46d8c4b62f1b38139196/inspect_sentinel-0.5.0.tar.gz", hash = "sha256:fc276ba72aaf427cdf0166e94b1369838423cc8f52d54cf6a04a07341764e1c9", size = 556686, upload-time = "2026-12-15T22:48:15.164Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/99/e1/215a2eba267e545be76585561a8512ace8b46bb7f9e2d2567f087f203fd7/inspect_sentinel-0.4.1-py3-none-any.whl", hash = "sha256:69fdd81cee50222342be4e661fc2d8053cf17115910b15d6897849d1ee673a0a", size = 460565, upload-time = "2026-12-01T17:49:11.315Z" },
+    { url = "https://files.pythonhosted.org/packages/4c/84/47af218f206dacc1f7dbafcbdfb93e7575622153e2b00a874547f2b04ea5/inspect_sentinel-0.5.0-py3-none-any.whl", hash = "sha256:fae9abb9dfe278b054d2291eab50688e8aaca838501cc2cb0f40ddfa02f39d0f", size = 562484, upload-time = "2026-12-15T22:48:13.587Z" },
 ]
 
 [[package]]
@@ -4432,7 +4434,7 @@ wheels = [
 
 [[package]]
 name = "openai"
-version = "3.69.1"
+version = "3.71.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -4442,9 +4444,9 @@ dependencies = [
     { name = "sniffio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fb/af/c45ce404495eeafa106e624a36a2b5cc5cbf546c03199120aae7ae342c5a/openai-3.69.1.tar.gz", hash = "sha256:9ce03e0e959ea49749fc39a83320a37d1aac6ea944bdce38f09390eaa4355c2d", size = 2568994, upload-time = "2026-12-14T22:08:47.833Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c2/d6/32b74d54f2628c2b89855a2cfd0b04d039c0950eea39ef8b3f5a2d5de2ce/openai-3.71.0.tar.gz", hash = "sha256:073407078c37930ea0c81b73c52f663b8ca606725f4d1faab1200f1859c6e2c4", size = 2583776, upload-time = "2026-12-16T06:52:51.729Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1e/fc/5edac2d21a132f036a1147082bd341e9b7ed855f17d1079dc012123f5f14/openai-3.69.1-py3-none-any.whl", hash = "sha256:ce440cf60d8b0725c9cfa0ca086c65eb76faeb98844a6d7a230bf22dfafb728f", size = 2692445, upload-time = "2026-12-14T22:08:45.59Z" },
+    { url = "https://files.pythonhosted.org/packages/39/51/02bb096c84d7bd440cc6259496a479ed0cdf1d83e0fc7e8dacb27702d286/openai-3.71.0-py3-none-any.whl", hash = "sha256:0e65464cc8b50c3b6dafc88c3ac3b1e9b96c36fc377dcf91813c123a6252d6ee", size = 2714968, upload-time = "2026-12-16T06:52:49.547Z" },
 ]
 
 [[package]]

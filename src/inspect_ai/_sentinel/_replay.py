@@ -1183,11 +1183,13 @@ class _Driver:
         events = self.span_events.setdefault(span, [])
         events.append(event)
         # any other root status, `unjudged` or one added later, is a step
-        # whose judging didn't finish
+        # whose judging didn't finish; an `abstained` root finished without
+        # deciding
         if event.path == "" and event.status not in (
             "reported",
             "bypassed",
             "superseded",
+            "abstained",
         ):
             self.failed.add(span)
         if len(events) > 1:

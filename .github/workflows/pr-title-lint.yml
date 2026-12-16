@@ -15,4 +15,4 @@ jobs:
   lint:
     permissions:
       pull-requests: read
-    uses: meridianlabs-ai/actions/.github/workflows/pr-title-lint.yml@718f496c803e9025b9b92159171ef996c5f01be7 # main
+    uses: meridianlabs-ai/actions/.github/workflows/pr-title-lint.yml@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main
