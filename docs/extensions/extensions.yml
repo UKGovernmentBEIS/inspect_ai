@@ -275,6 +275,12 @@
   author: "[Codewire](https://codewire.sh)"
   categories: ["Sandboxes"]
 
+- name: "[Sandcovery Sandbox](https://pypi.org/project/sandcovery/)"
+  description: |
+    Runs each sample in its own Sandcovery sandbox and destroys it when the sample ends. Sandcovery routes sandbox creation requests to providers through one API.
+  author: "[Sandcovery](https://www.sandcovery.com)"
+  categories: ["Sandboxes"]
+
 
 - name: "[Inspect Costs Plugin](https://github.com/jasongwartz/inspect_costs_plugin/)"
   description: |
