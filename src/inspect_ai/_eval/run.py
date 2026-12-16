@@ -571,7 +571,8 @@ def refuse_task_batch_transient_retries(
 
     Checks the task's model and its role models, each with the config it
     generates with: a role model inherits the task's limit as
-    `Model._resolve_config()` does.
+    `Model._resolve_config()` does. A role entry that is the task's model is
+    checked as the task's model only.
 
     Args:
         resolved_task: The task to check.
@@ -586,7 +587,8 @@ def refuse_task_batch_transient_retries(
         for role_model in (
             role_models if isinstance(role_models, list) else [role_models]
         ):
-            refuse_batch_transient_retries(role_model.config.merge(inherited))
+            if role_model is not resolved_task.model:
+                refuse_batch_transient_retries(role_model.config.merge(inherited))
 
 
 async def ensure_controllers(

@@ -77,29 +77,39 @@ async def test_model_retry_limits(
 
 
 @pytest.mark.parametrize(
-    ("config", "decision"),
+    ("config", "decision", "succeeds"),
     [
-        (GenerateConfig(max_transient_retries=0), True),
+        (GenerateConfig(max_transient_retries=0), True, False),
+        (GenerateConfig(max_transient_retries=0), RetryDecision.rate_limit(), True),
         (
             GenerateConfig(max_retries=0, max_transient_retries=1),
             RetryDecision.rate_limit(),
+            False,
         ),
-        (GenerateConfig(timeout=0, max_transient_retries=1), RetryDecision.transient()),
+        (
+            GenerateConfig(timeout=0, max_transient_retries=1),
+            RetryDecision.transient(),
+            False,
+        ),
     ],
 )
 async def test_count_tokens_retry_limits(
     monkeypatch: pytest.MonkeyPatch,
     config: GenerateConfig,
     decision: bool | RetryDecision,
+    succeeds: bool,
 ) -> None:
     # token counting takes its retry limits from the model's own config
     model = get_model("mockllm/model", config=config, memoize=False)
     count = AsyncMock(side_effect=[RuntimeError("retryable"), 3])
     monkeypatch.setattr(model.api, "count_tokens", count)
     monkeypatch.setattr(model.api, "should_retry", lambda ex: decision)
-    with pytest.raises(RetryError):
-        await model.count_tokens("hello")
-    assert count.await_count == 1
+    if succeeds:
+        assert await model.count_tokens("hello") == 3
+    else:
+        with pytest.raises(RetryError):
+            await model.count_tokens("hello")
+    assert count.await_count == 1 + int(succeeds)
 
 
 async def test_model_retry_override(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,6 +157,35 @@ async def test_transient_retry_limit_counts_with_the_model_own_classifier(
         with pytest.raises(RetryError):
             await model.generate("hello", config=config)
     assert generate.await_count == 1 + int(succeeds)
+
+
+@pytest.mark.parametrize("max_transient_retries", [0, None])
+async def test_transient_retry_limit_refuses_a_structured_model_policy(
+    monkeypatch: pytest.MonkeyPatch, max_transient_retries: int | None
+) -> None:
+    model = get_model("mockllm/model", memoize=False)
+    other = get_model("mockllm/model", memoize=False)
+    generate = AsyncMock(
+        side_effect=[
+            ConnectionError("dropped"),
+            ModelOutput.from_content("mockllm/model", "ok"),
+        ]
+    )
+    monkeypatch.setattr(model.api, "generate", generate)
+    monkeypatch.setattr(model.api, "should_retry", lambda ex: RetryDecision.transient())
+    monkeypatch.setattr(
+        other.api, "should_retry", lambda ex: RetryDecision.rate_limit()
+    )
+    # the model-level policy returns another API's structured decision
+    monkeypatch.setattr(model, "should_retry", other.api.should_retry)
+    config = GenerateConfig(max_transient_retries=max_transient_retries)
+    if max_transient_retries is None:
+        assert (await model.generate("hello", config=config)).completion == "ok"
+        assert generate.await_count == 2
+    else:
+        with pytest.raises(RuntimeError, match="return a bool"):
+            await model.generate("hello", config=config)
+        assert generate.await_count == 1
 
 
 async def test_model_retry_override_replaced_during_call(

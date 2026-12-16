@@ -816,6 +816,45 @@ def test_eval_retry_honors_zero_max_retries(
     assert attempts == 1
 
 
+def test_eval_transient_retry_limit_reaches_a_role_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A role model generates with the eval's transient limit."""
+    from inspect_ai.model import ModelOutput
+
+    grader = get_model("mockllm/model", memoize=False)
+    attempts = 0
+
+    async def fails_once(*args: object, **kwargs: object) -> ModelOutput:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient failure")
+        return ModelOutput.from_content("mockllm/model", "ok")
+
+    monkeypatch.setattr(grader.api, "generate", fails_once)
+    monkeypatch.setattr(grader.api, "should_retry", lambda ex: True)
+
+    @solver
+    def ask_grader() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await get_model(role="grader").generate("hi")
+            return state
+
+        return solve
+
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")], solver=ask_grader()),
+        model="mockllm/model",
+        model_roles={"grader": grader},
+        max_transient_retries=0,
+        log_dir=str(tmp_path),
+        display="none",
+    )
+    assert log.status == "error"
+    assert attempts == 1
+
+
 def test_transient_retry_limit_round_trips_in_the_log(tmp_path: Path) -> None:
     import json
 

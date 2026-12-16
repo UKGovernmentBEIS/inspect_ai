@@ -24,7 +24,7 @@ from inspect_ai.approval._policy import ApprovalPolicyConfig
 from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog
 from inspect_ai.log._file import list_eval_logs, read_eval_log
-from inspect_ai.model import CachePolicy, GenerateConfig, get_model
+from inspect_ai.model import CachePolicy, GenerateConfig, Model, get_model
 from inspect_ai.solver import (
     Generate,
     Solver,
@@ -504,6 +504,46 @@ def test_eval_launches_capped_model_beside_batched_grader(tmp_path: Path) -> Non
         log_dir=tmp_path.as_posix(),
     )
     assert log.status == "success"
+
+
+@task
+def candidate_role_task() -> Task:
+    return Task(dataset=[Sample(input="hi")], model=get_model(role="candidate"))
+
+
+@pytest.mark.parametrize("roles", ["model", "list", "list with a batched model"])
+def test_eval_checks_a_primary_chosen_by_role_with_the_eval_config(
+    tmp_path: Path, roles: str
+) -> None:
+    """A role entry that is the task's model is checked once, as the task's model."""
+    candidate = get_model(
+        "mockllm/model", config=GenerateConfig(batch=True), memoize=False
+    )
+    batched = get_model(
+        "mockllm/model", config=GenerateConfig(batch=True), memoize=False
+    )
+    roles_by_case: dict[str, Model | list[Model]] = {
+        "model": candidate,
+        "list": [candidate],
+        "list with a batched model": [candidate, batched],
+    }
+    role = roles_by_case[roles]
+
+    def run() -> list[EvalLog]:
+        return eval(
+            candidate_role_task,
+            model_roles={"candidate": role},
+            batch=False,
+            max_transient_retries=0,
+            log_dir=tmp_path.as_posix(),
+        )
+
+    if roles == "list with a batched model":
+        with pytest.raises(PrerequisiteError, match="doesn't apply to batch mode"):
+            run()
+    else:
+        [log] = run()
+        assert log.status == "success"
 
 
 @pytest.mark.parametrize("source", ["flag", "env"])
