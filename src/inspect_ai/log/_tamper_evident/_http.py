@@ -150,7 +150,7 @@ class HttpStore(TamperEvidentStore):
             parts = urlsplit(url)
             base = f"{parts.scheme}://{parts.netloc}/v1/stores/{parts.path.removeprefix('/')}"
             httpx.URL(url)
-            httpx.URL(base)
+            _ = httpx.URL(base).host  # an xn-- host is decoded only on this read
         except (ValueError, httpx.InvalidURL):
             # never the parser's message: it may quote the URL's credentials
             raise ValueError(f"{url_format}: it cannot be parsed.") from None

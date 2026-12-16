@@ -684,6 +684,8 @@ def test_bad_url_refused(url: str) -> None:
         "http://user:SECRET@[SECRET]/evals?q=SECRET",
         "http://[v1.SECRET]/evals",
         " http://[v1.SECRET]/evals",
+        "http://xn--tst-qla.tamper_store:7577/demo",
+        "http://xn--tamper_store:7577/demo",
     ],
 )
 def test_unparseable_url_refused_without_echo(url: str) -> None:
@@ -692,7 +694,7 @@ def test_unparseable_url_refused_without_echo(url: str) -> None:
         with pytest.raises(ValueError) as ex:
             build(url)
         rendered = "".join(traceback.format_exception(ex.value))
-        assert "SECRET" not in rendered, rendered
+        assert "SECRET" not in rendered and "tamper_store" not in rendered, rendered
 
 
 @pytest.mark.parametrize(
