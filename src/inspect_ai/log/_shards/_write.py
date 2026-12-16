@@ -126,6 +126,46 @@ def check_task_matches(task: "Task", header: EvalLog, source: str) -> None:
             )
 
 
+def check_score_names(task: "Task", header: EvalLog, source: str) -> None:
+    """Refuse to compute results for scores renamed after their run.
+
+    The merge computes each score's metrics from the task's scorer of that
+    name. A log rescored by `score()` with a dict of scorers records other
+    score names, so a name can belong to another scorer than the one that
+    produced the score. Only a pass that writes checks this: a merged log
+    rescored under other names stays as it is while its shards are unchanged.
+
+    Raises:
+        ShardSetError: `header` records an invalid score name, or score names
+            that a run of the task doesn't give its scorers.
+    """
+    from inspect_ai._eval.score import _header_score_names
+
+    try:
+        recorded = _header_score_names(header.eval.scorers or [])
+    except ValueError as ex:
+        raise ShardSetError(f"{source} cannot be merged: {ex}") from ex
+    score_names = _task_score_names(task)
+    if recorded != score_names:
+        raise ShardSetError(
+            f"{source} records the score names {recorded!r}, not the "
+            f"{score_names!r} a run of the task gives its scorers: its scores "
+            "were renamed with score() after it ran. The merge computes metrics "
+            "under the task's score names. Merge shards as their runs wrote "
+            "them, and rescore the merged log afterwards."
+        )
+
+
+def _task_score_names(task: "Task") -> list[str]:
+    """The score name a run of `task` gives each of its scorers, in order."""
+    from inspect_ai.scorer._scorer import unique_scorer_name
+
+    score_names: list[str] = []
+    for scorer in task.scorer or []:
+        score_names.append(unique_scorer_name(scorer, score_names))
+    return score_names
+
+
 def _metric_names(metrics: Any) -> Any:
     """The metric names of a recorded metrics structure, without options."""
 
@@ -190,7 +230,7 @@ async def write_merged_zip(
 
 
 class SampleMember(NamedTuple):
-    """A sample member to copy into the merged log."""
+    """A sample member to copy into another log."""
 
     reader: AsyncZipReader
     """A reader of the log holding it, which verifies CRCs."""
@@ -363,9 +403,9 @@ class _MemberPieces:
 
 
 class _SampleCopy:
-    """Copies a sample member to the merged zip, parsing it as it passes.
+    """Copies a sample member to another zip, parsing it as it passes.
 
-    Fed the member's compressed bytes, it writes them to the merged member
+    Fed the member's compressed bytes, it writes them to the new member
     unchanged and decompresses them in bounded pieces, each parsed and added
     to the CRC-32 before the next. Blocking: each call runs in a worker
     thread.
@@ -424,15 +464,25 @@ async def _copy_sample(
     key: SampleRecordKey,
     read_member: Callable[[SampleRecordKey], Awaitable[SampleMember]],
 ) -> _SampleInputs:
-    """Copy one sample member into `zf` and return what the results need of it.
+    """Copy one sample member into `zf` and return what the results need of it."""
+    member = await read_member(key)
+    parsed = await copy_sample_member(
+        zf, _sample_filename(key.sample_id, key.epoch), member
+    )
+    return _sample_inputs(key, parsed)
+
+
+async def copy_sample_member(
+    zf: zipfile.ZipFile, name: str, member: SampleMember
+) -> _ParsedSample:
+    """Copy `member` into `zf` as `name` and return what was parsed of it.
 
     The member is streamed, so only one chunk of its compressed bytes and one
     bounded piece of its decompressed bytes are in memory at a time, unless it
     holds a number the streaming parser refuses; it is then read again and
     parsed whole.
     """
-    member = await read_member(key)
-    copy = _SampleCopy(zf, _sample_filename(key.sample_id, key.epoch), member)
+    copy = _SampleCopy(zf, name, member)
     chunks: AsyncGenerator[bytes, None] | None = None
     try:
         raw = await member.reader.open_member_raw(member.entry)
@@ -448,7 +498,7 @@ async def _copy_sample(
                     await chunks.aclose()
             finally:
                 if not copy.closed:
-                    # the close writes to the merged zip, so it runs in a
+                    # the close writes to the zip, so it runs in a
                     # worker; closing again here is a no-op unless the worker
                     # never ran (a native cancellation)
                     try:
@@ -458,7 +508,7 @@ async def _copy_sample(
     if parsed is None:
         data = await member.reader.read_member_fully(member.entry)
         parsed = await run_owned(functools.partial(_parse_whole, data))
-    return _sample_inputs(key, parsed)
+    return parsed
 
 
 def _sample_inputs(key: SampleRecordKey, parsed: _ParsedSample) -> _SampleInputs:
@@ -526,11 +576,8 @@ def _results(
             samples were scored and others ran without scoring.
     """
     from inspect_ai._eval.task.results import eval_results
-    from inspect_ai.scorer._scorer import unique_scorer_name
 
-    scorer_names: list[str] = []
-    for scorer in task.scorer or []:
-        scorer_names.append(unique_scorer_name(scorer, scorer_names))
+    scorer_names = _task_score_names(task)
     declared = {
         name: registry_unqualified_name(scorer)
         for name, scorer in zip(scorer_names, task.scorer or [])

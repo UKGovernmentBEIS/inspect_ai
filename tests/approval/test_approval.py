@@ -25,8 +25,16 @@ from pydantic import (
 )
 from pydantic_core import PydanticSerializationError
 from test_helpers.limits import find_limit_event, priced_models, with_usage
+from test_helpers.utils import skip_if_trio
+from textual.app import App, ComposeResult
+from textual.widgets import Button, TabbedContent
 
 from inspect_ai import Task, eval
+from inspect_ai._display.textual.app import (
+    TaskScreenApp,
+    TextualTaskScreen,
+    as_input_panel_id,
+)
 from inspect_ai._util.content import ContentText
 from inspect_ai._util.json import to_json_str_safe
 from inspect_ai._util.registry import registry_log_name
@@ -41,6 +49,12 @@ from inspect_ai.approval import (
     auto_approver,
     read_approval_policies,
 )
+from inspect_ai.approval._human.manager import (
+    ApprovalRequest,
+    human_approval_manager,
+    init_human_approval_manager,
+)
+from inspect_ai.approval._human.panel import ApprovalInputPanel, ApprovalRequestActions
 from inspect_ai.approval._policy import (
     ApprovalPolicyConfig,
     ApproverPolicyConfig,
@@ -72,6 +86,7 @@ from inspect_ai.tool._tool_call import ToolCall, ToolCallContent, ToolCallView
 from inspect_ai.tool._tool_def import ToolDef
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_params import ToolParam, ToolParams
+from inspect_ai.util._panel import InputPanel
 
 
 # define tool
@@ -573,6 +588,61 @@ async def test_approver_inference_exempt_from_limits():
     # ...but its generation was not metered
     assert tokens.usage == 0
     assert turns.usage == 0
+
+
+@approver
+def long_prompt_approver() -> Approver:
+    """Approver whose generation has a three-message prompt."""
+
+    async def approve(
+        message: str,
+        call: ToolCall,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Approval:
+        await get_model("mockllm/model").generate(
+            [ChatMessageUser(content=text) for text in ["one", "two", "three"]]
+        )
+        return Approval(decision="approve")
+
+    return approve
+
+
+async def test_approver_reaching_a_message_limit_is_the_limit_tool_error() -> None:
+    """An inherited message limit an approver's generation reaches is the call's own.
+
+    The call replies with the `limit` tool error without running the tool.
+    """
+    from inspect_ai.model._chat_message import ChatMessageAssistant, ChatMessageTool
+    from inspect_ai.util._limit import message_limit
+
+    ran = False
+
+    async def execute() -> str:
+        """Record that the tool ran.
+
+        Returns:
+            "ran".
+        """
+        nonlocal ran
+        ran = True
+        return "ran"
+
+    tool_def = ToolDef(execute, name="body", description="Run.", parameters={})
+    call = ToolCall(id="test", function="body", arguments={})
+
+    with message_limit(2):
+        messages, _ = await execute_tools(
+            [ChatMessageAssistant(content=[], tool_calls=[call])],
+            [tool_def],
+            approval=[ApprovalPolicy(approver=long_prompt_approver(), tools="*")],
+        )
+
+    assert isinstance(messages[-1], ChatMessageTool)
+    assert messages[-1].error is not None
+    assert messages[-1].error.type == "limit"
+    assert "message limit of 2" in messages[-1].error.message
+    assert not ran
 
 
 @approver
@@ -2069,15 +2139,54 @@ def test_human_approver_rejects_empty_or_duplicate_choices(
         human_approver(choices)
 
 
+@pytest.mark.usefixtures("fresh_display")
+@pytest.mark.parametrize(
+    "choices, selected",
+    [
+        (["reject", "terminate"], "reject"),
+        (["approve", "reject"], "reject"),
+        (["approve"], "approve"),
+        (["terminate"], "terminate"),
+        (["escalate"], "escalate"),
+    ],
+)
+async def test_console_waits_for_an_explicit_offered_choice(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    choices: list[ApprovalDecision],
+    selected: ApprovalDecision,
+) -> None:
+    from inspect_ai._display.core.active import clear_task_screen, init_task_screen
+    from inspect_ai._display.core.display import TaskScreen
+    from inspect_ai.approval._human.console import console_approval
+
+    answers = iter(["", selected[0]])
+    monkeypatch.setattr("builtins.input", lambda *args: next(answers))
+    init_task_screen(TaskScreen())
+    try:
+        approval = console_approval(
+            "Continue?",
+            ToolCallView(),
+            choices,
+            ToolCall(id="t1", function="example", arguments={}),
+        )
+    finally:
+        clear_task_screen()
+
+    assert approval.decision == selected
+    assert next(answers, None) is None
+    shown = capsys.readouterr().out
+    assert f"Decision: {selected.capitalize()}" in shown
+    if len(choices) == 1:
+        assert f"{selected.capitalize()} ({selected[0]})" in shown
+        assert ", or " not in shown
+
+
 async def test_panel_approval_answered_after_cancel_stays_cancelled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An answer that lands after the sample is cancelled doesn't replace the cancel."""
     from inspect_ai.approval._human import panel as panel_module
-    from inspect_ai.approval._human.manager import (
-        human_approval_manager,
-        init_human_approval_manager,
-    )
 
     async def no_panel(panel: object) -> None:
         return None
@@ -2114,6 +2223,262 @@ async def test_panel_approval_answered_after_cancel_stays_cancelled(
 
     assert answers == []
     assert approvals.approval_requests() == []
+
+
+class _ApprovalPanelHost(InputPanel.Host):
+    def set_title(self, title: str) -> None: ...
+    def activate(self) -> None: ...
+    def deactivate(self) -> None: ...
+    def close(self) -> None: ...
+
+
+class _ApprovalPanelApp(App[None]):
+    def compose(self) -> ComposeResult:
+        yield ApprovalInputPanel(_ApprovalPanelHost())
+
+    def displayed_request_id(self) -> str:
+        request = self.query_one(ApprovalRequestActions).approval_request
+        assert request is not None
+        return request[0]
+
+
+def _request_panel_approval(
+    monkeypatch: pytest.MonkeyPatch,
+    sample_id: int,
+    choices: list[ApprovalDecision] | None = None,
+) -> str:
+    monkeypatch.setattr(
+        "inspect_ai.log._samples.sample_active",
+        lambda: SimpleNamespace(
+            task="task", model="model", sample=SimpleNamespace(id=sample_id), epoch=1
+        ),
+    )
+    return human_approval_manager().request_approval(
+        ApprovalRequest(
+            message="Review tool call",
+            call=ToolCall(id=f"call-{sample_id}", function="example", arguments={}),
+            view=ToolCallView(),
+            history=[],
+            choices=choices
+            if choices is not None
+            else ["approve", "reject", "terminate"],
+        )
+    )
+
+
+@skip_if_trio
+async def test_queued_approval_preserves_keyboard_choice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    init_human_approval_manager()
+    app = _ApprovalPanelApp()
+    async with app.run_test() as pilot:
+        first = _request_panel_approval(monkeypatch, 1)
+        await pilot.pause()
+        await pilot.press("tab")
+        assert app.focused is not None
+        assert app.focused.id == ApprovalRequestActions.REJECT_TOOL_CALL
+
+        _request_panel_approval(monkeypatch, 2)
+        await pilot.pause()
+        assert app.displayed_request_id() == first
+
+        waiting = anyio.Event()
+        answers: list[Approval] = []
+
+        async def wait() -> None:
+            waiting.set()
+            answers.append(await human_approval_manager().wait_for_approval(first))
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(wait)
+                await waiting.wait()
+                await pilot.press("enter")
+        [answer] = answers
+        assert answer.decision == "reject"
+
+
+@skip_if_trio
+@pytest.mark.parametrize("remove_by", ["answer", "withdraw"])
+async def test_next_approval_preserves_focus_when_shown_request_is_removed(
+    monkeypatch: pytest.MonkeyPatch, remove_by: Literal["answer", "withdraw"]
+) -> None:
+    init_human_approval_manager()
+    app = _ApprovalPanelApp()
+    async with app.run_test() as pilot:
+        first = _request_panel_approval(monkeypatch, 1)
+        second = _request_panel_approval(monkeypatch, 2)
+        await pilot.pause()
+        await pilot.press("tab")
+        focused = app.focused
+        assert focused is not None
+        assert focused.id == ApprovalRequestActions.REJECT_TOOL_CALL
+
+        if remove_by == "answer":
+            await pilot.press("enter")
+        else:
+            human_approval_manager().withdraw_request(first)
+        await pilot.pause()
+
+        assert app.displayed_request_id() == second
+        assert app.focused is focused
+
+
+@skip_if_trio
+async def test_second_enter_rejects_next_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    init_human_approval_manager()
+    approvals = human_approval_manager()
+    app = _ApprovalPanelApp()
+    async with app.run_test() as pilot:
+        _request_panel_approval(monkeypatch, 1)
+        second = _request_panel_approval(monkeypatch, 2)
+        await pilot.pause()
+        await pilot.press("tab")
+        reject = app.query_one(f"#{ApprovalRequestActions.REJECT_TOOL_CALL}", Button)
+        assert app.focused is reject
+        # Let both key presses through without waiting for the button animation.
+        reject.active_effect_duration = 0
+
+        waiting = anyio.Event()
+        answers: list[Approval] = []
+
+        async def wait() -> None:
+            waiting.set()
+            answers.append(await approvals.wait_for_approval(second))
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(wait)
+                await waiting.wait()
+                await pilot.press("enter")
+                assert app.displayed_request_id() == second
+                await pilot.press("enter")
+
+        [answer] = answers
+        assert answer.decision == "reject"
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    ("choice_id", "tab_count"),
+    [
+        (ApprovalRequestActions.REJECT_TOOL_CALL, 1),
+        (ApprovalRequestActions.ESCALATE_TOOL_CALL, 2),
+    ],
+)
+async def test_enter_cannot_submit_when_focused_approval_choice_is_hidden(
+    monkeypatch: pytest.MonkeyPatch, choice_id: str, tab_count: int
+) -> None:
+    init_human_approval_manager()
+    approvals = human_approval_manager()
+    app = _ApprovalPanelApp()
+    async with app.run_test() as pilot:
+        first = _request_panel_approval(
+            monkeypatch, 1, ["approve", "reject", "escalate", "terminate"]
+        )
+        second = _request_panel_approval(monkeypatch, 2, ["approve", "terminate"])
+        await pilot.pause()
+        await pilot.press(*(["tab"] * tab_count))
+        choice = app.query_one(f"#{choice_id}", Button)
+        assert app.focused is choice
+
+        approvals.withdraw_request(first)
+        await pilot.pause()
+        assert app.displayed_request_id() == second
+        assert not choice.display
+        focused_id = app.focused.id if app.focused is not None else None
+
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert [request_id for request_id, _ in approvals.approval_requests()] == [
+            second
+        ], f"Enter submitted the second request with focus on {focused_id!r}"
+        assert focused_id != ApprovalRequestActions.APPROVE_TOOL_CALL
+
+
+@skip_if_trio
+async def test_withdrawing_queued_approval_preserves_focus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    init_human_approval_manager()
+    app = _ApprovalPanelApp()
+    async with app.run_test() as pilot:
+        first = _request_panel_approval(monkeypatch, 1)
+        second = _request_panel_approval(monkeypatch, 2)
+        await pilot.pause()
+        await pilot.press("tab")
+        focused = app.focused
+        assert focused is not None
+        assert focused.id == ApprovalRequestActions.REJECT_TOOL_CALL
+
+        human_approval_manager().withdraw_request(second)
+        await pilot.pause()
+
+        assert app.displayed_request_id() == first
+        assert app.focused is focused
+
+
+@skip_if_trio
+@pytest.mark.usefixtures("fresh_display")
+@pytest.mark.parametrize("drained", [False, True])
+async def test_approval_into_empty_queue_activates_tab_and_focuses_approve(
+    monkeypatch: pytest.MonkeyPatch, drained: bool
+) -> None:
+    init_human_approval_manager()
+    app = TaskScreenApp[None]()
+    async with app.run_test() as pilot:
+        await TextualTaskScreen(app).input_panel(ApprovalInputPanel)
+        tabs = app.query_one(TabbedContent)
+        if drained:
+            first = _request_panel_approval(monkeypatch, 1)
+            await pilot.pause()
+            human_approval_manager().complete_approval(
+                first, Approval(decision="reject")
+            )
+            await pilot.pause()
+        assert tabs.active == "tasks"
+
+        _request_panel_approval(monkeypatch, 2)
+        await pilot.pause()
+
+        assert tabs.active == as_input_panel_id(ApprovalInputPanel)
+        assert app.focused is not None
+        assert app.focused.id == ApprovalRequestActions.APPROVE_TOOL_CALL
+
+
+@skip_if_trio
+@pytest.mark.usefixtures("fresh_display")
+@pytest.mark.parametrize("change", ["queue", "withdraw_shown"])
+async def test_approval_changes_keep_other_tab_active(
+    monkeypatch: pytest.MonkeyPatch, change: Literal["queue", "withdraw_shown"]
+) -> None:
+    init_human_approval_manager()
+    app = TaskScreenApp[None]()
+    async with app.run_test() as pilot:
+        await TextualTaskScreen(app).input_panel(ApprovalInputPanel)
+        first = _request_panel_approval(monkeypatch, 1)
+        if change == "withdraw_shown":
+            _request_panel_approval(monkeypatch, 2)
+        await pilot.pause()
+        app.activate_tasks_tab()
+        await pilot.pause()
+        tabs = app.query_one(TabbedContent)
+        assert tabs.active == "tasks"
+        focused = app.focused
+        assert focused is not None
+
+        if change == "queue":
+            _request_panel_approval(monkeypatch, 2)
+        else:
+            human_approval_manager().withdraw_request(first)
+        await pilot.pause()
+
+        assert tabs.active == "tasks"
+        assert app.focused is focused
 
 
 async def routed(call: ToolCall, tools: str | list[str], **arguments: str) -> bool:

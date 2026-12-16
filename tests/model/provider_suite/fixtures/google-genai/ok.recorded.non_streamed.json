@@ -1,0 +1,49 @@
+{
+  "wire": "google-genai",
+  "case": "ok",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-04",
+    "model": "gemini-3.8-flash",
+    "sdk_version": "google-genai 3.6.1"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json; charset=UTF-8"
+    },
+    "body": {
+      "candidates": [
+        {
+          "content": {
+            "parts": [
+              {
+                "text": "Hello! How can I help you today?",
+                "thoughtSignature": "Ev8ECvwEAVjVB3shoGLWJwFnLDcZmOucHDzlJ5MDaLhO1Whx1K1tYvZXB2+Wf7LwOG9Xid1IC6yclQiMJuOiaE7tkUlaXuKP8yTT0bRXXQTS8PDh8J/QeRrYVW3sYGwKigalGmCLtdF/2Y7woMg/bZjnnuPvBG4aU7flUbYEf4ESTPohzKsEweFrKiKiO4RyEOA7XfuR3eAPWvuLQazRFQSB2YEmjS1SrFq6KvFZyZY4xHMxw5YuYjZS9vTpbCPvrrw/7muhmAVeDP3vDp9zkZcaZYaTsiP5kfWhvh3c9HVRvFA7tZV8hKRri9XOF/AMfmvfZytFxqMoRAfw9IBRanwswWy+5N4sDEoEsCbfS2kCdxoAaf/PGdMD5YaPe7e1NVSubN1+2WHOTM0/5HODDK/AZ7/YWd/ZH/D1Ij4Bc48/vKK0lCuMcpGD17oFa6er4PfuF/MN7hEmirvLfZ+DYob+pHyMuMzGJQeAdvxluGQOKrkPMvXbi3EQJJZE7MdFOGkzgWCovERuip6g6zey//xRsXD0FjSpHfETABax5/LS8uaHwryXm25CL+qhlu/iWZINAM6L2P2+CJdTBR51FFIJ2fbCO+0q4hDpn+ZxbZ9GhURK7Et+hopwB0BgjmnOHWYTOH6Gx8HC8GvzuV0DZXmKmfFELmfwA3UvaCTnIenr5JALQgNOELJjEyctR6QiHy0ECvi+7fV2OaWH5ouA2rKCD6R8KCldK2fVaODo+dwkA5Irpv5mNTwbdh8OgE7VR9jD/ft/ZUq71fil/vTwOF4Usk5IOlqKfOpsNwZeZeu7QjhSMVZtX2VX1euPB6MkTtpDGNTr6LS4IlDgRwFgJYl0"
+              }
+            ],
+            "role": "model"
+          },
+          "finishReason": "STOP",
+          "index": 0
+        }
+      ],
+      "usageMetadata": {
+        "promptTokenCount": 7,
+        "candidatesTokenCount": 9,
+        "totalTokenCount": 152,
+        "promptTokensDetails": [
+          {
+            "modality": "TEXT",
+            "tokenCount": 7
+          }
+        ],
+        "thoughtsTokenCount": 136,
+        "serviceTier": "standard"
+      },
+      "modelVersion": "gemini-3.8-flash",
+      "responseId": "VSYTa-O6E7nN0_gPgrSTwAo"
+    }
+  }
+}

@@ -39,7 +39,7 @@ from test_helpers.utils import skip_if_trio
 
 from inspect_ai.agent._acp.server import acp_server
 from inspect_ai.agent._acp.transport_live import LiveAcpTransport
-from inspect_ai.approval._approval import ApprovalDecision
+from inspect_ai.approval._approval import ApprovalDecision, approval_cancelled
 from inspect_ai.approval._human.acp import (
     _approval_from_response,
     _build_request,
@@ -237,6 +237,7 @@ def test_approval_from_response_unknown_option_becomes_reject() -> None:
     choices: list[ApprovalDecision] = ["approve", "reject"]
     approval = _approval_from_response(_selected("definitely-not-real"), choices)
     assert approval.decision == "reject"
+    assert approval_cancelled(approval)
     assert approval.explanation is not None
     assert "unknown" in approval.explanation.lower()
     assert "definitely-not-real" in approval.explanation

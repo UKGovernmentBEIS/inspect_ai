@@ -1,7 +1,7 @@
 """Tests for format_traceback caching (issue #4316)."""
 
 import sys
-import time
+from unittest.mock import patch
 
 import pytest
 
@@ -9,6 +9,7 @@ from inspect_ai._util.rich import (
     _TRACEBACK_CACHE_MAX_SIZE,
     _traceback_cache,
     format_traceback,
+    rich_traceback,
 )
 
 
@@ -33,22 +34,17 @@ def test_format_traceback_returns_text_and_ansi() -> None:
 def test_format_traceback_caches_repeated_calls() -> None:
     exc_type, exc_value, exc_tb = _make_exc()
 
-    # First call: renders and populates cache
-    t0 = time.perf_counter()
-    format_traceback(exc_type, exc_value, exc_tb)
-    first_ms = (time.perf_counter() - t0) * 1000
+    # Count renders rather than timing them: a cache hit still builds its key
+    # from the traceback text, so its cost against a first call depends on the
+    # machine and its load (a pause during the hits can fail a timing check
+    # while the cache works).
+    with patch("inspect_ai._util.rich.rich_traceback", wraps=rich_traceback) as render:
+        first = format_traceback(exc_type, exc_value, exc_tb)
+        for _ in range(49):
+            assert format_traceback(exc_type, exc_value, exc_tb) == first
 
-    # Subsequent calls: should be cache hits — at least 10x faster
-    times = []
-    for _ in range(49):
-        t0 = time.perf_counter()
-        format_traceback(exc_type, exc_value, exc_tb)
-        times.append((time.perf_counter() - t0) * 1000)
-
-    avg_subsequent_ms = sum(times) / len(times)
-    assert avg_subsequent_ms < first_ms / 10, (
-        f"Cache not working: first={first_ms:.2f}ms avg_subsequent={avg_subsequent_ms:.2f}ms"
-    )
+    # The first call renders; the other 49 are cache hits
+    assert render.call_count == 1
 
 
 def test_format_traceback_cache_keyed_by_traceback_text() -> None:

@@ -315,6 +315,60 @@ def max_score(value_to_float: ValueToFloat = value_to_float()) -> ScoreReducer:
     return reduce
 
 
+@score_reducer(name="min")
+def min_score(value_to_float: ValueToFloat = value_to_float()) -> ScoreReducer:
+    r"""Take the minimum value from a list of scores.
+
+    Unscored (NaN) values and `None` values inside a dictionary score are left
+    out. A key that is `None` on every score stays `None`.
+
+    Args:
+       value_to_float: Function to convert the value to a float
+    """
+
+    def reduce(scores: list[Score]) -> Score:
+        representative = _first_scored(scores)
+        if representative is None:
+            return _nan_score(scores)
+        if isinstance(representative.value, dict):
+            dict_scores = _partition_dict_scores(scores)
+            dict_result: dict[str, str | int | float | bool | None] = {}
+            dicts = [score.as_dict() for score in dict_scores]
+            for key in dicts[0]:
+                raw = [d[key] for d in dicts]
+                key_values = [v for v in raw if v is not None and _is_reducible(v)]
+                if len(key_values) == 0:
+                    dict_result[key] = _empty_key_result(raw, len(scores))
+                else:
+                    dict_result[key] = min(key_values, key=value_to_float)
+            return _reduced_score(dict_result, scores)
+        elif isinstance(representative.value, list):
+            list_scores = _partition_list_scores(scores)
+            list_values = [
+                cast(list[str | int | float | bool], score.value)
+                for score in list_scores
+            ]
+            list_result: list[str | int | float | bool] = []
+            list_size = len(list_values[0])
+            for i in range(list_size):
+                index_values = [
+                    values[i] for values in list_values if _is_reducible(values[i])
+                ]
+                if len(index_values) == 0:
+                    list_result.append(float("nan"))
+                else:
+                    list_result.append(min(index_values, key=value_to_float))
+            return _reduced_score(list_result, scores)
+        else:
+            scalar_scores = [s for s in scores if not _is_unscored(s.value)]
+            min_score = min(
+                scalar_scores, key=lambda score: value_to_float(score.value)
+            )
+            return _reduced_score(min_score.value, scores)
+
+    return reduce
+
+
 @score_reducer(name="collect")
 def collect_score() -> ScoreReducer:
     r"""Collect each score's value into a list, preserving every value.

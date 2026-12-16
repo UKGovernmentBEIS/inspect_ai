@@ -64,3 +64,56 @@ print('imported')
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "imported"
+
+
+_WITHOUT_OPENAI = """
+import builtins
+original_import = builtins.__import__
+def without_openai(name, *args, **kwargs):
+    if name == 'openai' or name.startswith('openai.'):
+        raise ModuleNotFoundError("No module named 'openai'")
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = without_openai
+"""
+
+
+def test_import_inspect_ai_without_openai() -> None:
+    code = _WITHOUT_OPENAI + "import inspect_ai\nprint('imported')\n"
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "imported"
+
+
+def test_bridge_generate_without_openai() -> None:
+    """An agent bridge generation that never reaches OpenAI needs no OpenAI SDK."""
+    code = (
+        _WITHOUT_OPENAI
+        + """
+import anyio
+from inspect_ai.agent import AgentState
+from inspect_ai.agent._bridge.types import AgentBridge
+from inspect_ai.agent._bridge.util import bridge_generate
+from inspect_ai.model import ChatMessageUser, GenerateConfig, get_model
+
+async def main():
+    output, _ = await bridge_generate(
+        AgentBridge(AgentState(messages=[])),
+        get_model("mockllm/model"),
+        [ChatMessageUser(content="hi")],
+        [],
+        None,
+        GenerateConfig(),
+        requested_model="mockllm/model",
+    )
+    print(output.completion)
+
+anyio.run(main)
+"""
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip()

@@ -143,9 +143,9 @@ async def test_read_sandboxenv_file_empty_string_is_literal_content() -> None:
     assert await read_sandboxenv_file("") == b""
 
 
-_SECRETS = ("USERSECRET", "QUERYSECRET", "TARGETPATH", "TARGETSECRET")
+_SECRETS = ("USERSECRET", "QUERYSECRET", "TARGETSECRET")
 _SECRET_URL = "https://user:USERSECRET@files.example/data/f.bin?sig=QUERYSECRET"
-_SHOWN_URL = "https://<redacted>@files.example/data/f.bin?<redacted>"
+_SHOWN_URL = "https://<redacted>@files.example/data/f.bin?sig=<redacted>"
 
 
 def _client(handler: Callable[[httpx.Request], httpx.Response]) -> httpx.AsyncClient:
@@ -195,19 +195,20 @@ async def test_file_url_status_error_omits_url_credentials() -> None:
     _assert_no_secrets(_error_text(excinfo.value))
 
 
-async def test_file_url_status_error_after_redirect_names_only_the_target_host() -> (
+async def test_file_url_status_error_after_redirect_omits_target_url_credentials() -> (
     None
 ):
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "files.example":
-            target = "https://cdn.example/TARGETPATH/f.bin?sig=TARGETSECRET"
+            target = "https://cdn.example/x/f.bin?sig=TARGETSECRET"
             return httpx.Response(302, headers={"Location": target})
         return httpx.Response(403)
 
     with pytest.raises(httpx.HTTPStatusError) as excinfo:
         await _retrying_httpx_get(_SECRET_URL, _client(handler))
 
-    assert f"for url '{_SHOWN_URL}' (redirected to https://cdn.example)\n" in str(
+    shown_target = "https://cdn.example/x/f.bin?sig=<redacted>"
+    assert f"for url '{_SHOWN_URL}' (redirected to {shown_target})\n" in str(
         excinfo.value
     )
     _assert_no_secrets(_error_text(excinfo.value))

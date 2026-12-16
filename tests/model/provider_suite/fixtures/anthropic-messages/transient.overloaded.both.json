@@ -1,0 +1,24 @@
+{
+  "wire": "anthropic-messages",
+  "case": "transient",
+  "mode": "both",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-03",
+    "url": "https://platform.claude.com/docs/en/api/errors#http-errors",
+    "evidence": "'HTTP errors': 529 overloaded_error, with the error shape of 'Error shapes'; the type and message are the documented overloaded_error event's (streaming#error-events). A status error is sent before any response body, for streaming and non-streaming requests alike; only errors after a 200 differ."
+  },
+  "response": {
+    "status": 529,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "type": "error",
+      "error": {
+        "type": "overloaded_error",
+        "message": "Overloaded"
+      }
+    }
+  }
+}

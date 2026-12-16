@@ -7,6 +7,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    Mapping,
     NamedTuple,
     Sequence,
     cast,
@@ -158,8 +159,10 @@ class Task:
                 checkpoint on clean completion); must be idempotent.
             on_resume: Callback invoked after a sample is restored on resume,
                 before the agent resumes. Receives the TaskState and the resume
-                ``attempt`` ('resume' or 'resume_for_scoring'). At call time
-                ``state.store``, the transcript, and the sandbox are restored,
+                ``attempt`` ('resume', or 'resume_for_scoring' when the agent will
+                not run: it had finished, or the restored usage already exceeds
+                a limit). At call time ``state.store``, the transcript, and the
+                sandbox are restored,
                 but ``state.messages``/``state.output`` are NOT yet restored
                 (the agent restores those itself) — use ``state.store``/sandbox,
                 not ``state.messages``. May return a ``ResumeReport`` (or a
@@ -406,8 +409,10 @@ def task_with(
             checkpoint on clean completion); must be idempotent.
         on_resume: Callback invoked after a sample is restored on resume,
             before the agent resumes. Receives the TaskState and the resume
-            ``attempt`` ('resume' or 'resume_for_scoring'). At call time
-            ``state.store``, the transcript, and the sandbox are restored,
+            ``attempt`` ('resume', or 'resume_for_scoring' when the agent will
+            not run: it had finished, or the restored usage already exceeds
+            a limit). At call time ``state.store``, the transcript, and the
+            sandbox are restored,
             but ``state.messages``/``state.output`` are NOT yet restored
             (the agent restores those itself) — use ``state.store``/sandbox,
             not ``state.messages``. May return a ``ResumeReport`` (or a
@@ -724,6 +729,11 @@ def resolve_scorer(
 ) -> list[Scorer] | None:
     if scorer is None:
         return scorer
+    if isinstance(scorer, Mapping):
+        raise TypeError(
+            "A dict of scorers is only supported by score() and score_async(); "
+            "pass a scorer or a list of scorers."
+        )
 
     scorers = list(scorer) if isinstance(scorer, Sequence) else [scorer]
     return [to_scorer(s) for s in scorers]

@@ -13,6 +13,13 @@ from .util import (
     render_tool_approval,
 )
 
+_EXPLANATIONS: dict[ApprovalDecision, str] = {
+    "approve": HUMAN_APPROVED,
+    "reject": HUMAN_REJECTED,
+    "terminate": HUMAN_TERMINATED,
+    "escalate": HUMAN_ESCALATED,
+}
+
 
 def console_approval(
     message: str,
@@ -28,39 +35,13 @@ def console_approval(
             )
         )
 
-        # provide choices
-        prompts: dict[str, str] = {}
-        for choice in choices:
-            prompts[choice[0]] = f"{choice.capitalize()} ({choice[0]})"
-        values = list(prompts.values())
-        prompt = ", ".join(values[:-1])
-        prompt = f"{prompt}, or {values[-1]}"
-
-        def render_approval(approval: Approval) -> Approval:
-            console.print(f"Decision: {approval.decision.capitalize()}")
-            return approval
-
-        while True:
-            decision = Prompt.ask(
-                prompt=prompt,
-                console=console,
-                choices=list(prompts.keys()),
-                default="a",
-            ).lower()
-
-            if decision == "a":
-                return render_approval(
-                    Approval(decision="approve", explanation=HUMAN_APPROVED)
-                )
-            elif decision == "r":
-                return render_approval(
-                    Approval(decision="reject", explanation=HUMAN_REJECTED)
-                )
-            elif decision == "t":
-                return render_approval(
-                    Approval(decision="terminate", explanation=HUMAN_TERMINATED)
-                )
-            elif decision == "e":
-                return render_approval(
-                    Approval(decision="escalate", explanation=HUMAN_ESCALATED)
-                )
+        by_key = {choice[0]: choice for choice in choices}
+        prompt = " / ".join(
+            f"{choice.capitalize()} ({key})" for key, choice in by_key.items()
+        )
+        key = Prompt.ask(
+            prompt, choices=list(by_key), show_choices=False, console=console
+        )
+        decision = by_key[key]
+        console.print(f"Decision: {decision.capitalize()}")
+        return Approval(decision=decision, explanation=_EXPLANATIONS[decision])

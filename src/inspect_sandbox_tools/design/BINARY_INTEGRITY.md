@@ -9,24 +9,25 @@ Nothing in the pipeline verifies the `inspect-sandbox-tools` injectable
 artifacts fetched from S3. The only controls are TLS and the bucket ACL.
 Anyone able to modify bucket contents gets code execution as root inside
 every sandbox that triggers a download, and the bad copy is cached
-permanently in the installed package's `binaries/` directory. Three
-unverified fetch sites exist today:
+permanently in the installed package's `binaries/` directory. Before this
+design, three fetch sites did not verify what they fetched. Each now verifies
+against the pinned digests (see "Consumers"):
 
 1. **Runtime.** `_download_from_s3` in
-   `src/inspect_ai/tool/_sandbox_tools_utils/sandbox.py` does a plain HTTPS
-   GET and writes `response.content` straight into `inspect_ai/binaries/`,
-   chmod 755. The write isn't atomic, so a crashed download leaves a partial
-   file that tier 1 will happily use forever.
-2. **PyPI release.** `scripts/pypi-release.py` uses
-   `urllib.request.urlretrieve`, and its "verification" is
-   exists-and-non-empty. An unverified S3 object propagates into the wheel
+   `src/inspect_ai/tool/_sandbox_tools_utils/sandbox.py` did a plain HTTPS
+   GET and wrote `response.content` straight into `inspect_ai/binaries/`,
+   chmod 755. The write was not atomic, so a crashed download left a partial
+   file that tier 1 used forever.
+2. **PyPI release.** `scripts/pypi-release.py` used
+   `urllib.request.urlretrieve`, and its only check was that the file
+   existed and was not empty. An unverified S3 object went into the wheel
    for every PyPI user.
 3. **CI release gate.** `.github/workflows/build.yml`
-   (`slow-tool-tests-release`) runs a bare `curl` and `chmod +x`.
+   (`slow-tool-tests-release`) ran a bare `curl` and `chmod +x`.
 
-The publish side (`upload_to_s3.py`) emits no digests, so there is currently
-nothing to verify against. `aws s3 cp` also silently overwrites an existing
-object, so a version's bytes can change after publication with no signal.
+The publish side (`upload_to_s3.py`) emitted no digests, so there was
+nothing to verify against. `aws s3 cp` also silently overwrote an existing
+object, so a version's bytes could change after publication with no signal.
 
 ## Trust model
 
@@ -83,7 +84,7 @@ Decisions:
   mechanically checkable: every entry's filename must embed
   `-v{version.txt}`. This also resolves the issue's variant-count note: the
   sums file covers all four uploaded artifacts even though the wheel bundles
-  only the two glibc ones and `pypi-release.py` downloads only those two.
+  only the two glibc ones and `pypi-release.py prepare` downloads only those two.
 - **No `-dev` entries.** Dev-suffixed artifacts are built locally and never
   fetched from the network, so they are never verified. They couldn't be
   anyway, since builds aren't reproducible. The runtime skips verification
@@ -275,31 +276,35 @@ tampering, already out of scope per the threat model.
 
 ### 2. PyPI release: `scripts/pypi-release.py`
 
-The script stays stdlib-only; it parses `SHA256SUMS` itself (or imports
-`_digests.py` as a plain file; either is fine, the format is one regex).
+CI runs this script through `.github/actions/build-dist`,
+`.github/actions/publish-dist` and `.github/workflows/publish-parity.yml`. It parses `SHA256SUMS` itself with one
+regex (`read_pinned_digests`). Every command uses only the standard library,
+except that the wheel-contents check reads `pyproject.toml`, which needs
+`tomli` on Python 3.10.
 
-- `download_file` verifies the streamed bytes against the expected digest and
-  writes via tempfile + `os.rename` (mirroring `download()`'s semantics);
-  exists-and-non-empty dies.
-- `check_sandbox_tools_exist` (the "already downloaded, skip" path) must
-  compare digests, not sizes; today a stale or tampered local file is
-  silently bundled into the wheel. A wrong digest is treated as missing:
-  clean and re-download.
-- **Unconditional pre-build gate**, regardless of how files got there
-  (including `--skip-sandbox-download`): immediately before `python -m build`,
-  assert that `binaries/` contains exactly the two glibc artifacts for
-  `version.txt`'s version and that each matches its committed digest. This is
-  the last line of defense for the wheel and must not be skippable.
-- **Post-build wheel-contents check**: after `python -m build`, open the
-  built wheel (a zip) and assert it contains
-  `inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS` (and
-  `sandbox_tools_version.txt`, which has the same unprotected dependency
-  today) alongside the two bundled binaries. Every other gate runs from a
-  repo checkout, which always has the committed sums file, so a dropped or
-  broken `pyproject.toml` package-data entry is exercised nowhere else — and
-  a wheel missing the sums file turns every PyPI injection (bundled glibc
-  and downloaded musl alike) into a runtime `PrerequisiteError`, discovered
-  only by users.
+- `download_file` hashes the bytes as it streams them to a sibling
+  `.partial` file. It moves that file into place with `os.replace` only
+  when the digest matches, so a failed download leaves no file behind.
+- `check_sandbox_tools_exist` (the "already downloaded, skip" path)
+  compares digests, not sizes. A local file with a wrong digest counts as
+  missing: `prepare` cleans `binaries/` and downloads again.
+- **Pre-build gate.** `prepare` ends with `verify_sandbox_tools_bundle`, and
+  `build-dist` runs `python -m build` right after it. The gate asserts that
+  `binaries/` contains exactly the two glibc artifacts for `version.txt`'s
+  version and that each matches its committed digest. It has no skip flag.
+- **Post-build wheel-contents check.** `verify-dist` opens the built wheel
+  (a zip) and asserts that it contains non-empty copies of
+  `inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS`,
+  `sandbox_tools_version.txt` and the two bundled binaries. It also requires
+  the viewer's `index.html` and JS and CSS assets, and at least one file for
+  each `pyproject.toml` package-data glob. Every other gate runs from a repo
+  checkout, which always has the committed sums file, so a dropped or
+  broken package-data entry is exercised nowhere else. A wheel without the
+  sums file turns every PyPI injection (bundled glibc and downloaded musl
+  alike) into a runtime `PrerequisiteError`, found only by users.
+- **Release PR gate.** `verify-sandbox-tools-published`, run by
+  `.github/workflows/release-pr-checks.yml`, downloads every artifact in
+  `SHA256SUMS`, musl included, and fails unless each matches its digest.
 - **The sdist has no binaries** (`MANIFEST.in`). The wheel is built from the
   checkout (`python -m build --sdist --wheel`), not from the sdist, so it
   still bundles them. `verify-dist` fails if the sdist has a file under
@@ -307,7 +312,7 @@ The script stays stdlib-only; it parses `SHA256SUMS` itself (or imports
   conda-forge) downloads the binaries from S3 at first use, verified against
   `SHA256SUMS`. `inspect download sandbox-tools` does this
   download ahead of time, for air-gapped use.
-- The glibc-only download set is now checked against a four-entry sums file.
+- The glibc-only download set is checked against a four-entry sums file.
   The lookup is by filename, so the two musl entries are simply unused here.
 
 ### 3. CI release gate: `.github/workflows/build.yml`

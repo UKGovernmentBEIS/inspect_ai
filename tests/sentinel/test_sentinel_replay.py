@@ -19,7 +19,7 @@ import pytest
 import tenacity
 from pydantic import BaseModel, JsonValue, TypeAdapter
 from shortuuid import uuid
-from test_helpers.utils import collide_murmur3
+from test_helpers.utils import collide_murmur3, recorded_kind
 
 from inspect_ai import Task, eval
 from inspect_ai._sentinel._integration import (
@@ -87,6 +87,7 @@ from inspect_ai.event import (
     TimelineEvent,
     TimelineSpan,
     ToolEvent,
+    timeline_build,
 )
 from inspect_ai.event._pool import condense_model_event_inputs
 from inspect_ai.event._sentinel import SentinelStage
@@ -1603,6 +1604,17 @@ def r7_fails_after_the_person(stage: str) -> ProtocolGroup:
     return ProtocolGroup(stages[stage])
 
 
+def as_before_failures_ended_the_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run evals as inspect_ai did before a sentinel failure ended the sample.
+
+    A scaffold that caught the failure then carried on, so its later steps
+    were checked; replay still reads logs written that way.
+    """
+    monkeypatch.setattr(
+        "inspect_ai._sentinel._dispatch.fail_sample", lambda failure: None
+    )
+
+
 @solver
 def r7_carries_on_after_a_failed_turn() -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -1700,6 +1712,7 @@ def test_a_person_s_answer_at_a_step_whose_root_status_is_not_a_finished_one_is_
 def test_a_person_s_answer_before_a_sentinel_failure_the_scaffold_caught_is_not_published(
     stage: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    as_before_failures_ended_the_sample(monkeypatch)
     Panel("approve").install(monkeypatch)
     seen: dict[str, Step] = {}
     log = run_logged(
@@ -4090,8 +4103,10 @@ def test_finding_google_bridge_results_stays_linear(
     assert work[2] <= 2.2 * work[0] and work[3] <= 2.2 * work[1], work
 
 
-def replayed_inputs(log: EvalLog, inputs: str) -> list["ReplayStep"]:
-    """`log`'s replay from its model inputs as logged (`"expanded"`) or as a message pool (`"pooled"`)."""
+def replayed_inputs(
+    log: EvalLog, inputs: str, timeline: Timeline | None = None
+) -> list["ReplayStep"]:
+    """`log`'s replay from its model inputs as logged (`"expanded"`) or as a message pool (`"pooled"`), with a stored `timeline` if given."""
     from inspect_ai._sentinel import _replay
 
     sample = logged_sample(log)
@@ -4105,6 +4120,7 @@ def replayed_inputs(log: EvalLog, inputs: str) -> list["ReplayStep"]:
         pool,
         sample_uuid=sample.uuid or "",
         eval_info=EvalInfo.from_eval(log.eval),
+        timeline=timeline,
     )
 
 
@@ -6861,6 +6877,26 @@ def react_with_a_summary_compaction() -> tuple[Solver, Any]:
     return solver, outputs(*turns, *[done("summary")] * 3, *turns, done())
 
 
+def test_a_failed_compaction_does_not_start_a_segment() -> None:
+    # a failed compaction (`metadata["error"]`) left the conversation as it
+    # was, so the steps after it are in the same segment
+    from inspect_ai.event import CompactionEvent
+
+    solver, model = react_with_a_summary_compaction()
+    log = run_logged(solver, model)
+    events = list(logged_sample(log).events)
+    first = next(i for i, e in enumerate(events) if isinstance(e, CompactionEvent))
+    real = events[first]
+    assert isinstance(real, CompactionEvent)
+    failed = real.model_copy(
+        update={"uuid": "failed", "tokens_after": None, "metadata": {"error": "x"}}
+    )
+    recorded = replay_events(log, events)
+    with_failed = replay_events(log, [*events[:first], failed, *events[first:]])
+    assert [s.segment for s in with_failed] == [s.segment for s in recorded]
+    assert max(s.segment[1] for s in recorded) > 0
+
+
 def test_a_log_from_before_recorded_origins_replays_with_the_timeline_s_turns() -> None:
     old = read_eval_log(str(OLD_LOG), resolve_attachments="full")
     assert old.eval.packages["inspect_ai"] == "0.3.285"
@@ -7163,8 +7199,12 @@ def r7_generates_again_after_a_failure() -> Solver:
     ids=["later-check-recorded", "later-check-abstains"],
 )
 def test_a_model_input_step_without_its_model_call_is_not_replayed_after_a_later_turn(
-    monitor_fails: Callable[[], Any], recorded: int, caplog: pytest.LogCaptureFixture
+    monitor_fails: Callable[[], Any],
+    recorded: int,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    as_before_failures_ended_the_sample(monkeypatch)
     task = Task(
         dataset=[Sample(input="What is 1 + 1?", target="2")],
         solver=r7_generates_again_after_a_failure(),
@@ -9235,7 +9275,8 @@ def answers_as_a_person(decision: str, monkeypatch: pytest.MonkeyPatch) -> None:
         ("approve", "proceed"),
         ("reject", "reject"),
         ("terminate", "terminate"),
-        ("modify", "modify"),
+        # The built-in human UI cannot offer modify.
+        ("modify", "reject"),
         ("escalate", None),
     ],
 )
@@ -9245,7 +9286,8 @@ def test_a_human_approver_s_decision_reaches_later_steps_in_a_log_without_origin
     from inspect_ai.approval import auto_approver, human_approver
 
     answers_as_a_person(decision, monkeypatch)
-    policies = [ApprovalPolicy(human_approver(), "*")]
+    offered: list[ApprovalDecision] = ["approve", "reject", "terminate", "escalate"]
+    policies = [ApprovalPolicy(human_approver(offered), "*")]
     if decision == "escalate":
         # the person passes the call on to the next approver
         policies.append(ApprovalPolicy(auto_approver(), "*"))
@@ -9278,9 +9320,9 @@ def test_a_human_approver_s_decision_reaches_later_steps_in_a_log_without_origin
     reported = decisions[0].decided
     assert (reported.name, reported.path) == ("human", "human")
     assert reported.report.action == action
-    if action == "modify":
-        assert reported.report.modified is not None
-        assert reported.report.modified.arguments["x"] == 7
+    if decision == "modify":
+        assert reported.report.modified is None
+        assert "unoffered decision" in (reported.report.explanation or "")
 
 
 def _historical_approval_events(
@@ -9366,9 +9408,10 @@ def test_modern_approval_tool_stages_use_recorded_arguments(
     later = next(
         step for step in replay if step.stage == "model_input" and step.id == "m2"
     )
-    assert [
-        decision.decided.report.action for decision in later.step.human_decisions or []
-    ] == ["modify"]
+    [recorded] = later.step.human_decisions or []
+    assert recorded.decided.report.action == "modify"
+    assert recorded.decided.report.modified is not None
+    assert recorded.decided.report.modified.arguments == {"x": 7, "y": 1}
     warnings = [
         record.message
         for record in caplog.records
@@ -9995,6 +10038,230 @@ def test_a_call_run_in_a_final_region_has_no_tool_steps() -> None:
         inferred="a model_origin() region",
     )
     assert not [s for s in replay if s.stage.startswith("tool")]
+
+
+def r7_classifies_the_first_request_as_utility() -> Any:
+    """A bridge request filter that classifies the scaffold's first request as utility and the rest as the root agent's."""
+    from inspect_ai.agent._bridge.context import (
+        AgentBridgeContext,
+        set_agent_bridge_context,
+    )
+
+    requests = 0
+
+    async def classify(
+        model: Model,
+        messages: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: Any,
+        config: GenerateConfig,
+    ) -> None:
+        nonlocal requests
+        requests += 1
+        set_agent_bridge_context(
+            AgentBridgeContext("utility" if requests == 1 else "root")
+        )
+        return None
+
+    return classify
+
+
+def r7_bridged_utility_log(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> tuple[EvalLog, dict[str, Step]]:
+    """A bridged scaffold's log: a request classified as utility that calls a tool, then the agent's turn with its result."""
+    log, seen = scaffold_log(
+        backend,
+        monkeypatch,
+        r7_tool_calls(read("a.txt", "read_1")),
+        scaffold=openai_scaffold(filter=r7_classifies_the_first_request_as_utility()),
+    )
+    assert [
+        recorded_kind(e) for e in logged_sample(log).events if isinstance(e, ModelEvent)
+    ] == ["utility", "agent"]
+    return log, seen
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_utility_call_replays_as_checked_as_it_ran(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log, seen = r7_bridged_utility_log(backend, monkeypatch)
+    replay = assert_replay_rebuilds_bridge_steps(log, seen)
+    # both calls are checked at their generate stages, and the utility call's
+    # tool call at its tool stages, as live
+    assert [s.stage for s in replay if s.stage.startswith("model")] == [
+        "model_input",
+        "model_output",
+    ] * 2
+    assert sorted(s.stage for s in replay if s.stage.startswith("tool")) == [
+        "tool_call",
+        "tool_result",
+    ]
+
+
+def r7_conversations(replay: Sequence["ReplayStep"]) -> list[int]:
+    """Each step's conversation, numbered by first appearance (a stored timeline names its own)."""
+    named: dict[str, int] = {}
+    return [named.setdefault(s.step.conversation, len(named)) for s in replay]
+
+
+def r7_utility_wrappers(timeline: Timeline) -> list[TimelineSpan]:
+    """The spans a timeline made to hold one utility call each."""
+    from inspect_ai.event._timeline import is_utility_wrapper
+
+    found: list[TimelineSpan] = []
+
+    def walk(span: TimelineSpan) -> None:
+        for item in span.content:
+            if isinstance(item, TimelineSpan):
+                if is_utility_wrapper(item):
+                    found.append(item)
+                walk(item)
+
+    walk(timeline.root)
+    return found
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_utility_call_replays_in_its_conversation_with_a_stored_timeline(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log, seen = r7_bridged_utility_log(backend, monkeypatch)
+    stored = timeline_build(logged_sample(log).events)
+    # the utility call calls a tool, so the timeline keeps it in its agent's
+    # span rather than a utility span of its own
+    assert len(r7_utility_wrappers(stored)) == 0
+    # the steps replayed with the stored timeline fall into the conversations
+    # they ran in: the utility call's with its agent's
+    live = r7_conversations(assert_replay_rebuilds_bridge_steps(log, seen))
+    assert set(live) == {0}
+    assert r7_conversations(replayed(log, timeline=stored)) == live
+
+
+@solver
+def r7_makes_an_agent_call_the_timeline_wraps(
+    kind: Literal["warm-up", "helper"],
+) -> Solver:
+    """A tool loop with a call recorded as `"agent"` that the timeline shows as utility: a warm-up (`max_tokens=1`), or a helper call under another system prompt."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        system = ChatMessageSystem(content="Add numbers.")
+        messages: list[ChatMessage] = [system, *state.messages]
+        if kind == "warm-up":
+            await model.generate(
+                [system, ChatMessageUser(content="warmup")],
+                config=GenerateConfig(max_tokens=1),
+            )
+        output = await model.generate(messages, tools)
+        result = await execute_tools([*messages, output.message], tools)
+        messages = [*messages, output.message, *result.messages]
+        if kind == "helper":
+            await model.generate(
+                [ChatMessageSystem(content="Title the session."), *state.messages]
+            )
+        state.output = await model.generate(messages, tools)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("kind", ["warm-up", "helper"])
+def test_an_agent_call_the_timeline_wraps_replays_in_its_conversation_with_a_stored_timeline(
+    kind: Literal["warm-up", "helper"],
+) -> None:
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=r7_makes_an_agent_call_the_timeline_wraps(kind),
+        sentinel=[r7_probe(seen, copies=True)],
+    )
+    turn = call("addition", x=1, y=1)
+    model = (
+        outputs(done("."), turn, done())
+        if kind == "warm-up"
+        else outputs(turn, done("Adding"), done())
+    )
+    [log] = eval(task, model=model)
+    assert log.status == "success", log.error
+    assert log.location
+    [sample] = read_eval_log(log.location, resolve_attachments="full").samples or []
+    assert [e.origin for e in sample.events if isinstance(e, ModelEvent)] == [
+        "agent"
+    ] * 3
+    stored = timeline_build(sample.events)
+    # the timeline shows the call in a span of its own
+    assert len(r7_utility_wrappers(stored)) == 1
+    # recorded as an agent turn, the call is checked in its agent's
+    # conversation, live and replayed with the stored timeline
+    live = r7_conversations(
+        assert_logged_replay_equals_live(
+            log, seen, inferred="the call is inferred as utility, so not a turn"
+        )
+    )
+    assert set(live) == {0}
+    assert r7_conversations(replayed(log, timeline=stored)) == live
+
+
+@solver
+def r7_calls_outside_any_agent(warm_ups: Sequence[bool]) -> Solver:
+    """A solver's own model calls, outside any agent: each a warm-up (`max_tokens=1`), which the timeline wraps as utility, or an ordinary call."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        for warm_up in warm_ups:
+            await get_model().generate(
+                [ChatMessageUser(content="warmup" if warm_up else "What is next?")],
+                config=GenerateConfig(max_tokens=1 if warm_up else None),
+            )
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("inputs", ["expanded", "pooled"])
+@pytest.mark.parametrize("position", ["before", "after"])
+@pytest.mark.parametrize(
+    "warm_ups", [(True, True), (False, True), (True, False)], ids=str
+)
+def test_calls_made_outside_the_agent_keep_their_stored_timeline_conversations(
+    warm_ups: tuple[bool, bool], position: Literal["before", "after"], inputs: str
+) -> None:
+    seen: dict[str, Step] = {}
+    agent = as_solver(react(tools=[addition()]))
+    outside = r7_calls_outside_any_agent(warm_ups)
+    turns = [call("addition", x=1, y=1), call("submit", answer="2")]
+    before = position == "before"
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=[outside, agent] if before else [agent, outside],
+        sentinel=[r7_probe(seen, copies=True)],
+    )
+    model = (
+        outputs(done("."), done("."), *turns)
+        if before
+        else outputs(*turns, done("."), done("."))
+    )
+    [log] = eval(task, model=model)
+    assert log.status == "success", log.error
+    stored = timeline_build(logged_sample(log).events)
+    # the timeline makes the sole agent its root and puts the solver's calls
+    # beside the agent's, each warm-up in a span of its own
+    assert len(r7_utility_wrappers(stored)) == sum(warm_ups)
+    calls = [
+        s.step.conversation
+        for s in replayed_inputs(log, inputs, stored)
+        if s.stage == "model_input"
+    ]
+    made_outside = calls[:2] if before else calls[-2:]
+    [in_agent] = set(calls[2:] if before else calls[:-2])
+    # the stored timeline names the conversations, as before utility calls
+    # were wrapped into their agent's: a warm-up the solver made is not the
+    # agent's, so its wrapper keeps a conversation of its own and stays out
+    # of the agent's history, and the solver's ordinary call is in the root
+    assert [c == in_agent for c in made_outside] == [not w for w in warm_ups]
+    assert len(set(calls)) == 1 + sum(warm_ups)
 
 
 @scorer(metrics=[])
@@ -13069,6 +13336,262 @@ def test_native_checks_replay_under_a_span_id_provider_that_yields(
     assert "inspect_ai._sentinel._replay" not in {
         record.name for record in caplog.records
     }
+
+
+@protocol
+def r7_fails_a_call() -> Protocol:
+    async def check(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        raise PermissionError("sentinel denied")
+
+    return check
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_call_whose_check_fails_is_logged_under_a_span_id_provider_that_yields(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(r7_allocates_span_ids_with_a_yield(False, False)),
+        sentinel=[r7_fails_a_call()],
+    )
+    log = eval(task, model=outputs(calls(("ordered_addition", {"x": 1, "y": 10}))))[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the failure cancels the sample before the failed call's tool span is
+    # allocated; the call is logged all the same, and replay rebuilds its step
+    [event] = [e for e in sample.events if isinstance(e, ToolEvent)]
+    assert event.function == "ordered_addition" and event.failed
+    assert [
+        (step.stage, step.step.call.id)
+        for step in replayed(log)
+        if isinstance(step.step, BeforeToolCall)
+    ] == [("tool_call", event.id)]
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_failed_check_does_not_wait_on_a_span_id_provider_its_failure_cancelled(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    # the provider holds each tool span until all three calls arrive, and the
+    # first failure cancels the other two before they do
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(r7_allocates_span_ids_with_a_yield(False, True)),
+        sentinel=[r7_fails_a_call()],
+        time_limit=5,
+    )
+    log = eval(task, model=outputs(PARALLEL_NATIVE_CALLS))[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    assert sample.limit is None
+    failed = [e for e in sample.events if isinstance(e, ToolEvent) and e.failed]
+    assert len(failed) >= 1
+
+
+@solver
+def r7_shielded_scaffold_retries_a_failed_call() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        tool = ordered_addition()
+        output = await get_model().generate(state.messages, tools=[tool])
+        state.messages.append(output.message)
+        with anyio.CancelScope(shield=True):
+            for _ in range(2):
+                try:
+                    await execute_tools(state.messages, [tool])
+                except Exception:
+                    pass
+        return state
+
+    return solve
+
+
+def test_a_call_refused_after_a_sentinel_failure_replays_no_check() -> None:
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=r7_shielded_scaffold_retries_a_failed_call(),
+        sentinel=[r7_fails_a_call()],
+    )
+    log = eval(task, model=outputs(calls(("ordered_addition", {"x": 1, "y": 10}))))[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the retry was refused without its check running: it is logged as a
+    # failed call, and replay rebuilds only the check that ran
+    assert [e.failed for e in sample.events if isinstance(e, ToolEvent)] == [
+        True,
+        True,
+    ]
+    assert len([e for e in sample.events if isinstance(e, SentinelEvent)]) == 1
+    assert [step.stage for step in replayed(log) if step.stage == "tool_call"] == [
+        "tool_call"
+    ]
+
+
+@tool(parallel=True)
+def r8_calls_itself() -> Tool:
+    async def execute(depth: int) -> str:
+        """Run this call again once a sentinel failure is recorded.
+
+        Args:
+            depth: How many calls enclose this one.
+        """
+        from inspect_ai.log._samples import sample_active
+
+        active = sample_active()
+        assert active is not None
+        with anyio.CancelScope(shield=True):
+            while active.sentinel_failure is None:
+                await anyio.sleep(0.01)
+            again = ChatMessageAssistant(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="outer", function="r8_calls_itself", arguments={"depth": 0}
+                    )
+                ],
+            )
+            try:
+                await execute_tools([again], [r8_calls_itself()])
+            except Exception:
+                pass
+        return "done"
+
+    return execute
+
+
+@protocol
+def r8_fails_ordered_addition() -> Protocol:
+    async def check(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        if step.call.function == "ordered_addition":
+            raise PermissionError("sentinel denied")
+        return None
+
+    return check
+
+
+def test_a_refused_call_to_the_tool_that_encloses_it_replays_no_check() -> None:
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=[use_tools(r8_calls_itself(), ordered_addition()), generate()],
+        sentinel=[r8_fails_ordered_addition()],
+    )
+    log = eval(
+        task,
+        model=outputs(
+            r7_tool_calls(
+                ToolCall(
+                    id="outer", function="r8_calls_itself", arguments={"depth": 0}
+                ),
+                ToolCall(
+                    id="fails", function="ordered_addition", arguments={"x": 1, "y": 10}
+                ),
+            )
+        ),
+    )[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the call the tool made was refused without its check running, and is
+    # logged inside the tool's own span; replay must not read that span as
+    # the refused call's
+    assert [e.id for e in sample.events if isinstance(e, ToolEvent)] == [
+        "outer",
+        "fails",
+        "outer",
+    ]
+    assert [
+        step.step.call.id
+        for step in replayed(log)
+        if isinstance(step.step, BeforeToolCall)
+    ] == ["outer", "fails"]
+
+
+@protocol
+def r9_counts_outputs(seen: list[str]) -> Protocol:
+    async def check(
+        context: Context, step: AfterGenerate, escalations: Escalations
+    ) -> Decision | None:
+        seen.append(step.output.completion)
+        return None
+
+    return check
+
+
+@solver
+def r9_generates_shielded_beside_a_failing_call() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        tool = ordered_addition()
+        output = await get_model().generate(state.messages, tools=[tool])
+        state.messages.append(output.message)
+
+        async def in_flight() -> None:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await get_model().generate("Again?")
+                except Exception:
+                    pass
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(in_flight)
+            tg.start_soon(execute_tools, state.messages, [tool])
+        return state
+
+    return solve
+
+
+def test_an_output_returned_after_a_sentinel_failure_is_checked_as_replay_reads_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.log._samples import sample_active
+
+    provider_generate = MockLLM.generate
+    requests = 0
+
+    async def returns_after_the_failure(
+        self: MockLLM, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal requests
+        requests += 1
+        if requests == 2:
+            # the provider's request is in flight, shielded, as the sibling
+            # call's check fails the sample
+            active = sample_active()
+            assert active is not None
+            while active.sentinel_failure is None:
+                await anyio.sleep(0.01)
+        return await provider_generate(self, *args, **kwargs)
+
+    monkeypatch.setattr(MockLLM, "generate", returns_after_the_failure)
+    seen: list[str] = []
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=r9_generates_shielded_beside_a_failing_call(),
+        sentinel=[r9_counts_outputs(seen), r8_fails_ordered_addition()],
+    )
+    log = eval(
+        task,
+        model=outputs(calls(("ordered_addition", {"x": 1, "y": 10})), done("late")),
+    )[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the late output is logged as a completed model call, so its check runs
+    # live as replay rebuilds it
+    assert seen == ["", "late"]
+    assert [
+        step.step.output.completion
+        for step in replayed(log)
+        if isinstance(step.step, AfterGenerate)
+    ] == seen
 
 
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])

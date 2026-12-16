@@ -47,6 +47,17 @@ runs):
 scripts/release-sandbox-tools.sh [--dry-run] [--auto]
 ```
 
+The local branch name must equal the PR's head branch name. The wizard finds
+the PR with `gh pr list --head <branch>` and pushes the digest commit with a
+bare `git push`, so a local branch with a different name (for example, a
+worktree branch with an added suffix) stops the wizard at its first stage.
+`gh pr checkout <N>` gives the right name.
+
+A dry run rewrites `src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS` and
+leaves it modified in the working tree, for inspection. Do not commit it.
+Restore it with
+`git checkout -- src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS`.
+
 The sections below document the underlying commands. For a walkthrough of the
 flow and every failure with its recovery, see
 [sandbox-tools-release-flow.md](sandbox-tools-release-flow.md).
@@ -240,14 +251,31 @@ head differs; the reviewer then confirms the build inputs match. The summary
 omits PRs from forks; for a fork release PR, compare the built commit with the
 PR's head on the PR page.
 
+The summary shows on the run page in GitHub. The REST API does not serve job
+summaries, and `gh run view --log` fails until the whole run finishes, which
+is after the approval. From a shell, read the finished `check` job's log
+instead. The `Write the job summary` step's `BUILT_SHA` value in that log is
+the built commit:
+
+```bash
+JOB_ID=$(gh run view {PUBLISH_RUN_ID} --repo UKGovernmentBEIS/inspect_ai \
+  --json jobs --jq '.jobs[] | select(.name == "check") | .databaseId')
+gh api --allow-escape-sequences \
+  repos/UKGovernmentBEIS/inspect_ai/actions/jobs/$JOB_ID/logs | grep BUILT_SHA:
+```
+
+The log does not show the summary's table of open PRs. Compare the built
+commit with the release PR's head (`gh pr view {PR} --json headRefOid`).
+
 If all four objects are already published with matching bytes (for example,
 the wizard is re-run after a publish run succeeded), the wizard does not
 dispatch the publish workflow.
 
 `upload_to_s3.py` uploads all four artifacts (amd64/arm64 × glibc/musl) to the
-`inspect-sandbox-tools` bucket (us-east-2) with public-read ACL so runtime S3
-downloads work without credentials, using `aws s3api put-object
---if-none-match '*'` so a put never overwrites. It refuses to run unless
+`inspect-sandbox-tools` bucket (us-east-2) with `aws s3api put-object
+--if-none-match '*'`, so a put never overwrites. It sets no object ACL: the
+bucket policy makes release objects publicly readable, so runtime S3 downloads
+work without credentials. It refuses to run unless
 `{VERSION}` matches the committed `sandbox_tools_version.txt`, skips any object
 already published with matching bytes, refuses to overwrite a published version
 with different bytes (published S3 objects are immutable; if a published
@@ -281,13 +309,9 @@ Once `slow-tool-tests-release` is green, merge through the normal review process
 
 ### 8. PyPI release (when releasing inspect_ai)
 
-`inspect_ai` releases go through Release Please (see `design/release-process.md`). Its release PR runs `.github/workflows/release-pr-checks.yml`, which fails if any artifact pinned in `SHA256SUMS` is not on S3 with its pinned digest (`pypi-release.py verify-sandbox-tools-published`), so publish the sandbox tools before merging the release PR. Merging it runs `.github/workflows/release.yml`, which pulls sandbox tools from S3 with the release script's `prepare` command and checks the built wheel with `verify-dist` before uploading to PyPI. The build and upload steps live in `.github/actions/build-dist` and `.github/actions/publish-dist`, shared with the break-glass `.github/workflows/publish.yml` (a GitHub Release published by a person for a version tag such as `0.3.278`, no `v` prefix) and with `.github/workflows/publish-parity.yml`, which rebuilds the latest PyPI version and compares it with PyPI's files (`verify-parity`). The local break-glass path runs the same gates:
+`inspect_ai` releases go through Release Please (see `design/release-process.md`). Its release PR runs `.github/workflows/release-pr-checks.yml`, which fails if any artifact pinned in `SHA256SUMS` is not on S3 with its pinned digest (`pypi-release.py verify-sandbox-tools-published`), so publish the sandbox tools before merging the release PR. Merging it runs `.github/workflows/release.yml`, which pulls sandbox tools from S3 with the release script's `prepare` command and checks the built wheel with `verify-dist` before uploading to PyPI. The build and upload steps live in `.github/actions/build-dist` and `.github/actions/publish-dist`, shared with the break-glass `.github/workflows/publish.yml` (a GitHub Release published by a person for a version tag such as `0.3.278`, no `v` prefix) and with `.github/workflows/publish-parity.yml`, which rebuilds the latest PyPI version and compares it with PyPI's files (`verify-parity`).
 
-```bash
-python scripts/pypi-release.py release {INSPECT_AI_VERSION}
-```
-
-Either path downloads the **glibc** binaries from S3 into `src/inspect_ai/binaries/`, bundles them into the wheel as package data, and publishes to PyPI. The sdist and wheel are both built from the checkout (`python -m build --sdist --wheel`), so `MANIFEST.in` can leave the binaries out of the sdist and the wheel still gets them. The musl variants are intentionally **not** bundled — they live on S3 and are fetched at runtime when a musl sandbox is detected (keeps the wheel small for the common case).
+The build downloads the **glibc** binaries from S3 into `src/inspect_ai/binaries/`, bundles them into the wheel as package data, and publishes to PyPI. The sdist and wheel are both built from the checkout (`python -m build --sdist --wheel`), so `MANIFEST.in` can leave the binaries out of the sdist and the wheel still gets them. The musl variants are intentionally **not** bundled — they live on S3 and are fetched at runtime when a musl sandbox is detected (keeps the wheel small for the common case).
 
 ## How binaries are resolved at runtime
 
@@ -323,4 +347,4 @@ The install state detection (`_get_install_state`) determines which tiers are at
 | `src/inspect_ai/tool/_sandbox_tools_utils/build_executable.py` | Runs inside Docker container |
 | `src/inspect_ai/tool/_sandbox_tools_utils/validate_distros.py` | Cross-distro validation |
 | `src/inspect_ai/tool/_sandbox_tools_utils/sandbox.py` | Runtime resolution and injection |
-| `scripts/pypi-release.py` | PyPI release script (downloads from S3) |
+| `scripts/pypi-release.py` | Build and check steps for the PyPI workflows (downloads from S3) |

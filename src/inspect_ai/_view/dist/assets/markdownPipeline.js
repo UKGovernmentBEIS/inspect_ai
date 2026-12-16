@@ -1437,7 +1437,7 @@ var LinkifyIt = class {
 };
 // ../../node_modules/.pnpm/punycode.js@2.3.1/node_modules/punycode.js/punycode.es6.js
 /** Highest positive signed 32-bit float value */
-var maxInt = 2147483647;
+var maxInt = 0x7fffffff;
 /** Bootstring parameters */
 var base = 36;
 var tMin = 1;
@@ -5551,10 +5551,22 @@ var MarkdownItCallable = callable(MarkdownIt);
 /**
 * Pure functions for the markdown rendering pipeline.
 * Extracted for testability (no CSS/React imports).
-*/ var mathjaxPluginPromise = null;
+*/ var property = (value, key) => typeof value === "object" && value !== null || typeof value === "function" ? Reflect.get(value, key) : void 0;
+var escapeMathJaxSerializer = () => {
+	const parser = property(property(property(property(Reflect.get(globalThis, "MathJax"), "startup"), "adaptor"), "parser"), "constructor");
+	if (typeof parser !== "function") throw new Error("MathJax lite parser not found");
+	for (const unescaped of ["CDATA_ATTR", "PCDATA"]) {
+		if (typeof Reflect.get(parser, unescaped) !== "object") throw new Error(`MathJax lite parser has no ${unescaped}`);
+		Reflect.set(parser, unescaped, {});
+	}
+};
+var mathjaxPluginPromise = null;
 var getMathjaxPlugin = () => {
 	if (!mathjaxPluginPromise) {
-		const loading = __vitePreload(() => import("./dist.js").then((m) => m.default), __vite__mapDeps([0,1,2,3]), import.meta.url);
+		const loading = __vitePreload(() => import("./dist.js").then((m) => {
+			escapeMathJaxSerializer();
+			return m.default;
+		}), __vite__mapDeps([0,1,2,3]), import.meta.url);
 		loading.catch(() => {
 			if (mathjaxPluginPromise === loading) mathjaxPluginPromise = null;
 		});
@@ -5566,10 +5578,18 @@ var MATHJAX_STYLE = /^(\s*<span id="mjx-[a-f0-9]+">\s*)<style>[\s\S]*?<\/style>/
 var withoutMathJaxStyle = (html) => html.replace(MATHJAX_STYLE, "$1");
 var hasMathContent = (text) => text.includes("$") || text.includes("\\(") || text.includes("\\[");
 var mdInstanceCache = {};
-/** Unescape HTML entities within math token content before MathJax processing.
-*  This is safe because MathJax renders TeX to SVG/MathML, not raw HTML. */ var unescapeHtmlForMath = (content) => {
+/** Unescape HTML entities within math token content before MathJax processing. */ var unescapeHtmlForMath = (content) => {
 	return content.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/&apos;/g, "'").replace(/&quot;/g, "\"");
 };
+var kMathOutputs = Symbol("mathOutputs");
+var kMathPlaceholder = /\0(\d+)\0/g;
+var stashMathOutput = (env, html) => {
+	const outputs = env?.[kMathOutputs];
+	if (!Array.isArray(outputs)) return html;
+	outputs.push(html);
+	return `\0${outputs.length - 1}\0`;
+};
+var restoreMathOutput = (html, outputs) => html.replace(kMathPlaceholder, (match, index) => outputs[Number(index)] ?? match);
 var getMarkdownInstance = async (renderer, contentHasMath) => {
 	const useMath = (renderer === "full" || renderer === "fragment") && !!contentHasMath;
 	const cacheKey = `${renderer}:${useMath ? "1" : "0"}`;
@@ -5609,18 +5629,15 @@ var getMarkdownInstance = async (renderer, contentHasMath) => {
 	if (useMath) {
 		const mathjaxPlugin = await getMathjaxPlugin();
 		md.use(mathjaxPlugin);
-		const origInline = md.renderer.rules.math_inline;
-		const origBlock = md.renderer.rules.math_block;
-		if (origInline) md.renderer.rules.math_inline = (tokens, idx, options, env, self) => {
-			const token = tokens[idx];
-			if (token) token.content = unescapeHtmlForMath(token.content);
-			return withoutMathJaxStyle(origInline(tokens, idx, options, env, self));
-		};
-		if (origBlock) md.renderer.rules.math_block = (tokens, idx, options, env, self) => {
-			const token = tokens[idx];
-			if (token) token.content = unescapeHtmlForMath(token.content);
-			return withoutMathJaxStyle(origBlock(tokens, idx, options, env, self));
-		};
+		for (const rule of ["math_inline", "math_block"]) {
+			const original = md.renderer.rules[rule];
+			if (!original) continue;
+			md.renderer.rules[rule] = (tokens, idx, options, env, self) => {
+				const token = tokens[idx];
+				if (token) token.content = unescapeHtmlForMath(unprotectMarkdown(token.content));
+				return stashMathOutput(env, withoutMathJaxStyle(original(tokens, idx, options, env, self)));
+			};
+		}
 	}
 	mdInstanceCache[cacheKey] = md;
 	return md;
@@ -5737,13 +5754,15 @@ var renderFullPipelineMarkdown = async (markdown, renderer) => {
 	const protectedContent = protectBackslashesInLatex(markdown);
 	const preparedForMarkdown = restoreBackslashesForLatex(protectMarkdown(preRenderText(escapeHtmlCharacters(protectedContent))));
 	let html = preparedForMarkdown;
+	const mathOutputs = [];
 	try {
-		html = (await getMarkdownInstance(renderer, hasMathContent(markdown))).render(preparedForMarkdown);
+		html = (await getMarkdownInstance(renderer, hasMathContent(markdown))).render(preparedForMarkdown, { [kMathOutputs]: mathOutputs });
 	} catch (ex) {
+		mathOutputs.length = 0;
 		console.log("Unable to markdown render content");
 		console.error(ex);
 	}
-	return unescapeSupHtmlEntities(unescapeCodeHtmlEntities(unprotectMarkdown(html)));
+	return restoreMathOutput(unescapeSupHtmlEntities(unescapeCodeHtmlEntities(unprotectMarkdown(html))), mathOutputs);
 };
 var renderTextOnlyMarkdown = async (markdown) => {
 	try {
@@ -8532,12 +8551,21 @@ var MATHJAX_ATTRS = [
 ];
 var URL_ATTRIBUTES = /* @__PURE__ */ new Set([
 	"action",
-	"background",
 	"formaction",
 	"href",
 	"poster",
 	"src",
 	"xlink:href"
+]);
+var PAINT_ATTRIBUTES = /* @__PURE__ */ new Set([
+	"clip-path",
+	"fill",
+	"filter",
+	"marker-end",
+	"marker-mid",
+	"marker-start",
+	"mask",
+	"stroke"
 ]);
 var BOX_LONGHANDS = [
 	"overflow-x",
@@ -8603,6 +8631,7 @@ var PURIFY_CONFIG = {
 	ALLOW_DATA_ATTR: true,
 	ALLOW_UNKNOWN_PROTOCOLS: false,
 	FORBID_ATTR: [
+		"background",
 		"overflow",
 		"srcdoc",
 		"srcset"
@@ -8641,15 +8670,20 @@ var installHooks = (purify) => {
 			sanitizeStyleAttributeHook(node, hookEvent);
 			return;
 		}
-		if (hookEvent.attrName === "src" && isImgElement(node)) {
-			const canonical = safeImgSrc(hookEvent.attrValue);
+		if (hookEvent.attrName === "src") {
+			const canonical = isImgElement(node) ? safeImgSrc(hookEvent.attrValue) : void 0;
 			if (canonical === void 0) {
 				hookEvent.keepAttr = false;
 				node.removeAttribute(hookEvent.attrName);
 			} else hookEvent.attrValue = canonical;
 			return;
 		}
-		if (URL_ATTRIBUTES.has(hookEvent.attrName) && !isSafeUrlAttribute(hookEvent.attrValue)) {
+		if ((hookEvent.attrName === "href" || hookEvent.attrName === "xlink:href") && node.localName !== "a" && !hookEvent.attrValue.trim().startsWith("#")) {
+			hookEvent.keepAttr = false;
+			node.removeAttribute(hookEvent.attrName);
+			return;
+		}
+		if (URL_ATTRIBUTES.has(hookEvent.attrName) && !isSafeUrlAttribute(hookEvent.attrValue) || PAINT_ATTRIBUTES.has(hookEvent.attrName) && !isSafePaintValue(hookEvent.attrName, hookEvent.attrValue)) {
 			hookEvent.keepAttr = false;
 			node.removeAttribute(hookEvent.attrName);
 		}
@@ -8682,6 +8716,8 @@ var isImgElement = (node) => node.tagName.toLowerCase() === "img";
 	if (/[<>"'`]/.test(value.trim())) return;
 	return canonicalImageSource(value);
 };
+var LOCAL_URL_REFERENCE = /url\([ \t\n\r\f]*(['"]?)#[-\w]*\1[ \t\n\r\f]*\)/gi;
+var isSafePaintValue = (attribute, value) => isSafeStyleValue(attribute, value.replace(LOCAL_URL_REFERENCE, ""));
 var isSafeUrlAttribute = (value) => {
 	const trimmed = value.trim();
 	if (!trimmed) return true;
@@ -8717,7 +8753,7 @@ var safeDeclarations = (style) => {
 };
 var isSafeStyleValue = (property, value) => {
 	if (UNSAFE_CSS_PATTERN.test(value) || RAW_CSS_REJECT_PATTERN.test(value)) return false;
-	for (const call of value.matchAll(/([-\w]*)\s*\(/g)) if (!SAFE_CSS_FUNCTIONS.has((call[1] ?? "").toLowerCase())) return false;
+	for (const call of value.matchAll(/(?<![-\w])([-\w]*)\(/g)) if (!SAFE_CSS_FUNCTIONS.has((call[1] ?? "").toLowerCase())) return false;
 	if (property.startsWith("overflow") && /\bvisible\b/.test(value)) return false;
 	if (property.startsWith("margin") && /(?:^|\s)-/.test(value)) return false;
 	return true;

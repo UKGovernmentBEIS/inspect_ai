@@ -310,6 +310,61 @@ def test_eval_sample_limit_values_reflect_final_retry_attempt() -> None:
     assert sample.token_limit_usage == 25
 
 
+def test_unpriced_model_under_a_cost_limit_fails_the_sample_after_its_retry() -> None:
+    from test_helpers.limits import priced_models
+
+    from inspect_ai.model import ModelOutput, ModelUsage, get_model
+    from inspect_ai.util._limit import UnmeteredCallError
+
+    calls: list[str] = []
+
+    def outputs(model: str) -> Callable[..., ModelOutput]:
+        def output(*args: Any) -> ModelOutput:
+            calls.append(model)
+            output = ModelOutput.from_content(model, "hi")
+            output.usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+            return output
+
+        return output
+
+    priced = get_model("mockllm/model", custom_outputs=outputs("mockllm/model"))
+    unpriced = get_model("mockllm/unpriced", custom_outputs=outputs("mockllm/unpriced"))
+
+    @solver
+    def priced_then_unpriced() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await priced.generate("hi")
+            await unpriced.generate("hi")
+            return state
+
+        return solve
+
+    with priced_models({"model": 1.0}):
+        [log] = eval(
+            Task(
+                dataset=[Sample(input="hi")],
+                solver=priced_then_unpriced(),
+                cost_limit=1.0,
+            ),
+            model=priced,
+            retry_on_error=1,
+            display="none",
+        )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message.startswith(
+        "cost_limit requires cost data for every model called under it. "
+        "No cost data for 'mockllm/unpriced'."
+    )
+    assert UnmeteredCallError.__name__ in sample.error.traceback
+    # retried as a sample error: each attempt repeats its priced call, and
+    # neither sends the unpriced one
+    assert sample.error_retries is not None and len(sample.error_retries) == 1
+    assert calls == ["mockllm/model", "mockllm/model"]
+
+
 def _peak_model_concurrency(max_tasks: int | None) -> int:
     """Run one task against two models and return the peak concurrent models.
 
@@ -3421,6 +3476,115 @@ def test_eval_raising_early_stopping_hook_keeps_sample_counted() -> None:
     assert observed == [((0, 1, 0), True)]
 
 
+@pytest.mark.parametrize("task_retry_attempts", [0, 2])
+async def test_eval_task_retry_preserves_token_usage(
+    task_retry_attempts: int, tmp_path: Path
+) -> None:
+    from inspect_ai.log import read_eval_log_async
+    from inspect_ai.model import ModelOutput, ModelUsage, get_model
+
+    calls = 0
+
+    @solver
+    def generate_then_fail() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            nonlocal calls
+            await get_model(role="helper", required=True).generate("hello")
+            calls += 1
+            if calls <= task_retry_attempts:
+                raise ValueError("fail after generation")
+            return state
+
+        return solve
+
+    model_name = "mockllm/helper"
+    output = ModelOutput.from_content(model_name, "hello")
+    output.usage = ModelUsage(input_tokens=10, output_tokens=5, total_tokens=15)
+    expected_calls = 1 + task_retry_attempts
+    helper = get_model(
+        model_name, custom_outputs=[output] * expected_calls, memoize=False
+    )
+
+    (log,) = await eval_async(
+        Task(
+            dataset=[Sample(input="hello")],
+            solver=generate_then_fail(),
+        ),
+        model="mockllm/model",
+        model_roles={"helper": helper},
+        log_dir=str(tmp_path),
+        task_retry_attempts=task_retry_attempts,
+        ctl_server=False,
+    )
+    assert log.status == "success"
+    assert calls == expected_calls
+    saved = await read_eval_log_async(log.location)
+    expected_usage = ModelUsage(
+        input_tokens=10 * calls,
+        output_tokens=5 * calls,
+        total_tokens=15 * calls,
+    )
+    assert saved.stats.model_usage == {model_name: expected_usage}
+    assert saved.stats.role_usage == {"helper": expected_usage}
+
+
+@pytest.mark.parametrize("reuse_sample", [False, True])
+async def test_eval_task_retry_preserves_token_usage_after_log_finish_failure(
+    reuse_sample: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai.log import read_eval_log_async
+    from inspect_ai.log._recorders.eval import ZipLogFile
+    from inspect_ai.model import ModelOutput, ModelUsage, get_model
+
+    flush = ZipLogFile.flush
+    failed_log: ZipLogFile | None = None
+
+    async def fail_first_attempt_finish(log: ZipLogFile, fsync: bool = False) -> None:
+        nonlocal failed_log
+        if fsync:
+            if failed_log is None:
+                failed_log = log
+            # Both the success write and the error write fail on this attempt.
+            if log is failed_log:
+                await anyio.lowlevel.checkpoint()
+                raise OSError("storage unavailable at finish")
+        await flush(log, fsync=fsync)
+
+    monkeypatch.setattr(ZipLogFile, "flush", fail_first_attempt_finish)
+
+    calls = 0
+
+    @solver
+    def generate_with_helper() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            nonlocal calls
+            await get_model(role="helper", required=True).generate("hello")
+            calls += 1
+            return state
+
+        return solve
+
+    model_name = "mockllm/helper"
+    output = ModelOutput.from_content(model_name, "hello")
+    output.usage = ModelUsage(input_tokens=10, output_tokens=5, total_tokens=15)
+    helper = get_model(model_name, custom_outputs=[output, output], memoize=False)
+    (log,) = await eval_async(
+        Task(dataset=[Sample(input="hello")], solver=generate_with_helper()),
+        model="mockllm/model",
+        model_roles={"helper": helper},
+        log_dir=str(tmp_path),
+        # Flush the completed sample before the injected failure only in the reuse case.
+        log_buffer=1 if reuse_sample else 100,
+        task_retry_attempts=1,
+        ctl_server=False,
+    )
+    assert log.status == "success"
+    assert calls == (1 if reuse_sample else 2)
+    saved = await read_eval_log_async(log.location)
+    assert saved.stats.model_usage[model_name].total_tokens == 15 * calls
+    assert saved.stats.role_usage["helper"].total_tokens == 15 * calls
+
+
 def test_retry_attempt_dying_in_checkpoint_copy_leaves_no_log(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -3458,6 +3622,7 @@ def test_retry_attempt_dying_in_checkpoint_copy_leaves_no_log(
     @solver
     def fail_first() -> Solver:
         async def solve(state: TaskState, generate: Generate) -> TaskState:
+            state = await generate(state)
             attempts["n"] += 1
             if attempts["n"] == 1:
                 raise RuntimeError("first attempt fails")
@@ -3478,6 +3643,10 @@ def test_retry_attempt_dying_in_checkpoint_copy_leaves_no_log(
 
     assert len(logs) == 1
     assert logs[0].status == "success"
+    assert logs[0].samples is not None
+    (sample,) = logs[0].samples
+    tokens = sample.model_usage["mockllm/model"].total_tokens
+    assert logs[0].stats.model_usage["mockllm/model"].total_tokens == 2 * tokens
     # attempt 1 errored (has a log); attempt 2 died in the copy (no log);
     # attempt 3 succeeded (has a log)
     assert len(list_eval_logs(str(tmp_path))) == 2
