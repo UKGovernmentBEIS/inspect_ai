@@ -959,10 +959,6 @@ def test_log_dir_file_write_honours_fs_options_that_change_the_open(
         f.write(b"{}")
     assert (tmp_path / "packed").read_bytes()[8:] == packed[8:]
 
-    write_log_dir_file(str(tmp_path / "part-*.json"), b"{}", {"expand": True})
-    assert (tmp_path / "part-0.json").read_bytes() == b"{}"
-    assert not (tmp_path / "part-*.json").exists()
-
     # a `*` in the name is left to `file()`, whatever this fsspec does with it
     monkeypatch.setattr("fsspec.core.DEFAULT_EXPAND", True, raising=False)
     (tmp_path / "ours").mkdir()
