@@ -319,39 +319,58 @@ def test_package_check_rejects_other_manifests_and_publish_settings(
 
 @pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
 @pytest.mark.parametrize("prerelease", [False, True])
-@pytest.mark.parametrize("matches", [True, False])
+@pytest.mark.parametrize(
+    "name,version,exit_code,error",
+    [
+        ("@meridianlabs/log-viewer", None, 0, None),
+        ("@meridianlabs/log-viewer", "0.3.284", 0, "@meridianlabs/log-viewer@0.3.284"),
+        ("@meridianlabs/other", None, 0, "@meridianlabs/other@"),
+        # npm fails the dry-run (e.g. the version exists) after printing JSON.
+        ("@meridianlabs/log-viewer", None, 1, None),
+    ],
+)
 def test_publish_checks_what_npm_reads_and_pins_the_registry(
-    tmp_path: pathlib.Path, prerelease: bool, matches: bool
+    tmp_path: pathlib.Path,
+    prerelease: bool,
+    name: str,
+    version: str | None,
+    exit_code: int,
+    error: str | None,
 ) -> None:
-    version = "0.3.286-beta.1" if prerelease else "0.3.285"
+    expected_version = "0.3.286-beta.1" if prerelease else "0.3.285"
     stub = tmp_path / "npm"
     stub.write_text(
         '#!/bin/bash\nprintf "%q " "$@" >> calls; echo >> calls\n'
-        '[[ " $* " != *" --dry-run "* ]] || jq -n --arg v "$REPORTED" '
-        '\'{"@meridianlabs/log-viewer": {name: "@meridianlabs/log-viewer", version: $v}}\'\n'
+        '[[ " $* " == *" --dry-run "* ]] || exit 0\n'
+        'jq -n --arg n "$REPORTED_NAME" --arg v "$REPORTED_VERSION" '
+        "'{($n): {name: $n, version: $v}}'\n"
+        'exit "$NPM_EXIT"\n'
     )
     stub.chmod(0o755)
     publish = next(s for s in job_steps("publish") if s.get("name") == "Publish to NPM")
     expression = "${{ inputs.prerelease && '--tag beta' || '' }}"
     script = publish["run"].replace(expression, "--tag beta" if prerelease else "")
     result = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", script],
+        # The default Actions shell is `bash -e {0}`, without pipefail.
+        ["bash", "-e", "-c", script],
         cwd=tmp_path,
         env={
             **os.environ,
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
             "TARBALL": "/npm-package/pkg.tgz",
             "NAME": "@meridianlabs/log-viewer",
-            "VERSION": version,
-            "REPORTED": version if matches else "0.3.284",
+            "VERSION": expected_version,
+            "REPORTED_NAME": name,
+            "REPORTED_VERSION": version or expected_version,
+            "NPM_EXIT": str(exit_code),
         },
         capture_output=True,
         text=True,
     )
-    assert (result.returncode == 0) is matches, result.stdout + result.stderr
-    assert (
-        "::error::npm reads '@meridianlabs/log-viewer@0.3.284'" in result.stdout
-    ) is not matches
+    published = exit_code == 0 and error is None
+    assert (result.returncode == 0) is published, result.stdout + result.stderr
+    if error:
+        assert f"::error::npm reads '{error}" in result.stdout
     calls = [
         shlex.split(line) for line in (tmp_path / "calls").read_text().splitlines()
     ]
@@ -360,5 +379,5 @@ def test_publish_checks_what_npm_reads_and_pins_the_registry(
     command += " --@meridianlabs:registry=https://registry.npmjs.org/"
     expected = command.split() + (["--tag", "beta"] if prerelease else [])
     assert calls == [expected + ["--dry-run", "--json"]] + (
-        [expected] if matches else []
+        [expected] if published else []
     )

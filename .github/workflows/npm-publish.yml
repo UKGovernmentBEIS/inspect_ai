@@ -229,6 +229,7 @@ jobs:
           NAME: ${{ steps.package.outputs.name }}
           VERSION: ${{ steps.package.outputs.version }}
         run: |
+          set -o pipefail
           publish() {
             npm publish "$TARBALL" --ignore-scripts --access public --registry https://registry.npmjs.org/ \
               --@meridianlabs:registry=https://registry.npmjs.org/ ${{ inputs.prerelease && '--tag beta' || '' }} "$@"
