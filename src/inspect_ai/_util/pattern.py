@@ -22,14 +22,96 @@
 # letter (`B/b`) is not a hedge. With no choice list, a single-letter word at
 # the end (`B; I.`) also counts as a letter, and `N/A` is not matched. Its
 # `[ \t]*+` runs are possessive so a long run of spaces is scanned once.
+#
+# Models sometimes wrap their answer in markdown or LaTeX (`**A**`, `__A__`,
+# `*A*`, `_A_`, `` `A` ``, `$A$`), or put a `$` before it (`$C`). Each pattern
+# captures the bare answer in those cases. The opening wrapper is optional and
+# sits outside the capture group, so each pattern still has a single group,
+# read by callers as `group(1)`. It is only consumed when the lookahead before
+# it (`_wrapped_ahead`) sees a closed pair, or `$` and one letter, so an
+# unclosed or mismatched wrapper (`**A`, `**A__`) keeps its previous result.
+# Once the opener is consumed, the capture starts right after a wrapper
+# character, which tells the wrapped form from a plain answer.
 _LETTER_SEPARATOR = r"(?:[/&;+|]|,(?:[ \t]*+(?:or|and)\b)?|(?:or|and)\b)"
+
+# Wrapper pairs, longest first. A single `*` or `_` must not be half of a
+# `**` or `__`, so `***A***` is not read as wrapped.
+_WRAPPER_PAIRS = [
+    (r"\*\*", r"\*\*"),
+    (r"__", r"__"),
+    (r"\x60", r"\x60"),
+    (r"\$", r"\$"),
+    (r"(?<!\*)\*(?!\*)", r"(?<!\*)\*(?!\*)"),
+    (r"(?<!_)_(?!_)", r"(?<!_)_(?!_)"),
+]
+_OPEN_WRAPPER = r"(?:\*\*|__|\x60|\$|(?<!\*)\*(?!\*)|(?<!_)_(?!_))"
+_AFTER_OPEN_WRAPPER = r"(?<=[*_\x60$])"
+_NOT_AFTER_OPEN_WRAPPER = r"(?<![*_\x60$])"
+# Closing wrapper of a wrapped answer. The lookahead has already checked that
+# the pair matches, so any wrapper is the right closer here. It is consumed
+# only after content that does not end in a wrapper character, so a plain
+# answer ending in one (`yes**`) keeps it.
+_CLOSE_WRAPPER = r"(?:(?<=[^*_\x60$])(?:\*\*|__|[*_\x60$]))?"
+
+
+def _wrapped_ahead(content: str, end: str) -> str:
+    """Lookahead: a closed wrapper around `content`, or `$` and one letter."""
+    pairs = "|".join(o + content + c for o, c in _WRAPPER_PAIRS)
+    return r"(?:(?:" + pairs + r"|\$[A-Za-z](?![A-Za-z]))" + end + r")"
+
+
+def _optional_open_wrapper(content: str, end: str) -> str:
+    """Optional opening wrapper, consumed only for a wrapped answer."""
+    return r"(?:(?=" + _wrapped_ahead(content, end) + r")" + _OPEN_WRAPPER + r")?"
+
+
+# LETTER: a wrapped letter is read only when nothing but optional punctuation
+# follows it on its line, so `**A** or **B**` is not read as `A`.
+_LETTER_WRAPPED_END = r"(?=[.!?,;:]?\s*(?:\r?\n|$))"
 ANSWER_PATTERN_LETTER = (
-    r"(?is)ANSWER\s*:\s*([A-Za-z])"
+    r"(?is)ANSWER\s*:\s*"
+    + _optional_open_wrapper(r"[A-Za-z]", _LETTER_WRAPPED_END)
+    + r"([A-Za-z])(?:"
+    + r"(?<=[*_\x60$][A-Za-z])"
+    + r"(?:\*\*|__|[*_\x60$])?"
+    + _LETTER_WRAPPED_END
+    + r"|"
+    + r"(?<![*_\x60$][A-Za-z])"
+    + r")"
     rf"(?![ \t]*+{_LETTER_SEPARATOR}[ \t]*+(?!\1)[A-Za-z]"
     rf"(?=[ \t]*+(?:{_LETTER_SEPARATOR}|[.!?,)`]?[*_]*[.!?,)`]?[ \t]*(?:\r?\n|$))))"
     r"(?:[^\w]|\n|$)(?!.*ANSWER\s*:)"
 )
+
+# WORD: the answer is a single token at the end of its line.
+_WORD_END = r"(?=[.,;:!?]?(?:\s*(?:\n|$)))"
 ANSWER_PATTERN_WORD = (
-    r"(?is)ANSWER\s*:\s*(\S+?)(?=[.,;:!?]?\s*(?:\n|$))(?!.*ANSWER\s*:)"
+    r"(?is)ANSWER\s*:\s*"
+    + _optional_open_wrapper(r"[^\s*_\x60$]+?", _WORD_END)
+    + r"((?:"
+    + _AFTER_OPEN_WRAPPER
+    + r"[^\s*_\x60$]+?|"
+    + _NOT_AFTER_OPEN_WRAPPER
+    # the lookahead keeps the lazy plain capture from stopping before a
+    # trailing wrapper character that the optional closing wrapper could take
+    + r"\S+?"
+    + _WORD_END
+    + r"))"
+    + _CLOSE_WRAPPER
+    + _WORD_END
+    + r"(?!.*ANSWER\s*:)"
 )
-ANSWER_PATTERN_LINE = r"(?i)ANSWER\s*+:\s*+(\S[^\n]*+)\s*+\Z"
+
+# LINE: the rest of the last line.
+_LINE_END = r"(?=\s*+\Z)"
+ANSWER_PATTERN_LINE = (
+    r"(?i)ANSWER\s*+:\s*+"
+    + _optional_open_wrapper(r"[^\s*_\x60$][^\n*_\x60$]*?", _LINE_END)
+    + r"((?:"
+    + _AFTER_OPEN_WRAPPER
+    + r"[^\s*_\x60$][^\n*_\x60$]*?|"
+    + _NOT_AFTER_OPEN_WRAPPER
+    + r"\S[^\n]*+(?=\s*+\Z)))"
+    + _CLOSE_WRAPPER
+    + r"\s*+\Z"
+)
