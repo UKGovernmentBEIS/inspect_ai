@@ -319,6 +319,11 @@ Documentation = "https://inspect.aisi.org.uk/"
 [project.scripts]
 inspect = "inspect_ai._cli.main:main"
 
+[tool.typos.default]
+# Release Please links each changelog entry to its commit by short hash, and
+# typos reads the letters in some hashes as a misspelled word.
+extend-ignore-re = ["\\(\\[[0-9a-f]{7,40}\\]\\(https://github\\.com/[^)]+/commit/[0-9a-f]{40}\\)\\)"]
+
 [tool.typos.default.extend-words]
 ba = "ba"
 ser = "ser"
