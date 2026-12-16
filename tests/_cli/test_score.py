@@ -403,10 +403,13 @@ async def test_score_refuses_a_linked_output_before_scoring(
             stream=stream,
         )
 
-    shown = Text.from_markup(str(refused.value.message)).plain
-    assert "symbolic link" in shown and link.name in shown
-    # scoring the log the link points to would be another log's scores
-    assert "Keep the same input log" in shown
+    # The only advice is a new filename. The log a separate link points to is
+    # another log: scoring it gives its scores, and a streamed scoring written
+    # to it keeps its sample summaries.
+    assert Text.from_markup(str(refused.value.message)).plain == (
+        f"The output path {link} is a symbolic link. Keep the same input log "
+        "and use --output-file with a new filename."
+    )
     assert link.is_symlink() and real.read_bytes() == original
     assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
         {"latest[draft].eval", "real.eval", log_file.name}
