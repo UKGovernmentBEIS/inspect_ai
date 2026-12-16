@@ -383,41 +383,30 @@ retry seeding already use, and live streamed completion
 (`complete_sample_streaming()`) appends the members in the same step as the
 streamed body, whose transcript streaming is unchanged; either way the recorder
 appends one member for each distinct digest in the listing (two names with equal
-content share it) and then the record, in one step under the writer's lock, and
-evicting a queued record with the same key, as the streamed path does. Each such
-record adds its own summary journal entry, journaled as the write-at-once path
-does today: synchronously under the writer's lock, with a scan of the summaries
-accumulated so far, so a run with many artifact-bearing samples spends summary
-time that grows with the number of samples per record, and a summary read that
-is not cached reads each such journal entry separately (one request per entry on
-a remote log). Records without artifacts are queued as today. This writes only
-into the local temp zip and adds no flush: the record is published by the next
-existing flush that includes it, routinely the batch or the 60-second timer, and
-sooner when another existing flush (a config update, for example) runs first
-(decision: Ransom, 2026-12-16). Members reach the zip only with the record that
-lists them, so a flush never copies a record without the members its write
-carried: an attempt's sealed members, or for a parsed copy the listed members
-its source held. A record written at once stays readable by its id and epoch
-through the recorder's buffered-sample read until it is flushed, as a queued
-record is today, including when its member name was normalized. Compressing and
-copying the members runs off the event loop in bounded chunks, so artifact
-payloads never block the event loop (the flushes that then publish the grown log
-copy it as flushes do today, a non-S3 remote flush on the event loop; costs are
-under Compatibility); what holds the zip writer meanwhile (other record writes,
-flushes, and the control channel's summary and buffered-sample reads that the
-recorder serves) waits for it, and since a completing sample holds its slot
-through the append, a large append can delay the admission of the next sample,
-as a large flush does today. A failure in that step (a full disk while
-appending, a compression error) is a failure to persist the log, as a failure
-writing the record is today, not an artifact error the sample can record: by
-then the sample has finished (decision: Ransom, 2026-12-15). The runner logs an
-errored or cancelled attempt's record under a shielded scope, so when an eval is
-aborted or shut down while such records are still being logged, it waits for
-their artifact appends to finish, one at a time through the zip writer. A
-successful attempt's record is not logged under a shielded scope, so a
-cancellation during its append drops the record (by the failed-append rule
-below) after the sample completed and was scored; the attempt is then not
-available for reuse, and a retry runs the sample again.
+content share it) and then the record, in one step under the writer's lock,
+evicting a queued record with the same key, as the streamed path does, and
+journaling the record's own summary entry as that path does. Records without
+artifacts are queued as today. This writes only into the local temp zip and
+adds no flush: the record is published by the next existing flush that includes
+it, routinely the batch or the 60-second timer, and sooner when another existing
+flush (a config update, for example) runs first (decision: Ransom, 2026-12-16).
+Members reach the zip only with the record that lists them, so a flush never
+copies a record without the members its write carried: an attempt's sealed
+members, or for a parsed copy the listed members its source held. A record
+written at once stays readable through the recorder's buffered-sample read
+until it is flushed, as a queued record is today. Compressing and copying the
+members runs off the event loop in bounded chunks; what holds the zip writer
+meanwhile (other record writes, flushes, and the recorder-served reads) waits
+for it, as it waits for a large flush today. A failure in that step (a full
+disk while appending, a compression error) is a failure to persist the log, as
+a failure writing the record is today, not an artifact error the sample can
+record: by then the sample has finished (decision: Ransom, 2026-12-15).
+
+**Cancellation follows the streamed write.** The append runs under the
+recorder's existing shield, as the streamed body write does today: an append
+that completes is published with its members by the next flush, whether or not
+the attempt was cancelled meanwhile; one interrupted before it completes is
+rolled back by the failed-append rule below (decision: Ransom, 2026-12-16).
 
 **A failed append publishes nothing.** A record and its members, from the
 attempt's copies or carried from another log, are appended as one unit: a
@@ -437,18 +426,15 @@ swarm edit (decision: Ransom, 2026-12-14).
   only in the listing, never in a member path.
 - At most 1,000 artifacts per sample, which bounds the listing in the sample's
   JSON. The 1,001st `write()` of a new name raises `ValueError`.
-- Inspect imposes no size limit; members use ZIP64. The limits are the local
-  temp disk and the transport. The temp disk holds the whole growing log,
-  remote or local, artifacts included, plus each artifact's private copy until
-  its record is written; a compaction or a restricted seed's rebuild holds
-  its input and output archives at once. Where an S3 whole-file upload uses
-  fixed 8 MiB parts (the asyncio uploader), its 10,000 parts cap a log at
-  about 78 GiB compressed, and a log a composed flush grew past that fails a
-  later whole upload there (after a compaction, a rebuild, or a failed
-  composition); a composed flush shares the same 10,000 parts between the
-  copied prefix and the uploaded tail, so a large flush onto a large log can
-  fail too, and raising `log_buffer` makes each tail larger. Costs are under
-  Compatibility.
+- Inspect imposes no size limit; members use ZIP64. A log with artifacts is
+  larger, and every existing size, upload, download, memory and disk limit
+  applies to it as to any log of that size, as do the costs of flushing,
+  compacting and reading a log that size; the private copies add each
+  pending artifact's size to the local temp disk until its record is written.
+  Raising `log_buffer` lowers the number of flushes that copy a large log, and
+  keeping artifacts modest keeps the log within those limits (decision:
+  Ransom, 2026-12-16).
+
 ### When the record is written
 
 A sample's record is logged for a successful sample or an errored one, with
@@ -515,7 +501,10 @@ its artifacts associated; every operation that selects members by key (record
 writes, pruning, seeding, recovery) takes the id and epoch from the record. Two
 distinct ids whose sample member names become one under that normalization
 collide as their sample bodies do today, and nothing checks for it; `read()`
-reports a listing whose members are not under its key. `{sha256}` is the
+reports a listing whose members are not under its key. Finding a sample body
+by a name rebuilt from its id (published single-sample reads, a restricted
+seed's selection) misses a body whose name was normalized, even with one id,
+as today; its artifacts stay under its key. `{sha256}` is the
 content's lowercase hex digest. Members use the log's normal compression and
 ZIP64.
 
@@ -574,19 +563,20 @@ stored size) fails the write before the record is published, as any I/O error on
 the source does. A source that no longer exists holds none of the members, so
 they are left out and the listing is carried (a retry whose prior log was
 deleted re-logs the samples it still holds in memory this way); any other error
-opening a source fails the write as any I/O error does. `read()` verifies size
-and digest and raises `ValueError` naming the log, sample and artifact when a
-member is missing or wrong, so a record left without its member (an older
-release's rewrite, outside damage, or a source location that now holds another
-generation of the log) reads its listing as before and fails at `read(name)`,
-and a log with an absent artifact, or one whose bytes are wrong, can still be
-retried, recovered and re-scored (decisions: Ransom, 2026-12-15 and 2026-12-16).
+opening a source fails the write as any I/O error does, an access denial
+included (on S3, a missing key read without list permission is a denial).
+`read()` verifies size and digest and raises `ValueError` naming the log, sample
+and artifact when a member is missing or wrong, so a record left without its
+member (an older release's rewrite, outside damage, or a source location that
+now holds another generation of the log) reads its listing as before and fails
+at `read(name)`, and a log with an absent artifact, or one whose bytes are
+wrong, can still be retried, recovered and re-scored (decisions: Ransom,
+2026-12-15 and 2026-12-16).
 
 **Copies use bounded memory.** No path holds an artifact member in memory to
 copy it, whole-archive rewrites (compaction, a restricted seed's rebuild, a
-remote header-only rewrite) included. The accepted whole-archive buffering of
-remote header-only edits and conditional S3 writes holds the archive, not
-decoded artifacts (Compatibility).
+remote header-only rewrite) included; paths that buffer a whole archive today
+buffer it with the artifacts in it.
 
 - **The eval's own writes.** Each logged record of an attempt that ran names
   the members that attempt wrote, appended with it. A re-run of a sample
@@ -721,13 +711,10 @@ Artifact reads and copies reopen the source location with Inspect's default
 filesystem access and read the member by range, as single-sample reads do, so
 they need that access and random access to the location even when the sample
 was read through a caller-supplied reader or came from a full read that
-downloaded the log. A full read of a
-remote `.eval` log downloads the whole file, artifacts included, as it does
-today; header, summary and single-sample reads never open an artifact member
-(a range read may fetch a few bytes past the member it wants, as today). A
-filesystem that materializes the whole archive to serve a range (a
-`simplecache::` or `memory` chain) fetches every artifact whatever is read, as
-it fetches every sample today.
+downloaded the log. Header, summary and single-sample reads never open an
+artifact member; reads that fetch the whole log (a full remote read, a
+filesystem that materializes the archive to serve a range) fetch the artifacts
+with it, as they fetch every sample today.
 
 ### Re-scoring
 
@@ -739,10 +726,8 @@ reads its artifacts without needing the `EvalSample`; in the sample's own run
 the same call raises `ValueError`, which is `swarm_diff()`'s contract. The
 re-scored record keeps its listing, and the output log carries its artifacts
 by the write-back rule, whether the output is a new `.eval` file or the input.
-Each `read()` returns the whole artifact in memory, so concurrent scorers hold
-as many artifacts at once as they read; `inspect score --stream N` limits how
-many samples are scored concurrently (a bare `--stream` allows up to the
-sample count).
+Each `read()` returns the whole artifact in memory, so scorers running
+concurrently hold every artifact they have read.
 
 ### Older Inspect versions
 
@@ -780,8 +765,10 @@ also states the documented loss cases: a merge of an artifact log written into
 a shard directory leaves its artifacts behind and `--delete-shards` deletes
 them, a later `merge-shards` rebuild drops artifacts written into a merged
 output, and a `.json` retry from an artifact prior fails without guaranteeing
-the prior is kept. The viewer
-shows nothing new; `inspect log dump` prints the listing with each sample.
+the prior is kept, and that a sample recovered after a crash before its record
+was published can keep its scores and its `saved` events without a listing,
+so the listing is what says an artifact is available. The viewer shows
+nothing new; `inspect log dump` prints the listing with each sample.
 
 ## Alternatives considered
 
@@ -926,38 +913,15 @@ a missing listing as no artifacts.
   write. In a sharded run, `write()` raises
   `ArtifactsUnsupportedError`. A sample read with `artifacts` excluded is
   written back without them, as with `events` today.
-- **Cost of large artifacts.** An artifact first reaches a flush once its
-  record is appended (at log time, each such record adding its own summary
-  journal entry), and every flush after that carries it: local flushes
-  copy the whole temp file, most remote filesystems upload the whole log, and
-  S3 uploads only new bytes except on its first upload, while the published
-  log is under the 8 MiB composition minimum, or when composition is
-  unsupported or fails. Where each flush copies the whole file, the bytes an
-  eval copies grow with the log's size times its flush count, so artifacts
-  saved early are copied again at every later flush; raising `log_buffer`
-  lowers the flush count. Each artifact is copied twice locally,
-  into the attempt's temporary copy at `write()` and into the temp zip with its
-  record, so the temp disk holds both copies until the record is written;
-  appending large members holds the zip writer while the record is logged, so
-  other samples' record writes, flushes and recorder-served reads (the control
-  channel's summary and buffered-sample requests included) wait then. A later
-  admission, and any inherited record re-logged mid-run, copies its carried
-  members from its source inside its append, so a remote source's transfer
-  holds the zip writer for its duration and those writes and reads wait for
-  it too.
-  Superseded members' bytes stay below the compaction threshold; a compaction,
-  a restricted seed's rebuild and a remote header rewrite copy every live
-  member, and on S3 the flush after a compaction or rebuild uploads the whole
-  log. A full remote read downloads the artifacts, on S3 into memory first
-  (whole-log `inspect score` included). Remote header-only edits and
-  conditional S3 writes (exclusion, zeroing, viewer edits) hold the whole log
-  in memory (a remote header-only rewrite holds the input and the rebuilt
-  output, about twice the log's size), and a conditional S3 write is one upload
-  of at most 5 GiB. Every artifact member is also a central-directory entry
-  that header, sample and viewer reads parse without opening its content; the
-  viewer reads the central directory in one range, under its 2 GiB read
-  ceiling, so an archive with very many entries can pass that ceiling even
-  when every sample fits.
+- **Cost of large artifacts.** A log with artifacts is larger, and every
+  existing size, upload, download, memory and disk limit of Inspect and the
+  viewer applies to it as to any log of that size ([Names and
+  limits](#names-and-limits)); artifacts saved early are copied again by every
+  later flush that copies the whole log, and raising `log_buffer` lowers that
+  count. Specific to artifacts: each one is held twice on the local temp disk
+  until its record is written, each artifact member adds a central-directory
+  entry, and appending large members, or copying a remote source's members for
+  a later admission, holds the zip writer while it runs.
 - **Downstream.** inspect_swarm's saved-hub and saved-history steps use the new
   API and raise their `inspect-ai` floor to the release that has it; the
   companion swarm edit changes the swarm design's synchronous `swarm_diff()`
