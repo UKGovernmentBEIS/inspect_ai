@@ -1,4 +1,5 @@
 import importlib
+import json
 import typing
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from importlib.metadata import PackageNotFoundError, version
@@ -21,6 +22,7 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import exists, local_path
 from inspect_ai._util.registry import is_registry_object
 from inspect_ai._util.version import has_required_version
+from inspect_ai.util._resource import resource
 
 if TYPE_CHECKING:
     import inspect_sentinel._integration
@@ -320,11 +322,13 @@ def resolve_sentinel_endpoints(endpoints: SentinelEndpoints) -> dict[str, Any]:
         try:
             return dict(read_endpoints(path))
         except ValueError as ex:
-            raise PrerequisiteError(_endpoints_file_error(endpoints, ex)) from None
+            raise PrerequisiteError(
+                _endpoints_file_error(endpoints, path, ex)
+            ) from None
     return dict(endpoints)
 
 
-def _endpoints_file_error(file: str, ex: ValueError) -> str:
+def _endpoints_file_error(file: str, path: str, ex: ValueError) -> str:
     # PyYAML's message quotes the file's text, which may hold a header's
     # value: say where it stopped, and none of what it read
     import yaml
@@ -333,9 +337,27 @@ def _endpoints_file_error(file: str, ex: ValueError) -> str:
     if not isinstance(cause, yaml.YAMLError):
         return str(ex)
     said = f"{file}: could not parse the file"
+    if path.lower().endswith(".json"):
+        # inspect_sentinel reads a file that isn't JSON as YAML, so the YAML
+        # parser's place in a JSON file is rarely the mistake's
+        try:
+            json.loads(resource(path, type="file"))
+        except json.JSONDecodeError as decode:
+            return f"{said} as JSON: {decode.msg} (line {decode.lineno}, column {decode.colno})"
     mark = getattr(cause, "problem_mark", None)
     if mark is not None:
-        said += f" (line {mark.line + 1}, column {mark.column + 1})"
+        where = f"line {mark.line + 1}, column {mark.column + 1}"
+        # what the parser was reading when it stopped began here, as an
+        # unclosed quote does, which may be lines before
+        began = getattr(cause, "context_mark", None)
+        if began is not None and (began.line, began.column) != (
+            mark.line,
+            mark.column,
+        ):
+            where += (
+                f", in what begins at line {began.line + 1}, column {began.column + 1}"
+            )
+        said += f" ({where})"
     return said
 
 

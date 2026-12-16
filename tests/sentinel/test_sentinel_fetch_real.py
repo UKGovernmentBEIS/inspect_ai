@@ -183,7 +183,18 @@ def test_a_monitor_that_returns_nothing_without_a_call_is_not_recorded(
     assert _with_fetches(found) == []
 
 
-@pytest.mark.parametrize("written", ["a mapping value", "an alias", "a tag"])
+SAID = {
+    "a mapping value": "could not parse the file (line 4, column 33)",
+    "an alias": "could not parse the file (line 4, column 20)",
+    "a tag": "could not parse the file (line 4, column 20)",
+    # where the parser stopped is past the end: the quote it began at is given
+    "an unclosed quote": "could not parse the file (line 5, column 1, in what begins at line 4, column 20)",
+    # the JSON parser's place, and not the first tab's, where YAML stops
+    "json": "could not parse the file as JSON: Expecting ',' delimiter (line 4, column 3)",
+}
+
+
+@pytest.mark.parametrize("written", list(SAID))
 def test_an_unparseable_endpoints_file_is_reported_without_its_text(
     ran: dict[str, Any], written: str
 ) -> None:
@@ -191,10 +202,15 @@ def test_an_unparseable_endpoints_file_is_reported_without_its_text(
     assert "failed" not in found, found.get("failed")
     # where the parser stopped, and nothing of the header's value, in the
     # message or in the traceback shown with it
-    assert found["message"] == (
-        f"{found['path']}: could not parse the file (line 4, column {COLUMNS[written]})"
-    )
+    assert found["message"] == f"{found['path']}: {SAID[written]}"
     assert "s3cret" not in found["traceback"]
 
 
-COLUMNS = {"a mapping value": 33, "an alias": 20, "a tag": 20}
+def test_an_endpoints_file_that_parses_and_is_refused_is_reported_as_inspect_sentinel_says(
+    ran: dict[str, Any],
+) -> None:
+    found = ran["unparseable"]["not a syntax error"]
+    assert "failed" not in found, found.get("failed")
+    assert "could not parse" not in found["message"]
+    assert "classifier" in found["message"]
+    assert "s3cret" not in found["message"]

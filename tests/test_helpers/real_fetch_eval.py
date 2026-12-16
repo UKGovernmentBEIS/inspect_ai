@@ -194,36 +194,50 @@ def main(results: str, log_dir: str) -> None:
 
 
 UNPARSEABLE = {
-    "a mapping value": "Bearer s3cret: key",
-    "an alias": "*s3cret",
-    "a tag": "!s3cret",
+    "a mapping value": ("yaml", "Bearer s3cret: key"),
+    "an alias": ("yaml", "*s3cret"),
+    "a tag": ("yaml", "!s3cret"),
+    "an unclosed quote": ("yaml", '"s3cret'),
+    "json": ("json", ""),
+    "not a syntax error": ("yaml", "[s3cret]"),
 }
-"""Header values that PyYAML can't parse, and quotes in what it says of them."""
+"""Endpoints files that can't be read: a header value PyYAML can't parse and quotes in what it says of it, a JSON file indented with tabs that lacks a comma, and a header value that isn't text."""
+
+_JSON = '{\n\t"classifier": {\n\t\t"url": "https://c.test"\n\t\t"headers": {"Authorization": "s3cret"}\n\t}\n}\n'
 
 
 def _unparseable(directory: Path) -> dict[str, Any]:
-    """What is said of each endpoints file that can't be parsed, with the traceback as it would be shown."""
+    """What is said of each endpoints file that can't be read, with the traceback as it would be shown."""
+    found: dict[str, Any] = {}
+    for number, (name, (kind, value)) in enumerate(UNPARSEABLE.items()):
+        try:
+            found[name] = _said_of(directory, f"unparseable-{number}.{kind}", value)
+        except Exception:
+            # as a case is: one that can't run doesn't hide the rest
+            found[name] = {"failed": traceback.format_exc()}
+    return found
+
+
+def _said_of(directory: Path, file: str, value: str) -> dict[str, Any]:
     from inspect_ai._sentinel._config import resolve_sentinel_endpoints
     from inspect_ai._util.error import PrerequisiteError
 
-    found: dict[str, Any] = {}
-    for number, (name, value) in enumerate(UNPARSEABLE.items()):
-        path = directory / f"unparseable-{number}.yaml"
-        path.write_text(
-            f"classifier:\n  url: https://c.test\n  headers:\n    Authorization: {value}\n"
-        )
-        try:
-            resolve_sentinel_endpoints(str(path))
-            found[name] = {"failed": "the file was read"}
-        except PrerequisiteError as ex:
-            found[name] = {
-                "path": str(path),
-                "message": str(ex.message),
-                "traceback": traceback.format_exc(),
-            }
-        except Exception:
-            found[name] = {"failed": traceback.format_exc()}
-    return found
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / file
+    path.write_text(
+        _JSON
+        if file.endswith(".json")
+        else f"classifier:\n  url: https://c.test\n  headers:\n    Authorization: {value}\n"
+    )
+    try:
+        resolve_sentinel_endpoints(str(path))
+    except PrerequisiteError as ex:
+        return {
+            "path": str(path),
+            "message": str(ex.message),
+            "traceback": traceback.format_exc(),
+        }
+    return {"failed": "the file was read"}
 
 
 if __name__ == "__main__":
