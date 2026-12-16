@@ -363,9 +363,13 @@ async def test_score_stream_in_place_failure_leaves_the_log_unchanged(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("separate_output", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 async def test_score_refuses_a_linked_output_before_scoring(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, stream: bool
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    separate_output: bool,
 ) -> None:
     log = await read_eval_log_async(str(LOG_SCORED))
     real = tmp_path / "real.eval"
@@ -374,6 +378,11 @@ async def test_score_refuses_a_linked_output_before_scoring(
     # square brackets in the name must survive the message's Rich markup
     link = tmp_path / "latest[draft].eval"
     symlink_or_skip(link, real)
+    # the link is the log being scored, or the output for another log
+    log_file = link
+    if separate_output:
+        log_file = tmp_path / "input.eval"
+        await write_eval_log_async(log, str(log_file))
 
     async def score_async_not_reached(**kwargs: object) -> None:
         raise AssertionError("scoring ran before the output file was refused")
@@ -383,9 +392,10 @@ async def test_score_refuses_a_linked_output_before_scoring(
     with pytest.raises(PrerequisiteError) as refused:
         await score(
             log_dir="",
-            log_file=str(link),
+            log_file=str(log_file),
             action="overwrite",
             log_level=None,
+            output_file=str(link) if separate_output else None,
             overwrite=True,
             scorer="match",
             s=(),
@@ -395,11 +405,12 @@ async def test_score_refuses_a_linked_output_before_scoring(
 
     shown = Text.from_markup(str(refused.value.message)).plain
     assert "symbolic link" in shown and link.name in shown
+    # scoring the log the link points to would be another log's scores
+    assert "Keep the same input log" in shown
     assert link.is_symlink() and real.read_bytes() == original
-    assert sorted(path.name for path in tmp_path.iterdir()) == [
-        "latest[draft].eval",
-        "real.eval",
-    ]
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
+        {"latest[draft].eval", "real.eval", log_file.name}
+    )
 
 
 def early_stops(count: int) -> EarlyStoppingSummary:

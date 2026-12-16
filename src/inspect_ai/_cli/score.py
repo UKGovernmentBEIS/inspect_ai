@@ -253,9 +253,9 @@ async def score(
     # link made after it.
     if filesystem(output_file).is_local() and os.path.islink(local_path(output_file)):
         raise PrerequisiteError(
-            f"{escape(output_file)} is a symbolic link, which Inspect does not write "
-            "through. Score the log at the path it points to, or use "
-            "--output-file to write the scored log to another file."
+            f"The output path {escape(output_file)} is a symbolic link. Keep the "
+            "same input log and use --output-file with the actual destination "
+            "path or a new filename."
         )
     if tamper_evident_store is not None:
         check_supported(rescore_file=output_file)
