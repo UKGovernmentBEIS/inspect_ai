@@ -159,9 +159,19 @@ async def test_transient_retry_limit_counts_with_the_model_own_classifier(
     assert generate.await_count == 1 + int(succeeds)
 
 
-@pytest.mark.parametrize("max_transient_retries", [0, None])
-async def test_transient_retry_limit_refuses_a_structured_model_policy(
-    monkeypatch: pytest.MonkeyPatch, max_transient_retries: int | None
+@pytest.mark.parametrize(
+    ("max_transient_retries", "answer"),
+    [
+        (0, RetryDecision.rate_limit()),
+        (0, RetryDecision.no()),
+        (0, "no"),
+        (None, RetryDecision.rate_limit()),
+    ],
+)
+async def test_transient_retry_limit_refuses_a_non_bool_model_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    max_transient_retries: int | None,
+    answer: object,
 ) -> None:
     model = get_model("mockllm/model", memoize=False)
     other = get_model("mockllm/model", memoize=False)
@@ -173,10 +183,8 @@ async def test_transient_retry_limit_refuses_a_structured_model_policy(
     )
     monkeypatch.setattr(model.api, "generate", generate)
     monkeypatch.setattr(model.api, "should_retry", lambda ex: RetryDecision.transient())
-    monkeypatch.setattr(
-        other.api, "should_retry", lambda ex: RetryDecision.rate_limit()
-    )
-    # the model-level policy returns another API's structured decision
+    monkeypatch.setattr(other.api, "should_retry", lambda ex: answer)
+    # the model-level policy returns another API's answer
     monkeypatch.setattr(model, "should_retry", other.api.should_retry)
     config = GenerateConfig(max_transient_retries=max_transient_retries)
     if max_transient_retries is None:

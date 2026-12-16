@@ -178,17 +178,21 @@ def model_retry_config(
         if ex is None:
             return False
         result = should_retry(ex)
+        # with `is_rate_limit` the policy is `Model.should_retry`, which
+        # returns a bool; `is_rate_limit` classifies its retries
+        if (
+            max_transient_retries is not None
+            and is_rate_limit is not None
+            and not isinstance(result, bool)
+        ):
+            raise RuntimeError(
+                "max_transient_retries needs Model.should_retry() to return a "
+                f"bool, not {type(result).__name__}. Return a RetryDecision from "
+                "the model API's should_retry() instead."
+            )
         if not result:
             return False
         if isinstance(result, RetryDecision):
-            # with `is_rate_limit` the policy is `Model.should_retry`, which
-            # returns a bool; `is_rate_limit` classifies its retries
-            if max_transient_retries is not None and is_rate_limit is not None:
-                raise RuntimeError(
-                    "max_transient_retries needs Model.should_retry() to return a "
-                    "bool. Return a RetryDecision from the model API's "
-                    "should_retry() instead."
-                )
             result._report(qualified_model_name)
             if result.kind == "rate_limit":
                 return True
