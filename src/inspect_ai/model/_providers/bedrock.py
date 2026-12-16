@@ -470,6 +470,7 @@ def _bedrock_validation_error_output(
             model=model_name,
             content=error_message,
             stop_reason="model_length",
+            error=error_message,
         )
     if any(marker in error_message for marker in _BEDROCK_CONTENT_FILTER_MARKERS):
         content = raw_message.strip()

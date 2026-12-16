@@ -3043,11 +3043,14 @@ def _error_service(
     status: int | None,
     message: str,
     body: dict[str, Any] | None = None,
+    code: str | None = None,
 ) -> Any:
     """A mock bridge service that always returns a forwarded provider error."""
     payload: dict[str, Any] = {"status": status, "message": message}
     if body is not None:
         payload["body"] = body
+    if code is not None:
+        payload["code"] = code
 
     async def mock_service(method: str, **params: Any) -> dict[str, Any]:
         return {PROVIDER_ERROR_KEY: payload}
@@ -3745,3 +3748,116 @@ async def test_proxy_leaves_client_header_policy_to_host(
         headers = params["headers"]
         for name, value in _CLIENT_HEADERS.items():
             assert headers[name.lower()] == value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "request_body", "message", "assert_body"),
+    [
+        (
+            "/v1/messages",
+            {
+                "model": "claude-x",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            "prompt is too long: 528239 tokens > 200000 maximum",
+            lambda b: (
+                b["type"] == "error"
+                and b["error"]["type"] == "invalid_request_error"
+                and b["error"]["message"]
+                == "prompt is too long: 528239 tokens > 200000 maximum"
+            ),
+        ),
+        (
+            "/v1/messages",
+            {
+                "model": "claude-x",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            "This model's maximum context length is 128000 tokens.",
+            lambda b: (
+                b["type"] == "error"
+                and b["error"]["type"] == "invalid_request_error"
+                and b["error"]["message"]
+                == "prompt is too long: This model's maximum context length is 128000 tokens."
+            ),
+        ),
+        (
+            "/v1/chat/completions",
+            {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            "prompt is too long: 528239 tokens > 200000 maximum",
+            lambda b: (
+                b["error"]["type"] == "invalid_request_error"
+                and b["error"]["code"] == "context_length_exceeded"
+                and b["error"]["message"]
+                == "prompt is too long: 528239 tokens > 200000 maximum"
+            ),
+        ),
+        (
+            "/v1/responses",
+            {"model": "gpt-4o", "input": "hi"},
+            "prompt is too long: 528239 tokens > 200000 maximum",
+            lambda b: (
+                b["error"]["type"] == "invalid_request_error"
+                and b["error"]["code"] == "context_length_exceeded"
+                and b["error"]["message"]
+                == "prompt is too long: 528239 tokens > 200000 maximum"
+            ),
+        ),
+        (
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            "prompt is too long: 528239 tokens > 200000 maximum",
+            lambda b: (
+                b["error"]["code"] == 400
+                and b["error"]["status"] == "INVALID_ARGUMENT"
+                and b["error"]["message"]
+                == "prompt is too long: 528239 tokens > 200000 maximum"
+            ),
+        ),
+    ],
+)
+async def test_context_length_exceeded_forwarded_per_dialect(
+    path: str,
+    request_body: dict[str, Any],
+    message: str,
+    assert_body: Any,
+) -> None:
+    """Forwarded context-length overflow renders in each client's native error dialect."""
+    svc = _error_service(400, message, code="context_length_exceeded")
+    async with _proxy_with_service(svc) as base_url:
+        async with ClientSession() as session:
+            async with session.post(f"{base_url}{path}", json=request_body) as resp:
+                assert resp.status == 400
+                assert assert_body(await resp.json())
+
+
+@pytest.mark.asyncio
+async def test_context_length_exceeded_forwarded_anthropic_streaming() -> None:
+    """Anthropic streaming emits an invalid_request_error SSE event with prompt-too-long prefix."""
+    svc = _error_service(
+        400,
+        "This model's maximum context length is 128000 tokens.",
+        code="context_length_exceeded",
+    )
+    async with _proxy_with_service(svc) as base_url:
+        async with ClientSession() as session:
+            async with session.post(
+                f"{base_url}/v1/messages",
+                json={
+                    "model": "claude-x",
+                    "max_tokens": 8,
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            ) as resp:
+                assert resp.status == 200
+                text = await resp.text()
+    assert "event: error\n" in text
+    assert '"type": "invalid_request_error"' in text
+    assert (
+        "prompt is too long: This model's maximum context length is 128000 tokens."
+        in text
+    )
