@@ -116,8 +116,9 @@ def match_str(
         return answer, v == t
     elif ignore_punctuation:
         if numeric:
-            v = _strip_punctuation_keep_sign(v)
-            t = _strip_punctuation_keep_sign(t)
+            keep_currency = any(unicodedata.category(c) == "Sc" for c in t)
+            v = _strip_punctuation_keep_sign(v, keep_currency)
+            t = _strip_punctuation_keep_sign(t, keep_currency)
         else:
             v = strip_punctuation(v)
             t = strip_punctuation(t)
@@ -161,13 +162,15 @@ def _match_text_at_number_boundary(
     if location == "exact":
         return value == target
     before = ""
-    if re.match(r"^-\.?\d", target):
+    if target.startswith("-") and _starts_with_amount(target[1:]):
         # a minus right after an ASCII letter, digit, "%" or "°" is a hyphen
         # ("GPT-5", "40-5%"); text without spaces such as CJK keeps the sign
         before = r"(?<![A-Za-z\d%°])"
-    elif re.match(r"^\.?\d", target):
+    elif _starts_with_amount(target):
         # any other minus right before the digits makes the number negative
         before = r"(?<!\d)(?<!\d,)(?<!\.)(?<!^-)(?<![^A-Za-z\d%°]-)"
+        if target.startswith("$"):
+            before += r"(?<![A-Za-z])"
     after = r"(?![.,]?\d)" if target[-1].isdigit() else ""
     pattern = before + re.escape(target) + after
     if location == "begin":
@@ -181,21 +184,42 @@ def _match_text_at_number_boundary(
 _MINUS_TO_ASCII = str.maketrans(dict.fromkeys(_MINUS_CHARS - {"-"}, "-"))
 
 
-def _strip_punctuation_keep_sign(s: str) -> str:
+def _starts_with_amount(text: str) -> bool:
+    return bool(text) and (
+        re.match(r"\.?\d", text) is not None
+        or unicodedata.category(text[0]) == "Sc"
+        or re.match(r"[A-Za-z]{1,3}\$", text) is not None
+    )
+
+
+def _strip_punctuation_keep_sign(s: str, keep_currency: bool) -> str:
     """Trim enclosing punctuation without splitting a signed or decimal number."""
     s = s.translate(_MINUS_TO_ASCII)
-    # Remove the currency symbol and its spacing before handling emphasis.
-    # Otherwise "-₹5,000" can leave an unsigned "5000" after comma removal.
+
+    def currency_prefix(m: re.Match[str]) -> str:
+        if unicodedata.category(m["symbol"]) != "Sc":
+            return m[0]
+        prefix = (m["region"] or "") + m["symbol"] if keep_currency else ""
+        return prefix + m["amount"]
+
+    # Bind the whole prefix (e.g. US$ or ₹**) before removing grouping
+    # commas. Only a target without currency can ignore the prefix.
     s = re.sub(
-        r"(?<!\d)\\?([^\w\s])[^\S\r\n]*(?=\.?\d)",
-        lambda m: "" if unicodedata.category(m[1]) == "Sc" else m[0],
+        r"(?<!\d)"
+        r"(?:(?<=-)(?:\*\*?|__?)?(?P<region>[A-Za-z]{1,3}(?=\\?\$))?)?"
+        r"\\?(?P<symbol>[^\w\s])[^\S\r\n]*"
+        r"(?P<em>\*\*?|__?)?(?P<amount>\.?\d+(?:[.,]\d+)*)(?P=em)?",
+        currency_prefix,
         s,
     )
     s = re.sub(r"(?<=-)(?:\*\*?|__?)(?=\.?\d)", "", s)
     s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
-    stripped = strip_punctuation(s)
-    if stripped[:1].isdigit():
-        leading = s[: len(s) - len(s.lstrip(string.whitespace + string.punctuation))]
+    trim = string.whitespace + string.punctuation
+    if keep_currency:
+        trim = trim.replace("$", "")
+    stripped = s.strip(trim)
+    if _starts_with_amount(stripped):
+        leading = s[: len(s) - len(s.lstrip(trim))]
         prefix = re.search(r"-?\.\Z|-\Z", leading)
         if prefix:
             return prefix.group() + stripped
