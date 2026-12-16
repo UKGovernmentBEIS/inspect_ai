@@ -12,8 +12,10 @@ from typing import (
     IO,
     Any,
     AsyncIterator,
+    BinaryIO,
     Callable,
     Generator,
+    Iterator,
     Literal,
     NamedTuple,
     cast,
@@ -44,6 +46,7 @@ from inspect_ai._util.file import (
     file,
     filesystem,
     local_path,
+    open_file,
     url_protocol,
 )
 from inspect_ai._util.json import to_json_safe
@@ -561,39 +564,39 @@ async def write_eval_log_async(
 
 
 def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) -> None:
-    """Write a file that Inspect keeps at a fixed name in a log directory.
+    """Write a file that Inspect keeps at a fixed name in a log directory."""
+    with open_log_dir_file(path, fs_options) as f:
+        f.write(data)
 
-    A local file is written in place (`write_in_place`), so an existing file
-    keeps its owner, group, mode and ACL. On Linux and macOS a symbolic link
-    at `path` is refused and never written through; on Windows it is
-    followed. Where `plain_local_path` gives no path, the file is written as
-    `file()` writes it.
+
+@contextlib.contextmanager
+def open_log_dir_file(path: str, fs_options: dict[str, Any] = {}) -> Iterator[BinaryIO]:
+    """Open for writing a file that Inspect keeps at a fixed name in a log directory.
+
+    The file is the one `file()` opens. Where that is a local file that is not
+    compressed, it is opened by `write_in_place`: an existing file keeps its
+    owner, group, mode and ACL, and on Linux and macOS a symbolic link at its
+    name is refused and never written through (on Windows it is followed). Any
+    other file is opened as `file()` opens it.
     """
-    local = plain_local_path(path, fs_options)
-    if local is None:
-        with file(path, "wb", fs_options=fs_options) as f:
-            f.write(data)
-    else:
-        make_parents = fs_options.get("auto_mkdir", True)
-        with write_in_place(local, make_parents=make_parents) as f:
-            f.write(data)
+    opened = open_file(path, "wb", fs_options=fs_options)
+    fs = opened.fs
+    if (
+        not isinstance(fs, fsspec.implementations.local.LocalFileSystem)
+        or opened.compression is not None
+    ):
+        # closed as `file()` closes it
+        with opened as f:
+            try:
+                yield f
+            finally:
+                f.close()
+        return
 
-
-def plain_local_path(path: str, fs_options: dict[str, Any] = {}) -> str | None:
-    """The local path that `file()` opens for writing as a plain open does.
-
-    None where `file()` may do something else with `path`, so that a writer
-    can leave those cases to it:
-
-    - `path` is on another filesystem.
-    - `path` has a `*` or a `::`, which fsspec can read as a pattern and as a
-      chain of filesystems.
-    - `fs_options` set anything other than `auto_mkdir`.
-    """
-    if fs_options.keys() - {"auto_mkdir"} or "*" in path or "::" in path:
-        return None
-    fs = filesystem(path, fs_options)
-    return str(fs.fs._strip_protocol(path)) if fs.is_local() else None
+    # the path and the parent directory handling of the local filesystem's open
+    local = str(fs._strip_protocol(opened.path))
+    with write_in_place(local, make_parents=fs.auto_mkdir) as f:
+        yield f
 
 
 def write_log_dir_manifest(

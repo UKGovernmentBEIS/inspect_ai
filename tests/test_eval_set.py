@@ -952,7 +952,12 @@ def test_log_dir_file_write_honours_fs_options_that_change_the_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     write_log_dir_file(str(tmp_path / "packed"), b"{}", {"compression": "gzip"})
-    assert gzip.decompress((tmp_path / "packed").read_bytes()) == b"{}"
+    packed = (tmp_path / "packed").read_bytes()
+    assert gzip.decompress(packed) == b"{}"
+    # the bytes `file()` writes, after the time in the header
+    with file(str(tmp_path / "packed"), "wb", fs_options={"compression": "gzip"}) as f:
+        f.write(b"{}")
+    assert (tmp_path / "packed").read_bytes()[8:] == packed[8:]
 
     write_log_dir_file(str(tmp_path / "part-*.json"), b"{}", {"expand": True})
     assert (tmp_path / "part-0.json").read_bytes() == b"{}"
@@ -1037,6 +1042,23 @@ def test_eval_set_id_in_a_log_dir_that_fsspec_reads_as_a_chain(tmp_path: Path) -
     eval_set_id_for_log_dir(log_dir)
 
     assert not (tmp_path / "a::b" / ".eval-set-id").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no `*` in a Windows file name")
+def test_log_dir_file_write_from_a_directory_with_a_star_in_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # fsspec looks for a `*` after it has resolved a relative path
+    monkeypatch.setattr("fsspec.core.DEFAULT_EXPAND", True, raising=False)
+    (tmp_path / "run*").mkdir()
+    monkeypatch.chdir(tmp_path / "run*")
+
+    write_log_dir_file("ours.json", b"{}")
+    with file("theirs.json", "wb") as f:
+        f.write(b"{}")
+
+    landed = {path.name: path.parent for path in tmp_path.rglob("*.json")}
+    assert landed["ours.json"] == landed["theirs.json"]
 
 
 def test_log_dir_file_write_on_a_filesystem_that_is_not_local() -> None:

@@ -424,8 +424,9 @@ def _copy_viewer_to_log_dir(from_dir: str, to_dir: str, output_fs: Any) -> None:
             target = os.path.join(relative_dir, file) if relative_dir != "." else file
             dest = os.path.join(to_dir, target)
             if output_fs.is_local():
-                # the path `put_file` copies to, which reads no `*` or `::` in it
-                with write_in_place(str(output_fs.fs._strip_protocol(dest))) as f:
+                # the path and the parent directory handling of `put_file`
+                local = str(output_fs.fs._strip_protocol(dest))
+                with write_in_place(local, make_parents=output_fs.fs.auto_mkdir) as f:
                     f.write(Path(src).read_bytes())
             else:
                 output_fs.put_file(src, dest)
