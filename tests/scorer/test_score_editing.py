@@ -38,6 +38,7 @@ from inspect_ai.scorer import (
     value_to_float,
 )
 from inspect_ai.scorer._metric import (
+    VALUE_TO_FLOAT_ARG,
     VALUE_TO_FLOAT_ARG_KEYS,
     ScoreEdit,
     as_metric_spec,
@@ -1717,7 +1718,7 @@ async def test_value_to_float_metric_option_survives_recompute(
 def test_value_to_float_metric_option_recorded_with_arguments():
     spec = as_metric_spec(accuracy(to_float=value_to_float(correct="pass")))
     assert spec.args["to_float"] == {
-        "type": "value_to_float",
+        "type": VALUE_TO_FLOAT_ARG,
         "params": {
             "correct": "pass",
             "incorrect": "I",
@@ -1729,7 +1730,7 @@ def test_value_to_float_metric_option_recorded_with_arguments():
 
 def test_value_to_float_decoder_reads_only_recorded_arguments():
     converter = registry_arg(
-        {"type": "value_to_float", "params": {"correct": "pass", "extra": object()}}
+        {"type": VALUE_TO_FLOAT_ARG, "params": {"correct": "pass", "extra": object()}}
     )
 
     assert callable(converter)
@@ -1739,7 +1740,7 @@ def test_value_to_float_decoder_reads_only_recorded_arguments():
 def test_value_to_float_decoder_runs_under_untrusted_allowed_types():
     """The decoder is reached for an untrusted log, whose options may build only metrics."""
     converter = registry_arg(
-        {"type": "value_to_float", "params": {"correct": "pass"}},
+        {"type": VALUE_TO_FLOAT_ARG, "params": {"correct": "pass"}},
         allowed_types=frozenset({"metric"}),
     )
 
@@ -1751,7 +1752,7 @@ def test_value_to_float_decoder_does_not_exempt_its_siblings():
     with pytest.raises(DisallowedRegistryArg):
         registry_arg(
             {
-                "to_float": {"type": "value_to_float", "params": {"correct": "pass"}},
+                "to_float": {"type": VALUE_TO_FLOAT_ARG, "params": {"correct": "pass"}},
                 "nested": {"type": "solver", "name": "solver", "params": {}},
             },
             allowed_types=frozenset({"metric"}),
@@ -1770,3 +1771,65 @@ def test_value_to_float_decoder_leaves_other_shapes_alone():
 def test_value_to_float_arg_keys_match_recorded_params():
     spec = as_metric_spec(accuracy(to_float=value_to_float()))
     assert set(spec.args["to_float"]["params"]) == set(VALUE_TO_FLOAT_ARG_KEYS)
+
+
+def test_value_to_float_option_dict_is_not_read_as_a_converter():
+    """A metric option of this shape is the caller's own data, not a recorded converter."""
+    option = {"type": "value_to_float", "params": {"correct": "pass"}}
+
+    assert registry_arg(option) == option
+
+
+def test_value_to_float_tuple_argument_survives_a_log_round_trip():
+    """A tuple sentinel keeps its equality semantics, so a list value still misses it."""
+    converter = value_to_float(correct=("pass", "ok"))
+    spec = as_metric_spec(accuracy(to_float=converter))
+
+    assert spec.args["to_float"]["params"]["correct"] == {
+        "__inspect_tuple__": ["pass", "ok"]
+    }
+    rebuilt = registry_arg(spec.args["to_float"])
+    assert converter(["pass", "ok"]) == rebuilt(["pass", "ok"]) == 0.0
+    assert converter("pass") == rebuilt("pass") == 0.0
+    as_tuple = value_to_float(correct=(("pass", "ok"),))
+    rebuilt_tuple = registry_arg(
+        as_metric_spec(accuracy(to_float=as_tuple)).args["to_float"]
+    )
+    assert rebuilt_tuple(("pass", "ok")) == 0.0
+
+
+@pytest.mark.anyio
+async def test_value_to_float_tuple_sentinel_keeps_accuracy_on_recompute(
+    tmp_path: Path,
+):
+    @scorer(metrics=[accuracy(to_float=value_to_float(correct=("pass", "ok")))])
+    def list_value_scorer() -> Scorer:
+        async def score(state: TaskState, target: Target):
+            return Score(value=state.metadata["value"])
+
+        return score
+
+    log = (
+        await eval_async(
+            Task(
+                dataset=MemoryDataset(
+                    [
+                        Sample(id=str(i), input="", metadata={"value": ["pass", "ok"]})
+                        for i in range(4)
+                    ]
+                ),
+                scorer=list_value_scorer(),
+                epochs=Epochs(1, []),
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+    assert log.results
+    assert next(iter(log.results.scores[0].metrics.values())).value == 0.0
+    log_file = tmp_path / "log.eval"
+    await write_eval_log_async(log, str(log_file))
+    loaded = await read_eval_log_async(str(log_file))
+    recompute_metrics(loaded)
+    assert loaded.results
+    assert next(iter(loaded.results.scores[0].metrics.values())).value == 0.0

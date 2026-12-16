@@ -407,11 +407,40 @@ class SampleScore(BaseModel):
 ValueToFloat = Callable[[Value], float]
 """Function used by metrics to translate from a Score value to a float value."""
 
-VALUE_TO_FLOAT_ARG = "value_to_float"
-"""`type` of the dict that records a `value_to_float()` converter in a log."""
+VALUE_TO_FLOAT_ARG = "value_to_float_converter"
+"""`type` of the dict that records a `value_to_float()` converter in a log.
+
+A name of its own, so a metric option that is a mapping of this shape is
+passed to the metric unchanged instead of being read as a recorded converter.
+"""
 
 VALUE_TO_FLOAT_ARG_KEYS = ("correct", "incorrect", "partial", "noanswer")
 """Keyword names that `value_to_float()` records and its decoder reads."""
+
+TUPLE_ARG_KEY = "__inspect_tuple__"
+"""Key of the dict that records a tuple, which a log would otherwise list."""
+
+
+def _record_arg(value: Any) -> Any:
+    """A recorded argument with its tuples tagged, since JSON would list them."""
+    if isinstance(value, tuple):
+        return {TUPLE_ARG_KEY: [_record_arg(item) for item in value]}
+    if isinstance(value, list):
+        return [_record_arg(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _record_arg(item) for key, item in value.items()}
+    return value
+
+
+def _restore_arg(value: Any) -> Any:
+    """A recorded argument with its tagged tuples rebuilt as tuples."""
+    if isinstance(value, dict):
+        if list(value) == [TUPLE_ARG_KEY] and isinstance(value[TUPLE_ARG_KEY], list):
+            return tuple(_restore_arg(item) for item in value[TUPLE_ARG_KEY])
+        return {key: _restore_arg(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_restore_arg(item) for item in value]
+    return value
 
 
 def value_to_float(
@@ -480,9 +509,12 @@ def value_to_float(
         return 0.0
 
     # recorded in logs as its arguments (not its name) so a log can rebuild it
-    params = dict(
-        correct=correct, incorrect=incorrect, partial=partial, noanswer=noanswer
-    )
+    params = {
+        key: _record_arg(value)
+        for key, value in dict(
+            correct=correct, incorrect=incorrect, partial=partial, noanswer=noanswer
+        ).items()
+    }
     setattr(
         to_float,
         "_repr_params_",
@@ -497,7 +529,11 @@ def _value_to_float_from_args(params: dict[str, Any]) -> ValueToFloat:
     Only the recorded keys are read, so an untrusted log cannot pass anything
     else to the constructor.
     """
-    recorded = {key: params[key] for key in VALUE_TO_FLOAT_ARG_KEYS if key in params}
+    recorded = {
+        key: _restore_arg(params[key])
+        for key in VALUE_TO_FLOAT_ARG_KEYS
+        if key in params
+    }
     return value_to_float(**recorded)
 
 
