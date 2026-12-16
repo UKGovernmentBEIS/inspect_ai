@@ -61,9 +61,7 @@ def file_dataset(
     Returns:
         Dataset read from JSON or CSV/TSV file.
     """
-    parsed_file = urlparse(file)
-    file_path = parsed_file.path if parsed_file.scheme else file
-    ext = os.path.splitext(file_path)[1].lower()
+    ext = _file_extension(file)
 
     match ext:
         case ".json" | ".jsonl":
@@ -98,3 +96,20 @@ def file_dataset(
             )
         case _:
             raise ValueError(f"No dataset reader for file with extension {ext}")
+
+
+def _file_extension(file: str) -> str:
+    # ``#`` and ``?`` are valid characters in local directory names and in
+    # object-store keys (e.g. ``s3://bucket/run#1/data.json``), so they must
+    # not be treated as fragment/query delimiters when they appear before
+    # the final path segment. Detect the extension from that segment first.
+    final_segment = file.replace("\\", "/").rsplit("/", 1)[-1]
+    ext = os.path.splitext(final_segment)[1].lower()
+    if ext in (".json", ".jsonl", ".csv", ".tsv", ".tab"):
+        return ext
+    # Fall back to URL parsing so a genuine query string or fragment after
+    # the filename (e.g. a presigned ``https://.../data.csv?signature=...``
+    # URL) still resolves to the path extension.
+    parsed_file = urlparse(file)
+    file_path = parsed_file.path if parsed_file.scheme else file
+    return os.path.splitext(file_path)[1].lower()
