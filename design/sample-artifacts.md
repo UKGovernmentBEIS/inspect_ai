@@ -11,8 +11,8 @@ sample's record is logged, the recorder writes the artifacts into the log's
 zip as members of their own, outside the sample's JSON, together with the
 record, whose small listing (name, size, SHA-256) names them; reading
 samples, listing logs and opening the viewer never open artifact content. The
-content of an attempt dropped before its record is appended is never written
-to the log.
+content of an attempt dropped before the recorder starts appending its record
+is never written to the log.
 
 After the run, the content is read back by name from a sample read from the
 log, `sample_artifacts(sample).read(name)`, and while a log is re-scored a
@@ -379,16 +379,24 @@ content never reaches the log.
 **A record with artifacts is written into the temp zip when it is logged.**
 A record whose listing is non-empty is never held in the recorder's in-memory
 queue: `log_sample()` for it takes the write-at-once path that streaming and
-retry seeding already use, appending one member for each distinct digest in
+retry seeding already use, and live streamed completion
+(`complete_sample_streaming()`) appends the members in the same step as the
+streamed body, whose transcript streaming is unchanged; either way the
+recorder appends one member for each distinct digest in
 the listing (two names with equal content share it) and then the record, in
 one step under the writer's lock, and evicting a queued record with the same
 key, as the streamed path does. Each such record adds its own summary journal
-entry. Records without artifacts are queued as today. This writes only into
-the local temp zip and adds no flush: publication still waits for the batch
-or the 60-second timer (decision: Ransom, 2026-12-16). Members reach the zip
+entry, journaled as the write-at-once path does today: synchronously under the
+writer's lock, with a scan of the summaries accumulated so far, so a run with
+many artifact-bearing samples spends summary time that grows with the number
+of samples per record. Records without artifacts are queued as today. This
+writes only into the local temp zip and adds no flush: the record is published
+by the next existing flush that includes it, routinely the batch or the
+60-second timer, and sooner when another existing flush (a config update, for
+example) runs first (decision: Ransom, 2026-12-16). Members reach the zip
 only with the record that lists them, so a flush never copies a record
 without its members. Compressing and copying the members runs off the event
-loop in bounded chunks, so the append never blocks the event loop (the
+loop in bounded chunks, so artifact payloads never block the event loop (the
 flushes that then publish the grown log copy it as flushes do today, a
 non-S3 remote flush on the event loop; costs are under Compatibility); what
 holds the zip writer meanwhile (other record writes, flushes, and the control
@@ -398,7 +406,10 @@ large append can delay the admission of the next sample, as a large flush
 does today. A failure in that step (a full disk while appending, a
 compression error) is a failure to persist the log, as a failure writing the
 record is today, not an artifact error the sample can record: by then the
-sample has finished (decision: Ransom, 2026-12-15).
+sample has finished (decision: Ransom, 2026-12-15). The runner logs an errored
+or cancelled attempt's record under a shielded scope, so when an eval is
+aborted or shut down while such records are still being logged, it waits for
+their artifact appends to finish, one at a time through the zip writer.
 
 **A failed append publishes nothing.** A record and its members, from the
 attempt's copies or carried from another log, are appended as one unit: a
@@ -439,19 +450,19 @@ saved (the swarm saves "whichever way the swarm ends"). Sample members and
 summaries are written as they are today, after the artifact members.
 
 **Flush cadence is unchanged.** Writing into the temp zip at log time adds no
-flush: a completed sample with artifacts waits for the batch or for the
-60-second stale-flush timer, whichever comes first, to be published, as any
-sample does today, and the sample buffer's data is released as today (decision:
-Ransom, 2026-12-15). The window lasts until a flush holding the record is
-published, which can take longer than the timer when that flush waits, uploads
-slowly, or fails and is retried. A crash in that window leaves the sample to
-recovery's ordinary rules (with `log_realtime=False` there is no buffer, and
-the sample is lost as today): if recovery selects a surviving completed
-buffered row, the sample is rebuilt completed with its scores but no listing,
-so its `read(name)` raises `KeyError`; otherwise it is in progress, or absent,
-as today. A published local snapshot survives a crash of the writer process;
-intermediate local snapshots are written without `fsync`, so a host or power
-loss can lose the latest one, as today.
+flush: a completed sample with artifacts is published by the next existing flush
+that includes it, routinely the batch or the 60-second stale-flush timer,
+whichever comes first, as any sample is today, and the sample buffer's data is
+released as today (decision: Ransom, 2026-12-15). The window lasts until a flush
+holding the record is published, which can take longer than the timer when that
+flush waits, uploads slowly, or fails and is retried. A crash in that window
+leaves the sample to recovery's ordinary rules (with `log_realtime=False` there
+is no buffer, and the sample is lost as today): if recovery selects a surviving
+completed buffered row, the sample is rebuilt completed with its scores but no
+listing, so its `read(name)` raises `KeyError`; otherwise it is in progress, or
+absent, as today. A published local snapshot survives a crash of the writer
+process; intermediate local snapshots are written without `fsync`, so a host or
+power loss can lose the latest one, as today.
 
 **Logging or pruning a record replaces its key's members.** In the same step
 that appends a record, artifact entries under its key that its listing does not
@@ -720,6 +731,10 @@ reads its artifacts without needing the `EvalSample`; in the sample's own run
 the same call raises `ValueError`, which is `swarm_diff()`'s contract. The
 re-scored record keeps its listing, and the output log carries its artifacts
 by the write-back rule, whether the output is a new `.eval` file or the input.
+Each `read()` returns the whole artifact in memory, so concurrent scorers hold
+as many artifacts at once as they read; `inspect score --stream N` limits how
+many samples are scored concurrently (a bare `--stream` allows up to the
+sample count).
 
 ### Older Inspect versions
 
@@ -963,15 +978,15 @@ a missing listing as no artifacts.
   record's own key. A crafted log can make a read fail, or allocate
   the size its listing declares, but cannot make it return other content or
   decode past that size without bound.
-- **Superseded content.** Content of an attempt dropped before its record is
-  appended is never written to the log; its temporary copy is private to the
-  process's user and released with the attempt. A failed or cancelled append, a
-  superseded record and a pruned record leave their members out of the central
-  directory, but the bytes can stay in the file, and in snapshots flushed from
-  it, until compaction, as a superseded sample member does today, so a shared
-  archive can hold unindexed bytes of a failed or cancelled append. A restricted
-  retry seed carries no excluded sample's content forward under the conditions
-  above.
+- **Superseded content.** Content of an attempt dropped before the recorder
+  starts appending its record is never written to the log; its temporary copy is
+  private to the process's user and released with the attempt. A failed or
+  cancelled append, a superseded record and a pruned record leave their members
+  out of the central directory, but the bytes can stay in the file, and in
+  snapshots flushed from it, until compaction, as a superseded sample member
+  does today, so a shared archive can hold unindexed bytes of a failed or
+  cancelled append. A restricted retry seed carries no excluded sample's content
+  forward under the conditions above.
 - **Tamper evidence.** Tamper-evident logs protect a sample's events and the
   set of samples, not other sample fields ([What Is Not
   Protected](../docs/tamper-evident-logs.qmd#what-is-not-protected)), so they
