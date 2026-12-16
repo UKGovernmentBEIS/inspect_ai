@@ -52,6 +52,7 @@ from inspect_ai.agent._bridge._approval import (
     terminate_for_repeated_rejections,
 )
 from inspect_ai.agent._bridge._errors import (
+    CONTEXT_LENGTH_EXCEEDED_MESSAGE,
     BridgeContextLengthError,
     BridgePolicyError,
     ResponseFilterError,
@@ -1684,15 +1685,22 @@ async def _bridge_generate_impl(
                 raise ModelRefusalError(output, str(model), model.role)
 
         # A provider-rejected oversized prompt is converted to a `model_length`
-        # output with `error` set for Inspect's native agents, whereas bridged
+        # output with `error` set for Inspect's native agents, whereas sandbox
         # scaffolds speak a provider dialect where `model_length` renders as an
         # output-token limit (`max_tokens` / `length` / `MAX_TOKENS`) and stops
         # scaffolds such as Claude Code from compacting. Surface rejected
-        # requests as a 400 context-length error instead; genuine output
-        # truncations (including in-band context-window stops from Bedrock/Grok)
-        # leave `error` unset and continue to return as a normal reply.
-        if output.stop_reason == "model_length" and output.error is not None:
-            raise BridgeContextLengthError(output.message.text or output.error)
+        # requests as a 400 context-length error on sandbox bridges; in-process
+        # bridges and genuine output truncations (including in-band
+        # context-window stops from Bedrock/Grok, which leave `error` unset)
+        # continue to return normally. If a response filter cleared the reply
+        # text, fall back to a generic message rather than raw `output.error`.
+        if (
+            bridge.forward_context_overflow
+            and output.stop_reason == "model_length"
+            and output.error is not None
+        ):
+            detail = output.message.text.strip()
+            raise BridgeContextLengthError(detail or CONTEXT_LENGTH_EXCEEDED_MESSAGE)
 
         # Approve the tool calls the scaffold is about to run. A rejection comes back
         # as the messages to replay to the model (the rejected call plus a result for

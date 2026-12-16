@@ -32,6 +32,7 @@ from .._model_output import (
 from .._openai import (
     chat_message_assistant_from_openai,
     openai_chat_completion_stream_final,
+    openai_error_body_message,
     openai_stop_details,
 )
 from ._together_batch import TogetherBatcher
@@ -136,17 +137,26 @@ class TogetherAIAPI(OpenAICompatibleAPI):
 
     @override
     def handle_bad_request(self, ex: APIStatusError) -> ModelOutput | Exception:
-        response = ex.response.json()
-        if "error" in response and "message" in response.get("error"):
-            content = response.get("error").get("message")
-        else:
-            content = str(response)
         if "max_new_tokens" in ex.message or "context length" in ex.message:
+            content = openai_error_body_message(ex)
+            lowered = ex.message.lower()
+            is_context_overflow = "context length" in lowered or (
+                "max_new_tokens" in lowered
+                and any(
+                    marker in lowered
+                    for marker in (
+                        "inputs",
+                        "input tokens",
+                        "prompt",
+                        "context",
+                    )
+                )
+            )
             return ModelOutput.from_content(
                 model=self.model_name,
                 content=content,
                 stop_reason="model_length",
-                error=content,
+                error=content if is_context_overflow else None,
             )
         else:
             return ex

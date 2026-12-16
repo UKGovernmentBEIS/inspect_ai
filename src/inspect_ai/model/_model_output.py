@@ -305,7 +305,11 @@ class ModelOutput(BaseModel):
     """Additional metadata associated with model output."""
 
     error: str | None = Field(default=None)
-    """Error message in the case of content moderation refusals."""
+    """Error message for converted provider rejections (content moderation refusals or rejected oversized prompts).
+
+    In-band truncations (such as normal `max_tokens` completions or provider
+    in-band context-window stop reasons) leave this `None`.
+    """
 
     response_id: str | None = Field(default=None)
     """Provider id for the response (e.g. `resp_...`, `chatcmpl-...`, `msg_...`)."""
@@ -405,7 +409,7 @@ class ModelOutput(BaseModel):
            model: Model name.
            content: Text content from generation.
            stop_reason: Stop reason for generation.
-           error: Error message.
+           error: Error message for converted provider rejections (e.g. refusal or rejected context overflow).
            stop_details: Additional detail about the stop reason (e.g. refusal).
         """
         return ModelOutput(

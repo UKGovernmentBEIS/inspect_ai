@@ -1861,6 +1861,33 @@ def openai_refusal_model_output(
         return None
 
 
+CONTEXT_LENGTH_EXCEEDED_MESSAGE = "Context length exceeded."
+
+
+def openai_error_body_message(
+    ex: APIError, fallback: str = CONTEXT_LENGTH_EXCEEDED_MESSAGE
+) -> str:
+    """Extract the structured error message from an OpenAI-SDK exception body."""
+    body = ex.body
+    if isinstance(body, dict):
+        message = body.get("message")
+        if isinstance(message, str) and message.strip():
+            return message
+        error = body.get("error")
+        if isinstance(error, dict):
+            nested = error.get("message")
+            if isinstance(nested, str) and nested.strip():
+                return nested
+        errors = body.get("errors")
+        if isinstance(errors, list) and errors:
+            first = errors[0]
+            if isinstance(first, dict):
+                nested = first.get("message")
+                if isinstance(nested, str) and nested.strip():
+                    return nested
+    return fallback
+
+
 def openai_handle_bad_request(model_name: str, e: APIError) -> ModelOutput | Exception:
     """Convert a refusal/limit error into model output where possible.
 
