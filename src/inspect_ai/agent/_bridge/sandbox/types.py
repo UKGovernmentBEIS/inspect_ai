@@ -156,6 +156,9 @@ class SandboxAgentBridge(AgentBridge):
     grants_tool_execution = True
     """Host tools run only against a grant minted here from a response."""
 
+    forward_context_overflow = True
+    """Forward provider-rejected oversized prompts through the proxy as 400 errors."""
+
     def register_bridged_tools(
         self, server: str, tools: dict[str, Tool], require_proposal: bool = True
     ) -> None:

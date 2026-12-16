@@ -29,6 +29,9 @@ CONTEXT_LENGTH_EXCEEDED_CODE = "context_length_exceeded"
 Mirrored as a literal in the sandbox proxy; keep both in sync.
 """
 
+CONTEXT_LENGTH_EXCEEDED_MESSAGE = "Context length exceeded."
+"""Generic fallback message when a response filter clears a rejected overflow reply."""
+
 
 class BridgePolicyError(Exception):
     """A bridged request asked for something the bridge is configured to withhold.

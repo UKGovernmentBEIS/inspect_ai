@@ -340,7 +340,15 @@ async def _content_filter(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 async def _model_length(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
-    await _no_retry(test, monkeypatch, "model_length")
+    output = await _no_retry(test, monkeypatch, "model_length")
+    grpc = test.fixture.response.grpc
+    rejected = (grpc is not None and grpc.status != "OK") or (
+        test.fixture.response.status or 0
+    ) >= 400
+    if rejected:
+        assert output.error is not None and output.error.strip()
+    else:
+        assert output.error is None
 
 
 async def _schema_enforcement_failed(
@@ -361,6 +369,7 @@ async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
         )
     output = outputs[0]
     assert output.stop_reason == "max_tokens"
+    assert output.error is None
     check_against_fixture(outcome(output), WIRES[test.adapter.wire], test.fixture)
     assert retries == []
 

@@ -9,6 +9,7 @@ from inspect_ai.tool import ToolChoice, ToolFunction, ToolInfo
 
 from .._generate_config import GenerateConfig
 from .._model_output import ModelOutput
+from .._openai import openai_error_body_message
 from .openai_compatible import OpenAICompatibleAPI
 
 logger = getLogger(__name__)
@@ -113,11 +114,12 @@ class DeepSeekAPI(OpenAICompatibleAPI):
         # "This model's maximum context length is 1048576 tokens. However,
         # you requested 1283793 tokens ..."
         if ex.status_code == 400 and "maximum context length" in ex.message:
+            content = openai_error_body_message(ex)
             return ModelOutput.from_content(
                 model=self.model_name,
-                content=ex.message,
+                content=content,
                 stop_reason="model_length",
-                error=ex.message,
+                error=content,
             )
         return super().handle_bad_request(ex)
 
