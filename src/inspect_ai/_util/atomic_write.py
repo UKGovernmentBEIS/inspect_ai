@@ -29,7 +29,8 @@ Known trade-offs (accepted):
   cleaned up; this module raises the error as-is, and the log recorders
   handle it by skipping intermediate snapshot flushes (with a warning —
   the next flush retries naturally) while final writes still fail the
-  task.
+  task. On Windows, writes of the other log directory files try again
+  for a short time (``write_log_dir_file``).
 
 Scope: local filesystem only. Remote stores (S3, Azure, GCS) already
 provide atomic uploads at the provider level (S3 ``PutObject``, Azure
@@ -117,9 +118,9 @@ def write_in_place(path: str, *, make_parents: bool = True) -> Iterator[BinaryIO
     A symbolic link at ``path`` is refused by the open itself
     (``O_NOFOLLOW``), so no link made before the open is written through.
 
-    Windows has no such open. There a link is looked for before the open.
-    That check is advisory: a link made between it and the open is written
-    through.
+    Windows has no such open. There the file is written with
+    :func:`atomic_write`, which refuses a link it finds and replaces one made
+    after its check, so the file is a new file after each write.
 
     Args:
         path: Absolute local path of the file.
@@ -128,17 +129,13 @@ def write_in_place(path: str, *, make_parents: bool = True) -> Iterator[BinaryIO
     Raises:
         OSError: ``path`` is a symbolic link.
     """
-    if make_parents:
-        os.makedirs(Path(path).parent, exist_ok=True)
-
     if not hasattr(os, "O_NOFOLLOW"):
-        # advisory: a link made after this check is written through
-        if os.path.islink(path):
-            raise link_refused(path)
-        with open(path, "wb") as f:
+        with atomic_write(path, fsync=False, make_parents=make_parents) as f:
             yield f
         return
 
+    if make_parents:
+        os.makedirs(Path(path).parent, exist_ok=True)
     # the flags of a plain open for writing, and no link followed at the name
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
     try:
