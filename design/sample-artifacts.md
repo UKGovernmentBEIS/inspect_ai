@@ -10,8 +10,8 @@ hashes the content and keeps a private temporary copy of it. When the
 sample's record is logged, the recorder writes the artifacts into the log's
 zip as members of their own, outside the sample's JSON, together with the
 record, whose small listing (name, size, SHA-256) names them; reading
-samples, listing logs and opening the viewer never open artifact content. An
-attempt that ends without a record leaves nothing in the log.
+samples, listing logs and opening the viewer never open artifact content. The
+content of an attempt that ends without a record is never written to the log.
 
 After the run, the content is read back by name from a sample read from the
 log, `sample_artifacts(sample).read(name)`, and while a log is re-scored a
@@ -82,7 +82,8 @@ Non-goals:
 - Showing artifacts, or downloading their content, in the viewer, or a CLI
   command for them. The listing is part of the sample's JSON, so the viewer's
   sample JSON view and download and `inspect log dump` show it as they show
-  any sample field.
+  any sample field, and the viewer's existing whole-log download streams the
+  archive, artifact content included.
 - Streaming or partial reads.
 - Artifacts in `.json` logs or shard logs.
 - Keeping artifacts across a checkpoint resume (decision: Ransom, 2026-12-14).
@@ -235,8 +236,10 @@ class SampleArtifact(BaseModel, frozen=True):
 `EvalSample` gains `artifacts: list[SampleArtifact] | None = None`, the
 sample's listing, sorted by name, `None` when the sample has none. It is part
 of the sample's JSON and of every sample read; the content never is.
-`EvalSampleSummary` is unchanged: a summary carries no listing, so sample
-summaries, log listings and the viewer's sample list cost what they do today.
+`EvalSampleSummary` is unchanged: a summary carries no listing, so the
+summary payload of sample summaries, log listings and the viewer's sample list
+is as today; each distinct artifact member adds an entry to the zip directory
+those reads parse (Compatibility).
 A record's listing is the one in its sample body (the last `samples/` entry
 under its key). Members present in the central directory say nothing about
 what a record lists (a superseded record's member, a legacy listing without
@@ -250,11 +253,13 @@ excluding `events` drops its events today.
 a listing. A record the eval logs lists exactly the members its attempt
 wrote (the sealed set), whatever a hook or sample source did to the sample's
 `artifacts` list before the record was written. That sealed-set rule covers
-attempts that ran. Every other record keeps the listing it was read with,
-whole: a record written back, and a prior record the eval re-logs without
-running it (a seed or later admission through `complete_sample()` or
-`Recorder.log_seed_samples()`), whose members are copied as in "Paths that
-keep, copy or drop a record"; a listed member its source no longer held is
+attempts that ran. Every other record (a record written back, and a prior
+record the eval re-logs without running it: a seed or later admission through
+`complete_sample()` or `Recorder.log_seed_samples()`) is written with the
+listing accepted for that write, the sample's `artifacts` as the caller
+passed it, a cleared or trimmed one included; that one listing both selects
+the members copied, as in "Paths that keep, copy or drop a record", and is
+serialized whole in the body, so a listed member its source no longer held is
 missing from the destination, and its `read()` raises `ValueError`.
 
 An `EvalSample` read from an `.eval` file or URL remembers, in a private
@@ -347,7 +352,7 @@ before the attempt's record was published can hold the attempt's own `saved`
 event while its record has no listing, so the surviving record's listing is what
 says an artifact is available. Every failure specific to the artifact (an
 invalid name or type, the count limit, an unreadable source file, a full temp
-disk while copying, a sample id the zip cannot store) raises from `write()` to
+disk while copying) raises from `write()` to
 the code that saved, which can catch it and go on, as the swarm does; uncaught,
 it fails the solver or scorer as any exception does. A write that fails or is
 cancelled keeps nothing, and an earlier entry of the same name stays. `write()`
@@ -411,11 +416,16 @@ swarm edit (decision: Ransom, 2026-12-14).
 - At most 1,000 artifacts per sample, which bounds the listing in the sample's
   JSON. The 1,001st `write()` of a new name raises `ValueError`.
 - Inspect imposes no size limit; members use ZIP64. The limits are the local
-  temp disk, which holds each artifact twice until its record is written, and
-  the transport: where an S3 whole-file upload uses fixed 8 MiB parts (the
-  asyncio uploader), its 10,000 parts cap a log at about 78 GiB compressed,
-  and a log a composed flush grew past that fails a later whole upload there
-  (after a compaction, a rebuild, or a failed composition). Costs are under
+  temp disk and the transport. The temp disk holds the whole growing log,
+  remote or local, artifacts included, plus each artifact's private copy until
+  its record is written; a compaction or a restricted seed's rebuild holds
+  its input and output archives at once. Where an S3 whole-file upload uses
+  fixed 8 MiB parts (the asyncio uploader), its 10,000 parts cap a log at
+  about 78 GiB compressed, and a log a composed flush grew past that fails a
+  later whole upload there (after a compaction, a rebuild, or a failed
+  composition); a composed flush shares the same 10,000 parts between the
+  copied prefix and the uploaded tail, so a large flush onto a large log can
+  fail too, and raising `log_buffer` makes each tail larger. Costs are under
   Compatibility.
 ### When the record is written
 
@@ -440,15 +450,15 @@ intermediate local snapshots are written without `fsync`, so a host or power
 loss can lose the latest one, as today.
 
 **Logging or pruning a record replaces its key's members.** In the same step
-that appends a record, artifact entries under its key other than the members
-appended with it leave the central directory, and `prune_samples()` drops a
-key's artifact entries with its sample member. So a re-run that supersedes a
-record (a requeue, a seeded sample run again) supersedes that record's members,
-even if the re-run writes none. A record carried raw from a prior log or by
-recovery keeps every member under its key; a parsed record re-logged or written
-back has the members its listing names that its source held, and an entry the
-destination held for a listed member its source lacked leaves the directory, so
-the listing never resolves to it. A dropped entry's bytes are dead for
+that appends a record, artifact entries under its key that its listing does not
+name leave the central directory, and `prune_samples()` drops a key's artifact
+entries with its sample member. So a re-run that supersedes a record (a requeue,
+a seeded sample run again) supersedes that record's members, even if the re-run
+writes none. A record carried raw from a prior log or by recovery keeps every
+member under its key; a parsed record re-logged or written back has the members
+its listing names that its source held, and keeps a listed member the
+destination already held under its key when the source lacked it (members are
+named by digest and verified by `read()`). A dropped entry's bytes are dead for
 compaction, which reclaims them at a successful finish above its threshold;
 otherwise they stay in the file. A sample read earlier from the same location
 that lists a dropped member raises `ValueError` at `read()`.
@@ -482,11 +492,12 @@ collide as their sample bodies do today: the later body is the one kept, nothing
 checks for it, and its listing still names its own key's members. A restricted
 seed selects sample members by the names its summaries give, so it can keep that
 body through the other id's summary and carry the other key's members; the
-body's listing then dangles, and its `read()` raises `ValueError`. A sample
-whose id the zip cannot store (one containing a NUL character, which truncates
-the name, or one whose encoded artifact member name passes the zip format's
-65,535-byte name limit) cannot have its members named, so `write()` for it
-raises `ValueError`. `{sha256}` is the content's lowercase hex digest. Members
+body's listing then dangles, and its `read()` raises `ValueError`. The
+overwritten body's members stay in the directory under its own key, which no
+surviving record names, and compaction keeps them as live entries. Pruning
+finds a sample body by its generated member name, as today, so a body whose
+name was normalized can stay while its key's artifacts go, leaving its listing
+dangling. `{sha256}` is the content's lowercase hex digest. Members
 use the log's normal compression and ZIP64.
 
 - The member lives outside `samples/`, so no existing reader, shard planner
@@ -513,12 +524,14 @@ listed members that its source held are in the same log (a missing one surfacing
 at `read()`); wherever it drops or supersedes a record, its members leave the
 central directory with it; where excluded sample bodies must not reach the
 destination (a restricted retry seed), neither do their artifacts: the seed
-selects only the kept records' keys, which keeps excluded content out as long as
-the source does not change during the transfer, and `read()` still verifies what
-was kept. Members are copied as the source holds them; content is verified by
-`read()`, not by the copy. The source can change between the sample's read and
-the copy, or during it; whatever a copy wrote, `read()` returns only content
-that matches the listing's digest.
+selects only the kept records' keys, which keeps excluded content out of the new
+log when the source is a structurally valid archive that does not change during
+the transfer and no normalized name collision (see "Stored layout") made the
+seed keep another body's key (decision: Ransom, 2026-12-16), and `read()` still
+verifies what was kept. Members are copied as the source holds them; content is
+verified by `read()`, not by the copy. The source can change between the
+sample's read and the copy, or during it; whatever a copy wrote, `read()`
+returns only content that matches the listing's digest.
 
 **Raw copies carry by key; parsed records copy by listing.** A raw copy (the
 byte-copy retry seed, recovery's raw copy) copies every member under the
@@ -529,12 +542,15 @@ with a source, whether re-logged through the recorder's `log_sample()` (a seed
 or later admission re-logged, recovery's parse-and-relog fallback) or written
 back (`write_eval_log`, `inspect score`, conversion to `.eval`), copies the
 members its listing names from that source. Neither kind checks the members it
-copies: a listed member the source does not hold is left out, and one whose
-content no longer matches its listing is copied as it is. The members are in
-the destination before the record can be published. A parsed record with a
-non-empty listing and no source, or with a listing entry that breaks the name
-rule or whose digest is not 64 lowercase hex characters, raises `ValueError`
-naming the sample and artifact before that record is published. A source
+copies: a listed member the source does not hold is left out, a listing entry
+whose digest is not 64 lowercase hex characters names no member and is left
+out the same way, and a member whose content no longer matches its listing is
+copied as it is. Artifact names are checked at `write()` only; they never form
+a member path. The members are in the destination before the record can be
+published. A parsed record with a non-empty listing and no source raises
+`ValueError` naming the sample and artifact before that record is published.
+A listed member the source holds but that cannot be read (a zip structure or
+read error) fails the write, as any I/O error on the source does. A source
 that no longer exists holds none of the members, so they are left out and the
 listing is carried (a retry whose prior log was deleted re-logs the samples it
 still holds in memory this way); any other error opening a source fails the
@@ -543,8 +559,9 @@ and digest and raises `ValueError` naming the log, sample and artifact when a
 member is missing or wrong, so a record left without its member (an older
 release's rewrite, outside damage, or a source location that now holds another
 generation of the log) reads its listing as before and fails at `read(name)`,
-and a log with one damaged artifact can still be retried, recovered and
-re-scored (decisions: Ransom, 2026-12-15).
+and a log with an absent artifact, or one whose bytes are wrong, can still be
+retried, recovered and re-scored (decisions: Ransom, 2026-12-15 and
+2026-12-16).
 
 **Copies use bounded memory.** No path holds an artifact member in memory to
 copy it, whole-archive rewrites (compaction, a restricted seed's rebuild, a
@@ -621,15 +638,18 @@ decoded artifacts (Compatibility).
   flushed record names, and buffered data that no summary names, are not this
   design.
 
-**Sharded runs cannot save artifacts.** When `merged_log_for_shard()` says
-the running eval's log is a shard log, `write()` raises
-`ArtifactsUnsupportedError` and the swarm records `unsupported`; that is the
-only shard check (decision: Ransom, 2026-12-15). Shard merge, which copies
-sample records without other members, is unchanged. An artifact log written
-or copied into a shard directory by other means (`write_eval_log`,
-`inspect score` to a shard path, a retry or recovery whose output is a shard,
-a copy by hand) is not refused; the docs say that a merge leaves its
-artifacts behind and that `--delete-shards` then deletes them.
+**Sharded runs cannot save artifacts.** When `merged_log_for_shard()` says the
+running eval's log is a shard log, `write()` raises `ArtifactsUnsupportedError`
+and the swarm records `unsupported`; that is the only shard check (decision:
+Ransom, 2026-12-15). It reads the layout of the log path it is given, so a path
+that reaches a shard directory under another spelling (a symlink, an alias) can
+hide the layout; `write()` then saves, and a later merge with `--delete-shards`
+loses those artifacts. Shard merge, which copies sample records without other
+members, is unchanged. An artifact log written or copied into a shard directory
+by other means (`write_eval_log`, `inspect score` to a shard path, a retry or
+recovery whose output is a shard, a copy by hand) is not refused; the docs say
+that a merge leaves its artifacts behind and that `--delete-shards` then deletes
+them.
 
 **The `.json` recorder refuses artifacts.** `JSONRecorder.log_sample()` (eval
 runs, retry seeding, later admissions) and `JSONRecorder.write_log()`
@@ -912,26 +932,30 @@ a missing listing as no artifacts.
 - **Content** comes from code in the sample and may hold model or sandbox
   output. Inspect never parses or executes it and nothing renders it;
   `inspect view bundle` copies whole logs, so a shared bundle carries their
-  artifacts.
-- **Names** follow the name rule and never form member paths.
+  artifacts. A log produced by a restricted retry seed holds no excluded
+  sample's content only under the conditions in "Paths that keep, copy or drop
+  a record" (a structurally valid source archive that did not change during
+  the transfer, and no normalized name collision); check that before sharing
+  it in place of the prior.
+- **Names** follow the name rule, checked at `write()`, and never form member
+  paths.
 - **Paths given to `write()`** are read with the host process's permissions,
   as any file the sample's code opens; sandbox paths are not accepted.
 - **Logs from others.** A log's listing and members are untrusted on read:
   `read()` accepts no more content than the listed size, with bounded decoder
-  output, and verifies length and digest before returning content; it refuses
-  a listing entry whose name breaks the name rule or whose digest is not 64
-  lowercase hex characters, and resolves members only by the listed digest
-  under the record's own key. A crafted log can make a read fail, or allocate
+  output, and verifies length and digest before returning content; a listing
+  entry whose digest is not 64 lowercase hex characters names no member and
+  reads as missing, and members resolve only by the listed digest under the
+  record's own key. A crafted log can make a read fail, or allocate
   the size its listing declares, but cannot make it return other content or
   decode past that size without bound.
-- **Superseded content.** Content of an attempt that ends without a record
-  never reaches the log; its temporary copy is private to the process's user
+- **Superseded content.** Content of an attempt that ends without a record is
+  never written to the log; its temporary copy is private to the process's user
   and released with the attempt. A failed or cancelled append, a superseded
   record and a pruned record leave their members out of the central directory,
   but the bytes can stay in the file, and in snapshots flushed from it, until
-  compaction, as a superseded sample member does today. A restricted retry
-  seed carries no excluded sample's content forward while its source does not
-  change during the transfer.
+  compaction, as a superseded sample member does today. A restricted retry seed
+  carries no excluded sample's content forward under the conditions above.
 - **Tamper evidence.** Tamper-evident logs protect a sample's events and the
   set of samples, not other sample fields ([What Is Not
   Protected](../docs/tamper-evident-logs.qmd#what-is-not-protected)), so they
