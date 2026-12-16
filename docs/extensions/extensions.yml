@@ -117,7 +117,7 @@
   author: "[Ivan Skachek](https://github.com/IvanSFlowGit)"
   categories: ["Analysis"]
 
-- name: "[Hermes Rubric](https://github.com/hermes-labs-ai/hermes-rubric/blob/v1.2.3/docs/ADAPTERS.md#inspect-ai-scorer)"
+- name: "[Hermes Rubric](https://github.com/hermes-labs-ai/hermes-rubric/blob/v1.3.2/docs/ADAPTERS.md#inspect-ai-scorer)"
   description: |
     Rescore eval logs against a rubric without rerunning the evaluated agent. Keeps citations and coverage in score metadata and can report grader failures as unscored.
   author: "[Hermes Labs](https://hermes-labs.ai)"
@@ -225,6 +225,12 @@
   author: "[Retnan Daser](https://github.com/32bitsret)"
   categories: ["Sandboxes"]
 
+- name: "[OpenShell K8s Sandbox](https://github.com/williamcaban/inspect-openshell-k8s-sandbox/)"
+  description: |
+    Runs each Inspect sample in a separate pod using NVIDIA OpenShell's Kubernetes compute driver.
+  author: "[William Caban](https://github.com/williamcaban)"
+  categories: ["Sandboxes"]
+
 
 - name: "[Policy Sandbox](https://github.com/Dedulus/inspect-policy-sandbox)"
   description: |
@@ -255,6 +261,12 @@
   description: |
     Runs each sample in its own kosa8 Cloud microVM, deleted when the sample ends. Sandboxes can sleep and wake with their memory and files kept.
   author: "[kosa8](https://kosa8.com/?ref=inspect_ai)"
+  categories: ["Sandboxes"]
+
+- name: "[Codewire Sandbox](https://codewire.sh/docs/integrations/inspect-ai)"
+  description: |
+    Runs each sample in a hardware-isolated Codewire Cloud Hypervisor microVM (`inspect-codewire`), with snapshots, egress policies, and multi-sandbox support.
+  author: "[Codewire](https://codewire.sh)"
   categories: ["Sandboxes"]
 
 
