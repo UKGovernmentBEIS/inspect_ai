@@ -161,7 +161,7 @@ _CONVERTERS: dict[str, Callable[[str, str], None]] = {
 )
 def test_convert_file_refuses_a_link_at_the_output(
     tmp_path: pathlib.Path, converter: str
-):
+) -> None:
     input_file = (
         _TESTS_DIR
         / "test_list_logs/2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
@@ -182,7 +182,7 @@ def test_convert_file_refuses_a_link_at_the_output(
     assert not list(output_dir.glob(".inspect_tmp_*"))
 
 
-def test_chunked_convert_in_place_keeps_the_file(tmp_path: pathlib.Path):
+def test_chunked_convert_in_place_keeps_the_file(tmp_path: pathlib.Path) -> None:
     source = (
         _TESTS_DIR
         / "test_list_logs/2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"

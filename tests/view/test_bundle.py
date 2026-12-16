@@ -19,6 +19,7 @@ from inspect_ai._view._csp import CSP_FILENAME, read_content_security_policy
 from inspect_ai._view._dist import resolve_dist_directory
 from inspect_ai.dataset import Sample
 from inspect_ai.log._bundle import (
+    _copy_viewer_to_log_dir,
     _insert_content_security_policy,
     _prepare_viewer,
     bundle_log_dir,
@@ -509,6 +510,20 @@ def test_embed_in_a_log_dir_that_fsspec_reads_as_a_chain(tmp_path: Path) -> None
     assert (log_dir / "index.html").is_file()
     assert (log_dir / "assets" / "index.js").is_file()
     assert not (tmp_path / "a").exists()
+
+
+def test_viewer_copy_keeps_a_file_whose_source_cannot_be_read(tmp_path: Path) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    symlink_or_skip(staged / "index.html", staged / "missing")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "index.html").write_text("previous")
+
+    with pytest.raises(OSError):
+        _copy_viewer_to_log_dir(str(staged), str(log_dir), filesystem(str(log_dir)))
+
+    assert (log_dir / "index.html").read_text() == "previous"
 
 
 def test_embed_writes_through_a_linked_log_dir(tmp_path: Path) -> None:
