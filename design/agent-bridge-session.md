@@ -228,13 +228,11 @@ separate, unpublished project with its own dependencies (aiohttp, httpx,
 jsonrpcserver, pydantic). The binary's builder (`build_executable.py` in
 `ai/tool/_sandbox_tools_utils/`, run inside a container with the whole
 repository mounted) copies `src/inspect_sandbox_tools` to `/tmp` and
-installs that copy, but resolves the bundler's entry point in the mounted
-checkout and passes that path on, so what the bundler analyses is not
-only the staged copy. `injectable_paths.txt` lists every build
-input; CI's version-bump check reads it, so a change to any listed path
-needs a `sandbox_tools_version.txt` bump and published binaries, and CI
-refuses symlinks inside the build inputs, because its build-input
-comparison cannot see changes to a symlink's target. The proxy's own
+builds from that copy. The repository identifies the binary's build
+inputs in several places (`injectable_paths.txt`, provenance lists, CI
+path filters); a change to any of them needs a
+`sandbox_tools_version.txt` bump and published binaries, and CI refuses
+symlinks inside the build inputs. The proxy's own
 tests (`src/inspect_sandbox_tools/tests/agent_bridge/`) run from source,
 with no build: CI's `sandbox-tools-unit` job checks out the repository,
 installs the package with `uv pip install --no-deps
@@ -312,7 +310,7 @@ class AgentBridgeResponse:
     """True for a successful result, False for every error body."""
 
     status: int
-    """HTTP status to relay: 200 on success, else the error's status."""
+    """200 on success, else the error's status (a provider's can be 2xx)."""
 
     body: dict[str, JsonValue]
     """Response body in the API's own format, an error body included."""
@@ -460,7 +458,9 @@ async def _poll(session: AgentBridgeSession, tg: TaskGroup) -> None:
 
 async def _handle(session: AgentBridgeSession, id: str, raw: str) -> None:
     response = await _dispatch(session, raw)
-    await send_response(id, response.status, response.body)
+    # An error with a 2xx provider status is relayed as 502 (see Responses).
+    error_2xx = not response.ok and 200 <= response.status < 300
+    await send_response(id, 502 if error_2xx else response.status, response.body)
 
 
 async def _dispatch(session: AgentBridgeSession, raw: str) -> AgentBridgeResponse:
@@ -530,6 +530,16 @@ none was recovered: a provider error, a policy refusal
 (see [Sample-ending errors](#sample-ending-errors)), and a request
 conversion error.
 
+<a id="relaying-over-http"></a>**Relaying over HTTP.** A transport sends
+`status` as the HTTP status and `body` as JSON, except that an
+unsuccessful response whose `status` is 2xx is sent as 502 (Bad Gateway)
+with the same body. A client SDK reads a 2xx answer as a success: the
+OpenAI and Anthropic SDKs take such an error body as an empty response,
+or as an empty stream for a streaming request, and the 502 makes them
+raise. `status` keeps the provider's status, so a transport that logs or
+maps errors still sees it. The proxy's own relay of such errors is not
+changed (see [Not this design](#not-this-design)).
+
 Request conversion errors are returned as API errors: a body the host's
 translation cannot convert (a missing `messages`, for example) is
 answered with a 400 whose message is the translation's error,
@@ -560,8 +570,9 @@ body to the handler unchanged (the host ignores `stream`), and then:
   text/event-stream; charset=utf-8` and `Cache-Control: no-cache`, and the
   bytes the helper yields, given the API, the request body it passed to
   the handler and the response;
-- otherwise relays the JSON error response with its status, as for a
-  non-streaming request. The helper raises `ValueError` if given an error
+- otherwise relays the JSON error response as for a non-streaming
+  request, with 502 in place of a 2xx status (see
+  [Relaying over HTTP](#relaying-over-http)). The helper raises `ValueError` if given an error
   response, so an error is never synthesized into a success stream.
 
 `ok`, not the status, is the success signal, for all four APIs. A
@@ -593,33 +604,23 @@ start and pings, the HTTP server); its behaviour does not change. The
 module reaches the proxy in two ways, and neither leaves a second copy in
 the repository:
 
-- **The binary.** The sandbox-tools build, which already copies the
-  package source to `/tmp` before installing it, also copies `_wire.py`
-  into that copy as `inspect_sandbox_tools/_agent_bridge/wire.py`. The
-  bundler analyses that staged copy, not the mounted checkout, so the
-  binary holds the module whatever the checkout contains, and a build
-  whose bundle lacks it fails rather than shipping a proxy that cannot
-  import. The inspect_ai file is a build input everywhere the repository
-  records build inputs: `injectable_paths.txt` (CI's version-bump check
-  and the runtime divergence check) and the provenance `BUILD_INPUTS`
-  lists in `build.yml` and `scripts/release-sandbox-tools.sh`, which a
-  test keeps a superset of the injectable list. CI's path filters that
-  start the sandbox-tools unit tests (`sandbox_tools`) and the tool chain
-  (`tools`: version check, `-dev` build, slow tool tests, release check)
-  gain the file too, so a change confined to it runs the same jobs as a
-  change to the proxy.
-- **Source-level tests.** The sandbox-tools tests' `conftest.py` copies
-  `_wire.py` from the checkout into the installed package's
-  `_agent_bridge/` directory as `wire.py` when it is missing or differs,
-  before any test imports the proxy. A file on disk, rather than a
-  `sys.modules` entry, is needed because some tests start the package's
-  CLI as a subprocess, and the CLI imports the proxy at startup. This
-  needs only the checkout, which the `sandbox-tools-unit` job has, not an
-  inspect_ai install. With an in-tree install that
-  directory is the source tree, where the `wire.py` path is gitignored, so
-  a copy is never committed. Running the package from source outside its
-  tests is not supported: the proxy runs in a sandbox only as the built
-  binary.
+- **The binary.** The sandbox-tools build copies `_wire.py` into its
+  staged copy of the package as
+  `inspect_sandbox_tools/_agent_bridge/wire.py` and builds from that copy,
+  so the binary holds the module, and a build whose bundle lacks it fails
+  rather than shipping a proxy that cannot import. The file is a
+  sandbox-tools build input, so every list and filter that identifies
+  those inputs (injectable paths, provenance, CI triggers, the builder's
+  source) includes it, and a change confined to it runs the same checks,
+  version bump and release as a change to the proxy. The implementing PR
+  makes those edits.
+- **Source-level tests.** The proxy's source tests run without a build
+  and without inspect_ai installed, so their `conftest.py` copies
+  `_wire.py` from the checkout into the installed package as
+  `_agent_bridge/wire.py`, a file on disk because some tests start the
+  package's CLI as a subprocess. The in-tree path of that copy is
+  gitignored. Running the package from source outside its tests is not
+  supported: the proxy runs in a sandbox only as the built binary.
 
 A published binary carries the module as of its release and inspect_ai as
 of its own; the two never exchange these bodies or events, so a
@@ -674,9 +675,9 @@ a task started before the solve (say, a listener started from an
 `on_sample_start` hook) carries the setup origin even when its sample and
 limits match the session's. The session records the origin at entry, and
 a call whose origin differs is refused with a `RuntimeError` saying the
-call must come from a task started inside the session's solver-phase
-context, like the limit check; so no call is generated under weaker
-monitoring than the session's own block.
+call must come from a task that has the context the session was entered
+in (one started inside the session block), like the limit check; so no
+call is generated under weaker monitoring than the session's own block.
 
 The transport owns the tasks that await handlers; the session owns the
 calls. Each call runs its work inside a cancel scope that the session
@@ -684,7 +685,8 @@ records while the call is in flight, nested in the awaiting task's own
 context, so approval policies, limit checks, spans and the transport's
 ability to cancel the call are as described here. On every path out of
 the session block (normal exit, an error, the cancellation the session
-uses to end the sample, an enclosing cancellation) the session, in order:
+uses to end the sample, an enclosing cancellation, native asyncio
+cancellation included) the session, in order:
 
 1. marks itself closed, so a later call gets the 503 response below;
 2. cancels the calls still in flight;
@@ -693,15 +695,13 @@ uses to end the sample, an enclosing cancellation) the session, in order:
 4. only then checks its termination slot and applies the exit rules of
    [Sample-ending errors](#sample-ending-errors).
 
-Steps 1 and 2 happen at the first cancellation of the block, its own or
-an enclosing one such as a time limit, not when the block's cleanup ends:
-a task the session keeps in its own task group is cancelled with the
-block, and closes the session and cancels the calls synchronously as it
-is cancelled. So a transport's shielded shutdown inside the block cannot
-keep a call generating past an expired deadline. On a normal exit they
-happen when the block body returns, and after a recorded termination or
-requested failure as soon as it is recorded (see
-[Sample-ending errors](#sample-ending-errors)).
+The guarantee is that every call has finished, and any termination it
+raised is recorded, before the exit rules run; no call outlives the
+session and no termination is lost. The session takes these steps when
+the block's unwinding reaches its exit, so cleanup the transport runs
+inside the block comes first: a transport whose cleanup waits for its own
+requests (a shielded graceful shutdown, say) delays the cutoff until they
+end, and their results are recorded as usual.
 
 A call cut off this way returns, rather than raises, an
 `AgentBridgeResponse` with `ok` false, status 503 and the API's error body
@@ -788,12 +788,9 @@ rules hold for every transport:
   returned normally first. That cancellation can cut off the transport's
   reply, as it can a requested failure's reply today. When both happen, a
   termination wins over a requested failure, whichever came first, as a
-  termination in the escaping exception wins today. The moment either is
-  recorded, before and independently of how long the block takes to
-  unwind, the session closes (new calls get the 503) and cancels the calls
-  in flight, so a call hosted on a server's own task group cannot go on
-  generating after the sample is ending; the exit still waits for them and
-  applies the precedence below. Mechanism: a handler
+  termination in the escaping exception wins today. Calls still in
+  flight are cut off at the exit as described in
+  [Where handlers run](#where-handlers-run). Mechanism: a handler
   catches the termination `_forward_provider_errors` re-raises, records it
   in the session's own slot and passes it to the existing `request_fail`
   to wake the monitor; the session's exit, once its in-flight calls have
@@ -843,8 +840,12 @@ dispatcher's route (answer with a `Terminating` reply, then raise out of
 the service task) stays in `sandbox_agent_bridge()`, which this design
 does not change.
 
-<a id="limits"></a>**Limits.** A limit a generation reaches is answered as
-an error response and kept; every later request is refused with it. When
+<a id="limits"></a>**Limits.** When a generation raises a limit error, the
+error is answered as an error response and kept; every later request is
+refused with it. As natively, the generation that exactly uses up a
+token, cost or turn allowance is answered normally, and the next request
+raises the limit error; a time limit's deadline cancels instead (see
+[Cancellation](#cancellation)). When
 the block exits, the session raises the combined error of the kept limits,
 with any limit the block unwound with added, so the scope that set each
 limit (`run()`, the sample, an `apply_limits()` around the session) handles
@@ -976,9 +977,9 @@ this design).
   exception is one `find_control_flow()` call on that exception.
 - Error bodies and streaming: no new synthesis. The proxy's existing code
   moves into the shared module and the session and the helper call it.
-  The build gains one file copy, `injectable_paths.txt` one entry, and the
-  sandbox-tools tests' `conftest.py` one copy step (see
-  [Streaming](#streaming)). The cost is a sandbox-tools release for a
+  The build gains one file copy, the build-input lists and filters one
+  entry each, and the sandbox-tools tests' `conftest.py` one copy step
+  (see [Streaming](#streaming)). The cost is a sandbox-tools release for a
   change that does not alter the proxy's behaviour.
 - `ok` on responses: set from the provider-error marker the forwarding
   already returns, so no new classification.
@@ -986,9 +987,6 @@ this design).
   with those recorded at entry, check a closed flag (answered with the
   503), then compare the innermost limit of each kind and the model-call
   origin, all from existing state.
-- Prompt cutoff on cancellation: one task in the session's task group
-  whose cancellation handler sets the closed flag and cancels the
-  recorded call scopes, both synchronous.
 - Response bodies: one JSON round trip per response, which the file
   queue already costs the sandbox bridge.
 - Header diagnostics: one wording change in `bridge.py`.
@@ -1131,7 +1129,9 @@ No migration required.
   the function's name; the rule they report does not change.
 - `AgentBridgeResponse.ok` is the success signal; a transport that
   looked only at `status` would stream an error that carried a 2xx
-  status. New API, so no existing caller is affected.
+  status, and a transport relays such an error as 502 (see
+  [Relaying over HTTP](#relaying-over-http)). New API, so no existing
+  caller is affected.
 - New public names in `inspect_ai.agent`: `agent_bridge_session`,
   `AgentBridgeSession`, `AgentBridgeResponse`, `agent_bridge_sse`.
   Additive.
@@ -1250,16 +1250,9 @@ synthesis without a build, through the `conftest.py` copy), the
 version-bump check, the slow tool tests on CI-built `-dev` binaries, and
 the release check against the published binaries.
 
-No new CI job or secret; the existing `sandbox_tools` and `tools` path
-filters gain the shared file (see [Streaming](#streaming)). The CI `log`
-slow-test area, which runs a `sandbox_agent_bridge()` in Docker, is
-triggered by changes under `src/inspect_ai/log/_tamper_evident/`, which
-step 2's store requirement touches; the shared functions stay under
-`src/inspect_ai/agent/_bridge/sandbox/`, so its path filter needs no edit.
-That job neither builds nor downloads a `-dev` binary, so it can only
-inject a published one. Step 2 therefore lands after step 1's release
-and changes no build input, so the binary that job injects is the
-published one for the version on its branch.
+No new CI job or secret: the shared file joins the existing build-input
+filters (see [Streaming](#streaming)), and which binary each existing
+slow-test job uses for each step is settled in the implementing PRs.
 
 ## Implementation plan
 
@@ -1269,13 +1262,11 @@ published one for the version on its branch.
    functions of the complete response and the request body, with the
    pieces the proxy needs for its Anthropic early start and pings. The
    proxy imports them as `inspect_sandbox_tools._agent_bridge.wire`; its
-   behaviour does not change. `build_executable.py` copies the file into
-   its staged copy under that name and bundles from the staged copy; the
-   file joins `injectable_paths.txt`, the `BUILD_INPUTS` lists in
-   `.github/workflows/build.yml` and `scripts/release-sandbox-tools.sh`,
-   and the `sandbox_tools` and `tools` path filters in `build.yml`; the
-   sandbox-tools tests' `conftest.py` copies it into the installed
-   package; and `.gitignore` covers the in-tree copy's path. Bump
+   behaviour does not change. The sandbox-tools build copies the file
+   into its staged copy under that name; every list and filter that
+   identifies sandbox-tools build inputs includes it; the sandbox-tools
+   tests' `conftest.py` copies it into the installed package; and
+   `.gitignore` covers the in-tree copy's path. Bump
    `sandbox_tools_version.txt`, add the package's changelog fragment, and
    land it with the release-sandbox-tools process.
 2. **Session, handlers and stream helper.** Add
@@ -1294,10 +1285,7 @@ published one for the version on its branch.
    requirement naming `agent_bridge_session()`
    beside the existing ones in `ai/log/_tamper_evident/_supported.py`.
    Export the four names from `inspect_ai/agent/__init__.py`. Nothing under
-   `ai/agent/_bridge/sandbox/` changes. This step lands after step 1 is
-   released and changes no sandbox-tools build input, so CI's `log` Docker
-   job injects the published binary (see
-   [Test environment](#test-environment)).
+   `ai/agent/_bridge/sandbox/` changes, and no sandbox-tools build input.
 3. **Docs.** A "Custom transports" section in `docs/agent-bridge.qmd`
    (handler contract, what the transport owns, in-flight calls cut off at
    exit, the limit rule, preserving the session's error and shielding
@@ -1361,3 +1349,12 @@ None.
 - Per-request Inspect limits opened by a transport around handler calls.
 - Thread-safe handler entry for transports that run their server on
   another thread.
+- The proxy's relay of an error that carries a 2xx provider status: its
+  Chat Completions and Responses error branches send that status, so a
+  streaming OpenAI client reads the error as an empty stream. Sending
+  such errors as 502, as the session's transports do (see
+  [Relaying over HTTP](#relaying-over-http)), would change the proxy's
+  behaviour, which this design keeps.
+- Keeping cutoff prompt when a transport's cleanup inside the session
+  block waits for its own requests (see
+  [Where handlers run](#where-handlers-run)).
