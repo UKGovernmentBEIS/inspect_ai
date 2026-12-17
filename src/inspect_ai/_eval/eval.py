@@ -70,7 +70,10 @@ from inspect_ai._util.constants import (
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import absolute_file_path, filesystem
 from inspect_ai._util.log_context import set_run_shape
-from inspect_ai._util.log_layout import checkpoint_launch_dir
+from inspect_ai._util.log_layout import (
+    checkpoint_launch_dir,
+    in_checkpoint_launch_dir,
+)
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.platform import platform_init
 from inspect_ai._util.redact import fill_redacted, redacted_names
@@ -1710,6 +1713,7 @@ def _check_merged_log_retry(eval_log: EvalLog) -> None:
         )
 
 
+@in_checkpoint_launch_dir
 async def eval_retry_async(
     tasks: str | EvalLogInfo | EvalLog | list[str] | list[EvalLogInfo] | list[EvalLog],
     log_level: str | None = None,

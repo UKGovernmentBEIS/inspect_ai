@@ -12,11 +12,13 @@ dir is made absolute against the directory the eval was launched from
 (see :func:`checkpoint_launch_dir`).
 """
 
+import functools
 import os
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from types import ModuleType
+from typing import ParamSpec, TypeVar
 from urllib.parse import urlparse
 
 from inspect_ai._util.constants import MODEL_NONE
@@ -55,6 +57,27 @@ def checkpoint_launch_dir() -> Iterator[None]:
         yield
     finally:
         _launch_dir.reset(token)
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def in_checkpoint_launch_dir(
+    fn: Callable[_P, Awaitable[_R]],
+) -> Callable[_P, Awaitable[_R]]:
+    """Run the async ``fn`` inside :func:`checkpoint_launch_dir`.
+
+    For an entry point that runs several evals, so that all of them use the
+    directory it was called from.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with checkpoint_launch_dir():
+            return await fn(*args, **kwargs)
+
+    return wrapper
 
 
 def eval_log_name(*, task: str, task_id: str, created: str, model: str) -> str:
@@ -169,22 +192,26 @@ def eval_checkpoints_dir(log_location: str, override_root: str | None) -> str:
     Raises:
         ValueError: The log name holds one of those characters; a local
             checkpoints dir path holds ``::``, which fsspec reads as a
-            chained URL; a local URI is not ``file://`` or ``local://``, or
-            names a host; or a remote log's name is not a single local path
-            component.
+            chained URL; a local URI is not ``file://`` or ``local://``,
+            names a host or holds an unescaped ``?`` or ``#``; a remote
+            log's name is not a single local path component under a local
+            checkpoints dir; or an S3 checkpoints dir holds ``?`` or ``#``.
     """
     log_is_local = is_local_location(log_location)
-    if log_is_local:
-        default_parent = os.path.dirname(_plain_local_path(log_location))
-    else:
-        default_parent = log_location.rstrip("/").rsplit("/", 1)[0]
-    parent = override_root or default_parent
-    if not log_is_local and not is_local_location(parent):
-        return f"{parent.rstrip('/')}/{log_file_stem(log_location)}.checkpoints"
+    parent_is_local = is_local_location(override_root or log_location)
+    if not log_is_local and not parent_is_local:
+        parent = override_root or log_location.rstrip("/").rsplit("/", 1)[0]
+        return _remote_checkpoints_dir(
+            f"{parent.rstrip('/')}/{log_file_stem(log_location)}.checkpoints"
+        )
     log_name = _literal_log_name(log_location)
+    default_parent = (
+        os.path.dirname(_plain_local_path(log_location)) if log_is_local else ""
+    )
+    parent = override_root or default_parent
     name = f"{_strip_log_suffixes(log_name)}.checkpoints"
     if not is_local_location(parent):
-        return f"{parent.rstrip('/')}/{name}"
+        return _remote_checkpoints_dir(f"{parent.rstrip('/')}/{name}")
     if not is_single_component(name):
         raise ValueError(
             f"Log name {name!r} is not a single local path component, so its "
@@ -195,6 +222,21 @@ def eval_checkpoints_dir(log_location: str, override_root: str | None) -> str:
         raise ValueError(
             f"Checkpoints dir {path} holds '::', which fsspec reads as a chained "
             "URL. Use a log dir or checkpoints_location without '::'."
+        )
+    return path
+
+
+def _remote_checkpoints_dir(path: str) -> str:
+    """``path``, refused if it is an S3 address holding ``?`` or ``#``.
+
+    The S3 key parser drops everything from either character on, so
+    different checkpoint files would address one object.
+    """
+    if path.startswith("s3://") and ("?" in path or "#" in path):
+        raise ValueError(
+            f"Checkpoints dir {path} holds '?' or '#', which S3 object keys "
+            "cannot hold here. Use a log name and checkpoints_location without "
+            "them."
         )
     return path
 
@@ -275,12 +317,18 @@ def _plain_local_path(location: str) -> str:
     leading ``~`` is expanded. A relative path is made absolute against the
     launch directory (see :func:`checkpoint_launch_dir`), or the current
     directory outside an eval. A ``file://`` URI naming a host other than
-    ``localhost`` (or, on Windows, a drive) and any other ``file:`` or
-    ``local:`` spelling raise ``ValueError``.
+    ``localhost`` (or, on Windows, a drive), a ``file://`` URI holding an
+    unescaped ``?`` or ``#``, and any other ``file:`` or ``local:`` spelling
+    raise ``ValueError``.
     """
     if location.startswith("local://"):
         location = location.removeprefix("local://")
     elif location.startswith("file://"):
+        if "?" in location or "#" in location:
+            raise ValueError(
+                f"Unsupported file URI {location}: '?' and '#' start a query or "
+                "fragment; percent-encode them (%3F, %23) or use a plain path."
+            )
         host = urlparse(location).netloc
         drive = os.name == "nt" and _WINDOWS_DRIVE_AUTHORITY.fullmatch(host)
         if host not in ("", "localhost") and not drive:

@@ -381,6 +381,20 @@ async def test_s3_hydrate_refuses_staging_cache_dir_holding_double_colon(
     assert not cache.exists()
 
 
+async def test_clear_refuses_staging_path_holding_double_colon(tmp_path: Path) -> None:
+    """Clearing refuses a staging path provisioning would refuse, removing nothing."""
+    if os.name == "nt":
+        pytest.skip("':' is not allowed in Windows file names")
+    cache = tmp_path / "a::b"
+    with _patch_cache_dir(cache):
+        staging = Path(sample_staging_dir("s3://test-bucket/logs/foo.eval", "s1", 0))
+        staging.mkdir(parents=True)
+        (staging / "kept").write_text("kept")
+        with pytest.raises(ValueError, match="holds '::'"):
+            await clear_sample_staging_dir("s3://test-bucket/logs/foo.eval", "s1", 0)
+    assert (staging / "kept").read_text() == "kept"
+
+
 @pytest.mark.parametrize("name", ["...eval", ".eval"])
 async def test_staging_refuses_log_name_that_is_not_one_component(
     cache_dir: Path, name: str

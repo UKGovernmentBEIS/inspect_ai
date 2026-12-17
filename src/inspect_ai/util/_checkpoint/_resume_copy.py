@@ -104,7 +104,8 @@ async def copy_resume_payloads(
     ``check_adoptable_dir``); anything else raises ``UnsafePathError``.
 
     A local side is a plain path, as ``eval_checkpoints_dir`` returns it;
-    a ``file://`` or ``local://`` URI raises ``ValueError``.
+    a ``file://`` or ``local://`` URI raises ``ValueError``, as does a
+    listed sample dir whose local path fsspec would read as a chained URL.
     """
     require_plain_local("resume copy", source_eval_dir, destination_eval_dir)
     assert source_eval_dir != destination_eval_dir
@@ -123,15 +124,16 @@ async def copy_resume_payloads(
                 f"dir(s) from {source_eval_dir}"
             )
             limiter = anyio.CapacityLimiter(_STARTUP_COPY_CONCURRENCY)
+            pairs = [
+                (f"{source_eval_dir}/{name}", f"{destination_eval_dir}/{name}")
+                for name in sample_dirs
+            ]
+            for pair in pairs:
+                require_plain_local("resume copy", *pair)
             await tg_collect(
                 [
-                    partial(
-                        _copy_sample_dir,
-                        f"{source_eval_dir}/{name}",
-                        f"{destination_eval_dir}/{name}",
-                        limiter,
-                    )
-                    for name in sample_dirs
+                    partial(_copy_sample_dir, source, destination, limiter)
+                    for source, destination in pairs
                 ]
             )
 
@@ -221,11 +223,17 @@ async def copy_payload_files(source_dir: str, destination_dir: str) -> list[str]
     A local side is checked for links first: a link in the local source
     (``context/`` aside) or anywhere in a local destination raises
     ``UnsafePathError`` (see ``check_checkpoint_tree``). A local side is a
-    plain path; a ``file://`` or ``local://`` URI raises ``ValueError``.
+    plain path; a ``file://`` or ``local://`` URI raises ``ValueError``, as
+    does a listed file whose local path fsspec would read as a chained URL
+    (see ``require_plain_local``), before anything is copied.
     """
     require_plain_local("resume copy", source_dir, destination_dir)
     await anyio.to_thread.run_sync(check_checkpoint_tree, destination_dir)
     rels = await _list_payload(source_dir)
+    for rel in rels:
+        require_plain_local(
+            "resume copy", f"{source_dir}/{rel}", f"{destination_dir}/{rel}"
+        )
     await _copy_payload_data(source_dir, destination_dir, rels)
     return rels
 

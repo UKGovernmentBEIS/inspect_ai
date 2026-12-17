@@ -16,6 +16,7 @@ import pytest
 import inspect_ai._eval.task.run as task_run_module
 from inspect_ai import (
     Task,
+    TaskSource,
     enqueue_task,
     eval,
     eval_async,
@@ -42,6 +43,7 @@ from inspect_ai.util._checkpoint._layout import (
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
 from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
     eval_checkpoints_dir_from_config,
+    prior_eval_checkpoints_dir,
 )
 from inspect_ai.util._checkpoint.config import CheckpointDisabled
 
@@ -213,6 +215,76 @@ def test_remote_log_name_is_kept_under_a_remote_location() -> None:
         eval_checkpoints_dir("s3://bucket/logs/x%41.eval", None)
         == "s3://bucket/logs/x%41.checkpoints"
     )
+
+
+@pytest.mark.parametrize("char", ["?", "#"])
+def test_file_uri_location_with_query_or_fragment_is_refused(char: str) -> None:
+    """An unescaped ``?`` or ``#`` in a ``file://`` location is refused, not dropped.
+
+    The escaped form keeps the character in the directory name.
+    """
+    with pytest.raises(ValueError, match="query or fragment"):
+        eval_checkpoints_dir("/logs/x.eval", f"file:///ckpts{char}a")
+    escaped = "%3F" if char == "?" else "%23"
+    assert eval_checkpoints_dir("/logs/x.eval", f"file:///ckpts{escaped}a") == (
+        _local(os.path.abspath(f"/ckpts{char}a"), "x.checkpoints")
+    )
+
+
+@pytest.mark.parametrize(
+    "log, override",
+    [
+        ("s3://bucket/logs/x#1.eval", None),
+        ("s3://bucket/logs/x?1.eval", "s3://bucket/ckpts"),
+        ("s3://bucket/logs/x.eval", "s3://bucket/ckpts#a"),
+        ("/logs/x.eval", "s3://bucket/ckpts?a"),
+    ],
+)
+def test_s3_checkpoints_dir_with_query_or_fragment_is_refused(
+    log: str, override: str | None
+) -> None:
+    """S3 object keys drop everything from ``?`` or ``#``, so such a dir is refused."""
+    with pytest.raises(ValueError, match="S3 object keys"):
+        eval_checkpoints_dir(log, override)
+
+
+_ON = CheckpointConfig()
+
+
+@pytest.mark.parametrize("uri", ["file://server/logs/x.json", "file://C:/logs/x.json"])
+def test_prior_json_log_uri_with_a_host_is_refused(uri: str) -> None:
+    """A prior JSON log's ``file://`` authority is checked before its path is used."""
+    if os.name == "nt" and "C:" in uri:
+        pytest.skip("a drive authority is accepted on Windows")
+    refused = prior_eval_checkpoints_dir(uri, _ON, None)
+    assert isinstance(refused, ValueError) and "a host" in str(refused)
+
+
+@pytest.mark.parametrize("present", ["decoded", "literal", "both"])
+def test_prior_json_log_checkpoints_are_found_beside_its_file(
+    tmp_path: Path, present: str
+) -> None:
+    """A prior JSON log's checkpoints are found beside the file that holds it.
+
+    The writer stores the log at the decoded path, the reader opens the
+    path as written; a location naming two files is refused.
+    """
+    decoded = tmp_path / "logs a" / "x.json"
+    literal = tmp_path / "logs%20a" / "x.json"
+    if present in ("decoded", "both"):
+        decoded.parent.mkdir()
+        decoded.write_text("{}")
+    if present in ("literal", "both"):
+        literal.parent.mkdir()
+        literal.write_text("{}")
+    uri = decoded.as_uri()
+    assert "%20" in uri
+    found = prior_eval_checkpoints_dir(uri, _ON, None)
+    if present == "both":
+        assert isinstance(found, ValueError) and "names two files" in str(found)
+    else:
+        parent = decoded.parent if present == "decoded" else literal.parent
+        assert found == str(parent / "x.json.checkpoints")
 
 
 def test_file_uri_with_localhost_or_drive_authority_is_accepted() -> None:
@@ -851,6 +923,78 @@ async def test_relative_location_of_a_task_added_later_uses_the_launch_dir(
     assert not (elsewhere / "ckpts").exists()
 
 
+async def test_retry_of_several_logs_uses_one_launch_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One ``eval_retry()`` of several logs resolves relative locations once.
+
+    The first retried task's solver changes directory; the next one still
+    resumes from its checkpoint under the directory the retry started in.
+    """
+    monkeypatch.chdir(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    attempts_file = tmp_path / "attempts.txt"
+    log_dir = str(tmp_path / "logs")
+    logs = await eval_async(
+        [_chdir_task(str(attempts_file), str(elsewhere)) for _ in range(2)],
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert [log.status for log in logs] == ["error", "error"]
+    os.chdir(tmp_path)
+    retried = await eval_retry_async(logs, log_dir=log_dir)
+    assert [log.status for log in retried] == ["success", "success"]
+    assert sorted(_attempt_lines(attempts_file, "s")) == [
+        "s initial None",
+        "s initial None",
+        "s resume stored-s",
+        "s resume stored-s",
+    ]
+    assert not (elsewhere / "ckpts").exists()
+
+
+@solver
+def _chdir_only(cwd: str) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        os.chdir(cwd)
+        return state
+
+    return solve
+
+
+async def test_relative_location_of_a_task_source_batch_uses_the_launch_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later ``TaskSource`` batch resolves its relative location at launch.
+
+    The first batch's solver changed directory; the next batch still
+    checkpoints under the directory the eval started in.
+    """
+    monkeypatch.chdir(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    attempts_file = tmp_path / "attempts.txt"
+    batches = [[_enqueued_child(str(attempts_file))]]
+
+    async def next_tasks() -> list[Task] | None:
+        return batches.pop() if batches else None
+
+    source = TaskSource.from_tasks(
+        [
+            Task(
+                dataset=[Sample(id="p", input="x", target="x")],
+                solver=_chdir_only(str(elsewhere)),
+            )
+        ],
+        next_tasks=next_tasks,
+    )
+    await eval_async(source, model="mockllm/model", log_dir=str(tmp_path / "logs"))
+    assert _attempt_lines(attempts_file, "c") == ["c initial None"]
+    assert list((tmp_path / "ckpts").glob("*.checkpoints/c__1/ckpt-00001.json"))
+    assert not (elsewhere / "ckpts").exists()
+
+
 @pytest.mark.parametrize("location", ["plain", "home"])
 async def test_requeue_resumes_from_checkpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
@@ -1229,6 +1373,35 @@ async def test_escaped_file_uri_log_dir_puts_checkpoints_under_the_decoded_path(
     )
 
 
+async def test_retry_does_not_resume_from_a_tree_at_the_literal_uri_path(
+    tmp_path: Path,
+) -> None:
+    """An escaped ``file://`` location is read only at its decoded path.
+
+    A tree at the literal (undecoded) path, where earlier versions wrote
+    sample files, is not resumed from: the retry runs fresh and leaves that
+    tree alone.
+    """
+    decoded = tmp_path / "ckpts a"
+    literal = tmp_path / "ckpts%20a"
+    attempts_file = tmp_path / "attempts.txt"
+    log_dir = str(tmp_path / "logs")
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], decoded.as_uri()),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert log.status == "error"
+    decoded.rename(literal)
+    (legacy,) = literal.glob("*.checkpoints/s__1/ckpt-00001.json")
+
+    (retried,) = await eval_retry_async(log, log_dir=log_dir)
+    assert retried.status == "error"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s initial None"]
+    assert list(literal.glob("*.checkpoints/s__1/ckpt-*.json")) == [legacy]
+    assert list(decoded.glob("*.checkpoints/s__1/ckpt-00001.json"))
+
+
 @pytest.mark.parametrize("caller", ["eval_retry", "eval_set"])
 def test_listed_file_uri_log_resumes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller: str
@@ -1318,6 +1491,27 @@ def test_listed_json_log_resumes_from_a_dir_whose_name_looks_escaped(
     assert not (tmp_path / "logs A").exists()
 
 
+async def test_returned_json_log_in_an_escaped_file_uri_dir_resumes(
+    tmp_path: Path,
+) -> None:
+    """A JSON log the eval returned resumes when its ``file://`` log dir is escaped.
+
+    The writer stored the log, and its checkpoints, at the decoded path.
+    """
+    plain = tmp_path / "logs a"
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"]),
+        model="mockllm/model",
+        log_dir=plain.as_uri(),
+        log_format="json",
+    )
+    assert log.status == "error" and "%20" in log.location
+    (retried,) = await eval_retry_async(log, log_dir=plain.as_uri(), log_format="json")
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+
+
 def _only_sample_id(log: EvalLog) -> str:
     ids = log.eval.dataset.sample_ids
     assert ids is not None and len(ids) == 1
@@ -1352,6 +1546,46 @@ async def test_retry_of_a_log_with_an_unsupported_name_fails_only_that_task(
     statuses = {_only_sample_id(log): log for log in retried}
     assert statuses["s"].status == "success"
     refused = statuses["t"]
+    assert refused.status == "error" and refused.error is not None
+    assert "checkpointing does not support" in refused.error.message
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+    assert _attempt_lines(attempts_file, "t") == ["t initial None"]
+
+
+def test_eval_set_retry_of_a_log_with_an_unsupported_name_fails_only_that_task(
+    tmp_path: Path,
+) -> None:
+    """In an eval set, a prior log whose name is refused fails only its own task.
+
+    That task never enters its solver; the other task resumes from its
+    checkpoint. JSON logs, since the ``.eval`` reader cannot open a listed
+    log named with ``%``.
+    """
+    attempts_file = tmp_path / "attempts.txt"
+    log_dir = str(tmp_path / "logs")
+
+    def run() -> tuple[bool, list[EvalLog]]:
+        return eval_set(
+            [
+                _checkpoint_store_task(str(attempts_file), ["s"], ["s"]),
+                _checkpoint_store_task(str(attempts_file), ["t"], ["t"]),
+            ],
+            log_dir=log_dir,
+            model="mockllm/model",
+            retry_attempts=0,
+            log_format="json",
+        )
+
+    success, logs = run()
+    assert not success
+    (t_log,) = [Path(log.location) for log in logs if _only_sample_id(log) == "t"]
+    t_log.rename(t_log.with_name(f"{t_log.stem}%41.json"))
+
+    success, logs = run()
+    assert not success
+    by_sample = {_only_sample_id(log): log for log in logs}
+    assert by_sample["s"].status == "success"
+    refused = by_sample["t"]
     assert refused.status == "error" and refused.error is not None
     assert "checkpointing does not support" in refused.error.message
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
@@ -1571,6 +1805,40 @@ async def test_s3_checkpoint_refuses_link_in_staging_context_at_next_fire(
     names = [obj["Key"].rsplit("/", 1)[-1] for obj in listed.get("Contents", [])]
     assert [n for n in names if n.startswith("ckpt-")] == ["ckpt-00001.json"]
     assert sorted(p.name for p in outside.iterdir()) == ["keep"]
+
+
+async def test_s3_eval_refuses_unusable_staging_dir_before_checkpoint_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mock_s3: None
+) -> None:
+    """An S3 eval whose staging dir would be misread fails at task start.
+
+    The solver never runs, nothing reaches S3 and the cache dir is not
+    created.
+    """
+    from boto3 import client
+
+    if os.name == "nt":
+        pytest.skip("':' is not allowed in Windows file names")
+    cache = tmp_path / "a::b"
+    monkeypatch.setattr(
+        "inspect_ai.util._checkpoint._layout.staging_dir.inspect_cache_dir",
+        lambda *_, **__: cache,
+    )
+    attempts_file = tmp_path / "attempts.txt"
+    prefix = f"{tmp_path.name}/ckpts"
+    (log,) = await eval_async(
+        _checkpoint_store_task(
+            str(attempts_file), ["s"], [], f"s3://test-bucket/{prefix}"
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )
+    assert log.status == "error" and log.error is not None
+    assert "holds '::'" in log.error.message
+    assert not attempts_file.exists()
+    listed = client("s3").list_objects_v2(Bucket="test-bucket", Prefix=f"{prefix}/")
+    assert listed["KeyCount"] == 0
+    assert not cache.exists()
 
 
 async def test_retry_of_a_log_without_location_does_not_resume(

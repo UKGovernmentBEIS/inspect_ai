@@ -1026,24 +1026,56 @@ async def test_delete_unlinks_checkpoint_files_newest_first(
     assert outside.read_text() == "{}"
 
 
-@pytest.mark.parametrize("scheme", ["file", "local"])
+@pytest.mark.parametrize("scheme", ["file", "local", "file:", "local:"])
 async def test_delete_refuses_local_uri_before_deleting(
     tmp_path: Path, scheme: str
 ) -> None:
-    """Deletion takes a plain local path; a local URI is refused before any delete."""
+    """Deletion takes a plain local path; a local URI is refused before any delete.
+
+    Shortened spellings (``file:/x``, ``local:x``) are refused too.
+    """
     eval_dir = tmp_path / "a b.checkpoints"
     sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
     (sample_dir / "ckpt-00001.json").write_text("{}")
     log_location = str(tmp_path / "a b.eval")
     staging = Path(staging_dir_module.sample_staging_dir(log_location, "s", 0))
     staging.mkdir(parents=True)
-    uri = eval_dir.as_uri() if scheme == "file" else f"local://{eval_dir.as_posix()}"
+    uri = {
+        "file": eval_dir.as_uri(),
+        "local": f"local://{eval_dir.as_posix()}",
+    }.get(scheme, f"{scheme}{eval_dir.as_posix()}")
 
     with pytest.raises(ValueError, match="local URI"):
         await delete_sample_checkpoints_dir(uri, "s", 0, log_location=log_location)
     with pytest.raises(ValueError, match="local URI"):
         await delete_eval_checkpoints_dir(uri)
     assert (sample_dir / "ckpt-00001.json").exists()
+    assert staging.is_dir()
+
+
+async def test_local_delete_leaves_staging_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleting a local sample dir neither checks nor clears staging.
+
+    Staging belongs to remote destinations only, so a staging cache path
+    that would be refused does not stop the delete.
+    """
+    if os.name == "nt":
+        pytest.skip("':' is not allowed in Windows file names")
+    cache = tmp_path / "a::b"
+    monkeypatch.setattr(staging_dir_module, "inspect_cache_dir", lambda *_, **__: cache)
+    eval_dir = tmp_path / "x.checkpoints"
+    sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
+    (sample_dir / "ckpt-00001.json").write_text("{}")
+    log_location = str(tmp_path / "x.eval")
+    staging = Path(staging_dir_module.sample_staging_dir(log_location, "s", 0))
+    staging.mkdir(parents=True)
+
+    await delete_sample_checkpoints_dir(
+        str(eval_dir), "s", 0, log_location=log_location
+    )
+    assert not sample_dir.exists()
     assert staging.is_dir()
 
 

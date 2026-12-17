@@ -201,6 +201,10 @@ from inspect_ai.util._checkpoint._layout._paths import (
     CheckpointNameError,
     sample_dir_segment,
 )
+from inspect_ai.util._checkpoint._layout.staging_dir import (
+    check_eval_staging_dir,
+    is_remote_destination,
+)
 from inspect_ai.util._checkpoint._resume_copy import copy_resume_payloads
 from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
 from inspect_ai.util._checkpoint.checkpointer_factory import create_checkpointer
@@ -1213,6 +1217,11 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     eval_checkpoints_dir = eval_checkpoints_dir_from_config(
         location, checkpoint, eval_checkpoint
     )
+    # every sample stages through the same eval staging dir, so an unusable
+    # one fails the task here rather than each sample (or a fresh retry's
+    # cleanup, outside the sample's error boundary)
+    if eval_checkpoints_dir is not None and is_remote_destination(eval_checkpoints_dir):
+        check_eval_staging_dir(location)
 
     async def finish_task_log(
         status: EvalStatus,

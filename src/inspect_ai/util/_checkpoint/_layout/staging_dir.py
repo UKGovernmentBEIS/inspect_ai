@@ -59,12 +59,12 @@ def sample_staging_dir(log_location: str, sample_id: int | str, epoch: int) -> s
     return f"{_eval_staging_dir(log_location)}/{sample_dir_segment(sample_id)}__{epoch}"
 
 
-def check_sample_staging_dir(
-    log_location: str, sample_id: int | str, epoch: int
-) -> str:
-    """Return the sample staging dir path, refusing one fsspec would misread.
+def check_eval_staging_dir(log_location: str) -> str:
+    """Return the eval staging dir path, refusing one fsspec would misread.
 
-    Nothing is created, the user cache dir included.
+    Checked when a task with a remote checkpoints dir starts, so an unusable
+    staging dir fails the task before any checkpoint I/O. Nothing is
+    created, the user cache dir included.
 
     Raises:
         ValueError: The path holds ``::`` (from the cache dir or the log
@@ -73,14 +73,30 @@ def check_sample_staging_dir(
             log's name is not one local path component (see
             :func:`_eval_staging_dir`).
     """
-    sample_dir = sample_staging_dir(log_location, sample_id, epoch)
-    if "::" in sample_dir:
+    eval_dir = _eval_staging_dir(log_location)
+    if "::" in eval_dir:
         raise ValueError(
-            f"Checkpoint staging dir {sample_dir} holds '::', which fsspec reads "
+            f"Checkpoint staging dir {eval_dir} holds '::', which fsspec reads "
             "as a chained URL. Use a user cache dir (XDG_CACHE_HOME on Linux) "
             "and a log name without '::'."
         )
-    return sample_dir
+    return eval_dir
+
+
+def check_sample_staging_dir(
+    log_location: str, sample_id: int | str, epoch: int
+) -> str:
+    """Return the sample staging dir path, refusing one fsspec would misread.
+
+    Nothing is created, the user cache dir included.
+
+    Raises:
+        ValueError: :func:`check_eval_staging_dir` refuses the eval staging
+            dir.
+        CheckpointNameError: The sample id has no checkpoint dir name.
+    """
+    check_eval_staging_dir(log_location)
+    return sample_staging_dir(log_location, sample_id, epoch)
 
 
 async def ensure_sample_staging_dir(
@@ -130,12 +146,12 @@ async def clear_sample_staging_dir(
     another user, nothing is cleared:
     the sample's staging dir is not there, and
     :func:`ensure_sample_staging_dir` refuses that dir when the sample uses
-    staging.
+    staging. A path :func:`check_sample_staging_dir` refuses raises
+    ``ValueError`` before anything is removed.
     """
+    sample_dir = check_sample_staging_dir(log_location, sample_id, epoch)
     await anyio.to_thread.run_sync(
-        _remove_dir_tree,
-        _eval_staging_dir(log_location),
-        sample_staging_dir(log_location, sample_id, epoch),
+        _remove_dir_tree, _eval_staging_dir(log_location), sample_dir
     )
 
 
