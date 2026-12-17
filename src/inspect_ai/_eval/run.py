@@ -73,10 +73,6 @@ from inspect_ai.log._file import EvalLogInfo
 from inspect_ai.log._recorders import Recorder
 from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model import GenerateConfigArgs
-from inspect_ai.model._generate_config import (
-    GenerateConfig,
-    refuse_batch_transient_retries,
-)
 from inspect_ai.model._model import (
     Model,
     ModelName,
@@ -278,10 +274,6 @@ async def eval_run(
                             "samples have no dataset position); use a plain "
                             "numeric --limit to cap total samples."
                         )
-
-                refuse_task_batch_transient_retries(
-                    resolved_task, task.config.merge(GenerateConfigArgs(**kwargs))
-                )
 
                 # resolve the task scorers
                 eval_scorer_specs = (
@@ -562,33 +554,6 @@ async def eval_run(
             await cleanup_s3_sessions()
         except Exception as ex:
             log.warning(f"Error cleaning up S3 sessions: {exception_message(ex)}")
-
-
-def refuse_task_batch_transient_retries(
-    resolved_task: ResolvedTask, config: GenerateConfig
-) -> None:
-    """Refuse a task whose models would batch requests under a transient retry limit.
-
-    Checks the task's model and its role models, each with the config it
-    generates with: a role model inherits the task's limit as
-    `Model._resolve_config()` does. A role entry that is the task's model is
-    checked as the task's model only.
-
-    Args:
-        resolved_task: The task to check.
-        config: The task's generate config, with eval-level settings merged in.
-
-    Raises:
-        PrerequisiteError: If a model would batch requests under the limit.
-    """
-    refuse_batch_transient_retries(resolved_task.model.config.merge(config))
-    inherited = GenerateConfig(max_transient_retries=config.max_transient_retries)
-    for role_models in (resolved_task.model_roles or {}).values():
-        for role_model in (
-            role_models if isinstance(role_models, list) else [role_models]
-        ):
-            if role_model is not resolved_task.model:
-                refuse_batch_transient_retries(role_model.config.merge(inherited))
 
 
 async def ensure_controllers(

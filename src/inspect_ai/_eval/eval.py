@@ -124,7 +124,7 @@ from inspect_ai.util._notify import build_apprise, init_apprise
 from .context import init_eval_context
 from .eval_set_pruning import is_placeholder
 from .loader import resolve_task_file_sandbox, resolve_task_source, resolve_tasks
-from .run import eval_run, refuse_task_batch_transient_retries
+from .run import eval_run
 from .task import Epochs, PreviousTask, Task, TaskSource
 from .task.enqueue import (
     RunQueue,
@@ -921,9 +921,6 @@ async def _eval_async_inner(
         # request, which can be after the solver has run. A check here would
         # also refuse a model the run never calls.
         for resolved_task in resolved_tasks:
-            refuse_task_batch_transient_retries(
-                resolved_task, resolved_task.task.config.merge(GenerateConfig(**kwargs))
-            )
             resolved_task.model._refuse_redacted_credentials(
                 resolved_task.model.config.merge(
                     resolved_task.task.config.merge(GenerateConfig(**kwargs))

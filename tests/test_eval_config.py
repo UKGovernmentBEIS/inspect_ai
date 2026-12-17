@@ -9,7 +9,6 @@ from click.testing import CliRunner, Result
 from pydantic import ValidationError
 
 import inspect_ai._cli.eval as cli_eval
-import inspect_ai._eval.eval as eval_module
 from inspect_ai import Epochs, Task, eval, task
 from inspect_ai._cli.eval import (
     RunConfigInput,
@@ -18,18 +17,15 @@ from inspect_ai._cli.eval import (
     eval_set_command,
     merge_run_config_params,
 )
-from inspect_ai._eval.task.enqueue import enqueue_task
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.approval._policy import ApprovalPolicyConfig
 from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog
 from inspect_ai.log._file import list_eval_logs, read_eval_log
-from inspect_ai.model import CachePolicy, GenerateConfig, Model, get_model
+from inspect_ai.model import CachePolicy, GenerateConfig, get_model
 from inspect_ai.solver import (
-    Generate,
     Solver,
     SolverSpec,
-    TaskState,
     chain,
     generate,
     solver,
@@ -397,31 +393,27 @@ def test_eval_generate_config_cli():
         assert log.plan.config.seed == 42
 
 
-@pytest.mark.parametrize("batch_on", ["eval", "model", "role"])
-def test_eval_refuses_transient_retry_limit_with_batch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_on: str
+@pytest.mark.parametrize("batch_on", ["eval", "model"])
+def test_eval_with_transient_retry_limit_and_batch_fails_at_first_request(
+    tmp_path: Path, batch_on: str
 ) -> None:
-    """Refused before the launch handoff, which tells a detached launch it started."""
-    handoffs: list[object] = []
-    monkeypatch.setattr(eval_module, "emit_launch_handoff", handoffs.append)
-    batch = GenerateConfig(batch=True)
+    """The eval starts and writes a log; its sample fails at the first request."""
     model = get_model(
         "mockllm/model",
-        config=batch if batch_on == "model" else GenerateConfig(),
+        config=GenerateConfig(batch=True if batch_on == "model" else None),
         memoize=False,
     )
-    grader = get_model("mockllm/model", config=batch, memoize=False)
-    with pytest.raises(PrerequisiteError, match="doesn't apply to batch mode"):
-        eval(
-            Task(dataset=[Sample(input="hi")]),
-            model=model,
-            model_roles={"grader": grader} if batch_on == "role" else None,
-            max_transient_retries=0,
-            batch=True if batch_on == "eval" else None,
-            log_dir=tmp_path.as_posix(),
-        )
-    assert handoffs == []
-    assert list_eval_logs(tmp_path.as_posix()) == []
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model=model,
+        max_transient_retries=0,
+        batch=True if batch_on == "eval" else None,
+        log_dir=tmp_path.as_posix(),
+    )
+    assert log.status == "error"
+    assert log.error is not None
+    assert "doesn't apply to batch mode" in log.error.message
+    assert len(list_eval_logs(tmp_path.as_posix())) == 1
 
 
 def test_eval_generate_config_file_transient_retry_limit(tmp_path: Path) -> None:
@@ -462,88 +454,6 @@ def test_eval_transient_retry_flag_overrides_config_file(tmp_path: Path) -> None
     assert_cli_success(result)
     log = read_eval_log(list_eval_logs(tmp_path.as_posix())[0])
     assert log.plan.config.max_transient_retries == 0
-
-
-def test_eval_refuses_enqueued_task_with_transient_retry_limit_and_batch() -> None:
-    @solver
-    def enqueue_batched() -> Solver:
-        async def solve(state: TaskState, generate: Generate) -> TaskState:
-            enqueue_task(
-                Task(
-                    dataset=[Sample(input="hi")],
-                    name="child",
-                    config=GenerateConfig(batch=True),
-                )
-            )
-            return state
-
-        return solve
-
-    [log] = eval(
-        Task(dataset=[Sample(input="hi")], solver=enqueue_batched(), name="parent"),
-        model="mockllm/model",
-        max_transient_retries=0,
-    )
-    assert log.status == "error"
-    assert log.error is not None
-    assert "doesn't apply to batch mode" in log.error.message
-
-
-def test_eval_launches_capped_model_beside_batched_grader(tmp_path: Path) -> None:
-    """A role inherits the task and eval limit, not the primary model's own."""
-    model = get_model(
-        "mockllm/model", config=GenerateConfig(max_transient_retries=0), memoize=False
-    )
-    grader = get_model(
-        "mockllm/model", config=GenerateConfig(batch=True), memoize=False
-    )
-    [log] = eval(
-        Task(dataset=[Sample(input="hi")]),
-        model=model,
-        model_roles={"grader": grader},
-        log_dir=tmp_path.as_posix(),
-    )
-    assert log.status == "success"
-
-
-@task
-def candidate_role_task() -> Task:
-    return Task(dataset=[Sample(input="hi")], model=get_model(role="candidate"))
-
-
-@pytest.mark.parametrize("roles", ["model", "list", "list with a batched model"])
-def test_eval_checks_a_primary_chosen_by_role_with_the_eval_config(
-    tmp_path: Path, roles: str
-) -> None:
-    """A role entry that is the task's model is checked once, as the task's model."""
-    candidate = get_model(
-        "mockllm/model", config=GenerateConfig(batch=True), memoize=False
-    )
-    batched = get_model(
-        "mockllm/model", config=GenerateConfig(batch=True), memoize=False
-    )
-    roles_by_case: dict[str, Model | list[Model]] = {
-        "model": candidate,
-        "list": [candidate],
-        "list with a batched model": [candidate, batched],
-    }
-    role = roles_by_case[roles]
-
-    def run() -> list[EvalLog]:
-        return eval(
-            candidate_role_task,
-            model_roles={"candidate": role},
-            batch=False,
-            max_transient_retries=0,
-            log_dir=tmp_path.as_posix(),
-        )
-
-    if roles == "list with a batched model":
-        with pytest.raises(PrerequisiteError, match="doesn't apply to batch mode"):
-            run()
-    else:
-        [log] = run()
-        assert log.status == "success"
 
 
 @pytest.mark.parametrize("source", ["flag", "env"])
