@@ -1,8 +1,26 @@
 import errno
-from typing import Any, Literal
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Iterator, Literal
 from urllib.parse import urlparse
 
 from inspect_ai._util.file import file, filesystem
+
+_literal_resources: ContextVar[bool] = ContextVar("_literal_resources", default=False)
+
+
+@contextmanager
+def literal_resources() -> Iterator[None]:
+    """Make `resource()` with `type="auto"` return its argument as literal text.
+
+    For objects built from configuration that may not name files or URLs to
+    read, such as a Hugging Face `eval.yaml`.
+    """
+    token = _literal_resources.set(True)
+    try:
+        yield
+    finally:
+        _literal_resources.reset(token)
 
 
 def resource(
@@ -55,6 +73,8 @@ def resource(
 
     if type == "file":
         return read_resource()
+    elif _literal_resources.get():
+        return resource
     else:
         try:
             parsed = urlparse(resource)

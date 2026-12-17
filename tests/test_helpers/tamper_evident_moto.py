@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, NamedTuple, get_args
+from typing import Any, NamedTuple, Protocol, get_args
 
 import boto3
 import httpx
@@ -106,6 +106,56 @@ class CliResult(NamedTuple):
         ]
 
 
+class StoreUnderTest(Protocol):
+    """A running tamper-evident store that tests of evals write to and check."""
+
+    @property
+    def url(self) -> str: ...
+
+    def host_env(self) -> dict[str, str]:
+        """The eval host's environment."""
+        ...
+
+    def checker_env(self) -> dict[str, str]:
+        """The checker's environment."""
+        ...
+
+    def read(self, key: str) -> bytes:
+        """A record's value, by its key under the store URL."""
+        ...
+
+    def tamper_check(self, log_dir: str | Path) -> TamperCheckReport:
+        """Run the tamper check in process, as the checker."""
+        ...
+
+    def tamper_check_cli(self, log_dir: str | Path) -> CliResult:
+        """Run `inspect log tamper-check` in a subprocess, as the checker."""
+        ...
+
+
+def tamper_check_cli(url: str, env: dict[str, str], log_dir: str | Path) -> CliResult:
+    """Run `inspect log tamper-check LOG_DIR --store URL` in a subprocess, with ``env`` added."""
+    command = [
+        sys.executable,
+        "-m",
+        "inspect_ai",
+        "log",
+        "tamper-check",
+        str(log_dir),
+        "--store",
+        url,
+    ]
+    result = subprocess.run(
+        command,
+        env={**os.environ, **env, "COLUMNS": "200"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=120,
+    )
+    return CliResult(command, result.returncode, result.stdout)
+
+
 @dataclass(frozen=True)
 class MotoStore:
     endpoint: str
@@ -144,27 +194,24 @@ class MotoStore:
             S3Store(self.url, self.client(self.checker)), str(log_dir)
         )
 
+    def host_env(self) -> dict[str, str]:
+        return self.env(self.evalhost)
+
+    def checker_env(self) -> dict[str, str]:
+        return self.env(self.checker)
+
+    def read(self, key: str) -> bytes:
+        """A record's current value under the store prefix, with the admin's keys."""
+        body: bytes = (
+            self.client(self.admin)
+            .get_object(Bucket=self.bucket, Key=f"{self.prefix}/{key}")["Body"]
+            .read()
+        )
+        return body
+
     def tamper_check_cli(self, log_dir: str | Path) -> CliResult:
         """Run `inspect log tamper-check LOG_DIR --store URL` in a subprocess, with the checker's keys."""
-        command = [
-            sys.executable,
-            "-m",
-            "inspect_ai",
-            "log",
-            "tamper-check",
-            str(log_dir),
-            "--store",
-            self.url,
-        ]
-        result = subprocess.run(
-            command,
-            env={**os.environ, **self.env(self.checker), "COLUMNS": "200"},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=120,
-        )
-        return CliResult(command, result.returncode, result.stdout)
+        return tamper_check_cli(self.url, self.checker_env(), log_dir)
 
     def remove_version(self, key: str) -> None:
         """Delete the only version of a record for good (no delete marker).

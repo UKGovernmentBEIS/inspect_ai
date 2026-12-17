@@ -375,7 +375,9 @@ log (`eval.scorers[*].name`, or `results.scores[*].name` for logs without
 registry, as score keys are ([above](#score-keys-are-registry-names)), and is
 never imported. `--scorer` goes through `scorer_from_spec()`, so
 `--scorer path.py@name` loads that file, and a bare `--scorer NAME` reaches
-`scorer_from_log_name()` (decision: Ransom, 2026-10-14).
+`scorer_from_log_name()` (decision: Ransom, 2026-10-14). A header scorer
+marked as built from a Hugging Face `eval.yaml` is rebuilt with the Hub rules
+instead, with no task-file fallback ([below](#eval-retry)).
 
 `scorer_from_log_name()` tries `scorer_from_registry()`; when that raises
 `ValueError` (not registered, or a registered factory rejecting the recorded
@@ -443,12 +445,43 @@ A log with no `task_file` whose task name starts with `hf/` is retried by
 downloading `eval.yaml` from the Hugging Face dataset repo the name selects.
 That file chooses the dataset (loaded with `trust=False`, so no dataset script
 runs) and the arguments of the solvers and scorers it names. The names are
-`Literal` allowlists of built-in solvers and scorers, validated before either
-loader sees them, but the loaders still pass them through `parse_spec_str()`,
-so a path in the working directory named exactly like an allowlisted solver or
-scorer shadows it; the repo chooses only the name. The arguments are not
-restricted, so a model dict among them builds a model with a base URL the repo
-chooses.
+`Literal` allowlists of built-in solvers and scorers, created from the
+registry under the name the built-in factory exported by `inspect_ai.solver`
+or `inspect_ai.scorer` registered (never parsed as a path, and never a
+same-name registration from another package; a registration that replaces the
+built-in entry is refused). Each name has an argument schema
+(`HF_SOLVER_ARGS`, `HF_SCORER_ARGS` in `_eval/task/hf.py`): the argument
+names it accepts, each a plain value (string, number, boolean or list of
+strings), checked with Pydantic strict validation. An unknown name or a value
+of the wrong type, or a missing required argument, is refused with a
+`PrerequisiteError` naming the task, the solver or scorer and the argument,
+with control characters, line separators and unpaired surrogates in those
+names escaped. The message is a plain string and prints like any other
+Inspect error.
+The schemas leave out `model` and `model_role`: a model-graded scorer uses the
+eval's grader role or model. When a spec names a grader `model` (which must be
+a valid Unicode string), the argument is dropped with a warning and the scorer is built with
+`ModelRole("grader", required=True)`, so it fails at scoring when no
+`grader` role is bound rather than grading with the evaluated model (decision:
+Ransom, 2026-12-14). `generate` takes only sampling settings, so a spec cannot supply headers,
+header values or routing configuration. A provider can still derive a header from an
+allowed sampling setting, such as Anthropic's output-length beta header from
+`max_tokens` when the eval enables thinking (decision: Ransom, 2026-12-14). The checked arguments are created
+with `create_registry_object(..., allowed_types=frozenset())`, so a model or
+registry dict cannot be built even if a schema admitted a dict, and inside
+`literal_resources()`, so `resource()` returns template arguments as literal
+text instead of reading a file or URL they name. These scorers carry
+`inspect_ai/eval_yaml: true` in their recorded metadata, and `resolve_scorers()`
+rebuilds a scorer so marked with the same rules when a log is scored again,
+keeping a recorded required `grader` role (exactly
+`{"name": "grader", "required": true}`) and refusing any other `model_role`
+(a log cannot use the marker to loosen them). A spec cannot build
+`multi_scorer()` or `cascade()`, so a Hub scorer that the user's own Python
+nests in one is rescored like any other Python scorer (decision: Ransom,
+2026-12-14). Inspect refuses a cached `eval.yaml` larger than 1 MiB before
+parsing it, reading at most one byte past the limit to tell; `hf_hub_download()`
+may still download and cache a larger file. YAML aliases are refused (decision:
+Ransom, 2026-12-11).
 
 ### What the docs say
 
