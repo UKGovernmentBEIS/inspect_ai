@@ -507,10 +507,14 @@ async def _s3_read_with_etag(
         (content, etag) - etag is guaranteed to match content
     """
     bucket, key = s3_bucket_and_key(location)
+    # the header read streams through s3fs, which reads the version a
+    # `?versionId=` names
+    version_id = location.partition("?versionId=")[2]
+    version = {"VersionId": version_id} if version_id else {}
 
     async with AsyncFilesystem() as async_fs:
         s3_client = await async_fs.s3_client_async()
-        response = await s3_client.get_object(Bucket=bucket, Key=key)
+        response = await s3_client.get_object(Bucket=bucket, Key=key, **version)
         content = await response["Body"].read()
         content = content.decode("utf-8")
         etag = response["ETag"].strip('"')  # S3 returns ETag with quotes

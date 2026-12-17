@@ -9,7 +9,7 @@ import pickle
 import re
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NamedTuple, cast
@@ -3913,3 +3913,53 @@ def test_log_without_description_reads(log_file: str) -> None:
     assert log.samples
     assert all(sample.description is None for sample in log.samples)
     assert all(sample.summary().description is None for sample in log.samples)
+
+
+@pytest.fixture
+def s3_two_json_log_versions(mock_s3: None) -> Iterator[tuple[str, list[str]]]:
+    """A JSON log on a versioned bucket, written twice with different task names.
+
+    Yields its URL and the version ids, oldest first.
+    """
+    import boto3
+
+    bucket = f"versioned-{uuid.uuid4().hex[:8]}"
+    s3 = boto3.client("s3")
+    s3.create_bucket(
+        Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": "us-west-1"}
+    )
+    s3.put_bucket_versioning(
+        Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}
+    )
+    with open("tests/log/test_eval_log/log_formats.json", "rb") as f:
+        log = json.load(f)
+    versions = []
+    for task in ("old", "new"):
+        log["eval"]["task"] = task
+        response = s3.put_object(
+            Bucket=bucket, Key="logs/run.json", Body=json.dumps(log).encode()
+        )
+        versions.append(response["VersionId"])
+    yield f"s3://{bucket}/logs/run.json", versions
+    boto3.resource("s3").Bucket(bucket).object_versions.delete()
+    s3.delete_bucket(Bucket=bucket)
+
+
+@pytest.mark.parametrize("header_only", [False, True])
+def test_json_log_reads_the_s3_version_a_url_names(
+    s3_two_json_log_versions: tuple[str, list[str]], header_only: bool
+) -> None:
+    location, (old, _) = s3_two_json_log_versions
+    log = read_eval_log(
+        f"{location}?versionId={old}", header_only=header_only, format="json"
+    )
+    assert log.eval.task == "old"
+
+
+async def test_async_filesystem_reads_the_s3_key_before_a_version_id(
+    s3_two_json_log_versions: tuple[str, list[str]],
+) -> None:
+    location, (old, _) = s3_two_json_log_versions
+    async with AsyncFilesystem() as fs:
+        content = await fs.read_file(f"{location}?versionId={old}")
+    assert json.loads(content)["eval"]["task"] == "new"

@@ -535,8 +535,8 @@ async def test_async_manifest_preserves_s3_access_point() -> None:
     assert requests == [{"Bucket": bucket, "Key": ".buffer/run/manifest.json"}]
 
 
-@pytest.mark.parametrize("name", ["run#1", "run?1"])
-async def test_async_manifest_preserves_literal_s3_key(
+@pytest.mark.parametrize("name", ["run#1", "run?1", "/slash/run", "//slash/run"])
+async def test_async_manifest_reads_the_s3_key_it_wrote(
     mock_s3: None, name: str
 ) -> None:
     store = SampleBufferFilestore(f"s3://test-bucket/{name}.eval")
