@@ -101,6 +101,9 @@ class VLLMServer:
 
     # Lock for server startup (protects base_url check → start → assign)
     _init_lock: anyio.Lock = field(default_factory=anyio.Lock)
+    # The same, across threads: eager construction resolves the server
+    # without the async lock above
+    _start_lock: threading.Lock = field(default_factory=threading.Lock)
     # Lock for adapter loading (protects loaded check → HTTP load → add)
     _load_lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -212,13 +215,17 @@ def _normalize_api_base(base_url: str) -> str:
     return url
 
 
-def _load_adapter(base_url: str, adapter: LoRAAdapter, api_key: str) -> None:
+def _load_adapter(
+    base_url: str, adapter: LoRAAdapter, api_key: str, direct: bool = False
+) -> None:
     """Load a LoRA adapter on the vLLM server via its HTTP API.
 
     Args:
         base_url: vLLM server base URL (may include ``/v1`` suffix).
         adapter: The adapter to load.
         api_key: API key for authentication.
+        direct: Skip proxies set in the environment (for a server this
+            process started).
 
     Raises:
         RuntimeError: If the adapter endpoint is missing (404) or the
@@ -231,7 +238,7 @@ def _load_adapter(base_url: str, adapter: LoRAAdapter, api_key: str) -> None:
 
         lora_path = snapshot_download(adapter.path, revision=adapter.revision)
 
-    with httpx.Client() as client:
+    with httpx.Client(trust_env=not direct) as client:
         response = client.post(
             f"{api_base}/v1/load_lora_adapter",
             json={"lora_name": adapter.name, "lora_path": lora_path},
@@ -259,10 +266,12 @@ def _load_adapter(base_url: str, adapter: LoRAAdapter, api_key: str) -> None:
         logger.info(f"Loaded LoRA adapter: {adapter.name}")
 
 
-def _adapter_on_server(base_url: str, adapter_name: str, api_key: str) -> bool:
+def _adapter_on_server(
+    base_url: str, adapter_name: str, api_key: str, direct: bool = False
+) -> bool:
     """Check whether the vLLM server already lists *adapter_name*."""
     api_base = _normalize_api_base(base_url)
-    with httpx.Client() as client:
+    with httpx.Client(trust_env=not direct) as client:
         response = client.get(
             f"{api_base}/v1/models",
             headers={"Authorization": f"Bearer {api_key}"},
@@ -302,8 +311,12 @@ def ensure_adapter_loaded(server: VLLMServer, adapter: LoRAAdapter) -> None:
         if server.base_url is None or server.api_key is None:
             raise RuntimeError("Server must be resolved before loading adapters")
 
+        # a server this process started is reached without environment proxies
+        direct = server.process is not None
         try:
-            if _adapter_on_server(server.base_url, adapter.name, server.api_key):
+            if _adapter_on_server(
+                server.base_url, adapter.name, server.api_key, direct=direct
+            ):
                 logger.info(
                     f"LoRA adapter '{adapter.name}' already available on server"
                 )
@@ -323,7 +336,7 @@ def ensure_adapter_loaded(server: VLLMServer, adapter: LoRAAdapter) -> None:
             )
 
         logger.info(f"Loading LoRA adapter: {adapter.name}")
-        _load_adapter(server.base_url, adapter, server.api_key)
+        _load_adapter(server.base_url, adapter, server.api_key, direct=direct)
         server.loaded_adapters.add(adapter)
 
 

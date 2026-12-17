@@ -195,9 +195,18 @@ class OpenAICompatibleAPI(ModelAPI):
         # than hand-building one: a client and its config objects must be the
         # same httpx flavor — a mismatch silently corrupts the timeout config
         # (#4837). Our kwargs win over its setdefaults.
-        return DefaultAsyncHttpxClient(
-            **default_client_kwargs(timeout=openai_http_timeout(self.client_timeout))
-        )
+        kwargs: dict[str, Any] = {"timeout": openai_http_timeout(self.client_timeout)}
+        if self._connects_directly():
+            kwargs["trust_env"] = False
+        return DefaultAsyncHttpxClient(**default_client_kwargs(**kwargs))
+
+    def _connects_directly(self) -> bool:
+        """Whether requests skip proxies set in the environment (e.g. `HTTP_PROXY`).
+
+        True for a server this process started: it is on this machine, and a
+        proxy in between would receive its API key.
+        """
+        return False
 
     def _create_client(self) -> AsyncOpenAI:
         return AsyncOpenAI(

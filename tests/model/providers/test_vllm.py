@@ -522,11 +522,27 @@ class _LaunchRecorder:
         self.fail_next = False
 
     def __call__(
-        self, cmd: list[str], *, host: str, port: int | None, api_key: str, **_: Any
+        self,
+        cmd: list[str],
+        *,
+        host: str,
+        port: int | None,
+        api_key: str,
+        server_args: dict[str, Any],
+        env: dict[str, str],
+        **_: Any,
     ) -> tuple[str, Any, int]:
         # widen the window in which a second resolve could start another server
         time.sleep(0.01)
-        self.launches.append({"cmd": list(cmd), "host": host, "api_key": api_key})
+        self.launches.append(
+            {
+                "cmd": list(cmd),
+                "host": host,
+                "api_key": api_key,
+                "server_args": dict(server_args),
+                "env": dict(env),
+            }
+        )
         if self.fail_next:
             self.fail_next = False
             raise RuntimeError("Failed to start vLLM server")
@@ -538,6 +554,15 @@ class _LaunchRecorder:
     def flag(self, launch: int, name: str) -> str:
         cmd = self.launches[launch]["cmd"]
         return cmd[cmd.index(name) + 1]
+
+    def key(self, launch: int) -> str:
+        """The key a launch gave the server: in its environment, never its arguments."""
+        started = self.launches[launch]
+        assert "--api-key" not in started["cmd"]
+        assert not {"api_key", "api-key"} & started["server_args"].keys()
+        key: str = started["env"]["VLLM_API_KEY"]
+        assert key not in started["cmd"]
+        return key
 
 
 @pytest.fixture
@@ -567,7 +592,7 @@ def test_started_server_is_local_with_generated_key(
     assert len(vllm_launcher.launches) == 1
     assert vllm_launcher.flag(0, "--host") == "127.0.0.1"
     assert vllm_launcher.launches[0]["host"] == "127.0.0.1"
-    key = vllm_launcher.flag(0, "--api-key")
+    key = vllm_launcher.key(0)
     assert key != EXISTING_SERVER_DEFAULT_API_KEY and len(key) >= 32
     assert vllm_launcher.launches[0]["api_key"] == key
     assert api.api_key == key
@@ -581,7 +606,7 @@ def test_started_server_key_differs_per_server(
     VLLMAPI("org/model-a", lazy_init=False)
     VLLMAPI("org/model-b", lazy_init=False)
 
-    assert vllm_launcher.flag(0, "--api-key") != vllm_launcher.flag(1, "--api-key")
+    assert vllm_launcher.key(0) != vllm_launcher.key(1)
 
 
 async def test_instances_sharing_a_server_share_its_key(
@@ -593,7 +618,7 @@ async def test_instances_sharing_a_server_share_its_key(
     await tg_collect([api1._resolve_server_off_loop, api2._resolve_server_off_loop])
 
     assert len(vllm_launcher.launches) == 1
-    key = vllm_launcher.flag(0, "--api-key")
+    key = vllm_launcher.key(0)
     assert api1.client.api_key == key
     assert api2.client.api_key == key
 
@@ -611,14 +636,14 @@ async def test_restart_after_close_generates_a_new_key(
     api2 = VLLMAPI("org/model")
     await api1._resolve_server_off_loop()
     await api2._resolve_server_off_loop()
-    first_key = vllm_launcher.flag(0, "--api-key")
+    first_key = vllm_launcher.key(0)
 
     api1.close()
     await api2._resolve_server_off_loop()
     await api1._resolve_server_off_loop()
 
     assert len(vllm_launcher.launches) == 2
-    second_key = vllm_launcher.flag(1, "--api-key")
+    second_key = vllm_launcher.key(1)
     assert second_key != first_key
     assert api1.client.api_key == second_key
     assert api2.client.api_key == second_key
@@ -636,8 +661,8 @@ async def test_failed_start_leaves_no_key_and_retry_uses_a_new_one(
 
     await api._resolve_server_off_loop()
     assert len(vllm_launcher.launches) == 2
-    key = vllm_launcher.flag(1, "--api-key")
-    assert key != vllm_launcher.flag(0, "--api-key")
+    key = vllm_launcher.key(1)
+    assert key != vllm_launcher.key(0)
     assert api._server.api_key == key
     assert api.client.api_key == key
 
@@ -647,7 +672,7 @@ async def test_refresh_credentials_keeps_the_started_server_key(
 ) -> None:
     api = VLLMAPI("org/model")
     await api._resolve_server_off_loop()
-    key = vllm_launcher.flag(0, "--api-key")
+    key = vllm_launcher.key(0)
 
     await api.refresh_credentials()
 
@@ -686,7 +711,7 @@ def test_started_server_uses_configured_key(
     else:
         api = VLLMAPI("org/model", api_key="configured-key", lazy_init=False)
 
-    assert vllm_launcher.flag(0, "--api-key") == "configured-key"
+    assert vllm_launcher.key(0) == "configured-key"
     assert api.client.api_key == "configured-key"
 
 
@@ -718,3 +743,90 @@ async def test_existing_server_key_is_unchanged(
     configured = VLLMAPI("org/other", api_key="their-key", **model_args)
     await configured._resolve_server_off_loop()
     assert configured.client.api_key == "their-key"
+
+
+@pytest.mark.parametrize("spelling", ["api_key", "api-key"])
+def test_started_server_takes_a_server_arg_key_once(
+    vllm_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, spelling: str
+) -> None:
+    # e.g. default server args that repeat the old fixed key
+    monkeypatch.setenv("VLLM_DEFAULT_SERVER_ARGS", json.dumps({spelling: "inspectai"}))
+    api = VLLMAPI("org/model", lazy_init=False)
+
+    assert vllm_launcher.key(0) == "inspectai"
+    assert api.client.api_key == "inspectai"
+
+    # a configured key comes first, and is still the only one the server gets
+    configured = VLLMAPI("org/other", api_key="configured-key", lazy_init=False)
+    assert vllm_launcher.key(1) == "configured-key"
+    assert configured.client.api_key == "configured-key"
+
+
+async def test_overlapping_eager_starts_share_one_server(
+    vllm_launcher: _LaunchRecorder,
+) -> None:
+    apis: list[VLLMAPI] = []
+
+    def construct() -> None:
+        apis.append(VLLMAPI("org/model", lazy_init=False))
+
+    threads = [Thread(target=construct) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(vllm_launcher.launches) == 1
+    key = vllm_launcher.key(0)
+    for api in apis:
+        await api.refresh_credentials()
+        assert api.client.api_key == key
+        assert str(api.client.base_url).startswith("http://localhost:31001/")
+
+
+@pytest.mark.parametrize(
+    "model_args,env",
+    [
+        pytest.param({"base_url": "http://gpu1:8000/v1"}, {}, id="base-url"),
+        pytest.param({"port": 8000}, {}, id="port"),
+        pytest.param({}, {"VLLM_BASE_URL": "http://gpu1:8000/v1"}, id="env"),
+    ],
+)
+async def test_existing_server_hook_sees_an_empty_key(
+    vllm_launcher: _LaunchRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    model_args: dict[str, Any],
+    env: dict[str, str],
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("VLLM_API_KEY", "")
+    # a hook that supplies a key only where none is configured
+    monkeypatch.setattr(
+        "inspect_ai.hooks._hooks.override_api_key",
+        lambda env_var, value: "from-hook" if value == "" else None,
+    )
+    api1 = VLLMAPI("org/model", **model_args)
+    api2 = VLLMAPI("org/model", **model_args)
+    await api1._resolve_server_off_loop()
+    await api2._resolve_server_off_loop()
+
+    assert api1.client.api_key == "from-hook"
+    assert api2.client.api_key == "from-hook"
+
+
+async def test_started_server_is_reached_without_environment_proxies(
+    vllm_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:3128")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+    started = VLLMAPI("org/model", lazy_init=False)
+    assert started.http_client.trust_env is False
+    assert not started.http_client._mounts
+
+    # a server someone named keeps the environment's proxy settings
+    named = VLLMAPI("org/other", base_url="http://gpu1:8000/v1", lazy_init=False)
+    assert named.http_client._mounts
+    await started.aclose()
+    await named.aclose()

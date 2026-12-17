@@ -160,6 +160,45 @@ def generate_api_key() -> str:
             return key
 
 
+_API_KEY_SERVER_ARGS = ("api_key", "api-key")
+
+
+def split_api_key_server_arg(
+    server_args: dict[str, Any],
+) -> tuple[dict[str, Any], str | None]:
+    """Take the API key out of a server's args, whichever way it is spelled.
+
+    A provider chooses one key for a server it starts and hands it to the
+    server once. Left in the args, a key would become a second `--api-key`
+    on the command line, where other users of the machine can read it and
+    where it can disagree with the key Inspect sends.
+
+    Returns:
+        The args without `api_key` / `api-key`, and the key they held (None
+        if they held none or an empty one).
+    """
+    remaining = {k: v for k, v in server_args.items() if k not in _API_KEY_SERVER_ARGS}
+    for name in _API_KEY_SERVER_ARGS:
+        value = server_args.get(name)
+        if value:
+            return remaining, str(value)
+    return remaining, None
+
+
+_WILDCARD_OR_LOOPBACK_HOSTS = {"", "0.0.0.0", "::", "localhost", "127.0.0.1", "::1"}
+
+
+def local_server_url_host(host: str) -> str:
+    """The host Inspect connects to for a server bound to `host`.
+
+    A server bound to every interface or to loopback is reached at
+    `localhost`. One bound to a single other address listens only there.
+    """
+    if host in _WILDCARD_OR_LOOPBACK_HOSTS:
+        return "localhost"
+    return f"[{host}]" if ":" in host else host
+
+
 def reserve_port(
     host: str, start: int = 30000, end: int = 40000
 ) -> Tuple[int, socket.socket]:
@@ -219,7 +258,9 @@ def release_port(lock_socket: socket.socket) -> None:
 
 
 def execute_shell_command(
-    command: list[str], env: Optional[dict[str, str]] = None
+    command: list[str],
+    env: Optional[dict[str, str]] = None,
+    secrets: Optional[list[str]] = None,
 ) -> subprocess.Popen[str]:
     """
     Execute a command and return its process handle.
@@ -227,6 +268,8 @@ def execute_shell_command(
     Args:
         command: List of command arguments
         env: Optional environment variables to pass to the subprocess
+        secrets: Secret values that reach the process some other way than
+            the command (e.g. in its environment), to mask in its logged output
 
     Returns:
         A subprocess.Popen object representing the running process
@@ -246,7 +289,7 @@ def execute_shell_command(
         env=process_env,  # Pass the environment variables
     )
 
-    redact_line = _output_redactor(_command_secrets(command))
+    redact_line = _output_redactor(_command_secrets(command) + (secrets or []))
 
     # Set up background thread to read and log stdout
     def log_output() -> None:
@@ -305,6 +348,7 @@ def launch_server_cmd(
     host: str = "127.0.0.1",
     port: Optional[int] = None,
     env: Optional[dict[str, str]] = None,
+    secrets: Optional[list[str]] = None,
 ) -> Tuple[subprocess.Popen[str], int, list[str]]:
     """
     Launch a server process with the given base command and return the process, port, and full command.
@@ -314,6 +358,7 @@ def launch_server_cmd(
         host: Host to bind to
         port: Port to bind to. If None, a free port is reserved.
         env: Optional environment variables to pass to the subprocess
+        secrets: Secret values to mask in the process's logged output
 
     Returns:
         Tuple of (process, port, full_command)
@@ -326,7 +371,7 @@ def launch_server_cmd(
     full_command = command + ["--port", str(port)]
     logger.info(f"Launching server on port {port}")
 
-    process = execute_shell_command(full_command, env=env)
+    process = execute_shell_command(full_command, env=env, secrets=secrets)
 
     if lock_socket is not None:
         process_socket_map[process] = lock_socket
@@ -358,6 +403,10 @@ def wait_for_server(
 ) -> None:
     """
     Wait for the server to be ready by polling the /v1/models endpoint.
+
+    The server is one this process started, so requests go straight to it:
+    proxies set in the environment (e.g. `HTTP_PROXY`) are not used, and so
+    never receive the API key.
 
     Args:
         base_url: The base URL of the server
@@ -401,6 +450,7 @@ def wait_for_server(
                 f"{base_url}/v1/models",
                 headers={"Authorization": f"Bearer {api_key or 'None'}"},
                 timeout=5.0,  # Short timeout for individual requests
+                trust_env=False,
             )
             if response.status_code == 200:
                 logger.info("Server is ready.")
@@ -436,7 +486,9 @@ def start_local_server(
         base_cmd: List of base command arguments
         host: Host to bind to
         port: Port to bind to. If None, a free port is reserved.
-        api_key: API key to use for server authentication
+        api_key: API key the server was given, used to check that it is
+            ready. The caller hands the key to the server (in `base_cmd` or
+            `env`); it is masked in the server's logged output either way.
         server_type: Type of server being started (for error messages)
         timeout: Maximum time to wait for server to become ready
         server_args: Additional server arguments to pass to the command
@@ -469,11 +521,16 @@ def start_local_server(
 
     try:
         server_process, found_port, full_command = launch_server_cmd(
-            full_command, host=host, port=port, env=process_env
+            full_command,
+            host=host,
+            port=port,
+            env=process_env,
+            secrets=[api_key] if api_key else None,
         )
-        base_url = f"http://localhost:{found_port}/v1"
+        url_host = local_server_url_host(host)
+        base_url = f"http://{url_host}:{found_port}/v1"
         wait_for_server(
-            f"http://localhost:{found_port}",
+            f"http://{url_host}:{found_port}",
             server_process,
             api_key=api_key,
             timeout=timeout,

@@ -23,6 +23,7 @@ from inspect_ai._util.local_server import (
     configure_devices,
     generate_api_key,
     merge_env_server_args,
+    split_api_key_server_arg,
     start_local_server,
     terminate_process,
 )
@@ -245,7 +246,16 @@ class VLLMAPI(OpenAICompatibleAPI):
     # -- server lifecycle ----------------------------------------------------
 
     def _resolve_server(self) -> None:
-        """Resolve or start the vLLM server, then call ``super().__init__``."""
+        """Resolve or start the vLLM server, then call ``super().__init__``.
+
+        Eager construction (``lazy_init=False``) calls this directly and a
+        ``generate()`` calls it from a worker thread, so the server's start
+        lock makes sure that models sharing a server start it only once.
+        """
+        with self._server._start_lock:
+            self._resolve_server_locked()
+
+    def _resolve_server_locked(self) -> None:
         if self._resolved_epoch == self._server._epoch:
             return
 
@@ -257,7 +267,7 @@ class VLLMAPI(OpenAICompatibleAPI):
         if server.base_url is None:
             external_url = self._init_base_url or os.environ.get("VLLM_BASE_URL")
             if external_url:
-                self.api_key = self.api_key or EXISTING_SERVER_DEFAULT_API_KEY
+                self._resolve_existing_server_key()
                 server.api_key = self.api_key
                 server.base_url = external_url
                 if self._use_chat_template is False:
@@ -270,7 +280,10 @@ class VLLMAPI(OpenAICompatibleAPI):
                 # resolve hooks without touching the shared record, which is
                 # written only once the server it describes is running
                 super()._apply_api_key_overrides()
-                self.api_key = self.api_key or generate_api_key()
+                # one key, in this order: api_key or VLLM_API_KEY (as hooks
+                # resolve it), an api_key among the server args, a new key
+                _, server_arg_key = split_api_key_server_arg(self.server_args)
+                self.api_key = self.api_key or server_arg_key or generate_api_key()
                 base_url, process, port = self._start_server(self.base_model, self.port)
                 logger.info(f"vLLM server started at {base_url}")
 
@@ -280,7 +293,7 @@ class VLLMAPI(OpenAICompatibleAPI):
                 server.process = process
                 server.port = port
         elif server.process is None:
-            self.api_key = self.api_key or EXISTING_SERVER_DEFAULT_API_KEY
+            self._resolve_existing_server_key()
 
         super().__init__(
             model_name=self.base_model,
@@ -297,6 +310,16 @@ class VLLMAPI(OpenAICompatibleAPI):
         # resolved only once the adapter is loaded: a caller that finds the
         # epoch current skips the lock and uses the server at once
         self._resolved_epoch = self._server._epoch
+
+    def _resolve_existing_server_key(self) -> None:
+        # Hooks see the key as it was configured, an empty VLLM_API_KEY
+        # included, before the fallback for a server with no key fills it in.
+        super()._apply_api_key_overrides()
+        self.api_key = self.api_key or EXISTING_SERVER_DEFAULT_API_KEY
+
+    @override
+    def _connects_directly(self) -> bool:
+        return self._server.process is not None
 
     @override
     def _apply_api_key_overrides(self) -> None:
@@ -500,7 +523,8 @@ class VLLMAPI(OpenAICompatibleAPI):
 
         # Work on a copy — the pops below are destructive and the original
         # must survive intact for restarts after close().
-        server_args = dict(self.server_args)
+        # The key was chosen in _resolve_server(), so one among the args goes.
+        server_args, _ = split_api_key_server_arg(self.server_args)
 
         server = self._server
         if server.enable_lora:
@@ -519,17 +543,11 @@ class VLLMAPI(OpenAICompatibleAPI):
         timeout = server_args.pop("timeout", None)
         host: str = server_args.pop("host", "127.0.0.1")
 
-        # the key is a str here: __init__ and the override paths set only strs
-        api_key = cast(str, self.api_key)
-        cmd = [
-            "vllm",
-            "serve",
-            model_path,
-            "--host",
-            host,
-            "--api-key",
-            api_key,
-        ]
+        # The key goes to vLLM in VLLM_API_KEY, not as --api-key: other users
+        # of the machine can read a process's arguments, not its environment.
+        # The key is a str here: __init__ and the override paths set only strs.
+        env_vars["VLLM_API_KEY"] = cast(str, self.api_key)
+        cmd = ["vllm", "serve", model_path, "--host", host]
 
         base_url, process, found_port = start_local_server(
             cmd,

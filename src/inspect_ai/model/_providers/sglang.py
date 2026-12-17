@@ -1,5 +1,7 @@
 import atexit
+import contextlib
 import os
+import tempfile
 from logging import getLogger
 from subprocess import Popen
 from typing import Any
@@ -15,6 +17,7 @@ from inspect_ai._util.local_server import (
     configure_devices,
     generate_api_key,
     merge_env_server_args,
+    split_api_key_server_arg,
     start_local_server,
     terminate_process,
 )
@@ -98,6 +101,8 @@ class SGLangAPI(OpenAICompatibleAPI):
 
         # Initialize server process and port variables
         self.server_process: Popen[str] | None = None
+        # the key of a server this process started (see _apply_api_key_overrides)
+        self._started_server_api_key: str | None = None
         self.port: int | None = port
         self.server_args = merge_env_server_args(
             SGLANG_DEFAULT_SERVER_ARGS, server_args, logger
@@ -139,8 +144,9 @@ class SGLangAPI(OpenAICompatibleAPI):
 
             # Start the server
             base_url, api_key = self._start_server(
-                model_name, api_key=api_key or os.environ.get("SGLANG_API_KEY")
+                model_name, api_key=self._resolve_launch_api_key(api_key)
             )
+            self._started_server_api_key = api_key
             logger.warning(f"SGLang server started at {base_url}")
 
             # Initialize with new server
@@ -161,6 +167,35 @@ class SGLangAPI(OpenAICompatibleAPI):
         if not self._named_base_url or not self.server_found:
             return None
         return self.client, self._named_base_url
+
+    def _resolve_launch_api_key(self, api_key: str | None) -> str | None:
+        """The key to start a server with, or None for a generated one.
+
+        One key, in this order: `api_key` or `SGLANG_API_KEY`, an `api_key`
+        among the server args. A configured key goes through the
+        `override_api_key` hooks first, as it does for the client, so that a
+        server is never started with a reference a hook would resolve.
+        """
+        from inspect_ai.hooks._hooks import override_api_key
+
+        self.server_args, server_arg_key = split_api_key_server_arg(self.server_args)
+        configured = api_key or os.environ.get("SGLANG_API_KEY")
+        if configured:
+            return override_api_key("SGLANG_API_KEY", configured) or configured
+        return server_arg_key
+
+    @override
+    def _apply_api_key_overrides(self) -> None:
+        # A server Inspect started accepts only the key it was started with,
+        # so that key is kept across client rebuilds and credential refreshes.
+        if self._started_server_api_key is not None:
+            self.api_key = self._started_server_api_key
+        else:
+            super()._apply_api_key_overrides()
+
+    @override
+    def _connects_directly(self) -> bool:
+        return self.server_process is not None
 
     def _start_server(
         self,
@@ -193,27 +228,39 @@ class SGLangAPI(OpenAICompatibleAPI):
         timeout = self.server_args.pop("timeout", None)
         host = self.server_args.pop("host", "127.0.0.1")
 
+        # The key goes to SGLang in a config file only this user can read, not
+        # as --api-key: other users of the machine can read a process's
+        # arguments. SGLang has no environment variable for it.
+        config_path = _write_api_key_config(
+            api_key, self.server_args.pop("config", None)
+        )
+
         # Create server command as a list instead of a string
         cmd = [
             "python", "-m", "sglang.launch_server",
+            "--config", config_path,
             "--model-path", model_path,
             "--host", host,
-            "--api-key", api_key,
             # while the default backend is supposed to be xgrammar, for some reason leaving this
             # unspecified causes the server to fail when using ebnf grammars
             "--grammar-backend", self.server_args.pop("grammar_backend", "xgrammar"),
         ]  # fmt: skip
 
-        base_url, self.server_process, self.port = start_local_server(
-            cmd,
-            host=host,
-            port=None,  # find a free port
-            api_key=api_key,
-            server_type="SGLang",
-            timeout=timeout,
-            server_args=self.server_args,
-            env=env_vars,
-        )
+        try:
+            base_url, self.server_process, self.port = start_local_server(
+                cmd,
+                host=host,
+                port=None,  # find a free port
+                api_key=api_key,
+                server_type="SGLang",
+                timeout=timeout,
+                server_args=self.server_args,
+                env=env_vars,
+            )
+        finally:
+            # SGLang reads the file as it parses its arguments, before it is ready
+            with contextlib.suppress(OSError):
+                os.remove(config_path)
 
         # Register cleanup function to run when Python exits
         atexit.register(self._cleanup_server)
@@ -494,3 +541,30 @@ def _server_context_length(data: Any, model_id: str) -> int | None:
             f"{model_id}; falling back to the static catalog window."
         )
     return None
+
+
+def _write_api_key_config(api_key: str, user_config: str | None) -> str:
+    """Write an SGLang config file holding the API key and return its path.
+
+    SGLang reads one YAML file of options (`--config`), each applied as if
+    given on the command line before the real arguments. The file is created
+    readable by its owner only. SGLang takes a single config file, so the
+    options of one named in the server args are copied into this one.
+    """
+    import yaml
+
+    options: dict[str, Any] = {}
+    if user_config:
+        with open(user_config, "r") as f:
+            loaded = yaml.safe_load(f) or {}
+        if not isinstance(loaded, dict):
+            raise ValueError(
+                f"SGLang config file {user_config} must hold a mapping of options."
+            )
+        options, _ = split_api_key_server_arg(loaded)
+    options["api-key"] = api_key
+
+    fd, path = tempfile.mkstemp(prefix="inspect-sglang-", suffix=".yaml")
+    with os.fdopen(fd, "w") as f:
+        yaml.safe_dump(options, f)
+    return path

@@ -253,7 +253,9 @@ def test_launch_binds_loopback_by_default(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr(local_server, "reserve_port", fake_reserve)
     monkeypatch.setattr(
-        local_server, "execute_shell_command", lambda command, env=None: _FakeProcess()
+        local_server,
+        "execute_shell_command",
+        lambda command, env=None, secrets=None: _FakeProcess(),
     )
 
     local_server.launch_server_cmd(["vllm", "serve", "m"])
@@ -307,3 +309,87 @@ def test_secret_note_shown_when_only_env_is_masked() -> None:
     assert "HF_TOKEN=***" in error
     assert "Secret values are shown as ***" in error
     assert SECRET not in error
+
+
+def test_server_output_does_not_expose_a_key_passed_outside_the_command(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=local_server.__name__)
+    stdout = io.StringIO(f"stdout args: api_key='{SECRET}'\n")
+    stderr = io.StringIO(f"stderr non-default args: {{'api_key': '{SECRET}'}}\n")
+    process = _FakeProcess(stdout=stdout, stderr=stderr)
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **k: process)
+
+    # the key reaches the server in its environment, so the command lacks it
+    local_server.execute_shell_command(
+        ["vllm", "serve", "m"], env={"VLLM_API_KEY": SECRET}, secrets=[SECRET]
+    )
+
+    deadline = time.monotonic() + 10
+    while not (stdout.closed and stderr.closed):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+    assert "stdout args" in caplog.text
+    assert "stderr non-default args" in caplog.text
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "server_args,remaining,key",
+    [
+        ({"api_key": "k", "tp": 2}, {"tp": 2}, "k"),
+        ({"api-key": "k", "tp": 2}, {"tp": 2}, "k"),
+        ({"api_key": "", "api-key": "k"}, {}, "k"),
+        ({"api_key": None, "tp": 2}, {"tp": 2}, None),
+        ({"tp": 2}, {"tp": 2}, None),
+    ],
+)
+def test_split_api_key_server_arg(
+    server_args: dict[str, Any], remaining: dict[str, Any], key: str | None
+) -> None:
+    original = dict(server_args)
+    assert local_server.split_api_key_server_arg(server_args) == (remaining, key)
+    assert server_args == original
+
+
+@pytest.mark.parametrize(
+    "host,url_host",
+    [
+        ("127.0.0.1", "localhost"),
+        ("localhost", "localhost"),
+        ("0.0.0.0", "localhost"),
+        ("::", "localhost"),
+        ("10.1.2.3", "10.1.2.3"),
+        ("fd00::5", "[fd00::5]"),
+    ],
+)
+def test_started_server_is_checked_and_called_where_it_listens(
+    monkeypatch: pytest.MonkeyPatch, host: str, url_host: str
+) -> None:
+    requests: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_get(url: str, **kwargs: Any) -> Any:
+        requests.append((url, kwargs))
+        return httpx.Response(200, request=httpx.Request("GET", url))
+
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:3128")
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **k: _FakeProcess())
+    monkeypatch.setattr("httpx.get", fake_get)
+
+    base_url, _, port = local_server.start_local_server(
+        ["vllm", "serve", "m", "--host", host], host=host, port=31234, api_key="k"
+    )
+
+    assert base_url == f"http://{url_host}:31234/v1"
+    # the readiness check goes straight to the server, past any proxy
+    assert requests == [
+        (
+            f"http://{url_host}:31234/v1/models",
+            {
+                "headers": {"Authorization": "Bearer k"},
+                "timeout": 5.0,
+                "trust_env": False,
+            },
+        )
+    ]

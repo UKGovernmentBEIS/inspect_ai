@@ -1,9 +1,11 @@
 import json
+import stat
 import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from subprocess import Popen
 from typing import Any, cast
 from unittest.mock import Mock
@@ -11,6 +13,7 @@ from unittest.mock import Mock
 import anyio
 import httpx2
 import pytest
+import yaml
 from openai import DefaultAsyncHttpxClient
 
 from inspect_ai.model import get_model, get_model_info
@@ -592,9 +595,27 @@ class _LaunchRecorder:
         self.launches: list[dict[str, Any]] = []
 
     def __call__(
-        self, cmd: list[str], *, host: str, api_key: str, **_: Any
+        self,
+        cmd: list[str],
+        *,
+        host: str,
+        api_key: str,
+        server_args: dict[str, Any],
+        **_: Any,
     ) -> tuple[str, Any, int]:
-        self.launches.append({"cmd": list(cmd), "host": host, "api_key": api_key})
+        # the config file exists only while the server starts
+        config_path = Path(cmd[cmd.index("--config") + 1])
+        self.launches.append(
+            {
+                "cmd": list(cmd),
+                "host": host,
+                "api_key": api_key,
+                "server_args": dict(server_args),
+                "config_path": config_path,
+                "config_mode": stat.S_IMODE(config_path.stat().st_mode),
+                "config": yaml.safe_load(config_path.read_text()),
+            }
+        )
         process = Mock(spec=Popen)
         process.poll.return_value = None
         return "http://localhost:31001/v1", process, 31001
@@ -602,6 +623,18 @@ class _LaunchRecorder:
     def flag(self, name: str) -> str:
         cmd = self.launches[-1]["cmd"]
         return cmd[cmd.index(name) + 1]
+
+    def key(self) -> str:
+        """The key the last launch gave the server: in a private file, never its arguments."""
+        started = self.launches[-1]
+        assert "--api-key" not in started["cmd"]
+        assert not {"api_key", "api-key", "config"} & started["server_args"].keys()
+        assert started["config_path"].suffix == ".yaml"
+        assert started["config_mode"] == 0o600
+        assert not started["config_path"].exists()
+        key: str = started["config"]["api-key"]
+        assert key not in started["cmd"]
+        return key
 
 
 @pytest.fixture
@@ -630,14 +663,14 @@ def test_sglang_started_server_is_local_with_generated_key(
     assert api.server_found is False
     assert sglang_launcher.flag("--host") == "127.0.0.1"
     assert sglang_launcher.launches[0]["host"] == "127.0.0.1"
-    key = sglang_launcher.flag("--api-key")
+    key = sglang_launcher.key()
     assert key not in ("inspectai", "dummy") and len(key) >= 32
     assert sglang_launcher.launches[0]["api_key"] == key
     assert api.client.api_key == key
     assert key not in api.connection_key()
 
     SGLangAPI(model_name="my/model")
-    assert sglang_launcher.flag("--api-key") != key
+    assert sglang_launcher.key() != key
 
 
 @pytest.mark.parametrize(
@@ -672,7 +705,7 @@ def test_sglang_started_server_uses_configured_key(
         api = SGLangAPI(model_name="my/model", api_key="configured-key")
 
     assert api.server_found is False
-    assert sglang_launcher.flag("--api-key") == "configured-key"
+    assert sglang_launcher.key() == "configured-key"
     assert api.client.api_key == "configured-key"
 
 
@@ -700,3 +733,87 @@ def test_sglang_existing_server_key_is_unchanged(
 
     configured = SGLangAPI(model_name="my/model", api_key="their-key", **model_args)
     assert configured.client.api_key == "their-key"
+
+
+@pytest.mark.parametrize("spelling", ["api_key", "api-key"])
+def test_sglang_started_server_takes_a_server_arg_key_once(
+    sglang_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, spelling: str
+) -> None:
+    # e.g. default server args that repeat the old fixed key
+    monkeypatch.setenv(
+        "SGLANG_DEFAULT_SERVER_ARGS", json.dumps({spelling: "inspectai"})
+    )
+    api = SGLangAPI(model_name="my/model")
+
+    assert sglang_launcher.key() == "inspectai"
+    assert api.client.api_key == "inspectai"
+
+    # a configured key comes first, and is still the only one the server gets
+    configured = SGLangAPI(model_name="my/model", api_key="configured-key")
+    assert sglang_launcher.key() == "configured-key"
+    assert configured.client.api_key == "configured-key"
+
+
+def test_sglang_started_server_keeps_the_options_of_a_named_config(
+    sglang_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    user_config = tmp_path / "sglang.yaml"
+    user_config.write_text("context-length: 8192\napi-key: from-their-file\n")
+
+    # SGLang reads a single config file, so this one's options move into the
+    # file that carries the key
+    monkeypatch.setenv(
+        "SGLANG_DEFAULT_SERVER_ARGS", json.dumps({"config": str(user_config)})
+    )
+    api = SGLangAPI(model_name="my/model")
+
+    key = sglang_launcher.key()
+    assert key != "from-their-file" and len(key) >= 32
+    assert api.client.api_key == key
+    assert sglang_launcher.launches[0]["config"] == {
+        "context-length": 8192,
+        "api-key": key,
+    }
+    assert user_config.exists()
+
+
+@pytest.mark.anyio
+async def test_sglang_started_server_gets_the_key_a_hook_resolves(
+    sglang_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a hook that resolves a reference to a secret, as in docs/extensions-hooks.qmd
+    monkeypatch.setenv("SGLANG_API_KEY", "secret-ref://sglang")
+    monkeypatch.setattr(
+        "inspect_ai.hooks._hooks.override_api_key",
+        lambda env_var, value: (
+            "resolved-key" if value.startswith("secret-ref://") else None
+        ),
+    )
+    api = SGLangAPI(model_name="my/model")
+
+    assert sglang_launcher.key() == "resolved-key"
+    assert sglang_launcher.launches[0]["api_key"] == "resolved-key"
+    assert api.client.api_key == "resolved-key"
+
+    # a hook that would now answer differently does not move the client off
+    # the key the running server was started with
+    monkeypatch.setattr(
+        "inspect_ai.hooks._hooks.override_api_key", lambda env_var, value: "rotated"
+    )
+    await api.refresh_credentials()
+    assert api.client.api_key == "resolved-key"
+
+
+def test_sglang_started_server_is_reached_without_environment_proxies(
+    sglang_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:3128")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+    started = SGLangAPI(model_name="my/model")
+    assert started.http_client.trust_env is False
+    assert not started.http_client._mounts
+
+    # a server someone named keeps the environment's proxy settings
+    named = SGLangAPI(model_name="my/model", base_url="http://gpu1:30000/v1")
+    assert named.http_client._mounts
