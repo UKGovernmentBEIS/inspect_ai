@@ -9,7 +9,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).parents[1]
 
 # Packages whose private names src/ may use, besides src/ itself (inspect_ai and
-# inspect_sandbox_tools). A package that is not installed is skipped.
+# inspect_sandbox_tools). Only packages installed in the environment count: the
+# names of one that is not installed are not read, and uses of them fail.
 OWN_PACKAGES = [
     "inspect_flow",
     "inspect_harbor",
@@ -65,9 +66,17 @@ def _own_names() -> set[str]:
 def test_no_new_third_party_private_api_use() -> None:
     """src/ must not reach into another package's private API.
 
-    ruff's SLF001 flags every `obj._name` access, but cannot tell whose name
-    it is, so this drops the names our own packages declare. A third-party
-    name that one of our packages also declares is therefore not caught.
+    This is a test rather than SLF001 in the ruff config because SLF001
+    flags every `obj._name` access and cannot tell whose name it is. On src/
+    it flags about 670 accesses to our own names (tests/ adds about 3,400).
+    A `noqa` on each would bury the third-party uses, and
+    `extend-ignore-names` would need about 237 of our names and would also
+    hide the third-party uses that share one (at least 19 today).
+
+    So this runs SLF001 and drops the names our own packages declare. A
+    third-party use that is allowed takes `# noqa: SLF001  # <reason>` and an
+    entry in suppressions.json, like any other suppression. A third-party
+    name that one of our packages also declares is not caught.
     """
     result = subprocess.run(
         [sys.executable, "-m", "ruff", "check", "--select", "SLF001"]
