@@ -3940,6 +3940,7 @@ def s3_two_json_log_versions(
     versions = []
     for task in ("old", "new"):
         log["eval"]["task"] = task
+        log["samples"][0]["id"] = task
         response = s3.put_object(Bucket=bucket, Key=key, Body=json.dumps(log).encode())
         versions.append(response["VersionId"])
     yield f"s3://{bucket}/{key}", versions
@@ -3972,3 +3973,24 @@ async def test_async_filesystem_reads_the_s3_key_before_a_version_id(
     async with AsyncFilesystem() as fs:
         content = await fs.read_file(f"{location}?versionId={old}")
     assert json.loads(content)["eval"]["task"] == "new"
+
+
+# the JSON recorder reads S3 with the asyncio-only aiobotocore client, on main too
+@skip_if_trio
+@pytest.mark.parametrize("if_match", [False, True])
+async def test_json_header_only_write_to_an_s3_version_keeps_the_current_samples(
+    s3_two_json_log_versions: tuple[str, list[str]], if_match: bool
+) -> None:
+    """The write replaces the current object, so it keeps that object's samples."""
+    location, (old, _) = s3_two_json_log_versions
+    log = await read_eval_log_async(location, format="json")
+    log.samples = None
+    await write_eval_log_async(
+        log,
+        f"{location}?versionId={old}",
+        format="json",
+        if_match_etag=log.etag if if_match else None,
+        header_only=True,
+    )
+    current = await read_eval_log_async(location, format="json")
+    assert [sample.id for sample in current.samples or []] == ["new"]

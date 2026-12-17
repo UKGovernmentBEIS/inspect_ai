@@ -456,6 +456,9 @@ class JSONRecorder(FileRecorder):
         reductions cleared so the resulting write is genuinely header-only.
         """
         fs = filesystem(location)
+        if fs.is_s3():
+            # the write replaces the current object, not a `?versionId=` one
+            location = "s3://{}/{}".format(*s3_bucket_and_key(location))
         if not fs.exists(location):
             return log.model_copy(
                 update={"samples": None, "reductions": None}, deep=False
