@@ -53,7 +53,7 @@ def check_s3_location(location: str, error: type[Exception] = ValueError) -> Non
     if not is_s3_filename(location):
         return
     bucket, key = s3_bucket_and_key(location)
-    if f"s3://{bucket}/{key}" != location or any(c in key for c in "#?\t\r\n"):
+    if f"s3://{bucket}/{key}" != location or any(c in location for c in "#?\t\r\n"):
         raise error(
             f"{location} cannot be used: an S3 key with a '#', '?', tab or line "
             "break, or a leading '/', is not supported. Rename it."
@@ -141,8 +141,8 @@ async def list_shard_set(
 
     ``shards_dir`` and every name a listing returns are checked before
     anything listed is filtered or listed further: with
-    :func:`check_s3_location`, so a name S3 would read as another key is
-    never dropped as empty or read in place of another, and as a non-empty
+    :func:`check_s3_location`, so an unsupported S3 name is never dropped
+    as empty or read in place of another, and as a non-empty
     name directly in the directory listed. S3 and other remote backends list
     a key with an empty path component (``run.shards//x.eval``) as the
     directory listed, which would otherwise hide it.
@@ -155,8 +155,8 @@ async def list_shard_set(
             walking several companions can keep one cap across them.
 
     Raises:
-        ShardSetError: ``shards_dir`` or a listed name is an S3 URL that S3
-            would read as another key, or a listed name is not directly in
+        ShardSetError: ``shards_dir`` or a listed name is an S3 URL with an
+            unsupported name (see :func:`check_s3_location`), or a listed name is not directly in
             the directory listed.
     """
     if limiter is None:

@@ -2622,24 +2622,33 @@ def s3_exists(s3: Any, bucket: str, key: str) -> bool:
         raise
 
 
-# s3fs's pattern for an access point ARN, which contains "/" but is the bucket
-_S3_ACCESS_POINT_ARN = re.compile(
-    r"arn:aws[a-z-]*:s3:[a-z0-9-]*:[0-9]{12}:accesspoint[:/][^/]+"
-)
+# s3fs's patterns for ARNs that are the bucket though they contain "/"
+_S3_ARN_BUCKETS = [
+    re.compile(p)
+    for p in (
+        r"arn:aws[a-z-]*:s3:[a-z0-9-]*:[0-9]{12}:accesspoint[:/][^/]+",
+        r"arn:aws[a-z-]*:s3-outposts:[a-z0-9-]+:[0-9]{12}:outpost[/:][a-zA-Z0-9-]{1,63}"
+        r"[/:](bucket|accesspoint)[/:][a-zA-Z0-9-]{1,63}",
+        r"arn:aws[a-z-]*:s3-object-lambda:[a-z0-9-]+:[0-9]{12}:accesspoint[/:]"
+        r"[a-zA-Z0-9-]{1,63}",
+    )
+]
 
 
 def s3_bucket_and_key(filename: str) -> tuple[str, str]:
-    """The bucket and key of an ``s3://`` URL, as s3fs reads them.
+    """The bucket and key of an ``s3://`` URL, as s3fs ``split_path`` reads them.
 
-    The key keeps every character, ``#`` and ``?`` included, and an access
-    point ARN is the bucket. Slashes at the start of the key are dropped.
+    The key keeps ``#`` and ``?``, except that ``?versionId=`` and the text
+    after it are dropped, and an access point or Outposts ARN is the bucket.
+    Slashes at the start of the bucket and of the key are dropped.
     """
-    path = filename.removeprefix("s3://")
-    if arn := _S3_ACCESS_POINT_ARN.match(path):
+    path = filename.removeprefix("s3://").lstrip("/")
+    arn = next(filter(None, (p.match(path) for p in _S3_ARN_BUCKETS)), None)
+    if arn:
         bucket, key = arn.group(), path[arn.end() :]
     else:
         bucket, _, key = path.partition("/")
-    return bucket, key.lstrip("/")
+    return bucket, key.lstrip("/").partition("?versionId=")[0]
 
 
 def is_s3_filename(filename: str) -> bool:

@@ -2122,7 +2122,7 @@ def test_output_dir_with_trailing_backslash_on_posix(
 def test_s3_destination_whose_key_changes_is_refused(
     tmp_path: pathlib.Path, mock_s3: None, converter: str, output_dir: str, stem: str
 ) -> None:
-    """S3 would read `?`, `#` and the text after it as URL delimiters."""
+    """Conversion refuses an S3 destination with `?` or `#` in its name."""
     log = inspect_eval(
         Task(dataset=[Sample(input="hi", target="x")]),
         model="mockllm/model",
@@ -2189,7 +2189,7 @@ def test_s3_source_whose_key_changes_is_refused(
     converter: str,
     log_format: Literal["eval", "json"],
 ) -> None:
-    """S3 would read `run.eval#copy.eval` as the other object, `run.eval`."""
+    """Conversion refuses an S3 source with `#` in its name."""
     logs = inspect_eval(
         [
             Task(dataset=[Sample(input="hi", target="x")], name=name)

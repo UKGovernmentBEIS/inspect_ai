@@ -4824,6 +4824,7 @@ async def test_dir_over_a_sync_filesystem_keeps_the_synchronous_path(
 
 
 _ACCESS_POINT = "arn:aws:s3:us-west-1:123456789012:accesspoint/logs"
+_OUTPOST = "arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint/ap"
 
 
 @pytest.mark.parametrize(
@@ -4834,9 +4835,22 @@ _ACCESS_POINT = "arn:aws:s3:us-west-1:123456789012:accesspoint/logs"
         ("s3://bucket/logs/run?1.eval", ("bucket", "logs/run?1.eval")),
         ("s3://bucket//logs/run.eval", ("bucket", "logs/run.eval")),
         ("s3://bucket", ("bucket", "")),
+        ("s3:///bucket/logs/run.eval", ("bucket", "logs/run.eval")),
+        ("s3://bucket/run.eval?versionId=1", ("bucket", "run.eval")),
         (f"s3://{_ACCESS_POINT}/logs/run.eval", (_ACCESS_POINT, "logs/run.eval")),
+        (f"s3://{_OUTPOST}/logs/run.eval", (_OUTPOST, "logs/run.eval")),
     ],
-    ids=["plain", "fragment", "query", "leading-slash", "bucket", "access-point"],
+    ids=[
+        "plain",
+        "fragment",
+        "query",
+        "leading-slash",
+        "bucket",
+        "bucket-slash",
+        "version-id",
+        "access-point",
+        "outpost",
+    ],
 )
 def test_s3_bucket_and_key(url: str, expected: tuple[str, str]) -> None:
     assert s3_bucket_and_key(url) == expected

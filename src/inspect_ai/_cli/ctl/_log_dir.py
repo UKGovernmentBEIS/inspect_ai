@@ -188,7 +188,7 @@ def _fail_from(ex: BaseException, *, walking: bool) -> NoReturn:
     elif isinstance(ex, LogChangedError):
         kind, message = "storage_error", f"{ex}."
     elif isinstance(ex, ShardSetError):
-        # a shard-set name S3 would read as another key (see list_shard_set)
+        # an unsupported S3 shard-set name (see check_s3_location)
         kind, message = "storage_error", str(ex)
     elif isinstance(ex, LogExcludeDirsError):
         kind, message = "invalid_request", str(ex)

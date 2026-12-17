@@ -36,7 +36,7 @@ def source_path(log: str) -> str:
 
     Raises:
         ValueError: The URI names two existing files, or `log` is an S3 URL
-            that S3 would read as another key (see `check_s3_location()`).
+            with an unsupported name (see `check_s3_location()`).
     """
     path = local_path(log)
     if log.startswith("file://"):
@@ -64,8 +64,8 @@ def output_path(output_dir: str, path: str) -> str:
     of its name); a URL is joined with `/`.
 
     Raises:
-        ValueError: The result is an S3 URL whose key S3 would read as another
-            (see `check_s3_location()`).
+        ValueError: The result is an S3 URL with an unsupported name (see
+            `check_s3_location()`).
     """
     output_dir = resolve_local_path(output_dir)
     if url_protocol(output_dir) is None:

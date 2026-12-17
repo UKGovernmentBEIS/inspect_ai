@@ -229,8 +229,8 @@ def _is_same_log_file(input_file: str, output_file: str) -> bool:
     covers protocol aliases such as `s3://` and `s3a://`), the backend
     normalizes them to the same path (so `memory://logs/x` and
     `memory:///logs/x` match) up to repeated, leading and trailing slashes,
-    and they reach the same store (see `_same_remote_store()`). A chained URL such as `simplecache::s3://b/x`
-    is compared by the filesystem and path fsspec resolves it to (see
+    and they reach the same store (see `_same_remote_store()`). A chained
+    URL such as `simplecache::s3://b/x` is compared by the filesystem and path fsspec resolves it to (see
     `chained_url_target()`).
     """
     chained = "::" in input_file + output_file
