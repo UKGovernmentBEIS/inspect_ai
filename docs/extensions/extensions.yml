@@ -423,3 +423,9 @@
     Model API provider (`bf16/<model>`) for bf16.ai's OpenAI-compatible catalog of 1M-context uncensored open-weight models (DeepSeek V4.1 Flash, GLM-5.3, Kimi K3.1 Pro, Qwen4 35B-A3B) with tool calling, reasoning, vision, Responses API support, and zero prompt retention.
   author: "[bf16.ai](https://bf16.ai)"
   categories: ["Tooling"]
+
+- name: "[Idemcore Model API](https://github.com/idemcore/inspect-idemcore)"
+  description: |
+    Model API provider (`idemcore/<model>`) for the Idemcore chat API (greedy decoding). Stores the signed receipt of each model call with its sample and includes a command to check the receipts offline.
+  author: "[Idemcore](https://github.com/idemcore)"
+  categories: ["Tooling"]
