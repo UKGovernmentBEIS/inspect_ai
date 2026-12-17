@@ -55,20 +55,14 @@ from inspect_ai._util.asyncfiles import (
     s3_bucket_and_key,
 )
 from inspect_ai._util.file import dirname, filesystem, local_path
-from inspect_ai._util.nofollow import (
-    Directory,
-    UnsafePathError,
-    ensure_dir,
-    is_link,
-    iter_files,
-)
+from inspect_ai._util.nofollow import Directory, UnsafePathError, is_link, iter_files
 from inspect_ai._util.trace import trace_action
 
 from ._async_fs import (
     async_mkdir,
-    check_sample_tree,
+    check_adoptable_dir,
+    check_sample_dir,
     is_local_path,
-    local_checkpoint_path,
     strip_trailing_separator,
 )
 from ._layout._paths import contained_component, contained_relative
@@ -104,16 +98,18 @@ async def copy_resume_payloads(
     repeats only when the prior attempt wrote no log, and retries never
     source such an attempt.
 
-    A local side is resolved to its plain path (see
-    ``local_checkpoint_path``) before any name is joined onto it, so the
-    string containment validated is the string the OS receives.
+    A ``file://`` side is resolved to its plain path before any name is
+    joined onto it: the local copy sink resolves ``file://`` URIs with
+    ``local_path``, which percent-decodes, so a validated segment such
+    as ``%2e%2e`` joined onto a URI would reach the OS as ``..``. The
+    string containment validated must be the string the OS receives.
 
-    A local destination eval dir and each sample dir in it are created if
-    absent. An existing one is used only if it is a directory owned by the
-    current user, not a link; anything else raises ``UnsafePathError``.
+    An existing local destination eval dir or sample dir is used only if
+    it is a directory owned by the current user, not a link (see
+    ``check_adoptable_dir``); anything else raises ``UnsafePathError``.
     """
-    source_eval_dir = _resume_source_dir(source_eval_dir)
-    destination_eval_dir = local_checkpoint_path(destination_eval_dir)
+    source_eval_dir = local_path(source_eval_dir)
+    destination_eval_dir = local_path(destination_eval_dir)
     assert source_eval_dir != destination_eval_dir
 
     with trace_action(
@@ -121,7 +117,8 @@ async def copy_resume_payloads(
         "Checkpoint Resume Copy",
         f"eval {source_eval_dir} -> {destination_eval_dir}",
     ):
-        await _ensure_owned_dir(destination_eval_dir)
+        await anyio.to_thread.run_sync(check_adoptable_dir, destination_eval_dir)
+        await async_mkdir(destination_eval_dir)
         sample_dirs = await _dir_names(source_eval_dir)
         if sample_dirs:
             logger.info(
@@ -142,36 +139,12 @@ async def copy_resume_payloads(
             )
 
 
-def _resume_source_dir(source_eval_dir: str) -> str:
-    """The prior attempt's eval checkpoints dir, as a local path when local.
-
-    A ``file://`` URI is read literally, as fsspec reads it. An already-loaded
-    log can carry a percent-escaped URI (``%20`` for a space) whose literal
-    dir does not exist; its checkpoints are beside the decoded path, which is
-    used then.
-    """
-    literal = local_checkpoint_path(source_eval_dir)
-    if source_eval_dir.startswith("file://") and not os.path.lexists(literal):
-        decoded = local_path(source_eval_dir)
-        if os.path.lexists(decoded):
-            return decoded
-    return literal
-
-
 async def _copy_sample_dir(
     source_dir: str, destination_dir: str, limiter: anyio.CapacityLimiter
 ) -> None:
     async with limiter:
-        if is_local_path(destination_dir):
-            await _ensure_owned_dir(destination_dir)
+        await anyio.to_thread.run_sync(check_adoptable_dir, destination_dir)
         await copy_payload_files(source_dir, destination_dir)
-
-
-async def _ensure_owned_dir(path: str) -> None:
-    if is_local_path(path):
-        await anyio.to_thread.run_sync(partial(ensure_dir, path, owned=True))
-    else:
-        await async_mkdir(path)
 
 
 async def _dir_names(base: str) -> list[str]:
@@ -252,12 +225,11 @@ async def copy_payload_files(source_dir: str, destination_dir: str) -> list[str]
 
     A local side is checked for links first: a link in the local source
     (``context/`` aside) or anywhere in a local destination raises
-    ``UnsafePathError`` (see ``check_sample_tree``).
+    ``UnsafePathError`` (see ``check_sample_dir``).
     """
-    source_dir = local_checkpoint_path(source_dir)
-    destination_dir = local_checkpoint_path(destination_dir)
-    if is_local_path(destination_dir):
-        await anyio.to_thread.run_sync(check_sample_tree, destination_dir)
+    source_dir = local_path(source_dir)
+    destination_dir = local_path(destination_dir)
+    await anyio.to_thread.run_sync(check_sample_dir, destination_dir)
     rels = await _list_payload(source_dir)
     await _copy_payload_data(source_dir, destination_dir, rels)
     return rels

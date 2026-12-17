@@ -180,6 +180,10 @@ async def test_copy_resume_payloads_copies_incomplete_sample_dirs_verbatim(
     (source_eval / "s1__1" / "restic" / "sandboxes" / "torn").mkdir()
     (source_eval / "s2__1" / "restic").mkdir(parents=True)  # no restic/host
     (source_eval / "s2__1" / "restic" / "restic-config.json").write_text("{}")
+    # a file at a sample slot is not a sample dir; a dir at a checkpoint
+    # file's name holds no files to copy
+    (source_eval / "s3__1").write_text("")
+    (source_eval / "s1__1" / "ckpt-00002.json").mkdir()
     dest_eval = tmp_path / "new.checkpoints"
 
     await copy_resume_payloads(
@@ -191,6 +195,8 @@ async def test_copy_resume_payloads_copies_incomplete_sample_dirs_verbatim(
     assert not (dest_eval / "s1__1" / "restic" / "sandboxes" / "torn").exists()
     assert (dest_eval / "s2__1" / "restic" / "restic-config.json").read_text() == "{}"
     assert not list((dest_eval / "s2__1").glob("ckpt-*.json"))
+    assert not (dest_eval / "s3__1").exists()
+    assert not (dest_eval / "s1__1" / "ckpt-00002.json").exists()
 
 
 def _symlink(link: Path, target: Path) -> None:
@@ -330,8 +336,8 @@ async def test_copy_resume_payloads_refuses_unsafe_destination(
     assert list(outside.iterdir()) == []
 
 
-async def test_copy_resume_payloads_adopts_existing_empty_dirs(tmp_path: Path) -> None:
-    """Existing destination dirs of this user are used, and empty source dirs copied."""
+async def test_copy_resume_payloads_adopts_existing_dirs(tmp_path: Path) -> None:
+    """Existing destination dirs of this user are used; an empty source dir adds nothing."""
     source_eval = tmp_path / "old.checkpoints"
     _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
     (source_eval / "s2__1").mkdir()
@@ -343,8 +349,7 @@ async def test_copy_resume_payloads_adopts_existing_empty_dirs(tmp_path: Path) -
     )
 
     assert (dest_eval / "s1__1" / "ckpt-00001.json").is_file()
-    assert (dest_eval / "s2__1").is_dir()
-    assert list((dest_eval / "s2__1").iterdir()) == []
+    assert not (dest_eval / "s2__1").exists()
 
 
 @pytest.mark.parametrize(

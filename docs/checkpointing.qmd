@@ -391,15 +391,17 @@ Checkpointing enables restoration of the most important agent context after a cr
 
 - Failure tolerance — A failed checkpoint attempt records an `InfoEvent` (`source="checkpoint"`) and logs a warning, but by default the sample keeps running. (durability is treated as a nicety, not a correctness requirement). Set `max_consecutive_failures=N` to bound this, or `0` for strict mode.
 
-- Local checkpoint directories — Inspect does not follow symbolic links (or, on Windows, junctions) in local checkpoint directories:
+- Local checkpoint directories — Inspect checks local checkpoint directories for symbolic links (and, on Windows, junctions) before it uses them:
 
   - The startup copy of an eval retry refuses a link in the prior attempt's sample directories and in the new attempt's directories. The prior attempt's working `context/` directory is not copied, so it is not checked.
-  - Resume and provisioning refuse a link in the sample's checkpoint directory or at the directory above it.
+  - The resume lookup and sample provisioning refuse a link in the sample's checkpoint directory or at the directory above it, before they read checkpoint files or run restic.
   - Deletion refuses a link at the directory it deletes, and removes links inside it without following them.
 
-  The checks run when a step starts, not while it runs. On POSIX, an existing checkpoints directory that Inspect reuses must be owned by the current user. Storage that reports another owner, as some network or container mounts do, needs a different checkpoints location. On Windows, any entry marked as a reparse point is refused, including cloud-file placeholders (such as OneDrive files on demand) and deduplicated files, so keep checkpoints out of such folders.
+  These checks run when each step starts. Checkpoint files that a running sample writes are not checked again. A refusal before a re-run sample starts (in the resume lookup or the deletion of its old directory) fails the task attempt, not only that sample.
 
-  Checkpoint files (`ckpt-NNNNN.json`) are written and checked where fsspec reads them. Directory creation, deletion and restic use a plain path as the operating system reads it. For a checkpoints location or log directory that starts with `~`, or a path containing `::`, the two can name different directories: fsspec expands `~` and reads `::` as a chained URL. Use an absolute path without `::` to keep a sample's checkpoints in one directory.
+  On POSIX, an existing checkpoints directory that Inspect reuses must be owned by the current user. Storage that reports another owner, as some network or container mounts do, needs a different checkpoints location. On Windows, any entry marked as a reparse point is refused, including cloud-file placeholders (such as OneDrive files on demand) and deduplicated files, so keep checkpoints out of such folders.
+
+  For a checkpoints location or log directory that starts with `~`, a sample's checkpoint data is split: checkpoint files (`ckpt-NNNNN.json`) and the restic password go under your home directory, while the restic repositories go under a directory named `~` in the working directory. Both are checked. Use an absolute path to keep a sample's checkpoints in one directory.
 
   On Windows, a sample whose checkpoint directory name contains `:` cannot be checkpointed, even to S3, because each sample also uses a local directory of that name. An id that is rewritten to a safe name (for example one containing `/`) is not affected.
 

@@ -109,35 +109,34 @@ def write_via_temp(dir_fd: int, name: str, data: bytes, mode: int = 0o666) -> No
         raise
 
 
-def ensure_dir(path: str | Path, *, private: bool = False, owned: bool = False) -> None:
+def ensure_dir(path: str | Path, *, private: bool = False) -> None:
     """Create the directory ``path`` if absent, and refuse a link there.
 
     Missing parents are created as usual. An existing entry at ``path`` must
-    be a directory, not a link. With ``owned``, on POSIX an existing one must
-    also be owned by the current user. With ``private``, ``path`` is created with
+    be a directory, not a link. With ``private``, ``path`` is created with
     mode ``0700`` and, on POSIX, must be owned by the current user and give
     no access to group or others. Anything else raises
     :class:`UnsafePathError`; nothing is repaired.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    created = False
     with suppress(FileExistsError):
         if private:
             os.mkdir(path, 0o700)
         else:
             os.mkdir(path)
-        created = True
     with Directory(path) as directory:
         st = directory.stat
-    check_owner = private or (owned and not created)
-    if check_owner and os.name == "posix" and st.st_uid != os.geteuid():
-        raise UnsafePathError(f"Refusing to use {path}: it is owned by another user.")
-    if private and os.name == "posix" and stat.S_IMODE(st.st_mode) & 0o077:
-        raise UnsafePathError(
-            f"Refusing to use {path}: its mode is "
-            f"{stat.S_IMODE(st.st_mode):04o}, expected 0700."
-        )
+    if private and os.name == "posix":
+        if st.st_uid != os.geteuid():
+            raise UnsafePathError(
+                f"Refusing to use {path}: it is owned by another user."
+            )
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise UnsafePathError(
+                f"Refusing to use {path}: its mode is "
+                f"{stat.S_IMODE(st.st_mode):04o}, expected 0700."
+            )
 
 
 def iter_files(

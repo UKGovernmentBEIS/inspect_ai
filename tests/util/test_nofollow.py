@@ -301,29 +301,6 @@ def test_drive_qualified_names_refused_on_windows(
     assert os.listdir(work) == []
 
 
-@posix_only
-def test_ensure_dir_owned_skips_owner_check_on_create(
-    handles: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A directory just created is not checked for its owner (some mounts map it)."""
-    monkeypatch.setattr(os, "geteuid", lambda: -1)
-    ensure_dir(tmp_path / "new", owned=True)
-    assert (tmp_path / "new").is_dir()
-
-
-@posix_only
-def test_ensure_dir_owned_refuses_other_owner(
-    handles: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "owned"
-    path.mkdir()
-    ensure_dir(path, owned=True)
-    monkeypatch.setattr(os, "geteuid", lambda: path.stat().st_uid + 1)
-    with pytest.raises(UnsafePathError, match="owned by another user"):
-        ensure_dir(path, owned=True)
-    ensure_dir(path)
-
-
 def test_iter_files_lists_regular_files_and_skips(work: Path, outside: Path) -> None:
     (work / "a" / "b").mkdir(parents=True)
     (work / "a" / "b" / "f").write_bytes(b"")

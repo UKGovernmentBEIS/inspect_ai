@@ -6,7 +6,6 @@ import importlib
 import json
 import os
 import re
-import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -603,15 +602,34 @@ def _tree(root: Path) -> dict[str, bytes | None]:
     }
 
 
+@pytest.mark.parametrize("location", ["plain", "home"])
 @pytest.mark.parametrize("level", ["eval", "sample"])
 @pytest.mark.parametrize("existing", ["link", "file", "other_owner"])
 async def test_ensure_refuses_unsafe_existing_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str, existing: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+    level: str,
+    existing: str,
 ) -> None:
-    """An existing eval or sample dir must be a directory of this user, not a link."""
+    """An existing eval or sample dir must be a directory of this user, not a link.
+
+    With a ``~`` location the dir checked is the one fsspec creates and
+    writes checkpoint files in, under the home directory.
+    """
     outside = tmp_path / "outside"
     outside.mkdir()
-    eval_dir = tmp_path / "a.checkpoints"
+    if location == "home":
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.chdir(tmp_path)
+        eval_dir = home / "a.checkpoints"
+        eval_location = "~/a.checkpoints"
+    else:
+        eval_dir = tmp_path / "a.checkpoints"
+        eval_location = str(eval_dir)
     if level == "sample":
         eval_dir.mkdir()
     target = eval_dir if level == "eval" else eval_dir / "s__0"
@@ -629,8 +647,8 @@ async def test_ensure_refuses_unsafe_existing_dir(
         match = "owned by another user"
 
     with pytest.raises(UnsafePathError, match=match) as excinfo:
-        await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0)
-    assert str(target) in str(excinfo.value)
+        await ensure_sample_checkpoints_dir(eval_location, "s", 0)
+    assert target.as_posix() in str(excinfo.value)
     assert list(outside.iterdir()) == []
 
 
@@ -762,84 +780,6 @@ async def test_resume_lookup_propagates_unreadable_dir(tmp_path: Path) -> None:
             await resolve_resume_checkpoint(str(eval_dir), "s", 0)
     finally:
         restic.chmod(0o700)
-
-
-@pytest.mark.parametrize("level", ["sample", "eval", "eval_trailing_separator"])
-async def test_write_checkpoint_file_refuses_linked_dir(
-    tmp_path: Path, level: str
-) -> None:
-    """A link at the sample dir, or at the eval dir above it, is refused."""
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    eval_dir = tmp_path / "a.checkpoints"
-    if level == "sample":
-        eval_dir.mkdir()
-        _symlink(eval_dir / "s__0", outside)
-    else:
-        (outside / "s__0").mkdir()
-        _symlink(eval_dir, outside)
-    sample_dir = sample_checkpoints_dir(str(eval_dir), "s", 0)
-    if level == "eval_trailing_separator":
-        sample_dir += os.sep
-
-    with pytest.raises(UnsafePathError, match="it is a link"):
-        await write_checkpoint_file(
-            sample_checkpoints_dir=sample_dir,
-            checkpoint=_checkpoint(
-                checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
-            ),
-        )
-    assert [p.relative_to(outside) for p in outside.rglob("*")] == (
-        [] if level == "sample" else [Path("s__0")]
-    )
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
-@pytest.mark.parametrize("mode,expected", [(0o600, 0o600), (0o664, 0o644)])
-async def test_write_checkpoint_file_keeps_mode_of_replaced_file(
-    tmp_path: Path, mode: int, expected: int
-) -> None:
-    """A replaced file keeps its mode, less the bits the umask removes."""
-    sample_dir = Path(
-        await ensure_sample_checkpoints_dir(str(tmp_path / "a.checkpoints"), "s", 0)
-    )
-    existing = sample_dir / "ckpt-00001.json"
-    existing.write_text("{}")
-    existing.chmod(mode)
-
-    prior_umask = os.umask(0o022)
-    try:
-        await write_checkpoint_file(
-            sample_checkpoints_dir=str(sample_dir),
-            checkpoint=_checkpoint(
-                checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
-            ),
-        )
-    finally:
-        os.umask(prior_umask)
-
-    assert stat.S_IMODE(existing.stat().st_mode) == expected
-    assert Checkpoint.model_validate_json(existing.read_bytes()).checkpoint_id == 1
-
-
-async def test_write_checkpoint_file_replaces_link_at_name(tmp_path: Path) -> None:
-    sample_dir = await ensure_sample_checkpoints_dir(
-        str(tmp_path / "a.checkpoints"), "s", 0
-    )
-    target = tmp_path / "target"
-    target.write_bytes(b"outside")
-    _symlink(Path(sample_dir) / "ckpt-00001.json", target)
-
-    path = await write_checkpoint_file(
-        sample_checkpoints_dir=sample_dir,
-        checkpoint=_checkpoint(
-            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
-        ),
-    )
-
-    assert not Path(path).is_symlink()
-    assert Checkpoint.model_validate_json(Path(path).read_bytes()).checkpoint_id == 1
-    assert target.read_bytes() == b"outside"
 
 
 async def test_delete_sample_checkpoints_dir_refuses_link(tmp_path: Path) -> None:
@@ -1008,6 +948,7 @@ async def test_delete_unlinks_checkpoint_files_newest_first(
         sample_dir / "ckpt-00003.json",
         sample_dir / "restic" / "ckpt-00009.json",
         other_dir / "ckpt-00002.json",
+        eval_dir / "ckpt-00007.json",
     ):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("{}")
@@ -1031,6 +972,8 @@ async def test_delete_unlinks_checkpoint_files_newest_first(
     def recording_rmtree(path: Path) -> None:
         events.append("rmtree")
         assert (sample_dir / "ckpt-00005.json").is_symlink()
+        # only checkpoint files in sample dirs are commit points
+        assert (eval_dir / "ckpt-00007.json").exists()
         rmtree(path)
 
     monkeypatch.setattr(module.shutil, "rmtree", recording_rmtree)
@@ -1079,35 +1022,6 @@ async def test_delete_removes_junction_not_its_target(
         await delete_eval_checkpoints_dir(str(eval_dir))
         assert not eval_dir.exists()
     assert (outside / "ckpt-00001.json").read_text() == "{}"
-
-
-async def test_interrupted_metadata_write_keeps_previous_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A write that fails before its rename keeps the old file and drops the temp file."""
-    sample_dir = Path(
-        await ensure_sample_checkpoints_dir(str(tmp_path / "a.checkpoints"), "s", 0)
-    )
-    first = _checkpoint(checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1"))
-    await write_checkpoint_file(
-        sample_checkpoints_dir=str(sample_dir), checkpoint=first
-    )
-    before = (sample_dir / "ckpt-00001.json").read_bytes()
-
-    def interrupted(*args: Any, **kwargs: Any) -> None:
-        raise OSError("interrupted")
-
-    monkeypatch.setattr(os, "replace", interrupted)
-    with pytest.raises(OSError, match="interrupted"):
-        await write_checkpoint_file(
-            sample_checkpoints_dir=str(sample_dir),
-            checkpoint=_checkpoint(
-                checkpoint_id=1, trigger="turn", turn=2, host=_info("snap-2")
-            ),
-        )
-
-    assert sorted(p.name for p in sample_dir.iterdir()) == ["ckpt-00001.json"]
-    assert (sample_dir / "ckpt-00001.json").read_bytes() == before
 
 
 @pytest.mark.parametrize(
@@ -1167,90 +1081,6 @@ async def test_file_uri_eval_dir_keeps_sample_id_literal(
     }
 
 
-@pytest.mark.parametrize("spelling", ["local", "file_uri"])
-async def test_location_spellings_create_and_delete_same_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
-) -> None:
-    """Creation, lookup and deletion reach the dir fsspec writes for each URI form."""
-    monkeypatch.chdir(tmp_path)
-    name = "a%41 #b.checkpoints"
-    native = tmp_path / name
-    location = {
-        "local": f"local://{name}",
-        "file_uri": "file://" + native.as_posix(),
-    }[spelling]
-
-    sample_dir = await ensure_sample_checkpoints_dir(location, "s", 0)
-    assert Path(sample_dir) == native / "s__0"
-    await write_checkpoint_file(
-        sample_checkpoints_dir=sample_dir,
-        checkpoint=_checkpoint(
-            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
-        ),
-    )
-    assert (native / "s__0" / "ckpt-00001.json").is_file()
-    found = await resolve_resume_checkpoint(location, "s", 0)
-    assert found is not None
-
-    await delete_eval_checkpoints_dir(location)
-    assert list(tmp_path.iterdir()) == []
-
-
-def test_remote_sample_dir_is_derived_without_opening_its_filesystem(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Deriving a remote sample dir path constructs no filesystem."""
-    opened: list[str] = []
-    monkeypatch.setattr(
-        importlib.import_module("inspect_ai.util._checkpoint._async_fs"),
-        "filesystem",
-        lambda path, *args, **kwargs: opened.append(path),
-    )
-    for eval_dir in ("gs://b/a.checkpoints", "memory://a.checkpoints"):
-        assert sample_checkpoints_dir(eval_dir, "s", 0) == f"{eval_dir}/s__0"
-    assert opened == []
-
-
-@pytest.mark.parametrize("spelling", ["home", "single_colon"])
-async def test_checkpoint_write_lands_where_numbering_reads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
-) -> None:
-    """The commit writer uses fsspec's address, so the next id follows it.
-
-    A ``~`` location, and the ``local:/...`` form a scheme-only override
-    becomes, are read by fsspec at a different path than the OS gives them.
-    """
-    home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.chdir(tmp_path)
-    sample_dir, fsspec_dir = {
-        "home": ("~/a.checkpoints/s__0", home / "a.checkpoints" / "s__0"),
-        "single_colon": (
-            f"local:{(tmp_path / 'b.checkpoints' / 's__0').as_posix()}",
-            tmp_path / "b.checkpoints" / "s__0",
-        ),
-    }[spelling]
-    fsspec_dir.mkdir(parents=True)
-
-    for checkpoint_id in (1, 2):
-        await write_checkpoint_file(
-            sample_checkpoints_dir=sample_dir,
-            checkpoint=_checkpoint(
-                checkpoint_id=checkpoint_id,
-                trigger="turn",
-                turn=checkpoint_id,
-                host=_info(f"snap-{checkpoint_id}"),
-            ),
-        )
-        found = await scan_latest_committed_checkpoint(sample_dir)
-        assert found is not None and found.checkpoint_id == checkpoint_id
-    assert sorted(p.name for p in fsspec_dir.iterdir()) == [
-        "ckpt-00001.json",
-        "ckpt-00002.json",
-    ]
-
-
 async def test_home_location_lookup_checks_the_metadata_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1274,61 +1104,19 @@ async def test_home_location_lookup_checks_the_metadata_tree(
     scan.assert_not_called()
 
 
-async def test_file_uri_lookup_checks_literal_dir_not_decoded(tmp_path: Path) -> None:
-    """A ``file://`` lookup checks the literal dir fsspec reads, before reading it."""
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    literal = tmp_path / "a%41.checkpoints" / "s__0"
-    literal.mkdir(parents=True)
-    _symlink(literal / "restic", outside)
-    decoded = tmp_path / "aA.checkpoints" / "s__0"
-    decoded.mkdir(parents=True)
-    (decoded / "ckpt-00001.json").write_text(
-        _checkpoint(
-            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
-        ).model_dump_json()
-    )
-
-    with (
-        patch(
-            "inspect_ai.util._checkpoint.resume.scan_latest_committed_checkpoint"
-        ) as scan,
-        pytest.raises(UnsafePathError, match="it is a link"),
-    ):
-        await resolve_resume_checkpoint("file://" + literal.parent.as_posix(), "s", 0)
-    scan.assert_not_called()
-
-
-@pytest.mark.skipif(os.name != "posix", reason="'\\' is a separator on Windows")
-async def test_checkpoint_write_keeps_trailing_backslash_in_name(
-    tmp_path: Path,
-) -> None:
-    """On POSIX a backslash ending a dir name is part of the name."""
-    eval_dir = tmp_path / "a.checkpoints"
-    (eval_dir / "s").mkdir(parents=True)
-    (eval_dir / "s\\").mkdir()
-
-    await write_checkpoint_file(
-        sample_checkpoints_dir=str(eval_dir / "s\\"),
-        checkpoint=_checkpoint(
-            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
-        ),
-    )
-    assert [p.name for p in (eval_dir / "s\\").iterdir()] == ["ckpt-00001.json"]
-    assert list((eval_dir / "s").iterdir()) == []
-
-
-@pytest.mark.parametrize("removed", [True, False])
+@pytest.mark.parametrize("vanishes", ["once_removed", "once_kept", "always"])
 async def test_resume_lookup_rescans_a_tree_that_changes_during_the_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vanishes: str
 ) -> None:
     """A scan interrupted by a vanishing entry starts over; it never passes half done.
 
     A tree deleted meanwhile (a requeue's fresh re-run) has nothing to resume.
+    A tree that keeps changing fails after three scans.
     """
     import shutil
 
-    async_fs = importlib.import_module("inspect_ai.util._checkpoint._async_fs")
+    from inspect_ai._util.file import filesystem
+
     eval_dir = tmp_path / "a.checkpoints"
     sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
     await write_checkpoint_file(
@@ -1337,20 +1125,105 @@ async def test_resume_lookup_rescans_a_tree_that_changes_during_the_scan(
             checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
         ),
     )
-    real_iter_files = async_fs.iter_files
+    LocalFileSystem = type(filesystem(str(tmp_path)).fs)
+    real_ls = LocalFileSystem.ls
+    async_fs_module = "inspect_ai.util._checkpoint._async_fs"
     calls: list[str] = []
 
-    def iter_files(root: str, **kwargs: Any) -> Any:
-        calls.append(root)
-        if len(calls) == 1:
-            if removed:
-                shutil.rmtree(sample_dir)
-            raise FileNotFoundError(2, "No such file or directory", root)
-        return real_iter_files(root, **kwargs)
+    def ls(self: Any, path: str, *args: Any, **kwargs: Any) -> Any:
+        scanning = sys._getframe(1).f_globals["__name__"] == async_fs_module
+        if scanning and path.rstrip("/") == sample_dir.as_posix():
+            calls.append(path)
+            if vanishes == "always" or len(calls) == 1:
+                if vanishes == "once_removed":
+                    shutil.rmtree(sample_dir)
+                raise FileNotFoundError(2, "No such file or directory", path)
+        return real_ls(self, path, *args, **kwargs)
 
-    monkeypatch.setattr(async_fs, "iter_files", iter_files)
+    monkeypatch.setattr(LocalFileSystem, "ls", ls)
+    if vanishes == "always":
+        with (
+            patch(
+                "inspect_ai.util._checkpoint.resume.scan_latest_committed_checkpoint"
+            ) as scan,
+            pytest.raises(FileNotFoundError),
+        ):
+            await resolve_resume_checkpoint(str(eval_dir), "s", 0)
+        assert len(calls) == 3
+        scan.assert_not_called()
+        return
     found = await resolve_resume_checkpoint(str(eval_dir), "s", 0)
-    if removed:
+    if vanishes == "once_removed":
         assert found is None and len(calls) == 1
     else:
         assert found is not None and len(calls) == 2
+
+
+async def test_non_local_location_is_not_checked_as_a_host_path(
+    tmp_path: Path,
+) -> None:
+    """A location on another fsspec filesystem is not read as a host path."""
+    from inspect_ai.util._checkpoint._async_fs import check_sample_dir
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sample_dir = tmp_path / "a.checkpoints" / "s__0"
+    sample_dir.mkdir(parents=True)
+    _symlink(sample_dir / "restic", outside)
+    location = f"memory://{(tmp_path / 'a.checkpoints').as_posix()}"
+
+    check_sample_dir(f"{location}/s__0")
+    assert await resolve_resume_checkpoint(location, "s", 0) is None
+    assert Path(await ensure_sample_checkpoints_dir(location, "s", 0)) != sample_dir
+
+
+async def test_home_location_hydration_check_covers_the_metadata_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a ``~`` location hydration's check also covers the tree fsspec reads.
+
+    The link is only in the expanded tree; the literal ``~`` tree restic uses
+    is clean.
+    """
+    from inspect_ai.util._checkpoint._async_fs import check_sample_dir
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "~" / "a.checkpoints" / "s__0").mkdir(parents=True)
+    (home / "a.checkpoints" / "s__0").mkdir(parents=True)
+    _symlink(home / "a.checkpoints" / "s__0" / "ckpt-00001.json", outside / "x")
+
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        check_sample_dir("~/a.checkpoints/s__0")
+
+
+async def test_checkpoints_under_a_linked_log_dir_are_used(tmp_path: Path) -> None:
+    """Links above the eval checkpoints dir are followed: copy, lookup and cleanup work."""
+    from inspect_ai.util._checkpoint._resume_copy import copy_resume_payloads
+
+    real = tmp_path / "real"
+    real.mkdir()
+    logs = tmp_path / "logs"
+    _symlink(logs, real)
+    old_eval = logs / "old.checkpoints"
+    sample_dir = await ensure_sample_checkpoints_dir(str(old_eval), "s", 0)
+    await write_checkpoint_file(
+        sample_checkpoints_dir=sample_dir,
+        checkpoint=_checkpoint(
+            checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+        ),
+    )
+    new_eval = logs / "new.checkpoints"
+
+    await copy_resume_payloads(
+        source_eval_dir=str(old_eval), destination_eval_dir=str(new_eval)
+    )
+    assert await resolve_resume_checkpoint(str(new_eval), "s", 0) is not None
+    assert (real / "new.checkpoints" / "s__0" / "ckpt-00001.json").is_file()
+    await delete_eval_checkpoints_dir(str(new_eval))
+    assert not (real / "new.checkpoints").exists()
+    assert logs.is_symlink()

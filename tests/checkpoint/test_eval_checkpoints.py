@@ -573,6 +573,12 @@ async def test_requeue_before_first_checkpoint_starts_fresh(
     (outside / "s__1").mkdir(parents=True)
     (outside / "s__1" / "kept").write_text("kept")
 
+    if staging == "linked":
+        try:
+            (tmp_path / "probe").symlink_to(outside, target_is_directory=True)
+        except OSError as ex:
+            pytest.skip(f"cannot create symbolic links here: {ex}")
+
     global _RELEASE
     _RELEASE = anyio.Event()
     attempts_file = tmp_path / "attempts.txt"
@@ -609,10 +615,7 @@ async def test_requeue_before_first_checkpoint_starts_fresh(
         if staging == "linked":
             eval_staging = cache / "checkpoints" / sample_dir.parent.stem
             eval_staging.parent.mkdir(parents=True)
-            try:
-                eval_staging.symlink_to(outside, target_is_directory=True)
-            except OSError as ex:
-                pytest.skip(f"cannot create symbolic links here: {ex}")
+            eval_staging.symlink_to(outside, target_is_directory=True)
         preview = await requeue_sample(states[0].eval_id, "s", 1, dry_run=True)
         assert preview is not None and preview["ok"] is True, preview
         accepted = await requeue_sample(states[0].eval_id, "s", 1)
@@ -637,9 +640,9 @@ async def test_file_uri_eval_resumes_sample_with_uri_characters(
 ) -> None:
     """A sample id with URI-significant characters resumes under a ``file://`` location.
 
-    The checkpoints location is a ``file://`` URI holding ``%41``, which
-    fsspec does not decode, so the checkpoint dirs are under that literal
-    name.
+    The checkpoints location is a ``file://`` URI holding ``%41``. It is
+    converted to a plain path once, so all of the sample's checkpoint data
+    is under the decoded name while the sample id stays literal.
     """
     sample_id = "50%#x" if os.name == "nt" else "50%#x?y"
     attempts_file = tmp_path / "attempts.txt"
@@ -668,9 +671,9 @@ async def test_file_uri_eval_resumes_sample_with_uri_characters(
         f"{sample_id} initial None",
         f"{sample_id} resume stored-{sample_id}",
     ]
-    root = tmp_path / ("check%41points" if uri == "checkpoints_location" else "logs")
+    root = tmp_path / ("checkApoints" if uri == "checkpoints_location" else "logs")
     assert [p.name for p in root.glob("*.checkpoints/*")] == [f"{sample_id}__1"]
-    assert not (tmp_path / "checkApoints").exists()
+    assert not (tmp_path / "check%41points").exists()
 
 
 async def test_relative_checkpoints_location_resumes_under_colon_cwd(
@@ -699,26 +702,6 @@ async def test_relative_checkpoints_location_resumes_under_colon_cwd(
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
 
 
-async def test_local_uri_checkpoints_location_resumes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A ``local://`` checkpoints location copies and restores state."""
-    monkeypatch.chdir(tmp_path)
-    attempts_file = tmp_path / "attempts.txt"
-    log_dir = str(tmp_path / "logs")
-    (log,) = await eval_async(
-        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], "local://ckpts"),
-        model="mockllm/model",
-        log_dir=log_dir,
-    )
-    assert log.status == "error"
-    (retried,) = await eval_retry_async(log, log_dir=log_dir)
-    assert retried.status == "success"
-    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
-    root = tmp_path / "ckpts"
-    assert [p.name for p in root.glob("*.checkpoints/*")] == ["s__1"]
-
-
 @solver
 def _three_checkpoints_then_fail(attempts_file: str) -> Solver:
     """Commit three checkpoints, then fail; a resume commits a fourth and fails."""
@@ -740,9 +723,17 @@ async def test_home_checkpoints_location_numbers_and_resumes(
 ) -> None:
     """A ``~`` checkpoints location numbers commits 1, 2, 3 and resumes the last.
 
-    fsspec expands the ``~`` for checkpoint numbering and the resume lookup,
-    so the commit writer must put the checkpoint file there too.
+    fsspec expands the ``~`` for checkpoint files (numbering, commit and
+    resume lookup), and resume validation must read them there too.
     """
+    from inspect_ai._util.appdirs import inspect_cache_dir
+
+    # keep the restic binary cache while the home dir moves
+    bin_dir = inspect_cache_dir("bin")
+    monkeypatch.setattr(
+        "inspect_ai.util._restic.resolver.inspect_cache_dir",
+        lambda *_, **__: bin_dir,
+    )
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))

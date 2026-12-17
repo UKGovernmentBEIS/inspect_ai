@@ -56,7 +56,7 @@ from shortuuid import uuid as shortuuid
 
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import get_async_filesystem
-from inspect_ai._util.file import file
+from inspect_ai._util.file import file, filesystem, local_path
 from inspect_ai._util.trace import trace_action, trace_message
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.event._event import Event
@@ -72,7 +72,7 @@ from inspect_ai.util._sandbox.context import (
 )
 from inspect_ai.util._span import current_span_id
 
-from ._async_fs import check_sample_tree, fsspec_local_path, local_checkpoint_path
+from ._async_fs import check_sample_dir, is_local_path
 from ._host_egress import seed_manifest
 from ._layout import host_context
 from ._layout._paths import sample_dir_segment
@@ -319,7 +319,7 @@ async def hydrate(
         )
     # restic and the snapshot strategies use the tree by path; a fresh
     # sample can reuse one an earlier attempt left (`retry_on_error`)
-    await anyio.to_thread.run_sync(check_sample_tree, sample_root)
+    await anyio.to_thread.run_sync(check_sample_dir, sample_root)
     # after the payload copy so a resume reads the source's inherited
     # password rather than minting a fresh one
     if resume_checkpoint:
@@ -635,7 +635,7 @@ def _load_host_state(
     and returns the host state that the loop thread will push into Transcript,
     Store, and the checkpointer transcript store.
     """
-    ctx = host_context.read(local_checkpoint_path(context_dir))
+    ctx = host_context.read(local_path(context_dir))
 
     # Synthesize the trailing `CheckpointEvent`. By construction
     # (working.md §8a) the event for the latest committed checkpoint
@@ -919,7 +919,12 @@ def _validate_resume_state(
 
     Runs by default while the checkpoint code stabilizes.
     """
-    sample_dir = Path(fsspec_local_path(sample_root))
+    # checkpoint files are where fsspec wrote them (a leading `~` expanded)
+    sample_dir = Path(
+        filesystem(sample_root).fs._strip_protocol(sample_root)
+        if is_local_path(sample_root)
+        else local_path(sample_root)
+    )
     checkpoint_ids: list[int] = []
     for checkpoint_file in sample_dir.glob("ckpt-*.json"):
         filename_id = checkpoint_file_id(checkpoint_file.name)

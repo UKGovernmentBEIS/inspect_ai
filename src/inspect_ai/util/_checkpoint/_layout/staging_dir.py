@@ -26,10 +26,10 @@ import anyio.to_thread
 
 from inspect_ai._util.appdirs import inspect_cache_dir
 from inspect_ai._util.asyncfiles import is_s3_filename
+from inspect_ai._util.file import local_path
 from inspect_ai._util.log_layout import log_basename
 from inspect_ai._util.nofollow import UnsafePathError, ensure_dir, is_link
 
-from .._async_fs import local_checkpoint_path
 from ._paths import sample_dir_segment
 
 RESTIC_CONFIG_SUBPATH = "restic/restic-config.json"
@@ -161,9 +161,7 @@ async def ensure_context_dir(sample_root: str, *, private: bool) -> str:
     to group or others is refused, as for the sample staging dir.
     """
     p = context_dir(sample_root)
-    await anyio.to_thread.run_sync(
-        partial(ensure_dir, local_checkpoint_path(p), private=private)
-    )
+    await anyio.to_thread.run_sync(partial(ensure_dir, local_path(p), private=private))
     return p
 
 
@@ -177,7 +175,7 @@ async def ensure_storage_dir(sample_root: str, storage_subpath: str) -> None:
     """
 
     def ensure() -> None:
-        path = Path(local_checkpoint_path(sample_root))
+        path = Path(local_path(sample_root))
         for part in PurePosixPath(storage_subpath).parts:
             path = path / part
             ensure_dir(path)

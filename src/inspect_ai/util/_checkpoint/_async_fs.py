@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import os
 from collections import deque
+from typing import Any, Callable
 
 import anyio.to_thread
 
 from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import filesystem
-from inspect_ai._util.nofollow import Directory, iter_files
+from inspect_ai._util.nofollow import Directory, UnsafePathError, is_link, iter_files
 
 
 async def async_mkdir(path: str, *, exist_ok: bool = True) -> None:
@@ -41,86 +42,133 @@ def is_local_path(path: str) -> bool:
     return not is_s3_filename(path) and filesystem(path).is_local()
 
 
-def local_checkpoint_path(path: str) -> str:
-    """The OS path that fsspec's local filesystem uses for a local URI.
+def check_checkpoint_tree(location: str) -> None:
+    """Refuse a link in a local checkpoints tree, as fsspec reads that tree.
 
-    Checkpoint files are read and written through fsspec, which keeps a
-    ``file://`` URI literal (no percent-decoding, ``#`` and ``?`` kept) and
-    accepts ``local://``. Native operations on the same tree (link checks,
-    directory creation, deletion, staging) use this so they reach the same
-    directory.
+    ``location`` is the sample checkpoints dir string the checkpoint metadata
+    I/O uses; fsspec's local filesystem resolves it (a ``~`` expanded, a
+    ``file://`` URI kept literal). The dir, its parent (the eval checkpoints
+    dir) and every entry below it are examined without following links. A
+    link (on Windows, a junction or other reparse point too), a parent or
+    dir that is not a directory, or an entry that is not a regular file or
+    directory raises :class:`~inspect_ai._util.nofollow.UnsafePathError`. A
+    missing dir has nothing to check, and other filesystems are not checked.
+    Links above the parent are followed.
 
-    Only ``file://`` and ``local://`` URIs are converted. Any other path or
-    URI is returned unchanged. For a leading ``~`` or a path containing
-    ``::``, native calls and fsspec can then address different directories
-    (fsspec expands ``~`` and reads ``::`` as a chained URL).
+    The step then uses the tree by path; a link put in place while it runs
+    is not detected. A tree removed while it is scanned is scanned again.
     """
-    if not path.startswith(("file://", "local://")):
-        return path
-    return fsspec_local_path(path)
+    if not is_local_path(location):
+        return
+    fs = filesystem(location).fs
+    root = fs._strip_protocol(location)
+
+    def scan() -> None:
+        for path in (fs._parent(root), root):
+            try:
+                _check_info(fs.info(path), directory=True)
+            except FileNotFoundError:
+                return
+        pending = [root]
+        while pending:
+            for info in fs.ls(pending.pop(), detail=True):
+                if _check_info(info, directory=False):
+                    pending.append(info["name"])
+
+    _rescanning(scan)
 
 
-def fsspec_local_path(path: str) -> str:
-    """The absolute OS path fsspec's local filesystem reads and writes for ``path``.
+def check_adoptable_dir(location: str) -> None:
+    """Refuse an existing local checkpoints dir that Inspect must not adopt.
 
-    Unlike :func:`local_checkpoint_path`, this also expands a leading ``~``
-    and makes a relative path absolute. Used where native code writes or
-    reads checkpoint metadata that fsspec also reads (the commit writer,
-    hydration's validation, the link check of that tree); the result is not
-    passed back to fsspec.
+    Checked as fsspec resolves ``location``: an existing entry must be a
+    directory, not a link, and on POSIX owned by the current user; anything
+    else raises :class:`~inspect_ai._util.nofollow.UnsafePathError`. A
+    missing dir, or one on another filesystem, passes.
     """
-    return str(filesystem(path).fs._strip_protocol(path))
+    if not is_local_path(location):
+        return
+    try:
+        info = filesystem(location).fs.info(location)
+    except FileNotFoundError:
+        return
+    _check_info(info, directory=True)
+    if os.name == "posix" and info["uid"] != os.geteuid():
+        raise UnsafePathError(
+            f"Refusing to use {info['name']}: it is owned by another user."
+        )
 
 
-def check_sample_tree(sample_dir: str) -> None:
-    """Refuse a link in a local sample checkpoints dir before a step uses it.
+def _check_info(info: dict[str, Any], *, directory: bool) -> bool:
+    """Raise for a link or an unexpected kind; return whether it is a directory."""
+    name = info["name"]
+    if info["islink"] or (os.name == "nt" and is_link(os.lstat(name))):
+        raise UnsafePathError(f"Refusing to use {name}: it is a link.")
+    if info["type"] == "directory":
+        return True
+    if directory:
+        raise UnsafePathError(f"Refusing to use {name}: it is not a directory.")
+    if info["type"] != "file":
+        raise UnsafePathError(
+            f"Refusing to use {name}: it is not a regular file or directory."
+        )
+    return False
 
-    The sample dir, its parent (the eval checkpoints or staging dir) and
-    every entry below the sample dir are checked without following links:
-    a link (a Windows junction included), or an entry that is not a
-    regular file or directory, raises
-    :class:`~inspect_ai._util.nofollow.UnsafePathError`. A missing dir
-    has nothing to check. Links above the parent are followed.
 
-    When fsspec reads checkpoint metadata from a different directory than
-    the native steps use (a leading ``~``), that directory is checked too.
+def check_sample_dir(location: str) -> None:
+    """Refuse a link in a local sample dir, as fsspec and as native code read it.
 
-    The step then uses the tree by path, as restic and the snapshot
-    strategies do; a link put in place while it runs is not detected.
+    Checkpoint files are read and written through fsspec, while restic and
+    the snapshot strategies use ``location`` as a plain path, so the two can
+    name different dirs (fsspec expands a leading ``~``). Each is checked
+    (see :func:`check_checkpoint_tree`); other filesystems are not.
     """
-    native = local_checkpoint_path(sample_dir)
-    metadata = fsspec_local_path(sample_dir)
-    _check_tree(native)
-    if _normalized(metadata) != _normalized(native):
-        _check_tree(metadata)
+    if not is_local_path(location):
+        return
+    check_checkpoint_tree(location)
+    fsspec_path = filesystem(location).fs._strip_protocol(location)
+    if _normalized(fsspec_path) != _normalized(location):
+        check_native_tree(location)
 
 
 def _normalized(path: str) -> str:
-    return os.path.normpath(os.path.abspath(path))
+    return os.path.normcase(os.path.abspath(path))
+
+
+def check_native_tree(path: str) -> None:
+    """Refuse a link in a local dir that native code uses by path.
+
+    The same checks as :func:`check_checkpoint_tree`, on ``path`` as the OS
+    reads it.
+    """
+    path = strip_trailing_separator(path)
+
+    def scan() -> None:
+        for directory in (os.path.dirname(path) or ".", path):
+            try:
+                Directory(directory).close()
+            except FileNotFoundError:
+                return
+        deque(iter_files(path), maxlen=0)
+
+    _rescanning(scan)
+
+
+def _rescanning(scan: Callable[[], None]) -> None:
+    """Run ``scan``, from the top again if an entry vanishes during it.
+
+    A tree removed while it is scanned (a requeue's re-run deleting it) then
+    has nothing left to check, and a partial scan never passes.
+    """
+    for attempt in range(3):
+        try:
+            scan()
+            return
+        except FileNotFoundError:
+            if attempt == 2:
+                raise
 
 
 def strip_trailing_separator(path: str) -> str:
     """``path`` without trailing separators of this OS, so ``dirname()`` is its parent."""
     return path.rstrip(os.sep + (os.altsep or "")) or path
-
-
-def _check_tree(path: str) -> None:
-    """Check ``path`` as ``check_sample_tree`` describes.
-
-    A tree removed while it is scanned (a requeue's re-run deleting it) is
-    scanned again from the top, so a missing tree has nothing to check and
-    a partial scan never passes.
-    """
-    path = strip_trailing_separator(path)
-    for attempt in range(3):
-        try:
-            for directory in (os.path.dirname(path) or ".", path):
-                try:
-                    Directory(directory).close()
-                except FileNotFoundError:
-                    return
-            deque(iter_files(path), maxlen=0)
-            return
-        except FileNotFoundError:
-            if attempt == 2:
-                raise
