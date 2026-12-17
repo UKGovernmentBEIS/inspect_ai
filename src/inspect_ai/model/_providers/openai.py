@@ -13,7 +13,7 @@ from openai import (
     NotGiven,
     RateLimitError,
 )
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.chat import ChatCompletion
 from openai.types.responses import Response, ResponseCompactionItem
 from openai.types.shared_params.reasoning import Reasoning

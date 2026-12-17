@@ -2,7 +2,7 @@ import json
 from logging import getLogger
 from typing import Any, cast, get_args
 
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.chat import (
     ChatCompletion,
     ChatCompletionMessageParam,

@@ -732,7 +732,7 @@ def _convert_to_large_string(df: "pd.DataFrame") -> "pd.DataFrame":
                 # Check the size of this column's string data
                 col_array = df[col].array
                 if hasattr(col_array, "_pa_array"):
-                    arrow_array = col_array._pa_array  # type: ignore[attr-defined]
+                    arrow_array = col_array._pa_array  # type: ignore[attr-defined]  # noqa: SLF001  # dec-17-2026 baseline
                     # Get the total size of string data in this column
                     total_size = arrow_array.nbytes
                     # Only convert if this column is large enough to potentially cause issues
