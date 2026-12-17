@@ -6,11 +6,13 @@ from contextvars import Context, copy_context
 from copy import copy, deepcopy
 from dataclasses import replace
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncIterator,
     Awaitable,
     Callable,
     Iterable,
+    Mapping,
     NamedTuple,
     Sequence,
     Set,
@@ -56,8 +58,11 @@ from inspect_ai._eval.task.scan import Scanners
 from inspect_ai._sentinel._config import (
     SentinelProxy,
     Sentinels,
+    merge_sentinel_endpoints,
     resolve_sentinel_root,
     sentinel_config,
+    sentinel_endpoints_config,
+    sentinel_host_endpoints,
 )
 from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai._util.error import PrerequisiteError, exception_message
@@ -108,6 +113,7 @@ from .loader import (
     as_solver_spec,
     solver_from_spec,
 )
+from .log_convert import LogConvert, convert_task_log
 from .task.enqueue import RunQueue, TaskAttempt, TaskRecord, attempt_scope, is_fed
 from .task.log import TaskLogger
 from .task.resolved import ResolvedTask
@@ -134,6 +140,9 @@ from .task.task import Task
 from .task.task_source import TaskSource
 from .task.util import resolve_task_sample_ids, task_run_dir
 
+if TYPE_CHECKING:
+    from inspect_sentinel._integration import HostEndpoints
+
 log = logging.getLogger(__name__)
 
 
@@ -152,6 +161,7 @@ async def eval_run(
     review: list[ReviewPolicy] | None = None,
     sentinel: Sentinels | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    sentinel_endpoints: Mapping[str, Any] | None = None,
     tamper_evident_store: str | None = None,
     solver: Solver | SolverSpec | None = None,
     scanner: "Scanners | None" = None,
@@ -163,6 +173,7 @@ async def eval_run(
     score: bool = True,
     task_retry_attempts: int | None = 0,
     task_source: "TaskSource | None" = None,
+    log_convert: LogConvert | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     """Run the seed `tasks` and every task added to `queue`, under one dispatcher.
@@ -192,6 +203,9 @@ async def eval_run(
         eval_config.sandbox_cleanup is not False,
         launch_dir=eval_wd,
     )
+
+    # every task's endpoints, which this run made and so closes
+    host_endpoints: list["HostEndpoints"] = []
 
     def configure_task(
         resolved_tasks: list[ResolvedTask], task_names: list[str]
@@ -408,6 +422,18 @@ async def eval_run(
                     else None
                 )
 
+                # sentinel endpoints (the eval's merged over the task's)
+                task_endpoints = merge_sentinel_endpoints(
+                    task.sentinel_endpoints, sentinel_endpoints
+                )
+                endpoints = (
+                    sentinel_host_endpoints(task_endpoints)
+                    if task_endpoints is not None
+                    else None
+                )
+                if endpoints is not None:
+                    host_endpoints.append(endpoints)
+
                 # merge eval-level and task-level tags
                 merged_tags = list(set(tags or []) | set(task.tags or [])) or None
 
@@ -444,6 +470,9 @@ async def eval_run(
                     header_only=header_only,
                     dynamic_dataset=task.sample_source is not None,
                     tamper_evident_store=tamper_evident_store,
+                    sentinel_endpoints=sentinel_endpoints_config(endpoints)
+                    if endpoints is not None
+                    else None,
                     prior_created=resolved_task.sample_source.prior_created
                     if resolved_task.sample_source is not None
                     else None,
@@ -486,6 +515,7 @@ async def eval_run(
                         config=task_eval_config,
                         sentinel=sentinel_root,
                         sentinel_proxy=sentinel_proxy,
+                        sentinel_endpoints=endpoints,
                         solver=eval_solver,
                         scanner=scanner,
                         scan_id=scan_id,
@@ -534,6 +564,7 @@ async def eval_run(
             parallel=parallel,
             task_source=task_source,
             debug_errors=debug_errors,
+            log_convert=log_convert,
         )
 
     finally:
@@ -548,6 +579,17 @@ async def eval_run(
             log.warning(
                 f"Error occurred shutting down sandbox environments: {exception_message(ex)}"
             )
+
+        # close the tasks' sentinel endpoints, shielded so that a cancelled
+        # run still closes every pool
+        with anyio.CancelScope(shield=True):
+            for endpoints in host_endpoints:
+                try:
+                    await endpoints.aclose()
+                except Exception as ex:
+                    log.warning(
+                        f"Error closing sentinel endpoints: {exception_message(ex)}"
+                    )
 
         # clean up cached S3 sessions to prevent "Unclosed connector" warnings
         try:
@@ -898,6 +940,7 @@ async def dispatch_tasks(
     parallel: int,
     task_source: "TaskSource | None",
     debug_errors: bool,
+    log_convert: LogConvert | None = None,
 ) -> list[EvalLog]:
     """Run the queue's tasks with bounded, model-balanced concurrency and retries.
 
@@ -1259,12 +1302,24 @@ async def dispatch_tasks(
                                     keep_destination=True, keep_buffer=True
                                 )
 
+                        # held before conversion, so a run cancellation during
+                        # conversion still ends the record with this log
+                        if result is not None:
+                            record.log = result
+
+                        # a final log, outside the attempt's cancel scope; ahead
+                        # of release() so the run can't end while it converts
+                        if (
+                            retry_options is None
+                            and result is not None
+                            and log_convert is not None
+                        ):
+                            await convert_task_log(result, log_convert)
+
                         # finalize atomically (no awaits below) so the dispatcher sees
                         # a consistent (in_flight, pending) snapshot
                         release()
                         attempt.end()
-                        if result is not None:
-                            record.log = result
                         if retry_options is not None:
                             record.options = retry_options
                             record.retries_remaining -= 1

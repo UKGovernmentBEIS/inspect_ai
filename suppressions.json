@@ -797,6 +797,9 @@
     "type: ignore": {
       "count": 1,
       "undescribed": 1
+    },
+    "type: ignore[import-not-found]": {
+      "count": 1
     }
   },
   "src/inspect_ai/model/_providers/util/bedrock_hosting.py": {

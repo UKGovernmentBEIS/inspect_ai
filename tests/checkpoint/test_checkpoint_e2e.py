@@ -532,6 +532,11 @@ def test_checkpoint_resume_keeps_literal_reference_text(
 
     assert resume.status == "success"
     assert resume.location
+    stored = read_eval_log(resume.location)
+    assert stored.samples is not None
+    assert stored.samples[0].attachments[literal.removeprefix("attachment://")] == (
+        WRITE_CMD
+    )
     for resolve in (True, "core"):
         log = read_eval_log(resume.location, resolve_attachments=resolve)
         assert log.samples is not None

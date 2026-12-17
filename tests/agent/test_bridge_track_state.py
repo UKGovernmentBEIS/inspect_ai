@@ -7,8 +7,10 @@ as the agent state. See meridianlabs-ai/inspect_ai#140 for the failure
 mode where a longer side call permanently displaced the real conversation.
 """
 
+from collections.abc import Callable
 from typing import Any
 
+import pytest
 from test_helpers.checkpoint import RecordingCheckpointer
 
 from inspect_ai._util.content import ContentText
@@ -21,6 +23,7 @@ from inspect_ai.agent._bridge.util import (
     default_code_execution_providers,
     internal_web_search_providers,
 )
+from inspect_ai.log._condense import attachment_fn
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
@@ -613,7 +616,7 @@ async def test_title_call_then_multi_turn_main_loop() -> None:
 
 def condensed(text: str) -> str:
     """The attachment reference a text condenses to (see log/_condense.py)."""
-    return f"attachment://{mm3_hash(text)}"
+    return attachment_fn({})(text)
 
 
 async def test_condensed_user_turn_anchors_descent() -> None:
@@ -650,6 +653,40 @@ async def test_condensed_user_turn_anchors_descent() -> None:
         condensed(TASK),
         "Castle",
     ]
+
+
+@pytest.mark.parametrize(
+    "placement",
+    [
+        lambda ref: ref,
+        lambda ref: f'"{ref}"',
+        lambda ref: f"Please answer this question: {ref}",
+    ],
+    ids=["bare", "quoted", "embedded"],
+)
+async def test_legacy_condensed_user_turn_anchors_descent(
+    placement: Callable[[str], str],
+) -> None:
+    """A user turn condensed by an Inspect version before `content_key` anchors too.
+
+    A scaffold's history restored from such a version's checkpoint holds the
+    prompt as `attachment://<mm3_hash>`.
+    """
+    bridge = task_bridge()
+    turn = placement(f"attachment://{mm3_hash(TASK)}")
+
+    await track(
+        bridge,
+        [
+            ChatMessageSystem(content="You are a title generator ..."),
+            ChatMessageUser(content="Generate a title for this conversation:\n"),
+            ChatMessageUser(content=turn),
+        ],
+        "Doctor Who Series 9 setting",
+    )
+    await track(bridge, [TASK_SYSTEM, ChatMessageUser(content=turn)], "Castle")
+
+    assert bridge.state.output.completion == "Castle"
 
 
 async def test_condensed_main_loop_keeps_extending() -> None:

@@ -3097,7 +3097,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
     """
     from types import SimpleNamespace
 
-    from inspect_ai._util.hash import mm3_hash
+    from inspect_ai._util.hash import content_key
     from inspect_ai.event._pool import materialize_pooled_events
     from inspect_ai.log._condense import (
         ATTACHMENT_PROTOCOL,
@@ -3116,7 +3116,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
     from inspect_ai.util._checkpoint.hydrate import _load_host_state, _push_host_state
 
     prompt = "You are a careful assistant who answers in full. " * 4
-    literal = f"{ATTACHMENT_PROTOCOL}{mm3_hash(prompt)}"
+    literal = f"{ATTACHMENT_PROTOCOL}{content_key(prompt)}"
     model = get_model(
         "mockllm/model",
         custom_outputs=[ModelOutput.from_content("mockllm/model", literal)],
@@ -3153,6 +3153,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
         await model.generate(
             [ChatMessageSystem(content=prompt), ChatMessageUser(content=literal)]
         )
+        assert live.attachments[content_key(prompt)] == prompt
         live._event(SpanEndEvent(id="checkpoint-1"))
     finally:
         _transcript.reset(token)
@@ -3240,7 +3241,7 @@ async def test_checkpoint_seed_keeps_literal_reference_text(
     The store is seeded from the transcript's resident events, or from the
     sample buffer once a bounded transcript has evicted events.
     """
-    from inspect_ai._util.hash import mm3_hash
+    from inspect_ai._util.hash import content_key
     from inspect_ai.event._pool import materialize_pooled_events
     from inspect_ai.log._condense import (
         ATTACHMENT_PROTOCOL,
@@ -3257,7 +3258,7 @@ async def test_checkpoint_seed_keeps_literal_reference_text(
     from inspect_ai.util._checkpoint._layout import host_context
 
     prompt = "You are a careful assistant who answers in full. " * 4
-    literal = f"{ATTACHMENT_PROTOCOL}{mm3_hash(prompt)}"
+    literal = f"{ATTACHMENT_PROTOCOL}{content_key(prompt)}"
     model = get_model(
         "mockllm/model",
         custom_outputs=[ModelOutput.from_content("mockllm/model", literal)],
@@ -3282,6 +3283,7 @@ async def test_checkpoint_seed_keeps_literal_reference_text(
         await model.generate(
             [ChatMessageSystem(content=prompt), ChatMessageUser(content=literal)]
         )
+        assert live.attachments[content_key(prompt)] == prompt
         live._event(InfoEvent(data="later"))
         assert live.history.resident_events_truncated == (source == "buffer")
 
@@ -3876,3 +3878,63 @@ async def test_hydrate_sandbox_keeps_recorded_ownership_for_configured_paths() -
     assert strategy.calls == ["setup", "discard_orphans", "restore"]
     assert env.commands == [_symlink_pass("/data", "/srv")]
     assert strategy.commands_before_setup == env.commands
+
+
+@pytest.mark.parametrize("new_event", ["event", "evicted_call"])
+@pytest.mark.parametrize("conflict", [True, False])
+async def test_resume_refuses_restored_key_with_other_content(
+    tmp_path: Path, conflict: bool, new_event: str
+) -> None:
+    """A new event whose attachment key a restored attachment holds with other content fails the next checkpoint.
+
+    With "evicted_call", the restored event and its attachment have left a
+    bounded transcript before a model call uses the key. The same content
+    under the same key is accepted.
+    """
+    from inspect_ai._util.hash import content_key
+    from inspect_ai.log._condense import AttachmentKeyConflictError
+    from inspect_ai.log._transcript import _transcript
+    from inspect_ai.util._checkpoint._layout import host_context
+
+    new_text = "new tool output " * 20
+    key = content_key(new_text)
+    restored_body = "restored body " * 20 if conflict else new_text
+    live = Transcript(
+        log_model_api=True, bounded=new_event == "evicted_call", resident_tail=1
+    )
+    token = _transcript.set(None)
+    try:
+        init_transcript(live)
+        live._extend_restored_events(
+            [InfoEvent(uuid="restored", data=f"attachment://{key}")],
+            {key: restored_body},
+        )
+        cp = _make_cp()
+        try:
+            if new_event == "evicted_call":
+                live._event(InfoEvent(data="later"))
+                live._event(InfoEvent(data="later again"))
+                assert key not in live.attachments
+                live._event(
+                    make_model_event(
+                        [ChatMessageUser(content="hello")],
+                        call=ModelCall.create(
+                            {"messages": [{"role": "user", "content": new_text}]},
+                            None,
+                        ),
+                    )
+                )
+            else:
+                live._event(InfoEvent(data=new_text))
+            snapshot = tmp_path / "snapshot"
+            snapshot.mkdir()
+            if conflict:
+                with pytest.raises(AttachmentKeyConflictError):
+                    await cp._write_host_context(str(snapshot), Store())
+            else:
+                await cp._write_host_context(str(snapshot), Store())
+                assert host_context.read(str(snapshot)).attachments[key] == new_text
+        finally:
+            cp.close()
+    finally:
+        _transcript.reset(token)

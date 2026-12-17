@@ -2243,22 +2243,15 @@ def test_eval_set_selection_creator_feeds_a_rollout_task(
     CONSTRUCTED_ROLLOUTS.clear()
     tasks = [selection_feeding_task(), selection_task_two()]
     capture = enumerate_eval_set(monkeypatch, tmp_path, tasks=tasks)
-    selection = faceted_selection(
-        EvalSetCapture(
-            **(
-                capture.model_dump()
-                | {
-                    "tasks": [
-                        t
-                        for t in capture.tasks
-                        if t.registry_name is not None
-                        and t.registry_name.endswith("selection_feeding_task")
-                    ]
-                }
-            )
-        ),
-        "mockllm/model",
-    )
+    feeding_capture: dict[str, Any] = capture.model_dump() | {
+        "tasks": [
+            t
+            for t in capture.tasks
+            if t.registry_name is not None
+            and t.registry_name.endswith("selection_feeding_task")
+        ]
+    }
+    selection = faceted_selection(EvalSetCapture(**feeding_capture), "mockllm/model")
     CONSTRUCTED_ROLLOUTS.clear()
     try:
         success, logs = run_selection(

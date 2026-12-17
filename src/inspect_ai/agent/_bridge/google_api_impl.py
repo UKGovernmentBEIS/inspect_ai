@@ -105,7 +105,7 @@ async def inspect_google_api_request_impl(
         "systemInstruction", json_data.get("system_instruction")
     )
     google_tools: list[dict[str, Any]] | None = json_data.get("tools")
-    # client-controlled; validated by tool_choice_from_google_tool_config below
+    # client-controlled; validated by _google_tool_config below
     tool_config: Any = json_data.get("toolConfig", json_data.get("tool_config"))
     # client-controlled; validated by generate_config_from_google below
     generation_config: Any = json_data.get(
@@ -130,8 +130,11 @@ async def inspect_google_api_request_impl(
     )
 
     # translate tool choice
+    resolved_tool_config = _google_tool_config(tool_config)
+    _require_allowed_functions_declared(resolved_tool_config.allowed_names, tools)
+    tools = _tools_for_allowed_names(tools, resolved_tool_config.allowed_names)
     tool_choice = relax_tool_choice_for_withheld(
-        tool_choice_from_google_tool_config(tool_config), tools
+        resolved_tool_config.tool_choice, tools
     )
 
     # translate messages
@@ -287,6 +290,7 @@ def generate_config_from_google(generation_config: Any) -> GenerateConfig:
     config.stop_seqs = generation_config.get(
         "stopSequences", generation_config.get("stop_sequences")
     )
+    config.seed = generation_config.get("seed")
 
     # The provider sends all of these, but nothing read them off the request,
     # so a client setting any of them silently got the model default.
@@ -409,15 +413,33 @@ def tools_from_google_tools(
     return tools
 
 
+class _GoogleToolConfig(NamedTuple):
+    """Tool choice from a Google `toolConfig`, and names to keep.
+
+    `allowed_names` is the deduped allow-list when mode is ANY and that list
+    is non-empty. The request rejects a name that is not a function
+    declaration, then keeps only those declarations. One name is a
+    `ToolFunction`; several stay ``"any"``. `None` leaves the declared tools
+    unchanged.
+    """
+
+    tool_choice: ToolChoice | None
+    allowed_names: list[str] | None
+
+
 def tool_choice_from_google_tool_config(
     tool_config: Any,
 ) -> ToolChoice | None:
+    return _google_tool_config(tool_config).tool_choice
+
+
+def _google_tool_config(tool_config: Any) -> _GoogleToolConfig:
     # `Any` rather than `dict[str, Any] | None`: the value is client-controlled
     # JSON, so each container is guarded before it is dereferenced for a
     # mistyped value to 400 rather than escape as a raw `AttributeError`.
     tool_config = client_request_object(tool_config, "toolConfig")
     if not tool_config:
-        return None
+        return _GoogleToolConfig(None, None)
 
     function_calling_config = (
         client_request_object(
@@ -446,15 +468,75 @@ def tool_choice_from_google_tool_config(
 
     match mode:
         case "AUTO":
-            return "auto"
+            return _GoogleToolConfig("auto", None)
         case "ANY":
-            return "any"
+            # Dedupe before the one-vs-several choice so a repeated name still
+            # forces that function. The request rejects any name that was not
+            # declared, then drops the other tools.
+            deduped = _unique_in_order(allowed_names)
+            if len(deduped) == 1:
+                return _GoogleToolConfig(ToolFunction(name=deduped[0]), deduped)
+            if len(deduped) > 1:
+                return _GoogleToolConfig("any", deduped)
+            return _GoogleToolConfig("any", None)
         case "NONE":
-            return "none"
+            return _GoogleToolConfig("none", None)
         case _:
             if len(allowed_names) == 1:
-                return ToolFunction(name=allowed_names[0])
-            return "auto"
+                return _GoogleToolConfig(ToolFunction(name=allowed_names[0]), None)
+            return _GoogleToolConfig("auto", None)
+
+
+def _unique_in_order(names: list[str]) -> list[str]:
+    seen: set[str] = set()
+    unique: list[str] = []
+    for name in names:
+        if name in seen:
+            continue
+        seen.add(name)
+        unique.append(name)
+    return unique
+
+
+def _require_allowed_functions_declared(
+    allowed_names: list[str] | None, tools: list[ToolInfo | Tool]
+) -> None:
+    """Reject an ANY allow-list name that is not a function declaration.
+
+    Mode ANY is the only mode that sets `allowed_names`. This runs before
+    those names narrow the tools and before a missing `ToolFunction` falls
+    back to ``"auto"``, so an undeclared name is a 400.
+    """
+    if not allowed_names:
+        return
+    declared = {tool.name for tool in tools if isinstance(tool, ToolInfo)}
+    missing = [name for name in allowed_names if name not in declared]
+    if not missing:
+        return
+    noun = "function" if len(missing) == 1 else "functions"
+    quoted = ", ".join(repr(name) for name in missing)
+    raise BridgePolicyError(
+        "invalid request field in bridged request "
+        "(toolConfig.functionCallingConfig.allowedFunctionNames: "
+        f"undeclared {noun} {quoted})"
+    )
+
+
+def _tools_for_allowed_names(
+    tools: list[ToolInfo | Tool], allowed_names: list[str] | None
+) -> list[ToolInfo | Tool]:
+    """Keep function declarations named in `allowed_names`.
+
+    `None` leaves `tools` unchanged. A non-empty ANY allow-list keeps only
+    matching `ToolInfo` declarations. Built-in `Tool` objects are dropped even
+    when their name matches a declaration (googleSearch is also `web_search`).
+    """
+    if allowed_names is None:
+        return tools
+    allowed = set(allowed_names)
+    return [
+        tool for tool in tools if isinstance(tool, ToolInfo) and tool.name in allowed
+    ]
 
 
 def messages_from_google_contents(
@@ -816,6 +898,9 @@ def _extract_user_parts(
     return None, tool_messages
 
 
+_ENCODED_THOUGHT_SIGNATURE_PREFIX = b"\x00inspect-thought-signature:"
+
+
 def _decode_base64(value: str | bytes) -> bytes | None:
     if isinstance(value, bytes):
         return value
@@ -824,6 +909,44 @@ def _decode_base64(value: str | bytes) -> bytes | None:
             value + "=" * (-len(value) % 4), altchars=b"-_", validate=True
         )
     except ValueError:
+        return None
+
+
+def _encode_thought_signature(signature: str) -> str:
+    """Encode a thought signature as standard base64 for Gemini responses.
+
+    Google signatures are already canonical standard base64 and pass through
+    unchanged. Non-base64 or non-standard signatures (such as OpenRouter's
+    `<gemini_base64>.<routing_base64url>` encrypted reasoning data, or URL-safe
+    tokens) are prefixed and base64-encoded so Gemini clients can parse
+    `thoughtSignature` as bytes and `_unwrap_thought_signature` can recover the
+    original string.
+    """
+    try:
+        decoded = base64.b64decode(signature, validate=True)
+    except ValueError:
+        decoded = None
+    if (
+        decoded is not None
+        and not decoded.startswith(_ENCODED_THOUGHT_SIGNATURE_PREFIX)
+        and base64.b64encode(decoded).decode("ascii") == signature
+    ):
+        return signature
+    payload = _ENCODED_THOUGHT_SIGNATURE_PREFIX + signature.encode("utf-8")
+    return base64.b64encode(payload).decode("ascii")
+
+
+def _unwrap_thought_signature(signature: str | bytes) -> str | None:
+    """Return the original string if `signature` was wrapped by `_encode_thought_signature`."""
+    decoded = _decode_base64(signature)
+    if decoded is None or not decoded.startswith(_ENCODED_THOUGHT_SIGNATURE_PREFIX):
+        return None
+    raw = decoded[len(_ENCODED_THOUGHT_SIGNATURE_PREFIX) :]
+    if not raw:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
         return None
 
 
@@ -908,18 +1031,34 @@ def _extract_model_parts(
             func_name = func_call.get("name", "")
             args = func_call.get("args", {})
 
-            thought_sig = part.get("thoughtSignature", part.get("thought_signature"))
+            raw_thought_sig = part.get(
+                "thoughtSignature", part.get("thought_signature")
+            )
+            unwrapped_sig = (
+                _unwrap_thought_signature(raw_thought_sig) if raw_thought_sig else None
+            )
+            thought_sig = (
+                unwrapped_sig if unwrapped_sig is not None else raw_thought_sig
+            )
 
             if not thought_sig and not first_fc_signature_captured:
                 if embedded_capsule:
                     thought_sig = embedded_capsule.reasoning
 
             if thought_sig and not first_fc_signature_captured:
-                capsule_reasoning = (
-                    _capsule_signature_reasoning(thought_sig, embedded_capsule)
-                    if embedded_capsule
-                    else None
-                )
+                if unwrapped_sig is not None:
+                    capsule_reasoning = (
+                        embedded_capsule.reasoning
+                        if embedded_capsule
+                        and embedded_capsule.reasoning == unwrapped_sig
+                        else None
+                    )
+                else:
+                    capsule_reasoning = (
+                        _capsule_signature_reasoning(thought_sig, embedded_capsule)
+                        if embedded_capsule
+                        else None
+                    )
                 if embedded_capsule and capsule_reasoning is not None:
                     content_parts.append(
                         ContentReasoning(
@@ -932,7 +1071,11 @@ def _extract_model_parts(
                 else:
                     content_parts.append(
                         ContentReasoning(
-                            reasoning=_canonical_thought_signature(thought_sig),
+                            reasoning=(
+                                unwrapped_sig
+                                if unwrapped_sig is not None
+                                else _canonical_thought_signature(thought_sig)
+                            ),
                             redacted=True,
                         )
                     )
@@ -1023,7 +1166,9 @@ def gemini_response_from_output(output: ModelOutput, model_name: str) -> dict[st
             fc_part: dict[str, Any] = {"functionCall": function_call}
 
             if idx == 0 and working_reasoning_block is not None:
-                fc_part["thoughtSignature"] = working_reasoning_block.reasoning
+                fc_part["thoughtSignature"] = _encode_thought_signature(
+                    working_reasoning_block.reasoning
+                )
 
             parts.append(fc_part)
 

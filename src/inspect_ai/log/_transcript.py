@@ -923,7 +923,7 @@ class Transcript:
             # attachments condensing makes are not retained
             call_attachments: dict[str, str] = {}
             condensed_call = self._call_walk_cache.condense(
-                raw_call, call_attachments, self._context
+                raw_call, ChainMap(call_attachments, self._attachments), self._context
             )
             self._notify_subscribers(
                 event,
@@ -956,7 +956,9 @@ class Transcript:
         response: CondensedJson | None = None
         response_attachments: dict[str, str] = {}
         if replaced and call.response is not None:
-            response = condense_call_response(call.response, response_attachments)
+            response = condense_call_response(
+                call.response, ChainMap(response_attachments, self._attachments)
+            )
             stored_call = call.model_copy(update={"response": response.condensed})
             attachments = ChainMap(response_attachments, self._attachments)
         self._notify_subscribers(
