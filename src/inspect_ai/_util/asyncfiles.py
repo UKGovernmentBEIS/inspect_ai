@@ -2622,15 +2622,16 @@ def s3_exists(s3: Any, bucket: str, key: str) -> bool:
         raise
 
 
-# s3fs's patterns for ARNs that are the bucket though they contain "/"
+# s3fs's patterns for ARNs that are the bucket though they contain "/", each
+# with the separator s3fs drops before the key
 _S3_ARN_BUCKETS = [
     re.compile(p)
     for p in (
-        r"arn:aws[a-z-]*:s3:[a-z0-9-]*:[0-9]{12}:accesspoint[:/][^/]+",
-        r"arn:aws[a-z-]*:s3-outposts:[a-z0-9-]+:[0-9]{12}:outpost[/:][a-zA-Z0-9-]{1,63}"
-        r"[/:](bucket|accesspoint)[/:][a-zA-Z0-9-]{1,63}",
-        r"arn:aws[a-z-]*:s3-object-lambda:[a-z0-9-]+:[0-9]{12}:accesspoint[/:]"
-        r"[a-zA-Z0-9-]{1,63}",
+        r"(?P<bucket>arn:aws[a-z-]*:s3:[a-z0-9-]*:[0-9]{12}:accesspoint[:/][^/]+)/?",
+        r"(?P<bucket>arn:aws[a-z-]*:s3-outposts:[a-z0-9-]+:[0-9]{12}:outpost[/:]"
+        r"[a-zA-Z0-9-]{1,63}[/:](bucket|accesspoint)[/:][a-zA-Z0-9-]{1,63})[/:]?",
+        r"(?P<bucket>arn:aws[a-z-]*:s3-object-lambda:[a-z0-9-]+:[0-9]{12}:"
+        r"accesspoint[/:][a-zA-Z0-9-]{1,63})[/:]?",
     )
 ]
 
@@ -2645,7 +2646,7 @@ def s3_bucket_and_key(filename: str) -> tuple[str, str]:
     path = filename.removeprefix("s3://").lstrip("/")
     arn = next(filter(None, (p.match(path) for p in _S3_ARN_BUCKETS)), None)
     if arn:
-        bucket, key = arn.group(), path[arn.end() :]
+        bucket, key = arn["bucket"], path[arn.end() :]
     else:
         bucket, _, key = path.partition("/")
     return bucket, key.lstrip("/").partition("?versionId=")[0]

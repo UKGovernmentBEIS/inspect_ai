@@ -4839,6 +4839,7 @@ _OUTPOST = "arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint
         ("s3://bucket/run.eval?versionId=1", ("bucket", "run.eval")),
         (f"s3://{_ACCESS_POINT}/logs/run.eval", (_ACCESS_POINT, "logs/run.eval")),
         (f"s3://{_OUTPOST}/logs/run.eval", (_OUTPOST, "logs/run.eval")),
+        (f"s3://{_OUTPOST}:logs/run.eval", (_OUTPOST, "logs/run.eval")),
     ],
     ids=[
         "plain",
@@ -4850,6 +4851,7 @@ _OUTPOST = "arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint
         "version-id",
         "access-point",
         "outpost",
+        "outpost-colon",
     ],
 )
 def test_s3_bucket_and_key(url: str, expected: tuple[str, str]) -> None:

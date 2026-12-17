@@ -2119,7 +2119,7 @@ def test_output_dir_with_trailing_backslash_on_posix(
         ("atif", "s3://test-bucket/out", "run#1"),
     ],
 )
-def test_s3_destination_whose_key_changes_is_refused(
+def test_s3_destination_with_an_unsupported_name_is_refused(
     tmp_path: pathlib.Path, mock_s3: None, converter: str, output_dir: str, stem: str
 ) -> None:
     """Conversion refuses an S3 destination with `?` or `#` in its name."""
@@ -2183,7 +2183,7 @@ def test_s3_bucket_root_converts(
 
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 @pytest.mark.parametrize("converter", ["atif", "eee"])
-def test_s3_source_whose_key_changes_is_refused(
+def test_s3_source_with_an_unsupported_name_is_refused(
     tmp_path: pathlib.Path,
     mock_s3: None,
     converter: str,

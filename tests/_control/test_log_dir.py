@@ -1009,7 +1009,7 @@ def _ctl(log_dir: Path | str, *args: str) -> Any:
     return cli_runner().invoke(ctl_command, [*args, "--log-dir", str(log_dir)])
 
 
-def test_cli_a_shard_name_s3_would_read_as_another_key_is_a_storage_error(
+def test_cli_an_unsupported_s3_shard_name_is_a_storage_error(
     mock_s3: None, finished_log: EvalLog
 ) -> None:
     import json

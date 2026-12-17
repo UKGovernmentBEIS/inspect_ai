@@ -3838,7 +3838,7 @@ def _s3_objects(prefix: str) -> dict[str, bytes]:
     ],
     ids=["name", "shards", "parent", "query", "leading-slash"],
 )
-def test_s3_locations_s3_would_read_as_another_key_are_refused(
+def test_s3_locations_with_unsupported_names_are_refused(
     s3_shards: tuple[str, str], s3_root: str, target: str, delete: bool
 ) -> None:
     from inspect_ai._util.asyncfiles import s3_bucket_and_key
@@ -3877,7 +3877,7 @@ def test_a_literal_percent_sign_in_an_s3_name_merges(
 @pytest.mark.parametrize(
     "child", ["0#tag", "0/worker#tag.eval"], ids=["dir", "attempt"]
 )
-async def test_s3_shard_paths_s3_would_read_as_another_key_are_refused(
+async def test_s3_shard_paths_with_unsupported_names_are_refused(
     s3_shards: tuple[str, str], s3_root: str, child: str
 ) -> None:
     from inspect_ai.log import merge_eval_log_shards_async

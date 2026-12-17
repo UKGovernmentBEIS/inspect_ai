@@ -156,8 +156,8 @@ async def list_shard_set(
 
     Raises:
         ShardSetError: ``shards_dir`` or a listed name is an S3 URL with an
-            unsupported name (see :func:`check_s3_location`), or a listed name is not directly in
-            the directory listed.
+            unsupported name (see :func:`check_s3_location`), or a listed
+            name is not directly in the directory listed.
     """
     if limiter is None:
         limiter = anyio.CapacityLimiter(_MAX_CONCURRENT_LISTINGS)

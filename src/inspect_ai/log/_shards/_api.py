@@ -144,8 +144,8 @@ def merge_eval_log_shards(
             the task they ran, or a local merged log is a symbolic link.
             With `delete_shards`: a local shards directory is a symbolic
             link, a name in an S3 shards directory is not supported (see
-            `check_s3_location()`), or something was left in the shards directory
-            after deletion.
+            `check_s3_location()`), or something was left in the shards
+            directory after deletion.
         ShardSetIncomplete: The set is incomplete and `allow_incomplete` is
             not set. Nothing is written or deleted.
         WriteConflictError: Another merge holds the lock or published first.
