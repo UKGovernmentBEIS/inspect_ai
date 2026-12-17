@@ -228,7 +228,9 @@ separate, unpublished project with its own dependencies (aiohttp, httpx,
 jsonrpcserver, pydantic). The binary's builder (`build_executable.py` in
 `ai/tool/_sandbox_tools_utils/`, run inside a container with the whole
 repository mounted) copies `src/inspect_sandbox_tools` to `/tmp` and
-installs and bundles that copy. `injectable_paths.txt` lists every build
+installs that copy, but resolves the bundler's entry point in the mounted
+checkout and passes that path on, so what the bundler analyses is not
+only the staged copy. `injectable_paths.txt` lists every build
 input; CI's version-bump check reads it, so a change to any listed path
 needs a `sandbox_tools_version.txt` bump and published binaries, and CI
 refuses symlinks inside the build inputs, because its build-input
@@ -394,7 +396,8 @@ docstrings say what a real transport must guarantee.
 - Each request is its own task, so requests run concurrently.
 - The transport does its own format checks (one API, no streaming, a
   non-empty model, header shape). A transport that serves streaming
-  clients would pass a 200 response through `agent_bridge_sse()` instead
+  clients would pass a response whose `ok` is true through
+  `agent_bridge_sse()` instead, and relay any other as JSON
   (see [Streaming](#streaming)).
 - Handler calls are not wrapped in `try`/`except`: a handler raises only
   `RuntimeError` for misuse and cancellation, and both should propagate
@@ -576,11 +579,20 @@ module reaches the proxy in two ways, and neither leaves a second copy in
 the repository:
 
 - **The binary.** The sandbox-tools build, which already copies the
-  package source to `/tmp` before installing and bundling it, also copies
-  `_wire.py` into that copy as `inspect_sandbox_tools/_agent_bridge/wire.py`.
-  `injectable_paths.txt` lists the inspect_ai file, so CI's existing
-  version-bump check makes any change to it a sandbox-tools release, as
-  any proxy change is today.
+  package source to `/tmp` before installing it, also copies `_wire.py`
+  into that copy as `inspect_sandbox_tools/_agent_bridge/wire.py`. The
+  bundler analyses that staged copy, not the mounted checkout, so the
+  binary holds the module whatever the checkout contains, and a build
+  whose bundle lacks it fails rather than shipping a proxy that cannot
+  import. The inspect_ai file is a build input everywhere the repository
+  records build inputs: `injectable_paths.txt` (CI's version-bump check
+  and the runtime divergence check) and the provenance `BUILD_INPUTS`
+  lists in `build.yml` and `scripts/release-sandbox-tools.sh`, which a
+  test keeps a superset of the injectable list. CI's path filters that
+  start the sandbox-tools unit tests (`sandbox_tools`) and the tool chain
+  (`tools`: version check, `-dev` build, slow tool tests, release check)
+  gain the file too, so a change confined to it runs the same jobs as a
+  change to the proxy.
 - **Source-level tests.** The sandbox-tools tests' `conftest.py` copies
   `_wire.py` from the checkout into the installed package's
   `_agent_bridge/` directory as `wire.py` when it is missing or differs,
@@ -588,7 +600,7 @@ the repository:
   `sys.modules` entry, is needed because some tests start the package's
   CLI as a subprocess, and the CLI imports the proxy at startup. This
   needs only the checkout, which the `sandbox-tools-unit` job has, not an
-  inspect_ai install, and no CI change. With an in-tree install that
+  inspect_ai install. With an in-tree install that
   directory is the source tree, where the `wire.py` path is gitignored, so
   a copy is never committed. Running the package from source outside its
   tests is not supported: the proxy runs in a sandbox only as the built
@@ -659,19 +671,24 @@ saying the agent bridge session closed before the request completed; the
 transport relays it if its own task is still running. A termination or
 requested failure the call recorded before or during its cancellation is
 in the session's state by step 4, so it is raised. That includes a
-termination that never reached the forwarder's own catch: before a call
-absorbs the session's cancellation, the session searches the exception
-leaving the call's scope with `find_control_flow()` and records a
-termination it finds there in its slot (a request filter that raised
-`TerminateSampleError` and was cancelled while awaiting cleanup leaves the
-termination in the `CancelledError`'s context, say). The termination and
+termination that never reached the forwarder's own catch. Whenever a
+call's work ends with an exception, cancellation included and whoever
+cancelled it (the session at exit, a transport deadline, a client that
+went away), the session searches that exception with
+`find_control_flow()` before the call unregisters, records a termination
+it finds in its slot and wakes the failure monitor, as for any other
+termination (a request filter that raised `TerminateSampleError` and was
+cancelled while awaiting cleanup leaves the termination in the
+`CancelledError`'s context, say). The caller's own cancellation then
+propagates as usual; only the session's cancellation is absorbed into
+the 503. The termination and
 requested-failure guarantees therefore hold for any transport, including
 one whose handler tasks run on a server's own task group opened before
 the session; they do not depend on how the transport cancels or joins its
 tasks. A call whose cancelled work runs shielded cleanup (an approver's,
 say) delays the session's exit until that cleanup finishes, as joining a
 task group would. A transport still ends its own tasks when it closes, as
-any async component does; a leftover task's next call is refused.
+any async component does; a leftover task's next call gets the 503.
 
 Handlers may be awaited concurrently, as the sandbox service dispatches
 each queued request as its own task today.
@@ -733,7 +750,12 @@ rules hold for every transport:
   returned normally first. That cancellation can cut off the transport's
   reply, as it can a requested failure's reply today. When both happen, a
   termination wins over a requested failure, whichever came first, as a
-  termination in the escaping exception wins today. Mechanism: a handler
+  termination in the escaping exception wins today. The moment either is
+  recorded, before and independently of how long the block takes to
+  unwind, the session closes (new calls get the 503) and cancels the calls
+  in flight, so a call hosted on a server's own task group cannot go on
+  generating after the sample is ending; the exit still waits for them and
+  applies the precedence below. Mechanism: a handler
   catches the termination `_forward_provider_errors` re-raises, records it
   in the session's own slot and passes it to the existing `request_fail`
   to wake the monitor; the session's exit, once its in-flight calls have
@@ -1076,8 +1098,9 @@ No migration required.
   with no wait open, the time counts as working either way.
 - Logs and checkpoints: no format change. The session records the same
   `ModelEvent`s and `ApprovalEvent`s the sandbox bridge records for model
-  requests, and tracks the same checkpoint keys (`bridge_messages`,
-  `bridge_output`, `bridge_message_ids`). Client tool calls stay proposals
+  requests, and tracks the same checkpoint state, because it uses the
+  same bridge state class, whose constructor registers every bridge
+  checkpoint key (`bridge_messages` and `bridge_output` among them). Client tool calls stay proposals
   in `ModelEvent.output`; the session records no execution `ToolEvent`s,
   which the sandbox bridge records only from its bridged host-tool
   endpoints, outside this session. No viewer type changes.
@@ -1178,11 +1201,16 @@ synthesis without a build, through the `conftest.py` copy), the
 version-bump check, the slow tool tests on CI-built `-dev` binaries, and
 the release check against the published binaries.
 
-No new CI job or secret. The CI `log` slow-test area, which runs a
-`sandbox_agent_bridge()` in Docker, is triggered by changes under
-`src/inspect_ai/log/_tamper_evident/`, which this change's store
-requirement touches; the shared functions stay under
+No new CI job or secret; the existing `sandbox_tools` and `tools` path
+filters gain the shared file (see [Streaming](#streaming)). The CI `log`
+slow-test area, which runs a `sandbox_agent_bridge()` in Docker, is
+triggered by changes under `src/inspect_ai/log/_tamper_evident/`, which
+step 2's store requirement touches; the shared functions stay under
 `src/inspect_ai/agent/_bridge/sandbox/`, so its path filter needs no edit.
+That job neither builds nor downloads a `-dev` binary, so it can only
+inject a published one. Step 2 therefore lands after step 1's release
+and changes no build input, so the binary that job injects is the
+published one for the version on its branch.
 
 ## Implementation plan
 
@@ -1193,9 +1221,12 @@ requirement touches; the shared functions stay under
    pieces the proxy needs for its Anthropic early start and pings. The
    proxy imports them as `inspect_sandbox_tools._agent_bridge.wire`; its
    behaviour does not change. `build_executable.py` copies the file into
-   its build copy under that name, `injectable_paths.txt` lists it, the
+   its staged copy under that name and bundles from the staged copy; the
+   file joins `injectable_paths.txt`, the `BUILD_INPUTS` lists in
+   `.github/workflows/build.yml` and `scripts/release-sandbox-tools.sh`,
+   and the `sandbox_tools` and `tools` path filters in `build.yml`; the
    sandbox-tools tests' `conftest.py` copies it into the installed
-   package, and `.gitignore` covers the in-tree copy's path. Bump
+   package; and `.gitignore` covers the in-tree copy's path. Bump
    `sandbox_tools_version.txt`, add the package's changelog fragment, and
    land it with the release-sandbox-tools process.
 2. **Session, handlers and stream helper.** Add
@@ -1211,8 +1242,10 @@ requirement touches; the shared functions stay under
    requirement naming `agent_bridge_session()`
    beside the existing ones in `ai/log/_tamper_evident/_supported.py`.
    Export the four names from `inspect_ai/agent/__init__.py`. Nothing under
-   `ai/agent/_bridge/sandbox/` changes. This step needs step 1's module,
-   not its published binaries.
+   `ai/agent/_bridge/sandbox/` changes. This step lands after step 1 is
+   released and changes no sandbox-tools build input, so CI's `log` Docker
+   job injects the published binary (see
+   [Test environment](#test-environment)).
 3. **Docs.** A "Custom transports" section in `docs/agent-bridge.qmd`
    (handler contract, what the transport owns, in-flight calls cut off at
    exit, the limit rule, preserving the session's error and shielding
