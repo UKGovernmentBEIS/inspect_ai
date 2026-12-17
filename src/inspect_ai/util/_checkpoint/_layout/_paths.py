@@ -113,9 +113,9 @@ def sample_dir_segment(sample_id: int | str) -> str:
     by construction.
 
     Raises:
-        ValueError: The segment holds ``::``, which fsspec reads as a
-            chained URL, so checkpoint files and the native checks would
-            use different paths.
+        CheckpointNameError: The segment holds ``::``, which fsspec reads
+            as a chained URL, so checkpoint files and the native checks
+            would use different paths.
     """
     text = str(sample_id)
     if _is_passthrough_segment(text):
@@ -134,9 +134,13 @@ def sample_dir_segment(sample_id: int | str) -> str:
     )
 
 
+class CheckpointNameError(ValueError):
+    """A sample id has no usable checkpoint directory name."""
+
+
 def _refuse_chain(segment: str, sample_id: str) -> str:
     if "::" in segment:
-        raise ValueError(
+        raise CheckpointNameError(
             f"Sample id {sample_id!r} cannot be checkpointed: its checkpoint "
             f"directory name {segment!r} holds '::', which fsspec reads as a "
             "chained URL."

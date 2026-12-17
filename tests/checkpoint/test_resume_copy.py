@@ -482,19 +482,31 @@ async def test_copy_resume_payloads_between_memory_dirs(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("scheme", ["file", "local"])
-async def test_copy_refuses_local_uris(tmp_path: Path, scheme: str) -> None:
-    """A local side must be a plain path, not a ``file://`` or ``local://`` URI."""
+@pytest.mark.parametrize("side", ["source", "destination"])
+@pytest.mark.parametrize("entry_point", ["payloads", "payload_files"])
+async def test_copy_refuses_local_uris(
+    tmp_path: Path, scheme: str, side: str, entry_point: str
+) -> None:
+    """Each local side must be a plain path, not a ``file://`` or ``local://`` URI."""
     source_eval = tmp_path / "old.checkpoints"
     _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
-    uri = f"{scheme}://{tmp_path / 'new.checkpoints'}"
+    dest_eval = tmp_path / "new.checkpoints"
+    source, destination = str(source_eval), str(dest_eval)
+    if entry_point == "payload_files":
+        source, destination = f"{source}/s1__1", f"{destination}/s1__1"
+    if side == "source":
+        source = f"{scheme}://{source}"
+    else:
+        destination = f"{scheme}://{destination}"
 
     with pytest.raises(ValueError, match="local URI"):
-        await copy_resume_payloads(
-            source_eval_dir=str(source_eval), destination_eval_dir=uri
-        )
-    with pytest.raises(ValueError, match="local URI"):
-        await resume_copy.copy_payload_files(f"{scheme}://{source_eval}/s1__1", uri)
-    assert not (tmp_path / "new.checkpoints").exists()
+        if entry_point == "payloads":
+            await copy_resume_payloads(
+                source_eval_dir=source, destination_eval_dir=destination
+            )
+        else:
+            await resume_copy.copy_payload_files(source, destination)
+    assert not dest_eval.exists()
 
 
 async def test_copied_sample_dirs_are_used_by_the_resumed_attempt(

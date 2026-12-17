@@ -351,6 +351,32 @@ async def test_s3_resume_refuses_link_at_eval_staging_dir(
     assert (outside / "s1__0" / "kept").read_text() == "kept"
 
 
+@pytest.mark.parametrize("resume", [False, True])
+async def test_s3_hydrate_refuses_staging_cache_dir_holding_double_colon(
+    tmp_path: Path, mock_s3: None, resume: bool
+) -> None:
+    """An S3 eval refuses a staging path holding ``::`` before any checkpoint I/O."""
+    if os.name == "nt":
+        pytest.skip("':' is not allowed in Windows file names")
+    cache = tmp_path / "a::b"
+    with (
+        _patch_cache_dir(cache),
+        patch(
+            "inspect_ai.util._checkpoint.hydrate.ensure_sample_checkpoints_dir"
+        ) as ensure_dir,
+        pytest.raises(ValueError, match="holds '::'"),
+    ):
+        await hydrate(
+            config=ResolvedCheckpointConfig(trigger=Manual()),
+            log_location="s3://test-bucket/logs/foo.eval",
+            sample_id="s1",
+            epoch=0,
+            resume_checkpoint=ResumeCheckpoint(attempt="resume") if resume else None,
+        )
+    ensure_dir.assert_not_called()
+    assert not [p for p in cache.rglob("*") if p.name == "s1__0"]
+
+
 @pytest.mark.parametrize(
     "entry",
     ["repo", "in_repo", "strategy", "in_context", "config", "pin", "special"],

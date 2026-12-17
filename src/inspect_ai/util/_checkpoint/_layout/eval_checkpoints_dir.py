@@ -13,10 +13,34 @@ Pure path computation — no filesystem side effects.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 # re-exported: the package facade and checkpoint callers import it from here
 from inspect_ai._util.log_layout import eval_checkpoints_dir as eval_checkpoints_dir
+from inspect_ai._util.log_layout import resolve_checkpoints_location
 
 from ..config import CheckpointConfig, checkpoint_vetoed
+
+
+def with_resolved_checkpoints_location(
+    config: CheckpointConfig | None,
+) -> CheckpointConfig | None:
+    """``config`` with a local ``checkpoints_location`` made a plain absolute path.
+
+    Called once per task when its run options are built, so every attempt
+    of the task, automatic task retries included, uses the location
+    resolved against the working directory the eval started in, not one a
+    solver changed to. A location that cannot be resolved is left as is:
+    the attempt then fails on it with the same error (see
+    ``eval_checkpoints_dir``).
+    """
+    if config is None or not config.checkpoints_location:
+        return config
+    try:
+        location = resolve_checkpoints_location(config.checkpoints_location)
+    except ValueError:
+        return config
+    return replace(config, checkpoints_location=location)
 
 
 def eval_checkpoints_dir_from_config(

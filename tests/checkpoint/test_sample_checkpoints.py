@@ -1086,23 +1086,26 @@ async def test_resume_lookup_refuses_nested_reparse_point(
     Portable stand-in for a Windows junction: the directory's stat carries
     ``FILE_ATTRIBUTE_REPARSE_POINT``, and the lookup runs through the
     handle-free checks Windows uses (``lstat``) as well as directory handles.
+    The stand-in is matched by inode, which ``DirEntry.stat()`` can leave
+    zero on Windows, where ``test_resume_lookup_refuses_nested_junction``
+    runs instead.
     """
     from types import SimpleNamespace
 
     from inspect_ai._util import nofollow
 
-    if handles == "dir_fd" and os.name != "posix":
-        pytest.skip("directory handles are POSIX only")
+    if os.name != "posix":
+        pytest.skip("the stand-in is matched by inode")
     monkeypatch.setattr(nofollow, "_DIR_FD", handles == "dir_fd")
     eval_dir = tmp_path / "a.checkpoints"
     sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
     marked = sample_dir / "restic" / "host" / "data"
     marked.mkdir(parents=True)
-    marked_ino = marked.stat().st_ino
+    marked_id = (marked.stat().st_dev, marked.stat().st_ino)
     real_is_link = nofollow.is_link
 
     def is_link(st: os.stat_result) -> bool:
-        if st.st_ino == marked_ino:
+        if (st.st_dev, st.st_ino) == marked_id:
             st = cast(
                 os.stat_result,
                 SimpleNamespace(

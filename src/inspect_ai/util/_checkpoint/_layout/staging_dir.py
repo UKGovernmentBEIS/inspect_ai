@@ -59,6 +59,26 @@ def sample_staging_dir(log_location: str, sample_id: int | str, epoch: int) -> s
     return f"{_eval_staging_dir(log_location)}/{sample_dir_segment(sample_id)}__{epoch}"
 
 
+def check_sample_staging_dir(
+    log_location: str, sample_id: int | str, epoch: int
+) -> str:
+    """Return the sample staging dir path, refusing one fsspec would misread.
+
+    Raises:
+        ValueError: The path holds ``::`` (from the cache dir or the log
+            name), which fsspec reads as a chained URL, so the native checks
+            and the checkpoint metadata would use different paths.
+    """
+    sample_dir = sample_staging_dir(log_location, sample_id, epoch)
+    if "::" in sample_dir:
+        raise ValueError(
+            f"Checkpoint staging dir {sample_dir} holds '::', which fsspec reads "
+            "as a chained URL. Use a user cache dir (XDG_CACHE_HOME on Linux) "
+            "and a log name without '::'."
+        )
+    return sample_dir
+
+
 async def ensure_sample_staging_dir(
     log_location: str, sample_id: int | str, epoch: int
 ) -> str:
@@ -70,8 +90,13 @@ async def ensure_sample_staging_dir(
     ``UnsafePathError``, as is a link at the eval staging dir above it or,
     on POSIX, an existing one owned by another user. Further ancestors are
     the user's own cache dir and are not checked.
+
+    Raises:
+        ValueError: The staging dir path is refused by
+            :func:`check_sample_staging_dir`. Raised before anything is
+            created.
     """
-    sample_dir = sample_staging_dir(log_location, sample_id, epoch)
+    sample_dir = check_sample_staging_dir(log_location, sample_id, epoch)
 
     def ensure() -> None:
         eval_staging_dir = _eval_staging_dir(log_location)

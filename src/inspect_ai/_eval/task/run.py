@@ -197,6 +197,10 @@ from inspect_ai.util._checkpoint._layout import (
     delete_sample_checkpoints_dir,
     eval_checkpoints_dir_from_config,
 )
+from inspect_ai.util._checkpoint._layout._paths import (
+    CheckpointNameError,
+    sample_dir_segment,
+)
 from inspect_ai.util._checkpoint._resume_copy import copy_resume_payloads
 from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
 from inspect_ai.util._checkpoint.checkpointer_factory import create_checkpointer
@@ -1936,8 +1940,13 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         # invalidated prior never resumes. Hydration runs
                         # inside `_CheckpointerSetup.__aenter__`; agent code
                         # can branch on `cp.attempt`. The probes are bounded
-                        # so they stay within the shared connection pool.
-                        if eval_checkpoints_dir is not None:
+                        # so they stay within the shared connection pool. A
+                        # sample id with no checkpoint dir name skips them:
+                        # its provisioning raises inside the sample's error
+                        # boundary, so only that sample fails.
+                        if eval_checkpoints_dir is not None and _has_checkpoint_name(
+                            sample_id
+                        ):
                             if not isinstance(previous_sample, InvalidatedPrior):
                                 async with checkpoint_probe_limit:
                                     resume_checkpoint = await resolve_resume_checkpoint(
@@ -2853,6 +2862,15 @@ def _sample_started() -> float | None:
     """
     started = sample_start_datetime()
     return started.timestamp() if started is not None else None
+
+
+def _has_checkpoint_name(sample_id: int | str) -> bool:
+    """Whether ``sample_id`` has a checkpoint directory name (see ``sample_dir_segment``)."""
+    try:
+        sample_dir_segment(sample_id)
+    except CheckpointNameError:
+        return False
+    return True
 
 
 async def task_run_sample(

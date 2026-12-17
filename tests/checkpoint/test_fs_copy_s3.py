@@ -71,7 +71,10 @@ def _checkpoint_bytes(checkpoint_id: int) -> bytes:
 async def test_copy_payload_files_downloads_from_s3(
     tmp_path: Path, mock_s3: None
 ) -> None:
-    """The whole sample dir lands, including more checkpoints than the fan-out."""
+    """The whole sample dir lands, including more checkpoints than the fan-out.
+
+    An empty object lands as an empty file.
+    """
     src = f"{S3_BUCKET}/old-eval.checkpoints/s__0"
     new = tmp_path / "staging"
     new.mkdir()
@@ -81,6 +84,7 @@ async def test_copy_payload_files_downloads_from_s3(
         await _put(fs, f"{src}/restic/host/config", b"cfg")
         await _put(fs, f"{src}/restic/host/keys/key01", b"k")
         await _put(fs, f"{src}/restic/host/data/ab/cdef", b"pack-data")
+        await _put(fs, f"{src}/restic/host/locks/empty", b"")
         await _put(fs, f"{src}/restic/sandboxes/default/config", b"sb-cfg")
         await _put(fs, f"{src}/sandboxes/bulk/archive/ckpt-00001.tar.gz", b"tar")
         await _put(
@@ -102,6 +106,7 @@ async def test_copy_payload_files_downloads_from_s3(
         "restic/host/config",
         "restic/host/keys/key01",
         "restic/host/data/ab/cdef",
+        "restic/host/locks/empty",
         "restic/sandboxes/default/config",
         "sandboxes/bulk/archive/ckpt-00001.tar.gz",
         "restic/restic-config.json",
@@ -116,6 +121,7 @@ async def test_copy_payload_files_downloads_from_s3(
     assert (
         new / "restic" / "snapshot-strategies.json"
     ).read_bytes() == b'{"strategies":{"default":"archive"}}'
+    assert (new / "restic" / "host" / "locks" / "empty").read_bytes() == b""
     for n in checkpoint_ids:
         assert (new / f"ckpt-{n:05d}.json").read_bytes() == _checkpoint_bytes(n)
 
