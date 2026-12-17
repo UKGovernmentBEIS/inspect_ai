@@ -216,8 +216,10 @@ Anthropic event sequence. For Chat Completions, Responses and Google an
 error is answered as the JSON error body with its status, not as events.
 Anthropic alone starts the stream before the host answers: it sends
 `message_start` (with the request's `model`) at once and a `ping` every
-five seconds while it waits, so an error arrives as an SSE `error` event
-after a 200.
+five seconds while it waits, so a forwarded error result arrives as an
+SSE `error` event after a 200. (A request missing a required field is
+answered with a 400 before the stream starts, and an RPC failure that
+ends the stream after `message_start` sends no `error` event.)
 
 The proxy is part of the separately built sandbox-tools binary
 (`src/inspect_sandbox_tools`, Python 3.10, standard library only) and
@@ -288,6 +290,8 @@ class AgentBridgeSession:
     state: AgentState
     """The agent state tracked from traffic over the session."""
 
+    def note_operator_message(self, message: ChatMessageUser) -> None: ...
+
     async def chat_completions(
         self, body: dict[str, JsonValue], headers: Mapping[str, str] | None = None
     ) -> AgentBridgeResponse: ...
@@ -332,7 +336,12 @@ def agent_bridge_sse(
 The parameters are `sandbox_agent_bridge()`'s minus `sandbox`, `port`,
 `poll_timeout_recovery` and `bridged_tools`, with the same defaults and
 meaning. `AgentBridgeSession` instances are made only by
-`agent_bridge_session()`.
+`agent_bridge_session()`. `note_operator_message()` is the bridge's
+existing `AgentBridge.note_operator_message()`, which the session
+delegates to unchanged: a scaffold that forwards a human operator's
+message through its own CLI calls it, and the next request records that
+message with `source="operator"`, as for any bridge. Without the call the
+message is recorded with no source, as today.
 
 `headers` are the client's request headers, one string value per name,
 as any `Mapping[str, str]` (a `dict`, or a web framework's header mapping
@@ -533,8 +542,9 @@ HTTP error status: a native OpenAI `APIResponseValidationError` keeps the
 200 of the response it could not parse, and the integer the forwarding
 recovers can be 0 (an aiohttp redirect error) or 8 (a Google error code).
 Sent as is, a 2xx error is read by the OpenAI and Anthropic SDKs as an
-empty response or an empty stream, and HTTP servers refuse to send the
-others; the session maps them once, so `status == 200` (the `ok`
+empty response or an empty stream, and other values make an invalid or
+misleading status line (`HTTP/1.1 8`, a 101 or a 302) that some HTTP
+servers refuse to send; the session maps them once, so `status == 200` (the `ok`
 property) is the success signal and every status is safe to send. The
 error body is built with the status the session returns, and the host's
 warning for a mapped error keeps the provider's original value. The errors
@@ -548,9 +558,10 @@ default (two retries, so up to three requests), and each retry is a fresh
 bridged generation with its own usage, approval and recording, as when
 the proxy relays such a provider status today. The session's answers differ from the proxy's in
 two cases. A provider error whose recovered status is outside 400–599 is
-sent by the proxy as is when it is 2xx (not retried) and as 400 when it
-is 0, where the session sends 502, which is retried; the error body's
-type follows the status, so it can differ too. And an Anthropic error for
+sent by the proxy as is when it is nonzero (a 2xx, which is not retried,
+or an invalid or misleading value) and as 400 when it is 0, where the
+session sends 502, which is retried; the error body's type follows the
+status, so it can differ too. And a forwarded Anthropic error result for
 a streaming request is sent by the proxy as an SSE `error` event after a
 200, which the SDK does not retry, where the session answers with the
 error's own status, retried when it is one of those (a rate-limit 429 or
@@ -871,7 +882,11 @@ rules hold for every transport:
   agent raises today. The sample runner does not enforce termination
   separately (decision: Ransom, 2026-12-09).
 - **Enclosing cancellation** otherwise passes through unchanged, as
-  today.
+  today. That includes one that became pending while the session waited
+  for its in-flight calls on an otherwise clean exit (an enclosing time
+  limit that expires during the shielded wait, say): after the rules
+  above, the session delivers it, so its owner sees it rather than the
+  block returning normally.
 - **Other errors** from the block propagate unchanged.
 
 The session has one termination route, the failure monitor. The sandbox
@@ -1171,7 +1186,7 @@ No migration required.
 - `AgentBridgeResponse.status` is always 200 or an error status in
   400–599, where the proxy relays a provider's recovered status as is;
   a provider error whose status was outside that range reaches a session
-  client as 502, and an Anthropic streaming error as its HTTP status
+  client as 502, and a forwarded Anthropic streaming error as its HTTP status
   rather than an SSE event after 200, both of which SDKs retry when the
   status is 408, 409, 429 or 5xx (see [Responses](#responses)). New API, so no existing
   caller is affected.
@@ -1330,7 +1345,8 @@ slow-test job uses for each step is settled in the implementing PRs.
    its exit order, the active-sample entry requirement, the refusal under
    a tamper-evident store, header mapping normalization, the termination
    route through the failure monitor with its precedence, the origin
-   check, detached JSON bodies, the status mapping, and the error bodies and events from
+   check, detached JSON bodies, the status mapping,
+   `note_operator_message()` delegated to the bridge, and the error bodies and events from
    the shared module. Reword the header diagnostics in
    `ai/agent/_bridge/bridge.py` to name the option without
    `sandbox_agent_bridge()`. Add the store
