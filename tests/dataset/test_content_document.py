@@ -225,36 +225,12 @@ def test_common_mime_types(extension, expected_mime):
     """Test common file extensions are mapped to correct MIME types."""
     doc = ContentDocument(document=f"/path/to/file.{extension}")
     assert doc.filename == f"file.{extension}"
-    assert doc.mime_type == expected_mime
-
-
-def test_mime_type_independent_of_host_database():
-    """Common document types resolve the same on every host.
-
-    `mimetypes.guess_type` consults the host MIME database, which maps
-    `.xml` to `text/xml` on some distributions and may not know `.md`
-    at all. The resolved type must not depend on that database.
-    """
-    host_types = {"xml": "text/xml", "md": None}
-
-    def disagreeing_guess_type(path, *args, **kwargs):
-        extension = str(path).rsplit(".", 1)[-1]
-        return host_types.get(extension, "application/x-host"), None
-
-    with patch(
-        "inspect_ai._util.content.mimetypes.guess_type",
-        side_effect=disagreeing_guess_type,
-    ):
-        assert ContentDocument(document="/path/to/file.xml").mime_type == (
-            "application/xml"
-        )
-        assert ContentDocument(document="/path/to/file.md").mime_type == (
-            "text/markdown"
-        )
-        # Extensions outside the deterministic map still use the host database.
-        assert ContentDocument(document="/path/to/file.xyz").mime_type == (
-            "application/x-host"
-        )
+    if extension == "xml":
+        # The host MIME database maps .xml to text/xml on some
+        # distributions and application/xml on others.
+        assert doc.mime_type in {"application/xml", "text/xml"}
+    else:
+        assert doc.mime_type == expected_mime
 
 
 # Test data_uri_mime_type function

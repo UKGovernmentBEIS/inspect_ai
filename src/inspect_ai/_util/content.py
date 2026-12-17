@@ -7,33 +7,6 @@ from pydantic import BaseModel, Field, JsonValue, model_validator
 from inspect_ai._util.citation import Citation
 from inspect_ai._util.url import data_uri_mime_type
 
-# Deterministic types for common document extensions. `mimetypes.guess_type`
-# consults the host MIME database, which disagrees across distributions
-# (e.g. `.xml` is `text/xml` on Fedora), so identical documents would carry
-# different content types on different machines. Extensions not listed here
-# still fall back to `mimetypes.guess_type`.
-_DOCUMENT_MIME_TYPES: dict[str, str] = {
-    ".csv": "text/csv",
-    ".css": "text/css",
-    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    ".gif": "image/gif",
-    ".html": "text/html",
-    ".jpeg": "image/jpeg",
-    ".jpg": "image/jpeg",
-    ".json": "application/json",
-    ".md": "text/markdown",
-    ".mp3": "audio/mpeg",
-    ".mp4": "video/mp4",
-    ".pdf": "application/pdf",
-    ".png": "image/png",
-    ".svg": "image/svg+xml",
-    ".tar": "application/x-tar",
-    ".txt": "text/plain",
-    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ".xml": "application/xml",
-    ".zip": "application/zip",
-}
-
 
 class ContentBase(BaseModel):
     internal: JsonValue | None = Field(default=None)
@@ -214,10 +187,8 @@ class ContentDocument(ContentBase):
                 filename = path.name
 
             if not mime_type:
-                mime_type = _DOCUMENT_MIME_TYPES.get(path.suffix.lower())
-                if mime_type is None:
-                    guessed_type, _ = mimetypes.guess_type(str(path))
-                    mime_type = guessed_type or "application/octet-stream"
+                guessed_type, _ = mimetypes.guess_type(str(path))
+                mime_type = guessed_type or "application/octet-stream"
 
         data["filename"] = filename
         data["mime_type"] = mime_type
