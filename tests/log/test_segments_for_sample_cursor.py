@@ -572,3 +572,38 @@ async def test_async_manifest_reads_through_the_s3fs_endpoint(
     manifest = _manifest([Segment(id=1, last_event_id=1, last_attachment_id=0)], [1])
     store.write_manifest(manifest)
     assert await store.read_manifest_async() == manifest
+
+
+async def test_async_manifest_reads_through_the_s3fs_profile(
+    mock_s3: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "config"
+    config.write_text(
+        "[default]\nendpoint_url = http://127.0.0.1:1\n"
+        f"[profile writer]\nendpoint_url = {os.environ['AWS_ENDPOINT_URL']}\n"
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.delenv("AWS_ENDPOINT_URL")
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
+    s3fs_conf = {"profile": "writer"}
+    monkeypatch.setitem(sys.modules["fsspec.config"].conf, "s3", s3fs_conf)
+    store = SampleBufferFilestore("s3://test-bucket/profile/run#1.eval")
+    manifest = _manifest([Segment(id=1, last_event_id=1, last_attachment_id=0)], [1])
+    store.write_manifest(manifest)
+    assert await store.read_manifest_async() == manifest
+
+
+async def test_async_manifest_reads_through_s3fs_with_requester_pays(
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s3fs_conf = {"requester_pays": True}
+    monkeypatch.setitem(sys.modules["fsspec.config"].conf, "s3", s3fs_conf)
+    store = SampleBufferFilestore("s3://test-bucket/requester-pays/run.eval")
+    manifest = _manifest([Segment(id=1, last_event_id=1, last_attachment_id=0)], [1])
+    store.write_manifest(manifest)
+
+    async def native_read(self: AsyncFilesystem, filename: str) -> bytes:
+        raise AssertionError("the native client sends no RequestPayer")
+
+    with patch.object(AsyncFilesystem, "read_file", native_read):
+        assert await store.read_manifest_async() == manifest

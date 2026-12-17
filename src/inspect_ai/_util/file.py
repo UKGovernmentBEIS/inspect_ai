@@ -1,4 +1,5 @@
 import datetime
+import functools
 import importlib
 import io
 import json
@@ -586,6 +587,14 @@ def local_path(filename: str) -> str:
             return url2pathname(parsed.netloc + parsed.path)
         return url2pathname(parsed.path)
     return filename
+
+
+@functools.cache
+def s3_path_parser() -> Any:
+    """An s3fs filesystem used only for ``split_path``; it opens no session."""
+    return fsspec.get_filesystem_class("s3")(
+        asynchronous=True, skip_instance_cache=True
+    )
 
 
 def default_fs_options(file: str) -> dict[str, Any]:

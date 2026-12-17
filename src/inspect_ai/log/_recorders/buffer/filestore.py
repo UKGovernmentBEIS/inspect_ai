@@ -26,10 +26,16 @@ from inspect_ai._util.asyncfiles import (
     AsyncFilesystem,
     is_s3_filename,
     read_with_filesystem,
-    s3_bucket_and_key,
 )
 from inspect_ai._util.constants import DEFAULT_LOG_SHARED, EVAL_LOG_FORMAT
-from inspect_ai._util.file import FileSystem, basename, dirname, filesystem, open_file
+from inspect_ai._util.file import (
+    FileSystem,
+    basename,
+    default_fs_options,
+    dirname,
+    filesystem,
+    open_file,
+)
 from inspect_ai._util.json import to_json_safe, to_json_str_safe
 from inspect_ai._util.nofollow import open_dir, same_entry, write_via_temp
 from inspect_ai._util.zipfile import zipfile_compress_kwargs
@@ -770,27 +776,25 @@ class SampleBufferFilestore(SampleBuffer):
         )
 
     async def _read_file(self, path: str, fs: AsyncFilesystem | None) -> bytes:
-        if fs is None:
-            async with AsyncFilesystem() as afs:
-                return await self._read_file(path, afs)
-        if self._only_writer_reaches(path, fs):
+        if self._only_writer_reaches(path):
             return await read_with_filesystem(self._fs, path)
-        return await fs.read_file(path)
+        if fs is not None:
+            return await fs.read_file(path)
+        async with AsyncFilesystem() as afs:
+            return await afs.read_file(path)
 
-    def _only_writer_reaches(self, path: str, fs: AsyncFilesystem) -> bool:
-        """Whether `fs` would read another S3 object than the one s3fs wrote.
+    def _only_writer_reaches(self, path: str) -> bool:
+        """Whether only the writer's s3fs reaches the S3 object it wrote.
 
-        s3fs keeps slashes at the start of a key, which `s3_bucket_and_key()`
-        drops, and writes through its own configured endpoint.
+        s3fs keeps slashes at the start of a key, which `AsyncFilesystem`
+        drops, and options set beyond inspect's defaults (an endpoint, a
+        profile, requester pays) do not reach `AsyncFilesystem`.
         """
         if not is_s3_filename(path):
             return False
         s3 = self._fs.fs
-        if s3.split_path(path)[:2] != s3_bucket_and_key(path):
-            return True
-        endpoint = s3.endpoint_url or s3.client_kwargs.get("endpoint_url")
-        return bool(endpoint) and bool(
-            endpoint.rstrip("/") != fs.s3_client().meta.endpoint_url.rstrip("/")
+        return s3.split_path(path)[1].startswith("/") or bool(
+            s3.storage_options.keys() - default_fs_options(path).keys()
         )
 
     def _manifest_file(self) -> str:

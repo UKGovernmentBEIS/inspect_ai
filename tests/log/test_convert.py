@@ -5,6 +5,7 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import sys
 import zipfile
 from types import SimpleNamespace
@@ -658,6 +659,56 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
     ]
 
 
+def _resolves(host: str) -> bool:
+    try:
+        socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    return True
+
+
+# botocore sends an access point's requests to `<name>-<account>.<endpoint
+# host>`, which moto serves as the bucket `<name>-<account>`
+@pytest.mark.skipif(
+    not _resolves("ap-123456789012.localhost"), reason="needs *.localhost"
+)
+def test_stream_convert_s3_onto_an_access_point_alias_is_refused(
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shortuuid
+
+    port = urlsplit(os.environ["AWS_ENDPOINT_URL"]).port
+    monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://localhost:{port}")
+    s3fs = filesystem("s3://test-bucket").fs
+    s3fs.clear_instance_cache()
+    s3 = boto3.client("s3")
+    s3.create_bucket(
+        Bucket="ap-123456789012",
+        CreateBucketConfiguration={"LocationConstraint": "us-west-1"},
+    )
+    arn = "arn:aws:s3:us-west-1:123456789012:accesspoint"
+    root = f"convert-{shortuuid.uuid()}"
+    _write_four_sample_log(f"s3://{arn}/ap/{root}/log.eval")
+
+    def source_bytes() -> bytes:
+        response = s3.get_object(Bucket="ap-123456789012", Key=f"{root}/log.eval")
+        return bytes(response["Body"].read())
+
+    original = source_bytes()
+    try:
+        with pytest.raises(PrerequisiteError, match="in place"):
+            convert_eval_logs(
+                f"s3a://{arn}:ap/{root}/log.eval",
+                "eval",
+                f"s3://{arn}/ap/{root}",
+                overwrite=True,
+                stream=1,
+            )
+        assert source_bytes() == original
+    finally:
+        s3fs.clear_instance_cache()
+
+
 @pytest.mark.parametrize(
     "input_file,output_file,same",
     [
@@ -683,6 +734,21 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
             "s3://arn:aws:s3:us-west-1:123456789012:accesspoint/other/log.eval",
             False,
         ),
+        (
+            "s3a://arn:aws:s3:us-west-1:123456789012:accesspoint:ap/log.eval",
+            "s3://arn:aws:s3:us-west-1:123456789012:accesspoint/ap/log.eval",
+            True,
+        ),
+        (
+            "s3a://arn:aws:s3-outposts:us-west-2:123456789012:outpost:op-01:accesspoint:ap/log.eval",
+            "s3://arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint/ap/log.eval",
+            True,
+        ),
+        (
+            "s3a://arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint:olap/log.eval",
+            "s3://arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint/olap/log.eval",
+            True,
+        ),
     ],
     ids=[
         "protocol-alias",
@@ -695,6 +761,9 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
         "access-point-separator",
         "outpost-separator",
         "different-access-point",
+        "s3a-access-point-separator",
+        "s3a-outpost-separator",
+        "s3a-object-lambda-separator",
     ],
 )
 def test_is_same_log_file_remote(input_file: str, output_file: str, same: bool) -> None:

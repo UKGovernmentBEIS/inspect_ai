@@ -8,7 +8,7 @@ from typing import Any, Literal
 import anyio
 
 from inspect_ai._util._async import run_coroutine
-from inspect_ai._util.asyncfiles import is_s3_filename, s3_bucket_and_key
+from inspect_ai._util.asyncfiles import s3_bucket_and_key
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import (
     chained_url_target,
@@ -273,7 +273,7 @@ def _remote_paths(url: str, fs: Any) -> set[str]:
     share any path count as the same file.
     """
     paths = {_comparable_path(fs._strip_protocol(url))}
-    if is_s3_filename(url):
+    if url.startswith(("s3://", "s3a://")):
         bucket, key = s3_bucket_and_key(url)
         if bucket.startswith("arn:"):
             *arn, resource = bucket.split(":", 5)

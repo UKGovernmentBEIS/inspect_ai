@@ -6,7 +6,6 @@ import functools
 import io
 import logging
 import os
-import re
 import shutil
 import stat
 import time
@@ -65,6 +64,7 @@ from inspect_ai._util.file import (
     file,
     filesystem,
     local_path,
+    s3_path_parser,
     to_uri,
 )
 from inspect_ai._util.nofollow import temp_name
@@ -2622,37 +2622,16 @@ def s3_exists(s3: Any, bucket: str, key: str) -> bool:
         raise
 
 
-# s3fs's patterns for ARNs that are the bucket though they contain "/", each
-# with the separator s3fs drops before the key
-_S3_ARN_BUCKETS = [
-    re.compile(p)
-    for p in (
-        r"(?P<bucket>arn:aws[a-z-]*:s3:[a-z0-9-]*:[0-9]{12}:accesspoint[:/][^/]+)/?",
-        r"(?P<bucket>arn:aws[a-z-]*:s3-outposts:[a-z0-9-]+:[0-9]{12}:outpost[/:]"
-        r"[a-zA-Z0-9-]{1,63}[/:](bucket|accesspoint)[/:][a-zA-Z0-9-]{1,63})[/:]?",
-        r"(?P<bucket>arn:aws[a-z-]*:s3-object-lambda:[a-z0-9-]+:[0-9]{12}:"
-        r"accesspoint[/:][a-zA-Z0-9-]{1,63})[/:]?",
-    )
-]
-
-
 def s3_bucket_and_key(filename: str) -> tuple[str, str]:
     """The bucket and key of an ``s3://`` or ``s3a://`` URL, as s3fs reads them.
 
-    The key keeps ``#`` and ``?``, and an access point, Outposts or Object
-    Lambda ARN is the bucket. As in s3fs ``split_path``, ``?versionId=`` and
-    the text after it are not part of the key.
-    Unlike s3fs, slashes at the start of the key are dropped.
+    Takes them from s3fs ``split_path``, so the key keeps ``#`` and ``?``, an
+    access point, Outposts or Object Lambda ARN is the bucket, and a
+    ``?versionId=`` suffix is not part of the key. Unlike s3fs, slashes at
+    the start of the key are dropped.
     """
-    path = filename.split("://", 1)[-1].lstrip("/")
-    arn = next(filter(None, (p.match(path) for p in _S3_ARN_BUCKETS)), None)
-    if "/" not in path:
-        bucket, key = path, ""
-    elif arn:
-        bucket, key = arn["bucket"], path[arn.end() :]
-    else:
-        bucket, _, key = path.partition("/")
-    return bucket, key.lstrip("/").partition("?versionId=")[0]
+    bucket, key, _ = s3_path_parser().split_path(filename)
+    return bucket, key.lstrip("/")
 
 
 def is_s3_filename(filename: str) -> bool:

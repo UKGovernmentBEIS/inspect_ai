@@ -3960,15 +3960,14 @@ def s3_two_json_log_versions(
         ("logs/run?1.json", False, "new"),
         ("logs/run#1.json", True, "old"),
         ("logs/run?1.json", True, "old"),
+        ("/logs/run.json", False, "old"),
     ],
     indirect=["s3_two_json_log_versions"],
 )
-@pytest.mark.parametrize("header_only", [False, True])
 def test_json_log_reads_the_s3_version_a_url_names(
     s3_two_json_log_versions: tuple[str, list[str]],
     version_aware: bool,
     task: str,
-    header_only: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if version_aware:
@@ -3976,10 +3975,12 @@ def test_json_log_reads_the_s3_version_a_url_names(
         conf = sys.modules["fsspec.config"].conf
         monkeypatch.setitem(conf, "s3", {"version_aware": True})
     location, (old, _) = s3_two_json_log_versions
-    log = read_eval_log(
-        f"{location}?versionId={old}", header_only=header_only, format="json"
-    )
-    assert log.eval.task == task
+    url = f"{location}?versionId={old}"
+    header = read_eval_log(url, header_only=True, format="json")
+    full = read_eval_log(url, format="json")
+    assert (header.eval.task, header.etag) == (full.eval.task, full.etag)
+    assert full.eval.task == task
+    assert full.etag
 
 
 async def test_async_filesystem_reads_the_s3_key_before_a_version_id(
