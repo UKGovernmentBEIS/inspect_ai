@@ -32,6 +32,7 @@ from inspect_ai._util.constants import DESERIALIZING
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.metadata import MT, metadata_as
 from inspect_ai._util.registry import (
+    ARG_DECODER_KEY,
     RegistryInfo,
     create_registry_object,
     is_registry_object,
@@ -407,40 +408,20 @@ class SampleScore(BaseModel):
 ValueToFloat = Callable[[Value], float]
 """Function used by metrics to translate from a Score value to a float value."""
 
-VALUE_TO_FLOAT_ARG = "value_to_float_converter"
-"""`type` of the dict that records a `value_to_float()` converter in a log.
-
-A name of its own, so a metric option that is a mapping of this shape is
-passed to the metric unchanged instead of being read as a recorded converter.
-"""
+VALUE_TO_FLOAT_DECODER = "value_to_float"
+"""Name under `ARG_DECODER_KEY` of the decoder that rebuilds a converter."""
 
 VALUE_TO_FLOAT_ARG_KEYS = ("correct", "incorrect", "partial", "noanswer")
 """Keyword names that `value_to_float()` records and its decoder reads."""
 
-TUPLE_ARG_KEY = "__inspect_tuple__"
-"""Key of the dict that records a tuple, which a log would otherwise list."""
 
-
-def _record_arg(value: Any) -> Any:
-    """A recorded argument with its tuples tagged, since JSON would list them."""
-    if isinstance(value, tuple):
-        return {TUPLE_ARG_KEY: [_record_arg(item) for item in value]}
-    if isinstance(value, list):
-        return [_record_arg(item) for item in value]
+def _contains_sequence(value: Any) -> bool:
+    """Whether a recorded sentinel holds a list or tuple anywhere."""
+    if isinstance(value, (list, tuple)):
+        return True
     if isinstance(value, dict):
-        return {key: _record_arg(item) for key, item in value.items()}
-    return value
-
-
-def _restore_arg(value: Any) -> Any:
-    """A recorded argument with its tagged tuples rebuilt as tuples."""
-    if isinstance(value, dict):
-        if list(value) == [TUPLE_ARG_KEY] and isinstance(value[TUPLE_ARG_KEY], list):
-            return tuple(_restore_arg(item) for item in value[TUPLE_ARG_KEY])
-        return {key: _restore_arg(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_restore_arg(item) for item in value]
-    return value
+        return any(_contains_sequence(item) for item in value.values())
+    return False
 
 
 def value_to_float(
@@ -472,6 +453,11 @@ def value_to_float(
     returned function to the elements of list and dict values,
     so custom numeric sentinels also map matching elements
     inside those containers.
+
+    A list or tuple sentinel is not rebuilt from a saved log: score
+    values are saved as lists, so a tuple score value would compare
+    differently after the round trip. Rebuilding such a converter
+    raises ``ValueError``.
 
     Args:
        correct (Value): Value that represents a correct answer (1)
@@ -509,16 +495,13 @@ def value_to_float(
         return 0.0
 
     # recorded in logs as its arguments (not its name) so a log can rebuild it
-    params = {
-        key: _record_arg(value)
-        for key, value in dict(
-            correct=correct, incorrect=incorrect, partial=partial, noanswer=noanswer
-        ).items()
-    }
+    params = dict(
+        correct=correct, incorrect=incorrect, partial=partial, noanswer=noanswer
+    )
     setattr(
         to_float,
         "_repr_params_",
-        lambda: {"type": VALUE_TO_FLOAT_ARG, "params": params},
+        lambda: {ARG_DECODER_KEY: VALUE_TO_FLOAT_DECODER, "params": params},
     )
     return to_float
 
@@ -527,17 +510,28 @@ def _value_to_float_from_args(params: dict[str, Any]) -> ValueToFloat:
     """Rebuild a converter recorded by `value_to_float()` from its arguments.
 
     Only the recorded keys are read, so an untrusted log cannot pass anything
-    else to the constructor.
+    else to the constructor. A list or tuple sentinel is rejected: a score
+    value that was a tuple is saved as a list, so replaying that comparison
+    can change the metric in either direction.
     """
-    recorded = {
-        key: _restore_arg(params[key])
-        for key in VALUE_TO_FLOAT_ARG_KEYS
-        if key in params
-    }
+    recorded: dict[str, Any] = {}
+    for key in VALUE_TO_FLOAT_ARG_KEYS:
+        if key not in params:
+            continue
+        value = params[key]
+        if _contains_sequence(value):
+            raise ValueError(
+                f"value_to_float() sentinel '{key}' contains a list or tuple, "
+                "which cannot be compared faithfully across a saved log round "
+                "trip: score values are saved as JSON, where a tuple is a "
+                "list. Use scalar sentinels or recompute from the original "
+                "task."
+            )
+        recorded[key] = value
     return value_to_float(**recorded)
 
 
-register_arg_decoder(VALUE_TO_FLOAT_ARG, _value_to_float_from_args)
+register_arg_decoder(VALUE_TO_FLOAT_DECODER, _value_to_float_from_args)
 
 
 @runtime_checkable

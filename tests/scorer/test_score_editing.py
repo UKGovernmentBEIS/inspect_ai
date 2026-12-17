@@ -9,7 +9,11 @@ import pytest
 from inspect_ai import Epochs, Task, eval_async, task
 from inspect_ai._eval.score import score_async
 from inspect_ai._util.constants import get_deserializing_context
-from inspect_ai._util.registry import DisallowedRegistryArg, registry_arg
+from inspect_ai._util.registry import (
+    ARG_DECODER_KEY,
+    DisallowedRegistryArg,
+    registry_arg,
+)
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.event._score_edit import ScoreEditEvent
 from inspect_ai.log import (
@@ -24,6 +28,8 @@ from inspect_ai.log._log import EvalMetricDefinition
 from inspect_ai.log._metric import recompute_metrics
 from inspect_ai.log._score import edit_score
 from inspect_ai.scorer import (
+    Metric,
+    SampleScore,
     Score,
     Target,
     accuracy,
@@ -33,13 +39,14 @@ from inspect_ai.scorer import (
     includes,
     match,
     mean,
+    metric,
     scorer,
     stderr,
     value_to_float,
 )
 from inspect_ai.scorer._metric import (
-    VALUE_TO_FLOAT_ARG,
     VALUE_TO_FLOAT_ARG_KEYS,
+    VALUE_TO_FLOAT_DECODER,
     ScoreEdit,
     as_metric_spec,
     score_is_excluded,
@@ -1715,10 +1722,14 @@ async def test_value_to_float_metric_option_survives_recompute(
     assert metric_value(log) == 1.0
 
 
+def _recorded_arg(params: dict[str, Any]) -> dict[str, Any]:
+    return {ARG_DECODER_KEY: VALUE_TO_FLOAT_DECODER, "params": params}
+
+
 def test_value_to_float_metric_option_recorded_with_arguments():
     spec = as_metric_spec(accuracy(to_float=value_to_float(correct="pass")))
     assert spec.args["to_float"] == {
-        "type": VALUE_TO_FLOAT_ARG,
+        ARG_DECODER_KEY: VALUE_TO_FLOAT_DECODER,
         "params": {
             "correct": "pass",
             "incorrect": "I",
@@ -1729,9 +1740,7 @@ def test_value_to_float_metric_option_recorded_with_arguments():
 
 
 def test_value_to_float_decoder_reads_only_recorded_arguments():
-    converter = registry_arg(
-        {"type": VALUE_TO_FLOAT_ARG, "params": {"correct": "pass", "extra": object()}}
-    )
+    converter = registry_arg(_recorded_arg({"correct": "pass", "extra": object()}))
 
     assert callable(converter)
     assert converter("pass") == 1.0
@@ -1740,7 +1749,7 @@ def test_value_to_float_decoder_reads_only_recorded_arguments():
 def test_value_to_float_decoder_runs_under_untrusted_allowed_types():
     """The decoder is reached for an untrusted log, whose options may build only metrics."""
     converter = registry_arg(
-        {"type": VALUE_TO_FLOAT_ARG, "params": {"correct": "pass"}},
+        _recorded_arg({"correct": "pass"}),
         allowed_types=frozenset({"metric"}),
     )
 
@@ -1752,7 +1761,7 @@ def test_value_to_float_decoder_does_not_exempt_its_siblings():
     with pytest.raises(DisallowedRegistryArg):
         registry_arg(
             {
-                "to_float": {"type": VALUE_TO_FLOAT_ARG, "params": {"correct": "pass"}},
+                "to_float": _recorded_arg({"correct": "pass"}),
                 "nested": {"type": "solver", "name": "solver", "params": {}},
             },
             allowed_types=frozenset({"metric"}),
@@ -1760,12 +1769,25 @@ def test_value_to_float_decoder_does_not_exempt_its_siblings():
 
 
 def test_value_to_float_decoder_leaves_other_shapes_alone():
-    """Only a str type with dict params is decoded."""
+    """Only the exact recorded shape is decoded; ordinary dicts take the existing path."""
     assert registry_arg({"type": 1}) == {"type": 1}
-    assert registry_arg({"type": "value_to_float", "params": []}) == {
+    assert registry_arg({"type": "value_to_float", "params": {"correct": "pass"}}) == {
         "type": "value_to_float",
-        "params": [],
+        "params": {"correct": "pass"},
     }
+    assert registry_arg(
+        {"type": "value_to_float_converter", "params": {"correct": "pass"}}
+    ) == {
+        "type": "value_to_float_converter",
+        "params": {"correct": "pass"},
+    }
+    for malformed in (
+        {ARG_DECODER_KEY: VALUE_TO_FLOAT_DECODER},
+        {ARG_DECODER_KEY: VALUE_TO_FLOAT_DECODER, "params": []},
+        {ARG_DECODER_KEY: VALUE_TO_FLOAT_DECODER, "params": {}, "extra": 1},
+        {ARG_DECODER_KEY: "value_to_float_converter", "params": {}},
+    ):
+        assert registry_arg(malformed) == malformed
 
 
 def test_value_to_float_arg_keys_match_recorded_params():
@@ -1773,63 +1795,168 @@ def test_value_to_float_arg_keys_match_recorded_params():
     assert set(spec.args["to_float"]["params"]) == set(VALUE_TO_FLOAT_ARG_KEYS)
 
 
-def test_value_to_float_option_dict_is_not_read_as_a_converter():
+@pytest.mark.parametrize("type_name", ["value_to_float", "value_to_float_converter"])
+def test_value_to_float_option_dict_is_not_read_as_a_converter(type_name: str):
     """A metric option of this shape is the caller's own data, not a recorded converter."""
-    option = {"type": "value_to_float", "params": {"correct": "pass"}}
+    option = {"type": type_name, "params": {"correct": "pass"}}
 
     assert registry_arg(option) == option
 
 
-def test_value_to_float_tuple_argument_survives_a_log_round_trip():
-    """A tuple sentinel keeps its equality semantics, so a list value still misses it."""
-    converter = value_to_float(correct=("pass", "ok"))
-    spec = as_metric_spec(accuracy(to_float=converter))
+@pytest.mark.parametrize(
+    "sentinel",
+    [
+        pytest.param(("pass", "ok"), id="tuple"),
+        pytest.param(["pass", "ok"], id="list"),
+        pytest.param({"answers": ["pass", "ok"]}, id="nested-list"),
+    ],
+)
+def test_value_to_float_decoder_rejects_sequence_sentinels(sentinel: Any):
+    """A saved log lists tuple score values, so a sequence sentinel cannot replay faithfully."""
+    with pytest.raises(ValueError, match="saved log"):
+        registry_arg(_recorded_arg({"correct": sentinel}))
 
-    assert spec.args["to_float"]["params"]["correct"] == {
-        "__inspect_tuple__": ["pass", "ok"]
-    }
-    rebuilt = registry_arg(spec.args["to_float"])
-    assert converter(["pass", "ok"]) == rebuilt(["pass", "ok"]) == 0.0
-    assert converter("pass") == rebuilt("pass") == 0.0
-    as_tuple = value_to_float(correct=(("pass", "ok"),))
-    rebuilt_tuple = registry_arg(
-        as_metric_spec(accuracy(to_float=as_tuple)).args["to_float"]
-    )
-    assert rebuilt_tuple(("pass", "ok")) == 0.0
+
+@scorer(metrics=[accuracy(to_float=value_to_float(correct=("pass", "ok")))])
+def tuple_marker_tuple_score_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        return Score(value=state.metadata["value"], explanation="original")
+
+    return score
+
+
+@scorer(metrics=[accuracy(to_float=value_to_float(correct=["pass", "ok"]))])
+def list_marker_tuple_score_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        return Score(value=state.metadata["value"], explanation="original")
+
+    return score
 
 
 @pytest.mark.anyio
-async def test_value_to_float_tuple_sentinel_keeps_accuracy_on_recompute(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("scorer_fn", "expected"),
+    [
+        pytest.param(tuple_marker_tuple_score_scorer, 1.0, id="tuple-marker"),
+        pytest.param(list_marker_tuple_score_scorer, 0.0, id="list-marker"),
+    ],
+)
+async def test_tuple_score_value_with_sequence_marker_is_rejected_before_edit(
+    scorer_fn: Any, expected: float, tmp_path: Path
 ):
-    @scorer(metrics=[accuracy(to_float=value_to_float(correct=("pass", "ok")))])
-    def list_value_scorer() -> Scorer:
-        async def score(state: TaskState, target: Target):
-            return Score(value=state.metadata["value"])
-
-        return score
-
+    """A saved log lists a tuple score value, so a sequence marker cannot replay faithfully."""
     log = (
         await eval_async(
             Task(
                 dataset=MemoryDataset(
-                    [
-                        Sample(id=str(i), input="", metadata={"value": ["pass", "ok"]})
-                        for i in range(4)
-                    ]
+                    [Sample(id="a", input="", metadata={"value": ("pass", "ok")})]
                 ),
-                scorer=list_value_scorer(),
+                scorer=scorer_fn(),
                 epochs=Epochs(1, []),
             ),
             model="mockllm/model",
             log_dir=str(tmp_path),
         )
     )[0]
-    assert log.results
-    assert next(iter(log.results.scores[0].metrics.values())).value == 0.0
+
+    def value(log: EvalLog) -> float:
+        assert log.results
+        return next(iter(log.results.scores[0].metrics.values())).value
+
+    assert value(log) == expected
     log_file = tmp_path / "log.eval"
     await write_eval_log_async(log, str(log_file))
     loaded = await read_eval_log_async(str(log_file))
+    assert loaded.eval.scorers
+    scorer_name = loaded.eval.scorers[0].name
+
+    with pytest.raises(ValueError, match="saved log"):
+        recompute_metrics(loaded)
+    assert value(loaded) == expected
+    with pytest.raises(ValueError, match="saved log"):
+        edit_score(loaded, "a", scorer_name, ScoreEdit(explanation="checked"))
+    assert value(loaded) == expected
+    assert loaded.samples
+    assert loaded.samples[0].scores
+    assert loaded.samples[0].scores[scorer_name].explanation == "original"
+
+
+@metric
+def option_type_dict_metric(option: dict[str, Any]) -> Metric:
+    def compute(scores: list[SampleScore]) -> float:
+        return (
+            1.0
+            if isinstance(option, dict)
+            and option.get("type") in {"value_to_float", "value_to_float_converter"}
+            and option.get("params") == {"correct": "pass"}
+            else 0.0
+        )
+
+    return compute
+
+
+@scorer(
+    metrics=[
+        option_type_dict_metric(
+            option={"type": "value_to_float", "params": {"correct": "pass"}}
+        )
+    ]
+)
+def value_to_float_option_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        return Score(value="C")
+
+    return score
+
+
+@scorer(
+    metrics=[
+        option_type_dict_metric(
+            option={"type": "value_to_float_converter", "params": {"correct": "pass"}}
+        )
+    ]
+)
+def value_to_float_converter_option_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        return Score(value="C")
+
+    return score
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "scorer_fn",
+    [value_to_float_option_scorer, value_to_float_converter_option_scorer],
+    ids=["value_to_float", "value_to_float_converter"],
+)
+async def test_custom_metric_option_type_dict_reaches_metric_from_a_saved_log(
+    scorer_fn: Any, tmp_path: Path
+):
+    """An ordinary option dictionary with a `type` field is not a recorded converter."""
+    log = (
+        await eval_async(
+            Task(
+                dataset=MemoryDataset([Sample(id="a", input="")]),
+                scorer=scorer_fn(),
+                epochs=Epochs(1, []),
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    def value(log: EvalLog) -> float:
+        assert log.results
+        return next(iter(log.results.scores[0].metrics.values())).value
+
+    assert value(log) == 1.0
+    log_file = tmp_path / "log.eval"
+    await write_eval_log_async(log, str(log_file))
+    loaded = await read_eval_log_async(str(log_file))
+    assert loaded.eval.scorers
+    scorer_name = loaded.eval.scorers[0].name
+
     recompute_metrics(loaded)
-    assert loaded.results
-    assert next(iter(loaded.results.scores[0].metrics.values())).value == 0.0
+    assert value(loaded) == 1.0
+    edit_score(loaded, "a", scorer_name, ScoreEdit(explanation="checked"))
+    assert value(loaded) == 1.0

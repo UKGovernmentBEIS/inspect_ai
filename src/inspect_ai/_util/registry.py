@@ -738,20 +738,23 @@ def registry_version() -> int:
 
 ArgDecoder = Callable[[dict[str, Any]], Any]
 
+ARG_DECODER_KEY = "__inspect_arg_decoder__"
+"""Key that marks a dict as recorded construction arguments for a decoder."""
+
 _ARG_DECODERS: dict[str, ArgDecoder] = {}
 
 
 def register_arg_decoder(arg_type: str, decoder: ArgDecoder) -> None:
-    """Register the decoder for argument dicts tagged with `arg_type`.
+    """Register the decoder for argument dicts recorded under `ARG_DECODER_KEY`.
 
     A value can record its own construction arguments through `_repr_params_`
-    instead of being a registry object; its decoder rebuilds it from those
-    arguments. Decoders receive the raw params (they are not resolved against
+    as `{"__inspect_arg_decoder__": arg_type, "params": {...}}` instead of
+    being a registry object; its decoder rebuilds it from those arguments.
+    Only that exact shape is decoded, so an ordinary dictionary passes through
+    unchanged. Decoders receive the raw params (they are not resolved against
     `allowed_types` first) and must construct from plain values only, because
     they also run for untrusted logs.
     """
-    if arg_type in _REGISTRY_TYPE_VALUES:
-        raise ValueError(f"'{arg_type}' is a registry type, not a decoder type")
     _ARG_DECODERS[arg_type] = decoder
 
 
@@ -811,6 +814,24 @@ def registry_value(o: object) -> Any:
         return o
 
 
+def _decoded_arg(o: dict[str, Any]) -> tuple[ArgDecoder, dict[str, Any]] | None:
+    """Recognize a recorded argument dict and return its decoder and params.
+
+    Only the exact shape `{ARG_DECODER_KEY: <registered name>, "params": dict}`
+    matches, so ordinary dictionaries keep the existing validation path.
+    """
+    if set(o) != {ARG_DECODER_KEY, "params"}:
+        return None
+    arg_type = o[ARG_DECODER_KEY]
+    params = o["params"]
+    if not isinstance(arg_type, str) or not isinstance(params, dict):
+        return None
+    decoder = _ARG_DECODERS.get(arg_type)
+    if decoder is None:
+        return None
+    return decoder, params
+
+
 def registry_arg(
     arg: Any, /, *, allowed_types: frozenset[RegistryType] | None = None
 ) -> Any:
@@ -825,10 +846,10 @@ def registry_arg(
     if isinstance(arg, dict):
         # a value that recorded its own construction arguments (see
         # `_repr_params_`) is rebuilt by its registered decoder
-        arg_type = arg.get("type")
-        decoder = _ARG_DECODERS.get(arg_type) if isinstance(arg_type, str) else None
-        if decoder is not None and isinstance(arg.get("params"), dict):
-            return decoder(arg["params"])
+        decoded = _decoded_arg(arg)
+        if decoded is not None:
+            decoder, params = decoded
+            return decoder(params)
         elif is_registry_dict(arg):
             if allowed_types is not None and arg["type"] not in allowed_types:
                 raise DisallowedRegistryArg(f"a {arg['type']} ('{arg['name']}')")
