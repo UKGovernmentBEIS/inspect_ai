@@ -4824,6 +4824,7 @@ async def test_dir_over_a_sync_filesystem_keeps_the_synchronous_path(
 
 
 _ACCESS_POINT = "arn:aws:s3:us-west-1:123456789012:accesspoint/logs"
+_LAMBDA = "arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint/olap"
 _OUTPOST = "arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint/ap"
 
 
@@ -4836,10 +4837,14 @@ _OUTPOST = "arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint
         ("s3://bucket//logs/run.eval", ("bucket", "logs/run.eval")),
         ("s3://bucket", ("bucket", "")),
         ("s3:///bucket/logs/run.eval", ("bucket", "logs/run.eval")),
-        ("s3://bucket/run.eval?versionId=1", ("bucket", "run.eval")),
+        ("s3://bucket/run.eval?versionId=1", ("bucket", "run.eval?versionId=1")),
+        ("s3a://bucket/logs/run.eval", ("bucket", "logs/run.eval")),
         (f"s3://{_ACCESS_POINT}/logs/run.eval", (_ACCESS_POINT, "logs/run.eval")),
         (f"s3://{_OUTPOST}/logs/run.eval", (_OUTPOST, "logs/run.eval")),
         (f"s3://{_OUTPOST}:logs/run.eval", (_OUTPOST, "logs/run.eval")),
+        (f"s3://{_LAMBDA}/logs/run.eval", (_LAMBDA, "logs/run.eval")),
+        (f"s3://{_LAMBDA}:logs/run.eval", (_LAMBDA, "logs/run.eval")),
+        (f"s3://{_ACCESS_POINT}", (_ACCESS_POINT, "")),
     ],
     ids=[
         "plain",
@@ -4849,9 +4854,13 @@ _OUTPOST = "arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint
         "bucket",
         "bucket-slash",
         "version-id",
+        "s3a",
         "access-point",
         "outpost",
         "outpost-colon",
+        "object-lambda",
+        "object-lambda-colon",
+        "access-point-no-key",
     ],
 )
 def test_s3_bucket_and_key(url: str, expected: tuple[str, str]) -> None:

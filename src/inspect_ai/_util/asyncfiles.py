@@ -2637,19 +2637,22 @@ _S3_ARN_BUCKETS = [
 
 
 def s3_bucket_and_key(filename: str) -> tuple[str, str]:
-    """The bucket and key of an ``s3://`` URL, as s3fs ``split_path`` reads them.
+    """The bucket and key of an ``s3://`` or ``s3a://`` URL, as s3fs reads them.
 
-    The key keeps ``#`` and ``?``, except that ``?versionId=`` and the text
-    after it are dropped, and an access point or Outposts ARN is the bucket.
-    Slashes at the start of the bucket and of the key are dropped.
+    The key keeps every character, ``#`` and ``?`` included, and an access
+    point, Outposts or Object Lambda ARN is the bucket. Unlike s3fs
+    ``split_path``, a ``?versionId=`` suffix stays in the key, and slashes at
+    the start of the key are dropped.
     """
-    path = filename.removeprefix("s3://").lstrip("/")
+    path = filename.split("://", 1)[-1].lstrip("/")
     arn = next(filter(None, (p.match(path) for p in _S3_ARN_BUCKETS)), None)
-    if arn:
+    if "/" not in path:
+        bucket, key = path, ""
+    elif arn:
         bucket, key = arn["bucket"], path[arn.end() :]
     else:
         bucket, _, key = path.partition("/")
-    return bucket, key.lstrip("/").partition("?versionId=")[0]
+    return bucket, key.lstrip("/")
 
 
 def is_s3_filename(filename: str) -> bool:
