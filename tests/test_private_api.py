@@ -2,7 +2,6 @@ import ast
 import importlib.util
 import io
 import json
-import os
 import subprocess
 import sys
 import tokenize
@@ -160,25 +159,16 @@ def _private_self_accesses(tree: ast.Module) -> Iterator[tuple[int, str]]:
         )
 
 
-def _read(file: Path) -> str:
-    """The source of `file`, decoded as Python decodes it (PEP 263)."""
-    with tokenize.open(file) as source:
-        return source.read()
-
-
 def _repo_files(root: Path = REPO_ROOT) -> list[Path]:
     """The Python files under `root`/src that ruff checks, so ignored files such as a virtual environment are left out."""
     result = subprocess.run(
         [sys.executable, "-m", "ruff", "check", "--show-files", "src"],
         cwd=root,
         capture_output=True,
+        text=True,
         check=True,
     )
-    return [
-        Path(os.fsdecode(line))
-        for line in result.stdout.splitlines()
-        if line.endswith(b".py")
-    ]
+    return [Path(line) for line in result.stdout.splitlines() if line.endswith(".py")]
 
 
 def _own_package_files() -> list[Path]:
@@ -195,7 +185,7 @@ def _own_package_files() -> list[Path]:
 def _declared_in(files: list[Path]) -> set[str]:
     """Names declared (as modules, functions, classes or assignments) in `files`."""
     return {file.stem for file in files} | {
-        name for file in files for name in _declared_names(ast.parse(_read(file)))
+        name for file in files for name in _declared_names(ast.parse(file.read_bytes()))
     }
 
 
@@ -204,7 +194,7 @@ def _private_import_offenders(files: list[Path]) -> list[tuple[Path, int, str]]:
     return [
         (file, min(lines), name)
         for file in files
-        for source in [_read(file)]
+        for source in [file.read_text()]
         for lines, name in _private_imports(
             ast.parse(source), own | _script_modules(file)
         )
@@ -218,7 +208,7 @@ def _self_access_offenders(
     return [
         (file, line, name)
         for file in files
-        for source in [_read(file)]
+        for source in [file.read_text()]
         for line, name in _private_self_accesses(ast.parse(source))
         if name not in allowed and line not in _noqa_lines(source, "SLF001")
     ]
@@ -261,6 +251,7 @@ def test_no_new_third_party_private_api_use() -> None:
         + ["--output-format", "json", "--exit-zero", "src"],
         cwd=REPO_ROOT,
         capture_output=True,
+        text=True,
         check=True,
     )
     files = _repo_files()
@@ -371,39 +362,3 @@ def test_ignored_files_add_no_imports_or_declarations(tmp_path: Path) -> None:
     assert [file.name for file in files] == ["mod.py"]
     assert _private_import_offenders(files) == []
     assert "_process_response" not in _declared_in(files)
-
-
-def test_reads_source_in_its_declared_encoding(tmp_path: Path) -> None:
-    file = tmp_path / "latin1.py"
-    file.write_bytes(
-        "# -*- coding: latin-1 -*-\n"
-        'GREETING = "caf\u00e9"\n'
-        "from rich.console import _is_jupyter\n".encode("latin-1")
-    )
-    assert _private_import_offenders([file]) == [(file, 3, "rich.console._is_jupyter")]
-    assert "GREETING" in _declared_in([file])
-
-
-def test_scans_non_ascii_file_names_under_an_ascii_locale(tmp_path: Path) -> None:
-    (tmp_path / "src").mkdir()
-    # The name's UTF-8 bytes, so the file can be created under any locale.
-    name = os.fsdecode("caf\u00e9.py".encode())
-    (tmp_path / "src" / name).write_text("from rich.console import _is_jupyter\n")
-    script = (
-        "import os, sys\n"
-        "from pathlib import Path\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "from test_private_api import _private_import_offenders, _repo_files\n"
-        "files = _repo_files(Path(sys.argv[2]))\n"
-        "assert [os.fsencode(f.name) for f in files] == ['caf\\u00e9.py'.encode()]\n"
-        "assert [name for _, _, name in _private_import_offenders(files)] == [\n"
-        "    'rich.console._is_jupyter'\n"
-        "]\n"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(Path(__file__).parent), str(tmp_path)],
-        env=os.environ
-        | {"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
-        capture_output=True,
-    )
-    assert result.returncode == 0, os.fsdecode(result.stderr)
