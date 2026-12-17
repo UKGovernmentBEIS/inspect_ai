@@ -13593,7 +13593,7 @@ var import_react = /* @__PURE__ */ __toESM(require_react(), 1);
 var import_client = require_client();
 // src/client/jsonParseWorker.ts
 configureJsonParseWorker(new URL("json-parse.worker.js", import.meta.url).href);
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/IsRestoringProvider.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/IsRestoringProvider.js
 var IsRestoringContext = import_react.createContext(false);
 /**
 * If you are using `PersistQueryClientProvider`, you can also use the `useIsRestoring` hook alongside it to
@@ -13603,7 +13603,7 @@ var IsRestoringContext = import_react.createContext(false);
 */
 var useIsRestoring = () => import_react.useContext(IsRestoringContext);
 IsRestoringContext.Provider;
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryClientProvider.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryClientProvider.js
 /**
 * The context that `useQueryClient` reads from. `QueryClientProvider` is the normal way to set it.
 */
@@ -13652,7 +13652,7 @@ var QueryClientProvider = ({ client, children }) => {
 		children
 	});
 };
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryErrorResetBoundary.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryErrorResetBoundary.js
 /**
 * Creates the value shared through the boundary's context, which tracks whether a reset was
 * requested.
@@ -13712,7 +13712,7 @@ var QueryErrorResetBoundaryContext = import_react.createContext(createValue());
 * ```
 */
 var useQueryErrorResetBoundary = () => import_react.useContext(QueryErrorResetBoundaryContext);
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/subscribable.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/subscribable.js
 /**
 * The base class behind everything in Query that you can subscribe to: `QueryCache`, `MutationCache`,
 * the observers, and the `FocusManager`/`OnlineManager` behind `focusManager` and `onlineManager`.
@@ -13764,7 +13764,7 @@ var Subscribable = class {
 	*/
 	onUnsubscribe() {}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/focusManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/focusManager.js
 /**
 * The `FocusManager` manages the focus state within TanStack Query.
 *
@@ -13875,7 +13875,7 @@ var FocusManager = class extends Subscribable {
 * Singleton instance of {@link FocusManager}, used to manage and observe the focus state within TanStack Query.
 */
 var focusManager = new FocusManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/timeoutManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/timeoutManager.js
 var defaultTimeoutProvider = {
 	setTimeout: (callback, delay) => setTimeout(callback, delay),
 	clearTimeout: (timeoutId) => clearTimeout(timeoutId),
@@ -14027,7 +14027,7 @@ var timeoutManager = new TimeoutManager();
 function systemSetTimeoutZero(callback) {
 	setTimeout(callback, 0);
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/utils.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/utils.js
 /**
 * @deprecated use `environmentManager.isServer()` instead.
 */
@@ -14383,14 +14383,14 @@ function addConsumeAwareSignal(object, getSignal, onCancelled, internalSignal) {
 	});
 	return object;
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/environmentManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/environmentManager.js
 var isServerFn = () => isServer$1;
 /**
 * Returns whether the current runtime should be treated as a server environment.
 * @returns `true` if the runtime is treated as a server.
 */
 var isServer = () => isServerFn();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/infiniteQueryBehavior.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/infiniteQueryBehavior.js
 /**
 * Creates the behavior that fetches the pages of an infinite query: the next or previous page for
 * `fetchNextPage`/`fetchPreviousPage`, or all pages again from the start on a refetch.
@@ -14511,7 +14511,7 @@ function hasPreviousPage(options, data) {
 	if (!data || !options.getPreviousPageParam) return false;
 	return getPreviousPageParam(options, data) != null;
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/notifyManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/notifyManager.js
 /**
 * Default scheduling function used by the notify manager.
 * Schedules the callback with the system's `setTimeout(callback, 0)`.
@@ -14637,7 +14637,7 @@ function createNotifyManager() {
 * Handles scheduling and batching callbacks in TanStack Query.
 */
 var notifyManager = createNotifyManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/removable.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/removable.js
 /**
 * The base class for cache entries that are garbage collected once nothing is using them —
 * `Query` and `Mutation` both extend it. `gcTime` controls how long an unused entry is kept.
@@ -14680,7 +14680,7 @@ var Removable = class {
 		}
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/onlineManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/onlineManager.js
 /**
 * The `OnlineManager` manages the online state within TanStack Query. It can
 * be used to change the default event listeners or to manually change the
@@ -14776,7 +14776,7 @@ var OnlineManager = class extends Subscribable {
 * Singleton instance of {@link OnlineManager}, used to manage and observe the online state within TanStack Query.
 */
 var onlineManager = new OnlineManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/retryer.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/retryer.js
 /**
 * The default `retryDelay`: doubles with every failure, starting at 1 second, up to 30 seconds.
 * @param failureCount - The number of failures so far.
@@ -14927,7 +14927,7 @@ function createRetryer(config) {
 		}
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/query.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/query.js
 /**
 * Represents a single cached query. A `Query` holds the query's key, options,
 * state (data/error/status), and the observers currently subscribed to it.
@@ -15537,7 +15537,7 @@ function getDefaultState$1(options) {
 		fetchStatus: "idle"
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/queryObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/queryObserver.js
 /**
 * A `QueryObserver` watches a single query in the `QueryCache` and computes a
 * `QueryObserverResult` from its state, recomputing and notifying subscribers
@@ -16050,7 +16050,7 @@ function shouldFetchOptionally(query, prevQuery, options, prevOptions) {
 function isStale(query, options) {
 	return resolveQueryValue(options.enabled, query) !== false && query.isStaleByTime(resolveQueryValue(options.staleTime, query));
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/infiniteQueryObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/infiniteQueryObserver.js
 /**
 * An `InfiniteQueryObserver` extends `QueryObserver` to observe and switch
 * between infinite queries. It augments the base `QueryObserverResult` with
@@ -16177,7 +16177,7 @@ var InfiniteQueryObserver = class extends QueryObserver {
 		};
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/mutation.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/mutation.js
 /**
 * Represents a single mutation attempt. A `Mutation` holds the mutation's
 * options, state (data/error/status), and the `MutationObserver`s currently
@@ -16486,7 +16486,7 @@ function getDefaultState() {
 		submittedAt: 0
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/mutationCache.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/mutationCache.js
 /**
 * The `MutationCache` is the storage for mutations.
 *
@@ -16720,7 +16720,7 @@ var MutationCache = class extends Subscribable {
 function scopeFor(mutation) {
 	return mutation.options.scope?.id;
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/mutationObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/mutationObserver.js
 /**
 * Observes a single mutation and derives a `MutationObserverResult` from it.
 * A framework hook like `useMutation` creates one `MutationObserver` per hook
@@ -16775,7 +16775,7 @@ var MutationObserver$1 = class extends Subscribable {
 	setOptions(options) {
 		const prevOptions = this.options;
 		this.options = this.#client.defaultMutationOptions(options);
-		if (!shallowEqualObjects(this.options, prevOptions)) this.#client.getMutationCache().notify({
+		if (prevOptions && !shallowEqualObjects(this.options, prevOptions)) this.#client.getMutationCache().notify({
 			type: "observerOptionsUpdated",
 			mutation: this.#currentMutation,
 			observer: this
@@ -16911,7 +16911,7 @@ var MutationObserver$1 = class extends Subscribable {
 		});
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/queryCache.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/queryCache.js
 /**
 * The `QueryCache` is the storage mechanism for TanStack Query. It stores all the data, meta
 * information, and state of the queries it contains.
@@ -17143,7 +17143,7 @@ var QueryCache = class extends Subscribable {
 		});
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/queryClient.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/queryClient.js
 /**
 * `QueryClient` is used to interact with a cache of queries and mutations. It owns a
 * `QueryCache` and a `MutationCache` (creating default ones if none are passed in) and holds
@@ -17316,7 +17316,8 @@ var QueryClient = class {
 	* via {@link QueryClient#getQueryData}, in place.
 	* @param queryKey - The query key to set data for.
 	* @param updater - Either the new data, or a function that receives the current data (which
-	* may be `undefined`) and returns the new data.
+	* may be `undefined`) and returns the new data. The new data can be `null` if the query data
+	* type includes `null`.
 	* @param options - Set `updatedAt` to override the timestamp the written data is recorded with.
 	* @returns The data that was written, or `undefined` if the updater returned `undefined` — in that case
 	* the write is skipped and the cache is left unchanged.
@@ -17865,7 +17866,7 @@ var QueryClient = class {
 		this.#mutationCache.clear();
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/errorBoundaryUtils.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/errorBoundaryUtils.js
 /**
 * Turns off `retryOnMount` for a query that throws its errors (with `suspense` or `throwOnError`),
 * unless the error boundary has been reset, so a remount doesn't retry the failed query before the
@@ -17901,7 +17902,7 @@ var useClearResetErrorBoundary = (errorResetBoundary) => {
 var getHasError = ({ result, errorResetBoundary, throwOnError, query, suspense }) => {
 	return result.isError && !errorResetBoundary.isReset() && !result.isFetching && query && (suspense && result.data === void 0 || shouldThrowError(throwOnError, [result.error, query]));
 };
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/suspense.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/suspense.js
 /**
 * Raises `staleTime` and a numeric `gcTime` to at least 1000ms when `suspense` is enabled, so a
 * component that remounts after suspending doesn't refetch right away or find the query garbage
@@ -17935,7 +17936,7 @@ var shouldSuspend = (defaultedOptions, result) => defaultedOptions?.suspense && 
 var fetchOptimistic = (defaultedOptions, observer, errorResetBoundary) => observer.fetchOptimistic(defaultedOptions).catch(() => {
 	errorResetBoundary.clearReset();
 });
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useBaseQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useBaseQuery.js
 /**
 * Base implementation shared by `useQuery`, `useInfiniteQuery`, `useSuspenseQuery`, and
 * `useSuspenseInfiniteQuery`.
@@ -17981,11 +17982,11 @@ function useBaseQuery(options, Observer, queryClient) {
 	})) throw result.error;
 	return !defaultedOptions.notifyOnChangeProps ? observer.trackResult(result) : result;
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useQuery.js
 function useQuery(options, queryClient) {
 	return useBaseQuery(options, QueryObserver, queryClient);
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useMutation.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useMutation.js
 /**
 * Unlike queries, mutations are typically used to create/update/delete data or perform server side-effects.
 * `useMutation` is the hook for that.
@@ -18171,7 +18172,7 @@ function useMutation(options, queryClient) {
 		mutateAsync: result.mutate
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useInfiniteQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useInfiniteQuery.js
 function useInfiniteQuery(options, queryClient) {
 	return useBaseQuery(options, InfiniteQueryObserver, queryClient);
 }
@@ -18853,7 +18854,7 @@ var AutocompleteInput = (t0) => {
 					e_1.stopPropagation();
 					onCommit?.();
 				} else if (e_1.key === "ArrowDown" || e_1.key === "ArrowUp") {
-					const hasOptions = suggestions.some(_temp2$74);
+					const hasOptions = suggestions.some(_temp2$73);
 					if (filteredSuggestions.length > 0 || hasOptions) {
 						e_1.preventDefault();
 						e_1.stopPropagation();
@@ -19084,7 +19085,7 @@ var AutocompleteInput = (t0) => {
 function _temp$124(s) {
 	return s !== null;
 }
-function _temp2$74(s_1) {
+function _temp2$73(s_1) {
 	return s_1 !== null;
 }
 function _temp3$52(prev) {
@@ -31616,7 +31617,7 @@ var usePrismHighlight = (containerRef, contentLength) => {
 					if (!cancelled) highlightCodeBlocks(container, highlightElement);
 				});
 				observer = new MutationObserver((mutations) => {
-					if (mutations.some(_temp2$73)) highlightCodeBlocks(container, highlightElement);
+					if (mutations.some(_temp2$72)) highlightCodeBlocks(container, highlightElement);
 				});
 				observer.observe(container, {
 					childList: true,
@@ -31648,7 +31649,7 @@ function _temp$121(node) {
 	if (node instanceof Element) return node.querySelector("pre code") || node.matches("pre code");
 	return false;
 }
-function _temp2$73(mutation) {
+function _temp2$72(mutation) {
 	if (mutation.type === "childList") return Array.from(mutation.addedNodes).some(_temp$121);
 	return false;
 }
@@ -32559,7 +32560,7 @@ var foldCase = (text) => /[^\0-\x7f]/.test(text) ? text.replaceAll("İ", "i").to
 				const grown = changes.reduce(_temp$119, 0);
 				const row = container.closest("[data-index]");
 				if (row && row.getBoundingClientRect().bottom - grown <= viewportTop) return;
-				changes.sort(_temp2$72);
+				changes.sort(_temp2$71);
 				let grownAbove = 0;
 				let compensation = 0;
 				for (const { target, delta } of changes) {
@@ -32603,7 +32604,7 @@ var anchoredNatively = (container, scroller) => {
 function _temp$119(sum, change) {
 	return sum + change.delta;
 }
-function _temp2$72(a, b) {
+function _temp2$71(a, b) {
 	return a.target.getBoundingClientRect().top - b.target.getBoundingClientRect().top;
 }
 // ../../packages/react/src/hooks/useResizeObserver.ts
@@ -32749,7 +32750,7 @@ var TextChunks = (t0) => {
 	useChildScrollAnchoring(ref, text);
 	let t1;
 	if ($[0] !== text) {
-		t1 = splitTextChunks(text).map(_temp2$71);
+		t1 = splitTextChunks(text).map(_temp2$70);
 		$[0] = text;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -32797,7 +32798,7 @@ var measureCharsPerLine = (element, width) => {
 function _temp$118(entry) {
 	if (entry.target instanceof HTMLElement && entry.contentRect.width > 0 && entry.target.style.getPropertyValue(kCharsPerLine) === "") entry.target.style.setProperty(kCharsPerLine, String(measureCharsPerLine(entry.target, entry.contentRect.width)));
 }
-function _temp2$71(chunk, index) {
+function _temp2$70(chunk, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: ChunkedText_module_default.chunk,
 		style: chunkSize(chunk.text.length, chunk.lines),
@@ -41521,7 +41522,7 @@ var useBreadcrumbTruncation = (segments, containerRef) => {
 					replaceMeasurementItems(testElement, [
 						firstSegment.text,
 						"...",
-						...segments.slice(segments.length - 1 - endCount, -1).map(_temp2$70),
+						...segments.slice(segments.length - 1 - endCount, -1).map(_temp2$69),
 						lastSegment.text
 					]);
 					if (testElement.scrollWidth <= containerWidth) {
@@ -41562,7 +41563,7 @@ var useBreadcrumbTruncation = (segments, containerRef) => {
 function _temp$117(segment) {
 	return segment.text;
 }
-function _temp2$70(segment_0) {
+function _temp2$69(segment_0) {
 	return segment_0.text;
 }
 // ../../packages/react/src/hooks/useChromeNavOwnership.ts
@@ -41862,14 +41863,22 @@ var SCROLL_RELEASE_KEYS = /* @__PURE__ */ new Set([
 * scroll the list back to the selection. Fold anything that should reveal
 * again (a new sort, say) into the key.
 */ function useRevealSelection(selectedKey, rows, keyOf, reveal) {
-	const $ = (0, import_compiler_runtime.c)(6);
+	const $ = (0, import_compiler_runtime.c)(7);
 	const keyOfRef = useLatestRef(keyOf);
 	const revealRef = useLatestRef(reveal);
 	const revealedKey = (0, import_react.useRef)(null);
 	let t0;
-	let t1;
-	if ($[0] !== keyOfRef || $[1] !== revealRef || $[2] !== rows || $[3] !== selectedKey) {
+	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
 		t0 = () => {
+			revealedKey.current = null;
+		};
+		$[0] = t0;
+	} else t0 = $[0];
+	useUnmount(t0);
+	let t1;
+	let t2;
+	if ($[1] !== keyOfRef || $[2] !== revealRef || $[3] !== rows || $[4] !== selectedKey) {
+		t1 = () => {
 			if (!selectedKey) {
 				revealedKey.current = null;
 				return;
@@ -41879,23 +41888,23 @@ var SCROLL_RELEASE_KEYS = /* @__PURE__ */ new Set([
 			revealedKey.current = index < 0 ? null : selectedKey;
 			if (index >= 0) revealRef.current(index);
 		};
-		t1 = [
+		t2 = [
 			selectedKey,
 			rows,
 			keyOfRef,
 			revealRef
 		];
-		$[0] = keyOfRef;
-		$[1] = revealRef;
-		$[2] = rows;
-		$[3] = selectedKey;
-		$[4] = t0;
+		$[1] = keyOfRef;
+		$[2] = revealRef;
+		$[3] = rows;
+		$[4] = selectedKey;
 		$[5] = t1;
+		$[6] = t2;
 	} else {
-		t0 = $[4];
 		t1 = $[5];
+		t2 = $[6];
 	}
-	(0, import_react.useEffect)(t0, t1);
+	(0, import_react.useEffect)(t1, t2);
 }
 // ../../packages/react/src/hooks/useAnimationFrameLoop.ts
 /**
@@ -42978,7 +42987,7 @@ var TabPanels = (t0) => {
 	const t2 = `${id}-content`;
 	let t3;
 	if ($[2] !== tabs) {
-		t3 = tabs.map(_temp2$69);
+		t3 = tabs.map(_temp2$68);
 		$[2] = tabs;
 		$[3] = t3;
 	} else t3 = $[3];
@@ -43076,7 +43085,7 @@ function _temp$116(e) {
 		e.currentTarget.click();
 	}
 }
-function _temp2$69(tab, index) {
+function _temp2$68(tab, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 		...tab.props,
 		index
@@ -44076,15 +44085,15 @@ var scrollable = (overflow) => overflow === "auto" || overflow === "scroll" || o
 	}
 	return scrollers;
 }
+var visibleTop = (el) => el.getBoundingClientRect().top + (parseFloat(getComputedStyle(el).scrollPaddingTop) || 0);
 /** The vertical band of the window through which a range can be seen: the
 *  overlap of its vertical scroll ancestors' boxes and the window. */ function viewBand(range) {
 	let top = 0;
 	let bottom = window.innerHeight;
 	for (const { el, y } of scrollAncestors(range.startContainer)) {
 		if (!y) continue;
-		const box = el.getBoundingClientRect();
-		top = Math.max(top, box.top);
-		bottom = Math.min(bottom, box.bottom);
+		top = Math.max(top, visibleTop(el));
+		bottom = Math.min(bottom, el.getBoundingClientRect().bottom);
 	}
 	return {
 		top,
@@ -44105,8 +44114,9 @@ function isRangeAboveView(range) {
 	for (const { el, x, y } of scrollAncestors(range.startContainer)) {
 		const rect = range.getBoundingClientRect();
 		const box = el.getBoundingClientRect();
+		const top = visibleTop(el);
 		const options = {};
-		if (y && (rect.top < box.top || rect.bottom > box.bottom)) options.top = el.scrollTop + rect.top - box.top - (box.height - rect.height) / 2;
+		if (y && (rect.top < top || rect.bottom > box.bottom)) options.top = el.scrollTop + rect.top - top - (box.bottom - top - rect.height) / 2;
 		if (x && (rect.left < box.left || rect.right > box.right)) options.left = el.scrollLeft + rect.left - box.left - (box.width - rect.width) / 2;
 		if (options.top !== void 0 || options.left !== void 0) el.scrollTo(options);
 	}
@@ -47782,7 +47792,7 @@ var Decompress = /* @__PURE__ */ function() {
 }();
 // src/client/remote/decompression.worker.ts?worker&url
 var decompression_worker_default = new URL("decompression.worker.js", import.meta.url).href;
-// ../../node_modules/.pnpm/fflate@0.8.3/node_modules/fflate/esm/browser.js
+// ../../node_modules/.pnpm/fflate@0.8.4/node_modules/fflate/esm/browser.js
 var u8 = Uint8Array;
 var u16 = Uint16Array;
 var i32 = Int32Array;
@@ -47962,11 +47972,12 @@ var ec = [
 	,
 	"no callback",
 	"invalid UTF-8 data",
-	"extra field too long",
+	"invalid extra field",
 	"date not in range 1980-2099",
 	"filename too long",
 	"stream finishing",
-	"invalid zip data"
+	"invalid zip data",
+	"comment too long"
 ];
 var err = function(ind, msg, nt) {
 	var e = new Error(msg || ec[ind]);
@@ -47976,11 +47987,11 @@ var err = function(ind, msg, nt) {
 	return e;
 };
 var inflt = function(dat, st, buf, dict) {
-	var sl = dat.length, dl = dict ? dict.length : 0;
-	if (!sl || st.f && !st.l) return buf || new u8(0);
-	var noBuf = !buf;
-	var resize = noBuf || st.i != 2;
-	var noSt = st.i;
+	var sl = dat.length, dl = dict ? dict.length : 0, tbts = sl * 8;
+	var noBuf = !buf, fst = st.i;
+	var resize = noBuf || fst != 2;
+	var final = st.f || 0, pos = st.p || 0, bt = st.b || 0, lm = st.l, dm = st.d, lbt = st.m, dbt = st.n;
+	if (!sl || final && !lm) return noBuf ? new u8(0) : buf.subarray(0, st.b || 0);
 	if (noBuf) buf = new u8(sl * 3);
 	var cbuf = function(l) {
 		var bl = buf.length;
@@ -47990,8 +48001,6 @@ var inflt = function(dat, st, buf, dict) {
 			buf = nbuf;
 		}
 	};
-	var final = st.f || 0, pos = st.p || 0, bt = st.b || 0, lm = st.l, dm = st.d, lbt = st.m, dbt = st.n;
-	var tbts = sl * 8;
 	do {
 		if (!lm) {
 			final = bits(dat, pos, 1);
@@ -48000,11 +48009,11 @@ var inflt = function(dat, st, buf, dict) {
 			if (!type) {
 				var s = shft(pos) + 4, l = dat[s - 4] | dat[s - 3] << 8, t = s + l;
 				if (t > sl) {
-					if (noSt) err(0);
+					if (fst) err(0);
 					break;
 				}
 				if (resize) cbuf(bt + l);
-				buf.set(dat.subarray(s, t), bt);
+				buf.set(dat.subarray(s, Math.min(t, s + buf.length - bt)), bt);
 				st.b = bt += l, st.p = pos = t * 8, st.f = final;
 				continue;
 			} else if (type == 1) lm = flrm, dm = fdrm, lbt = 9, dbt = 5;
@@ -48038,7 +48047,7 @@ var inflt = function(dat, st, buf, dict) {
 				dm = hMap(dt, dbt, 1);
 			} else err(1);
 			if (pos > tbts) {
-				if (noSt) err(0);
+				if (fst) err(0);
 				break;
 			}
 		}
@@ -48049,7 +48058,7 @@ var inflt = function(dat, st, buf, dict) {
 			var c = lm[bits16(dat, pos) & lms], sym = c >> 4;
 			pos += c & 15;
 			if (pos > tbts) {
-				if (noSt) err(0);
+				if (fst) err(0);
 				break;
 			}
 			if (!c) err(2);
@@ -48073,7 +48082,7 @@ var inflt = function(dat, st, buf, dict) {
 					dt += bits16(dat, pos) & (1 << b) - 1, pos += b;
 				}
 				if (pos > tbts) {
-					if (noSt) err(0);
+					if (fst) err(0);
 					break;
 				}
 				if (resize) cbuf(bt + 131072);
@@ -48088,7 +48097,7 @@ var inflt = function(dat, st, buf, dict) {
 		}
 		st.l = lm, st.p = lpos, st.b = bt, st.f = final;
 		if (lm) final = 1, st.m = lbt, st.d = dm, st.n = dbt;
-	} while (!final);
+	} while (!final && (resize || bt < buf.length));
 	return bt != buf.length && noBuf ? slc(buf, 0, bt) : buf.subarray(0, bt);
 };
 var et = /*#__PURE__*/ new u8(0);
@@ -48122,7 +48131,12 @@ var Inflate = /* @__PURE__ */ function() {
 		var bts = this.s.b;
 		var dt = inflt(this.p, this.s, this.o);
 		this.ondata(slc(dt, bts, this.s.b), this.d);
-		this.o = slc(dt, this.s.b - 32768), this.s.b = this.o.length;
+		this.o = new u8(dt.buffer, dt.byteOffset);
+		if (this.s.b > 262144) {
+			var w = this.o.subarray(this.s.b - 32768, this.s.b);
+			if (this.o.length > 0xfffff) this.o = new u8(524288);
+			this.o.set(w), this.s.b = 32768;
+		}
 		this.p = slc(this.p, this.s.p / 8 | 0), this.s.p &= 7;
 	};
 	/**
@@ -50576,7 +50590,7 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 			Promise.resolve().then(() => navigator.clipboard.writeText(toClipboardJson(value))).then(() => {
 				setCopied(true);
 				setTimeout(() => setCopied(false), COPIED_FEEDBACK_MS);
-			}).catch(_temp2$68);
+			}).catch(_temp2$67);
 		};
 		$[6] = value;
 		$[7] = t5;
@@ -50678,7 +50692,7 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 				entries.length > limit && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
 					type: "button",
 					className: TreeNode_module_default.showMore,
-					onClick: () => setLimit(_temp4$35),
+					onClick: () => setLimit(_temp4$34),
 					children: [
 						"Show",
 						" ",
@@ -50708,7 +50722,7 @@ TreeNode$1.displayName = "TreeNode";
 function _temp$113(e) {
 	return !e;
 }
-function _temp2$68(error) {
+function _temp2$67(error) {
 	console.error("Failed to copy:", error);
 }
 function _temp3$50(entry) {
@@ -50717,7 +50731,7 @@ function _temp3$50(entry) {
 		value: entry.value
 	}, entry.id);
 }
-function _temp4$35(l) {
+function _temp4$34(l) {
 	return l + CHUNK_SIZE;
 }
 // src/client/storage/index.ts
@@ -51466,7 +51480,7 @@ var FetchEngine = class {
 	* depth is read straight off the rows (no per-store probes). `rows` is
 	* the just-activated row list when the listing was persisted; a
 	* cache-only activation has no store to read depth from, so everything
-	* counts as missing (matching the db-less behavior before).
+	* counts as missing.
 	*/ missingAtDepth(full, rows, kind) {
 		if (rows === void 0) return full;
 		const byName = new Map(rows.map((row) => [row.name, row]));
@@ -57387,6 +57401,13 @@ var compareText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 		const record = this.logs.get(filePath);
 		return Promise.resolve(record ? fromLogRecord(record) : null);
 	}
+	readLog(filePath) {
+		const record = this.logs.get(filePath);
+		return Promise.resolve({
+			row: record ? fromLogRecord(record) : null,
+			summaries: (this.summaries.get(filePath) ?? []).map((stored) => stored.summary)
+		});
+	}
 	readLogRows(filePaths) {
 		const result = {};
 		for (const filePath of filePaths) {
@@ -57592,6 +57613,20 @@ var byPath = (records) => new Map(records.map((record) => [record.file_path, rec
 			log$6.error(`Error retrieving log row for ${filePath}:`, error);
 			return null;
 		}
+	}
+	/**
+	* A log's row and sample summaries from one transaction, so the summaries
+	* are the ones ingested with that row's header.
+	*/ async readLog(filePath) {
+		const db = this.db;
+		return db.transaction("r", db.logs, db.sample_summaries, async () => {
+			const record = await db.logs.where("file_path").equals(filePath).first();
+			const summaries = await db.sample_summaries.where("file_path").equals(filePath).toArray();
+			return {
+				row: record ? fromLogRecord(record) : null,
+				summaries: summaries.map((stored) => stored.summary)
+			};
+		});
 	}
 	async readLogRows(filePaths) {
 		try {
@@ -57835,19 +57870,20 @@ var listingRefetcher = (keyRoot) => serialRefetcher(() => refetchListings(keyRoo
 });
 var logListings = listingRefetcher(databaseLogsListingKeyRoot);
 var sampleListings = listingRefetcher(samplesListingKeyRoot);
+var logEntries = listingRefetcher(logEntryKeyRoot);
 /** The rows the log list reads have changed. */ var logRowsChanged = () => {
 	logListings.changed();
 };
 /** The rows the sample lists read have changed. */ var sampleRowsChanged = () => {
 	sampleListings.changed();
 };
-var namesFile = (scope) => typeof scope === "object" && scope !== null && "file" in scope && typeof scope.file === "string";
+/** A stored log's row or its sample summaries have changed. */ var storedLogsChanged = () => {
+	logEntries.changed();
+};
 var shownLog = (queryKey) => {
 	if (!Array.isArray(queryKey)) return;
 	const [root, kind, , subject] = queryKey;
-	if (root !== "log_data") return;
-	if (kind === logEntryKeyRoot[1]) return typeof subject === "string" ? subject : void 0;
-	if (kind === samplesListingKeyRoot[1]) return namesFile(subject) ? subject.file : void 0;
+	return root === logEntryKeyRoot[0] && kind === logEntryKeyRoot[1] && typeof subject === "string" ? subject : void 0;
 };
 /**
 * Call `forget` with a log once the query cache has dropped the last entry
@@ -57872,6 +57908,16 @@ var shownLog = (queryKey) => {
 var log$5 = createLogger("databaseInstance");
 var current$1 = null;
 var opening = null;
+var awaitedOpen = () => {
+	let announce = () => {};
+	return {
+		database: new Promise((resolve) => {
+			announce = resolve;
+		}),
+		announce
+	};
+};
+var opened = awaitedOpen();
 /**
 * Open the app database once and share the handle; concurrent callers
 * coalesce onto the in-flight open, and a failed open clears it so the next
@@ -57882,7 +57928,12 @@ var opening = null;
 	opening ??= (inMemory ? Promise.resolve(OpenDatabase.openInMemory()) : OpenDatabase.open()).then((db) => {
 		current$1 = db;
 		opening = null;
-		const stops = [db.onLogRowsChanged(logRowsChanged), db.onSampleSummariesChanged(sampleRowsChanged)];
+		opened.announce(db);
+		const stops = [
+			db.onLogRowsChanged(logRowsChanged),
+			db.onSampleSummariesChanged(sampleRowsChanged),
+			db.onLogRowsChanged(storedLogsChanged)
+		];
 		if (inMemory) stops.push(onLogLeftCache((logFile) => {
 			db.clearCacheForFile(logFile).catch((error) => {
 				log$5.error(`Failed to forget ${logFile}:`, error);
@@ -57895,7 +57946,11 @@ var opening = null;
 	});
 	return opening;
 }
-/** The shared open handle, or null before the first successful open. */ var currentDatabase = () => current$1;
+/**
+* The session's database, once activation has opened it. Readers wait here
+* and never open one themselves: only activation knows where the session's
+* database lives. A failed open leaves them waiting for the retry.
+*/ var sessionDatabase = () => opened.database;
 // src/log_data/listingSync.ts
 /**
 * Directory discovery: list the log dir, diff it against the engine's known
@@ -57953,7 +58008,6 @@ var opening = null;
 	});
 };
 // src/log_data/samplesListing.ts
-var EMPTY_ROWS = [];
 /** The whole key family for a dir. */ var samplesListingDirKey = (logDir) => [...samplesListingKeyRoot, logDir];
 var samplesListingKey = (params) => [
 	...samplesListingDirKey(params.logDir),
@@ -57961,32 +58015,18 @@ var samplesListingKey = (params) => [
 	params.limit ?? null,
 	params.cursor ?? null
 ];
-var logContext = (header) => header === void 0 ? {} : {
-	created: header.eval.created,
-	task: header.eval.task,
-	model: header.eval.model,
-	status: header.status
-};
 var rowContext = (row) => row === void 0 ? {} : {
 	created: row.header?.eval.created,
 	task: row.task ?? void 0,
 	model: row.model,
 	status: row.status
 };
-/** Assemble listing rows from a prepared payload's parts (the sink's push
-*  path — the db read below produces the same shape). */ var toSamplesListingRows = (logFile, header, summaries) => summaries.map(({ summary, derived }) => ({
-	logFile,
-	summary,
-	derived,
-	log: logContext(header)
-}));
 var pageOf = (rows, params) => {
 	const start = params.cursor === void 0 ? 0 : Number(params.cursor);
 	return params.limit === void 0 && start === 0 ? rows : rows.slice(start, params.limit === void 0 ? void 0 : start + params.limit);
 };
 var readSamplesListing = async (params) => {
-	const db = currentDatabase();
-	if (!db) return queryClient.getQueryData(samplesListingKey(params)) ?? EMPTY_ROWS;
+	const db = await sessionDatabase();
 	const records = await db.readSampleSummaries(params.scope);
 	const files = [...new Set(records.map((record) => record.file_path))];
 	const rows = await db.readLogRows(files);
@@ -57998,11 +58038,7 @@ var readSamplesListing = async (params) => {
 		log: contexts.get(record.file_path) ?? {}
 	})), params);
 };
-/**
-* File scopes must use the LISTED name (the key the store and the sink's
-* pushes use) — callers with a route-form file resolve it first
-* (`resolveLogKey`). Prefix scopes are absolute paths.
-*/ var useSamplesListing = (params) => {
+var useSamplesListing = (params) => {
 	const $ = (0, import_compiler_runtime.c)(7);
 	let t0;
 	if ($[0] !== params) {
@@ -58033,45 +58069,13 @@ var readSamplesListing = async (params) => {
 /**
 * Non-React snapshot of a file's settled summaries (no pending merge) — for
 * the running-sample tick/finalize decisions. `logFile` must be the listed
-* name. Reads the store; falls back to the observed file-scope cache entry
-* before the database has opened.
-*/ var readSettledSummaries = async (logDir, logFile) => {
-	const scope = { file: logFile };
-	const db = currentDatabase();
-	if (db) return (await db.readSampleSummaries(scope)).map((record) => record.summary);
-	return queryClient.getQueryData(samplesListingKey({
-		logDir,
-		scope
-	}))?.map((row) => row.summary) ?? [];
+* name.
+*/ var readSettledSummaries = async (logFile) => {
+	return (await (await sessionDatabase()).readSampleSummaries({ file: logFile })).map((record) => record.summary);
 };
 /** Whether one settled sample is complete, without materializing its file's
-*  full summary list when IndexedDB is available. */ var hasCompletedSettledSummary = async (logDir, logFile, id, epoch) => {
-	const db = currentDatabase();
-	if (db) return db.hasCompletedSampleSummary(logFile, id, epoch);
-	return (await readSettledSummaries(logDir, logFile)).some((summary) => sampleIdsEqual(summary.id, id) && summary.epoch === epoch && summary.completed !== false);
-};
-/**
-* Push fresh rows into a file's observed default-page listing entry WITHOUT
-* creating one (same guard as the per-handle detail pushes). This keeps the
-* log view's running→complete handoff atomic: the status flip (header push)
-* and the settled rows land in the same update, so a sample that existed
-* only in the pending buffer never vanishes while an invalidation refetch is
-* in flight. Before the database has opened this push is the only source of
-* settled rows.
-*
-* `rows` replaces the entry outright — it must be every row for the file,
-* not a delta; use `mergeSampleSummaries` for partial/incremental updates.
-*/ var pushFileSamples = async (logDir, logFile, rows) => {
-	const key = samplesListingKey({
-		logDir,
-		scope: { file: logFile }
-	});
-	if (!queryClient.getQueryState(key)) return;
-	await queryClient.cancelQueries({
-		queryKey: key,
-		exact: true
-	});
-	queryClient.setQueryData(key, rows);
+*  full summary list. */ var hasCompletedSettledSummary = async (logFile, id, epoch) => {
+	return (await sessionDatabase()).hasCompletedSampleSummary(logFile, id, epoch);
 };
 /** Drop every samples listing entry under the dir (clear-all path). */ var removeSamplesListings = (logDir) => {
 	queryClient.removeQueries({ queryKey: samplesListingDirKey(logDir) });
@@ -58079,10 +58083,10 @@ var readSamplesListing = async (params) => {
 // src/log_data/logsContent.ts
 /**
 * The Log entity content backed by IndexedDB — one ordered row collection per
-* directory plus one per-entity key per log — mirrored into the react-query
-* cache so React consumers can subscribe. Depth is a column on the row; the
-* acquisition tiers exist only in how the write verbs below are named after
-* the payloads the engine fetches.
+* directory — mirrored into the react-query cache so React consumers can
+* subscribe. Depth is a column on the row; the acquisition tiers exist only
+* in how the write verbs below are named after the payloads the engine
+* fetches.
 *
 * The invariant for this module: IndexedDB is never written without the same
 * write landing in the cache. The `write*` / `apply*` / `clear*` seam below
@@ -58103,30 +58107,21 @@ var logKey = (logDir, name) => [
 	name
 ];
 var currentLogs = (logDir) => queryClient.getQueryData(logsKey(logDir)) ?? EMPTY_LOGS;
-var putLogs = (logDir, rows) => {
+/**
+* Replace the collection with `rows` (already-complete Log rows, e.g. read
+* back from the store). Every write of the row list goes through here. Where
+* the log list is served from it, this is the list's change signal; where
+* the list reads the database, the commit is.
+*/ var setRows = (logDir, rows) => {
 	const current = currentLogs(logDir);
 	if (rows.length === current.length && rows.every((row, i) => row === current[i])) return;
 	queryClient.setQueryData(logsKey(logDir), rows);
-	if (logsListingDatabase(logDir) === null) logRowsChanged();
+	if (isCacheOnlyListingScope(logDir)) logRowsChanged();
 };
 var newRow = (handle) => ({
 	...handle,
 	depth: "listed"
 });
-/**
-* Push a fresh row to a log's per-entity entry WITHOUT creating one: a bulk
-* backfill writing `setQueryData` unconditionally would materialize every
-* row in memory, defeating GC. Unobserved / evicted keys re-seed from
-* IndexedDB via the entry's `queryFn` on next mount.
-*/ var pushLog = (logDir, row) => {
-	const key = logKey(logDir, row.name);
-	if (queryClient.getQueryState(key)) queryClient.setQueryData(key, row);
-};
-/** Replace the collection with `rows` (already-complete Log rows, e.g. read
-*  back from the store) and refresh their observed per-entity entries. */ var setRows = (logDir, rows) => {
-	putLogs(logDir, rows);
-	for (const row of rows) pushLog(logDir, row);
-};
 /**
 * Activate a listing (cache-only): known files keep their depth/content and
 * take the listing's identity (see `withListingIdentity`); unknown files
@@ -58138,26 +58133,26 @@ var newRow = (handle) => ({
 		return existing ? withListingIdentity(existing, handle) : newRow(handle);
 	}));
 };
+var patched = (row, patch) => ({
+	...row,
+	...patch,
+	depth: maxDepth(row.depth, patch.depth ?? row.depth)
+});
 /** Merge per-file row patches into the collection (appending rows for
-*  unknown files) and refresh observed per-entity entries. Depth ratchets. */ var mergePatches = (logDir, patches) => {
+*  unknown files). Depth ratchets. */ var mergePatches = (logDir, patches) => {
 	const rows = currentLogs(logDir);
 	const seen = /* @__PURE__ */ new Set();
 	const next = rows.map((row) => {
 		const patch = patches[row.name];
 		if (patch === void 0) return row;
 		seen.add(row.name);
-		return {
-			...row,
-			...patch,
-			depth: maxDepth(row.depth, patch.depth ?? row.depth)
-		};
+		return patched(row, patch);
 	});
 	for (const [name, patch] of Object.entries(patches)) if (!seen.has(name)) next.push({
 		...newRow({ name }),
 		...patch
 	});
-	putLogs(logDir, next);
-	for (const row of next) if (row.name in patches) pushLog(logDir, row);
+	setRows(logDir, next);
 };
 /** Upsert `patches` into the collection by name (new names are appended) —
 *  the single-row-safe counterpart to `setRows`' full replace. */ var mergeRows = (logDir, patches) => mergePatches(logDir, patches);
@@ -58165,7 +58160,7 @@ var mergePreviews = (logDir, previews) => {
 	mergePatches(logDir, Object.fromEntries(Object.entries(previews).map(([name, preview]) => [name, previewTier(preview)])));
 };
 var clearCache = (logDir) => {
-	putLogs(logDir, EMPTY_LOGS);
+	setRows(logDir, EMPTY_LOGS);
 	queryClient.removeQueries({ queryKey: [...logEntryKeyRoot, logDir] });
 	removeSamplesListings(logDir);
 };
@@ -58190,16 +58185,6 @@ var clearCache = (logDir) => {
 * listing sync detects the degrade, listing reads for the dir serve from
 * the react-query cache instead of the database.
 */ var isCacheOnlyListingScope = (logDir) => cacheOnlyScopes.has(scopePrefix(logDir));
-/**
-* Where listing queries for `logDir` read their rows — an explicit,
-* scope-level decision rather than a per-query fallback:
-*
-* - a database handle: the normal dir-mode path; IndexedDB holds the
-*   replicated rows and is the row source.
-* - null: the row list above is the row source. This serves the
-*   out-of-namespace degrade (listing persistence skipped — see
-*   `serveFromRowList`) and a list mounted before the database has opened.
-*/ var logsListingDatabase = (logDir) => isCacheOnlyListingScope(logDir) ? null : currentDatabase();
 var misnamedHandle = (logDir, handles) => {
 	const prefix = scopePrefix(logDir);
 	return handles.find((handle) => !handle.name.startsWith(prefix));
@@ -58219,7 +58204,6 @@ var resetRow = (row) => newRow({
 	mtime: row.mtime
 });
 var commitListing = async (db, logDir, { deleted, invalidated, listing }, misnamed) => {
-	if (!db) return null;
 	const scope = { prefix: logDir };
 	const fromRowList = misnamed !== void 0 || isCacheOnlyListingScope(logDir);
 	const commit = db.applyListing(scope, {
@@ -58228,7 +58212,6 @@ var commitListing = async (db, logDir, { deleted, invalidated, listing }, misnam
 		listing: misnamed ? void 0 : listing
 	});
 	await (fromRowList ? commit.catch((error) => log$4.warn(`Could not apply the listing change under ${logDir}`, error)) : commit);
-	if (invalidated.length > 0) sampleRowsChanged();
 	return fromRowList ? null : db.readLogs(scope);
 };
 /**
@@ -58265,7 +58248,7 @@ var commitListing = async (db, logDir, { deleted, invalidated, listing }, misnam
 };
 var writePreviews = async (db, logDir, previews) => {
 	mergePreviews(logDir, previews);
-	if (db) await db.writeLogPreviews(previews);
+	await db.writeLogPreviews(previews);
 };
 /**
 * Prepare each payload of a flush batch on its own, so a payload the
@@ -58285,43 +58268,48 @@ var writePreviews = async (db, logDir, previews) => {
 		failures
 	};
 };
+var showFetched = async (logDir, name, { patch, summaries }) => {
+	const key = logKey(logDir, name);
+	if (!queryClient.getQueryState(key)) return;
+	await queryClient.cancelQueries({
+		queryKey: key,
+		exact: true
+	});
+	queryClient.setQueryData(key, (shown) => ({
+		row: patched(shown?.row ?? newRow({ name }), patch),
+		summaries: summaries.map((prepared) => prepared.summary)
+	}));
+};
 /**
 * Details INGESTION: normalize each transport payload into the entity
 * stores — the detailed tier onto the log row, sample summaries into their
-* own store. Cache updates land synchronously; samples rows land BEFORE the
-* row merge (the status flip is what drops a running log's pending-buffer
-* rows, so a render between the two updates must already have the settled
-* rows). Persistence is one transaction per call; its commit is what
-* refreshes the other samples listings. Resolves to the payloads that could
-* not be ingested (those logs stay at their current depth).
+* own store. Persistence is one transaction per call; its commit is what
+* refreshes the samples listings. Resolves to the payloads that could not be
+* ingested or stored (those logs stay at their current depth).
 */ var writeDetails = async (db, logDir, details) => {
 	const { prepared, failures } = prepareBatch(details);
-	await Promise.all(prepared.map(([name, file]) => pushFileSamples(logDir, name, toSamplesListingRows(name, file.header, file.summaries))));
+	await Promise.all(prepared.map(([name, file]) => showFetched(logDir, name, file)));
 	mergePatches(logDir, Object.fromEntries(prepared.map(([name, file]) => [name, file.patch])));
-	if (db) await db.writeLogDetails(Object.fromEntries(prepared));
+	try {
+		await db.writeLogDetails(Object.fromEntries(prepared));
+	} catch (error) {
+		storedLogsChanged();
+		const failure = error instanceof Error ? error : new Error(String(error));
+		for (const [name] of prepared) failures[name] = failure;
+	}
 	return failures;
 };
 var clearAll = async (db, logDir) => {
 	clearCache(logDir);
-	if (db) await db.clearAllData();
-};
-var invalidateOnRowSeed = () => {
-	logRowsChanged();
-	sampleRowsChanged();
+	await db.clearAllData();
 };
 /**
 * The seam as a fetch-engine sink: the write surface bound to a directory and
 * its database. Built at the composition root so the engine stays
 * framework-free (it sees callbacks, not this react-query-backed module).
 */ var createLogsContentSink = (db, logDir) => ({
-	replaceRows: (rows) => {
-		setRows(logDir, rows);
-		invalidateOnRowSeed();
-	},
-	mergeRows: (patches) => {
-		mergeRows(logDir, patches);
-		invalidateOnRowSeed();
-	},
+	replaceRows: (rows) => setRows(logDir, rows),
+	mergeRows: (patches) => mergeRows(logDir, patches),
 	setListing: (handles) => setListing(logDir, handles),
 	mergePreviews: (previews) => mergePreviews(logDir, previews),
 	applyListing: (change) => applyListing(db, logDir, change),
@@ -58507,7 +58495,10 @@ var serializedSyncListing = async (logDir) => {
 */ var syncLogs = async (logDir) => {
 	if (getAppConfig().singleFileMode) return [];
 	await engineReady(logDir);
-	return serializedSyncListing(logDir);
+	const firstSync = !fetchEngine.synced();
+	const handles = await serializedSyncListing(logDir);
+	if (firstSync) logRowsChanged();
+	return handles;
 };
 // src/log_data/useFetchEngineStatus.ts
 /**
@@ -58744,15 +58735,10 @@ var useLogListing = (logDir) => {
 };
 // src/log_data/logsListingRead.ts
 var scanRows = async (logDir, prefix) => {
-	const db = logsListingDatabase(logDir);
-	if (db) {
-		const logs = await db.readLogs({ prefix });
-		if (logs === null) throw new Error(`Could not read the logs in ${prefix}`);
-		return logs;
-	}
 	if (isCacheOnlyListingScope(logDir)) return getLogRows(logDir);
-	const scope = scopePrefix(prefix);
-	return getLogRows(logDir).filter((row) => row.name.startsWith(scope));
+	const logs = await (await sessionDatabase()).readLogs({ prefix });
+	if (logs === null) throw new Error(`Could not read the logs in ${prefix}`);
+	return logs;
 };
 /**
 * Run a listing plan over `logDir`'s rows: scan the source, mark retried
@@ -58788,45 +58774,25 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 		total_count
 	};
 };
-/** Immediate subdirectories of `currentDir` with per-folder log counts. */ var deriveFolders = (rows, currentDir) => {
+var deriveFolders = (rows, currentDir) => {
 	const dirWithSlash = ensureTrailingSlash(currentDir);
-	const sortedNames = rows.map((row) => row.name).sort();
-	const lowerBound = (target) => {
-		let lo = 0;
-		let hi = sortedNames.length;
-		while (lo < hi) {
-			const mid = lo + hi >> 1;
-			const name = sortedNames[mid];
-			if (name !== void 0 && name < target) lo = mid + 1;
-			else hi = mid;
-		}
-		return lo;
-	};
-	const countWithPrefix = (prefix) => lowerBound(prefix + "￿") - lowerBound(prefix);
-	const folders = [];
-	const seen = /* @__PURE__ */ new Set();
-	for (const row of rows) {
-		const name = row.name;
+	const folders = /* @__PURE__ */ new Set();
+	for (const { name } of rows) {
 		if (isInDirectory(name, currentDir) || !name.startsWith(dirWithSlash)) continue;
 		const relativePath = directoryRelativeUrl(name, currentDir);
-		const dirName = decodeURIComponent(rootName(relativePath));
-		if (seen.has(dirName)) continue;
-		seen.add(dirName);
-		folders.push({
-			name: dirName,
-			itemCount: countWithPrefix(dirWithSlash + dirName + "/")
-		});
+		folders.add(decodeURIComponent(rootName(relativePath)));
 	}
-	return folders;
+	return [...folders];
 };
 /**
 * One scan of `logDir`'s rows producing the page-level aggregates: pending
 * anti-join input, progress/footer counts, retried presence, the sole-file
-* redirect target, and folder summaries. These are the derivations that
+* redirect target, and subfolder names. These are the derivations that
 * would otherwise force the full row list into memory beside the row query;
 * keeping them behind one read means pagination only changes this module.
 * Like `readLogsListing`, deliberately not gated on sync state.
 */ var readLogsOverview = async (logDir, view) => {
+	const synced = fetchEngine.synced();
 	const rows = computeLogsWithRetried(await scanRows(logDir, logDir));
 	const taskIds = /* @__PURE__ */ new Set();
 	let fileCount = 0;
@@ -58850,7 +58816,8 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 		startedCount,
 		retriedCount,
 		soleFileName,
-		folders: view.folderDir === void 0 ? [] : deriveFolders(rows, view.folderDir)
+		folders: view.folderDir === void 0 ? [] : deriveFolders(rows, view.folderDir),
+		synced
 	};
 };
 /**
@@ -58868,12 +58835,12 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 };
 // src/log_data/log.ts
 /**
-* One log's entity row as a per-entity, db-backed cache entry. The `queryFn`
-* is the re-seed path only (an evicted/unmounted entry re-reads its
-* IndexedDB row on remount); the sink's guarded pushes own freshness while
-* the entry is observed. `key` must be the resolved row name; idles
-* (`skipToken`, reads as loading) without one.
-*/ var useLogRow = (logDir, key) => {
+* What the database holds for one log: its row and its sample summaries,
+* read together, and read again after each commit that wrote a log row
+* (`storedLogsChanged`). The details sink shows a fetch here ahead of its
+* commit. `key` must be the listed name; idles (`skipToken`, reads as
+* loading) without one.
+*/ var useStoredLog = (logDir, key) => {
 	const $ = (0, import_compiler_runtime.c)(8);
 	const t0 = key ?? "";
 	let t1;
@@ -58885,10 +58852,7 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 	} else t1 = $[2];
 	let t2;
 	if ($[3] !== key) {
-		t2 = key === void 0 ? skipToken : async () => {
-			const db = currentDatabase();
-			return (db ? await db.readLogRow(key) : null) ?? null;
-		};
+		t2 = key === void 0 ? skipToken : async () => (await sessionDatabase()).readLog(key);
 		$[3] = key;
 		$[4] = t2;
 	} else t2 = $[4];
@@ -58908,7 +58872,7 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 };
 /**
 * One log at detailed depth: its header. `data(undefined)` when no file is
-* given (idle); `error` is a RETRIEVAL failure — the db re-seed read failing
+* given (idle); `error` is a RETRIEVAL failure — the database read failing
 * or this session's fetch of the details failing (eval errors are inside
 * `data`). Mounting is demand: each (dir, file) requests detailed
 * depth from the engine, whose read-through resolves instantly on a cached
@@ -58921,7 +58885,7 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 * needs the data to exist, so it is passive — ensure-presence only, never
 * forcing a server-cache-bypassing refresh of a cached log.
 */ var useLogHeader = (logDir, logFile, opts) => {
-	const $ = (0, import_compiler_runtime.c)(16);
+	const $ = (0, import_compiler_runtime.c)(18);
 	const demand = opts.demand;
 	const logs = useLogs(logDir);
 	let t0;
@@ -58931,9 +58895,8 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 		$[1] = logs.data;
 		$[2] = t0;
 	} else t0 = $[2];
-	const listed = t0;
-	const key = logFile === void 0 ? void 0 : listed?.name ?? logFile;
-	const row_0 = useLogRow(logDir, key);
+	const key = logFile === void 0 ? void 0 : t0?.name ?? logFile;
+	const stored = useStoredLog(logDir, key);
 	const fetchError = useDetailsFetchError(key);
 	let t1;
 	let t2;
@@ -58980,31 +58943,40 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 			t3 = t4;
 			break bb0;
 		}
-		if (row_0.error) {
-			t3 = row_0;
-			break bb0;
-		}
-		const header = row_0.data?.header ?? listed?.header;
-		if (header !== void 0) {
+		if (stored.error) {
 			let t4;
-			if ($[11] !== header) {
-				t4 = data(header);
-				$[11] = header;
+			if ($[11] !== stored.error) {
+				t4 = {
+					loading: false,
+					error: stored.error
+				};
+				$[11] = stored.error;
 				$[12] = t4;
 			} else t4 = $[12];
 			t3 = t4;
 			break bb0;
 		}
+		const header = stored.data?.row?.header;
+		if (header !== void 0) {
+			let t4;
+			if ($[13] !== header) {
+				t4 = data(header);
+				$[13] = header;
+				$[14] = t4;
+			} else t4 = $[14];
+			t3 = t4;
+			break bb0;
+		}
 		let t4;
-		if ($[13] !== fetchError || $[14] !== row_0.loading) {
-			t4 = fetchError !== void 0 && !row_0.loading ? {
+		if ($[15] !== fetchError || $[16] !== stored.loading) {
+			t4 = fetchError !== void 0 && !stored.loading ? {
 				loading: false,
 				error: new Error(fetchError)
 			} : loading$2;
-			$[13] = fetchError;
-			$[14] = row_0.loading;
-			$[15] = t4;
-		} else t4 = $[15];
+			$[15] = fetchError;
+			$[16] = stored.loading;
+			$[17] = t4;
+		} else t4 = $[17];
 		t3 = t4;
 	}
 	return t3;
@@ -59126,7 +59098,7 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 	const result = useAsyncDataFromQuery(t4);
 	let t5;
 	if ($[14] !== enabled || $[15] !== result) {
-		t5 = enabled ? map(result, _temp2$67) : data(void 0);
+		t5 = enabled ? map(result, _temp2$66) : data(void 0);
 		$[14] = enabled;
 		$[15] = result;
 		$[16] = t5;
@@ -59156,7 +59128,7 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 function _temp$111(query) {
 	return query.state.status === "error" ? false : pendingSamplesIntervalMs(query.state.data);
 }
-function _temp2$67(data) {
+function _temp2$66(data) {
 	return data ?? void 0;
 }
 function _temp3$49(data) {
@@ -60846,6 +60818,7 @@ function resolvePoolRefs(event, state) {
 }
 var findMaxId = (items, currentMax) => items.length > 0 ? Math.max(...items.map((i) => i.id), currentMax) : currentMax;
 // src/log_data/sampleSummaries.ts
+var NO_LOG = data([]);
 var mergeSampleSummaries = (logSamples, pendingSamples) => {
 	const existingSampleIds = new Set(logSamples.map((sample) => `${sample.id}-${sample.epoch}`));
 	const uniquePendingSamples = pendingSamples.filter((sample) => !existingSampleIds.has(`${sample.id}-${sample.epoch}`)).map((sample) => {
@@ -60859,60 +60832,40 @@ var mergeSampleSummaries = (logSamples, pendingSamples) => {
 };
 /**
 * The live sample-summary list for a log: the settled summaries (the
-* samples store) merged with the pending-buffer samples. How the list is
-* assembled (two sources, dedup, streaming-path normalization) is
-* subsystem-private — consumers just get all of a log's samples, kept
-* current.
+* stored log's, which arrive in the same read as its status) merged with
+* the pending-buffer samples. How the list is assembled (two sources, dedup,
+* streaming-path normalization) is subsystem-private — consumers just get
+* all of a log's samples, kept current. Empty until a log is given.
 */ var useSampleSummaries = (logDir, logFile) => {
-	const $ = (0, import_compiler_runtime.c)(12);
+	const $ = (0, import_compiler_runtime.c)(7);
 	let t0;
 	if ($[0] !== logDir || $[1] !== logFile) {
-		t0 = logFile === void 0 ? "" : resolveLogKey(logDir, logFile);
+		t0 = logFile === void 0 ? void 0 : resolveLogKey(logDir, logFile);
 		$[0] = logDir;
 		$[1] = logFile;
 		$[2] = t0;
 	} else t0 = $[2];
-	const logKey = t0;
-	let t1;
-	if ($[3] !== logKey) {
-		t1 = { file: logKey };
-		$[3] = logKey;
-		$[4] = t1;
-	} else t1 = $[4];
-	let t2;
-	if ($[5] !== logDir || $[6] !== t1) {
-		t2 = {
-			logDir,
-			scope: t1
-		};
-		$[5] = logDir;
-		$[6] = t1;
-		$[7] = t2;
-	} else t2 = $[7];
-	const rows = useSamplesListing(t2);
+	const stored = useStoredLog(logDir, t0);
 	const pending = usePendingSamples(logDir, logFile);
-	let t3;
-	if ($[8] !== logKey || $[9] !== pending || $[10] !== rows) {
-		t3 = rows.data?.some((row_0) => row_0.logFile !== logKey) ? loading$2 : map(compose({
-			rows,
+	let t1;
+	if ($[3] !== logFile || $[4] !== pending || $[5] !== stored) {
+		t1 = logFile === void 0 ? NO_LOG : map(compose({
+			stored,
 			pending
-		}), _temp2$66);
-		$[8] = logKey;
-		$[9] = pending;
-		$[10] = rows;
-		$[11] = t3;
-	} else t3 = $[11];
-	return t3;
+		}), _temp$110);
+		$[3] = logFile;
+		$[4] = pending;
+		$[5] = stored;
+		$[6] = t1;
+	} else t1 = $[6];
+	return t1;
 };
 /**
 * Non-React snapshot of {@link useSampleSummaries} (for the running-sample
 * query's tick decisions). Empty when there's no resolved dir.
-*/ var getSampleSummaries = async (logDir, logFile) => logDir === void 0 ? [] : mergeSampleSummaries(await readSettledSummaries(logDir, resolveLogKey(logDir, logFile)), getPendingSamples(logDir, logFile)?.samples ?? []);
-function _temp$110(row) {
-	return row.summary;
-}
-function _temp2$66(settled) {
-	return mergeSampleSummaries(settled.rows.map(_temp$110), settled.pending?.samples ?? []);
+*/ var getSampleSummaries = async (logDir, logFile) => logDir === void 0 ? [] : mergeSampleSummaries(await readSettledSummaries(resolveLogKey(logDir, logFile)), getPendingSamples(logDir, logFile)?.samples ?? []);
+function _temp$110(settled) {
+	return mergeSampleSummaries(settled.stored.summaries, settled.pending?.samples ?? []);
 }
 // src/log_data/runningSampleQuery.ts
 var kRunningSampleIntervalMs = 2e3;
@@ -60952,7 +60905,7 @@ var slotFor = (api, logDir, handle) => {
 	return slot;
 };
 /** The opened log's settled summaries report the sample completed (finalize
-*  input) — no pending merge, mirroring what the log file itself records. */ var hasCompletedLogSummary = (logDir, handle) => hasCompletedSettledSummary(logDir, resolveLogKey(logDir, handle.logFile), handle.id, handle.epoch);
+*  input) — no pending merge, mirroring what the log file itself records. */ var hasCompletedLogSummary = (logDir, handle) => hasCompletedSettledSummary(resolveLogKey(logDir, handle.logFile), handle.id, handle.epoch);
 var findLiveSummary = async (logDir, handle) => (await getSampleSummaries(logDir, handle.logFile)).find((summary) => sampleIdsEqual(summary.id, handle.id) && summary.epoch === handle.epoch);
 /**
 * Fetch the completed EvalSample for a stream that reported done and prime it
@@ -62807,7 +62760,7 @@ var isRenderableImageDocument = (source, declaredMimeType) => {
 	const normalizedDeclared = normalizedImageMimeType(declaredMimeType);
 	return isRasterImageMimeType(normalizedSource) && normalizedSource === normalizedDeclared;
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.16/node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.17/node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js
 function getMeasurementKey(item) {
 	return typeof item === "object" ? item.key : item;
 }
@@ -62839,7 +62792,7 @@ function createLazyMeasurementsView(cache, flat) {
 		return Reflect.get(target, prop, receiver);
 	} });
 }
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.16/node_modules/@tanstack/virtual-core/dist/esm/utils.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.17/node_modules/@tanstack/virtual-core/dist/esm/utils.js
 function memo$9(getDeps, fn, opts) {
 	let deps = opts.initialDeps ?? [];
 	let result;
@@ -62872,7 +62825,7 @@ var debounce = (targetWindow, fn, ms) => {
 		targetWindow.clearTimeout(timeoutId);
 	} });
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.16/node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.17/node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js
 function classifyScrollEvent({ offset, isScrolling, elementMax, holdOffset, scrollOffset, pendingWrite, clampedMaxAtWrite, ownWriteAt }) {
 	var _a;
 	if (isScrolling && pendingWrite === null && offset === scrollOffset) return "spurious";
@@ -62914,7 +62867,7 @@ function flingCaught(samples) {
 	const from = samples[j];
 	return Math.abs(last.offset - from.offset) / (last.t - from.t) >= .05;
 }
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.16/node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.17/node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js
 var _isIOSResult;
 var isIOSWebKit = () => {
 	if (_isIOSResult !== void 0) return _isIOSResult;
@@ -63025,7 +62978,7 @@ var IosGesture = class {
 		return this._touch;
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.16/node_modules/@tanstack/virtual-core/dist/esm/index.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.17/node_modules/@tanstack/virtual-core/dist/esm/index.js
 var getRect = (element) => {
 	const { clientWidth, clientHeight } = element;
 	return {
@@ -63172,6 +63125,7 @@ var Virtualizer = class {
 		this.measurementsCache = [];
 		this._singleLaneMeasurements = null;
 		this.itemSizeCache = /* @__PURE__ */ new Map();
+		this.elementKeys = /* @__PURE__ */ new WeakMap();
 		this.itemSizeCacheVersion = 0;
 		this.builtMeasurementOptions = null;
 		this.builtItemSizeCacheVersion = -1;
@@ -63312,6 +63266,16 @@ var Virtualizer = class {
 					var _a;
 					pendingObservations.delete(target);
 					(_a = get()) == null || _a.unobserve(target);
+				},
+				isDelivering: () => delivering,
+				asDelivery: (fn) => {
+					const prev = delivering;
+					delivering = true;
+					try {
+						fn();
+					} finally {
+						delivering = prev;
+					}
 				}
 			};
 		})();
@@ -63932,22 +63896,38 @@ var Virtualizer = class {
 				}
 				return;
 			}
+			if (!node.isConnected && !node.getAttribute(this.options.indexAttribute)) {
+				const delivering = this.observer.isDelivering();
+				queueMicrotask(() => {
+					if (!node.getAttribute(this.options.indexAttribute)) this.indexFromElement(node);
+					else if (delivering) this.observer.asDelivery(() => this.measureElement(node));
+					else this.measureElement(node);
+				});
+				return;
+			}
 			const index = this.indexFromElement(node);
 			if (!this.isIndexInRange(index)) return;
 			const key = this.options.getItemKey(index);
 			const prevNode = this.elementsCache.get(key);
 			if (prevNode !== node) {
 				if (prevNode) this.observer.unobserve(prevNode);
+				const prevKey = this.elementKeys.get(node);
+				if (prevKey !== void 0 && this.elementsCache.get(prevKey) === node) {
+					this.elementsCache.delete(prevKey);
+					this.observer.unobserve(node);
+				}
 				this.observer.observe(node);
 				this.elementsCache.set(key, node);
+				this.elementKeys.set(node, key);
 			}
 			if (node.isConnected && (!this.isScrolling || this.scrollState) && this.shouldMeasureDuringScroll(index)) this.resizeItem(index, this.options.measureElement(node, void 0, this));
 		};
-		this.canShiftFromPendingResizes = () => this.options.lanes === 1 && this._singleLaneMeasurements !== null && this.shouldAdjustScrollPositionOnItemSizeChange === void 0 && !this.lanesChangedFlag && !this.lanesSettling && this.getMeasurementOptions() === this.builtMeasurementOptions && this.itemSizeCacheVersion === this.builtItemSizeCacheVersion + this.pendingResizes.length;
+		this.onlyPendingResizesSinceBuild = () => this.itemSizeCacheVersion === this.builtItemSizeCacheVersion + this.pendingResizes.length;
+		this.canShiftFromPendingResizes = () => this.options.lanes === 1 && this._singleLaneMeasurements !== null && this.shouldAdjustScrollPositionOnItemSizeChange === void 0 && !this.lanesChangedFlag && !this.lanesSettling && this.getMeasurementOptions() === this.builtMeasurementOptions && this.onlyPendingResizesSinceBuild();
 		this.resizeItem = (index, size) => {
 			var _a, _b, _c;
 			if (!this.isIndexInRange(index)) return;
-			if (this.getMeasurementOptions() !== this.builtMeasurementOptions) this.getMeasurements();
+			if (this.getMeasurementOptions() !== this.builtMeasurementOptions || !this.onlyPendingResizesSinceBuild()) this.getMeasurements();
 			let startShift = 0;
 			if ((_a = this._resizeBatch) == null ? void 0 : _a.sync) {
 				if (this.canShiftFromPendingResizes()) {
@@ -64467,7 +64447,7 @@ function calculateRangeImpl(measurements, outerSize, scrollOffset, lanes, flat) 
 		endIndex
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+react-virtual@3.14.31_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-virtual/dist/esm/index.js
+// ../../node_modules/.pnpm/@tanstack+react-virtual@3.14.32_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-virtual/dist/esm/index.js
 var useIsomorphicLayoutEffect$1 = typeof document !== "undefined" ? import_react.useLayoutEffect : import_react.useEffect;
 function useVirtualizerBase({ useFlushSync = true, directDomUpdates = false, directDomUpdatesMode = "transform", ...options }) {
 	const [, dispatch] = import_react.useReducer((x) => x + 1, 0);
@@ -65721,13 +65701,13 @@ var isWebSearchValue = (v) => isRecord(v) && isOptionalString(v.query) && Array.
 	let t2;
 	let t3;
 	if ($[0] !== entry || $[1] !== id || $[2] !== references || $[3] !== renderObject || $[4] !== t1) {
-		t3 = Symbol.for("react.early_return_sentinel");
+		t3 = /*#__PURE__*/ Symbol.for("react.early_return_sentinel");
 		bb0: {
 			const renderOptions = t1 === void 0 ? { renderString: "markdown" } : t1;
 			if (entry.value === null) {
 				let t4;
 				if ($[8] === Symbol.for("react.memo_cache_sentinel")) {
-					t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("pre", { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("code", { children: "[null]" }) }) });
+					t4 = (0, import_jsx_runtime.jsx)("span", { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("pre", { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("code", { children: "[null]" }) }) });
 					$[8] = t4;
 				} else t4 = $[8];
 				t3 = t4;
@@ -66429,7 +66409,7 @@ var ContentDataView = (t0) => {
 	let t2;
 	let t3;
 	if ($[0] !== id || $[1] !== renderableData) {
-		t3 = Symbol.for("react.early_return_sentinel");
+		t3 = /*#__PURE__*/ Symbol.for("react.early_return_sentinel");
 		bb0: {
 			let t4;
 			if ($[5] !== renderableData) {
@@ -66454,7 +66434,7 @@ var ContentDataView = (t0) => {
 				const t6 = `${id}-tree`;
 				let t7;
 				if ($[10] !== record || $[11] !== t6) {
-					t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+					t7 = (0, import_jsx_runtime.jsx)("div", {
 						className: t5,
 						children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RecordTree, {
 							id: t6,
@@ -68941,7 +68921,7 @@ var ChatMessage = /*#__PURE__*/ (0, import_react.memo)(function ChatMessage(t0) 
 	const metadataBlock = t5;
 	let t6;
 	if ($[28] !== hideRole || $[29] !== id || $[30] !== message || $[31] !== metadataBlock || $[32] !== mouseOver || $[33] !== references || $[34] !== roleHeader) {
-		t6 = Symbol.for("react.early_return_sentinel");
+		t6 = /*#__PURE__*/ Symbol.for("react.early_return_sentinel");
 		bb0: {
 			const segments = segmentTurnContent(message);
 			if (segments) {
@@ -69004,7 +68984,7 @@ var ChatMessage = /*#__PURE__*/ (0, import_react.memo)(function ChatMessage(t0) 
 					$[48] = metadataBlock;
 					$[49] = t12;
 				} else t12 = $[49];
-				t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+				t6 = (0, import_jsx_runtime.jsxs)("div", {
 					"data-message-id": message.id || void 0,
 					className: t8,
 					onMouseEnter: t9,
@@ -72545,14 +72525,9 @@ var initialState$3 = {
 		transcriptFilter: false,
 		options: false
 	},
-	scrollPositions: {},
-	listPositions: {},
-	visibleRanges: {},
-	collapsed: {},
 	messages: {},
 	propertyBags: {},
-	displayMode: "rendered",
-	logsSampleView: false
+	displayMode: "rendered"
 };
 var createAppSlice = (set, get) => {
 	const getBoolRecord = (record, name, defaultValue) => {
@@ -72587,70 +72562,6 @@ var createAppSlice = (set, get) => {
 				if (showing === get().app.dialogs.options) return;
 				set((state) => {
 					state.app.dialogs.options = showing;
-				});
-			},
-			getScrollPosition: (name) => {
-				return get().app.scrollPositions[name];
-			},
-			setScrollPosition: (name, position) => {
-				set((state) => {
-					state.app.scrollPositions[name] = position;
-				});
-			},
-			getListPosition: (name) => {
-				const state = get();
-				if (Object.keys(state.app.listPositions).includes(name)) return state.app.listPositions[name];
-				else return;
-			},
-			setListPosition: (name, position) => {
-				set((state) => {
-					state.app.listPositions[name] = position;
-				});
-			},
-			clearListPosition: (name) => {
-				set((state) => {
-					const newListPositions = { ...state.app.listPositions };
-					delete newListPositions[name];
-					return { app: {
-						...state.app,
-						listPositions: newListPositions
-					} };
-				});
-			},
-			getVisibleRange: (name) => {
-				const state = get();
-				if (Object.hasOwn(state.app.visibleRanges, name)) return state.app.visibleRanges[name] ?? {
-					startIndex: 0,
-					endIndex: 0,
-					totalCount: 0
-				};
-				else return {
-					startIndex: 0,
-					endIndex: 0,
-					totalCount: 0
-				};
-			},
-			setVisibleRange: (name, value) => {
-				set((state) => {
-					state.app.visibleRanges[name] = value;
-				});
-			},
-			clearVisibleRange: (name) => {
-				set((state) => {
-					const newVisibleRanges = { ...state.app.visibleRanges };
-					delete newVisibleRanges[name];
-					return { app: {
-						...state.app,
-						visibleRanges: newVisibleRanges
-					} };
-				});
-			},
-			getCollapsed: (name, defaultValue) => {
-				return getBoolRecord(get().app.collapsed, name, defaultValue);
-			},
-			setCollapsed: (name, value) => {
-				set((state) => {
-					state.app.collapsed[name] = value;
 				});
 			},
 			getMessageVisible: (name, defaultValue) => {
@@ -72716,11 +72627,6 @@ var createAppSlice = (set, get) => {
 				set((state) => {
 					state.app.displayMode = mode;
 				});
-			},
-			setLogsSampleView: (logsSampleView) => {
-				set((state) => {
-					state.app.logsSampleView = logsSampleView;
-				});
 			}
 		}
 	};
@@ -72733,7 +72639,6 @@ var initializeAppSlice = (set, capabilities) => {
 // src/state/logSlice.ts
 var initialState$2 = {
 	filter: "",
-	filterError: void 0,
 	scoreSelection: void 0
 };
 /** The score-column choice for `logFile`, or undefined when none was made on
@@ -72759,14 +72664,6 @@ var createLogSlice = (set, get) => {
 			setFilter: (filter) => set((state) => {
 				state.log.filter = filter;
 			}),
-			setFilterError: (error) => set((state) => {
-				state.log.filterError = error;
-			}),
-			clearFilterError: () => {
-				set((state) => {
-					state.log.filterError = void 0;
-				});
-			},
 			setSelectedScores: (logFile, scores) => set((state) => {
 				state.log.scoreSelection = {
 					logFile,
@@ -72775,17 +72672,11 @@ var createLogSlice = (set, get) => {
 			}),
 			resetFiltering: () => set((state) => {
 				state.log.filter = "";
-				state.log.filterError = void 0;
 				state.log.scoreSelection = void 0;
 			}),
 			setFilteredSampleCount: (count) => {
 				set((state) => {
 					state.log.filteredSampleCount = count;
-				});
-			},
-			clearFilteredSampleCount: () => {
-				set((state) => {
-					state.log.filteredSampleCount = void 0;
 				});
 			}
 		}
@@ -72873,11 +72764,6 @@ var createLogsSlice = (set, get) => {
 					state.logs.samplesListState.previousSamplesPath = path;
 				});
 			},
-			setSelectedRowIndex: (index) => {
-				set((state) => {
-					state.logs.listing.selectedRowIndex = index;
-				});
-			},
 			patchLogsGridState: (scope, partial) => {
 				set((state) => {
 					const entry = state.logs.listing.gridStateByScope[scope];
@@ -72886,12 +72772,6 @@ var createLogsSlice = (set, get) => {
 						sorting: [],
 						...partial
 					};
-				});
-			},
-			clearLogsGridState: (scope) => {
-				set((state) => {
-					if (scope === void 0) state.logs.listing.gridStateByScope = {};
-					else delete state.logs.listing.gridStateByScope[scope];
 				});
 			},
 			setLogsColumnVisibility: (visibility) => {
@@ -75392,7 +75272,7 @@ var EventPanel_module_default = {
 					}) : null,
 					url ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 						role: "presentation",
-						onClick: _temp4$34,
+						onClick: _temp4$33,
 						children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CopyButton, {
 							value: url,
 							icon: "link",
@@ -75425,7 +75305,7 @@ var EventPanel_module_default = {
 			turnNav ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 				className: clsx(EventPanel_module_default.turnNav, turnNav.isAnchor === false && EventPanel_module_default.turnNavFollower),
 				role: "presentation",
-				onClick: _temp5$19,
+				onClick: _temp5$18,
 				children: [
 					onTurnLabelClick ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
@@ -75600,10 +75480,10 @@ function _temp2$59(child_0, index_1) {
 function _temp3$45(e) {
 	return e.stopPropagation();
 }
-function _temp4$34(e_0) {
+function _temp4$33(e_0) {
 	return e_0.stopPropagation();
 }
-function _temp5$19(e_1) {
+function _temp5$18(e_1) {
 	return e_1.stopPropagation();
 }
 // ../../packages/inspect-components/src/transcript/timeline/retryGrouping.ts
@@ -78350,7 +78230,7 @@ var ModelTokenTable = (t0) => {
 									const cfgEntries = cfg ? Object.entries(cfg).filter(_temp$85) : [];
 									const argEntries = args ? Object.entries(args).filter(_temp2$58) : [];
 									if (cfgEntries.length === 0 && argEntries.length === 0) return null;
-									const renderSection = _temp4$33;
+									const renderSection = _temp4$32;
 									return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 										className: ModelTokenTable_module_default.configSection,
 										children: [cfgEntries.length > 0 && renderSection("config", cfgEntries), argEntries.length > 0 && renderSection("args", argEntries)]
@@ -78480,7 +78360,7 @@ function _temp3$44(t0) {
 		children: formatConfigValue(v_1, "null")
 	})] }, k_0);
 }
-function _temp4$33(label, entries) {
+function _temp4$32(label, entries) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 		className: ModelTokenTable_module_default.configSectionLabel,
 		children: label
@@ -79823,7 +79703,7 @@ var ConnectionLogModal = (t0) => {
 					shared_roles.length > 1 ? "shared" : "used",
 					" by",
 					" ",
-					shared_roles.map(_temp4$32)
+					shared_roles.map(_temp4$31)
 				]
 			}), showFilters && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 				className: ConnectionLogModal_module_default.filters,
@@ -79864,7 +79744,7 @@ var ConnectionLogModal = (t0) => {
 	} else t9 = $[24];
 	let t10;
 	if ($[25] !== visibleRows) {
-		t10 = visibleRows.map(_temp5$18);
+		t10 = visibleRows.map(_temp5$17);
 		$[25] = visibleRows;
 		$[26] = t10;
 	} else t10 = $[26];
@@ -79916,10 +79796,10 @@ function _temp2$56(retune) {
 function _temp3$43(a, b) {
 	return a.time - b.time || (a.kind === b.kind ? 0 : a.kind === "config" ? -1 : 1);
 }
-function _temp4$32(role, i) {
+function _temp4$31(role, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [i > 0 ? ", " : "", /*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: role })] }, role);
 }
-function _temp5$18(row_0, i_0) {
+function _temp5$17(row_0, i_0) {
 	if (row_0.kind === "config") {
 		const retune_0 = row_0.retune;
 		return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("tr", {
@@ -81749,7 +81629,7 @@ var ProviderIds = (t0) => {
 	} else t4 = $[5];
 	let t5;
 	if ($[6] !== requestIds) {
-		t5 = requestIds.map(_temp4$31);
+		t5 = requestIds.map(_temp4$30);
 		$[6] = requestIds;
 		$[7] = t5;
 	} else t5 = $[7];
@@ -82049,7 +81929,7 @@ function _temp2$53(m) {
 function _temp3$41(m_2) {
 	return m_2.role === "tool";
 }
-function _temp4$31(requestId, index) {
+function _temp4$30(requestId, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ProviderIdRow, {
 		label: requestId.header,
 		id: requestId.id,
@@ -92257,7 +92137,7 @@ function useTranscriptTimeline(options) {
 	const hasTimeline = t17;
 	let t18;
 	if ($[59] !== visibleRows) {
-		t18 = visibleRows.some(_temp4$30);
+		t18 = visibleRows.some(_temp4$29);
 		$[59] = visibleRows;
 		$[60] = t18;
 	} else t18 = $[60];
@@ -92421,7 +92301,7 @@ function useTranscriptTimeline(options) {
 	} else t28 = $[108];
 	return t28;
 }
-function _temp4$30(row_3) {
+function _temp4$29(row_3) {
 	if (row_3.depth < 1) return false;
 	const rowSpan = row_3.spans[0];
 	if (!rowSpan) return false;
@@ -94216,7 +94096,7 @@ var HeaderRow = (t0) => {
 			ref: setOptionsButtonEl,
 			type: "button",
 			className: TimelineSwimLanes_module_default.optionsButton,
-			onClick: () => setOptionsOpen(_temp4$29),
+			onClick: () => setOptionsOpen(_temp4$28),
 			title: "Timeline options",
 			"aria-label": "Timeline options",
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "threeDots" })
@@ -94719,7 +94599,7 @@ function _temp2$46(m_0) {
 function _temp3$36(l_1) {
 	return l_1.key;
 }
-function _temp4$29(prev) {
+function _temp4$28(prev) {
 	return !prev;
 }
 // ../../packages/inspect-components/src/transcript/hooks/useFocusLaneScope.ts
@@ -97374,7 +97254,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 					behavior: "auto"
 				});
 				callbacks?.onDone?.();
-				return _temp4$28;
+				return _temp4$27;
 			};
 			const idx_0 = flattenedNodes.findIndex((e) => e.id === eventId_0);
 			if (idx_0 !== -1) return tryScroll(idx_0);
@@ -97383,7 +97263,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				onExpandNodes(collapsedAncestors);
 				let cancelled = false;
 				let started = false;
-				let cancelScroll = _temp5$17;
+				let cancelScroll = _temp5$16;
 				retryEachFrame({
 					attempts: 3,
 					find: () => flattenedNodesRef.current.findIndex((e_0) => e_0.id === eventId_0),
@@ -97410,7 +97290,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				behavior: "auto"
 			});
 			callbacks?.onDone?.();
-			return _temp6$12;
+			return _temp6$11;
 		};
 		$[56] = collapsedIds;
 		$[57] = eventNodes;
@@ -97822,7 +97702,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 	const onFocusCurrentTurn = t42;
 	let t43;
 	if ($[161] !== flattenedNodes) {
-		t43 = flattenedNodes.map(_temp7$11);
+		t43 = flattenedNodes.map(_temp7$10);
 		$[161] = flattenedNodes;
 		$[162] = t43;
 	} else t43 = $[162];
@@ -97984,10 +97864,10 @@ function _temp2$42(n_1) {
 	return n_1.id;
 }
 function _temp3$35() {}
-function _temp4$28() {}
-function _temp5$17() {}
-function _temp6$12() {}
-function _temp7$11(n_7) {
+function _temp4$27() {}
+function _temp5$16() {}
+function _temp6$11() {}
+function _temp7$10(n_7) {
 	return n_7.id;
 }
 // ../../packages/inspect-components/src/transcript/TranscriptLayout.tsx
@@ -98149,7 +98029,7 @@ var TranscriptLayout = (t0) => {
 			$[41] = agentLaneKeys;
 			$[42] = t21;
 		} else t21 = $[42];
-		t20 = timelineLayouts.filter(t21).map(_temp4$27);
+		t20 = timelineLayouts.filter(t21).map(_temp4$26);
 		$[38] = agentLaneKeys;
 		$[39] = timelineLayouts;
 		$[40] = t20;
@@ -98703,7 +98583,7 @@ function _temp2$41(a) {
 function _temp3$34(s) {
 	return getAgents(s).some(_temp2$41);
 }
-function _temp4$27(l_0) {
+function _temp4$26(l_0) {
 	return l_0.key;
 }
 // src/state/sampleSlice.ts
@@ -98715,12 +98595,10 @@ var kNoEvidenceSelection = {
 };
 /** Key of the evidence selection for a sample tab. */ var evidenceSelectionKey = (handle, tabId) => `${handle?.logFile ?? ""}:${handle?.id ?? ""}:${handle?.epoch ?? ""}:${tabId}`;
 var initialState = {
-	visiblePopover: void 0,
 	terminalsViewOpen: false,
 	collapsedEvents: null,
 	collapsedMode: null,
 	eventFilter: { filteredTypes: null },
-	collapsedIdBuckets: {},
 	selectedOutlineId: void 0,
 	evidenceSelection: kNoEvidenceSelection,
 	timelineSelected: null,
@@ -98749,23 +98627,6 @@ var createSampleSlice = (set) => {
 					state.sample.collapsedEvents[scope][id] = collapsed;
 				});
 			},
-			setCollapsedIds: (key, collapsed) => {
-				set((state) => {
-					state.sample.collapsedIdBuckets[key] = collapsed;
-				});
-			},
-			collapseId: (key, id, collapsed) => {
-				set((state) => {
-					if (state.sample.collapsedIdBuckets[key] === void 0) state.sample.collapsedIdBuckets[key] = {};
-					if (collapsed) state.sample.collapsedIdBuckets[key][id] = true;
-					else delete state.sample.collapsedIdBuckets[key][id];
-				});
-			},
-			clearCollapsedIds: (key) => {
-				set((state) => {
-					delete state.sample.collapsedIdBuckets[key];
-				});
-			},
 			setCollapsedMode: (mode) => {
 				set((state) => {
 					state.sample.collapsedMode = mode;
@@ -98777,16 +98638,6 @@ var createSampleSlice = (set) => {
 					state.sample.eventFilter.filteredTypes = types;
 				});
 			},
-			setVisiblePopover: (id) => {
-				set((state) => {
-					state.sample.visiblePopover = id;
-				});
-			},
-			clearVisiblePopover: () => {
-				set((state) => {
-					state.sample.visiblePopover = void 0;
-				});
-			},
 			setTerminalsViewOpen: (open) => {
 				set((state) => {
 					state.sample.terminalsViewOpen = open;
@@ -98795,11 +98646,6 @@ var createSampleSlice = (set) => {
 			setSelectedOutlineId: (id) => {
 				set((state) => {
 					state.sample.selectedOutlineId = id;
-				});
-			},
-			clearSelectedOutlineId: () => {
-				set((state) => {
-					state.sample.selectedOutlineId = void 0;
 				});
 			},
 			setEvidenceSelectionActive: (key, active) => {
@@ -99411,7 +99257,7 @@ var SearchPanel = (t0) => {
 	} else t21 = $[55];
 	let t22;
 	if ($[56] === Symbol.for("react.memo_cache_sentinel")) {
-		t22 = () => setIsRecentOpen(_temp4$26);
+		t22 = () => setIsRecentOpen(_temp4$25);
 		$[56] = t22;
 	} else t22 = $[56];
 	let t23;
@@ -99856,7 +99702,7 @@ var SEARCHING_STAGES = [
 var SearchingIndicator = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(11);
 	const { searchType } = t0;
-	const [start] = (0, import_react.useState)(_temp5$16);
+	const [start] = (0, import_react.useState)(_temp5$15);
 	const [elapsed, setElapsed] = (0, import_react.useState)(0);
 	let t1;
 	if ($[0] !== start) {
@@ -100131,10 +99977,10 @@ function _temp2$40(e_0) {
 function _temp3$33() {
 	return createInitialSearchPanelState();
 }
-function _temp4$26(prev_6) {
+function _temp4$25(prev_6) {
 	return !prev_6;
 }
-function _temp5$16() {
+function _temp5$15() {
 	return performance.now();
 }
 // ../../packages/inspect-components/src/transcript-search/referenceLabels.ts
@@ -100198,20 +100044,12 @@ function _temp5$16() {
 var createSearchSlice = (set) => {
 	return {
 		search: { panelStates: {} },
-		searchActions: {
-			setSearchPanelState: (key, updater) => {
-				set((state) => {
-					const prev = normalizeSearchPanelState(state.search.panelStates[key] ?? createInitialSearchPanelState());
-					state.search.panelStates[key] = typeof updater === "function" ? updater(prev) : updater;
-				});
-			},
-			clearSearchPanelState: (key) => {
-				set((state) => {
-					const { [key]: _removed, ...remaining } = state.search.panelStates;
-					state.search.panelStates = remaining;
-				});
-			}
-		}
+		searchActions: { setSearchPanelState: (key, updater) => {
+			set((state) => {
+				const prev = normalizeSearchPanelState(state.search.panelStates[key] ?? createInitialSearchPanelState());
+				state.search.panelStates[key] = typeof updater === "function" ? updater(prev) : updater;
+			});
+		} }
 	};
 };
 // src/state/store.ts
@@ -100289,9 +100127,6 @@ var useUserSettings = create()(persist((set) => ({
 		if (!trimmedModel) return;
 		const normalizedModel = trimmedModel.toLowerCase();
 		set((state) => ({ searchModelHistory: [trimmedModel, ...state.searchModelHistory.filter((existingModel) => existingModel.trim().toLowerCase() !== normalizedModel)].slice(0, MAX_SEARCH_MODEL_HISTORY) }));
-	},
-	clearSearchModelHistory: () => {
-		set({ searchModelHistory: [] });
 	}
 }), {
 	name: SETTINGS_STORAGE_KEY,
@@ -110268,110 +110103,147 @@ var sampleVariables = (sample, samplesDescriptor) => {
 	}
 	return items;
 };
-var filterExpression = (samplesDescriptor, sample, filterValue) => {
+var filterFailure = (error, filterValue) => {
+	if (error instanceof ReferenceError) {
+		const raised = error;
+		const propertyName = isRecord(raised) ? (() => {
+			const name = raised["propertyName"];
+			return typeof name === "string" ? name : "";
+		})() : "";
+		if (propertyName) {
+			if (propertyName.startsWith("metadata.")) return {
+				matches: false,
+				error: void 0
+			};
+			const escaped = propertyName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const match = new RegExp(`\\b${escaped}\\b`).exec(filterValue);
+			if (match) return {
+				matches: false,
+				error: {
+					from: match.index,
+					to: match.index + propertyName.length,
+					message: error.message,
+					severity: "warning"
+				}
+			};
+		}
+	}
+	const message = error instanceof Error ? error.message : "";
+	if (message.startsWith("Parse error") || message.startsWith("Lexical error")) return {
+		matches: false,
+		error: {
+			from: message.match(/^(-*)\^$/m)?.[1]?.length,
+			message: "Syntax error",
+			severity: "error"
+		}
+	};
+	return {
+		matches: false,
+		error: {
+			message,
+			severity: "error"
+		}
+	};
+};
+/**
+* Compiles a filter once, for evaluating against many samples. Parsing the
+* expression per sample used to dominate the cost of filtering a large log.
+*/ var compileSampleFilter = (samplesDescriptor, filterValue) => {
+	const evalDescriptor = samplesDescriptor.evalDescriptor;
+	let current;
+	const currentSample = () => expectDefined(current, "the sample being filtered").sample;
+	const inputContains = (regex) => {
+		return inputString(currentSample().input).some((msg) => msg.match(new RegExp(regex, "i")));
+	};
+	const targetContains = (regex) => {
+		const target = currentSample().target;
+		return (Array.isArray(target) ? target : [target]).some((t) => t.match(new RegExp(regex, "i")));
+	};
+	const errorContains = (regex) => {
+		return !!currentSample().error?.match(new RegExp(regex, "i"));
+	};
+	const answerContains = (regex) => {
+		return !!(samplesDescriptor.selectedScorerDescriptor(currentSample())?.answer())?.match(new RegExp(regex, "i"));
+	};
+	const isNan = (value) => typeof value === "number" && Number.isNaN(value);
+	const unknownProperties = /* @__PURE__ */ new Map();
+	const unknownProperty = (name) => {
+		const known = unknownProperties.get(name);
+		if (known) return known;
+		const error = new UnknownPropertyError(name);
+		unknownProperties.set(name, error);
+		return error;
+	};
+	const resolveVariable = (name, get, obj) => {
+		const { sample, sampleVars } = expectDefined(current, "the sample being filtered");
+		if (name in sampleVars) return get(name);
+		if (name.startsWith("metadata.")) {
+			const propertyPath = name.substring(kSampleMetadataPrefix.length);
+			return getNestedPropertyValue(sample.metadata, propertyPath);
+		}
+		if (sample.error) return void 0;
+		if (!((typeof obj === "object" || typeof obj === "function") && obj !== null && Object.hasOwn(obj, name))) throw unknownProperty(name);
+		return get(name);
+	};
+	let expression;
 	try {
-		const evalDescriptor = samplesDescriptor.evalDescriptor;
-		const inputContains = (regex) => {
-			return inputString(sample.input).some((msg) => msg.match(new RegExp(regex, "i")));
-		};
-		const targetContains = (regex) => {
-			return (Array.isArray(sample.target) ? sample.target : [sample.target]).some((target) => target.match(new RegExp(regex, "i")));
-		};
-		const errorContains = (regex) => {
-			return !!sample.error?.match(new RegExp(regex, "i"));
-		};
-		const answerContains = (regex) => {
-			return !!(samplesDescriptor.selectedScorerDescriptor(sample)?.answer())?.match(new RegExp(regex, "i"));
-		};
-		const isNan = (value) => typeof value === "number" && Number.isNaN(value);
-		const extraFunctions = {
-			input_contains: inputContains,
-			target_contains: targetContains,
-			error_contains: errorContains,
-			answer_contains: answerContains,
-			is_nan: isNan
-		};
-		const mySampleVariables = sampleVariables(sample, samplesDescriptor);
-		const vars = {
-			...mySampleVariables,
-			...scoreVariables(evalDescriptor, sample.scores)
-		};
-		const resolveVariable = (name, get) => {
-			if (name in mySampleVariables) return get(name);
-			if (name.startsWith("metadata.")) {
-				const propertyPath = name.substring(kSampleMetadataPrefix.length);
-				return getNestedPropertyValue(sample.metadata, propertyPath);
-			}
-			return sample.error ? void 0 : get(name);
-		};
-		const result = compileFilterExpression(filterValue, {
-			extraFunctions,
+		expression = compileFilterExpression(filterValue, {
+			extraFunctions: {
+				input_contains: inputContains,
+				target_contains: targetContains,
+				error_contains: errorContains,
+				answer_contains: answerContains,
+				is_nan: isNan
+			},
 			constants: filterExpressionConstants,
 			customProp: resolveVariable
-		})(vars);
-		if (typeof result === "boolean") return {
-			matches: result,
-			error: void 0
-		};
-		else if (result instanceof Error) throw result;
-		else throw new TypeError(`Filter expression returned a non-boolean value: ${String(result)}`);
+		});
 	} catch (error) {
-		if (error instanceof ReferenceError) {
-			const raised = error;
-			const propertyName = isRecord(raised) ? (() => {
-				const name = raised["propertyName"];
-				return typeof name === "string" ? name : "";
-			})() : "";
-			if (propertyName) {
-				if (propertyName.startsWith("metadata.")) return {
-					matches: false,
-					error: void 0
-				};
-				const escaped = propertyName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-				const match = new RegExp(`\\b${escaped}\\b`).exec(filterValue);
-				if (match) return {
-					matches: false,
-					error: {
-						from: match.index,
-						to: match.index + propertyName.length,
-						message: error.message,
-						severity: "warning"
-					}
-				};
-			}
-		}
-		const message = error instanceof Error ? error.message : "";
-		if (message.startsWith("Parse error") || message.startsWith("Lexical error")) return {
-			matches: false,
-			error: {
-				from: message.match(/^(-*)\^$/m)?.[1]?.length,
-				message: "Syntax error",
-				severity: "error"
-			}
-		};
-		return {
-			matches: false,
-			error: {
-				message,
-				severity: "error"
-			}
-		};
+		const result = filterFailure(error, filterValue);
+		return () => result;
 	}
+	return (sample) => {
+		try {
+			const sampleVars = sampleVariables(sample, samplesDescriptor);
+			current = {
+				sample,
+				sampleVars
+			};
+			const result = expression({
+				...sampleVars,
+				...scoreVariables(evalDescriptor, sample.scores)
+			});
+			if (typeof result === "boolean") return {
+				matches: result,
+				error: void 0
+			};
+			else if (result instanceof Error) throw result;
+			else throw new TypeError(`Filter expression returned a non-boolean value: ${String(result)}`);
+		} catch (error) {
+			return filterFailure(error, filterValue);
+		}
+	};
 };
-var filterSamples = (samplesDescriptor, samples, filterValue) => {
-	let error = void 0;
-	let errorCount = 0;
-	return {
-		result: samples.filter((sample) => {
-			if (filterValue) {
-				const { matches, error: sampleError } = filterExpression(samplesDescriptor, sample, filterValue);
-				error ||= sampleError;
-				if (sampleError) errorCount++;
-				return matches;
-			} else return true;
-		}),
-		error,
-		allErrors: errorCount === samples.length
+/**
+* Applies a filter in one pass. A filter that fails on every sample is shown,
+* not applied: all samples come back, with the first error.
+*/ var applySampleFilter = (samplesDescriptor, samples, filterValue) => {
+	const filter = compileSampleFilter(samplesDescriptor, filterValue);
+	const matching = [];
+	let firstError;
+	let evaluatedCleanly = false;
+	for (const sample of samples) {
+		const { matches, error } = filter(sample);
+		if (error) firstError ??= error;
+		else evaluatedCleanly = true;
+		if (matches) matching.push(sample);
+	}
+	return firstError && !evaluatedCleanly ? {
+		samples,
+		error: firstError
+	} : {
+		samples: matching,
+		error: void 0
 	};
 };
 // src/state/scoring.ts
@@ -110455,7 +110327,7 @@ var kDefaultScorePanelSort = {
 */ var useScorePanelSort = () => {
 	const $ = (0, import_compiler_runtime.c)(5);
 	const stored = useStore(_temp3$32);
-	const setPropertyValue = useStore(_temp4$25);
+	const setPropertyValue = useStore(_temp4$24);
 	let t0;
 	if ($[0] !== setPropertyValue) {
 		t0 = (sort) => {
@@ -110734,59 +110606,30 @@ var samplesAreSorted = (samples) => samples.every((curr, i) => {
 	const prev = samples[i - 1];
 	return prev === void 0 || compareSamples(prev, curr) <= 0;
 });
+/** The samples the filter matches, sorted, and its error if it fails on all. */ var filterAndSortSamples = (samplesDescriptor, sampleSummaries, filter) => {
+	const { samples, error } = samplesDescriptor && filter ? applySampleFilter(samplesDescriptor, sampleSummaries, filter) : {
+		samples: sampleSummaries,
+		error: void 0
+	};
+	return {
+		samples: samples.length < 2 || samplesAreSorted(samples) ? samples : [...samples].sort(compareSamples),
+		error
+	};
+};
 var useFilteredSamples = () => {
-	const $ = (0, import_compiler_runtime.c)(12);
+	const $ = (0, import_compiler_runtime.c)(4);
 	const samplesDescriptor = useSampleDescriptor();
 	const sampleSummaries = useSelectedSampleSummariesData();
-	const filter = useStore(_temp5$15);
-	const setFilterError = useStore(_temp6$11);
-	const clearFilterError = useStore(_temp7$10);
+	const filter = useStore(_temp5$14);
 	let t0;
 	if ($[0] !== filter || $[1] !== sampleSummaries || $[2] !== samplesDescriptor) {
-		t0 = samplesDescriptor && filter ? filterSamples(samplesDescriptor, sampleSummaries, filter) : {
-			result: sampleSummaries,
-			error: void 0,
-			allErrors: false
-		};
+		t0 = filterAndSortSamples(samplesDescriptor, sampleSummaries, filter);
 		$[0] = filter;
 		$[1] = sampleSummaries;
 		$[2] = samplesDescriptor;
 		$[3] = t0;
 	} else t0 = $[3];
-	const { result, error, allErrors } = t0;
-	const failedAllSamples = error !== void 0 && allErrors;
-	const filtered = failedAllSamples ? sampleSummaries : result;
-	let t1;
-	if ($[4] !== filtered) {
-		t1 = filtered.length < 2 || samplesAreSorted(filtered) ? filtered : [...filtered].sort(compareSamples);
-		$[4] = filtered;
-		$[5] = t1;
-	} else t1 = $[5];
-	const sorted = t1;
-	const t2 = failedAllSamples ? error : void 0;
-	let t3;
-	if ($[6] !== sorted || $[7] !== t2) {
-		t3 = {
-			samples: sorted,
-			filterError: t2
-		};
-		$[6] = sorted;
-		$[7] = t2;
-		$[8] = t3;
-	} else t3 = $[8];
-	const { samples, filterError } = t3;
-	let t4;
-	if ($[9] !== clearFilterError || $[10] !== setFilterError) {
-		t4 = (error_0) => {
-			if (error_0) setFilterError(error_0);
-			else clearFilterError();
-		};
-		$[9] = clearFilterError;
-		$[10] = setFilterError;
-		$[11] = t4;
-	} else t4 = $[11];
-	useMirrorToStore(filterError ?? null, t4);
-	return samples;
+	return t0.samples;
 };
 var useSelectedSampleSummary = () => {
 	const $ = (0, import_compiler_runtime.c)(7);
@@ -110832,7 +110675,7 @@ var useMessageVisibility = (id) => {
 		$[1] = t0;
 	} else t0 = $[1];
 	const visible = useStore(t0);
-	const setMessageVisible = useStore(_temp10$6);
+	const setMessageVisible = useStore(_temp8$8);
 	let t1;
 	if ($[2] !== key || $[3] !== setMessageVisible) {
 		t1 = (visible_0) => {
@@ -110853,22 +110696,19 @@ var useMessageVisibility = (id) => {
 	return t2;
 };
 var useLogsListing = () => {
-	const $ = (0, import_compiler_runtime.c)(4);
-	const gridStateByScope = useStore(_temp14$6);
-	const patchGridState = useStore(_temp15$5);
-	const clearGridState = useStore(_temp16$4);
+	const $ = (0, import_compiler_runtime.c)(3);
+	const gridStateByScope = useStore(_temp9$8);
+	const patchGridState = useStore(_temp10$6);
 	let t0;
-	if ($[0] !== clearGridState || $[1] !== gridStateByScope || $[2] !== patchGridState) {
+	if ($[0] !== gridStateByScope || $[1] !== patchGridState) {
 		t0 = {
 			gridStateByScope,
-			patchGridState,
-			clearGridState
+			patchGridState
 		};
-		$[0] = clearGridState;
-		$[1] = gridStateByScope;
-		$[2] = patchGridState;
-		$[3] = t0;
-	} else t0 = $[3];
+		$[0] = gridStateByScope;
+		$[1] = patchGridState;
+		$[2] = t0;
+	} else t0 = $[2];
 	return t0;
 };
 function _temp$53(state) {
@@ -110882,29 +110722,20 @@ function _temp3$32(state) {
 	const value = state.app.propertyBags[kScorePanelSortBag]?.[kScorePanelSortKey];
 	return isScorePanelSortState(value) ? value : void 0;
 }
-function _temp4$25(state_0) {
+function _temp4$24(state_0) {
 	return state_0.appActions.setPropertyValue;
 }
-function _temp5$15(state) {
+function _temp5$14(state) {
 	return state.log.filter;
 }
-function _temp6$11(state_0) {
-	return state_0.logActions.setFilterError;
-}
-function _temp7$10(state_1) {
-	return state_1.logActions.clearFilterError;
-}
-function _temp10$6(state_0) {
+function _temp8$8(state_0) {
 	return state_0.appActions.setMessageVisible;
 }
-function _temp14$6(state) {
+function _temp9$8(state) {
 	return state.logs.listing.gridStateByScope;
 }
-function _temp15$5(state_0) {
+function _temp10$6(state_0) {
 	return state_0.logsActions.patchLogsGridState;
-}
-function _temp16$4(state_1) {
-	return state_1.logsActions.clearLogsGridState;
 }
 // src/app/routing/url.ts
 var kLogsRoutUrlPattern = "/logs";
@@ -112165,7 +111996,7 @@ var ApplicationNavbar = (t0) => {
 	const isDark = useResolvedIsDark(themePreference);
 	const loading = useSelectedLogLoading() || loadingProp;
 	const isShowing = useStore(_temp3$31);
-	const setShowing = useStore(_temp4$24);
+	const setShowing = useStore(_temp4$23);
 	let t2;
 	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
 		t2 = isVscode();
@@ -112263,7 +112094,7 @@ function _temp2$37(s_0) {
 function _temp3$31(state) {
 	return state.app.dialogs.options;
 }
-function _temp4$24(state_0) {
+function _temp4$23(state_0) {
 	return state_0.appActions.setShowingOptionsDialog;
 }
 var NavbarButton_module_default = {
@@ -112696,14 +112527,14 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				enableResizing: false,
 				meta: { align: "center" },
 				accessorFn: _temp3$30,
-				cell: _temp4$23
+				cell: _temp4$22
 			},
 			{
 				id: "task",
 				header: "Task",
 				size: 250,
 				minSize: 150,
-				accessorFn: _temp5$14,
+				accessorFn: _temp5$13,
 				titleValue: _temp6$10,
 				cell: _temp7$9
 			},
@@ -113094,7 +112925,7 @@ function _temp2$36(state_0) {
 function _temp3$30(row) {
 	return row.type;
 }
-function _temp4$23(t0) {
+function _temp4$22(t0) {
 	const { row: row_0 } = t0;
 	const type = row_0.original.type;
 	const icon = type === "file" || type === "pending-task" ? "inspectFile" : "folder";
@@ -113103,7 +112934,7 @@ function _temp4$23(t0) {
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: icon })
 	});
 }
-function _temp5$14(row_1) {
+function _temp5$13(row_1) {
 	if (row_1.type === "file") return row_1.task || parseLogFileName(row_1.name).name;
 	return row_1.name;
 }
@@ -113130,13 +112961,13 @@ function _temp7$9(t0) {
 function _temp8$7(row_4) {
 	return primaryModelValue(row_4);
 }
-function _temp9$6(t0) {
+function _temp9$7(t0) {
 	const [role, model] = t0;
 	return `${role}: ${model}`;
 }
 function _temp10$5(row_5) {
 	const roles = displayModelRoles(row_5);
-	if (roles.length > 0) return roles.map(_temp9$6).join("\n");
+	if (roles.length > 0) return roles.map(_temp9$7).join("\n");
 	const model_0 = row_5.model;
 	return model_0 && model_0 !== "none/none" ? model_0 : void 0;
 }
@@ -114078,7 +113909,7 @@ var LogListGrid = (t0) => {
 	const { reset: resetMatches } = fileMatches;
 	let t14;
 	if ($[42] !== rows || $[43] !== searchColumns || $[44] !== showFind) {
-		t14 = showFind ? buildSearchIndex(rows.filter(_temp3$29), searchColumns, _temp4$22) : void 0;
+		t14 = showFind ? buildSearchIndex(rows.filter(_temp3$29), searchColumns, _temp4$21) : void 0;
 		$[42] = rows;
 		$[43] = searchColumns;
 		$[44] = showFind;
@@ -114119,7 +113950,7 @@ var LogListGrid = (t0) => {
 				$[56] = matchSet;
 				$[57] = t19;
 			} else t19 = $[57];
-			t18 = rows.filter(t19).map(_temp5$13);
+			t18 = rows.filter(t19).map(_temp5$12);
 			$[53] = matchSet;
 			$[54] = rows;
 			$[55] = t18;
@@ -114328,10 +114159,10 @@ function _temp2$35(row_2) {
 function _temp3$29(row_3) {
 	return row_3.type !== "file";
 }
-function _temp4$22(row_4) {
+function _temp4$21(row_4) {
 	return row_4.id;
 }
-function _temp5$13(row_6) {
+function _temp5$12(row_6) {
 	return row_6.id;
 }
 function _temp6$9(row_7) {
@@ -114359,7 +114190,6 @@ var buildLogListRow = (item) => {
 		score: log?.primary_metric?.value,
 		status: log?.status,
 		completedAt: log?.completed_at,
-		itemCount: item.type === "folder" ? item.itemCount : void 0,
 		log: item.type === "file" ? item.log : void 0,
 		path: item.type === "file" ? item.name : void 0,
 		totalSamples: details?.results?.total_samples,
@@ -114594,7 +114424,6 @@ function _temp2$34(item_0) {
 		item_0.url,
 		item_0.name,
 		item_0.displayIndex,
-		item_0.type === "folder" ? item_0.itemCount : void 0,
 		item_0.type === "pending-task" ? item_0.model : void 0
 	];
 }
@@ -114753,7 +114582,7 @@ var LogsPanel_module_default = {
 };
 // src/app/log-list/LogsPanel.tsx
 var LogsPanel = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(123);
+	const $ = (0, import_compiler_runtime.c)(126);
 	const { maybeShowSingleLog, mode: t1 } = t0;
 	const mode = t1 === void 0 ? "logs" : t1;
 	const [showColumnSelector, setShowColumnSelector] = (0, import_react.useState)(false);
@@ -114834,7 +114663,7 @@ var LogsPanel = (t0) => {
 	const overviewQuery = useLogsOverview(t9);
 	const overview = overviewQuery.data;
 	const busy = sync.busy;
-	const navbarLoading = sync.loading || overviewQuery.loading;
+	const navbarLoading = sync.loading;
 	let t10;
 	if ($[20] !== currentDir || $[21] !== logDir) {
 		t10 = directoryRelativeUrl(currentDir, logDir);
@@ -114854,11 +114683,10 @@ var LogsPanel = (t0) => {
 		let t13;
 		if ($[31] !== currentDirRelative || $[32] !== logDir) {
 			t13 = (folder) => ({
-				id: folder.name,
-				name: folder.name,
+				id: folder,
+				name: folder,
 				type: "folder",
-				url: logsUrl(join(folder.name, decodeURIComponent(currentDirRelative)), logDir),
-				itemCount: folder.itemCount
+				url: logsUrl(join(folder, decodeURIComponent(currentDirRelative)), logDir)
 			});
 			$[31] = currentDirRelative;
 			$[32] = logDir;
@@ -114984,7 +114812,7 @@ var LogsPanel = (t0) => {
 	const handleColumnVisibilityChange = t20;
 	let t21;
 	if ($[62] !== logItems) {
-		t21 = logItems.filter(_temp4$21);
+		t21 = logItems.filter(_temp4$20);
 		$[62] = logItems;
 		$[63] = t21;
 	} else t21 = $[63];
@@ -115023,41 +114851,63 @@ var LogsPanel = (t0) => {
 		} else t25 = $[72];
 		return t25;
 	}
+	const awaitingSync = maybeShowSingleLog && !overview?.synced && totalRowCount <= 1;
 	let t25;
-	if ($[73] === Symbol.for("react.memo_cache_sentinel")) {
-		t25 = clsx(LogsPanel_module_default.panel);
-		$[73] = t25;
-	} else t25 = $[73];
-	const t26 = mode === "tasks" ? tasksUrl : logsUrl;
-	const t27 = mode === "tasks" ? void 0 : logPath;
-	let t28;
-	if ($[74] !== handleResetFilters || $[75] !== hasFilter) {
-		t28 = hasFilter && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NavbarButton, {
+	if ($[73] !== awaitingSync || $[74] !== listBusy || $[75] !== listData.filteredCount || $[76] !== listData.rows || $[77] !== totalRowCount) {
+		t25 = awaitingSync ? {
+			rows: [],
+			totalRowCount: 0,
+			filteredCount: void 0,
+			busy: true
+		} : {
+			rows: listData.rows,
+			totalRowCount,
+			filteredCount: listData.filteredCount,
+			busy: listBusy
+		};
+		$[73] = awaitingSync;
+		$[74] = listBusy;
+		$[75] = listData.filteredCount;
+		$[76] = listData.rows;
+		$[77] = totalRowCount;
+		$[78] = t25;
+	} else t25 = $[78];
+	const shown = t25;
+	let t26;
+	if ($[79] === Symbol.for("react.memo_cache_sentinel")) {
+		t26 = clsx(LogsPanel_module_default.panel);
+		$[79] = t26;
+	} else t26 = $[79];
+	const t27 = mode === "tasks" ? tasksUrl : logsUrl;
+	const t28 = mode === "tasks" ? void 0 : logPath;
+	let t29;
+	if ($[80] !== handleResetFilters || $[81] !== hasFilter) {
+		t29 = hasFilter && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NavbarButton, {
 			label: "Reset Filters",
 			icon: "filter",
 			onClick: handleResetFilters
 		}, "reset-filters");
-		$[74] = handleResetFilters;
-		$[75] = hasFilter;
-		$[76] = t28;
-	} else t28 = $[76];
-	let t29;
-	if ($[77] !== hasRetriedLogs || $[78] !== setShowRetriedLogs || $[79] !== showRetriedLogs) {
-		t29 = hasRetriedLogs && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NavbarButton, {
+		$[80] = handleResetFilters;
+		$[81] = hasFilter;
+		$[82] = t29;
+	} else t29 = $[82];
+	let t30;
+	if ($[83] !== hasRetriedLogs || $[84] !== setShowRetriedLogs || $[85] !== showRetriedLogs) {
+		t30 = hasRetriedLogs && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NavbarButton, {
 			label: "Show Retried Logs",
 			icon: showRetriedLogs ? "toggleOn" : "toggleOff",
 			latched: showRetriedLogs,
 			subtle: true,
 			onClick: () => setShowRetriedLogs(!showRetriedLogs)
 		}, "show-retried");
-		$[77] = hasRetriedLogs;
-		$[78] = setShowRetriedLogs;
-		$[79] = showRetriedLogs;
-		$[80] = t29;
-	} else t29 = $[80];
-	let t30;
-	if ($[81] === Symbol.for("react.memo_cache_sentinel")) {
-		t30 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NavbarButton, {
+		$[83] = hasRetriedLogs;
+		$[84] = setShowRetriedLogs;
+		$[85] = showRetriedLogs;
+		$[86] = t30;
+	} else t30 = $[86];
+	let t31;
+	if ($[87] === Symbol.for("react.memo_cache_sentinel")) {
+		t31 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NavbarButton, {
 			ref: setColumnButtonEl,
 			label: "Columns",
 			icon: "columns",
@@ -115065,52 +114915,52 @@ var LogsPanel = (t0) => {
 			subtle: true,
 			onClick: (e) => {
 				e.stopPropagation();
-				setShowColumnSelector(_temp5$12);
+				setShowColumnSelector(_temp5$11);
 			}
 		}, "choose-columns");
-		$[81] = t30;
-	} else t30 = $[81];
-	const t31 = mode === "tasks" ? "tasks" : "logs";
-	let t32;
-	if ($[82] !== t31) {
-		t32 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ViewSegmentedControl, { selectedSegment: t31 });
-		$[82] = t31;
-		$[83] = t32;
-	} else t32 = $[83];
+		$[87] = t31;
+	} else t31 = $[87];
+	const t32 = mode === "tasks" ? "tasks" : "logs";
 	let t33;
-	if ($[84] !== flowData) {
-		t33 = flowData && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FlowButton, {});
-		$[84] = flowData;
-		$[85] = t33;
-	} else t33 = $[85];
+	if ($[88] !== t32) {
+		t33 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ViewSegmentedControl, { selectedSegment: t32 });
+		$[88] = t32;
+		$[89] = t33;
+	} else t33 = $[89];
 	let t34;
-	if ($[86] !== navbarLoading || $[87] !== sync.refreshError || $[88] !== t26 || $[89] !== t27 || $[90] !== t28 || $[91] !== t29 || $[92] !== t32 || $[93] !== t33) {
-		t34 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(ApplicationNavbar, {
-			fnNavigationUrl: t26,
-			currentPath: t27,
+	if ($[90] !== flowData) {
+		t34 = flowData && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FlowButton, {});
+		$[90] = flowData;
+		$[91] = t34;
+	} else t34 = $[91];
+	let t35;
+	if ($[92] !== navbarLoading || $[93] !== sync.refreshError || $[94] !== t27 || $[95] !== t28 || $[96] !== t29 || $[97] !== t30 || $[98] !== t33 || $[99] !== t34) {
+		t35 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(ApplicationNavbar, {
+			fnNavigationUrl: t27,
+			currentPath: t28,
 			loading: navbarLoading,
 			viewerOptionsError: sync.refreshError,
 			children: [
-				t28,
 				t29,
 				t30,
-				t32,
-				t33
+				t31,
+				t33,
+				t34
 			]
 		});
-		$[86] = navbarLoading;
-		$[87] = sync.refreshError;
-		$[88] = t26;
-		$[89] = t27;
-		$[90] = t28;
-		$[91] = t29;
-		$[92] = t32;
-		$[93] = t33;
-		$[94] = t34;
-	} else t34 = $[94];
-	let t35;
-	if ($[95] !== columnButtonEl || $[96] !== filteredFields || $[97] !== handleColumnVisibilityChange || $[98] !== pickerColumns || $[99] !== scoresViewMode || $[100] !== setScoresViewMode || $[101] !== showColumnSelector || $[102] !== visibility) {
-		t35 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ColumnSelectorPopover, {
+		$[92] = navbarLoading;
+		$[93] = sync.refreshError;
+		$[94] = t27;
+		$[95] = t28;
+		$[96] = t29;
+		$[97] = t30;
+		$[98] = t33;
+		$[99] = t34;
+		$[100] = t35;
+	} else t35 = $[100];
+	let t36;
+	if ($[101] !== columnButtonEl || $[102] !== filteredFields || $[103] !== handleColumnVisibilityChange || $[104] !== pickerColumns || $[105] !== scoresViewMode || $[106] !== setScoresViewMode || $[107] !== showColumnSelector || $[108] !== visibility) {
+		t36 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ColumnSelectorPopover, {
 			id: "column-selector-popover",
 			showing: showColumnSelector,
 			setShowing: setShowColumnSelector,
@@ -115123,19 +114973,19 @@ var LogsPanel = (t0) => {
 			scoresViewMode,
 			onScoresViewModeChange: setScoresViewMode
 		});
-		$[95] = columnButtonEl;
-		$[96] = filteredFields;
-		$[97] = handleColumnVisibilityChange;
-		$[98] = pickerColumns;
-		$[99] = scoresViewMode;
-		$[100] = setScoresViewMode;
-		$[101] = showColumnSelector;
-		$[102] = visibility;
-		$[103] = t35;
-	} else t35 = $[103];
-	let t36;
-	if ($[104] !== currentDir || $[105] !== error || $[106] !== listBusy || $[107] !== listData.columnFilters || $[108] !== listData.filter || $[109] !== listData.filteredCount || $[110] !== listData.orderBy || $[111] !== listData.rows || $[112] !== listData.sorting || $[113] !== listing || $[114] !== mode || $[115] !== progress || $[116] !== scopeKey || $[117] !== totalRowCount) {
-		t36 = error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorPanel, {
+		$[101] = columnButtonEl;
+		$[102] = filteredFields;
+		$[103] = handleColumnVisibilityChange;
+		$[104] = pickerColumns;
+		$[105] = scoresViewMode;
+		$[106] = setScoresViewMode;
+		$[107] = showColumnSelector;
+		$[108] = visibility;
+		$[109] = t36;
+	} else t36 = $[109];
+	let t37;
+	if ($[110] !== currentDir || $[111] !== error || $[112] !== listData.columnFilters || $[113] !== listData.filter || $[114] !== listData.orderBy || $[115] !== listData.sorting || $[116] !== listing || $[117] !== mode || $[118] !== progress || $[119] !== scopeKey || $[120] !== shown) {
+		t37 = error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorPanel, {
 			title: "Error",
 			error: {
 				message: error.message,
@@ -115144,8 +114994,8 @@ var LogsPanel = (t0) => {
 		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: clsx(LogsPanel_module_default.list, "text-size-smaller"),
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LogListGrid, {
-				rows: listData.rows,
-				totalRowCount,
+				rows: shown.rows,
+				totalRowCount: shown.totalRowCount,
 				sorting: listData.sorting,
 				columnFilters: listData.columnFilters,
 				filter: listData.filter,
@@ -115153,13 +115003,13 @@ var LogsPanel = (t0) => {
 				currentPath: currentDir,
 				scopeKey,
 				mode,
-				busy: listBusy,
+				busy: shown.busy,
 				listing
 			}, scopeKey)
 		}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LogListFooter, {
-			itemCount: totalRowCount,
-			filteredCount: listData.filteredCount,
-			progressText: listBusy ? "Syncing data" : void 0,
+			itemCount: shown.totalRowCount,
+			filteredCount: shown.filteredCount,
+			progressText: shown.busy ? "Syncing data" : void 0,
 			progressBar: progress.total !== progress.complete ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ProgressBar, {
 				min: 0,
 				max: progress.total,
@@ -115167,44 +115017,42 @@ var LogsPanel = (t0) => {
 				width: "100px"
 			}) : void 0
 		})] });
-		$[104] = currentDir;
-		$[105] = error;
-		$[106] = listBusy;
-		$[107] = listData.columnFilters;
-		$[108] = listData.filter;
-		$[109] = listData.filteredCount;
-		$[110] = listData.orderBy;
-		$[111] = listData.rows;
-		$[112] = listData.sorting;
-		$[113] = listing;
-		$[114] = mode;
-		$[115] = progress;
-		$[116] = scopeKey;
-		$[117] = totalRowCount;
-		$[118] = t36;
-	} else t36 = $[118];
-	let t37;
-	if ($[119] !== t34 || $[120] !== t35 || $[121] !== t36) {
-		t37 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: t25,
+		$[110] = currentDir;
+		$[111] = error;
+		$[112] = listData.columnFilters;
+		$[113] = listData.filter;
+		$[114] = listData.orderBy;
+		$[115] = listData.sorting;
+		$[116] = listing;
+		$[117] = mode;
+		$[118] = progress;
+		$[119] = scopeKey;
+		$[120] = shown;
+		$[121] = t37;
+	} else t37 = $[121];
+	let t38;
+	if ($[122] !== t35 || $[123] !== t36 || $[124] !== t37) {
+		t38 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t26,
 			children: [
-				t34,
 				t35,
-				t36
+				t36,
+				t37
 			]
 		});
-		$[119] = t34;
-		$[120] = t35;
-		$[121] = t36;
-		$[122] = t37;
-	} else t37 = $[122];
-	return t37;
+		$[122] = t35;
+		$[123] = t36;
+		$[124] = t37;
+		$[125] = t38;
+	} else t38 = $[125];
+	return t38;
 };
 /** The redirect target when the view holds exactly one item (folder, file,
 *  or pending task — the latter has no url, so no redirect). */ var soleItemRedirectUrl = (overview, logItems, itemView) => {
-	if ((overview?.fileCount ?? 0) + logItems.length !== 1) return void 0;
+	if (!overview?.synced) return void 0;
+	if (overview.fileCount + logItems.length !== 1) return void 0;
 	if (logItems.length === 1) return logItems[0]?.url;
-	return overview?.soleFileName !== void 0 ? fileLogIdentity(overview.soleFileName, itemView)?.url : void 0;
+	return overview.soleFileName !== void 0 ? fileLogIdentity(overview.soleFileName, itemView)?.url : void 0;
 };
 var appendPendingItems = (evalSet, tasksWithLogFiles, items) => {
 	const pendingTasks = new Array();
@@ -115227,10 +115075,10 @@ function _temp2$33(state_0) {
 function _temp3$27(state_1) {
 	return state_1.logs.listing.columnVisibility;
 }
-function _temp4$21(item_0) {
+function _temp4$20(item_0) {
 	return item_0.type === "pending-task";
 }
-function _temp5$12(prev) {
+function _temp5$11(prev) {
 	return !prev;
 }
 // src/app/routing/sampleNavigation.ts
@@ -118100,7 +117948,7 @@ var MarkerBody = (t0) => {
 		} else t5 = $[11];
 		return t5;
 	}
-	const firstUuid = members.find(_temp4$20)?.uuid;
+	const firstUuid = members.find(_temp4$19)?.uuid;
 	const t1 = `${members.length} events`;
 	let t2;
 	if ($[12] !== head.time) {
@@ -118124,7 +117972,7 @@ var MarkerBody = (t0) => {
 	const t5 = `${t2} → ${t4}`;
 	let t6;
 	if ($[19] !== members) {
-		t6 = members.slice(0, 6).map(_temp5$11);
+		t6 = members.slice(0, 6).map(_temp5$10);
 		$[19] = members;
 		$[20] = t6;
 	} else t6 = $[20];
@@ -118520,10 +118368,10 @@ function _temp2$32(m) {
 function _temp3$26(p) {
 	return p.value;
 }
-function _temp4$20(m) {
+function _temp4$19(m) {
 	return m.uuid !== void 0;
 }
-function _temp5$11(member, i) {
+function _temp5$10(member, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 		className: ActivityTooltip_module_default.listRow,
 		children: [
@@ -121489,7 +121337,7 @@ var Meta = (t0) => {
 	if ($[0] !== items) {
 		t1 = items.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: SentinelStatsPanel_module_default.meta,
-			children: items.map(_temp4$19)
+			children: items.map(_temp4$18)
 		}) : null;
 		$[0] = items;
 		$[1] = t1;
@@ -121588,7 +121436,7 @@ var Activity = (t0) => {
 	let t1;
 	if ($[0] !== entry.actions || $[1] !== entry.remote || $[2] !== entry.reviews || $[3] !== entry.samples || $[4] !== entry.steps || $[5] !== kind) {
 		const stages = entry.steps ? orderedStages(entry.steps) : void 0;
-		const reached = sum(stages?.map(_temp5$10));
+		const reached = sum(stages?.map(_temp5$9));
 		const checked = sum(stages?.map(_temp6$7));
 		let actions;
 		let t2;
@@ -121639,7 +121487,7 @@ var Activity = (t0) => {
 						[reviews.answered, "answered"],
 						[reviews.timed_out, "timed out"],
 						[reviews.cancelled, "cancelled"]
-					].filter(_temp9$5).map(_temp10$4).join(" · ")
+					].filter(_temp9$6).map(_temp10$4).join(" · ")
 				})] }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 					className: SentinelStatsPanel_module_default.sub,
 					children: "None"
@@ -122118,7 +121966,7 @@ function _temp3$25(e_0) {
 		label: `${e_0.name} · ${where(e_0)}`
 	};
 }
-function _temp4$19(item, i) {
+function _temp4$18(item, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [i > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: SentinelStatsPanel_module_default.metaSep }) : null, /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 		className: SentinelStatsPanel_module_default.metaItem,
 		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
@@ -122130,7 +121978,7 @@ function _temp4$19(item, i) {
 		})]
 	})] }, item.label);
 }
-function _temp5$10(t0) {
+function _temp5$9(t0) {
 	const [, c] = t0;
 	return c.total;
 }
@@ -122146,7 +121994,7 @@ function _temp8$6(t0) {
 	const [, n] = t0;
 	return n;
 }
-function _temp9$5(t0) {
+function _temp9$6(t0) {
 	const [n_0] = t0;
 	return n_0 > 0;
 }
@@ -123141,7 +122989,7 @@ var LineEntry = (t0) => {
 				t5,
 				wokenBy.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 					className: "text-style-secondary",
-					children: `woken by ${wokenBy.map(_temp4$18).join(", ")}`
+					children: `woken by ${wokenBy.map(_temp4$17).join(", ")}`
 				}) : null
 			]
 		});
@@ -123199,7 +123047,7 @@ function _temp3$24(part, index) {
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ContentText, { text: part.text })
 	}, index);
 }
-function _temp4$18(seq) {
+function _temp4$17(seq) {
 	return `#${seq}`;
 }
 var SamplesViewOptionsPopover_module_default = {
@@ -124065,6 +123913,20 @@ var targetText = (row) => {
 		colorScalesEnabled: overrides.colorScalesEnabled ?? lifted.colorScalesEnabled
 	};
 };
+/**
+* Append each column the list doesn't hold yet, with its default visibility.
+* Nothing stores these entries: an unlisted column keeps following its
+* default (say, `error` once an errored sample streams in) until the user
+* changes which columns show or resets them.
+*/ var withUnlistedColumns = (listed, columns, defaultVisible) => {
+	const ids = new Set(listed.map((c) => c.id));
+	const unlisted = columns.filter((c) => !ids.has(c.id));
+	if (unlisted.length === 0) return listed;
+	return [...listed, ...unlisted.map((c) => ({
+		id: c.id,
+		visible: defaultVisible(c)
+	}))];
+};
 // src/app/samples/list/useSamplesView.ts
 /** Single subscription to the eval-author-supplied `task_samples_view`
 *  descriptor (after picking an active variant from a multi-view list).
@@ -124132,119 +123994,103 @@ var kNoScoreColorScales$1 = Object.freeze({});
 }
 /**
 * Window onto the SampleList scope's `TaskSamplesView` descriptor. Resolves
-* stored > eval-author default > built-in default; seeds visibility for
-* unseeded columns.
+* stored > eval-author default > built-in default, then lists any column the
+* view doesn't with its default visibility. Only the setters write to the
+* store, so a log the user only looks at leaves nothing behind.
 *
 * Selected-scores projection (the `score__*` ↔ `selectedScores` split)
 * stays in `SamplesTab` for now.
 */ function useSamplesView(allColumns, options) {
-	const $ = (0, import_compiler_runtime.c)(46);
+	const $ = (0, import_compiler_runtime.c)(47);
 	let t0;
 	if ($[0] !== options) {
 		t0 = options ?? {};
 		$[0] = options;
 		$[1] = t0;
 	} else t0 = $[1];
-	const { seedDefaultVisibility } = t0;
+	const { defaultVisibility } = t0;
 	const evalDefault = useEvalDefaultSamplesView();
-	const view = useResolvedSamplesView();
+	const resolved = useResolvedSamplesView();
+	let t1;
+	if ($[2] !== allColumns || $[3] !== defaultVisibility || $[4] !== resolved.columns) {
+		t1 = allColumns && defaultVisibility ? withUnlistedColumns(resolved.columns, allColumns, defaultVisibility) : resolved.columns;
+		$[2] = allColumns;
+		$[3] = defaultVisibility;
+		$[4] = resolved.columns;
+		$[5] = t1;
+	} else t1 = $[5];
+	const columns = t1;
+	let t2;
+	if ($[6] !== columns || $[7] !== resolved) {
+		t2 = {
+			...resolved,
+			columns
+		};
+		$[6] = columns;
+		$[7] = resolved;
+		$[8] = t2;
+	} else t2 = $[8];
+	const view = t2;
 	const logFile = useCurrentLogFile();
 	const setSampleListViewAction = useStore(_temp$41);
-	let t1;
-	if ($[2] !== logFile || $[3] !== setSampleListViewAction) {
-		t1 = (next) => {
+	let t3;
+	if ($[9] !== logFile || $[10] !== setSampleListViewAction) {
+		t3 = (next) => {
 			if (!logFile) return;
 			setSampleListViewAction(logFile, next);
 		};
-		$[2] = logFile;
-		$[3] = setSampleListViewAction;
-		$[4] = t1;
-	} else t1 = $[4];
-	const setSampleListView = t1;
+		$[9] = logFile;
+		$[10] = setSampleListViewAction;
+		$[11] = t3;
+	} else t3 = $[11];
+	const setSampleListView = t3;
 	let v;
-	if ($[5] !== view.columns) {
+	if ($[12] !== view.columns) {
 		v = {};
 		for (const col of view.columns) v[col.id] = col.visible;
-		$[5] = view.columns;
-		$[6] = v;
-	} else v = $[6];
+		$[12] = view.columns;
+		$[13] = v;
+	} else v = $[13];
 	const columnVisibility = v;
-	let t2;
-	let t3;
-	if ($[7] !== allColumns || $[8] !== seedDefaultVisibility || $[9] !== setSampleListView || $[10] !== view) {
-		t2 = () => {
-			if (!allColumns || !seedDefaultVisibility) return;
-			const known = new Set(view.columns.map(_temp2$29));
-			const additions = [];
-			for (const col_0 of allColumns) {
-				const id = col_0.id;
-				if (!known.has(id)) additions.push({
-					id,
-					visible: seedDefaultVisibility(col_0)
-				});
-			}
-			if (additions.length === 0) return;
-			setSampleListView({
-				...view,
-				columns: [...view.columns, ...additions]
-			});
-		};
-		t3 = [
-			allColumns,
-			view,
-			seedDefaultVisibility,
-			setSampleListView
-		];
-		$[7] = allColumns;
-		$[8] = seedDefaultVisibility;
-		$[9] = setSampleListView;
-		$[10] = view;
-		$[11] = t2;
-		$[12] = t3;
-	} else {
-		t2 = $[11];
-		t3 = $[12];
-	}
-	(0, import_react.useEffect)(t2, t3);
 	let t4;
-	if ($[13] !== setSampleListView || $[14] !== view) {
+	if ($[14] !== resolved || $[15] !== setSampleListView) {
 		t4 = (partial) => {
 			setSampleListView({
-				...view,
+				...resolved,
 				...partial
 			});
 		};
-		$[13] = setSampleListView;
-		$[14] = view;
-		$[15] = t4;
-	} else t4 = $[15];
+		$[14] = resolved;
+		$[15] = setSampleListView;
+		$[16] = t4;
+	} else t4 = $[16];
 	const patchView = t4;
 	let t5;
-	if ($[16] !== patchView || $[17] !== view.columns) {
+	if ($[17] !== patchView || $[18] !== view.columns) {
 		t5 = (visibility) => {
 			const seen = /* @__PURE__ */ new Set();
 			const nextColumns = [];
-			for (const c_0 of view.columns) {
-				const nextVisible = visibility[c_0.id];
+			for (const c of view.columns) {
+				const nextVisible = visibility[c.id];
 				nextColumns.push(nextVisible !== void 0 ? {
-					id: c_0.id,
+					id: c.id,
 					visible: nextVisible
-				} : c_0);
-				seen.add(c_0.id);
+				} : c);
+				seen.add(c.id);
 			}
-			for (const [id_0, visible] of Object.entries(visibility)) if (!seen.has(id_0)) nextColumns.push({
-				id: id_0,
+			for (const [id, visible] of Object.entries(visibility)) if (!seen.has(id)) nextColumns.push({
+				id,
 				visible
 			});
 			patchView({ columns: nextColumns });
 		};
-		$[16] = patchView;
-		$[17] = view.columns;
-		$[18] = t5;
-	} else t5 = $[18];
+		$[17] = patchView;
+		$[18] = view.columns;
+		$[19] = t5;
+	} else t5 = $[19];
 	const setColumnVisibility = t5;
 	let t6;
-	if ($[19] !== patchView || $[20] !== view.userOverrides) {
+	if ($[20] !== patchView || $[21] !== view.userOverrides) {
 		t6 = (multiline) => patchView({
 			multiline,
 			userOverrides: {
@@ -124252,29 +124098,29 @@ var kNoScoreColorScales$1 = Object.freeze({});
 				multiline
 			}
 		});
-		$[19] = patchView;
-		$[20] = view.userOverrides;
-		$[21] = t6;
-	} else t6 = $[21];
+		$[20] = patchView;
+		$[21] = view.userOverrides;
+		$[22] = t6;
+	} else t6 = $[22];
 	const setMultiline = t6;
 	let t7;
-	if ($[22] !== patchView || $[23] !== view.columnWidths || $[24] !== view.userOverrides) {
+	if ($[23] !== patchView || $[24] !== view.columnWidths || $[25] !== view.userOverrides) {
 		t7 = (compactScores) => patchView({
 			compactScores,
 			userOverrides: {
 				...view.userOverrides,
 				compactScores
 			},
-			columnWidths: view.columnWidths && Object.fromEntries(Object.entries(view.columnWidths).filter(_temp3$23))
+			columnWidths: view.columnWidths && Object.fromEntries(Object.entries(view.columnWidths).filter(_temp2$29))
 		});
-		$[22] = patchView;
-		$[23] = view.columnWidths;
-		$[24] = view.userOverrides;
-		$[25] = t7;
-	} else t7 = $[25];
+		$[23] = patchView;
+		$[24] = view.columnWidths;
+		$[25] = view.userOverrides;
+		$[26] = t7;
+	} else t7 = $[26];
 	const setCompactScores = t7;
 	let t8;
-	if ($[26] !== patchView || $[27] !== view.userOverrides) {
+	if ($[27] !== patchView || $[28] !== view.userOverrides) {
 		t8 = (colorScalesEnabled) => patchView({
 			colorScalesEnabled,
 			userOverrides: {
@@ -124282,47 +124128,47 @@ var kNoScoreColorScales$1 = Object.freeze({});
 				colorScalesEnabled
 			}
 		});
-		$[26] = patchView;
-		$[27] = view.userOverrides;
-		$[28] = t8;
-	} else t8 = $[28];
+		$[27] = patchView;
+		$[28] = view.userOverrides;
+		$[29] = t8;
+	} else t8 = $[29];
 	const setColorScalesEnabled = t8;
 	let t9;
-	if ($[29] !== setSampleListView) {
+	if ($[30] !== setSampleListView) {
 		t9 = (next_0) => setSampleListView(next_0);
-		$[29] = setSampleListView;
-		$[30] = t9;
-	} else t9 = $[30];
+		$[30] = setSampleListView;
+		$[31] = t9;
+	} else t9 = $[31];
 	const setView = t9;
 	let t10;
-	if ($[31] !== allColumns || $[32] !== evalDefault || $[33] !== patchView || $[34] !== seedDefaultVisibility) {
+	if ($[32] !== allColumns || $[33] !== defaultVisibility || $[34] !== evalDefault || $[35] !== patchView) {
 		t10 = () => {
 			if (!allColumns) return;
 			const evalCols = liftEvalView(evalDefault).columns;
-			const evalMap = new Map(evalCols.map(_temp4$17));
-			const nextColumns_0 = allColumns.map((col_1) => {
-				const id_2 = col_1.id;
-				const evalVisible = evalMap.get(id_2);
+			const evalMap = new Map(evalCols.map(_temp3$23));
+			const nextColumns_0 = allColumns.map((col_0) => {
+				const id_1 = col_0.id;
+				const evalVisible = evalMap.get(id_1);
 				if (evalVisible !== void 0) return {
-					id: id_2,
+					id: id_1,
 					visible: evalVisible
 				};
 				return {
-					id: id_2,
-					visible: seedDefaultVisibility ? seedDefaultVisibility(col_1) : true
+					id: id_1,
+					visible: defaultVisibility ? defaultVisibility(col_0) : true
 				};
 			});
 			patchView({ columns: nextColumns_0 });
 		};
-		$[31] = allColumns;
-		$[32] = evalDefault;
-		$[33] = patchView;
-		$[34] = seedDefaultVisibility;
-		$[35] = t10;
-	} else t10 = $[35];
+		$[32] = allColumns;
+		$[33] = defaultVisibility;
+		$[34] = evalDefault;
+		$[35] = patchView;
+		$[36] = t10;
+	} else t10 = $[36];
 	const resetColumns = t10;
 	let t11;
-	if ($[36] !== columnVisibility || $[37] !== patchView || $[38] !== resetColumns || $[39] !== setColorScalesEnabled || $[40] !== setColumnVisibility || $[41] !== setCompactScores || $[42] !== setMultiline || $[43] !== setView || $[44] !== view) {
+	if ($[37] !== columnVisibility || $[38] !== patchView || $[39] !== resetColumns || $[40] !== setColorScalesEnabled || $[41] !== setColumnVisibility || $[42] !== setCompactScores || $[43] !== setMultiline || $[44] !== setView || $[45] !== view) {
 		t11 = {
 			view,
 			columnVisibility,
@@ -124334,28 +124180,25 @@ var kNoScoreColorScales$1 = Object.freeze({});
 			setColorScalesEnabled,
 			resetColumns
 		};
-		$[36] = columnVisibility;
-		$[37] = patchView;
-		$[38] = resetColumns;
-		$[39] = setColorScalesEnabled;
-		$[40] = setColumnVisibility;
-		$[41] = setCompactScores;
-		$[42] = setMultiline;
-		$[43] = setView;
-		$[44] = view;
-		$[45] = t11;
-	} else t11 = $[45];
+		$[37] = columnVisibility;
+		$[38] = patchView;
+		$[39] = resetColumns;
+		$[40] = setColorScalesEnabled;
+		$[41] = setColumnVisibility;
+		$[42] = setCompactScores;
+		$[43] = setMultiline;
+		$[44] = setView;
+		$[45] = view;
+		$[46] = t11;
+	} else t11 = $[46];
 	return t11;
 }
-function _temp4$17(c_1) {
-	return [c_1.id, c_1.visible];
+function _temp3$23(c_0) {
+	return [c_0.id, c_0.visible];
 }
-function _temp3$23(t0) {
-	const [id_1] = t0;
-	return !id_1.startsWith(SCORE_FIELD_RAW_PREFIX);
-}
-function _temp2$29(c) {
-	return c.id;
+function _temp2$29(t0) {
+	const [id_0] = t0;
+	return !id_0.startsWith(SCORE_FIELD_RAW_PREFIX);
 }
 function _temp$41(state) {
 	return state.logsActions.setSampleListView;
@@ -125325,7 +125168,7 @@ var ScoreValueDisplay_module_default = {
 	const size = t1 === void 0 ? 18 : t1;
 	let t2;
 	if ($[0] !== scoreType || $[1] !== size || $[2] !== value) {
-		t2 = Symbol.for("react.early_return_sentinel");
+		t2 = /*#__PURE__*/ Symbol.for("react.early_return_sentinel");
 		bb0: {
 			const tone = scoreTone(value, scoreType);
 			let t3;
@@ -125354,7 +125197,7 @@ var ScoreValueDisplay_module_default = {
 					$[9] = value;
 					$[10] = t6;
 				} else t6 = $[10];
-				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+				t2 = (0, import_jsx_runtime.jsx)("span", {
 					className: t5,
 					style: sizeStyle,
 					children: t6
@@ -126101,7 +125944,7 @@ var FieldLabel = (t0) => {
 	let t9;
 	let visibleScores;
 	if ($[2] !== collapsed || $[3] !== evalScoreView || $[4] !== modelText || $[5] !== parent_id || $[6] !== sample || $[7] !== sampleDescriptor || $[8] !== selectedScores || $[9] !== storedScoreView || $[10] !== taskName) {
-		t17 = Symbol.for("react.early_return_sentinel");
+		t17 = /*#__PURE__*/ Symbol.for("react.early_return_sentinel");
 		bb0: {
 			const fields = resolveSample(sample, sampleDescriptor);
 			let t18;
@@ -126181,7 +126024,7 @@ var FieldLabel = (t0) => {
 				});
 				let t23;
 				if ($[35] !== t21 || $[36] !== t22) {
-					t23 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+					t23 = (0, import_jsx_runtime.jsx)("div", {
 						id: t21,
 						className: SampleSummaryView_module_default.root,
 						children: t22
@@ -127046,14 +126889,14 @@ var Value = (t0) => {
 	const interactive = t3 === void 0 ? false : t3;
 	let t4;
 	if ($[0] !== identifier || $[1] !== interactive || $[2] !== maxTableSize || $[3] !== options || $[4] !== references || $[5] !== style || $[6] !== value || $[7] !== valueType) {
-		t4 = Symbol.for("react.early_return_sentinel");
+		t4 = /*#__PURE__*/ Symbol.for("react.early_return_sentinel");
 		bb0: {
 			const input = {
 				value,
 				valueType
 			};
 			if (isStringValue(input)) {
-				t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDivWithReferences, {
+				t4 = (0, import_jsx_runtime.jsx)(MarkdownDivWithReferences, {
 					markdown: input.value,
 					references,
 					options
@@ -132203,7 +132046,7 @@ var TranscriptFilterPopover = (t0) => {
 	const timelineSelected = useStore(_temp2$23);
 	const setTimelineSelectedStore = useStore(_temp3$18);
 	const activeTimelineIndex = useStore(_temp4$16);
-	const setActiveTimelineIndex = useStore(_temp5$9);
+	const setActiveTimelineIndex = useStore(_temp5$8);
 	const [, setSearchParams] = useSearchParams();
 	let t1;
 	if ($[3] !== scrollRef || $[4] !== setSearchParams || $[5] !== setTimelineSelectedStore) {
@@ -132243,7 +132086,7 @@ var TranscriptFilterPopover = (t0) => {
 	const activeTimeline = t3;
 	const collapsedEvents = useStore(_temp7$6);
 	const setCollapsedEventsStore = useStore(_temp8$5);
-	const collapseEventStore = useStore(_temp9$4);
+	const collapseEventStore = useStore(_temp9$5);
 	let t4;
 	if ($[13] !== collapseEventStore) {
 		t4 = (nodeId, collapsed) => collapseEventStore(kTranscriptCollapseScope, nodeId, collapsed);
@@ -132580,7 +132423,7 @@ function _temp3$18(state_1) {
 function _temp4$16(state_2) {
 	return state_2.sample.activeTimelineIndex;
 }
-function _temp5$9(state_3) {
+function _temp5$8(state_3) {
 	return state_3.sampleActions.setActiveTimelineIndex;
 }
 function _temp6$6(prev) {
@@ -132592,7 +132435,7 @@ function _temp7$6(state_4) {
 function _temp8$5(state_5) {
 	return state_5.sampleActions.setCollapsedEvents;
 }
-function _temp9$4(state_6) {
+function _temp9$5(state_6) {
 	return state_6.sampleActions.collapseEvent;
 }
 function _temp10$3(state_7) {
@@ -132640,7 +132483,7 @@ function _temp15$2(url, children) {
 	const setActive = useStore(_temp2$22);
 	const setSelection = useStore(_temp3$17);
 	const clear = useStore(_temp4$15);
-	const reset = useStore(_temp5$8);
+	const reset = useStore(_temp5$7);
 	const current = item !== void 0 && stored.key === key ? stored : void 0;
 	const active = current?.active ?? false;
 	let t3;
@@ -132751,7 +132594,7 @@ function _temp3$17(state_1) {
 function _temp4$15(state_2) {
 	return state_2.sampleActions.clearEvidenceSelection;
 }
-function _temp5$8(state_3) {
+function _temp5$7(state_3) {
 	return state_3.sampleActions.resetEvidenceSelection;
 }
 // src/app/samples/useSampleTabs.ts
@@ -132977,7 +132820,7 @@ var kNoMessageRows = [];
 	const tabsetId = `task-sample-details-tab-${id}`;
 	const isShowing = useStore(_temp3$16);
 	const setShowing = useStore(_temp4$14);
-	const displayMode = useStore(_temp5$7);
+	const displayMode = useStore(_temp5$6);
 	const setDisplayMode = useStore(_temp6$5);
 	const [filterButtonEl, setFilterButtonEl] = (0, import_react.useState)(null);
 	const optionsRef = (0, import_react.useRef)(null);
@@ -133162,7 +133005,7 @@ var kNoMessageRows = [];
 		$[95] = t32;
 	} else t32 = $[95];
 	const api = t32;
-	const downloadFiles = useStore(_temp9$3);
+	const downloadFiles = useStore(_temp9$4);
 	const { copied, copy: copyText } = useCopyToClipboard();
 	const icon = copied ? "confirm" : "copy";
 	let t33;
@@ -134595,7 +134438,7 @@ function _temp3$16(state_1) {
 function _temp4$14(state_2) {
 	return state_2.appActions.setShowingTranscriptFilterDialog;
 }
-function _temp5$7(state_3) {
+function _temp5$6(state_3) {
 	return state_3.app.displayMode;
 }
 function _temp6$5(state_4) {
@@ -134607,7 +134450,7 @@ function _temp7$5(state_5) {
 function _temp8$4(state_6) {
 	return state_6.sampleActions.setCollapsedMode;
 }
-function _temp9$3(state_7) {
+function _temp9$4(state_7) {
 	return state_7.capabilities.downloadFiles;
 }
 function _temp10$2(error) {
@@ -135872,7 +135715,7 @@ var EditMetadataDialog = (t0) => {
 	const adding = t5;
 	let t6;
 	if ($[10] !== entries) {
-		t6 = entries.filter(_temp5$6).map(_temp6$4);
+		t6 = entries.filter(_temp5$5).map(_temp6$4);
 		$[10] = entries;
 		$[11] = t6;
 	} else t6 = $[11];
@@ -136214,7 +136057,7 @@ function _temp3$14(e_0) {
 function _temp4$13(e_1) {
 	return e_1.key;
 }
-function _temp5$6(e_2) {
+function _temp5$5(e_2) {
 	return e_2.dirty && !e_2.isNew;
 }
 function _temp6$4(e_3) {
@@ -159351,71 +159194,71 @@ var getLints = (view, filterError) => {
 		message: filterError.message
 	}];
 };
-var SampleFilter = () => {
+var SampleFilter = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(47);
+	const { filterError } = t0;
 	const editorRef = (0, import_react.useRef)(null);
 	const editorViewRef = (0, import_react.useRef)(null);
-	let t0;
-	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-		t0 = new Compartment();
-		$[0] = t0;
-	} else t0 = $[0];
-	const linterCompartment = (0, import_react.useRef)(t0);
 	let t1;
-	if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
 		t1 = new Compartment();
-		$[1] = t1;
-	} else t1 = $[1];
-	const autocompletionCompartment = (0, import_react.useRef)(t1);
+		$[0] = t1;
+	} else t1 = $[0];
+	const linterCompartment = (0, import_react.useRef)(t1);
 	let t2;
-	if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
 		t2 = new Compartment();
-		$[2] = t2;
-	} else t2 = $[2];
-	const updateListenerCompartment = (0, import_react.useRef)(t2);
-	const evalDescriptor = useEvalDescriptor();
+		$[1] = t2;
+	} else t2 = $[1];
+	const autocompletionCompartment = (0, import_react.useRef)(t2);
 	let t3;
-	if ($[3] !== evalDescriptor) {
-		t3 = evalDescriptor ? sampleFilterItems(evalDescriptor) : [];
-		$[3] = evalDescriptor;
-		$[4] = t3;
-	} else t3 = $[4];
-	const filterItems = t3;
-	const filter = useStore(_temp$19);
-	const filterError = useStore(_temp2$16);
-	const samples = useSelectedSampleSummaries().data ?? kNoSamples;
-	const setFilter = useStore(_temp3$12);
-	const handleFocus = _temp4$11;
+	if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+		t3 = new Compartment();
+		$[2] = t3;
+	} else t3 = $[2];
+	const updateListenerCompartment = (0, import_react.useRef)(t3);
+	const evalDescriptor = useEvalDescriptor();
 	let t4;
+	if ($[3] !== evalDescriptor) {
+		t4 = evalDescriptor ? sampleFilterItems(evalDescriptor) : [];
+		$[3] = evalDescriptor;
+		$[4] = t4;
+	} else t4 = $[4];
+	const filterItems = t4;
+	const filter = useStore(_temp$19);
+	const samples = useSelectedSampleSummaries().data ?? kNoSamples;
+	const setFilter = useStore(_temp2$16);
+	const handleFocus = _temp3$12;
+	let t5;
 	if ($[5] !== filterItems || $[6] !== samples) {
-		t4 = () => autocompletion({
+		t5 = () => autocompletion({
 			override: [(context) => getCompletions(context, filterItems, samples)],
-			activateOnCompletion: _temp5$5
+			activateOnCompletion: _temp4$11
 		});
 		$[5] = filterItems;
 		$[6] = samples;
-		$[7] = t4;
-	} else t4 = $[7];
-	const makeAutocompletion = t4;
-	let t5;
-	if ($[8] !== filterError) {
-		t5 = () => linter((view_0) => getLints(view_0, filterError));
-		$[8] = filterError;
-		$[9] = t5;
-	} else t5 = $[9];
-	const makeLinter = t5;
+		$[7] = t5;
+	} else t5 = $[7];
+	const makeAutocompletion = t5;
 	let t6;
+	if ($[8] !== filterError) {
+		t6 = () => linter((view_0) => getLints(view_0, filterError));
+		$[8] = filterError;
+		$[9] = t6;
+	} else t6 = $[9];
+	const makeLinter = t6;
+	let t7;
 	if ($[10] !== setFilter) {
-		t6 = debounce$2((value) => {
+		t7 = debounce$2((value) => {
 			setFilter(value);
 		}, 200);
 		$[10] = setFilter;
-		$[11] = t6;
-	} else t6 = $[11];
-	const debounceSetFilter = t6;
-	let t7;
+		$[11] = t7;
+	} else t7 = $[11];
+	const debounceSetFilter = t7;
+	let t8;
 	if ($[12] !== debounceSetFilter || $[13] !== evalDescriptor) {
-		t7 = () => EditorView.updateListener.of((update) => {
+		t8 = () => EditorView.updateListener.of((update) => {
 			if (update.docChanged && evalDescriptor) {
 				const newValue = update.state.doc.toString();
 				debounceSetFilter(newValue);
@@ -159423,12 +159266,12 @@ var SampleFilter = () => {
 		});
 		$[12] = debounceSetFilter;
 		$[13] = evalDescriptor;
-		$[14] = t7;
-	} else t7 = $[14];
-	const makeUpdateListener = t7;
-	let t8;
+		$[14] = t8;
+	} else t8 = $[14];
+	const makeUpdateListener = t8;
+	let t9;
 	if ($[15] !== filter || $[16] !== makeAutocompletion || $[17] !== makeLinter || $[18] !== makeUpdateListener) {
-		t8 = () => {
+		t9 = () => {
 			editorViewRef.current?.destroy();
 			editorViewRef.current = new EditorView({
 				parent: editorRef.current ?? void 0,
@@ -159454,13 +159297,13 @@ var SampleFilter = () => {
 		$[16] = makeAutocompletion;
 		$[17] = makeLinter;
 		$[18] = makeUpdateListener;
-		$[19] = t8;
-	} else t8 = $[19];
-	useMountEffect(t8);
+		$[19] = t9;
+	} else t9 = $[19];
+	useMountEffect(t9);
 	let t10;
-	let t9;
+	let t11;
 	if ($[20] !== filter) {
-		t9 = () => {
+		t10 = () => {
 			if (!editorViewRef.current) return;
 			const currentValue = editorViewRef.current.state.doc.toString();
 			if (filter === currentValue) return;
@@ -159470,42 +159313,42 @@ var SampleFilter = () => {
 				insert: filter || ""
 			} });
 		};
-		t10 = [filter];
+		t11 = [filter];
 		$[20] = filter;
 		$[21] = t10;
-		$[22] = t9;
+		$[22] = t11;
 	} else {
 		t10 = $[21];
-		t9 = $[22];
+		t11 = $[22];
 	}
-	(0, import_react.useEffect)(t9, t10);
-	let t11;
+	(0, import_react.useEffect)(t10, t11);
+	let t12;
 	if ($[23] !== makeUpdateListener) {
-		t11 = () => {
+		t12 = () => {
 			editorViewRef.current?.dispatch({ effects: updateListenerCompartment.current.reconfigure(makeUpdateListener()) });
 		};
 		$[23] = makeUpdateListener;
-		$[24] = t11;
-	} else t11 = $[24];
-	let t12;
+		$[24] = t12;
+	} else t12 = $[24];
+	let t13;
 	if ($[25] !== evalDescriptor || $[26] !== makeUpdateListener) {
-		t12 = [evalDescriptor, makeUpdateListener];
+		t13 = [evalDescriptor, makeUpdateListener];
 		$[25] = evalDescriptor;
 		$[26] = makeUpdateListener;
-		$[27] = t12;
-	} else t12 = $[27];
-	(0, import_react.useEffect)(t11, t12);
-	let t13;
+		$[27] = t13;
+	} else t13 = $[27];
+	(0, import_react.useEffect)(t12, t13);
+	let t14;
 	if ($[28] !== makeAutocompletion) {
-		t13 = () => {
+		t14 = () => {
 			editorViewRef.current?.dispatch({ effects: autocompletionCompartment.current.reconfigure(makeAutocompletion()) });
 		};
 		$[28] = makeAutocompletion;
-		$[29] = t13;
-	} else t13 = $[29];
-	let t14;
+		$[29] = t14;
+	} else t14 = $[29];
+	let t15;
 	if ($[30] !== filterItems || $[31] !== makeAutocompletion || $[32] !== samples) {
-		t14 = [
+		t15 = [
 			filterItems,
 			makeAutocompletion,
 			samples
@@ -159513,87 +159356,84 @@ var SampleFilter = () => {
 		$[30] = filterItems;
 		$[31] = makeAutocompletion;
 		$[32] = samples;
-		$[33] = t14;
-	} else t14 = $[33];
-	(0, import_react.useEffect)(t13, t14);
-	let t15;
+		$[33] = t15;
+	} else t15 = $[33];
+	(0, import_react.useEffect)(t14, t15);
+	let t16;
 	if ($[34] !== makeLinter) {
-		t15 = () => {
+		t16 = () => {
 			editorViewRef.current?.dispatch({ effects: linterCompartment.current.reconfigure(makeLinter()) });
 		};
 		$[34] = makeLinter;
-		$[35] = t15;
-	} else t15 = $[35];
-	let t16;
+		$[35] = t16;
+	} else t16 = $[35];
+	let t17;
 	if ($[36] !== filterError || $[37] !== makeLinter) {
-		t16 = [filterError, makeLinter];
+		t17 = [filterError, makeLinter];
 		$[36] = filterError;
 		$[37] = makeLinter;
-		$[38] = t16;
-	} else t16 = $[38];
-	(0, import_react.useEffect)(t15, t16);
-	let t17;
+		$[38] = t17;
+	} else t17 = $[38];
+	(0, import_react.useEffect)(t16, t17);
+	let t18;
 	if ($[39] === Symbol.for("react.memo_cache_sentinel")) {
-		t17 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		t18 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: clsx("sample-filter-label", "text-size-smaller", "text-style-label", "text-style-secondary", SampleFilter_module_default.label),
 			children: "Filter:"
 		});
-		$[39] = t17;
-	} else t17 = $[39];
-	const t18 = filterError && "filter-pending";
-	let t19;
-	if ($[40] !== t18) {
-		t19 = clsx(t18, SampleFilter_module_default.input);
-		$[40] = t18;
-		$[41] = t19;
-	} else t19 = $[41];
+		$[39] = t18;
+	} else t18 = $[39];
+	const t19 = filterError && "filter-pending";
 	let t20;
-	if ($[42] !== t19) {
-		t20 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-			ref: editorRef,
-			className: t19
-		});
-		$[42] = t19;
-		$[43] = t20;
-	} else t20 = $[43];
+	if ($[40] !== t19) {
+		t20 = clsx(t19, SampleFilter_module_default.input);
+		$[40] = t19;
+		$[41] = t20;
+	} else t20 = $[41];
 	let t21;
+	if ($[42] !== t20) {
+		t21 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			ref: editorRef,
+			className: t20
+		});
+		$[42] = t20;
+		$[43] = t21;
+	} else t21 = $[43];
+	let t22;
 	if ($[44] === Symbol.for("react.memo_cache_sentinel")) {
-		t21 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: SampleFilter_module_default.help,
 			"data-tooltip": FILTER_TOOLTIP,
 			"data-tooltip-position": "bottom-left",
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "help" })
 		});
-		$[44] = t21;
-	} else t21 = $[44];
-	let t22;
-	if ($[45] !== t20) {
-		t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[44] = t22;
+	} else t22 = $[44];
+	let t23;
+	if ($[45] !== t21) {
+		t23 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: SampleFilter_module_default.root,
 			children: [
-				t17,
-				t20,
-				t21
+				t18,
+				t21,
+				t22
 			]
 		});
-		$[45] = t20;
-		$[46] = t22;
-	} else t22 = $[46];
-	return t22;
+		$[45] = t21;
+		$[46] = t23;
+	} else t23 = $[46];
+	return t23;
 };
 function _temp$19(state) {
 	return state.log.filter;
 }
 function _temp2$16(state_0) {
-	return state_0.log.filterError;
+	return state_0.logActions.setFilter;
 }
-function _temp3$12(state_1) {
-	return state_1.logActions.setFilter;
-}
-function _temp4$11(event, view) {
+function _temp3$12(event, view) {
 	if (event.isTrusted && view.state.doc.toString() === "") setTimeout(() => startCompletion(view), 0);
 }
-function _temp5$5(c) {
+function _temp4$11(c) {
 	return c.label.endsWith(" ");
 }
 var SelectScorer_module_default = {
@@ -159879,18 +159719,20 @@ function _temp$18(s) {
 	return `${s.scorer}.${s.name}`;
 }
 // src/app/samples/SamplesTools.tsx
-var SampleTools = () => {
-	const $ = (0, import_compiler_runtime.c)(5);
+var SampleTools = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(9);
+	const { filterError } = t0;
 	const [showViewOptions, setShowViewOptions] = (0, import_react.useState)(false);
 	const [viewButtonEl, setViewButtonEl] = (0, import_react.useState)(null);
-	let t0;
-	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-		t0 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleFilter, {});
-		$[0] = t0;
-	} else t0 = $[0];
 	let t1;
-	if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NavbarButton, {
+	if ($[0] !== filterError) {
+		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleFilter, { filterError });
+		$[0] = filterError;
+		$[1] = t1;
+	} else t1 = $[1];
+	let t2;
+	if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+		t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NavbarButton, {
 			ref: setViewButtonEl,
 			label: "View",
 			icon: "options",
@@ -159901,24 +159743,31 @@ var SampleTools = () => {
 				setShowViewOptions(_temp$17);
 			}
 		});
-		$[1] = t1;
-	} else t1 = $[1];
-	let t2;
-	if ($[2] !== showViewOptions || $[3] !== viewButtonEl) {
-		t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [
-			t0,
+		$[2] = t2;
+	} else t2 = $[2];
+	let t3;
+	if ($[3] !== showViewOptions || $[4] !== viewButtonEl) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SamplesViewOptionsPopover, {
+			showing: showViewOptions,
+			setShowing: setShowViewOptions,
+			positionEl: viewButtonEl
+		});
+		$[3] = showViewOptions;
+		$[4] = viewButtonEl;
+		$[5] = t3;
+	} else t3 = $[5];
+	let t4;
+	if ($[6] !== t1 || $[7] !== t3) {
+		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [
 			t1,
-			/*#__PURE__*/ (0, import_jsx_runtime.jsx)(SamplesViewOptionsPopover, {
-				showing: showViewOptions,
-				setShowing: setShowViewOptions,
-				positionEl: viewButtonEl
-			})
+			t2,
+			t3
 		] });
-		$[2] = showViewOptions;
-		$[3] = viewButtonEl;
-		$[4] = t2;
-	} else t2 = $[4];
-	return t2;
+		$[6] = t1;
+		$[7] = t3;
+		$[8] = t4;
+	} else t4 = $[8];
+	return t4;
 };
 var ScoreFilterTools = () => {
 	const $ = (0, import_compiler_runtime.c)(7);
@@ -160005,43 +159854,56 @@ var RunningNoSamples = () => {
 var kNoScoreColorScales = Object.freeze({});
 var kNoColumnFilters$1 = Object.freeze({});
 var kNoColumnSizing$1 = Object.freeze({});
-var useSamplesTabConfig = (evalStatus, refreshLog) => {
-	const $ = (0, import_compiler_runtime.c)(16);
-	const totalSampleCount = useTotalSampleCount();
+var useSamplesTabConfig = (evalStatus, refreshLog, selected) => {
+	const $ = (0, import_compiler_runtime.c)(23);
+	const sampleSummaries = useSelectedSampleSummariesData();
+	const totalSampleCount = sampleSummaries.length;
 	const samplesDescriptor = useSampleDescriptor();
 	const streamSamples = useStore(_temp$16);
+	const filter = useStore(_temp2$14);
+	let t0;
+	if ($[0] !== filter || $[1] !== sampleSummaries || $[2] !== samplesDescriptor || $[3] !== selected) {
+		t0 = selected ? filterAndSortSamples(samplesDescriptor, sampleSummaries, filter) : void 0;
+		$[0] = filter;
+		$[1] = sampleSummaries;
+		$[2] = samplesDescriptor;
+		$[3] = selected;
+		$[4] = t0;
+	} else t0 = $[4];
+	const filtered = t0;
 	const scrollRef = (0, import_react.useRef)(null);
 	const [showColumnSelector, setShowColumnSelector] = (0, import_react.useState)(false);
 	const [columnButtonEl, setColumnButtonEl] = (0, import_react.useState)(null);
-	let t0;
-	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-		t0 = () => {
-			setShowColumnSelector(_temp2$14);
+	let t1;
+	if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+		t1 = () => {
+			setShowColumnSelector(_temp3$11);
 		};
-		$[0] = t0;
-	} else t0 = $[0];
-	const handleToggleColumnSelector = t0;
+		$[5] = t1;
+	} else t1 = $[5];
+	const handleToggleColumnSelector = t1;
 	const samplesAvailable = samplesDescriptor !== void 0 && totalSampleCount > 1;
-	const t1 = totalSampleCount > 1 ? "Samples" : "Sample";
-	const t2 = evalStatus === "started";
+	const t2 = totalSampleCount > 1 ? "Samples" : "Sample";
 	let t3;
-	if ($[1] !== columnButtonEl || $[2] !== showColumnSelector || $[3] !== t2) {
-		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SamplesTab, {
-			running: t2,
+	if ($[6] !== columnButtonEl || $[7] !== evalStatus || $[8] !== filtered || $[9] !== showColumnSelector) {
+		t3 = filtered && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SamplesTab, {
+			sampleSummaries: filtered.samples,
+			running: evalStatus === "started",
 			scrollRef,
 			showColumnSelector,
 			setShowColumnSelector,
 			columnButtonEl
 		});
-		$[1] = columnButtonEl;
-		$[2] = showColumnSelector;
-		$[3] = t2;
-		$[4] = t3;
-	} else t3 = $[4];
+		$[6] = columnButtonEl;
+		$[7] = evalStatus;
+		$[8] = filtered;
+		$[9] = showColumnSelector;
+		$[10] = t3;
+	} else t3 = $[10];
 	let t4;
-	if ($[5] !== evalStatus || $[6] !== refreshLog || $[7] !== samplesAvailable || $[8] !== samplesDescriptor || $[9] !== streamSamples || $[10] !== totalSampleCount) {
+	if ($[11] !== evalStatus || $[12] !== filtered?.error || $[13] !== refreshLog || $[14] !== samplesAvailable || $[15] !== samplesDescriptor || $[16] !== streamSamples || $[17] !== totalSampleCount) {
 		t4 = () => !samplesDescriptor ? void 0 : totalSampleCount === 1 ? [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScoreFilterTools, {}, "sample-score-tool")] : [
-			/*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleTools, {}, "sample-tools"),
+			/*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleTools, { filterError: filtered?.error }, "sample-tools"),
 			evalStatus === "started" && !streamSamples && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
 				label: "Refresh",
 				icon: "refresh",
@@ -160057,35 +159919,35 @@ var useSamplesTabConfig = (evalStatus, refreshLog) => {
 				onClick: handleToggleColumnSelector
 			}, "choose-columns")
 		];
-		$[5] = evalStatus;
-		$[6] = refreshLog;
-		$[7] = samplesAvailable;
-		$[8] = samplesDescriptor;
-		$[9] = streamSamples;
-		$[10] = totalSampleCount;
-		$[11] = t4;
-	} else t4 = $[11];
+		$[11] = evalStatus;
+		$[12] = filtered?.error;
+		$[13] = refreshLog;
+		$[14] = samplesAvailable;
+		$[15] = samplesDescriptor;
+		$[16] = streamSamples;
+		$[17] = totalSampleCount;
+		$[18] = t4;
+	} else t4 = $[18];
 	let t5;
-	if ($[12] !== t1 || $[13] !== t3 || $[14] !== t4) {
+	if ($[19] !== t2 || $[20] !== t3 || $[21] !== t4) {
 		t5 = {
 			id: kLogViewSamplesTabId,
 			scrollable: false,
 			scrollRef,
-			label: t1,
+			label: t2,
 			content: t3,
 			tools: t4
 		};
-		$[12] = t1;
-		$[13] = t3;
-		$[14] = t4;
-		$[15] = t5;
-	} else t5 = $[15];
+		$[19] = t2;
+		$[20] = t3;
+		$[21] = t4;
+		$[22] = t5;
+	} else t5 = $[22];
 	return t5;
 };
 var SamplesTab = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(99);
-	const { running, scrollRef, showColumnSelector, setShowColumnSelector, columnButtonEl } = t0;
-	const sampleSummaries = useFilteredSamples();
+	const { sampleSummaries, running, scrollRef, showColumnSelector, setShowColumnSelector, columnButtonEl } = t0;
 	const summariesState = useSelectedSampleSummaries();
 	const selectedLogDetails = useSelectedLogDetails();
 	const selectedLogFile = useCurrentLogFile();
@@ -160099,15 +159961,15 @@ var SamplesTab = (t0) => {
 	const samplesDescriptor = useSampleDescriptor();
 	const selectedScores = useSelectedScores();
 	const scores = useScores();
-	const setSelectedScores = useStore(_temp3$11);
+	const setSelectedScores = useStore(_temp4$10);
 	const epochs = effectiveConfig?.epochs || 1;
 	const multiline = useSamplesViewMultiline();
 	const compactScores = useSamplesViewCompactScores();
 	const scoreLabels = useSamplesViewScoreLabels();
 	const wireScoreColorScales = useSamplesViewScoreColorScales();
 	const scoreColorScales = useSamplesViewColorScalesEnabled() ? wireScoreColorScales : kNoScoreColorScales;
-	const filter = useStore(_temp4$10);
-	const setFilter = useStore(_temp5$4);
+	const filter = useStore(_temp5$4);
+	const setFilter = useStore(_temp6$3);
 	let t1;
 	if ($[0] !== samplesDescriptor?.evalDescriptor) {
 		t1 = () => buildSampleFilterSpecRegistry(samplesDescriptor?.evalDescriptor);
@@ -160203,11 +160065,11 @@ var SamplesTab = (t0) => {
 		$[26] = shape?.retriesSize;
 		$[27] = t8;
 	} else t8 = $[27];
-	const defaultsForUnseededColumns = t8;
+	const defaultColumnVisibility = t8;
 	let t9;
-	if ($[28] !== defaultsForUnseededColumns) {
-		t9 = { seedDefaultVisibility: defaultsForUnseededColumns };
-		$[28] = defaultsForUnseededColumns;
+	if ($[28] !== defaultColumnVisibility) {
+		t9 = { defaultVisibility: defaultColumnVisibility };
+		$[28] = defaultColumnVisibility;
 		$[29] = t9;
 	} else t9 = $[29];
 	const { view, columnVisibility, setColumnVisibility, patchView, resetColumns } = useSamplesView(pickerColumns, t9);
@@ -160219,11 +160081,11 @@ var SamplesTab = (t0) => {
 		}
 		let t11;
 		if ($[30] !== allColumns || $[31] !== view.columns) {
-			const orderIndex = new Map(view.columns.map(_temp6$3));
+			const orderIndex = new Map(view.columns.map(_temp7$3));
 			const rankOf = (col_0) => {
 				return (col_0.id !== void 0 ? orderIndex.get(col_0.id) : void 0) ?? Number.MAX_SAFE_INTEGER;
 			};
-			t11 = allColumns.map(_temp7$3).sort((a, b) => rankOf(a.col) - rankOf(b.col) || a.i - b.i).map(_temp8$3);
+			t11 = allColumns.map(_temp8$3).sort((a, b) => rankOf(a.col) - rankOf(b.col) || a.i - b.i).map(_temp9$3);
 			$[30] = allColumns;
 			$[31] = view.columns;
 			$[32] = t11;
@@ -160471,28 +160333,31 @@ var SamplesTab = (t0) => {
 function _temp$16(state) {
 	return state.capabilities.streamSamples;
 }
-function _temp2$14(p) {
-	return !p;
-}
-function _temp3$11(state) {
-	return state.logActions.setSelectedScores;
-}
-function _temp4$10(state_0) {
+function _temp2$14(state_0) {
 	return state_0.log.filter;
 }
-function _temp5$4(state_1) {
+function _temp3$11(p) {
+	return !p;
+}
+function _temp4$10(state) {
+	return state.logActions.setSelectedScores;
+}
+function _temp5$4(state_0) {
+	return state_0.log.filter;
+}
+function _temp6$3(state_1) {
 	return state_1.logActions.setFilter;
 }
-function _temp6$3(c, i) {
+function _temp7$3(c, i) {
 	return [c.id, i];
 }
-function _temp7$3(col_1, i_1) {
+function _temp8$3(col_1, i_1) {
 	return {
 		col: col_1,
 		i: i_1
 	};
 }
-function _temp8$3(x) {
+function _temp9$3(x) {
 	return x.col;
 }
 var SentinelsTab_module_default = {
@@ -161542,81 +161407,83 @@ var TaskTab = (t0) => {
 		$[33] = taskInformation;
 		$[34] = t12;
 	} else t12 = $[34];
-	let t13;
-	if ($[35] !== evalStats?.started_at) {
-		t13 = formatDateTime(new Date(evalStats?.started_at || 0));
-		$[35] = evalStats?.started_at;
-		$[36] = t13;
-	} else t13 = $[36];
+	const t13 = evalStats?.started_at || 0;
 	let t14;
-	if ($[37] !== evalStats?.completed_at) {
-		t14 = formatDateTime(new Date(evalStats?.completed_at || 0));
-		$[37] = evalStats?.completed_at;
-		$[38] = t14;
-	} else t14 = $[38];
-	let t15;
-	if ($[39] !== t13 || $[40] !== t14 || $[41] !== totalDuration) {
-		t15 = {
-			"Start": t13,
-			"End": t14,
+	if ($[35] !== t13) {
+		t14 = formatDateTime(new Date(t13));
+		$[35] = t13;
+		$[36] = t14;
+	} else t14 = $[36];
+	const t15 = evalStats?.completed_at || 0;
+	let t16;
+	if ($[37] !== t15) {
+		t16 = formatDateTime(new Date(t15));
+		$[37] = t15;
+		$[38] = t16;
+	} else t16 = $[38];
+	let t17;
+	if ($[39] !== t14 || $[40] !== t16 || $[41] !== totalDuration) {
+		t17 = {
+			"Start": t14,
+			"End": t16,
 			"Duration": totalDuration
 		};
-		$[39] = t13;
-		$[40] = t14;
+		$[39] = t14;
+		$[40] = t16;
 		$[41] = totalDuration;
-		$[42] = t15;
-	} else t15 = $[42];
-	let t16;
-	if ($[43] === Symbol.for("react.memo_cache_sentinel")) {
-		t16 = { copyButton: true };
-		$[43] = t16;
-	} else t16 = $[43];
-	let t17;
-	if ($[44] !== t15) {
-		t17 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MetaDataGrid, {
-			entries: t15,
-			options: t16
-		});
-		$[44] = t15;
-		$[45] = t17;
-	} else t17 = $[45];
+		$[42] = t17;
+	} else t17 = $[42];
 	let t18;
-	if ($[46] !== t12 || $[47] !== t17) {
-		t18 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Card$1, { children: [t9, /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardBody, {
+	if ($[43] === Symbol.for("react.memo_cache_sentinel")) {
+		t18 = { copyButton: true };
+		$[43] = t18;
+	} else t18 = $[43];
+	let t19;
+	if ($[44] !== t17) {
+		t19 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MetaDataGrid, {
+			entries: t17,
+			options: t18
+		});
+		$[44] = t17;
+		$[45] = t19;
+	} else t19 = $[45];
+	let t20;
+	if ($[46] !== t12 || $[47] !== t19) {
+		t20 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Card$1, { children: [t9, /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardBody, {
 			id: "task-card-config",
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: t10,
-				children: [t12, t17]
+				children: [t12, t19]
 			})
 		})] });
 		$[46] = t12;
-		$[47] = t17;
-		$[48] = t18;
-	} else t18 = $[48];
-	const t19 = evalSpec?.config;
-	let t20;
-	if ($[49] !== configUpdates || $[50] !== t19) {
-		t20 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ConfigCard, {
-			config: t19,
+		$[47] = t19;
+		$[48] = t20;
+	} else t20 = $[48];
+	const t21 = evalSpec?.config;
+	let t22;
+	if ($[49] !== configUpdates || $[50] !== t21) {
+		t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ConfigCard, {
+			config: t21,
 			configUpdates
 		});
 		$[49] = configUpdates;
-		$[50] = t19;
-		$[51] = t20;
-	} else t20 = $[51];
-	let t21;
+		$[50] = t21;
+		$[51] = t22;
+	} else t22 = $[51];
+	let t23;
 	if ($[52] !== earlyStopping) {
-		t21 = earlyStopping && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Card$1, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardHeader, { label: `Early Stopping (${earlyStopping.manager} — ${formatNumber(earlyStopping.early_stops.length)} skipped)` }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardBody, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RecordTree, {
+		t23 = earlyStopping && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Card$1, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardHeader, { label: `Early Stopping (${earlyStopping.manager} — ${formatNumber(earlyStopping.early_stops.length)} skipped)` }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardBody, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RecordTree, {
 			id: "early-stopping-metadata",
 			record: earlyStopping.metadata,
 			copyButton: true
 		}) })] });
 		$[52] = earlyStopping;
-		$[53] = t21;
-	} else t21 = $[53];
-	let t22;
+		$[53] = t23;
+	} else t23 = $[53];
+	let t24;
 	if ($[54] !== task_args) {
-		t22 = Object.keys(task_args).length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Card$1, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardHeader, { label: "Task Args" }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardBody, {
+		t24 = Object.keys(task_args).length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Card$1, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardHeader, { label: "Task Args" }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardBody, {
 			id: "task-card-config",
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MetaDataGrid, {
 				className: "text-size-small",
@@ -161624,29 +161491,29 @@ var TaskTab = (t0) => {
 			}, "plan-md-task-args")
 		})] });
 		$[54] = task_args;
-		$[55] = t22;
-	} else t22 = $[55];
-	let t23;
-	if ($[56] !== t18 || $[57] !== t20 || $[58] !== t21 || $[59] !== t22) {
-		t23 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[55] = t24;
+	} else t24 = $[55];
+	let t25;
+	if ($[56] !== t20 || $[57] !== t22 || $[58] !== t23 || $[59] !== t24) {
+		t25 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			style: t7,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				style: t8,
 				children: [
-					t18,
 					t20,
-					t21,
-					t22
+					t22,
+					t23,
+					t24
 				]
 			})
 		});
-		$[56] = t18;
-		$[57] = t20;
-		$[58] = t21;
-		$[59] = t22;
-		$[60] = t23;
-	} else t23 = $[60];
-	return t23;
+		$[56] = t20;
+		$[57] = t22;
+		$[58] = t23;
+		$[59] = t24;
+		$[60] = t25;
+	} else t25 = $[60];
+	return t25;
 };
 var HistoryList_module_default = {
 	container: "_container_cycy9_1",
@@ -167306,13 +167173,6 @@ var LogView = () => {
 	const logLoading = useSelectedLogLoading();
 	const evalSpec = useEvalSpec();
 	const runningMetrics = useSelectedRunningMetrics().data;
-	let t0;
-	if ($[0] !== logFile) {
-		t0 = () => refreshLog(logFile);
-		$[0] = logFile;
-		$[1] = t0;
-	} else t0 = $[1];
-	const samplesTabConfig = useSamplesTabConfig(selectedLogDetails?.status, t0);
 	const intoTabConfig = useInfoTabConfig(evalSpec, selectedLogDetails?.plan, selectedLogDetails?.results, selectedLogDetails?.status, selectedLogDetails?.metadata);
 	const errorTabConfig = useErrorTabConfig(selectedLogDetails?.error);
 	const taskTabConfig = useTaskTabConfig(evalSpec, selectedLogDetails?.stats, selectedLogDetails?.results?.early_stopping, selectedLogDetails?.tags, selectedLogDetails?.config_updates);
@@ -167320,8 +167180,7 @@ var LogView = () => {
 	const sentinelsTabConfig = useSentinelsTab(evalSpec, selectedLogDetails?.stats);
 	const timelineTabConfig = useTimelineTab(evalSpec, selectedLogDetails?.stats, selectedLogDetails?.status, selectedLogDetails?.config_updates, selectedLogDetails?.log_updates, selectedLogDetails?.results?.early_stopping);
 	const jsonTabConfig = useJsonTabConfig(selectedLogDetails);
-	const tabs = {
-		samples: samplesTabConfig,
+	const otherTabs = {
 		task: taskTabConfig,
 		model: modelsTabConfig,
 		...sentinelsTabConfig ? { sentinels: sentinelsTabConfig } : {},
@@ -167330,14 +167189,24 @@ var LogView = () => {
 		...selectedLogDetails?.error ? { error: errorTabConfig } : {},
 		json: jsonTabConfig
 	};
-	const scrollRefs = Object.values(tabs).flatMap(_temp$7);
+	const selectedTab = useWorkspaceTab([kLogViewSamplesTabId, ...Object.values(otherTabs).map(_temp$7)]);
+	let t0;
+	if ($[0] !== logFile) {
+		t0 = () => refreshLog(logFile);
+		$[0] = logFile;
+		$[1] = t0;
+	} else t0 = $[1];
+	const tabs = {
+		samples: useSamplesTabConfig(selectedLogDetails?.status, t0, selectedTab === kLogViewSamplesTabId),
+		...otherTabs
+	};
+	const scrollRefs = Object.values(tabs).flatMap(_temp2$5);
 	let t1;
 	if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
 		t1 = { stayHiddenOnUpScroll: true };
 		$[2] = t1;
 	} else t1 = $[2];
 	const { hidden: titleCollapsed } = useScrollDirection(scrollRefs, t1);
-	const selectedTab = useWorkspaceTab(Object.values(tabs).map(_temp2$5));
 	const onSampleTerminals = useStore(_temp3$4);
 	const onSelected = (e) => {
 		const id = e.currentTarget.id;
@@ -167450,10 +167319,10 @@ var LogView = () => {
 	}
 };
 function _temp$7(tab) {
-	return tab.scrollRef ? [tab.scrollRef] : [];
+	return tab.id;
 }
 function _temp2$5(tab_0) {
-	return tab_0.id;
+	return tab_0.scrollRef ? [tab_0.scrollRef] : [];
 }
 function _temp3$4(state) {
 	return state.sample.terminalsViewOpen;

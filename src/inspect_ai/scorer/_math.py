@@ -1232,7 +1232,12 @@ def _score_answer_worker(
         # wrapper such as "42 because ..."), fall back to an expression-valued
         # candidate — the bare last line / last number — that the text masked.
         if not correct and answer.expression is None:
-            fallback = _matching_expression_candidate(candidates, parsed_targets, sympy)
+            try:
+                fallback = _matching_expression_candidate(
+                    candidates, parsed_targets, sympy
+                )
+            except _MathParseError:
+                fallback = None
             if fallback is not None:
                 correct = True
                 answer = fallback

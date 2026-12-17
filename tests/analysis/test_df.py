@@ -9,9 +9,11 @@ from typing import Any, Callable
 import pandas as pd
 import pytest
 from pydantic import JsonValue
+from test_helpers.mm3_collision import OTHER_USER_TURN, USER_TURN
 
 from inspect_ai import Epochs, eval
 from inspect_ai._eval.task.task import Task
+from inspect_ai._util.hash import mm3_hash
 from inspect_ai.analysis import (
     EvalColumn,
     EvalInfo,
@@ -50,7 +52,13 @@ from inspect_ai.log import (
     read_eval_log,
     write_eval_log,
 )
-from inspect_ai.model import ChatMessage, ChatMessageUser, ModelOutput, get_model
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageUser,
+    GenerateConfig,
+    ModelOutput,
+    get_model,
+)
 from inspect_ai.model._model import requested_model
 from inspect_ai.scorer import Score, Scorer, Target, accuracy, mean, scorer
 from inspect_ai.solver import Generate, TaskState, generate, solver, use_tools
@@ -978,3 +986,52 @@ def test_message_render_cache_does_not_outlive_its_scope():
     message.content = "after"
     with message_render_cache():
         assert messages_as_str([message]) == "user:\nafter\n"
+
+
+def test_messages_without_ids_are_told_apart_by_their_text() -> None:
+    """Messages without an id (older logs) are the same only when their text is."""
+    from inspect_ai.analysis._dataframe.samples.table import (
+        sample_messages_from_events,
+    )
+
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content=text).model_copy(update={"id": None})
+        for text in [USER_TURN, OTHER_USER_TURN, USER_TURN]
+    ]
+    assert mm3_hash(extract.message_as_str(messages[0])) == mm3_hash(
+        extract.message_as_str(messages[1])
+    )
+    event = ModelEvent(
+        model="mockllm/model",
+        input=messages,
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=ModelOutput(),
+    )
+
+    listed = sample_messages_from_events([event], None)
+
+    assert [m.text for m in listed] == [USER_TURN, OTHER_USER_TURN]
+
+
+def test_message_id_equal_to_another_messages_text_is_kept() -> None:
+    """A message whose id equals the text of a message without an id is listed too."""
+    from inspect_ai.analysis._dataframe.samples.table import (
+        sample_messages_from_events,
+    )
+
+    without_id = ChatMessageUser(content="hello").model_copy(update={"id": None})
+    with_id = ChatMessageUser(content="other", id=extract.message_as_str(without_id))
+    event = ModelEvent(
+        model="mockllm/model",
+        input=[without_id, with_id],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=ModelOutput(),
+    )
+
+    listed = sample_messages_from_events([event], None)
+
+    assert [m.text for m in listed] == ["hello", "other"]

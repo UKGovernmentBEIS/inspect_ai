@@ -98,7 +98,7 @@ jobs:
       # mypy runs.
       - name: Install Python dependencies
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
-        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
@@ -124,7 +124,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Python dependencies
-        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"
@@ -152,6 +152,7 @@ jobs:
     outputs:
       sandbox_tools: ${{ steps.areas.outputs.sandbox_tools }}
       docs: ${{ steps.areas.outputs.docs }}
+      log_formats: ${{ steps.areas.outputs.log_formats }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
@@ -162,6 +163,17 @@ jobs:
               - 'src/inspect_sandbox_tools/**'
             docs:
               - 'docs/**'
+              - 'uv.lock'
+            log_formats:
+              - 'src/inspect_ai/log/**'
+              - 'src/inspect_ai/event/**'
+              - 'src/inspect_ai/agent/**'
+              - 'src/inspect_ai/model/**'
+              - 'src/inspect_ai/scorer/**'
+              - 'src/inspect_ai/tool/**'
+              - 'src/inspect_ai/_eval/task/run.py'
+              - 'scripts/log-formats/**'
+              - '.github/workflows/build.yml'
               - 'uv.lock'
 
   # Validate the Quarto docs site whenever docs change — on docs-only PRs
@@ -218,7 +230,7 @@ jobs:
       # restores the Actions cache but makes no Action save.
       - name: Install Python dependencies
         if: steps.render-cache.outputs.cache-hit != 'true'
-        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"
@@ -304,7 +316,7 @@ jobs:
       # paid by whichever test calls it first).
       - name: Install Python dependencies
         if: env.RUN_TESTS == 'true'
-        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
@@ -377,6 +389,57 @@ jobs:
 
       - name: Test with pytest
         run: uv run --no-sync pytest src/inspect_sandbox_tools/tests/ -ra --color=yes
+
+      - name: Minimize uv cache
+        if: ${{ !cancelled() }}
+        run: uv cache prune --ci
+
+  # Check EEE and ATIF conversion output with EEE's and Harbor's own
+  # validators, at the schema versions Inspect pins (design/log-extras.md,
+  # "Schema versions"). The validators need Python 3.12+ and are not Inspect
+  # dependencies, so they run in their own environment from a hashed lock
+  # (scripts/log-formats/requirements.txt; its header is the command that
+  # regenerates it).
+  log-formats:
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.log_formats == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          filter: "blob:none"
+
+      - name: Install Python dependencies
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
+        with:
+          versions: locked
+          python-version: "3.12"
+
+      - name: Convert fixture logs
+        run: uv run --no-sync python scripts/log-formats/convert_fixtures.py "$RUNNER_TEMP/log-formats"
+
+      - name: Install validators
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
+        with:
+          versions: hashed-requirements
+          python-version: "3.12"
+          requirements-file: scripts/log-formats/requirements.txt
+          environment-dir: ${{ runner.temp }}/validators
+          package-format: wheels-only
+          project-uv-settings: ignore
+
+      # The validators install with --no-deps, so check that requirements.txt
+      # is a full closure.
+      - name: Check the validators are complete
+        run: uv pip check --python "$RUNNER_TEMP/validators"
+
+      - name: Validate
+        run: |-
+          PATH="$RUNNER_TEMP/validators/bin:$PATH" "$RUNNER_TEMP/validators/bin/python" scripts/log-formats/validate.py "$RUNNER_TEMP/log-formats"
 
       - name: Minimize uv cache
         if: ${{ !cancelled() }}
@@ -588,7 +651,7 @@ jobs:
         run: git branch main origin/main
 
       - name: Install Python dependencies
-        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"
@@ -648,7 +711,7 @@ jobs:
       # The project installs editable, so `_binaries_dir()` resolves to the
       # source tree the published binaries are downloaded into below.
       - name: Install Python dependencies
-        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"
@@ -819,7 +882,7 @@ jobs:
           submodules: true
 
       - name: Install Python dependencies
-        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"
@@ -854,7 +917,7 @@ jobs:
           submodules: true
 
       - name: Install Python dependencies
-        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"
@@ -905,7 +968,7 @@ jobs:
       # does not apply.
       - name: Install the build toolchain
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.filter.outputs.package_readme == 'true'
-        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
         with:
           versions: hashed-requirements
           python-version: "3.11"
@@ -927,6 +990,15 @@ jobs:
           "$RUNNER_TEMP/build-env/bin/python" -m build --no-isolation --sdist --wheel
           ls -l dist
 
+      # Apache 2.0 (section 4(a)) requires a copy of Harbor's license with the
+      # ATIF models vendored from it.
+      - name: Check the sdist and wheel carry vendored licenses
+        if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.filter.outputs.package_readme == 'true'
+        run: |
+          license=inspect_ai/log/_formats/LICENSE-harbor
+          unzip -l dist/*.whl | grep -q "$license"
+          tar -tzf dist/*.tar.gz | grep -q "src/$license"
+
       # conda-forge and --no-binary installs build from the sdist, so check that
       # it still builds a wheel. The output stays out of dist/.
       - name: Build a wheel from the sdist
@@ -941,7 +1013,7 @@ jobs:
       # twine and check-wheel-contents come from uv.lock (the dist extra).
       - name: Install check tools
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.filter.outputs.package_readme == 'true'
-        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"

@@ -94,24 +94,26 @@ def mcp_agent() -> Agent:
                 create: dict[str, Any] = dict(
                     model="inspect", max_tokens=1024, messages=MESSAGES
                 )
-                stable = dict(create, extra_body={"mcp_servers": MCP_SERVERS})
-                beta = dict(
+                stable: dict[str, Any] = dict(
+                    create, extra_body={"mcp_servers": MCP_SERVERS}
+                )
+                beta: dict[str, Any] = dict(
                     create,
                     mcp_servers=MCP_SERVERS,
                     betas=[MCP_BETA],
                 )
                 raw = await client.messages.with_raw_response.create(**stable)
                 await raw.parse()
-                raw = await client.beta.messages.with_raw_response.create(**beta)
-                await raw.parse()
+                raw_beta = await client.beta.messages.with_raw_response.create(**beta)
+                await raw_beta.parse()
                 async with client.messages.with_streaming_response.create(
                     **stable
                 ) as response:
                     await response.parse()
                 async with client.beta.messages.with_streaming_response.create(
                     **beta
-                ) as response:
-                    await response.parse()
+                ) as response_beta:
+                    await response_beta.parse()
             await submit_batches()
             return bridge.state
 
