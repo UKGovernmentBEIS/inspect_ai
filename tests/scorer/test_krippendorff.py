@@ -98,6 +98,37 @@ def test_krippendorff_uneven_raters():
     assert math.isclose(result, 1.0 / 3.0, rel_tol=0, abs_tol=1e-12)
 
 
+@pytest.mark.parametrize("level", ["nominal", "ordinal", "interval"])
+def test_krippendorff_ignores_nan_ratings(level: KrippendorffLevel):
+    # A NaN rating (an unscored judge) is left out at every level.
+    base = [[1, 2, 3], [2, 2, 3], [1, 1, 3]]
+    alpha = krippendorff_alpha(level=level)
+    expected = alpha(_sample_scores(base + [[1, 3]]))
+    assert isinstance(expected, float) and not math.isnan(expected)
+    assert alpha(_sample_scores(base + [[1, float("nan"), 3]])) == expected
+
+
+@pytest.mark.parametrize("level", ["nominal", "ordinal", "interval"])
+def test_krippendorff_skips_unit_with_fewer_than_two_ratings_after_nan(
+    level: KrippendorffLevel,
+):
+    nan = float("nan")
+    alpha = krippendorff_alpha(level=level)
+    base = [[1, 2], [1, 1]]
+    expected = alpha(_sample_scores(base))
+    # The same NaN object twice must not count as agreement.
+    assert alpha(_sample_scores([[nan, nan]] + base)) == expected
+    assert alpha(_sample_scores([[nan, 2]] + base)) == expected
+
+
+def test_krippendorff_nominal_nan_unit_not_counted_as_agreement():
+    nan = float("nan")
+    alpha = krippendorff_alpha()
+    assert alpha(_sample_scores([[nan, nan], ["a", "b"], ["a", "a"]])) == alpha(
+        _sample_scores([["a", "b"], ["a", "a"]])
+    )
+
+
 # ---------------------------------------------------------------------------
 # interval
 # ---------------------------------------------------------------------------

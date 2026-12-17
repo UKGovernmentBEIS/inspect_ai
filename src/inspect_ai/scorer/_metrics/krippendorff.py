@@ -1,3 +1,4 @@
+import math
 from collections import Counter
 from collections.abc import Callable
 from logging import getLogger
@@ -35,9 +36,10 @@ def krippendorff_alpha(
     sample. Each `SampleScore` passed to the metric must have a
     sequence-valued `Score.value`, where each element is one judge's
     rating of that sample; produce these per-judge lists by pairing
-    `multi_scorer()` with the `collect` reducer. Samples whose
-    `Score.value` is not a sequence (or contains fewer than two ratings)
-    are skipped.
+    `multi_scorer()` with the `collect` reducer. NaN ratings (the
+    `Score.unscored()` sentinel) are left out, as epoch reducers leave out
+    unscored values. Samples whose `Score.value` is not a sequence (or
+    contains fewer than two ratings after that) are skipped.
 
     The metric receives unreduced scores, so with epochs each epoch's ratings
     are a separate unit and epoch reducers are not applied.
@@ -112,13 +114,14 @@ def _extract_units(
         if not isinstance(value, (list, tuple)):
             non_sequence += 1
             continue
-        if len(value) < 2:
+        rated = [v for v in value if not _is_unscored(v)]
+        if len(rated) < 2:
             too_few += 1
             continue
         ratings: list[object] = (
-            list(value)
+            rated
             if level == "nominal"
-            else [_coerce_numeric(v, to_float, level) for v in value]
+            else [_coerce_numeric(v, to_float, level) for v in rated]
         )
         units.append(ratings)
     if non_sequence:
@@ -133,6 +136,11 @@ def _extract_units(
             too_few,
         )
     return units
+
+
+def _is_unscored(value: object) -> bool:
+    """Whether a rating is the NaN unscored sentinel."""
+    return isinstance(value, float) and math.isnan(value)
 
 
 def _coerce_numeric(
