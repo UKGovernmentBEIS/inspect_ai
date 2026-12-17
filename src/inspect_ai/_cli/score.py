@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import contextlib
+import os
 from typing import AsyncGenerator
 
 import anyio
 import click
 import rich
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
@@ -30,6 +32,7 @@ from inspect_ai._eval.score import (
 )
 from inspect_ai._util._async import configured_async_backend
 from inspect_ai._util.config import parse_cli_args
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import filesystem, local_path
 from inspect_ai._util.platform import platform_init
 from inspect_ai.log._log import EvalLog, EvalResults, EvalSample
@@ -245,6 +248,14 @@ async def score(
     output_file = _resolve_output_file(
         log_file, output_file=output_file, overwrite=overwrite
     )
+    # The write refuses a symbolic link at the output file. This earlier check
+    # only saves running the scoring first: the write does not go through a
+    # link made after it.
+    if filesystem(output_file).is_local() and os.path.islink(local_path(output_file)):
+        raise PrerequisiteError(
+            f"The output path {escape(output_file)} is a symbolic link. Keep the "
+            "same input log and use --output-file with a new filename."
+        )
     if tamper_evident_store is not None:
         check_supported(rescore_file=output_file)
     write_recorder = create_recorder_for_location(output_file, log_dir)

@@ -1,5 +1,7 @@
 import contextlib
+import errno
 import gc
+import gzip
 import importlib
 import json
 import logging
@@ -7,6 +9,9 @@ import math
 import os
 import shutil
 import signal
+import stat
+import struct
+import sys
 import tempfile
 import threading
 import time
@@ -14,6 +19,7 @@ import zipfile
 from collections import Counter
 from collections.abc import Iterator
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, ClassVar, cast
 from unittest.mock import patch
@@ -27,9 +33,11 @@ from test_helpers.utils import (
     failing_task_deterministic,
     identity_solver,
     keyboard_interrupt,
+    skip_if_link_followed,
     skip_if_no_package,
     skip_if_trio,
     sleep_for_solver,
+    symlink_or_skip,
 )
 from typing_extensions import override
 
@@ -51,6 +59,7 @@ from inspect_ai._eval.evalset import (
     as_previous_tasks,
     epochs_changed,
     eval_set,
+    eval_set_id_for_log_dir,
     latest_completed_task_eval_logs,
     list_all_eval_logs,
     log_samples_complete,
@@ -65,7 +74,7 @@ from inspect_ai._eval.task.resolved import ResolvedTask
 from inspect_ai._eval.task.task import task_with
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.file import basename, filesystem, local_path, size_in_mb
+from inspect_ai._util.file import basename, file, filesystem, local_path, size_in_mb
 from inspect_ai._util.json import to_json_str_safe
 from inspect_ai._view.common import read_eval_set_info_async
 from inspect_ai.dataset import (
@@ -83,6 +92,7 @@ from inspect_ai.log._file import (
     list_eval_logs,
     read_eval_log,
     write_eval_log,
+    write_log_dir_file,
     write_log_dir_manifest,
     write_log_listing,
 )
@@ -666,6 +676,395 @@ def test_log_dir_manifest_keys_relative_to_listed_names(
     for manifest in ("logs.json", "listing.json"):
         keys = json.loads(fs.cat_file(f"/container/logs/{manifest}")).keys()
         assert list(keys) == [log]
+
+
+_METADATA_FILES = ["logs.json", "eval-set.json", ".eval-set-id", "listing.json"]
+
+
+def _link_metadata_file(log_dir: Path, name: str, referent_exists: bool) -> Path:
+    """Link `name` in `log_dir` to a file outside it, and return that file.
+
+    Skips where the platform does not let this user create links.
+    """
+    outside = log_dir.parent / "outside"
+    outside.mkdir(exist_ok=True)
+    referent = outside / "referent"
+    if referent_exists and not referent.exists():
+        referent.write_text("original")
+    log_dir.mkdir(exist_ok=True)
+    (log_dir / name).unlink(missing_ok=True)
+    symlink_or_skip((log_dir / name), referent)
+    return referent
+
+
+def _assert_link_not_followed(referent: Path, referent_exists: bool) -> None:
+    if referent_exists:
+        assert referent.read_text() == "original"
+    assert [path.name for path in referent.parent.iterdir()] == (
+        ["referent"] if referent_exists else []
+    )
+
+
+def _write_metadata_file(log_dir: str, name: str) -> None:
+    if name == "logs.json":
+        write_log_dir_manifest(log_dir)
+    elif name == "listing.json":
+        write_log_listing(log_dir)
+    elif name == "eval-set.json":
+        write_eval_set_info(
+            "eval-set-id",
+            log_dir,
+            tasks=[],
+            all_logs=[],
+            eval_set_args=EvalSetArgsInTaskIdentifier(config=GenerateConfig()),
+        )
+    else:
+        eval_set_id_for_log_dir(log_dir)
+
+
+@skip_if_link_followed
+@pytest.mark.parametrize("referent_exists", [True, False])
+@pytest.mark.parametrize("name", _METADATA_FILES)
+def test_metadata_write_refuses_a_link(
+    tmp_path: Path, name: str, referent_exists: bool
+) -> None:
+    log_dir = tmp_path / "logs"
+    referent = _link_metadata_file(log_dir, name, referent_exists)
+
+    if name == ".eval-set-id" and referent_exists:
+        # an existing id is read, not written
+        assert eval_set_id_for_log_dir(str(log_dir)) == "original"
+    else:
+        with pytest.raises(OSError, match="symbolic link"):
+            _write_metadata_file(str(log_dir), name)
+
+    _assert_link_not_followed(referent, referent_exists)
+    assert (log_dir / name).is_symlink()
+    assert [path.name for path in log_dir.iterdir()] == [name]
+
+
+@skip_if_link_followed
+@pytest.mark.parametrize("referent_exists", [True, False])
+@pytest.mark.parametrize(
+    "name,runs_task",
+    [
+        ("logs.json", True),
+        ("eval-set.json", False),
+        ("listing.json", False),
+        (".eval-set-id", False),
+    ],
+)
+def test_eval_set_refuses_a_linked_metadata_file(
+    tmp_path: Path, name: str, runs_task: bool, referent_exists: bool
+) -> None:
+    log_dir = tmp_path / "logs"
+    referent = _link_metadata_file(log_dir, name, referent_exists)
+    run = partial(
+        eval_set,
+        Task(name="foo", dataset=[Sample(input="hi")]),
+        log_dir=str(log_dir),
+        retry_attempts=0,
+        model="mockllm/model",
+        embed_viewer=name == "listing.json",
+    )
+
+    if name == ".eval-set-id" and referent_exists:
+        # an existing id is read, not written
+        success, _ = run()
+        assert success
+    else:
+        with pytest.raises(OSError, match="symbolic link"):
+            run()
+        assert bool(list(log_dir.glob("*.eval"))) == runs_task
+
+    _assert_link_not_followed(referent, referent_exists)
+    assert (log_dir / name).is_symlink()
+
+
+def test_metadata_files_are_written_through_a_linked_log_dir(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    log_dir = tmp_path / "logs"
+    symlink_or_skip(log_dir, real, directory=True)
+
+    for name in _METADATA_FILES:
+        _write_metadata_file(str(log_dir), name)
+
+    assert log_dir.is_symlink()
+    assert sorted(path.name for path in real.iterdir()) == sorted(_METADATA_FILES)
+    assert eval_set_id_for_log_dir(str(log_dir)) == (real / ".eval-set-id").read_text()
+
+
+def test_metadata_files_are_written_where_the_log_dir_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a percent sequence in a directory name is part of the name
+    log_dir = tmp_path / "logs%20dir"
+    monkeypatch.chdir(tmp_path)
+
+    for name in _METADATA_FILES:
+        _write_metadata_file("logs%20dir", name)
+
+    assert sorted(path.name for path in log_dir.iterdir()) == sorted(_METADATA_FILES)
+    assert [path.name for path in tmp_path.iterdir()] == ["logs%20dir"]
+    info = read_eval_set_info(str(log_dir))
+    assert info is not None and info.eval_set_id == "eval-set-id"
+    assert eval_set_id_for_log_dir(str(log_dir)) == eval_set_id_for_log_dir(
+        "logs%20dir"
+    )
+
+
+def test_log_dir_file_write_matches_a_plain_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a new file gets the mode a plain open gives it, in a directory that
+    # is created as a plain open through `file()` creates it
+    write_log_dir_file(str(tmp_path / "made" / "new"), b"{}")
+    (tmp_path / "plain").write_bytes(b"{}")
+    assert (tmp_path / "made" / "new").read_bytes() == b"{}"
+    assert (tmp_path / "made" / "new").stat().st_mode == (
+        tmp_path / "plain"
+    ).stat().st_mode
+    assert [path.name for path in (tmp_path / "made").iterdir()] == ["new"]
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    write_log_dir_file("~/home/name", b"{}")
+    assert (tmp_path / "home" / "name").read_bytes() == b"{}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX owner, group and mode")
+@pytest.mark.parametrize("previous_mode", [0o600, 0o640, 0o666])
+def test_log_dir_file_rewrite_keeps_the_file(
+    tmp_path: Path, previous_mode: int
+) -> None:
+    target = tmp_path / "logs.json"
+    write_log_dir_file(str(target), b"{}")
+    os.chmod(target, previous_mode)
+    # a second group, where this user has one it can give the file
+    for gid in os.getgroups():
+        if gid != os.getegid():
+            with contextlib.suppress(OSError):
+                os.chown(target, -1, gid)
+                break
+    os.link(target, tmp_path / "hard-link")
+    before = target.stat()
+
+    umask = os.umask(0o077)
+    try:
+        write_log_dir_file(str(target), b"[]")
+    finally:
+        os.umask(umask)
+
+    after = target.stat()
+    assert target.read_bytes() == (tmp_path / "hard-link").read_bytes() == b"[]"
+    assert (after.st_ino, after.st_uid, after.st_gid, after.st_mode) == (
+        before.st_ino,
+        before.st_uid,
+        before.st_gid,
+        before.st_mode,
+    )
+
+    with pytest.raises(FileNotFoundError):
+        write_log_dir_file(
+            str(tmp_path / "missing" / "name"), b"{}", {"auto_mkdir": False}
+        )
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX ACL xattr")
+def test_log_dir_file_rewrite_keeps_an_acl(tmp_path: Path) -> None:
+    # user::rw- user:<uid>:r-- group::--- mask::r-- other::---
+    acl = struct.pack("<I", 2) + b"".join(
+        struct.pack("<HHI", tag, perm, qualifier)
+        for tag, perm, qualifier in [
+            (1, 6, 0xFFFFFFFF),
+            (2, 4, os.getuid()),
+            (4, 0, 0xFFFFFFFF),
+            (16, 4, 0xFFFFFFFF),
+            (32, 0, 0xFFFFFFFF),
+        ]
+    )
+    target = tmp_path / "logs.json"
+    target.write_bytes(b"{}")
+    try:
+        os.setxattr(target, "system.posix_acl_access", acl)
+    except OSError as ex:
+        pytest.skip(f"no POSIX ACLs here: {ex}")
+
+    write_log_dir_file(str(target), b"[]")
+
+    assert target.read_bytes() == b"[]"
+    assert os.getxattr(target, "system.posix_acl_access") == acl
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no O_NOFOLLOW on Windows")
+@pytest.mark.parametrize("referent_exists", [True, False])
+def test_log_dir_file_write_is_refused_by_the_open(
+    tmp_path: Path, referent_exists: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the link is made immediately before the open, after any check
+    log_dir = tmp_path / "logs"
+    target = log_dir / "logs.json"
+    real_open = os.open
+
+    def link_then_open(path: Any, flags: int, mode: int = 0o777) -> int:
+        if str(path) == str(target):
+            _link_metadata_file(log_dir, "logs.json", referent_exists)
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", link_then_open)
+    with pytest.raises(OSError, match="symbolic link"):
+        write_log_dir_file(str(target), b"{}")
+
+    _assert_link_not_followed(tmp_path / "outside" / "referent", referent_exists)
+    assert target.is_symlink()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links")
+def test_log_dir_file_write_at_a_name_that_is_not_a_file(tmp_path: Path) -> None:
+    (tmp_path / "directory").mkdir()
+    with pytest.raises(IsADirectoryError):
+        write_log_dir_file(str(tmp_path / "directory"), b"{}")
+
+    # a loop at a parent directory is not reported as a link at the name
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    with pytest.raises(OSError) as raised:
+        write_log_dir_file(
+            str(tmp_path / "loop" / "name"), b"{}", {"auto_mkdir": False}
+        )
+    assert raised.value.errno == errno.ELOOP
+
+    # a hard link is written through, as a plain open writes it
+    (tmp_path / "outside").write_bytes(b"original")
+    os.link(tmp_path / "outside", tmp_path / "logs.json")
+    write_log_dir_file(str(tmp_path / "logs.json"), b"{}")
+    assert (tmp_path / "outside").read_bytes() == b"{}"
+
+    # a file URL, in the form Inspect gives a local path, is that path
+    url = filesystem(str(tmp_path)).path_as_uri(str(tmp_path / "url.json"))
+    write_log_dir_file(url, b"{}")
+    assert (tmp_path / "url.json").read_bytes() == b"{}"
+
+
+def test_log_dir_file_write_honours_fs_options_that_change_the_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_log_dir_file(str(tmp_path / "packed"), b"{}", {"compression": "gzip"})
+    packed = (tmp_path / "packed").read_bytes()
+    assert gzip.decompress(packed) == b"{}"
+    # the bytes `file()` writes, after the time in the header
+    with file(str(tmp_path / "packed"), "wb", fs_options={"compression": "gzip"}) as f:
+        f.write(b"{}")
+    assert (tmp_path / "packed").read_bytes()[8:] == packed[8:]
+
+    # a `*` in the name is left to `file()`, whatever this fsspec does with it
+    monkeypatch.setattr("fsspec.core.DEFAULT_EXPAND", True, raising=False)
+    (tmp_path / "ours").mkdir()
+    (tmp_path / "theirs").mkdir()
+    write_log_dir_file(str(tmp_path / "ours" / "star-*.json"), b"{}")
+    with file(str(tmp_path / "theirs" / "star-*.json"), "wb") as f:
+        f.write(b"{}")
+    assert os.listdir(tmp_path / "ours") == os.listdir(tmp_path / "theirs")
+    monkeypatch.undo()
+
+    path = str(tmp_path / "name")
+    options = {"protocol": "memory"}
+    try:
+        write_log_dir_file(path, b"bytes", options)
+        assert filesystem(path, options).read_bytes(path) == b"bytes"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            filesystem(path, options).fs.rm(path)
+    assert not (tmp_path / "name").exists()
+
+
+def test_log_dir_file_write_without_a_no_follow_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows has no O_NOFOLLOW: the file is opened with a plain open
+    if hasattr(os, "O_NOFOLLOW"):
+        monkeypatch.delattr(os, "O_NOFOLLOW")
+    target = tmp_path / "made" / "logs.json"
+    write_log_dir_file(str(target), b"old")
+    file_id = target.stat().st_ino
+
+    write_log_dir_file(str(target), b"{}")
+    assert target.read_bytes() == b"{}" and target.stat().st_ino == file_id
+    assert [path.name for path in target.parent.iterdir()] == ["logs.json"]
+
+    with pytest.raises(FileNotFoundError):
+        write_log_dir_file(
+            str(tmp_path / "missing" / "name"), b"{}", {"auto_mkdir": False}
+        )
+    assert not (tmp_path / "missing").exists()
+
+
+def test_log_dir_file_write_without_a_no_follow_open_follows_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if hasattr(os, "O_NOFOLLOW"):
+        monkeypatch.delattr(os, "O_NOFOLLOW")
+    log_dir = tmp_path / "logs"
+    referent = _link_metadata_file(log_dir, "logs.json", referent_exists=True)
+
+    write_log_dir_file(str(log_dir / "logs.json"), b"{}")
+
+    assert (log_dir / "logs.json").is_symlink()
+    assert referent.read_bytes() == b"{}"
+
+
+@pytest.mark.parametrize("option", ["mode", "encoding", "urlpath"])
+def test_log_dir_file_write_rejects_fs_options_that_file_sets(
+    tmp_path: Path, option: str
+) -> None:
+    target = tmp_path / "logs.json"
+    target.write_bytes(b"previous")
+
+    with pytest.raises(TypeError):
+        write_log_dir_file(str(target), b"{}", {option: "xb"})
+
+    assert target.read_bytes() == b"previous"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no `:` in a Windows file name")
+def test_eval_set_id_in_a_log_dir_that_fsspec_reads_as_a_chain(tmp_path: Path) -> None:
+    # fsspec reads `::` as a chain of filesystems, so `file()` does not write
+    # inside this directory; a write there would be read back from elsewhere
+    log_dir = str(tmp_path / "a::b")
+
+    eval_set_id_for_log_dir(log_dir)
+    eval_set_id_for_log_dir(log_dir)
+
+    assert not (tmp_path / "a::b" / ".eval-set-id").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no `*` in a Windows file name")
+def test_log_dir_file_write_from_a_directory_with_a_star_in_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # fsspec looks for a `*` after it has resolved a relative path
+    monkeypatch.setattr("fsspec.core.DEFAULT_EXPAND", True, raising=False)
+    (tmp_path / "run*").mkdir()
+    monkeypatch.chdir(tmp_path / "run*")
+
+    write_log_dir_file("ours.json", b"{}")
+    with file("theirs.json", "wb") as f:
+        f.write(b"{}")
+
+    landed = {path.name: path.parent for path in tmp_path.rglob("*.json")}
+    assert landed["ours.json"] == landed["theirs.json"]
+
+
+def test_log_dir_file_write_on_a_filesystem_that_is_not_local() -> None:
+    path = f"memory://log-dir-file-{os.getpid()}/name"
+    try:
+        write_log_dir_file(path, b"bytes")
+        assert filesystem(path).read_bytes(path) == b"bytes"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            filesystem(path).fs.rm(path)
 
 
 def test_eval_set_retry_in_same_second_does_not_clobber_failed_log() -> None:

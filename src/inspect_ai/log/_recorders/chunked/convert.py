@@ -19,7 +19,7 @@ from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.file import exists, file, filesystem
+from inspect_ai._util.file import exists, filesystem
 from inspect_ai._util.json import to_json_safe
 from inspect_ai._util.zipfile import zipfile_compress_kwargs
 from inspect_ai.event._event import Event
@@ -48,6 +48,7 @@ from ..._condense import (
 from ..._file import (
     contained_log_destination,
     log_files_from_ls,
+    open_log_dir_file,
     resolve_local_path,
     without_excluded_dirs,
 )
@@ -200,7 +201,7 @@ async def _convert_log_file(
                     )
 
             temp.seek(0)
-            with file(output_file, "wb") as output:
+            with open_log_dir_file(output_file) as output:
                 shutil.copyfileobj(temp, output)
 
 

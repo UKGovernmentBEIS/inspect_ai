@@ -4,11 +4,13 @@ import math
 import os
 import re
 import shutil
+import stat
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from inspect_ai._util.atomic_write import write_in_place
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
 from inspect_ai._util.file import absolute_file_path, filesystem
 from inspect_ai._view._csp import read_content_security_policy
@@ -422,7 +424,26 @@ def _copy_viewer_to_log_dir(from_dir: str, to_dir: str, output_fs: Any) -> None:
             src = os.path.join(root, file)
             target = os.path.join(relative_dir, file) if relative_dir != "." else file
             dest = os.path.join(to_dir, target)
-            output_fs.put_file(src, dest)
+            if output_fs.is_local():
+                # read before the open empties an existing file
+                data = Path(src).read_bytes()
+                # the path and the parent directory handling of `put_file`
+                local = str(output_fs.fs._strip_protocol(dest))
+                # `put_file` made this check, as the open would wait for a reader;
+                # a pipe put there after the check is still waited on, as before
+                if _is_named_pipe(local):
+                    raise shutil.SpecialFileError(f"`{local}` is a named pipe")
+                with write_in_place(local, make_parents=output_fs.fs.auto_mkdir) as f:
+                    f.write(data)
+            else:
+                output_fs.put_file(src, dest)
+
+
+def _is_named_pipe(path: str) -> bool:
+    try:
+        return stat.S_ISFIFO(os.stat(path).st_mode)
+    except OSError:
+        return False
 
 
 def embed_log_dir(

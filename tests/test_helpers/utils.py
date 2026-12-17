@@ -835,6 +835,27 @@ def preserve_process_display_type() -> Generator[None, None, None]:
         _display._process_display_type = saved
 
 
+skip_if_link_followed = pytest.mark.skipif(
+    not hasattr(os, "O_NOFOLLOW"),
+    reason="Windows follows a link at a generated log directory file",
+)
+
+
+def symlink_or_skip(link: Path, target: Path, directory: bool = False) -> None:
+    """Make `link` a symbolic link to `target`.
+
+    Skips the test on Windows when this user may not create links (it takes
+    administrator rights or Developer Mode).
+    """
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError as ex:
+        # 1314: a required privilege is not held
+        if sys.platform != "win32" or getattr(ex, "winerror", None) != 1314:
+            raise
+        pytest.skip(f"this Windows user cannot create a symbolic link: {ex}")
+
+
 def written_text(directory: Path) -> str:
     """Everything written beneath `directory` (zip members included)."""
     text: list[str] = []
