@@ -608,7 +608,12 @@ def test_409_keeps_the_record(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "first,second", [("e/dir/record", "e/dir"), ("e/record", "e/record/x")]
+    "first,second",
+    [
+        ("e/dir/record", "e/dir"),
+        ("e/record", "e/record/x"),
+        ("e/record", "e/record/x/y"),
+    ],
 )
 def test_folder_server_409_for_overlapping_key(
     tmp_path: Path, first: str, second: str

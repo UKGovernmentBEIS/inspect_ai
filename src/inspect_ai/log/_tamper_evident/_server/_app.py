@@ -23,9 +23,9 @@ from fastapi import (
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import AfterValidator, AwareDatetime, BaseModel, Field
+from pydantic import AfterValidator
 
-from .._http import STORE_NAME
+from .._http import STORE_NAME, ListedKey
 from ._backend import Backend
 from ._tokens import Token
 
@@ -70,16 +70,6 @@ Key = Annotated[
         "percent-encoded.",
     ),
 ]
-
-
-class ListedKey(BaseModel):
-    """One record in a store's listing."""
-
-    key: str = Field(description="The record's key.")
-    arrival: AwareDatetime = Field(
-        description="When the server stored the record: an RFC 3339 time with "
-        "an offset, for example `2026-01-31T12:00:00Z`."
-    )
 
 
 _bearer = HTTPBearer(
@@ -193,7 +183,9 @@ def create_app(
         responses={
             201: {
                 "description": "Created, and durable: answer only once the "
-                "record survives a crash or power loss."
+                "record survives a crash or power loss. The Windows folder "
+                "server cannot sync directory entries, so a confirmed record "
+                "can disappear after a power loss."
             },
             **_BAD_KEY,
             409: {
