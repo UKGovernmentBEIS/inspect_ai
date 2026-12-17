@@ -1131,8 +1131,8 @@ async def test_retry_of_a_log_without_location_does_not_resume(
 ) -> None:
     """A prior log with no location (read from bytes) has no companion to copy.
 
-    A checkpoints dir at the address an empty location would resolve to (the
-    working directory) is not used.
+    A checkpoints dir at the address an empty location would resolve to
+    (the working directory taken as the log) is not used.
     """
     cwd = tmp_path / "cwd"
     cwd.mkdir()
@@ -1147,7 +1147,8 @@ async def test_retry_of_a_log_without_location_does_not_resume(
     assert log.status == "error"
     written = Path(log.location)
     shutil.copytree(
-        written.parent / f"{written.stem}.checkpoints", cwd / ".checkpoints"
+        written.parent / f"{written.stem}.checkpoints",
+        tmp_path / f"{cwd.name}.checkpoints",
     )
 
     (retried,) = await eval_retry_async(
