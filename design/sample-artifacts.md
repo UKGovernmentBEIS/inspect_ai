@@ -265,8 +265,8 @@ record the eval re-logs without running it: a seed or later admission through
 `Recorder.log_seed()` or `Recorder.log_seed_samples()`, or a prior record that
 an unseeded retry's reuse sweep accepts and logs through `complete_sample()`) is
 written with the listing accepted for that write, the sample's `artifacts` as
-the caller passed it, a cleared or trimmed one included; that one listing both selects
-the members copied, as in "Paths that keep, copy or drop a record", and is
+the caller passed it, a cleared or trimmed one included; that one listing both
+selects the members copied, as in "Paths that keep, copy or drop a record", and is
 serialized whole in the body, so a listed member its source no longer held is
 missing from the destination (unless the zip being written already holds it
 under the key), and its `read()` raises `ValueError`.
