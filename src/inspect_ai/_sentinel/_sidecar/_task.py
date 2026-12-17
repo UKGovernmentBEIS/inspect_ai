@@ -303,11 +303,19 @@ class TaskSidecars:
                     except SidecarCallError as ex:
                         failed = _copy_failure(sidecar, ex)
                         withheld = withheld and ex.code == METHOD_NOT_FOUND
+                        # A call sent once the sidecar held the sample can't
+                        # find nothing unless the sidecar lost it. One sent
+                        # before may have reached the sidecar ahead of the
+                        # attempt's first request.
+                        held_at = registration.tally.held_at
                         registration.tally.copy_failed(
                             began[id(registration)],
                             failed,
                             withheld=ex.code == METHOD_NOT_FOUND,
-                            lost=ex.code == UNKNOWN_SAMPLE,
+                            lost=ex.code == UNKNOWN_SAMPLE
+                            and ex.asked_at is not None
+                            and held_at is not None
+                            and ex.asked_at >= held_at,
                         )
                         continue
 
@@ -341,6 +349,8 @@ class TaskSidecars:
                         withheld = False
                         registration.tally.copy_failed(began[id(registration)], failed)
                         continue
+                    if registration.tally.held_at is None:
+                        registration.tally.held_at = anyio.current_time()
                     last = result.get("final")
                     answered.append(
                         (
@@ -686,6 +696,11 @@ class TaskSidecars:
     def access(self, origin: str) -> EvalAccess | None:
         """The eval's id and token for the sidecar at an origin, or None if no model of the task found one there."""
         return self._access.get(origin)
+
+    @property
+    def found_any(self) -> bool:
+        """Whether a model of the task found a sidecar."""
+        return bool(self._access)
 
     def _registration_failed(self, sidecar: Sidecar, ex: SidecarCallError) -> NoReturn:
         facts = self.facts

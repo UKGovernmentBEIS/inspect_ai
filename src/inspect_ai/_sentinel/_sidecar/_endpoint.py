@@ -56,6 +56,8 @@ class SidecarCallError(RuntimeError):
         super().__init__(f"The sidecar's {method} failed: {message}")
         self.method = method
         self.code = code
+        self.asked_at: float | None = None
+        """When the call was sent, by the event loop's clock, for a call the eval signed (`Sidecar.eval_call`)."""
 
 
 @dataclass
@@ -171,7 +173,14 @@ class Sidecar:
             _raise_unchained(
                 SidecarCallError(method, "the eval hasn't registered with the sidecar")
             )
-        return await self.call(method, {**params, **access.credentials(method, params)})
+        asked_at = anyio.current_time()
+        try:
+            return await self.call(
+                method, {**params, **access.credentials(method, params)}
+            )
+        except SidecarCallError as ex:
+            ex.asked_at = asked_at
+            raise
 
     async def answer_question(
         self, id: str, decision: str, reason: str | None
