@@ -228,7 +228,8 @@ separate, unpublished project with its own dependencies (aiohttp, httpx,
 jsonrpcserver, pydantic). The binary's builder (`build_executable.py` in
 `ai/tool/_sandbox_tools_utils/`, run inside a container with the whole
 repository mounted) copies `src/inspect_sandbox_tools` to `/tmp` and
-builds from that copy. The repository identifies the binary's build
+installs that copy, but passes the bundler the package's entry script
+from the mounted checkout. The repository identifies the binary's build
 inputs in several places (`injectable_paths.txt`, provenance lists, CI
 path filters); a change to any of them needs a
 `sandbox_tools_version.txt` bump and published binaries, and CI refuses
@@ -306,14 +307,16 @@ class AgentBridgeSession:
 
 @dataclass(frozen=True)
 class AgentBridgeResponse:
-    ok: bool
-    """True for a successful result, False for every error body."""
-
     status: int
-    """200 on success, else the error's status (a provider's can be 2xx)."""
+    """HTTP status to send: 200 on success, else an error status in 400-599."""
 
     body: dict[str, JsonValue]
     """Response body in the API's own format, an error body included."""
+
+    @property
+    def ok(self) -> bool:
+        """True for a successful response (status 200)."""
+        return self.status == 200
 
 
 def agent_bridge_sse(
@@ -458,9 +461,7 @@ async def _poll(session: AgentBridgeSession, tg: TaskGroup) -> None:
 
 async def _handle(session: AgentBridgeSession, id: str, raw: str) -> None:
     response = await _dispatch(session, raw)
-    # An error with a 2xx provider status is relayed as 502 (see Responses).
-    error_2xx = not response.ok and 200 <= response.status < 300
-    await send_response(id, 502 if error_2xx else response.status, response.body)
+    await send_response(id, response.status, response.body)
 
 
 async def _dispatch(session: AgentBridgeSession, raw: str) -> AgentBridgeResponse:
@@ -489,7 +490,6 @@ async def _dispatch(session: AgentBridgeSession, raw: str) -> AgentBridgeRespons
 
 def _refuse(message: str) -> AgentBridgeResponse:
     return AgentBridgeResponse(
-        ok=False,
         status=400,
         body={"error": {"message": message, "type": "invalid_request_error"}},
     )
@@ -519,32 +519,47 @@ trip guarantees the proxy today. The Chat Completions, Responses and
 Anthropic translations already return `model_dump(mode="json")` output;
 Google's returns a raw dictionary whose `functionCall.args` are the tool
 call's own argument objects, so the session normalizes every body before
-returning it. `ok` says whether it is a
-success or an error body. Success is 200 with the API's
-response body, as the host returns it to the proxy today (events for a
-streaming client come from [the stream helper](#streaming)). Every
-error is the error body the proxy builds today for that API from the same
-status, message and provider body, with the provider's status (2xx possible, hence `ok`) or 400 when
-none was recovered: a provider error, a policy refusal
-(`BridgePolicyError`), a kept limit, a requested failure and a termination
-(see [Sample-ending errors](#sample-ending-errors)), and a request
-conversion error.
+returning it.
 
-<a id="relaying-over-http"></a>**Relaying over HTTP.** A transport sends
-`status` as the HTTP status and `body` as JSON, except that an
-unsuccessful response whose `status` is 2xx is sent as 502 (Bad Gateway)
-with the same body. A client SDK reads a 2xx answer as a success: the
-OpenAI and Anthropic SDKs take such an error body as an empty response,
-or as an empty stream for a streaming request, and the 502 makes them
-raise. `status` keeps the provider's status, so a transport that logs or
-maps errors still sees it. The proxy's own relay of such errors is not
-changed (see [Not this design](#not-this-design)).
+A transport sends `status` as the HTTP status and `body` as JSON, as
+given. Success is 200 with the API's response body, as the host returns
+it to the proxy today (events for a streaming client come from
+[the stream helper](#streaming)). Every error is the error body the proxy
+builds today for that API from the same message and provider body, with
+an error status in 400–599: the provider's status when it recovered one
+in that range, 400 when none was recovered, and 502 (Bad Gateway) for any
+other recovered value. A provider error can carry a status that is not an
+HTTP error status: a native OpenAI `APIResponseValidationError` keeps the
+200 of the response it could not parse, and the integer the forwarding
+recovers can be 0 (an aiohttp redirect error) or 8 (a Google error code).
+Sent as is, a 2xx error is read by the OpenAI and Anthropic SDKs as an
+empty response or an empty stream, and HTTP servers refuse to send the
+others; the session maps them once, so `status == 200` (the `ok`
+property) is the success signal and every status is safe to send. The
+error body is built with the status the session returns, and the host's
+warning for a mapped error keeps the provider's original value. The errors
+are a provider error, a policy refusal (`BridgePolicyError`), a kept
+limit, a requested failure and a termination (see
+[Sample-ending errors](#sample-ending-errors)), a request conversion
+error, and the closed session's 503.
+
+The OpenAI and Anthropic SDKs retry a 5xx answer by default (two retries,
+so up to three requests), and each retry is a fresh bridged generation
+with its own usage, approval and recording, as when the proxy relays a
+provider's 5xx today. The one difference is a provider error whose status
+was 2xx: the proxy sends it as 200, which is not retried, and the session
+as a 502, which is. A transport that does not want those retries sends
+`x-should-retry: false` with its error responses; a 503 from a closed
+session generates nothing when retried.
 
 Request conversion errors are returned as API errors: a body the host's
 translation cannot convert (a missing `messages`, for example) is
 answered with a 400 whose message is the translation's error,
 and the host logs a warning with its traceback, as for any non-provider
-error. Conversion does not validate the whole request, so transports must
+error. Conversion may change the body it is given (the Responses
+translation fills in missing item IDs, for example), so a transport that
+keeps the parsed body for logging or a retry passes the handler a copy.
+Conversion does not validate the whole request, so transports must
 validate their accepted format, including model values and message
 shapes (a `messages` of `""` or `{}` converts to an empty conversation). For example, the
 host converts a Chat Completions, Responses or Anthropic body whose
@@ -570,18 +585,9 @@ body to the handler unchanged (the host ignores `stream`), and then:
   text/event-stream; charset=utf-8` and `Cache-Control: no-cache`, and the
   bytes the helper yields, given the API, the request body it passed to
   the handler and the response;
-- otherwise relays the JSON error response as for a non-streaming
-  request, with 502 in place of a 2xx status (see
-  [Relaying over HTTP](#relaying-over-http)). The helper raises `ValueError` if given an error
+- otherwise relays the JSON error response with its status, as for a
+  non-streaming request. The helper raises `ValueError` if given an error
   response, so an error is never synthesized into a success stream.
-
-`ok`, not the status, is the success signal, for all four APIs. A
-provider error can carry a 2xx status (a native OpenAI
-`APIResponseValidationError` keeps the 200 of the response it could not
-parse), and the forwarding the session reuses keeps that status under the
-provider-error marker. The proxy checks the marker before it decides to
-stream; the session sets `ok` from the same marker, so every error,
-whatever its status, has `ok` false.
 
 The helper reads two things from the request body, as the proxy does:
 Chat Completions' `stream_options.include_usage`, and Anthropic's `model`
@@ -606,8 +612,10 @@ the repository:
 
 - **The binary.** The sandbox-tools build copies `_wire.py` into its
   staged copy of the package as
-  `inspect_sandbox_tools/_agent_bridge/wire.py` and builds from that copy,
-  so the binary holds the module, and a build whose bundle lacks it fails
+  `inspect_sandbox_tools/_agent_bridge/wire.py`, and the binary is
+  bundled so that it holds the module (how the entry script and the
+  staged copy agree is the implementing PR's), and a build whose bundle
+  lacks it fails
   rather than shipping a proxy that cannot import. The file is a
   sandbox-tools build input, so every list and filter that identifies
   those inputs (injectable paths, provenance, CI triggers, the builder's
@@ -677,7 +685,12 @@ limits match the session's. The session records the origin at entry, and
 a call whose origin differs is refused with a `RuntimeError` saying the
 call must come from a task that has the context the session was entered
 in (one started inside the session block), like the limit check; so no
-call is generated under weaker monitoring than the session's own block.
+call is generated in a phase the session's own block is not in. Matching
+origin is a phase guard only: a sentinel's conversation history and the
+prior decisions it sees follow the awaiting task's innermost agent span,
+as approval policies and spans do, so a call from a task in another agent
+span (a listener started before a nested `run()`, say) is checked against
+that span's conversation, not the block's.
 
 The transport owns the tasks that await handlers; the session owns the
 calls. Each call runs its work inside a cancel scope that the session
@@ -704,11 +717,14 @@ requests (a shielded graceful shutdown, say) delays the cutoff until they
 end, and their results are recorded as usual.
 
 A call cut off this way returns, rather than raises, an
-`AgentBridgeResponse` with `ok` false, status 503 and the API's error body
+`AgentBridgeResponse` with status 503 and the API's error body
 saying the agent bridge session closed before the request completed; the
 transport relays it if its own task is still running. A termination or
 requested failure the call recorded before or during its cancellation is
-in the session's state by step 4, so it is raised. That includes a
+in the session's state by step 4, so the exit rules apply to it: a
+termination is raised, and a requested failure is raised unless a pending
+enclosing cancellation is delivered first (see
+[Sample-ending errors](#sample-ending-errors)). That includes a
 termination that never reached the forwarder's own catch. Whenever a
 call's work ends with an exception, cancellation included and whoever
 cancelled it (the session at exit, a transport deadline, a client that
@@ -981,8 +997,8 @@ this design).
   entry each, and the sandbox-tools tests' `conftest.py` one copy step
   (see [Streaming](#streaming)). The cost is a sandbox-tools release for a
   change that does not alter the proxy's behaviour.
-- `ok` on responses: set from the provider-error marker the forwarding
-  already returns, so no new classification.
+- Response status: one mapping of the recovered error status into
+  400–599, applied where the session builds the error body.
 - Misuse checks: compare the running event loop and `sample_active()`
   with those recorded at entry, check a closed flag (answered with the
   503), then compare the innermost limit of each kind and the model-call
@@ -1006,9 +1022,10 @@ today. That would remove the per-call limit check. (Cancelling and
 waiting for calls at exit does not need it: the chosen design does that
 for calls running in the transport's tasks.) It costs a dispatcher and a
 result channel per call, with edge cases of their own (a caller cancelled
-as its answer arrives, the session closing with calls waiting); a limit or
-`approval()` block a transport opens around a call would be silently not
-applied rather than refused, and the transport could no longer stop a
+as its answer arrives, the session closing with calls waiting); a limit a
+transport opens around a call would be silently ignored rather than
+refused, an `approval()` block around it would be ignored rather than
+applied, and the transport could no longer stop a
 generation by cancelling its call; and model events would be recorded
 under the session's entry span rather than the caller's. It would not change how a termination
 fares under an enclosing caller's cleanup, because the transport's frames
@@ -1127,10 +1144,10 @@ No migration required.
   behaves as today.
   Its header diagnostics name the `forward_client_headers` option without
   the function's name; the rule they report does not change.
-- `AgentBridgeResponse.ok` is the success signal; a transport that
-  looked only at `status` would stream an error that carried a 2xx
-  status, and a transport relays such an error as 502 (see
-  [Relaying over HTTP](#relaying-over-http)). New API, so no existing
+- `AgentBridgeResponse.status` is always 200 or an error status in
+  400–599, where the proxy relays a provider's recovered status as is;
+  a provider error whose status was 2xx reaches a session client as 502,
+  which SDKs retry (see [Responses](#responses)). New API, so no existing
   caller is affected.
 - New public names in `inspect_ai.agent`: `agent_bridge_session`,
   `AgentBridgeSession`, `AgentBridgeResponse`, `agent_bridge_sse`.
@@ -1153,7 +1170,12 @@ No migration required.
 - Tamper-evident stores: `agent_bridge_session()` refuses to start while
   the store is active, with the store's `PrerequisiteError` naming
   `agent_bridge_session()`, as `agent_bridge()` is refused (decision:
-  Ransom, 2026-12-09). The store's Supported Setups documentation lists it
+  Ransom, 2026-12-09). The refusal has `agent_bridge()`'s scope: it
+  applies while the store's sample writer is active, which is every
+  phase up to the sample's closing record. Attempt and sample end hooks
+  run after that record, with no writer, so a session entered there is
+  not refused, as `agent_bridge()` is not; nothing it records there can
+  enter the sample's records. The store's Supported Setups documentation lists it
   with the other refused bridge setups. A session can
   serve an agent that runs its own tools in-process, outside the records
   the store relies on, and nothing in the session can tell where its
@@ -1278,7 +1300,7 @@ slow-test job uses for each step is settled in the implementing PRs.
    its exit order, the active-sample entry requirement, the refusal under
    a tamper-evident store, header mapping normalization, the termination
    route through the failure monitor with its precedence, the origin
-   check, detached JSON bodies, and the error bodies, `ok` and events from
+   check, detached JSON bodies, the status mapping, and the error bodies and events from
    the shared module. Reword the header diagnostics in
    `ai/agent/_bridge/bridge.py` to name the option without
    `sandbox_agent_bridge()`. Add the store
@@ -1294,15 +1316,11 @@ slow-test job uses for each step is settled in the implementing PRs.
    example transport sketch), the reference pages, the refused
    `agent_bridge_session()` in the Supported Setups table and prose of
    `docs/tamper-evident-logs.qmd`, the session as a second host-side entry
-   point in `design/agent-bridge-trust-model.md`, and every authored working-time
-   description that names `sandbox_agent_bridge()` as untracked, which
-   gains `agent_bridge_session()`: `working_limit()` and
-   `suspend_working_limit()` in `ai/util/_limit.py`, the two working-time
-   fields in `ai/log/_log.py`, `ai/event/_subtask.py`,
-   `ai/event/_tool.py`, `docs/_working_limits.md`,
-   `docs/setting-limits.qmd` (Working Limit) and `docs/dataframe.qmd`
-   (`working_time`). The
-   `log/_log.py` change is description-only; the repo's schema and type
+   point in `design/agent-bridge-trust-model.md`, and every authored
+   working-time description (docstrings, field descriptions, docs pages)
+   that names `sandbox_agent_bridge()` as untracked, which gains
+   `agent_bridge_session()`. A change to a log field's description is
+   description-only; the repo's schema and type
    generation process governs whether generated files follow.
 
 ## Open questions
@@ -1352,9 +1370,8 @@ None.
 - The proxy's relay of an error that carries a 2xx provider status: its
   Chat Completions and Responses error branches send that status, so a
   streaming OpenAI client reads the error as an empty stream. Sending
-  such errors as 502, as the session's transports do (see
-  [Relaying over HTTP](#relaying-over-http)), would change the proxy's
-  behaviour, which this design keeps.
+  such errors as 502, as the session does (see [Responses](#responses)),
+  would change the proxy's behaviour, which this design keeps.
 - Keeping cutoff prompt when a transport's cleanup inside the session
   block waits for its own requests (see
   [Where handlers run](#where-handlers-run)).
