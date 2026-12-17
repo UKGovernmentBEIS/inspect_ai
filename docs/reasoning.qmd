@@ -144,7 +144,7 @@ Mistral Medium 3.5 and Mistral Small 4 accept a [two-level scale](https://docs.m
 | `none`                                          | `none`    |
 | `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | `high` |
 
-Mistral 5 Flash and Mistral 5 Nano (public previews) work differently. They always reason, at `low`, `high` or `max` effort, and default to `high`. Inspect applies the mapping above to them too, so every setting except `none` sends `high`. Their model cards do not list `none`.
+Mistral 5 Flash and Mistral 5 Nano (public previews) work differently. Their model cards list `low`, `high` and `max` effort, with `high` as the default, and do not list `none`. Inspect applies the mapping above to them too, so every setting except `none` sends `high`.
 
 Non-reasoning Mistral models reject the parameter, and Inspect omits it when `reasoning_effort` is not set. (The earlier Magistral models, which thought unconditionally, were retired from the API in 2026 — requests for them are redirected to Mistral Medium 3.5 / Mistral Small 4.)
 
