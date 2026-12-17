@@ -385,9 +385,8 @@ retry seeding already use, and live streamed completion
 (`complete_sample_streaming()`) appends the members in the same step as the
 streamed body, whose transcript streaming is unchanged; either way the recorder
 appends one member for each distinct digest in the listing (two names with equal
-content share it) and then the record, in one step under the writer's lock,
-evicting a queued record with the same key, as the streamed path does, and
-journaling the record's own summary entry as that path does. Records without
+content share it), then the record and its summary journal entry, as one
+append that supersedes any earlier record of the same key. Records without
 artifacts are queued as today. This writes only into the local temp zip and
 adds no flush: the record is published by the next existing flush that includes
 it, routinely the batch or the 60-second timer, and sooner when another existing
@@ -404,28 +403,20 @@ disk while appending, a compression error) is a failure to persist the log, as
 a failure writing the record is today, not an artifact error the sample can
 record: by then the sample has finished (decision: Ransom, 2026-12-15).
 
-**Cancellation follows the streamed write.** An append that completes under
-the recorder's existing shield, as the streamed body write does today, commits
-the record, its summary and its members, and the next flush publishes them,
-whether or not the attempt was cancelled meanwhile; one interrupted before it
-completes is rolled back by the failed-append rule below (decision: Ransom,
-2026-12-16). Cancellation before the append takes the zip writer, or during a
-cancellable copy from a remote source, can keep the record from committing,
-and the runner's bookkeeping after the append (its pending-flush and completion
-updates) stays subject to cancellation as today. However an append ends, the
-recorder keeps exclusive ownership of the zip until all work touching it,
-including work moved off the event loop, has stopped, before it rolls back,
-releases the private copies, starts another append or publishes; how it waits
-is the implementation's choice.
+**Appending a record with artifacts is all or nothing.** The append either
+commits the record, its members and its summary journal entry, which the next
+flush then publishes, or, when it fails or is cancelled, leaves the log, the
+summary journal and the recorder's buffered reads as they were before it
+started, including any earlier record of the same sample not yet flushed; bytes
+it wrote into the temp file are dead until compaction, as after a failed sample
+write today (decision: Ransom, 2026-12-17). How the recorder achieves this is
+the implementation's; the cases the guarantee covers, which the implementation
+tests, include:
 
-**A failed append publishes nothing.** A record with artifacts, its members
-(from the attempt's copies or carried from another log) and its summary
-journal entry are appended as one unit: a unit that fails or is cancelled
-partway leaves no entry that a later flush or the error finish publishes, so
-no body is published without its summary, any earlier committed record of the
-same key stays as it was, and the summary journal stays readable and usable
-for later appends and flushes. Bytes it left in the file are dead until
-compaction, as after a failed sample write today.
+- a cancellation during the streamed write;
+- zip work still running after its task is cancelled;
+- a failed summary journal entry;
+- a failed replacement of an earlier record that has not been flushed yet.
 
 The read surface is async only, like the sandbox and log APIs used from
 running code; inspect_swarm's `swarm_diff()` becomes async in the companion
