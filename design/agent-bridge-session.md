@@ -342,7 +342,12 @@ allows, and the `Accept-Encoding` codings the host can decode (gzip, for
 example), which `filter_sandbox_client_headers()` forwards even with an
 empty allowlist and which `forward_client_headers` may not list. (The reused
 `filter_sandbox_client_headers()` drops any input that is not a `dict`
-today, so the session normalizes the mapping first.) The Google
+today, so the session normalizes the mapping first.) The shared header
+code's diagnostics, such as the warning for a dropped header value, name
+the `forward_client_headers` option without naming
+`sandbox_agent_bridge()`, so a session user is pointed at the option they
+configure; today `bridge.py` hardcodes the sandbox bridge's name there,
+and `bridge.py` is outside `ai/agent/_bridge/sandbox/`. The Google
 handler's `model` argument is the model name the client put in the URL
 path. That argument decides routing and the requested model the session
 records, even when the body names a different `model`, as the proxy makes
@@ -368,11 +373,13 @@ running sample is allowed.
 The guarantees this design states (a termination ends the sample, limits
 are kept and raised, requests are recorded as the sandbox bridge records
 them) are for the solver phase. Recording is the existing bridge's
-contract, not an event per handler call: a generation records a
-`ModelEvent` in the sample's transcript, or through `model_event_sink`
-when one is given, while a request refused before generation, or one a
-request filter answers with a substitute output without generating,
-records none. Outside the solver, a session's errors, limits
+contract, not an event per handler call: the bridge's own generation
+records a `ModelEvent` in the sample's transcript, or through
+`model_event_sink` when one is given; a generation a request filter
+makes itself records its `ModelEvent` in the transcript, outside the
+sink, as the filter's own call; and a request refused before generation,
+or one a request filter answers with a substitute output without
+generating, records none. Outside the solver, a session's errors, limits
 and recording follow that phase's existing handling, as for
 `sandbox_agent_bridge()` today (decision: Ransom, 2026-12-10). Under the
 tamper-evident store entry raises the store's `PrerequisiteError` (see
@@ -504,7 +511,15 @@ def my_agent() -> Agent:
 ### Responses
 
 Each handler returns one `AgentBridgeResponse` for every request it
-handles, so the transport only relays it. `ok` says whether it is a
+handles, so the transport only relays it. Its `body` is detached and
+JSON-normalized for all four APIs: a fresh value made only of JSON types
+(string keys, lists, numbers, strings, booleans, `None`), sharing no
+object with the bridge's tracked state, as the file queue's JSON round
+trip guarantees the proxy today. The Chat Completions, Responses and
+Anthropic translations already return `model_dump(mode="json")` output;
+Google's returns a raw dictionary whose `functionCall.args` are the tool
+call's own argument objects, so the session normalizes every body before
+returning it. `ok` says whether it is a
 success or an error body. Success is 200 with the API's
 response body, as the host returns it to the proxy today (events for a
 streaming client come from [the stream helper](#streaming)). Every
@@ -627,14 +642,16 @@ A handler raises only:
   thread's, say), from a task whose active sample is not the one the
   session was entered in (another sample's, or none), or, on an open
   session, with active limits other than those active when the session
-  was entered (see [Limits](#limits)). Each of these has its own message.
+  was entered (see [Limits](#limits)), or with a model-call origin other
+  than the one at entry (see [Where handlers run](#where-handlers-run)).
+  Each of these has its own message.
 - Cancellation, when the caller's scope is cancelled.
 
 A closed session answers instead of raising: a call that the session
 cancels when its block exits, and a call made after the session closed,
 both return the same 503 error response (see
 [Where handlers run](#where-handlers-run)). The checks run in this order:
-event loop and sample, then closed, then limits. So a stale session used
+event loop and sample, then closed, then limits and origin. So a stale session used
 from another sample still raises, and a straggler from the session's own
 sample gets the 503 rather than a limit error about scopes that closed
 with the session.
@@ -650,6 +667,17 @@ refused with a `RuntimeError` naming the rule, and a call after the
 session closed gets the 503 response described below. A transport that serves several samples from one
 listener routes each request to a task in the right sample.
 
+A call is monitored as a call from the session's block would be. A
+sentinel checks agent generations by the model-call origin of the code
+making them (an agent turn while the solver runs, setup outside it), and
+a task started before the solve (say, a listener started from an
+`on_sample_start` hook) carries the setup origin even when its sample and
+limits match the session's. The session records the origin at entry, and
+a call whose origin differs is refused with a `RuntimeError` saying the
+call must come from a task started inside the session's solver-phase
+context, like the limit check; so no call is generated under weaker
+monitoring than the session's own block.
+
 The transport owns the tasks that await handlers; the session owns the
 calls. Each call runs its work inside a cancel scope that the session
 records while the call is in flight, nested in the awaiting task's own
@@ -664,6 +692,16 @@ uses to end the sample, an enclosing cancellation) the session, in order:
    finished, cleanup included;
 4. only then checks its termination slot and applies the exit rules of
    [Sample-ending errors](#sample-ending-errors).
+
+Steps 1 and 2 happen at the first cancellation of the block, its own or
+an enclosing one such as a time limit, not when the block's cleanup ends:
+a task the session keeps in its own task group is cancelled with the
+block, and closes the session and cancels the calls synchronously as it
+is cancelled. So a transport's shielded shutdown inside the block cannot
+keep a call generating past an expired deadline. On a normal exit they
+happen when the block body returns, and after a recorded termination or
+requested failure as soon as it is recorded (see
+[Sample-ending errors](#sample-ending-errors)).
 
 A call cut off this way returns, rather than raises, an
 `AgentBridgeResponse` with `ok` false, status 503 and the API's error body
@@ -946,8 +984,14 @@ this design).
   already returns, so no new classification.
 - Misuse checks: compare the running event loop and `sample_active()`
   with those recorded at entry, check a closed flag (answered with the
-  503), then compare the innermost limit of each kind, all from existing
-  state.
+  503), then compare the innermost limit of each kind and the model-call
+  origin, all from existing state.
+- Prompt cutoff on cancellation: one task in the session's task group
+  whose cancellation handler sets the closed flag and cancels the
+  recorded call scopes, both synchronous.
+- Response bodies: one JSON round trip per response, which the file
+  queue already costs the sandbox bridge.
+- Header diagnostics: one wording change in `bridge.py`.
 - Entry refusals: a `sample_active()` check, and for the tamper-evident
   store one `check_supported` call at session entry, with
   a requirement of its own that names `agent_bridge_session()` in the
@@ -1083,6 +1127,8 @@ No migration required.
   and its RPC format does not change. This needs a sandbox-tools version
   bump and release; an inspect_ai that uses an older published binary
   behaves as today.
+  Its header diagnostics name the `forward_client_headers` option without
+  the function's name; the rule they report does not change.
 - `AgentBridgeResponse.ok` is the success signal; a transport that
   looked only at `status` would stream an error that carried a 2xx
   status. New API, so no existing caller is affected.
@@ -1172,9 +1218,12 @@ be exercised inside an eval on `mockllm`, in the ordinary test job.
 The implementation is agent code, so it runs the gated agent tests
 locally with `pytest --runslow --runapi tests/agent/`, as AGENTS.md's
 gated-test table says: Docker
-running for the slow tests, and an OpenAI or Anthropic key for the
-live-provider cases (without `--runapi` those are skipped even with
-`--runslow`). These include the existing sandbox bridge tests
+running for the slow tests, and the provider keys the live cases check:
+`OPENAI_API_KEY` and `ANTHROPIC_API_KEY` (some cases need both), and
+`GOOGLE_API_KEY` for the Google bridge cases (without `--runapi` those
+are skipped even with `--runslow`, and a missing key skips its cases).
+The run's skip summary is checked, so a skipped API or provider path is
+reported as not run rather than as validated. These include the existing sandbox bridge tests
 (`test_bridge_tool_grants.py`, `test_bridge_provider_errors.py`,
 `test_bridge_refusals.py`, `test_bridge_headers.py`,
 `test_bridge_peer_check.py`, and others), whose Docker cases CI does not
@@ -1237,8 +1286,11 @@ published one for the version on its branch.
    four generate closures): the misuse checks, in-flight call tracking and
    its exit order, the active-sample entry requirement, the refusal under
    a tamper-evident store, header mapping normalization, the termination
-   route through the failure monitor with its precedence, and the error
-   bodies, `ok` and events from the shared module. Add the store
+   route through the failure monitor with its precedence, the origin
+   check, detached JSON bodies, and the error bodies, `ok` and events from
+   the shared module. Reword the header diagnostics in
+   `ai/agent/_bridge/bridge.py` to name the option without
+   `sandbox_agent_bridge()`. Add the store
    requirement naming `agent_bridge_session()`
    beside the existing ones in `ai/log/_tamper_evident/_supported.py`.
    Export the four names from `inspect_ai/agent/__init__.py`. Nothing under
