@@ -260,6 +260,22 @@ async def test_clear_refuses_link_at_sample_dir(cache_dir: Path, outside: Path) 
     assert (outside / "kept").read_text() == "kept"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX owners")
+async def test_clear_leaves_staging_under_another_users_eval_staging_dir(
+    cache_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clearing does nothing under an eval staging dir owned by another user.
+
+    Provisioning then refuses that dir, so nothing below it is removed first.
+    """
+    sample_dir = Path(sample_staging_dir("/logs/foo.eval", "s1", 0))
+    sample_dir.mkdir(parents=True)
+    (sample_dir / "kept").write_text("kept")
+    foreign_owner(monkeypatch, staging_dir_module, sample_dir.parent)
+    await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
+    assert (sample_dir / "kept").read_text() == "kept"
+
+
 @pytest.mark.parametrize("parent", ["link", "file"])
 @pytest.mark.parametrize("operation", ["clear", "ensure"])
 async def test_staging_does_not_use_link_at_eval_staging_dir(
@@ -392,6 +408,8 @@ async def test_fresh_hydrate_refuses_unsafe_entry_in_reused_dir(
 
     init_repo.assert_not_called()
     assert sorted(p.name for p in outside.iterdir()) == ["kept"]
+    # the scan runs before context/ is created
+    assert (sample_root / "context").exists() == (entry == "in_context")
 
 
 @pytest.mark.parametrize("entry", ["in_context", "repo", "archive"])

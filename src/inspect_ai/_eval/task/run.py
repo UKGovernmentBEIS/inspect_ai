@@ -1989,6 +1989,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         task_name=task.name,
                         log_location=profile.log_location,
                         checkpoint_log_location=location,
+                        eval_checkpoints_dir=eval_checkpoints_dir,
                         create_sample_state=create_sample_state,
                         # the plan authorizes seed input only: an added
                         # sample can reuse a seed id as a further epoch
@@ -2860,6 +2861,7 @@ async def task_run_sample(
     task_name: str,
     log_location: str,
     checkpoint_log_location: str,
+    eval_checkpoints_dir: str | None,
     create_sample_state: Callable[[str | None], Awaitable[tuple[Sample, TaskState]]],
     input_media_plan: TaskInputMediaPlan,
     sandbox: SandboxEnvironmentSpec | None,
@@ -2914,8 +2916,11 @@ async def task_run_sample(
 
     ``log_location`` is the log path shown to users (relative to the eval's
     working directory when it can be). Checkpointing uses
-    ``checkpoint_log_location``, the recorder's location, as the startup
-    copy, deletion and retention do.
+    ``checkpoint_log_location``, the recorder's location, and
+    ``eval_checkpoints_dir``, the task's eval checkpoints dir resolved once
+    at task start (``None`` when checkpointing is off), as the startup copy,
+    deletion and retention do, so a solver changing the working directory
+    does not move a relative checkpoints location.
     """
     attempt = SampleAttempt(retry_limit=retry_on_error)
     while True:
@@ -2924,6 +2929,7 @@ async def task_run_sample(
             task_name=task_name,
             log_location=log_location,
             checkpoint_log_location=checkpoint_log_location,
+            eval_checkpoints_dir=eval_checkpoints_dir,
             create_sample_state=create_sample_state,
             input_media_plan=input_media_plan,
             sandbox=sandbox,
@@ -2979,6 +2985,7 @@ async def _task_run_sample_attempt(
     task_name: str,
     log_location: str,
     checkpoint_log_location: str,
+    eval_checkpoints_dir: str | None,
     create_sample_state: Callable[[str | None], Awaitable[tuple[Sample, TaskState]]],
     input_media_plan: TaskInputMediaPlan,
     sandbox: SandboxEnvironmentSpec | None,
@@ -3230,6 +3237,7 @@ async def _task_run_sample_attempt(
                 task=task_name,
                 log_location=log_location,
                 checkpoint_log_location=checkpoint_log_location,
+                eval_checkpoints_dir=eval_checkpoints_dir,
                 model=str(state.model),
                 sample=sample,
                 epoch=state.epoch,
@@ -3366,15 +3374,12 @@ async def _task_run_sample_attempt(
                 # follow the same retry policy as other initialization errors.
                 if not attempt.is_first and resolved_checkpoint is not None:
                     resume_checkpoint = await resolve_resume_checkpoint(
-                        eval_checkpoints_dir_from_config(
-                            checkpoint_log_location, checkpoint, eval_checkpoint
-                        ),
-                        sample_id,
-                        state.epoch,
+                        eval_checkpoints_dir, sample_id, state.epoch
                     )
                     active.checkpointer = create_checkpointer(
                         config=resolved_checkpoint,
                         log_location=checkpoint_log_location,
+                        eval_checkpoints_dir=eval_checkpoints_dir,
                         sample_id=sample_id,
                         epoch=state.epoch,
                         resume_checkpoint=resume_checkpoint,

@@ -445,6 +445,14 @@ def resolve_previous_task(
 
     _retain_untrusted_content(loaded_task, previous_task.log)
 
+    # a log read from a byte stream has no location: there is no companion
+    # dir to resume from, and an empty path would resolve to the current dir
+    prior_location = (
+        previous_task.log_info.name
+        if previous_task.log_info is not None
+        else previous_task.log.location
+    )
+
     return ResolvedTask(
         task=loaded_task,
         task_args=loaded_task_args,
@@ -463,12 +471,10 @@ def resolve_previous_task(
             previous_task.log_info,
             loaded_task.dataset,
             eval_checkpoints_dir_from_config(
-                previous_task.log_info.name
-                if previous_task.log_info is not None
-                else previous_task.log.location,
-                loaded_task.checkpoint,
-                eval_checkpoint,
-            ),
+                prior_location, loaded_task.checkpoint, eval_checkpoint
+            )
+            if prior_location
+            else None,
         ),
         initial_model_usage=initial_model_usage,
         initial_role_usage=initial_role_usage,

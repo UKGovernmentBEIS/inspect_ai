@@ -301,6 +301,18 @@ def test_drive_qualified_names_refused_on_windows(
     assert os.listdir(work) == []
 
 
+@posix_only
+def test_colon_names_allowed_on_posix(handles: str, work: Path) -> None:
+    """The Windows name rule does not apply on POSIX, where ``:`` is an ordinary character."""
+    with Directory(work) as directory:
+        directory.write_file("name:stream", b"x")
+        directory.write_file("C:x", b"y")
+        with directory.open_file("name:stream") as f:
+            assert f.read() == b"x"
+        directory.unlink("C:x")
+    assert os.listdir(work) == ["name:stream"]
+
+
 def test_iter_files_lists_regular_files_and_skips(work: Path, outside: Path) -> None:
     (work / "a" / "b").mkdir(parents=True)
     (work / "a" / "b" / "f").write_bytes(b"")

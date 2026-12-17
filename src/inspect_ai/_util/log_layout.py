@@ -12,12 +12,16 @@ dir is made absolute against the current directory.
 """
 
 import os
+from types import ModuleType
+from urllib.parse import urlparse
 
 from inspect_ai._util.constants import MODEL_NONE
 from inspect_ai._util.file import (
+    _WINDOWS_DRIVE_AUTHORITY,
     basename,
     clean_filename_component,
     dirname,
+    filesystem,
     local_path,
     url_protocol,
 )
@@ -109,7 +113,11 @@ def log_basename(log_location: str) -> str:
     working dir under ``inspect_cache_dir("checkpoints")/`` (ephemeral, host
     cache), which a log and its ``-recovered`` copy share.
     """
-    base = merged_log_name(log_location)
+    return _strip_log_suffixes(basename(log_location))
+
+
+def _strip_log_suffixes(base: str) -> str:
+    base = base[: -len(_LOG_SUFFIX)] if base.endswith(_LOG_SUFFIX) else base
     if base.endswith(_RECOVERED_SUFFIX):
         base = base[: -len(_RECOVERED_SUFFIX)]
     return base
@@ -122,29 +130,34 @@ def eval_checkpoints_dir(log_location: str, override_root: str | None) -> str:
     ``.checkpoints``. Parent is ``override_root`` (the *evals
     checkpoints dir*) if provided, else the log's directory. A local log
     location or override becomes a plain absolute path first (see
-    :func:`_plain_local_path`), so checkpoint files, restic and every other
-    checkpoint step use the same directory, named after the log file
-    itself. Other locations are kept as given. Any trailing slash on a
-    remote parent is stripped so the join never produces an empty path
-    segment (which S3 honors literally as an extra "directory").
+    :func:`_plain_local_path` and :func:`_log_file_path`), so checkpoint
+    files, restic and every other checkpoint step use the same directory,
+    named after the log file itself (its native basename). Other locations
+    are kept as given. Any trailing slash on a remote parent is stripped so
+    the join never produces an empty path segment (which S3 honors
+    literally as an extra "directory").
 
     Raises:
         ValueError: A local checkpoints dir path holds ``::``, which fsspec
-            reads as a chained URL, or a local URI is not ``file://`` or
-            ``local://``.
+            reads as a chained URL; a local URI is not ``file://`` or
+            ``local://``, or names a host; or a remote log's name is not a
+            single local path component.
     """
-    log_is_local = _is_local(log_location)
-    if log_is_local:
-        log_location = _plain_local_path(log_location)
-    name = f"{log_basename(log_location)}.checkpoints"
-    if override_root:
-        parent = override_root
-    elif log_is_local:
-        parent = os.path.dirname(log_location)
+    if _is_local(log_location):
+        log_path = _log_file_path(log_location)
+        name = f"{_strip_log_suffixes(os.path.basename(log_path))}.checkpoints"
+        default_parent = os.path.dirname(log_path)
     else:
-        parent = dirname(log_location)
+        name = f"{log_basename(log_location)}.checkpoints"
+        default_parent = dirname(log_location)
+    parent = override_root or default_parent
     if not _is_local(parent):
         return f"{parent.rstrip('/')}/{name}"
+    if not _is_single_component(name):
+        raise ValueError(
+            f"Log name {name!r} is not a single local path component, so its "
+            f"checkpoints dir cannot go under {parent}."
+        )
     path = os.path.join(_plain_local_path(parent), name)
     if "::" in path:
         raise ValueError(
@@ -158,17 +171,54 @@ def _is_local(location: str) -> bool:
     return url_protocol(location) in (None, "file", "local")
 
 
+def _is_single_component(name: str, pathmod: ModuleType = os.path) -> bool:
+    """Whether ``name`` joins onto a directory as one entry (``pathmod`` rules)."""
+    separators = [sep for sep in (pathmod.sep, pathmod.altsep) if sep]
+    return (
+        not pathmod.splitdrive(name)[0]
+        and name not in ("", ".", "..")
+        and not any(sep in name for sep in separators)
+    )
+
+
+def _log_file_path(location: str) -> str:
+    """A local log location as the plain absolute path of the log file.
+
+    As :func:`_plain_local_path`, except for a ``file://`` URI whose decoded
+    path does not exist while the path fsspec reads from it literally does:
+    that is the file, as ``list_eval_logs()`` names a log without escaping
+    and the JSON reader opens that spelling.
+    """
+    path = _plain_local_path(location)
+    if location.startswith("file://") and not os.path.exists(path):
+        literal = os.path.abspath(
+            str(filesystem(location).fs._strip_protocol(location))
+        )
+        if os.path.exists(literal):
+            return literal
+    return path
+
+
 def _plain_local_path(location: str) -> str:
     """``location`` as a plain absolute path.
 
     A ``file://`` URI is decoded, a ``local://`` prefix is removed, and a
     leading ``~`` is expanded. A relative path is made absolute against the
-    current directory. Any other ``file:`` or ``local:`` spelling raises
-    ``ValueError``.
+    current directory. A ``file://`` URI naming a host other than
+    ``localhost`` (other than a Windows drive) and any other ``file:`` or
+    ``local:`` spelling raise ``ValueError``.
     """
     if location.startswith("local://"):
         location = location.removeprefix("local://")
     elif location.startswith("file://"):
+        host = urlparse(location).netloc
+        if host not in ("", "localhost") and not _WINDOWS_DRIVE_AUTHORITY.fullmatch(
+            host
+        ):
+            raise ValueError(
+                f"Unsupported file URI {location}: a host ({host}) is not "
+                "supported; use a local path."
+            )
         location = local_path(location)
     elif location.startswith(("file:", "local:")):
         raise ValueError(

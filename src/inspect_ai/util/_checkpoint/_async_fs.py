@@ -15,7 +15,7 @@ from typing import Callable
 import anyio.to_thread
 
 from inspect_ai._util.asyncfiles import is_s3_filename
-from inspect_ai._util.file import filesystem
+from inspect_ai._util.file import filesystem, url_protocol
 from inspect_ai._util.nofollow import Directory, UnsafePathError, iter_files
 
 
@@ -40,6 +40,21 @@ def _mkdir_sync(path: str, exist_ok: bool) -> None:
 def is_local_path(path: str) -> bool:
     """Whether ``path`` is on the local filesystem (a plain path or ``file://`` URI)."""
     return not is_s3_filename(path) and filesystem(path).is_local()
+
+
+def require_plain_local(action: str, *paths: str) -> None:
+    """Raise ``ValueError`` for a ``file://`` or ``local://`` URI among ``paths``.
+
+    Checkpoint steps check and use a local side as a plain path, as
+    ``eval_checkpoints_dir`` returns it. A local URI would be read
+    differently by fsspec and by the native checks, so it is refused.
+    """
+    for path in paths:
+        if url_protocol(path) in ("file", "local"):
+            raise ValueError(
+                f"{action}: {path} is a local URI; expected a plain path "
+                "(see eval_checkpoints_dir)."
+            )
 
 
 def check_checkpoint_tree(path: str) -> None:

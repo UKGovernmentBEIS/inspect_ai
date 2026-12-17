@@ -11,13 +11,16 @@ def create_checkpointer(
     sample_id: int | str,
     epoch: int,
     resume_checkpoint: ResumeCheckpoint | None = None,
+    eval_checkpoints_dir: str | None = None,
 ) -> CheckpointerSetup:
     """Build the per-sample checkpointer setup.
 
     Returns a :class:`_NoopCheckpointer` when ``config`` is ``None``;
     otherwise returns a :class:`_CheckpointerSetup` whose ``__aenter__``
     performs the on-disk + sandbox setup and yields the agent-facing
-    :class:`Checkpointer`.
+    :class:`Checkpointer`. ``eval_checkpoints_dir`` is the eval checkpoints
+    dir already resolved for the task; without it, it is computed from
+    ``log_location`` and ``config`` (see :func:`hydrate`).
     """
     # TODO(checkpointing): capture the sample-level retry / attempt
     # index. `ActiveSample` does not currently carry it; the value is
@@ -33,4 +36,5 @@ def create_checkpointer(
         sample_id=sample_id,
         epoch=epoch,
         resume_checkpoint=resume_checkpoint,
+        eval_checkpoints_dir=eval_checkpoints_dir,
     )

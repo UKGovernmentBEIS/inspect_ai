@@ -97,7 +97,8 @@ async def clear_sample_staging_dir(
 
     A link or a non-directory at the staging path raises
     ``UnsafePathError`` rather than being left in place. When the eval
-    staging dir above it is a link or not a directory, nothing is cleared:
+    staging dir above it is a link, not a directory or (on POSIX) owned by
+    another user, nothing is cleared:
     the sample's staging dir is not there, and
     :func:`ensure_sample_staging_dir` refuses that dir when the sample uses
     staging.
@@ -112,10 +113,8 @@ async def clear_sample_staging_dir(
 def _remove_dir_tree(parent: str, path: str) -> None:
     # the parent is checked first: looking up `path` follows a link there
     try:
-        parent_st = os.lstat(parent)
-    except FileNotFoundError:
-        return
-    if is_link(parent_st) or not stat.S_ISDIR(parent_st.st_mode):
+        check_adoptable_dir(parent)
+    except UnsafePathError:
         return
     try:
         st = os.lstat(path)

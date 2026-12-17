@@ -34,7 +34,7 @@ from inspect_ai._util.asyncfiles import get_async_filesystem, is_s3_filename
 from inspect_ai._util.file import local_path
 from inspect_ai._util.nofollow import UnsafePathError, is_link
 
-from .._async_fs import async_mkdir, check_adoptable_dir
+from .._async_fs import async_mkdir, check_adoptable_dir, require_plain_local
 from ._paths import sample_dir_segment
 from .schemas import Checkpoint, ResticConfig
 from .staging_dir import clear_sample_staging_dir, restic_config_path, restic_dir
@@ -232,7 +232,10 @@ async def delete_sample_checkpoints_dir(
     interrupted delete leaves at most an older checkpoint behind. The
     host-local staging dir a remote destination stages through is
     cleared too, so fresh provisioning starts from nothing on both sides.
+    A local ``eval_dir`` is a plain path; a ``file://`` or ``local://`` URI
+    raises ``ValueError`` before anything is deleted.
     """
+    require_plain_local("checkpoint delete", eval_dir)
     await clear_sample_staging_dir(log_location, sample_id, epoch)
     await _delete_tree_checkpoints_first(
         sample_checkpoints_dir(eval_dir, sample_id, epoch), eval_dir=False
@@ -257,8 +260,10 @@ async def _delete_tree_checkpoints_first(target: str, *, eval_dir: bool) -> None
     delete leaves at most an older checkpoint behind. A local ``target``,
     or the eval dir above a sample ``target``, that is a link or not a
     directory raises ``UnsafePathError``; links inside ``target`` (Windows
-    junctions included) are removed, not followed.
+    junctions included) are removed, not followed. A local ``target`` is a
+    plain path; a ``file://`` or ``local://`` URI raises ``ValueError``.
     """
+    require_plain_local("checkpoint delete", target)
     if not is_s3_filename(target):
 
         def rmtree_checkpoints_first() -> None:

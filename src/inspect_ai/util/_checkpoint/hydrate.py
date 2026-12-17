@@ -76,7 +76,9 @@ from ._async_fs import check_checkpoint_tree
 from ._host_egress import seed_manifest
 from ._layout import host_context
 from ._layout._paths import sample_dir_segment
-from ._layout.eval_checkpoints_dir import eval_checkpoints_dir
+from ._layout.eval_checkpoints_dir import (
+    eval_checkpoints_dir as eval_checkpoints_dir_for,
+)
 from ._layout.sample_checkpoints_dir import (
     checkpoint_file_id,
     checkpoint_file_name,
@@ -263,6 +265,7 @@ async def hydrate(
     sample_id: int | str,
     epoch: int,
     resume_checkpoint: ResumeCheckpoint | None,
+    eval_checkpoints_dir: str | None = None,
 ) -> HydrationResult:
     # "hydrate" restores prior state; a fresh sample has nothing to
     # restore — it's first-time provisioning (inject restic + init empty
@@ -283,7 +286,7 @@ async def hydrate(
     # Phase 1: synchronous prologue. After this completes, every Phase 2
     # function can read the password from <sample_root>/restic/restic-config.json
     # and reach restic on the host.
-    new_eval_checkpoints_dir = eval_checkpoints_dir(
+    new_eval_checkpoints_dir = eval_checkpoints_dir or eval_checkpoints_dir_for(
         log_location, config.checkpoints_location
     )
     if not resume_checkpoint:

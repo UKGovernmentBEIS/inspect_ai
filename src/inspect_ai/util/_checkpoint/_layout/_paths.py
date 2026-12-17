@@ -111,10 +111,15 @@ def sample_dir_segment(sample_id: int | str) -> str:
     resume lookup (``resolve_resume_checkpoint`` via
     ``sample_checkpoints_dir``) derive the dir name here, so they agree
     by construction.
+
+    Raises:
+        ValueError: The segment holds ``::``, which fsspec reads as a
+            chained URL, so checkpoint files and the native checks would
+            use different paths.
     """
     text = str(sample_id)
     if _is_passthrough_segment(text):
-        return text
+        return _refuse_chain(text, text)
     # `surrogatepass` only here: a lone surrogate never passes through (the
     # filesystem could not encode it as a name), but it still needs a
     # deterministic hash.
@@ -124,7 +129,19 @@ def sample_dir_segment(sample_id: int | str) -> str:
     # leading `-`/`_` and prepends `_` to a hidden name, so strip that
     # debris (e.g. `../../escape` reads `escape~<hash>`, not `_.._.._escape~...`).
     prefix = safe_filename(text).lstrip("._-")
-    return f"{prefix[:_SAFE_PREFIX_LEN] or 'id'}{_HASH_JOINER}{digest[:_HASH_LEN]}"
+    return _refuse_chain(
+        f"{prefix[:_SAFE_PREFIX_LEN] or 'id'}{_HASH_JOINER}{digest[:_HASH_LEN]}", text
+    )
+
+
+def _refuse_chain(segment: str, sample_id: str) -> str:
+    if "::" in segment:
+        raise ValueError(
+            f"Sample id {sample_id!r} cannot be checkpointed: its checkpoint "
+            f"directory name {segment!r} holds '::', which fsspec reads as a "
+            "chained URL."
+        )
+    return segment
 
 
 def _is_passthrough_segment(text: str) -> bool:

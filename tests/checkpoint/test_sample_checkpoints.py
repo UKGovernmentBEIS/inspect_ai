@@ -6,10 +6,11 @@ import importlib
 import json
 import os
 import re
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -1024,6 +1025,27 @@ async def test_delete_unlinks_checkpoint_files_newest_first(
     assert outside.read_text() == "{}"
 
 
+@pytest.mark.parametrize("scheme", ["file", "local"])
+async def test_delete_refuses_local_uri_before_deleting(
+    tmp_path: Path, scheme: str
+) -> None:
+    """Deletion takes a plain local path; a local URI is refused before any delete."""
+    eval_dir = tmp_path / "a b.checkpoints"
+    sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
+    (sample_dir / "ckpt-00001.json").write_text("{}")
+    log_location = str(tmp_path / "a b.eval")
+    staging = Path(staging_dir_module.sample_staging_dir(log_location, "s", 0))
+    staging.mkdir(parents=True)
+    uri = eval_dir.as_uri() if scheme == "file" else f"local://{eval_dir.as_posix()}"
+
+    with pytest.raises(ValueError, match="local URI"):
+        await delete_sample_checkpoints_dir(uri, "s", 0, log_location=log_location)
+    with pytest.raises(ValueError, match="local URI"):
+        await delete_eval_checkpoints_dir(uri)
+    assert (sample_dir / "ckpt-00001.json").exists()
+    assert staging.is_dir()
+
+
 @pytest.mark.parametrize("slot", ["in_sample", "sample"])
 async def test_delete_removes_junction_not_its_target(
     tmp_path: Path, slot: str
@@ -1053,6 +1075,52 @@ async def test_delete_removes_junction_not_its_target(
         await delete_eval_checkpoints_dir(str(eval_dir))
         assert not eval_dir.exists()
     assert (outside / "ckpt-00001.json").read_text() == "{}"
+
+
+@pytest.mark.parametrize("handles", ["dir_fd", "lstat"])
+async def test_resume_lookup_refuses_nested_reparse_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handles: str
+) -> None:
+    """A directory reported as a reparse point below a sample dir fails the lookup.
+
+    Portable stand-in for a Windows junction: the directory's stat carries
+    ``FILE_ATTRIBUTE_REPARSE_POINT``, and the lookup runs through the
+    handle-free checks Windows uses (``lstat``) as well as directory handles.
+    """
+    from types import SimpleNamespace
+
+    from inspect_ai._util import nofollow
+
+    if handles == "dir_fd" and os.name != "posix":
+        pytest.skip("directory handles are POSIX only")
+    monkeypatch.setattr(nofollow, "_DIR_FD", handles == "dir_fd")
+    eval_dir = tmp_path / "a.checkpoints"
+    sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
+    marked = sample_dir / "restic" / "host" / "data"
+    marked.mkdir(parents=True)
+    marked_ino = marked.stat().st_ino
+    real_is_link = nofollow.is_link
+
+    def is_link(st: os.stat_result) -> bool:
+        if st.st_ino == marked_ino:
+            st = cast(
+                os.stat_result,
+                SimpleNamespace(
+                    st_mode=st.st_mode,
+                    st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                ),
+            )
+        return real_is_link(st)
+
+    monkeypatch.setattr(nofollow, "is_link", is_link)
+    with (
+        patch(
+            "inspect_ai.util._checkpoint.resume.scan_latest_committed_checkpoint"
+        ) as scan,
+        pytest.raises(UnsafePathError, match="it is a link"),
+    ):
+        await resolve_resume_checkpoint(str(eval_dir), "s", 0)
+    scan.assert_not_called()
 
 
 async def test_resume_lookup_refuses_nested_junction(tmp_path: Path) -> None:
