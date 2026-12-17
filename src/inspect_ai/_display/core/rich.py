@@ -374,8 +374,8 @@ def record_console_input() -> Iterator[None]:
     def input_with_record(self: Console, *args: Any, **kwargs: Any) -> str:
         result = input_original(self, *args, **kwargs)
         if self.record:
-            with self._record_buffer_lock:
-                self._record_buffer.append(Segment(result))
+            with self._record_buffer_lock:  # noqa: SLF001  # rich has no public way to append to the record buffer; without it typed input is missing from the recorded console text, and the append must hold rich's lock
+                self._record_buffer.append(Segment(result))  # noqa: SLF001  # rich has no public way to append to the record buffer; without it typed input is missing from the recorded console text
         return result
 
     Console.input = input_with_record  # type: ignore

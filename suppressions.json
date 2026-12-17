@@ -133,7 +133,7 @@
   },
   "src/inspect_ai/_display/core/rich.py": {
     "noqa:SLF001": {
-      "count": 9
+      "count": 11
     },
     "type: ignore": {
       "count": 2,
@@ -447,7 +447,7 @@
       "count": 11
     },
     "noqa:SLF001": {
-      "count": 2
+      "count": 3
     }
   },
   "src/inspect_ai/agent/_bridge/responses_impl.py": {

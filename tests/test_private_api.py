@@ -129,18 +129,102 @@ def _noqa_lines(source: str, code: str) -> set[int]:
     }
 
 
-def _own_names() -> set[str]:
-    """Names declared (as modules, functions, classes or assignments) in our code."""
-    roots = [REPO_ROOT / "src"] + [
-        Path(location)
+def _private_self_accesses(tree: ast.Module) -> Iterator[tuple[int, str]]:
+    """`(line, name)` for private access on a `self` or `cls` parameter outside a class.
+
+    SLF001 skips `self._name` and `cls._name` everywhere, but in a function
+    defined outside a class, such as a patch installed on an SDK class,
+    `self` is another package's object.
+    """
+    methods = {
+        id(stmt)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+        for stmt in node.body
+    }
+    for function in ast.walk(tree):
+        if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        if id(function) in methods:
+            continue
+        arguments = function.args.posonlyargs + function.args.args
+        receivers = {arg.arg for arg in arguments} & {"self", "cls"}
+        yield from (
+            (node.lineno, node.attr)
+            for node in ast.walk(function)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in receivers
+            and _is_private(node.attr)
+        )
+
+
+def _read(file: Path) -> str:
+    """The source of `file`, decoded as Python decodes it (PEP 263)."""
+    with tokenize.open(file) as source:
+        return source.read()
+
+
+def _repo_files(root: Path = REPO_ROOT) -> list[Path]:
+    """The Python files under `root`/src that ruff checks, so ignored files such as a virtual environment are left out."""
+    result = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--show-files", "src"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [Path(line) for line in result.stdout.splitlines() if line.endswith(".py")]
+
+
+def _own_package_files() -> list[Path]:
+    """The Python files of the installed OWN_PACKAGES."""
+    return [
+        file
         for package in OWN_PACKAGES
         if (spec := PathFinder.find_spec(package)) is not None
         for location in spec.submodule_search_locations or []
+        for file in Path(location).rglob("*.py")
     ]
-    files = [file for root in roots for file in root.rglob("*.py")]
+
+
+def _declared_in(files: list[Path]) -> set[str]:
+    """Names declared (as modules, functions, classes or assignments) in `files`."""
     return {file.stem for file in files} | {
-        name for file in files for name in _declared_names(ast.parse(file.read_bytes()))
+        name for file in files for name in _declared_names(ast.parse(_read(file)))
     }
+
+
+def _private_import_offenders(files: list[Path]) -> list[tuple[Path, int, str]]:
+    own = {"inspect_ai", "inspect_sandbox_tools", *OWN_PACKAGES}
+    return [
+        (file, min(lines), name)
+        for file in files
+        for source in [_read(file)]
+        for lines, name in _private_imports(
+            ast.parse(source), own | _script_modules(file)
+        )
+        if not lines & _noqa_lines(source, "PLC2701")
+    ]
+
+
+def _self_access_offenders(
+    files: list[Path], allowed: set[str]
+) -> list[tuple[Path, int, str]]:
+    return [
+        (file, line, name)
+        for file in files
+        for source in [_read(file)]
+        for line, name in _private_self_accesses(ast.parse(source))
+        if name not in allowed and line not in _noqa_lines(source, "SLF001")
+    ]
+
+
+def _format(offenders: list[tuple[Path, int, str]]) -> str:
+    return "\n".join(
+        f"{file.relative_to(REPO_ROOT)}:{line}: {name}"
+        for file, line, name in offenders
+    )
 
 
 def test_no_new_third_party_private_api_use() -> None:
@@ -163,6 +247,10 @@ def test_no_new_third_party_private_api_use() -> None:
       `_client` or `_lock` is almost always declared somewhere in our code);
     - `getattr(obj, "_name")` (9 third-party uses today);
     - `self._name` inherited from a third-party base class.
+
+    SLF001 skips `self._name`, so private access on a `self` or `cls`
+    parameter of a function defined outside a class (a patch on another
+    package's class) is checked here, with the same rules.
     """
     result = subprocess.run(
         [sys.executable, "-m", "ruff", "check", "--select", "SLF001"]
@@ -172,17 +260,18 @@ def test_no_new_third_party_private_api_use() -> None:
         text=True,
         check=True,
     )
-    allowed = _own_names() | FSSPEC_ASYNC_METHODS
+    files = _repo_files()
+    allowed = _declared_in(files + _own_package_files()) | FSSPEC_ASYNC_METHODS
     offenders = [
-        f"{Path(hit['filename']).relative_to(REPO_ROOT)}:{hit['location']['row']}: {name}"
+        (Path(hit["filename"]), hit["location"]["row"], name)
         for hit in json.loads(result.stdout)
         if (name := hit["message"].split("`")[1]) not in allowed
-    ]
+    ] + _self_access_offenders(files, allowed)
     assert not offenders, (
         "src/ uses another package's private API. Use its public API instead. "
         "If there is none, add `# noqa: SLF001  # <reason>` to the line and run "
         "`make suppressions-update`; a maintainer must approve the suppression:\n"
-        + "\n".join(offenders)
+        + _format(offenders)
     )
 
 
@@ -194,22 +283,12 @@ def test_no_new_third_party_private_import() -> None:
     OWN_PACKAGES. ruff's rule for this, PLC2701, is a preview rule, so the
     check is done here; an allowed import takes its `noqa` code.
     """
-    own = {"inspect_ai", "inspect_sandbox_tools", *OWN_PACKAGES}
-    offenders = [
-        f"{file.relative_to(REPO_ROOT)}:{line}: {name}"
-        for file in (REPO_ROOT / "src").rglob("*.py")
-        for source in [file.read_text()]
-        for lines, name in _private_imports(
-            ast.parse(source), own | _script_modules(file)
-        )
-        if not lines & _noqa_lines(source, "PLC2701")
-        for line in [min(lines)]
-    ]
+    offenders = _private_import_offenders(_repo_files())
     assert not offenders, (
         "src/ imports another package's private API. Use its public API instead. "
         "If there is none, add `# noqa: PLC2701  # <reason>` to the line and run "
         "`make suppressions-update`; a maintainer must approve the suppression:\n"
-        + "\n".join(offenders)
+        + _format(offenders)
     )
 
 
@@ -255,3 +334,48 @@ def test_noqa_lines_read_codes_not_prose() -> None:
         "import a._e  # PLC2701\n"
     )
     assert _noqa_lines(source, "PLC2701") == {1, 3}
+
+
+def test_private_access_on_self_outside_a_class(tmp_path: Path) -> None:
+    file = tmp_path / "patch.py"
+    file.write_text(
+        "class A:\n"
+        "    def method(self):\n"
+        "        return self._own\n"
+        "def patched(self, options):\n"
+        "    return self._copy_and_prepare(options)\n"
+        "def suppressed(self):\n"
+        "    return self._lock  # noqa: SLF001  # reason\n"
+        "def allowed(cls):\n"
+        "    return cls._declared\n"
+    )
+    assert _self_access_offenders([file], {"_declared"}) == [
+        (file, 5, "_copy_and_prepare")
+    ]
+
+
+def test_ignored_files_add_no_imports_or_declarations(tmp_path: Path) -> None:
+    package = tmp_path / "src" / "pkg"
+    dependency = package / ".venv" / "lib" / "site-packages" / "sdk"
+    dependency.mkdir(parents=True)
+    (package / "mod.py").write_text("import json\n")
+    (dependency / "client.py").write_text(
+        "from httpx2._config import DEFAULT_LIMITS\n"
+        "def _process_response():\n"
+        "    pass\n"
+    )
+    files = _repo_files(tmp_path)
+    assert [file.name for file in files] == ["mod.py"]
+    assert _private_import_offenders(files) == []
+    assert "_process_response" not in _declared_in(files)
+
+
+def test_reads_source_in_its_declared_encoding(tmp_path: Path) -> None:
+    file = tmp_path / "latin1.py"
+    file.write_bytes(
+        "# -*- coding: latin-1 -*-\n"
+        'GREETING = "caf\u00e9"\n'
+        "from rich.console import _is_jupyter\n".encode("latin-1")
+    )
+    assert _private_import_offenders([file]) == [(file, 3, "rich.console._is_jupyter")]
+    assert "GREETING" in _declared_in([file])

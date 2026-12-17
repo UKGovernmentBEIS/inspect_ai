@@ -758,7 +758,7 @@ def init_anthropic_request_patch() -> None:
                     raise_stream_error()
 
                 # the SDK prepares the body inside request(), below this patch
-                options = await self._copy_and_prepare(options)
+                options = await self._copy_and_prepare(options)  # noqa: SLF001  # the SDK has no public way to run its request preparation, which happens inside request() below this patch; without it the bridge reads an unprepared body
                 json_data = cast(dict[str, Any], options.json_data)
                 # anthropic >= 2.3 no longer puts ?beta=true on the url
                 is_beta = isinstance(cast_to, type) and issubclass(cast_to, BetaMessage)
