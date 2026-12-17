@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, NamedTuple
+from unittest.mock import AsyncMock
 
 import httpx
 import httpx2
@@ -31,6 +32,7 @@ import pytest
 from openai import APIError, APIStatusError, BadRequestError, PermissionDeniedError
 from test_helpers.litellm_proxy.errors import (
     _anthropic_error,
+    _openai_error,
     error_deployments,
     error_route,
 )
@@ -51,6 +53,7 @@ from test_helpers.litellm_proxy.proxy import (
 )
 from test_helpers.litellm_proxy.stubs import (
     SSE,
+    FakeUpstream,
     Reply,
     StubRequest,
     fake_upstream,
@@ -76,13 +79,18 @@ from inspect_ai.model import (
     ModelCost,
     ModelInfo,
     ModelOutput,
+    ModelRefusalError,
     ModelUsage,
     StopReason,
     get_model,
     set_model_info,
 )
 from inspect_ai.model._call_tools import get_tools_info
-from inspect_ai.model._model import RetryDecision, compute_model_cost
+from inspect_ai.model._model import (
+    ModelGenerateError,
+    RetryDecision,
+    compute_model_cost,
+)
 from inspect_ai.model._model_info import (
     MODEL_INFO_LOOKUP_API_KEY,
     _get_custom_model_info,
@@ -90,7 +98,10 @@ from inspect_ai.model._model_info import (
     get_model_input_tokens,
     set_model_cost,
 )
-from inspect_ai.model._openai import OpenAIResponseError
+from inspect_ai.model._openai import (
+    CONTEXT_LENGTH_EXCEEDED_MESSAGE,
+    OpenAIResponseError,
+)
 from inspect_ai.model._openai_responses import openai_responses_tools
 from inspect_ai.model._providers import (
     _litellm_proxy_model_info,
@@ -2310,6 +2321,14 @@ LITELLM_ERROR_MESSAGES = [
         id="openai-invalid-prompt",
     ),
     pytest.param(
+        'litellm.ContentPolicyViolationError: OpenAIException - {"error": '
+        '{"message": "Request refused\\nmodel=primary. Fallback to backup also '
+        'failed: Requested input length 90000 exceeds maximum 32768"}}',
+        "content_filter",
+        "Request refused",
+        id="json-wrapped-fallback",
+    ),
+    pytest.param(
         "litellm.BadRequestError: litellm.ContentPolicyViolationError: The "
         "response was filtered due to the prompt triggering Azure OpenAI's "
         "content management policy.\nmodel=az. content_policy_fallback=None.",
@@ -2424,7 +2443,9 @@ def test_chat_refusal_from_provider_specific_fields(message: dict[str, Any]) -> 
     assert choice.stop_details is not None and choice.stop_details.type == "refusal"
 
 
-def _bad_request(message: str, param: str | None = None) -> BadRequestError:
+def _bad_request(
+    message: str, param: str | None = None, *, code: str = "400"
+) -> BadRequestError:
     request = httpx2.Request("POST", "http://proxy/v1/chat/completions")
     return BadRequestError(
         f"Error code: 400 - {message}",
@@ -2433,7 +2454,7 @@ def _bad_request(message: str, param: str | None = None) -> BadRequestError:
             "message": message,
             "type": "invalid_request_error",
             "param": param,
-            "code": "400",
+            "code": code,
         },
     )
 
@@ -2448,6 +2469,15 @@ def test_provider_bad_request_context_window() -> None:
     )
     assert isinstance(output, ModelOutput)
     assert output.stop_reason == "model_length"
+
+
+@skip_if_no_openai_package
+def test_provider_empty_context_error_uses_generic_message() -> None:
+    output = _provider().handle_bad_request(
+        _bad_request("", code="context_length_exceeded")
+    )
+    assert isinstance(output, ModelOutput)
+    assert output.error == output.completion == CONTEXT_LENGTH_EXCEEDED_MESSAGE
 
 
 @skip_if_no_openai_package
@@ -2468,6 +2498,105 @@ def test_provider_bad_request_blocked_records_upstream_message() -> None:
 def test_provider_bad_request_unrecognized() -> None:
     ex = _bad_request("litellm.BadRequestError: OpenAIException - Invalid tools")
     assert _provider().handle_bad_request(ex) is ex
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "fallback",
+    [
+        "Requested input length 90000 exceeds maximum 32768",
+        "Output blocked by content filtering policy",
+        "thinking.type.enabled is not supported",
+        "assistant message prefill is not supported",
+    ],
+)
+def test_provider_ignores_fallback_error(fallback: str) -> None:
+    message = (
+        "litellm.BadRequestError: OpenAIException - Invalid tools"
+        "\n\nLiteLLM: model group 'primary' failed with the error above. "
+        f"Fallback to backup also failed: {fallback}"
+    )
+    api = _provider()
+    bad_request = _bad_request(message)
+    denied = _permission_denied(message)
+    assert api.handle_bad_request(bad_request) is bad_request
+    assert api.handle_bad_request(denied) is denied
+    assert api.handle_stream_error(denied) is None
+    stream = APIError(message, bad_request.request, body=bad_request.body)
+    assert api.handle_stream_error(stream) is None
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize("responses_api", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "primary,expected",
+    [
+        ("litellm.ContentPolicyViolationError: Request refused", "raise_refusal"),
+        ("litellm.ContentPolicyViolationError: Request refused", "content_filter"),
+        ("litellm.ContextWindowExceededError: Prompt too long", "model_length"),
+        ("litellm.BadRequestError: Invalid tools", "error"),
+    ],
+)
+async def test_litellm_proxy_primary_error(
+    monkeypatch: pytest.MonkeyPatch,
+    responses_api: bool,
+    stream: bool,
+    primary: str,
+    expected: str,
+) -> None:
+    api = _alias_provider("gpt-5", responses_api=responses_api, stream=stream)
+    model = Model(api, GenerateConfig(max_retries=0))
+    message = (
+        f"{primary}\nmodel=primary. fallbacks=['backup']."
+        "\n\nLiteLLM: model group 'primary' failed with the error above. "
+        "Fallback to backup also failed: litellm.BadRequestError: OpenAIException - "
+        "Requested input length 90000 exceeds maximum 32768"
+    )
+    error: Exception
+    if not stream:
+        error = _bad_request(message)
+    elif responses_api:
+        error = OpenAIResponseError("invalid_request_error", message)
+    else:
+        error = APIError(
+            message,
+            httpx2.Request("POST", "http://proxy/v1/chat/completions"),
+            body={"message": message, "type": "invalid_request_error"},
+        )
+
+    create = (
+        AsyncMock(return_value=_ChunkStream([], error))
+        if stream
+        else AsyncMock(side_effect=error)
+    )
+    endpoint = api.client.responses if responses_api else api.client.chat.completions
+    monkeypatch.setattr(endpoint, "create", create)
+    config = GenerateConfig(fail_on_refusal=expected == "raise_refusal")
+    if expected == "error":
+        if stream:
+            with pytest.raises(type(error)) as raised:
+                await model.generate("Hello", config=config)
+            assert raised.value is error
+        else:
+            with pytest.raises(ModelGenerateError) as wrapped:
+                await model.generate("Hello", config=config)
+            assert wrapped.value.__cause__ is error
+        return
+
+    if expected == "raise_refusal":
+        with pytest.raises(ModelRefusalError) as refusal:
+            await model.generate("Hello", config=config)
+        output = refusal.value.output
+    else:
+        output = await model.generate("Hello", config=config)
+    if expected == "model_length":
+        assert output.stop_reason == "model_length"
+        assert output.error == output.completion == "Prompt too long"
+    else:
+        assert output.stop_reason == "content_filter"
+        assert output.completion == "Request refused"
+        assert output.error is None
 
 
 @skip_if_no_openai_package
@@ -2503,12 +2632,14 @@ def test_provider_stream_error_keeps_retryable_errors() -> None:
     assert _provider().handle_stream_error(status_error) is None
 
 
-def _permission_denied(message: str) -> PermissionDeniedError:
+def _permission_denied(
+    message: str, error_type: str = "permission_error"
+) -> PermissionDeniedError:
     request = httpx2.Request("POST", "http://proxy/v1/responses")
     return PermissionDeniedError(
         f"Error code: 403 - {message}",
         response=httpx2.Response(403, request=request),
-        body={"message": message, "type": "permission_error", "code": "403"},
+        body={"message": message, "type": error_type, "code": "403"},
     )
 
 
@@ -2527,6 +2658,8 @@ def test_provider_stream_error_xai_refusal() -> None:
     assert output.stop_reason == "content_filter"
     # another 403 is raised with its usual classification
     assert grok.handle_stream_error(_permission_denied("Key blocked")) is None
+    blocked_key = _permission_denied("API key blocked", "invalid_request_error")
+    assert grok.handle_stream_error(blocked_key) is None
     # as is an xAI-worded 403 for a model that isn't xAI's
     assert _provider().handle_stream_error(_permission_denied(XAI_SAFETY_CHECK)) is None
 
@@ -4057,6 +4190,28 @@ def test_thinking_rejection_reaches_generate_unchanged() -> None:
 
 
 @skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "fallback",
+    ["reasoning_effort=high is not supported", "adaptive thinking is not supported"],
+)
+async def test_no_retry_for_fallback_rejection(
+    monkeypatch: pytest.MonkeyPatch, fallback: str
+) -> None:
+    error = _bad_request(
+        f"Invalid tools\nLiteLLM: model group 'primary' failed. {fallback}"
+    )
+    generate = AsyncMock(return_value=error)
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    await _alias_provider("claude-opus-5-5").generate(
+        [ChatMessageUser(content="Hi")],
+        [],
+        "none",
+        GenerateConfig(reasoning_effort="high"),
+    )
+    generate.assert_awaited_once()
+
+
+@skip_if_no_openai_package
 async def test_claude_thinking_rejected_is_dropped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4599,7 +4754,7 @@ async def test_litellm_proxy_claude_cache_prompt_false(
 
 
 # ---------------------------------------------------------------------------
-# cost: a router fallback is priced by the model that served it
+# Router fallbacks: error handling and pricing
 # ---------------------------------------------------------------------------
 
 # what the fake upstream reports as the model for each upstream id (None fails)
@@ -4616,6 +4771,26 @@ FALLBACK_SERVED = {
 def _fallback_route(request: StubRequest) -> Any:
     path = request.path.split("?")[0]
     body = request.body
+    if body["model"] == "refusing":
+        error = _openai_error(
+            "Invalid prompt: your prompt was flagged as potentially violating our usage policy.",
+            "invalid_request_error",
+            "invalid_prompt",
+        )
+        if body.get("stream"):
+            if path.endswith("/responses"):
+                return SSE([("error", error["error"] | {"type": "error"})])
+            return SSE([(None, error), (None, "[DONE]")])
+        return Reply(400, error)
+    if body["model"] == "short-context":
+        return Reply(
+            400,
+            _openai_error(
+                "Requested input length 90000 exceeds maximum 32768",
+                "invalid_request_error",
+                "invalid_request_error",
+            ),
+        )
     served = FALLBACK_SERVED[body["model"]]
     if served is None:
         return Reply(500, {"error": {"message": "unavailable", "type": "server_error"}})
@@ -4628,8 +4803,13 @@ def _fallback_route(request: StubRequest) -> Any:
     return None
 
 
+class FallbackProxy(NamedTuple):
+    proxy: LiteLLMProxy
+    upstream: FakeUpstream
+
+
 @pytest.fixture(scope="module")
-def fallback_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiteLLMProxy]:
+def fallback_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[FallbackProxy]:
     with fake_upstream(_fallback_route) as upstream:
 
         def deployment(
@@ -4647,6 +4827,8 @@ def fallback_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiteLLM
 
         config = {
             "model_list": [
+                deployment("refusing", "refusing", "openai/gpt-4o"),
+                deployment("short-context", "short-context", "openai/gpt-4o-mini"),
                 deployment("primary", "fallback-primary", "openai/gpt-4o"),
                 deployment("backup", "fallback-backup", "openai/gpt-4o-mini"),
                 deployment("same", "fallback-same", "openai/gpt-4o"),
@@ -4663,13 +4845,57 @@ def fallback_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiteLLM
             ],
             "router_settings": {
                 "num_retries": 0,
-                "fallbacks": [{"primary": ["backup"]}, {"pool-primary": ["pool"]}],
+                "fallbacks": [
+                    {"primary": ["backup"]},
+                    {"pool-primary": ["pool"]},
+                    {"refusing": ["short-context"]},
+                ],
             },
         }
         with run_litellm_proxy(
             tmp_path_factory.mktemp("litellm-fallback"), config
         ) as proxy:
-            yield proxy
+            yield FallbackProxy(proxy, upstream)
+
+
+@skip_if_no_openai_package
+@skip_if_no_litellm_proxy
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("responses_api", [False, True])
+@pytest.mark.parametrize("fail_on_refusal", [False, True])
+async def test_litellm_proxy_refusal_before_fallback_overflow(
+    fallback_proxy: FallbackProxy,
+    stream: bool,
+    responses_api: bool,
+    fail_on_refusal: bool,
+) -> None:
+    proxy, upstream = fallback_proxy
+    model = get_model(
+        "litellm-proxy/refusing",
+        base_url=proxy.base_url,
+        api_key=proxy.api_key,
+        responses_api=responses_api,
+        stream=stream,
+        config=GenerateConfig(max_retries=0),
+        model_info=False,
+    )
+    start = len(upstream.requests)
+    config = GenerateConfig(fail_on_refusal=fail_on_refusal)
+    if fail_on_refusal:
+        with pytest.raises(ModelRefusalError) as refusal:
+            await model.generate("Hello", config=config)
+        output = refusal.value.output
+    else:
+        output = await model.generate("Hello", config=config)
+    assert [r.body["model"] for r in upstream.requests[start:]] == [
+        "refusing",
+        "short-context",
+    ]
+    assert output.stop_reason == "content_filter"
+    assert output.error is None
+    assert output.completion == (
+        "Invalid prompt: your prompt was flagged as potentially violating our usage policy."
+    )
 
 
 def _cost(rate: float) -> ModelCost:
@@ -4692,7 +4918,7 @@ def _cost(rate: float) -> ModelCost:
     ],
 )
 async def test_litellm_proxy_priced_by_serving_deployment(
-    fallback_proxy: LiteLLMProxy,
+    fallback_proxy: FallbackProxy,
     alias: str,
     rate: float,
     responses_api: bool,
@@ -4704,8 +4930,8 @@ async def test_litellm_proxy_priced_by_serving_deployment(
     set_model_cost("openai/gpt-4o-2024-08-06", _cost(50.0))
     model = get_model(
         f"litellm-proxy/{alias}",
-        base_url=fallback_proxy.base_url,
-        api_key=fallback_proxy.api_key,
+        base_url=fallback_proxy.proxy.base_url,
+        api_key=fallback_proxy.proxy.api_key,
         config=GenerateConfig(max_retries=0),
         responses_api=responses_api,
         stream=stream,
@@ -4727,14 +4953,14 @@ async def test_litellm_proxy_priced_by_serving_deployment(
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("responses_api", [False, True])
 async def test_litellm_proxy_fallback_pool_priced_as_alias(
-    fallback_proxy: LiteLLMProxy, responses_api: bool, stream: bool
+    fallback_proxy: FallbackProxy, responses_api: bool, stream: bool
 ) -> None:
     set_model_cost("openai/gpt-4o", _cost(1000.0))
     set_model_cost("openai/gpt-4o-mini", _cost(100.0))
     model = get_model(
         "litellm-proxy/pool-primary",
-        base_url=fallback_proxy.base_url,
-        api_key=fallback_proxy.api_key,
+        base_url=fallback_proxy.proxy.base_url,
+        api_key=fallback_proxy.proxy.api_key,
         config=GenerateConfig(max_retries=0),
         responses_api=responses_api,
         stream=stream,

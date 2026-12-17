@@ -56,7 +56,6 @@ from .._openai import (
     OpenAIResponseError,
     chat_choices_from_openai,
     openai_chat_completion_stream_final,
-    openai_refusal_model_output,
     record_chat_completion_chunks,
 )
 from .._openai_models import is_gpt_5_model, is_o_series_model
@@ -90,8 +89,8 @@ from ._litellm_proxy_caching import (
 )
 from ._litellm_proxy_errors import (
     litellm_error_model_output,
+    primary_error_message,
     sanitize_litellm_error_response,
-    sanitize_litellm_model_output,
     upstream_message,
     with_upstream_refusals,
 )
@@ -966,7 +965,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                     result = (result, failed_call)
             output = result[0] if isinstance(result, tuple) else result
             message, param = (
-                (_error_message(output), output.param)
+                (primary_error_message(_error_message(output)), output.param)
                 if isinstance(output, BadRequestError)
                 else (None, None)
             )
@@ -1259,34 +1258,19 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     @override
     def handle_bad_request(self, ex: APIStatusError) -> ModelOutput | Exception:
         message = _error_message(ex)
-        if _ADAPTIVE_THINKING_REQUIRED.search(message):
+        primary = primary_error_message(message)
+        if _ADAPTIVE_THINKING_REQUIRED.search(primary):
             return self._adaptive_thinking_error(message)
-        if _PREFILL_REJECTED.search(message):
+        if _PREFILL_REJECTED.search(primary):
             return PrefillNotSupportedError(self.service_model_name(), message)
         output = litellm_error_model_output(
-            self.service_model_name(), message, xai=self._vendor == "grok"
+            self.service_model_name(),
+            message,
+            xai=self._vendor == "grok",
+            code=ex.code,
+            error_type=ex.type,
         )
-        if output is None:
-            # the base class's message heuristics, recording the upstream
-            # message rather than LiteLLM's wrapping of it
-            output = openai_refusal_model_output(
-                self.service_model_name(),
-                ex.code,
-                ex.type,
-                message,
-                upstream_message(
-                    message,
-                    fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE
-                    if ex.code == "context_length_exceeded"
-                    else None,
-                ),
-            )
-        if output is None:
-            handled = super().handle_bad_request(ex)
-            if isinstance(handled, ModelOutput):
-                return sanitize_litellm_model_output(handled, message)
-            return handled
-        return output
+        return output if output is not None else ex
 
     @override
     def sanitize_error_response(
@@ -1329,24 +1313,26 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     def handle_stream_error(
         self, ex: APIError | OpenAIResponseError
     ) -> ModelOutput | None:
-        raw_message = (
-            ex.message if isinstance(ex, OpenAIResponseError) else _error_message(ex)
-        )
-        # status, validation and connection errors keep their retry handling;
-        # a 403 is never retried, and the Responses path sends it here rather
-        # than to handle_bad_request (e.g. an xAI refusal)
-        if isinstance(ex, PermissionDeniedError) or not isinstance(
+        if isinstance(ex, OpenAIResponseError):
+            message, code, error_type = ex.message, ex.code, None
+        elif isinstance(ex, PermissionDeniedError):
+            # Responses sends HTTP 403 here. Only match LiteLLM/xAI markers:
+            # a blocked API key, for example, is not a refusal.
+            message, code, error_type = _error_message(ex), None, None
+        elif isinstance(
             ex, APIStatusError | APIResponseValidationError | APIConnectionError
         ):
-            output = litellm_error_model_output(
-                self.service_model_name(), raw_message, xai=self._vendor == "grok"
-            )
-            if output is not None:
-                return output
-        output = super().handle_stream_error(ex)
-        if output is not None:
-            return sanitize_litellm_model_output(output, raw_message)
-        return None
+            # Keep the SDK's retry handling for these errors.
+            return None
+        else:
+            message, code, error_type = _error_message(ex), ex.code, ex.type
+        return litellm_error_model_output(
+            self.service_model_name(),
+            message,
+            xai=self._vendor == "grok",
+            code=code,
+            error_type=error_type,
+        )
 
 
 class PrefillNotSupportedError(RuntimeError):

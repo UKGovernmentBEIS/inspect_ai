@@ -3508,14 +3508,19 @@ async def test_bridge_forwards_rejected_model_length_as_context_overflow_error(
     from inspect_ai.agent._bridge.completions import inspect_completions_api_request
     from inspect_ai.agent._bridge.google_api import inspect_google_api_request
     from inspect_ai.agent._bridge.responses import inspect_responses_api_request
+    from inspect_ai.model._providers._litellm_proxy_errors import (
+        litellm_error_model_output,
+    )
 
     overflow_msg = "prompt is too long: 528239 tokens > 200000 maximum"
-    overflow_output = ModelOutput.from_content(
-        model="mockllm/model",
-        content=overflow_msg,
-        stop_reason="model_length",
-        error=overflow_msg,
+    overflow_output = litellm_error_model_output(
+        "mockllm/model",
+        f"litellm.ContextWindowExceededError: AnthropicError - {overflow_msg}"
+        "\nmodel=primary. context_window_fallbacks=['backup']."
+        "\n\nLiteLLM: model group 'primary' failed. litellm.ContentPolicyViolationError: blocked",
     )
+    assert overflow_output is not None
+    assert overflow_output.error == overflow_msg
     model = get_model("mockllm/model", custom_outputs=[overflow_output])
     bridge = SandboxAgentBridge(
         state=AgentState(messages=[]),
