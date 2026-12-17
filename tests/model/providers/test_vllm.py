@@ -2,14 +2,19 @@ import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 from typing import Any
+from unittest.mock import AsyncMock
 
 import anyio
 import pytest
 from anyio.abc import TaskStatus
+from openai.types.chat import ChatCompletion
 from test_helpers.utils import skip_if_github_action, skip_if_no_vllm
 
 from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageTool,
     ChatMessageUser,
+    ContentImage,
     GenerateConfig,
     get_model,
 )
@@ -21,6 +26,7 @@ from inspect_ai.model._providers.vllm import (
     VLLMAPI,
     _server_context_length,
 )
+from inspect_ai.tool import ToolCall, ToolCallError
 
 
 @pytest.mark.parametrize(
@@ -86,6 +92,54 @@ async def test_vllm_generate_against_http_server(
             server.shutdown()
             thread.join()
     assert paths == ["/v1/models", path]
+
+
+@pytest.mark.parametrize("follow_up", ["", "Try again."])
+async def test_vllm_mistral_preserves_timeout_after_image(
+    monkeypatch: pytest.MonkeyPatch, follow_up: str
+) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    image = "data:image/png;base64,AAAA"
+    create = AsyncMock(
+        return_value=ChatCompletion(
+            id="stub", created=0, model="my-model", object="chat.completion", choices=[]
+        )
+    )
+    async with get_model(
+        "vllm/my-model",
+        base_url="http://localhost:8000/v1",
+        is_mistral=True,
+        lazy_init=False,
+        memoize=False,
+    ) as model:
+        assert isinstance(model.api, VLLMAPI)
+        monkeypatch.setattr(model.api, "_register_context_window", AsyncMock())
+        monkeypatch.setattr(model.api.client.chat.completions, "create", create)
+        await model.generate(
+            [
+                ChatMessageAssistant(
+                    content="",
+                    tool_calls=[
+                        ToolCall(id="a", function="draw", arguments={}),
+                        ToolCall(id="b", function="post", arguments={}),
+                    ],
+                ),
+                ChatMessageTool(tool_call_id="a", content=[ContentImage(image=image)]),
+                ChatMessageTool(
+                    tool_call_id="b",
+                    content="",
+                    error=ToolCallError(type="timeout", message="Post timed out."),
+                ),
+                *([ChatMessageUser(content=follow_up)] if follow_up else []),
+            ]
+        )
+
+    assistant, first, second = create.call_args.kwargs["messages"]
+    assert [call["id"] for call in assistant["tool_calls"]] == ["a", "b"]
+    assert first["role"] == second["role"] == "tool"
+    assert [first["tool_call_id"], second["tool_call_id"]] == ["a", "b"]
+    assert first["content"] == "Image content is included below."
+    assert second["content"] == f"Error: Post timed out.[Image: {image}]{follow_up}"
 
 
 async def test_vllm_reresolve_preserves_pending_rebuild(
