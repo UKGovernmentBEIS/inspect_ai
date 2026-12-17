@@ -852,7 +852,7 @@ class GoogleGenAIAPI(ModelAPI):
         client = self.model_client(http_options)
         async with client.aio:
             # create hooks and allocate request
-            async_httpx_client = client._api_client._async_httpx_client  # noqa: SLF001  # google-genai: httpx client, to add request hooks
+            async_httpx_client = client._api_client._async_httpx_client  # noqa: SLF001  # dec-17-2026 baseline
             if async_httpx_client is not None:
                 http_hooks: HttpHooks = HttpxHooks(async_httpx_client, api=self)
             else:
@@ -1367,7 +1367,7 @@ class GoogleGenAIAPI(ModelAPI):
         # the endpoint it resolves, and sends nothing
         if self._resolved_endpoint is None:
             client = self.model_client()
-            self._resolved_endpoint = client._api_client._http_options.base_url  # noqa: SLF001  # google-genai: resolved endpoint
+            self._resolved_endpoint = client._api_client._http_options.base_url  # noqa: SLF001  # google-genai has no public accessor for the endpoint it resolves; the bridge compares endpoints to tell whether two models share a client
             client.close()
         return self._resolved_endpoint
 
@@ -1498,8 +1498,8 @@ class GoogleGenAIAPI(ModelAPI):
             **self.model_args,
         )
         if oauth:
-            assert client._api_client._http_options.headers is not None  # noqa: SLF001  # google-genai: drop the API key header for OAuth
-            del client._api_client._http_options.headers["x-goog-api-key"]  # noqa: SLF001  # google-genai: drop the API key header for OAuth
+            assert client._api_client._http_options.headers is not None  # noqa: SLF001  # google-genai cannot omit the API key header it adds; Google rejects the placeholder key next to OAuth, so OAuth calls would fail
+            del client._api_client._http_options.headers["x-goog-api-key"]  # noqa: SLF001  # google-genai cannot omit the API key header it adds; Google rejects the placeholder key next to OAuth, so OAuth calls would fail
         return client
 
     def handle_client_error(self, ex: ClientError) -> ModelOutput | Exception:
@@ -3075,7 +3075,7 @@ def _files_cache_key(client: Client, content_bytes: bytes, mime_type: str) -> st
     is never stored. Keys from the older format (the sha256 of the bytes alone)
     never match, so their entries are not reused.
     """
-    api_client = client._api_client  # noqa: SLF001  # google-genai: request headers for the cache key
+    api_client = client._api_client  # noqa: SLF001  # google-genai has no public accessor for the client's endpoint, project, location or key; without them an upload could be reused across accounts
     headers = api_client._http_options.headers or {}
     scope = [
         "vertex" if client.vertexai else "gemini",

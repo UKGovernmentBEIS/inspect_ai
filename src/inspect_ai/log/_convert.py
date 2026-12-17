@@ -325,8 +325,8 @@ def _same_remote_store(
     ):
         return True
     fs_class = type(input_fs)
-    input_options = fs_class._get_kwargs_from_urls(input_file)  # noqa: SLF001  # fsspec: storage options implied by a URL
-    output_options = fs_class._get_kwargs_from_urls(output_file)  # noqa: SLF001  # fsspec: storage options implied by a URL
+    input_options = fs_class._get_kwargs_from_urls(input_file)  # noqa: SLF001  # dec-17-2026 baseline
+    output_options = fs_class._get_kwargs_from_urls(output_file)  # noqa: SLF001  # dec-17-2026 baseline
     shared = (input_options.keys() & output_options.keys()) - _URL_CREDENTIAL_OPTIONS
     for option in shared:
         input_value = _url_option_value(input_options[option])

@@ -170,7 +170,7 @@ class OpenAIBatcher(FileBatcher[ResponseT, CompletedBatchInfo], Generic[Response
                 )
             status_code = int(code)
             error_text = error["message"]
-        return request_id, self._openai_client._make_status_error_from_response(  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001  # openai: status error from a response
+        return request_id, self._openai_client._make_status_error_from_response(  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001  # openai has no public factory from status code to its error class; without it batch errors lose the class that retry and error handling use
             httpx2.Response(
                 status_code=status_code,
                 text=error_text,
