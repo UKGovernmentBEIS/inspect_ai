@@ -546,9 +546,15 @@ error, and the closed session's 503.
 The OpenAI and Anthropic SDKs retry a 5xx answer by default (two retries,
 so up to three requests), and each retry is a fresh bridged generation
 with its own usage, approval and recording, as when the proxy relays a
-provider's 5xx today. The one difference is a provider error whose status
-was 2xx: the proxy sends it as 200, which is not retried, and the session
-as a 502, which is. A transport that does not want those retries sends
+provider's 5xx today. The session's answers differ from the proxy's in
+two cases. A provider error whose recovered status is outside 400–599 is
+sent by the proxy as is when it is 2xx (not retried) and as 400 when it
+is 0, where the session sends 502, which is retried; the error body's
+type follows the status, so it can differ too. And an Anthropic error for
+a streaming request is sent by the proxy as an SSE `error` event after a
+200, which the SDK does not retry, where the session answers with the
+error's own status, retried when it is 5xx (an overloaded 529, say). A
+transport that does not want those retries sends
 `x-should-retry: false` with its error responses; a 503 from a closed
 session generates nothing when retried.
 
@@ -688,7 +694,9 @@ in (one started inside the session block), like the limit check; so no
 call is generated in a phase the session's own block is not in. Matching
 origin is a phase guard only: a sentinel's conversation history and the
 prior decisions it sees follow the awaiting task's innermost agent span,
-as approval policies and spans do, so a call from a task in another agent
+as approval policies and spans do, unless a `model_event_sink` selects
+another span for the generation in its `on_start`, as it can natively;
+so without such a sink a call from a task in another agent
 span (a listener started before a nested `run()`, say) is checked against
 that span's conversation, not the block's.
 
@@ -709,8 +717,9 @@ cancellation included) the session, in order:
    [Sample-ending errors](#sample-ending-errors).
 
 The guarantee is that every call has finished, and any termination it
-raised is recorded, before the exit rules run; no call outlives the
-session and no termination is lost. The session takes these steps when
+recorded or that its escaping exception still holds is in the session's
+slot, before the exit rules run; no call outlives the session and no such
+termination is lost. The session takes these steps when
 the block's unwinding reaches its exit, so cleanup the transport runs
 inside the block comes first: a transport whose cleanup waits for its own
 requests (a shielded graceful shutdown, say) delays the cutoff until they
@@ -722,9 +731,9 @@ saying the agent bridge session closed before the request completed; the
 transport relays it if its own task is still running. A termination or
 requested failure the call recorded before or during its cancellation is
 in the session's state by step 4, so the exit rules apply to it: a
-termination is raised, and a requested failure is raised unless a pending
-enclosing cancellation is delivered first (see
-[Sample-ending errors](#sample-ending-errors)). That includes a
+termination is raised, and a requested failure is raised when the block
+is already unwinding with it and otherwise yields to a pending enclosing
+cancellation (see [Sample-ending errors](#sample-ending-errors)). That includes a
 termination that never reached the forwarder's own catch. Whenever a
 call's work ends with an exception, cancellation included and whoever
 cancelled it (the session at exit, a transport deadline, a client that
@@ -733,7 +742,11 @@ went away), the session searches that exception with
 it finds in its slot and wakes the failure monitor, as for any other
 termination (a request filter that raised `TerminateSampleError` and was
 cancelled while awaiting cleanup leaves the termination in the
-`CancelledError`'s context, say). The caller's own cancellation then
+`CancelledError`'s context, say). The search finds only what that
+history holds: a filter that runs work in nested tasks must let a
+termination propagate out of them, because a task-group boundary that
+answers the cancellation with a fresh `CancelledError` leaves the session
+nothing to find, as it would leave nothing for the sample runner. The caller's own cancellation then
 propagates as usual; only the session's cancellation is absorbed into
 the 503. The termination and
 requested-failure guarantees therefore hold for any transport, including
@@ -821,8 +834,9 @@ rules hold for every transport:
   them preserves the error (next rule). Today's rule of
   delivering a pending enclosing cancellation before the error the
   session raises (`_deliver_enclosing_cancellation` in
-  `_error_after_unwind`) applies to requested failures and kept limits
-  only. Mechanism: once its in-flight calls have finished, the session's
+  `_error_after_unwind`) applies to kept limits and to a requested
+  failure the monitor has not yet raised; a requested failure the block
+  is already unwinding with is raised, as today. Mechanism: once its in-flight calls have finished, the session's
   exit checks its termination slot before anything else, on the
   cancellation path too; no timer.
 - **A termination from the block wins too.** When no handler recorded a
@@ -1146,8 +1160,10 @@ No migration required.
   the function's name; the rule they report does not change.
 - `AgentBridgeResponse.status` is always 200 or an error status in
   400–599, where the proxy relays a provider's recovered status as is;
-  a provider error whose status was 2xx reaches a session client as 502,
-  which SDKs retry (see [Responses](#responses)). New API, so no existing
+  a provider error whose status was outside that range reaches a session
+  client as 502, and an Anthropic streaming error as its HTTP status
+  rather than an SSE event after 200, both of which SDKs retry when 5xx
+  (see [Responses](#responses)). New API, so no existing
   caller is affected.
 - New public names in `inspect_ai.agent`: `agent_bridge_session`,
   `AgentBridgeSession`, `AgentBridgeResponse`, `agent_bridge_sse`.
@@ -1171,11 +1187,12 @@ No migration required.
   the store is active, with the store's `PrerequisiteError` naming
   `agent_bridge_session()`, as `agent_bridge()` is refused (decision:
   Ransom, 2026-12-09). The refusal has `agent_bridge()`'s scope: it
-  applies while the store's sample writer is active, which is every
-  phase up to the sample's closing record. Attempt and sample end hooks
-  run after that record, with no writer, so a session entered there is
-  not refused, as `agent_bridge()` is not; nothing it records there can
-  enter the sample's records. The store's Supported Setups documentation lists it
+  applies while the store's sample writer is present in the entering
+  context. That rule and the active-sample entry requirement (see
+  [Public API](#public-api)) are independent: where a sample is active
+  but its writer has been cleared after the sample's closing record (the
+  final sample end hooks, say), a session is not refused, as
+  `agent_bridge()` is not. The store's Supported Setups documentation lists it
   with the other refused bridge setups. A session can
   serve an agent that runs its own tools in-process, outside the records
   the store relies on, and nothing in the session can tell where its
