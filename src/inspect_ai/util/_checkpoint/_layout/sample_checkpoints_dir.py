@@ -82,15 +82,8 @@ def sample_dir_name(sample_id: int | str, epoch: int) -> str:
 
 
 def sample_checkpoints_dir(eval_dir: str, sample_id: int | str, epoch: int) -> str:
-    """Return the per-sample checkpoints dir path (no FS side effects).
-
-    A ``file://`` ``eval_dir`` is converted to a plain path before the
-    sample dir name is joined onto it, so the name stays the one
-    ``sample_dir_segment`` validated: a ``%`` in a sample id is never
-    percent-decoded by the native code (deletion, restic) that converts
-    the joined path.
-    """
-    return f"{local_path(eval_dir)}/{sample_dir_name(sample_id, epoch)}"
+    """Return the per-sample checkpoints dir path (no FS side effects)."""
+    return f"{eval_dir}/{sample_dir_name(sample_id, epoch)}"
 
 
 async def ensure_sample_checkpoints_dir(
@@ -101,8 +94,8 @@ async def ensure_sample_checkpoints_dir(
     A local eval checkpoints dir or sample dir that already exists (a
     sample retry or requeue in the same log, or hydration after the retry
     startup copy) is used only if it is a directory owned by the current
-    user, not a link, as fsspec resolves it (see ``check_adoptable_dir``);
-    anything else raises ``UnsafePathError``. Then a single mkdir: for a
+    user, not a link (see ``check_adoptable_dir``); anything else raises
+    ``UnsafePathError``. Then a single mkdir: for a
     local fs ``async_mkdir`` resolves to ``makedirs``, which creates
     parents; for S3 it is a no-op (no directory concept).
     """

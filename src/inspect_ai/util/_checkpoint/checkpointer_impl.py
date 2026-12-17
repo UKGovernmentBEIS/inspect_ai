@@ -29,6 +29,7 @@ from logging import getLogger
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+import anyio.to_thread
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from inspect_ai._sentinel._stats import restore_sentinel_stats
@@ -61,6 +62,7 @@ from inspect_ai.util._sandbox.context import sandbox
 from inspect_ai.util._span import SpanRotationScope
 from inspect_ai.util._store import Store, store_jsonable
 
+from ._async_fs import check_checkpoint_tree
 from ._host_egress import host_egress
 from ._layout.host_context import (
     AGENT_STATE,
@@ -501,6 +503,9 @@ class _EnteredCheckpointer:
         # restic backups (host + sandboxes in parallel), then writes
         # the per-checkpoint file.
         cycle_start = time.monotonic()
+
+        # restic and the checkpoint file write use the tree by path
+        await anyio.to_thread.run_sync(check_checkpoint_tree, self._sample_root)
 
         # Checkpoint file numbering continues from the latest committed
         # checkpoint. Torn checkpoint files are intentionally ignored so

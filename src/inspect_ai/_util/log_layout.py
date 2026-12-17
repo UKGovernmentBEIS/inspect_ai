@@ -7,13 +7,20 @@ the single owner of the ``.eval`` / ``-recovered`` suffix rules those
 derivations use, and of the ``{created}_{task}_{id}`` log name itself, so
 that both the log recorders and the checkpoint package can use them.
 
-Pure path computation — no filesystem side effects.
+Pure path computation — no filesystem side effects. A local checkpoints
+dir is made absolute against the current directory.
 """
 
 import os
 
 from inspect_ai._util.constants import MODEL_NONE
-from inspect_ai._util.file import basename, clean_filename_component, dirname
+from inspect_ai._util.file import (
+    basename,
+    clean_filename_component,
+    dirname,
+    local_path,
+    url_protocol,
+)
 from inspect_ai._util.task import task_display_name
 
 _LOG_SUFFIX = ".eval"
@@ -113,13 +120,32 @@ def eval_checkpoints_dir(log_location: str, override_root: str | None) -> str:
 
     Strips a trailing ``.eval`` from the log basename and appends
     ``.checkpoints``. Parent is ``override_root`` (the *evals
-    checkpoints dir*) if provided, else the log's directory. Any
-    trailing slash on the parent is stripped so the join never
-    produces an empty path segment (which S3 honors literally as an
-    extra "directory").
+    checkpoints dir*) if provided, else the log's directory. A local
+    parent becomes a plain absolute path (see :func:`_plain_local_dir`),
+    so checkpoint files, restic and every other checkpoint step use the
+    same directory. The log basename is joined on as a literal name.
+    Other parents are kept as given. Any trailing slash on the parent is
+    stripped so the join never produces an empty path segment (which S3
+    honors literally as an extra "directory").
     """
-    parent = (override_root if override_root else dirname(log_location)).rstrip("/")
-    return f"{parent}/{log_basename(log_location)}.checkpoints"
+    parent = override_root if override_root else dirname(log_location)
+    if url_protocol(parent) in (None, "file", "local"):
+        parent = _plain_local_dir(parent)
+    return f"{parent.rstrip('/')}/{log_basename(log_location)}.checkpoints"
+
+
+def _plain_local_dir(location: str) -> str:
+    """``location`` as a plain absolute path.
+
+    A ``file://`` URI is decoded, a ``local://`` prefix is removed, and a
+    leading ``~`` is expanded. A relative path is made absolute against the
+    current directory.
+    """
+    if location.startswith("local://"):
+        location = location.removeprefix("local://")
+    else:
+        location = local_path(location)
+    return os.path.abspath(os.path.expanduser(location))
 
 
 def eval_shards_dir(log_location: str) -> str:

@@ -168,7 +168,7 @@ def test_merged_log_for_non_shard(path: str) -> None:
     [
         ("/logs/run.eval", "/logs/run.checkpoints"),
         ("/logs/run-recovered.eval", "/logs/run.checkpoints"),
-        ("file:///tmp/logs/run.eval", "file:///tmp/logs/run.checkpoints"),
+        ("file:///tmp/logs/run.eval", "/tmp/logs/run.checkpoints"),
         ("s3://bucket/logs/run-recovered.eval", "s3://bucket/logs/run.checkpoints"),
     ],
 )

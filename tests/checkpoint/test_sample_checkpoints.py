@@ -17,6 +17,7 @@ from test_helpers.checkpoint import foreign_owner
 
 from inspect_ai._util.asyncfiles import get_async_filesystem
 from inspect_ai._util.nofollow import UnsafePathError
+from inspect_ai.util._checkpoint._layout import eval_checkpoints_dir
 from inspect_ai.util._checkpoint._layout import staging_dir as staging_dir_module
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
@@ -602,40 +603,34 @@ def _tree(root: Path) -> dict[str, bytes | None]:
     }
 
 
-@pytest.mark.parametrize("location", ["plain", "home"])
 @pytest.mark.parametrize("level", ["eval", "sample"])
-@pytest.mark.parametrize("existing", ["link", "file", "other_owner"])
+@pytest.mark.parametrize(
+    "existing", ["link", "dangling", "loop", "file", "other_owner"]
+)
 async def test_ensure_refuses_unsafe_existing_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    location: str,
     level: str,
     existing: str,
 ) -> None:
     """An existing eval or sample dir must be a directory of this user, not a link.
 
-    With a ``~`` location the dir checked is the one fsspec creates and
-    writes checkpoint files in, under the home directory.
+    A dangling or looping link is refused like any other, before any dir is
+    created.
     """
     outside = tmp_path / "outside"
     outside.mkdir()
-    if location == "home":
-        home = tmp_path / "home"
-        home.mkdir()
-        monkeypatch.setenv("HOME", str(home))
-        monkeypatch.setenv("USERPROFILE", str(home))
-        monkeypatch.chdir(tmp_path)
-        eval_dir = home / "a.checkpoints"
-        eval_location = "~/a.checkpoints"
-    else:
-        eval_dir = tmp_path / "a.checkpoints"
-        eval_location = str(eval_dir)
+    eval_dir = tmp_path / "a.checkpoints"
     if level == "sample":
         eval_dir.mkdir()
     target = eval_dir if level == "eval" else eval_dir / "s__0"
+    match = "it is a link"
     if existing == "link":
         _symlink(target, outside)
-        match = "it is a link"
+    elif existing == "dangling":
+        _symlink(target, outside / "missing")
+    elif existing == "loop":
+        _symlink(target, target)
     elif existing == "file":
         target.write_text("")
         match = "not a directory"
@@ -647,9 +642,31 @@ async def test_ensure_refuses_unsafe_existing_dir(
         match = "owned by another user"
 
     with pytest.raises(UnsafePathError, match=match) as excinfo:
-        await ensure_sample_checkpoints_dir(eval_location, "s", 0)
-    assert target.as_posix() in str(excinfo.value)
+        await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0)
+    assert str(target) in str(excinfo.value)
     assert list(outside.iterdir()) == []
+
+
+async def test_escaped_file_uri_log_dir_is_checked_where_it_is_provisioned(
+    tmp_path: Path,
+) -> None:
+    """With a percent-escaped ``file://`` log, the dir checked is the dir made.
+
+    The log dir is decoded once, so a link at the decoded eval dir is refused
+    before any dir is made, and no escaped dir appears.
+    """
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    logs = tmp_path / "logs a"
+    logs.mkdir()
+    _symlink(logs / "x.checkpoints", outside)
+    eval_dir = eval_checkpoints_dir((logs / "x.eval").as_uri(), None)
+    assert Path(eval_dir) == logs / "x.checkpoints"
+
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        await ensure_sample_checkpoints_dir(eval_dir, "s", 0)
+    assert list(outside.iterdir()) == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["logs a", "outside"]
 
 
 async def test_ensure_adopts_existing_dirs(tmp_path: Path) -> None:
@@ -695,14 +712,20 @@ async def test_ensure_after_delete_recreates_sample_dir(tmp_path: Path) -> None:
         "special",
         "eval_file",
         "sample_file",
+        "eval_dangling",
+        "eval_loop",
+        "sample_dangling",
+        "sample_loop",
     ],
 )
 async def test_resume_lookup_refuses_link(tmp_path: Path, linked: str) -> None:
     """The lookup checks the sample tree, and the dirs above it, for links.
 
     That includes the restic config, the strategy pin and ``context/``, which
-    the lookup itself does not read, a special file, and a file where a dir
-    belongs. No checkpoint metadata is read before the refusal.
+    the lookup itself does not read, a special file, a file where a dir
+    belongs, and a dangling or looping link at the eval or sample dir (an
+    ``UnsafePathError``, which a requeue rejects). No checkpoint metadata is
+    read before the refusal.
     """
     outside = tmp_path / "outside"
     (outside / "s__0" / "restic").mkdir(parents=True)
@@ -715,12 +738,20 @@ async def test_resume_lookup_refuses_link(tmp_path: Path, linked: str) -> None:
     eval_dir = tmp_path / "a.checkpoints"
     if linked == "eval":
         _symlink(eval_dir, outside)
+    elif linked == "eval_dangling":
+        _symlink(eval_dir, outside / "missing")
+    elif linked == "eval_loop":
+        _symlink(eval_dir, eval_dir)
     elif linked == "eval_file":
         eval_dir.write_text("not a dir")
     else:
         eval_dir.mkdir()
         if linked == "sample":
             _symlink(eval_dir / "s__0", outside / "s__0")
+        elif linked == "sample_dangling":
+            _symlink(eval_dir / "s__0", outside / "missing")
+        elif linked == "sample_loop":
+            _symlink(eval_dir / "s__0", eval_dir / "s__0")
         elif linked == "sample_file":
             (eval_dir / "s__0").write_text("not a dir")
         elif linked == "context":
@@ -1041,17 +1072,19 @@ async def test_delete_removes_junction_not_its_target(
 async def test_file_uri_eval_dir_keeps_sample_id_literal(
     tmp_path: Path, sample_id: str
 ) -> None:
-    """With a ``file://`` eval dir, a sample id is never percent-decoded.
+    """With a ``file://`` log, a sample id is never percent-decoded.
 
-    The write, the resume lookup and the delete all use the directory
-    named by the id itself.
+    The log dir is decoded once, and the write, the resume lookup and the
+    delete all use the directory named by the id itself.
     """
     logs = tmp_path / "logs"
     logs.mkdir()
     (logs / "victim__1").mkdir()
     (logs / "victim__1" / "keep").write_text("keep")
     eval_path = logs / "a.checkpoints"
-    eval_uri = "file://" + eval_path.as_posix()
+    log_uri = (logs / "a.eval").as_uri()
+    eval_uri = eval_checkpoints_dir(log_uri, None)
+    assert Path(eval_uri) == eval_path
     literal = eval_path / f"{sample_id}__1"
 
     sample_dir = await ensure_sample_checkpoints_dir(eval_uri, sample_id, 1)
@@ -1070,38 +1103,13 @@ async def test_file_uri_eval_dir_keeps_sample_id_literal(
     assert found is not None and found.checkpoint_id == 1
     before = _tree(tmp_path)
 
-    await delete_sample_checkpoints_dir(
-        eval_uri, sample_id, 1, log_location="file://" + (logs / "a.eval").as_posix()
-    )
+    await delete_sample_checkpoints_dir(eval_uri, sample_id, 1, log_location=log_uri)
 
     assert not literal.exists()
     after = _tree(tmp_path)
     assert {k: v for k, v in before.items() if not k.startswith("logs/a.")} == {
         k: v for k, v in after.items() if not k.startswith("logs/a.")
     }
-
-
-async def test_home_location_lookup_checks_the_metadata_tree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With a ``~`` location the lookup also checks the tree fsspec reads."""
-    home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.chdir(tmp_path)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (home / "a.checkpoints" / "s__0").mkdir(parents=True)
-    _symlink(home / "a.checkpoints" / "s__0" / "ckpt-00001.json", outside / "x")
-
-    with (
-        patch(
-            "inspect_ai.util._checkpoint.resume.scan_latest_committed_checkpoint"
-        ) as scan,
-        pytest.raises(UnsafePathError, match="it is a link"),
-    ):
-        await resolve_resume_checkpoint("~/a.checkpoints", "s", 0)
-    scan.assert_not_called()
 
 
 @pytest.mark.parametrize("vanishes", ["once_removed", "once_kept", "always"])
@@ -1115,7 +1123,8 @@ async def test_resume_lookup_rescans_a_tree_that_changes_during_the_scan(
     """
     import shutil
 
-    from inspect_ai._util.file import filesystem
+    from inspect_ai._util.nofollow import iter_files as real_iter_files
+    from inspect_ai.util._checkpoint import _async_fs
 
     eval_dir = tmp_path / "a.checkpoints"
     sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
@@ -1125,22 +1134,17 @@ async def test_resume_lookup_rescans_a_tree_that_changes_during_the_scan(
             checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
         ),
     )
-    LocalFileSystem = type(filesystem(str(tmp_path)).fs)
-    real_ls = LocalFileSystem.ls
-    async_fs_module = "inspect_ai.util._checkpoint._async_fs"
     calls: list[str] = []
 
-    def ls(self: Any, path: str, *args: Any, **kwargs: Any) -> Any:
-        scanning = sys._getframe(1).f_globals["__name__"] == async_fs_module
-        if scanning and path.rstrip("/") == sample_dir.as_posix():
-            calls.append(path)
-            if vanishes == "always" or len(calls) == 1:
-                if vanishes == "once_removed":
-                    shutil.rmtree(sample_dir)
-                raise FileNotFoundError(2, "No such file or directory", path)
-        return real_ls(self, path, *args, **kwargs)
+    def iter_files(root: str, **kwargs: Any) -> Any:
+        calls.append(root)
+        if vanishes == "always" or len(calls) == 1:
+            if vanishes == "once_removed":
+                shutil.rmtree(sample_dir)
+            raise FileNotFoundError(2, "No such file or directory", root)
+        return real_iter_files(root, **kwargs)
 
-    monkeypatch.setattr(LocalFileSystem, "ls", ls)
+    monkeypatch.setattr(_async_fs, "iter_files", iter_files)
     if vanishes == "always":
         with (
             patch(
@@ -1160,45 +1164,31 @@ async def test_resume_lookup_rescans_a_tree_that_changes_during_the_scan(
 
 
 async def test_non_local_location_is_not_checked_as_a_host_path(
-    tmp_path: Path,
-) -> None:
-    """A location on another fsspec filesystem is not read as a host path."""
-    from inspect_ai.util._checkpoint._async_fs import check_sample_dir
-
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    sample_dir = tmp_path / "a.checkpoints" / "s__0"
-    sample_dir.mkdir(parents=True)
-    _symlink(sample_dir / "restic", outside)
-    location = f"memory://{(tmp_path / 'a.checkpoints').as_posix()}"
-
-    check_sample_dir(f"{location}/s__0")
-    assert await resolve_resume_checkpoint(location, "s", 0) is None
-    assert Path(await ensure_sample_checkpoints_dir(location, "s", 0)) != sample_dir
-
-
-async def test_home_location_hydration_check_covers_the_metadata_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With a ``~`` location hydration's check also covers the tree fsspec reads.
+    """A location on another fsspec filesystem is not read as a host path.
 
-    The link is only in the expanded tree; the literal ``~`` tree restic uses
-    is clean.
+    Its dir is made on that filesystem, and no host path is examined.
     """
-    from inspect_ai.util._checkpoint._async_fs import check_sample_dir
+    from inspect_ai._util.file import filesystem
+    from inspect_ai.util._checkpoint import _async_fs
 
-    home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.chdir(tmp_path)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (tmp_path / "~" / "a.checkpoints" / "s__0").mkdir(parents=True)
-    (home / "a.checkpoints" / "s__0").mkdir(parents=True)
-    _symlink(home / "a.checkpoints" / "s__0" / "ckpt-00001.json", outside / "x")
+    def host_scan(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"host path examined: {args}")
 
-    with pytest.raises(UnsafePathError, match="it is a link"):
-        check_sample_dir("~/a.checkpoints/s__0")
+    monkeypatch.setattr(_async_fs, "Directory", host_scan)
+    monkeypatch.setattr(_async_fs, "iter_files", host_scan)
+    location = f"memory://{(tmp_path / 'a.checkpoints').as_posix()}"
+    assert eval_checkpoints_dir(f"memory://{tmp_path.as_posix()}/a.eval", None) == (
+        location
+    )
+
+    _async_fs.check_checkpoint_tree(f"{location}/s__0")
+    assert await resolve_resume_checkpoint(location, "s", 0) is None
+    sample_dir = await ensure_sample_checkpoints_dir(location, "s", 0)
+    assert sample_dir == f"{location}/s__0"
+    assert filesystem(sample_dir).exists(sample_dir)
+    assert not (tmp_path / "a.checkpoints").exists()
 
 
 async def test_checkpoints_under_a_linked_log_dir_are_used(tmp_path: Path) -> None:

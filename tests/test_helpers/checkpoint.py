@@ -10,7 +10,6 @@ import pytest
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_jsonable_python
 
-from inspect_ai._util.file import filesystem
 from inspect_ai.util import ResumeReport
 
 T = TypeVar("T")
@@ -92,17 +91,13 @@ class RecordingCheckpointer:
 
 
 def foreign_owner(monkeypatch: pytest.MonkeyPatch, module: Any, target: Path) -> None:
-    """Make ``module.check_adoptable_dir`` see ``target``, and only it, as another user's.
-
-    ``target`` is compared with the location as fsspec resolves it.
-    """
+    """Make ``module.check_adoptable_dir`` see ``target``, and only it, as another user's."""
     real = module.check_adoptable_dir
 
-    def check_adoptable_dir(location: str) -> None:
-        resolved = Path(filesystem(location).fs._strip_protocol(location))
+    def check_adoptable_dir(path: str) -> None:
         with pytest.MonkeyPatch.context() as patch:
-            if resolved == target:
+            if Path(path) == target:
                 patch.setattr(os, "geteuid", lambda: target.stat().st_uid + 1)
-            real(location)
+            real(path)
 
     monkeypatch.setattr(module, "check_adoptable_dir", check_adoptable_dir)

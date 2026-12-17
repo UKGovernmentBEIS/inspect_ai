@@ -54,14 +54,14 @@ from inspect_ai._util.asyncfiles import (
     is_s3_filename,
     s3_bucket_and_key,
 )
-from inspect_ai._util.file import dirname, filesystem, local_path
+from inspect_ai._util.file import dirname, filesystem
 from inspect_ai._util.nofollow import Directory, UnsafePathError, is_link, iter_files
 from inspect_ai._util.trace import trace_action
 
 from ._async_fs import (
     async_mkdir,
     check_adoptable_dir,
-    check_sample_dir,
+    check_checkpoint_tree,
     is_local_path,
     strip_trailing_separator,
 )
@@ -98,18 +98,10 @@ async def copy_resume_payloads(
     repeats only when the prior attempt wrote no log, and retries never
     source such an attempt.
 
-    A ``file://`` side is resolved to its plain path before any name is
-    joined onto it: the local copy sink resolves ``file://`` URIs with
-    ``local_path``, which percent-decodes, so a validated segment such
-    as ``%2e%2e`` joined onto a URI would reach the OS as ``..``. The
-    string containment validated must be the string the OS receives.
-
     An existing local destination eval dir or sample dir is used only if
     it is a directory owned by the current user, not a link (see
     ``check_adoptable_dir``); anything else raises ``UnsafePathError``.
     """
-    source_eval_dir = local_path(source_eval_dir)
-    destination_eval_dir = local_path(destination_eval_dir)
     assert source_eval_dir != destination_eval_dir
 
     with trace_action(
@@ -220,16 +212,12 @@ async def copy_payload_files(source_dir: str, destination_dir: str) -> list[str]
     its local staging dir. A missing or empty source copies nothing.
 
     Returns the list of paths written, relative to ``destination_dir``.
-    ``file://`` URIs are resolved to plain paths first, for the reason
-    given on ``copy_resume_payloads``.
 
     A local side is checked for links first: a link in the local source
     (``context/`` aside) or anywhere in a local destination raises
-    ``UnsafePathError`` (see ``check_sample_dir``).
+    ``UnsafePathError`` (see ``check_checkpoint_tree``).
     """
-    source_dir = local_path(source_dir)
-    destination_dir = local_path(destination_dir)
-    await anyio.to_thread.run_sync(check_sample_dir, destination_dir)
+    await anyio.to_thread.run_sync(check_checkpoint_tree, destination_dir)
     rels = await _list_payload(source_dir)
     await _copy_payload_data(source_dir, destination_dir, rels)
     return rels

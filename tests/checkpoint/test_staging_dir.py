@@ -194,7 +194,7 @@ async def test_ensure_storage_dir_refuses_link_at_any_component(
 async def test_hydrate_refuses_link_at_storage_dir_in_staging(
     cache_dir: Path, outside: Path, mock_s3: None
 ) -> None:
-    """Hydrate creates the staging context dir 0700 and refuses a planted storage link."""
+    """Hydrate refuses a planted storage link before it creates the context dir."""
     log_location = "s3://test-bucket/logs/foo.eval"
     sample_root = Path(sample_staging_dir(log_location, "s1", 0))
     sample_root.mkdir(parents=True, mode=0o700)
@@ -225,7 +225,7 @@ async def test_hydrate_refuses_link_at_storage_dir_in_staging(
             resume_checkpoint=None,
         )
 
-    assert stat.S_IMODE(Path(context_dir(str(sample_root))).stat().st_mode) == 0o700
+    assert not Path(context_dir(str(sample_root))).exists()
     assert sorted(p.name for p in outside.iterdir()) == ["kept"]
 
 
