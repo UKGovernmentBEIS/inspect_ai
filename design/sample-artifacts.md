@@ -268,15 +268,17 @@ under the key), and its `read()` raises `ValueError`.
 An `EvalSample` read from an `.eval` file or URL remembers, in a private
 attribute, its **source**: the log's absolute location and the record key it
 was read under. That source is how its artifacts are read and copied; it
-survives `model_copy`, and it takes no part in model equality, so samples
-compare as they do today. Every copy from a source reads members under the
-source's key and writes them under the key of the record being written, so a
-copy whose id or epoch was changed still finds its members. A parsed record
-written back or re-logged copies the members its listing names; with no
-listing (or an empty one) it copies nothing and needs no source. Raw copies
-carry every member under the key; choosing them reads no body or listing
-beyond what the copy already reads today. Artifact reads
-and copies open the source location with Inspect's default filesystem access,
+survives `model_copy`. A pydantic private attribute takes part in model
+equality, so `EvalSample` gets an `__eq__` that leaves out only the source and
+compares everything else as today, its existing private attributes included;
+samples then compare as they do today. Every copy from a source reads members
+under the source's key and writes them under the key of the record being
+written, so a copy whose id or epoch was changed still finds its members. A
+parsed record written back or re-logged copies the members its listing names;
+with no listing (or an empty one) it copies nothing and needs no source. Raw
+copies carry every member under the key; choosing them reads no body or
+listing beyond what the copy already reads today. Artifact reads and copies
+open the source location with Inspect's default filesystem access,
 whatever reader the sample was read with. An `EvalSample` built in memory,
 validated from JSON, read from a `.json` log, or read from a caller-owned byte
 stream has no source.
@@ -584,9 +586,9 @@ wrong, can still be retried, recovered and re-scored (decisions: Ransom,
 2026-12-15 and 2026-12-16).
 
 **Copies use bounded memory.** No path holds an artifact member in memory to
-copy it, whole-archive rewrites (compaction, a restricted seed's rebuild, a
-remote header-only rewrite) included; paths that buffer a whole archive today
-buffer it with the artifacts in it.
+copy it, whole-archive rewrites (compaction, a restricted seed's rebuild)
+included; paths that buffer a whole archive today (a remote header-only
+rewrite, a conditional S3 write) buffer it with the artifacts in it.
 
 - **The eval's own writes.** Each logged record of an attempt that ran names
   the members that attempt wrote, appended with it. A re-run of a sample
@@ -1076,7 +1078,10 @@ None.
 - A cap on artifact size, per sample or per log.
 - Avoiding the whole-file copy that local and non-S3 remote flushes make, and
   the whole-log memory use of remote header-only edits and conditional S3
-  writes, both of which large artifacts make more expensive.
+  writes, both of which large artifacts make more expensive. A header edit of
+  a remote log (the viewer's tag and metadata edits, inspect_flow's
+  `write_dirty`) holds the log's artifacts in memory; a streaming rewrite is a
+  later step.
 - Server-side copies of artifact members when an S3 log is written back to S3.
 - Artifact columns in data frames.
 - Artifacts in sharded runs, merging shards that hold artifacts, and refusing
