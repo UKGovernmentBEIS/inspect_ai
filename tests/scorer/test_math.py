@@ -620,6 +620,84 @@ def test_prose_wrapped_numeric_answers_are_extracted(answer: str, target: str) -
 
 
 @pytest.mark.parametrize(
+    ("output", "target", "expected_answer"),
+    [
+        pytest.param(
+            "Janet's ducks lay $16$ eggs per day.\n"
+            "She eats $3$ for breakfast and bakes muffins with $4$, leaving $16 - 3 - 4 = 9$ eggs.\n"
+            "Selling the remaining eggs at $\\$2$ each yields:\n"
+            "$$9 \\times 2 = 18$$",
+            "18",
+            r"9 \times 2 = 18",
+            id="gsm8k_cot_double_dollar",
+        ),
+        pytest.param(
+            "Let $x = 3$.\nMultiply by $2$ to get $6$.\nAdd $36$ to obtain:\n$$42$$",
+            "42",
+            "42",
+            id="math_cot_double_dollar",
+        ),
+        pytest.param(
+            "Let x = 3.\nMultiply by 2 to get 6.\nAdd 36 to obtain:\n$$42$$",
+            "42",
+            "42",
+            id="math_cot_double_dollar_control",
+        ),
+        pytest.param(
+            r"Since $x = 3$, substituting gives $$\frac{1}{2}$$",
+            "1/2",
+            r"\frac{1}{2}",
+            id="math_single_line_display_frac",
+        ),
+        pytest.param(
+            "We have $n = 3$ items.\n"
+            "Each item costs $14$ dollars.\n"
+            "So the total is:\n"
+            "\\[42\\]\n"
+            "That is \\$42 in total.",
+            "42",
+            "42",
+            id="math_cot_bracket_followed_by_currency",
+        ),
+        pytest.param(
+            "We have $n = 3$ items.\n"
+            "Each item costs $14$ dollars.\n"
+            "So the total is:\n"
+            "\\(42\\)\n"
+            "That is \\$42 in total.",
+            "42",
+            "42",
+            id="math_cot_paren_followed_by_currency",
+        ),
+        pytest.param(
+            "At $3$ each\nTotal is $$42$$\nPrice $5",
+            "42",
+            "42",
+            id="display_dollar_before_unclosed_currency_dollar",
+        ),
+        pytest.param(
+            "From $$x = 3$$ we obtain $42$.",
+            "42",
+            "42",
+            id="inline_dollar_after_display_dollar",
+        ),
+        pytest.param(
+            "So $x = 5$.\nCheck: $$2\\cdot 5 = 10$$",
+            "10",
+            r"2\cdot 5 = 10",
+            id="final_display_dollar_wins_over_inline_answer",
+        ),
+    ],
+)
+def test_last_delimited_math_prefers_final_span(
+    output: str, target: str, expected_answer: str
+) -> None:
+    result = _score_answer(output, (target,))
+    assert result.status == "correct"
+    assert result.answer == expected_answer
+
+
+@pytest.mark.parametrize(
     "answer,target",
     [
         (r"\boxed{\frac{x}{2}}", "x/2"),

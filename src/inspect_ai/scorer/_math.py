@@ -7,7 +7,7 @@ import math as stdlib_math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import anyio
 from anyio.lowlevel import RunVar
@@ -259,7 +259,12 @@ def _boxed_candidates(text: str) -> list[str]:
     return [last] if last is not None else []
 
 
-def _last_single_dollar_math(text: str) -> str | None:
+class _DelimitedMatch(NamedTuple):
+    end: int
+    content: str
+
+
+def _last_single_dollar_math(text: str) -> _DelimitedMatch | None:
     positions: list[int] = []
     for index, char in enumerate(text):
         if char == "$" and (index == 0 or text[index - 1] != "\\"):
@@ -268,30 +273,35 @@ def _last_single_dollar_math(text: str) -> str | None:
             if index > 0 and text[index - 1] == "$":
                 continue
             positions.append(index)
-    last_match: str | None = None
+    last_match: _DelimitedMatch | None = None
     for index in range(0, len(positions) - 1, 2):
-        last_match = text[positions[index] + 1 : positions[index + 1]]
+        end = positions[index + 1]
+        last_match = _DelimitedMatch(
+            end=end,
+            content=text[positions[index] + 1 : end],
+        )
     return last_match
 
 
 def _last_delimited_math(text: str) -> str | None:
-    matches: list[tuple[int, str]] = []
+    matches: list[_DelimitedMatch] = []
     for opening, closing in (("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)")):
         end = text.rfind(closing)
         if end < 0:
             continue
         start = text.rfind(opening, 0, end)
         if start >= 0:
-            matches.append((end, text[start + len(opening) : end]))
+            matches.append(
+                _DelimitedMatch(end=end, content=text[start + len(opening) : end])
+            )
 
     single_dollar = _last_single_dollar_math(text)
     if single_dollar is not None:
-        end = text.rfind("$")
-        matches.append((end, single_dollar))
+        matches.append(single_dollar)
 
     if not matches:
         return None
-    return max(matches, key=lambda item: item[0])[1]
+    return max(matches, key=lambda item: item.end).content
 
 
 def _strip_delimiters(text: str) -> str:
