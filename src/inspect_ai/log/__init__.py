@@ -54,6 +54,8 @@ from ._file import (
     write_eval_log_async,
     write_log_dir_manifest,
 )
+from ._formats.atif import write_atif
+from ._formats.eee import EEEFiles, EEEOptions, write_eee
 from ._headline import ResolvedHeadlineMetric, headline_metric
 from ._log import (
     ConnectionLimitChange,
@@ -163,6 +165,10 @@ __all__ = [
     "TranscriptHistoryUnavailableError",
     "transcript",
     "convert_eval_logs",
+    "EEEFiles",
+    "EEEOptions",
+    "write_eee",
+    "write_atif",
     "list_eval_logs",
     "list_eval_logs_async",
     "read_eval_log",
