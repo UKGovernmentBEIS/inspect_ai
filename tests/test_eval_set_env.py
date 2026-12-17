@@ -203,7 +203,11 @@ def _cli_kwargs(env: dict[str, str]) -> dict[str, Any]:
     return captured
 
 
-def test_retry_attempts_env_var_accepts_both_spellings() -> None:
+def test_retry_attempts_env_var_accepts_both_spellings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("INSPECT_EVAL_RETRY_ATTEMPTS", raising=False)
+    monkeypatch.delenv("INSPECT_EVAL_RETRY_ATTEMPS", raising=False)
     assert _cli_kwargs({"INSPECT_EVAL_RETRY_ATTEMPTS": "3"})["retry_attempts"] == 3
     assert _cli_kwargs({"INSPECT_EVAL_RETRY_ATTEMPS": "3"})["retry_attempts"] == 3
     assert (
