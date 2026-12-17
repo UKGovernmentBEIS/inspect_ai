@@ -581,8 +581,12 @@ async def test_async_manifest_reads_through_the_s3fs_profile(
     config.write_text(
         "[default]\nendpoint_url = http://127.0.0.1:1\n"
         f"[profile writer]\nendpoint_url = {os.environ['AWS_ENDPOINT_URL']}\n"
+        # a named profile takes no credentials from the environment
+        "aws_access_key_id = unused_id_mock_s3\n"
+        "aws_secret_access_key = unused_key_mock_s3\n"
     )
     monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
     monkeypatch.delenv("AWS_ENDPOINT_URL")
     monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
     s3fs_conf = {"profile": "writer"}
