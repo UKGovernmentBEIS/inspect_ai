@@ -2,6 +2,7 @@ import ast
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tokenize
@@ -171,10 +172,13 @@ def _repo_files(root: Path = REPO_ROOT) -> list[Path]:
         [sys.executable, "-m", "ruff", "check", "--show-files", "src"],
         cwd=root,
         capture_output=True,
-        text=True,
         check=True,
     )
-    return [Path(line) for line in result.stdout.splitlines() if line.endswith(".py")]
+    return [
+        Path(os.fsdecode(line))
+        for line in result.stdout.splitlines()
+        if line.endswith(b".py")
+    ]
 
 
 def _own_package_files() -> list[Path]:
@@ -257,7 +261,6 @@ def test_no_new_third_party_private_api_use() -> None:
         + ["--output-format", "json", "--exit-zero", "src"],
         cwd=REPO_ROOT,
         capture_output=True,
-        text=True,
         check=True,
     )
     files = _repo_files()
@@ -379,3 +382,28 @@ def test_reads_source_in_its_declared_encoding(tmp_path: Path) -> None:
     )
     assert _private_import_offenders([file]) == [(file, 3, "rich.console._is_jupyter")]
     assert "GREETING" in _declared_in([file])
+
+
+def test_scans_non_ascii_file_names_under_an_ascii_locale(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    # The name's UTF-8 bytes, so the file can be created under any locale.
+    name = os.fsdecode("caf\u00e9.py".encode())
+    (tmp_path / "src" / name).write_text("from rich.console import _is_jupyter\n")
+    script = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from test_private_api import _private_import_offenders, _repo_files\n"
+        "files = _repo_files(Path(sys.argv[2]))\n"
+        "assert [os.fsencode(f.name) for f in files] == ['caf\\u00e9.py'.encode()]\n"
+        "assert [name for _, _, name in _private_import_offenders(files)] == [\n"
+        "    'rich.console._is_jupyter'\n"
+        "]\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(Path(__file__).parent), str(tmp_path)],
+        env=os.environ
+        | {"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
+        capture_output=True,
+    )
+    assert result.returncode == 0, os.fsdecode(result.stderr)
