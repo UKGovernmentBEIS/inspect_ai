@@ -147,9 +147,8 @@ class AttemptTally:
         # why the latest copy to begin failed, where it did
         self._failed: str | None = None
         self._withheld = False
-        # how many copies had begun when the sidecar first answered one: a
-        # later copy began once the sidecar held the sample
-        self._held_at: int | None = None
+        self.held_at: float | None = None
+        """When the sidecar first answered a copy of the attempt, and so held its sample, by the event loop's clock."""
         # whether the sidecar said it holds nothing for the sample once it
         # had held it
         self._lost = False
@@ -192,13 +191,14 @@ class AttemptTally:
             final: Whether the sidecar said the totals are the attempt's last, or None where it didn't say.
         """
         self._closing = self._closing or closing
-        if self._held_at is None:
-            self._held_at = self._copies
         # An answer the sidecar called final stands whatever is copied after
         # it: every later answer about the attempt is the same.
+        # One that can't be read gives way to one that can.
         latest = self._answered
-        if latest is None or (
-            latest.final is not True and (final is True or number > latest.number)
+        if (
+            latest is None
+            or (latest.final is not True and (final is True or number > latest.number))
+            or (isinstance(latest.totals, str) and final is True)
         ):
             self._answered = _Answered(number, totals, final)
         if number == self._copies:
@@ -213,13 +213,9 @@ class AttemptTally:
             number: The copy's number.
             reason: Why it failed.
             withheld: Whether the sidecar withholds its results.
-            lost: Whether the sidecar said it holds nothing for the sample.
+            lost: Whether the sidecar said it holds nothing for the sample, in answer to a call sent once it had answered a copy. It then holds the attempt closed no longer.
         """
-        # A copy that began once the sidecar held the sample finds it gone,
-        # and with it the attempt's close. One that began before the sidecar
-        # first answered may have reached it before the attempt's first
-        # request did.
-        if lost and self._held_at is not None and number > self._held_at:
+        if lost:
             self._lost = True
         if number == self._copies:
             self._failed = reason

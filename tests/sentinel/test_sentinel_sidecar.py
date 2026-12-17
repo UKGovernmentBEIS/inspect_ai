@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from math import inf, nan
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 from urllib.parse import unquote, unquote_plus, urlsplit
 
@@ -26,11 +27,7 @@ from inspect_ai import Task, eval_async
 from inspect_ai import eval as inspect_eval
 from inspect_ai import score as score_log
 from inspect_ai._sentinel._sidecar import _events as events_module
-from inspect_ai._sentinel._sidecar._call import (
-    INSPECT_HEADERS,
-    SidecarCall,
-    without_sidecar_context,
-)
+from inspect_ai._sentinel._sidecar._call import INSPECT_HEADERS, SidecarCall
 from inspect_ai._sentinel._sidecar._endpoint import (
     REDACTED,
     EvalAccess,
@@ -3149,6 +3146,23 @@ def test_headers_a_sidecar_call_adds_are_inspect_headers() -> None:
     assert all(name == name.lower() for name in INSPECT_HEADERS)
 
 
+def test_a_sidecar_calls_config_is_still_its_callers_to_the_bridge() -> None:
+    # A call through a sidecar leaves out an `x-irid` its config gives, and
+    # the response filter's provenance check compares the two configs.
+    from inspect_ai.agent._bridge.util import _same_request_config
+
+    call = SidecarCall(Sidecar("http://proxy.test", "whole", None), "{}", "auto")
+    given = GenerateConfig(extra_headers={"x-api-key": "key", "X-IRID": "its-own"})
+
+    recorded = call.config(given)
+
+    assert HttpxHooks.REQUEST_ID_HEADER in INSPECT_HEADERS
+    assert _same_request_config(recorded, given)
+    assert not _same_request_config(
+        recorded, GenerateConfig(extra_headers={"x-api-key": "another"})
+    )
+
+
 def _context(request: httpx2.Request) -> dict[str, Any] | None:
     header = request.headers.get("x-inspect-context")
     return json.loads(header) if header is not None else None
@@ -3296,16 +3310,22 @@ def test_a_model_requests_signature_covers_its_x_irid() -> None:
 def test_a_model_request_without_an_x_irid_is_left_unsigned(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from inspect_ai._sentinel._sidecar import _call
+    from inspect_ai._sentinel._sidecar import _call, _received
     from inspect_ai._sentinel._sidecar._endpoint import EvalAccess
 
     access = EvalAccess("eval_1")
 
     class _Sidecars:
+        found_any = True
+
         def access(self, origin: str) -> EvalAccess | None:
             return access if origin == "http://proxy.test" else None
 
     monkeypatch.setattr(_call, "task_sidecars", lambda eval_id=None: _Sidecars())
+    # the agent call the request is of
+    monkeypatch.setattr(
+        _received, "current_receiving", lambda: SimpleNamespace(request_id="irid_1")
+    )
     header = json.dumps(
         {
             "version": 1,
@@ -3332,6 +3352,71 @@ def test_a_model_request_without_an_x_irid_is_left_unsigned(
     without = {"x-inspect-context": header}
     _call.sign_context(without, "http://proxy.test/v1/messages")
     assert without == {"x-inspect-context": header}
+
+    # and so is one that names no eval with a sidecar at the request's origin
+    elsewhere = dict(with_irid, **{"x-inspect-context": header})
+    _call.sign_context(elsewhere, "http://other.test/v1/messages")
+    assert elsewhere["x-inspect-context"] == header
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://proxy.test/v1/messages",
+        # a grader's endpoint, where the task found no sidecar
+        "http://grader.test/v1/messages",
+    ],
+)
+def test_a_request_that_isnt_the_agent_calls_own_loses_a_context_header_it_was_given(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    # As a scorer's is, by whatever route it sends a config it took from an
+    # agent call, in the task or in a scoring from outside it. Signed, the
+    # sidecar would take the request for the agent's.
+    from inspect_ai._sentinel._sidecar import _call, _received
+    from inspect_ai._sentinel._sidecar._endpoint import EvalAccess
+
+    access = EvalAccess("eval_1")
+
+    class _Sidecars:
+        found_any = True
+
+        def access(self, origin: str) -> EvalAccess | None:
+            return access if origin == "http://proxy.test" else None
+
+    monkeypatch.setattr(_call, "task_sidecars", lambda eval_id=None: _Sidecars())
+    monkeypatch.setattr(_received, "current_receiving", lambda: None)
+    headers = {
+        "x-inspect-context": json.dumps({"eval_id": "eval_1"}),
+        HttpxHooks.REQUEST_ID_HEADER: "irid_1",
+    }
+
+    _call.sign_context(headers, url)
+
+    assert headers == {HttpxHooks.REQUEST_ID_HEADER: "irid_1"}
+
+
+def test_a_context_header_is_left_as_given_where_the_eval_found_no_sidecar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # As with `--sentinel-proxy auto` at an endpoint with no sidecar behind
+    # it: a header that names the eval is the caller's own.
+    from inspect_ai._sentinel._sidecar import _call, _received
+
+    class _Sidecars:
+        found_any = False
+
+        def access(self, origin: str) -> None:
+            return None
+
+    monkeypatch.setattr(_call, "task_sidecars", lambda eval_id=None: _Sidecars())
+    monkeypatch.setattr(_received, "current_receiving", lambda: None)
+    header = json.dumps({"eval_id": "eval_1"})
+    headers = {"x-inspect-context": header, HttpxHooks.REQUEST_ID_HEADER: "irid_1"}
+
+    _call.sign_context(headers, "http://proxy.test/v1/messages")
+
+    assert headers["x-inspect-context"] == header
 
 
 def _after_a_long_backoff(
@@ -6544,15 +6629,6 @@ def test_a_scorers_call_with_an_agent_calls_config_isnt_taken_for_the_agents() -
     assert stand_in.refused == []
 
 
-def test_a_call_keeps_the_context_header_its_config_gives_where_the_task_has_no_sidecar() -> (
-    None
-):
-    # every model call of a task with no sidecar comes this way
-    config = GenerateConfig(extra_headers={"X-Inspect-Context": "the-callers"})
-
-    assert without_sidecar_context(config) is config
-
-
 @solver
 def _calls_under_its_own_request_id() -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -7537,46 +7613,52 @@ async def test_counts_arent_complete_once_the_sidecar_says_it_no_longer_holds_th
     assert "no longer holds the sample" in (stats.incomplete_reason or "")
 
 
-@pytest.mark.parametrize("settles", ["before", "after", "after another's answer"])
-def test_a_copy_that_reached_the_sidecar_before_the_sample_did_leaves_its_counts_complete(
-    settles: str,
-) -> None:
-    # a copy made during the sample can reach the sidecar before the attempt's
-    # first request does, and be answered at any time
-    tally = _judged_tally()
-    first = tally.copy_began()
-    early = first
-    if settles == "before":
-        tally.copy_failed(early, "holds nothing for the sample", lost=True)
-    if settles == "after another's answer":
-        # which began before it, and reached the sidecar after the request
-        early = tally.copy_began()
-        tally.copy_answered(first, parse_sample_totals(_COUNTED))
-        tally.copy_failed(early, "holds nothing for the sample", lost=True)
+async def test_a_copy_sent_before_the_sidecar_held_the_sample_isnt_a_loss() -> None:
+    # A copy made during the sample can reach the sidecar before the attempt's
+    # first request does, and its answer can arrive at any time.
+    taken, answered = anyio.Event(), anyio.Event()
+    asked = [0]
 
-    stats = _copied(tally)
-    if settles == "after":
-        tally.copy_failed(early, "holds nothing for the sample", lost=True)
-        stats = tally.stats(_STATS_SIDECAR, cancelled=False)
+    def result(params: dict[str, Any]) -> dict[str, Any]:
+        asked[0] += 1
+        if asked[0] == 1:
+            # found nothing, and its answer is slow to arrive
+            taken.set()
+            stand_in.answer_after = answered
+            return {"error": {"code": -32002, "message": "nothing for the sample"}}
+        return {**_kept({})(params), **_COUNTED}
 
+    stand_in = StandInSidecar(methods={"sample_result": result})
+    sidecars = TaskSidecars("required", _FACTS)
+    sidecar = await sidecars.sidecar(_model(stand_in).api)
+    assert sidecar is not None
+    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1, taken_by=stand_in)
+
+    async def early() -> None:
+        with pytest.raises(SentinelProxyError):
+            await sidecars.copy_monitor_state("sample_a", 1, Store())
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(early)
+        await taken.wait()
+        await sidecars.copy_monitor_state("sample_a", 1, Store())
+        answered.set()
+    await sidecars.copy_monitor_state("sample_a", 1, Store(), final=True)
+
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
     assert stats.complete
 
 
-def test_a_copy_that_began_once_the_sidecar_held_the_sample_and_found_nothing_is_a_loss() -> (
-    None
-):
-    # however late it settles: it began after the sidecar answered a copy, and
-    # is answered after the last one, as when the sidecar restarts in between
+def test_a_final_answer_that_cant_be_read_gives_way_to_one_that_can() -> None:
     tally = _judged_tally()
-    _copied(tally, closing=False, final=False)
-    stalled = tally.copy_began()
-    assert _copied(tally).complete
+    tally.copy_answered(
+        tally.copy_began(), parse_sample_totals({}), closing=True, final=True
+    )
 
-    tally.copy_failed(stalled, "holds nothing for the sample", lost=True)
+    stats = _copied(tally, closing=False)
 
-    stats = tally.stats(_STATS_SIDECAR, cancelled=False)
-    assert stats.steps is not None and not stats.complete
-    assert "no longer holds the sample" in (stats.incomplete_reason or "")
+    assert stats.complete
+    assert stats.steps is not None
 
 
 def test_a_sample_resumed_from_a_checkpoint_isnt_complete() -> None:
