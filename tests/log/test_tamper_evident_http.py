@@ -19,12 +19,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, NamedTuple
 
+import fastapi
 import httpx
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
+from packaging.version import Version
 from starlette.types import Message, Scope
 from test_helpers.tamper_evident_http import (
     APPEND_TOKEN,
@@ -507,6 +509,11 @@ def _spec_operations() -> dict[tuple[str, str], dict[str, Any]]:
     }
 
 
+@pytest.mark.skipif(
+    Version(fastapi.__version__) < Version("0.123.0"),
+    reason="FastAPI before 0.123.0 leaves the roles out of the security "
+    "requirements; the published spec is generated with the locked FastAPI",
+)
 def test_published_spec_is_the_apps() -> None:
     """A route change must regenerate the published file, with the command in the message."""
     generated = (

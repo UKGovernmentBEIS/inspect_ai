@@ -2287,7 +2287,7 @@ requires-dist = [
     { name = "click", marker = "extra == 'doc'", specifier = ">=8.2.0" },
     { name = "debugpy" },
     { name = "docstring-parser", specifier = ">=0.16" },
-    { name = "fastapi", specifier = ">=0.123.0" },
+    { name = "fastapi", specifier = ">=0.119.0" },
     { name = "fsspec", specifier = ">=2023.1.0,<=2026.6.0" },
     { name = "google-genai", marker = "extra == 'dev'", specifier = ">=3.3.0" },
     { name = "griffe", marker = "extra == 'dev'", specifier = ">=2" },
