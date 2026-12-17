@@ -504,9 +504,6 @@ class _EnteredCheckpointer:
         # the per-checkpoint file.
         cycle_start = time.monotonic()
 
-        # restic and the checkpoint file write use the tree by path
-        await anyio.to_thread.run_sync(check_checkpoint_tree, self._sample_root)
-
         # Checkpoint file numbering continues from the latest committed
         # checkpoint. Torn checkpoint files are intentionally ignored so
         # the next successful fire can replace them.
@@ -750,7 +747,13 @@ async def _scan_next_checkpoint_id(sample_root: str) -> int:
     Uses the latest parseable checkpoint file as the commit point. A
     torn ``ckpt-NNNNN.json`` is not committed, so the next successful
     fire reuses that id instead of skipping ahead.
+
+    The sample tree is first checked for links (see
+    ``check_checkpoint_tree``), so a fire checks it before numbering and
+    before restic and the checkpoint file write use it, and opening a span
+    checks it before reading checkpoint files.
     """
+    await anyio.to_thread.run_sync(check_checkpoint_tree, sample_root)
     latest = await scan_latest_committed_id(sample_root)
     return latest + 1 if latest is not None else 1
 

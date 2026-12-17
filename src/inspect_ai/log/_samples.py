@@ -539,6 +539,7 @@ async def active_sample(
     *,
     task: str,
     log_location: str,
+    checkpoint_log_location: str | None = None,
     model: str,
     sample: Sample,
     epoch: int,
@@ -579,7 +580,7 @@ async def active_sample(
         transcript=transcript,
         checkpointer=create_checkpointer(
             config=checkpoint,
-            log_location=log_location,
+            log_location=checkpoint_log_location or log_location,
             sample_id=sample.id,
             epoch=epoch,
             resume_checkpoint=resume_checkpoint,

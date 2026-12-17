@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -166,9 +167,15 @@ def test_merged_log_for_non_shard(path: str) -> None:
 @pytest.mark.parametrize(
     "log,checkpoints",
     [
-        ("/logs/run.eval", "/logs/run.checkpoints"),
-        ("/logs/run-recovered.eval", "/logs/run.checkpoints"),
-        ("file:///tmp/logs/run.eval", "/tmp/logs/run.checkpoints"),
+        ("/logs/run.eval", os.path.join(os.path.abspath("/logs"), "run.checkpoints")),
+        (
+            "/logs/run-recovered.eval",
+            os.path.join(os.path.abspath("/logs"), "run.checkpoints"),
+        ),
+        (
+            Path(os.path.abspath("/tmp/logs/run.eval")).as_uri(),
+            os.path.join(os.path.abspath("/tmp/logs"), "run.checkpoints"),
+        ),
         ("s3://bucket/logs/run-recovered.eval", "s3://bucket/logs/run.checkpoints"),
     ],
 )

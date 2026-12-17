@@ -1055,6 +1055,30 @@ async def test_delete_removes_junction_not_its_target(
     assert (outside / "ckpt-00001.json").read_text() == "{}"
 
 
+async def test_resume_lookup_refuses_nested_junction(tmp_path: Path) -> None:
+    """A junction below a sample dir fails the resume lookup before any scan."""
+    if sys.platform != "win32":
+        pytest.skip("directory junctions are Windows only")
+    import _winapi
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "ckpt-00001.json").write_text("{}")
+    eval_dir = tmp_path / "a.checkpoints"
+    sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
+    (sample_dir / "restic" / "host").mkdir(parents=True)
+    _winapi.CreateJunction(str(outside), str(sample_dir / "restic" / "host" / "data"))
+    with (
+        patch(
+            "inspect_ai.util._checkpoint.resume.scan_latest_committed_checkpoint"
+        ) as scan,
+        pytest.raises(UnsafePathError, match="it is a link"),
+    ):
+        await resolve_resume_checkpoint(str(eval_dir), "s", 0)
+    scan.assert_not_called()
+    assert (outside / "ckpt-00001.json").read_text() == "{}"
+
+
 @pytest.mark.parametrize(
     "sample_id",
     [

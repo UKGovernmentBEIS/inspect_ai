@@ -457,6 +457,46 @@ async def test_copy_resume_payloads_makes_destination_dir_on_other_filesystems(
     assert not fs.exists(f"{dest_eval}/s1__1")
 
 
+async def test_copy_resume_payloads_between_memory_dirs(tmp_path: Path) -> None:
+    """A copy between two non-local dirs moves the payload and skips ``context/``."""
+    from inspect_ai._util.file import filesystem
+
+    source_eval = f"memory://{tmp_path.name}/old.checkpoints"
+    dest_eval = f"memory://{tmp_path.name}/new.checkpoints"
+    fs = filesystem(source_eval).fs
+    files = {
+        "s1__1/ckpt-00001.json": _checkpoint_json(1),
+        "s1__1/restic/host/config": "host-config",
+        "s1__1/context/events.json": "[]",
+    }
+    for rel, text in files.items():
+        fs.pipe(f"{source_eval}/{rel}", text.encode())
+
+    await copy_resume_payloads(
+        source_eval_dir=source_eval, destination_eval_dir=dest_eval
+    )
+
+    assert fs.cat(f"{dest_eval}/s1__1/ckpt-00001.json").decode() == _checkpoint_json(1)
+    assert fs.cat(f"{dest_eval}/s1__1/restic/host/config") == b"host-config"
+    assert not fs.exists(f"{dest_eval}/s1__1/context")
+
+
+@pytest.mark.parametrize("scheme", ["file", "local"])
+async def test_copy_refuses_local_uris(tmp_path: Path, scheme: str) -> None:
+    """A local side must be a plain path, not a ``file://`` or ``local://`` URI."""
+    source_eval = tmp_path / "old.checkpoints"
+    _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
+    uri = f"{scheme}://{tmp_path / 'new.checkpoints'}"
+
+    with pytest.raises(ValueError, match="local URI"):
+        await copy_resume_payloads(
+            source_eval_dir=str(source_eval), destination_eval_dir=uri
+        )
+    with pytest.raises(ValueError, match="local URI"):
+        await resume_copy.copy_payload_files(f"{scheme}://{source_eval}/s1__1", uri)
+    assert not (tmp_path / "new.checkpoints").exists()
+
+
 async def test_copied_sample_dirs_are_used_by_the_resumed_attempt(
     tmp_path: Path,
 ) -> None:

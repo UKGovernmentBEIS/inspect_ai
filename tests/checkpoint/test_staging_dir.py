@@ -10,9 +10,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from test_helpers.checkpoint import foreign_owner
 
 from inspect_ai._util.nofollow import UnsafePathError
 from inspect_ai.util._checkpoint import Manual
+from inspect_ai.util._checkpoint._layout import staging_dir as staging_dir_module
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
 from inspect_ai.util._checkpoint._layout.staging_dir import (
     _eval_staging_dir,
@@ -129,6 +131,18 @@ async def test_ensure_refuses_link_at_sample_dir(
     _symlink(Path(sample_staging_dir("/logs/foo.eval", "s1", 0)), outside)
     with pytest.raises(UnsafePathError, match="it is a link"):
         await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX owners")
+async def test_ensure_refuses_eval_staging_dir_owned_by_another_user(
+    cache_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample_dir = Path(sample_staging_dir("/logs/foo.eval", "s1", 0))
+    sample_dir.parent.mkdir(parents=True)
+    foreign_owner(monkeypatch, staging_dir_module, sample_dir.parent)
+    with pytest.raises(UnsafePathError, match="owned by another user"):
+        await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0)
+    assert not sample_dir.exists()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX modes")

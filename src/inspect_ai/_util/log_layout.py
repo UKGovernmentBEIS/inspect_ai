@@ -120,31 +120,60 @@ def eval_checkpoints_dir(log_location: str, override_root: str | None) -> str:
 
     Strips a trailing ``.eval`` from the log basename and appends
     ``.checkpoints``. Parent is ``override_root`` (the *evals
-    checkpoints dir*) if provided, else the log's directory. A local
-    parent becomes a plain absolute path (see :func:`_plain_local_dir`),
-    so checkpoint files, restic and every other checkpoint step use the
-    same directory. The log basename is joined on as a literal name.
-    Other parents are kept as given. Any trailing slash on the parent is
-    stripped so the join never produces an empty path segment (which S3
-    honors literally as an extra "directory").
+    checkpoints dir*) if provided, else the log's directory. A local log
+    location or override becomes a plain absolute path first (see
+    :func:`_plain_local_path`), so checkpoint files, restic and every other
+    checkpoint step use the same directory, named after the log file
+    itself. Other locations are kept as given. Any trailing slash on a
+    remote parent is stripped so the join never produces an empty path
+    segment (which S3 honors literally as an extra "directory").
+
+    Raises:
+        ValueError: A local checkpoints dir path holds ``::``, which fsspec
+            reads as a chained URL, or a local URI is not ``file://`` or
+            ``local://``.
     """
-    parent = override_root if override_root else dirname(log_location)
-    if url_protocol(parent) in (None, "file", "local"):
-        parent = _plain_local_dir(parent)
-    return f"{parent.rstrip('/')}/{log_basename(log_location)}.checkpoints"
+    log_is_local = _is_local(log_location)
+    if log_is_local:
+        log_location = _plain_local_path(log_location)
+    name = f"{log_basename(log_location)}.checkpoints"
+    if override_root:
+        parent = override_root
+    elif log_is_local:
+        parent = os.path.dirname(log_location)
+    else:
+        parent = dirname(log_location)
+    if not _is_local(parent):
+        return f"{parent.rstrip('/')}/{name}"
+    path = os.path.join(_plain_local_path(parent), name)
+    if "::" in path:
+        raise ValueError(
+            f"Checkpoints dir {path} holds '::', which fsspec reads as a chained "
+            "URL. Use a log dir or checkpoints_location without '::'."
+        )
+    return path
 
 
-def _plain_local_dir(location: str) -> str:
+def _is_local(location: str) -> bool:
+    return url_protocol(location) in (None, "file", "local")
+
+
+def _plain_local_path(location: str) -> str:
     """``location`` as a plain absolute path.
 
     A ``file://`` URI is decoded, a ``local://`` prefix is removed, and a
     leading ``~`` is expanded. A relative path is made absolute against the
-    current directory.
+    current directory. Any other ``file:`` or ``local:`` spelling raises
+    ``ValueError``.
     """
     if location.startswith("local://"):
         location = location.removeprefix("local://")
-    else:
+    elif location.startswith("file://"):
         location = local_path(location)
+    elif location.startswith(("file:", "local:")):
+        raise ValueError(
+            f"Unsupported local URI {location}: use a file:// URI or a plain path."
+        )
     return os.path.abspath(os.path.expanduser(location))
 
 

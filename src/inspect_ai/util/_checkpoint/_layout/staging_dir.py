@@ -30,6 +30,7 @@ from inspect_ai._util.file import local_path
 from inspect_ai._util.log_layout import log_basename
 from inspect_ai._util.nofollow import UnsafePathError, ensure_dir, is_link
 
+from .._async_fs import check_adoptable_dir
 from ._paths import sample_dir_segment
 
 RESTIC_CONFIG_SUBPATH = "restic/restic-config.json"
@@ -66,13 +67,16 @@ async def ensure_sample_staging_dir(
     Always host-local (under ``inspect_cache_dir``). The sample dir is
     private: created ``0700``, and an existing one that is a link, owned
     by another user or open to group or others is refused with
-    ``UnsafePathError``, as is a link at the eval staging dir above it.
-    Further ancestors are the user's own cache dir and are not checked.
+    ``UnsafePathError``, as is a link at the eval staging dir above it or,
+    on POSIX, an existing one owned by another user. Further ancestors are
+    the user's own cache dir and are not checked.
     """
     sample_dir = sample_staging_dir(log_location, sample_id, epoch)
 
     def ensure() -> None:
-        ensure_dir(_eval_staging_dir(log_location))
+        eval_staging_dir = _eval_staging_dir(log_location)
+        check_adoptable_dir(eval_staging_dir)
+        ensure_dir(eval_staging_dir)
         ensure_dir(sample_dir, private=True)
 
     await anyio.to_thread.run_sync(ensure)
