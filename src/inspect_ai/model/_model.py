@@ -3679,6 +3679,8 @@ def tool_result_media_as_user_message(
                 tool_call_ids.append(message.tool_call_id)
             if message.id:
                 source_ids.append(message.id)
+        elif isinstance(message, ChatMessageTool):
+            chat_messages.append(message)
         else:
             if pending_content:
                 chat_messages.append(
