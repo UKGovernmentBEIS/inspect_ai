@@ -5,6 +5,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from subprocess import Popen
 from typing import Any, cast
@@ -24,6 +25,7 @@ from inspect_ai.model._providers.sglang import (
     CONTEXT_WINDOW_MAX_ATTEMPTS,
     SGLangAPI,
     _server_context_length,
+    _sglang_reads_config_file,
 )
 
 
@@ -603,19 +605,19 @@ class _LaunchRecorder:
         server_args: dict[str, Any],
         **_: Any,
     ) -> tuple[str, Any, int]:
-        # the config file exists only while the server starts
-        config_path = Path(cmd[cmd.index("--config") + 1])
-        self.launches.append(
-            {
-                "cmd": list(cmd),
-                "host": host,
-                "api_key": api_key,
-                "server_args": dict(server_args),
-                "config_path": config_path,
-                "config_mode": stat.S_IMODE(config_path.stat().st_mode),
-                "config": yaml.safe_load(config_path.read_text()),
-            }
-        )
+        launch: dict[str, Any] = {
+            "cmd": list(cmd),
+            "host": host,
+            "api_key": api_key,
+            "server_args": dict(server_args),
+        }
+        if "--config" in cmd:
+            # the config file exists only while the server starts
+            config_path = Path(cmd[cmd.index("--config") + 1])
+            launch["config_path"] = config_path
+            launch["config_mode"] = stat.S_IMODE(config_path.stat().st_mode)
+            launch["config"] = yaml.safe_load(config_path.read_text())
+        self.launches.append(launch)
         process = Mock(spec=Popen)
         process.poll.return_value = None
         return "http://localhost:31001/v1", process, 31001
@@ -652,6 +654,9 @@ def sglang_launcher(monkeypatch: pytest.MonkeyPatch) -> _LaunchRecorder:
         "inspect_ai.model._providers.sglang.start_local_server", launcher
     )
     monkeypatch.setattr("inspect_ai.model._providers.sglang.atexit.register", Mock())
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.sglang._sglang_reads_config_file", lambda: True
+    )
     return launcher
 
 
@@ -752,6 +757,61 @@ def test_sglang_started_server_takes_a_server_arg_key_once(
     configured = SGLangAPI(model_name="my/model", api_key="configured-key")
     assert sglang_launcher.key() == "configured-key"
     assert configured.client.api_key == "configured-key"
+
+
+def test_sglang_before_config_files_gets_the_key_as_an_argument(
+    sglang_launcher: _LaunchRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.sglang._sglang_reads_config_file", lambda: False
+    )
+    monkeypatch.setenv(
+        "SGLANG_DEFAULT_SERVER_ARGS", json.dumps({"config": "theirs.yaml"})
+    )
+
+    with caplog.at_level("WARNING"):
+        api = SGLangAPI(model_name="my/model")
+
+    started = sglang_launcher.launches[0]
+    assert "--config" not in started["cmd"]
+    key = sglang_launcher.flag("--api-key")
+    assert len(key) >= 32 and api.client.api_key == key
+    assert started["cmd"].count("--api-key") == 1
+    # a config file they named is still handed to SGLang
+    assert started["server_args"]["config"] == "theirs.yaml"
+    assert "command line" in caplog.text and key not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("installed", "expected"),
+    [
+        ("0.5.3", True),
+        ("0.5.3.post1", True),
+        ("0.6.0", True),
+        ("0.4.4.post2", False),
+        ("0.5.2", False),
+        ("unknown", False),
+    ],
+)
+def test_sglang_reads_config_file_from_0_5_3(
+    monkeypatch: pytest.MonkeyPatch, installed: str, expected: bool
+) -> None:
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.sglang.package_version", lambda _: installed
+    )
+    assert _sglang_reads_config_file() is expected
+
+
+def test_sglang_reads_config_file_is_false_when_version_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(_: str) -> str:
+        raise PackageNotFoundError("sglang")
+
+    monkeypatch.setattr("inspect_ai.model._providers.sglang.package_version", missing)
+    assert _sglang_reads_config_file() is False
 
 
 def test_sglang_started_server_keeps_the_options_of_a_named_config(

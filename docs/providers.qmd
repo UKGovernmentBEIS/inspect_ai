@@ -1538,7 +1538,7 @@ $ inspect eval arc.py --model sglang/meta-llama/Meta-Llama-3-8B-Instruct --model
 
 As with vLLM, a server that Inspect starts accepts connections only from the machine it runs on, and its API requires a key (one that Inspect generates, unless you set your own). To let other machines reach it, set `host` and an API key of your own (e.g. `-M host=0.0.0.0 -M api_key=<your-server-api-key>`). The key is not a substitute for network controls: when you share a server, also restrict which machines can reach it. See [Server Access](#vllm-server-access) for details.
 
-Inspect passes the key to a server it starts in a temporary SGLang config file that only you can read (`--config`, which needs SGLang 0.5.3 or later), rather than on the server's command line.
+Inspect passes the key to a server it starts in a temporary SGLang config file that only you can read (`--config`), rather than on the server's command line. SGLang before 0.5.3 has no config file option, so there Inspect passes the key on the command line, where other users of the machine can read it, and logs a warning.
 
 ### Tool Use and Reasoning
 

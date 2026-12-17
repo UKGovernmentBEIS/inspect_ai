@@ -1,7 +1,10 @@
 import atexit
 import contextlib
 import os
+import re
 import tempfile
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
 from logging import getLogger
 from subprocess import Popen
 from typing import Any
@@ -41,6 +44,9 @@ from .openai_compatible import OpenAICompatibleAPI
 # SGLANG_BASE_URL = "SGLANG_BASE_URL"
 # SGLANG_API_KEY = "SGLANG_API_KEY"
 SGLANG_DEFAULT_SERVER_ARGS = "SGLANG_DEFAULT_SERVER_ARGS"
+
+SGLANG_CONFIG_FILE_VERSION = (0, 5, 3)
+"""The first SGLang release whose server reads a `--config` file."""
 
 CONTEXT_WINDOW_TIMEOUT: float = 30.0
 """Timeout for the /v1/models fetch that resolves the served context window."""
@@ -230,15 +236,27 @@ class SGLangAPI(OpenAICompatibleAPI):
 
         # The key goes to SGLang in a config file only this user can read, not
         # as --api-key: other users of the machine can read a process's
-        # arguments. SGLang has no environment variable for it.
-        config_path = _write_api_key_config(
-            api_key, self.server_args.pop("config", None)
-        )
+        # arguments. SGLang has no environment variable for it. An SGLang too
+        # old to read a config file gets the key as --api-key.
+        config_path: str | None = None
+        if _sglang_reads_config_file():
+            config_path = _write_api_key_config(
+                api_key, self.server_args.pop("config", None)
+            )
+            key_args = ["--config", config_path]
+        else:
+            logger.warning(
+                "The installed SGLang is older than 0.5.3, "
+                "so the server's API key is passed on its command line, where "
+                "other users of this machine can read it. Upgrade SGLang to "
+                "keep the key private."
+            )
+            key_args = ["--api-key", api_key]
 
         # Create server command as a list instead of a string
         cmd = [
             "python", "-m", "sglang.launch_server",
-            "--config", config_path,
+            *key_args,
             "--model-path", model_path,
             "--host", host,
             # while the default backend is supposed to be xgrammar, for some reason leaving this
@@ -259,8 +277,9 @@ class SGLangAPI(OpenAICompatibleAPI):
             )
         finally:
             # SGLang reads the file as it parses its arguments, before it is ready
-            with contextlib.suppress(OSError):
-                os.remove(config_path)
+            if config_path is not None:
+                with contextlib.suppress(OSError):
+                    os.remove(config_path)
 
         # Register cleanup function to run when Python exits
         atexit.register(self._cleanup_server)
@@ -541,6 +560,19 @@ def _server_context_length(data: Any, model_id: str) -> int | None:
             f"{model_id}; falling back to the static catalog window."
         )
     return None
+
+
+def _sglang_reads_config_file() -> bool:
+    """Whether the installed SGLang has the `--config` option."""
+    # compare release numbers only: SGLang publishes post-releases
+    # ("0.5.3.post1"), which are not older than the release they follow
+    try:
+        match = re.match(r"(\d+)\.(\d+)\.(\d+)", package_version("sglang"))
+    except PackageNotFoundError:
+        return False
+    if match is None:
+        return False
+    return tuple(int(part) for part in match.groups()) >= SGLANG_CONFIG_FILE_VERSION
 
 
 def _write_api_key_config(api_key: str, user_config: str | None) -> str:
