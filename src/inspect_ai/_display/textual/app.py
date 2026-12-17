@@ -239,8 +239,8 @@ class TaskScreenApp(App[TR]):
 
         # enable mouse support (this broke in textual 2.0 when running in VS Code
         # however is fixed in textual 2.1)
-        assert self.app._driver  # noqa: SLF001  # textual has no public accessor for the app driver; without re-enabling mouse support on it, mouse input is lost in VS Code
-        textual_enable_mouse_support(self.app._driver)  # noqa: SLF001  # textual has no public accessor for the app driver; without re-enabling mouse support on it, mouse input is lost in VS Code
+        assert self.app._driver  # noqa: SLF001  # dec-17-2026 baseline
+        textual_enable_mouse_support(self.app._driver)  # noqa: SLF001  # dec-17-2026 baseline
 
         try:
             yield TextualTaskScreen(self)

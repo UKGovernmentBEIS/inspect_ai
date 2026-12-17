@@ -133,7 +133,7 @@
   },
   "src/inspect_ai/_display/core/rich.py": {
     "noqa:SLF001": {
-      "count": 5
+      "count": 9
     },
     "type: ignore": {
       "count": 2,
@@ -202,6 +202,9 @@
     }
   },
   "src/inspect_ai/_util/_async.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    },
     "type: ignore": {
       "count": 1,
       "undescribed": 1
@@ -236,6 +239,16 @@
     "type: ignore[misc]": {
       "count": 1,
       "undescribed": 1
+    }
+  },
+  "src/inspect_ai/_util/http_defaults.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    }
+  },
+  "src/inspect_ai/_util/http_defaults_httpx2.py": {
+    "noqa:PLC2701": {
+      "count": 1
     }
   },
   "src/inspect_ai/_util/json.py": {
@@ -310,6 +323,9 @@
       "count": 1,
       "undescribed": 1
     },
+    "noqa:SLF001": {
+      "count": 5
+    },
     "type: ignore[attr-defined]": {
       "count": 6,
       "undescribed": 6
@@ -323,6 +339,11 @@
       "undescribed": 1
     }
   },
+  "src/inspect_ai/_view/_openapi.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    }
+  },
   "src/inspect_ai/_view/azure.py": {
     "noqa:BLE001": {
       "count": 1,
@@ -330,6 +351,9 @@
     }
   },
   "src/inspect_ai/_view/common.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    },
     "noqa:SLF001": {
       "count": 2
     },
@@ -370,6 +394,11 @@
     "type: ignore[misc]": {
       "count": 1,
       "undescribed": 1
+    }
+  },
+  "src/inspect_ai/agent/_acp/tui/picker_screen.py": {
+    "noqa:PLC2701": {
+      "count": 1
     }
   },
   "src/inspect_ai/agent/_acp/tui/session_screen.py": {
@@ -414,6 +443,9 @@
     }
   },
   "src/inspect_ai/agent/_bridge/bridge.py": {
+    "noqa:PLC2701": {
+      "count": 11
+    },
     "noqa:SLF001": {
       "count": 2
     }
@@ -565,6 +597,11 @@
       "undescribed": 1
     }
   },
+  "src/inspect_ai/dataset/_dataset.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    }
+  },
   "src/inspect_ai/dataset/_sources/hf.py": {
     "mypy: disable-error-code[unused-ignore] (file-wide)": {
       "count": 1,
@@ -597,6 +634,9 @@
     }
   },
   "src/inspect_ai/log/_recorders/eval.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    },
     "type: ignore[assignment]": {
       "count": 2,
       "undescribed": 2
@@ -624,6 +664,11 @@
     "noqa:F405 (file-wide)": {
       "count": 1,
       "undescribed": 1
+    }
+  },
+  "src/inspect_ai/model/_anthropic_convert.py": {
+    "noqa:PLC2701": {
+      "count": 1
     }
   },
   "src/inspect_ai/model/_generate_config.py": {
@@ -689,6 +734,9 @@
     }
   },
   "src/inspect_ai/model/_providers/_google_batch.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    },
     "noqa:SLF001": {
       "count": 1
     }
@@ -700,6 +748,9 @@
     }
   },
   "src/inspect_ai/model/_providers/_openai_batch.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    },
     "noqa:SLF001": {
       "count": 1
     },
@@ -732,7 +783,15 @@
       "undescribed": 1
     }
   },
+  "src/inspect_ai/model/_providers/azureai.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    }
+  },
   "src/inspect_ai/model/_providers/google.py": {
+    "noqa:PLC2701": {
+      "count": 2
+    },
     "noqa:SLF001": {
       "count": 5
     },
@@ -755,6 +814,9 @@
     }
   },
   "src/inspect_ai/model/_providers/hf.py": {
+    "noqa:SLF001": {
+      "count": 1
+    },
     "type: ignore": {
       "count": 7,
       "undescribed": 7
@@ -776,6 +838,11 @@
       "undescribed": 4
     }
   },
+  "src/inspect_ai/model/_providers/meta.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    }
+  },
   "src/inspect_ai/model/_providers/mistral_conversation.py": {
     "type: ignore[arg-type]": {
       "count": 1,
@@ -789,6 +856,9 @@
     }
   },
   "src/inspect_ai/model/_providers/openai.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    },
     "type: ignore": {
       "count": 1,
       "undescribed": 1
@@ -796,6 +866,31 @@
     "type: ignore[typeddict-unknown-key]": {
       "count": 1,
       "undescribed": 1
+    }
+  },
+  "src/inspect_ai/model/_providers/openai_compatible.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    }
+  },
+  "src/inspect_ai/model/_providers/openai_completions.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    }
+  },
+  "src/inspect_ai/model/_providers/openai_responses.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    }
+  },
+  "src/inspect_ai/model/_providers/openrouter.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    }
+  },
+  "src/inspect_ai/model/_providers/perplexity.py": {
+    "noqa:PLC2701": {
+      "count": 1
     }
   },
   "src/inspect_ai/model/_providers/providers.py": {
@@ -870,6 +965,9 @@
       "count": 2,
       "undescribed": 2
     },
+    "noqa:PLC2701": {
+      "count": 1
+    },
     "type: ignore[import-untyped]": {
       "count": 6,
       "undescribed": 6
@@ -925,6 +1023,11 @@
     "type: ignore[arg-type]": {
       "count": 2,
       "undescribed": 2
+    }
+  },
+  "src/inspect_ai/tool/_mcp/_context.py": {
+    "noqa:PLC2701": {
+      "count": 1
     }
   },
   "src/inspect_ai/tool/_mcp/_local.py": {

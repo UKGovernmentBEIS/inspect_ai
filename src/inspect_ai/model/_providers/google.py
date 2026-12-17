@@ -16,8 +16,8 @@ import aiohttp
 import anyio
 from google.genai import Client
 from google.genai._extra_utils import (
-    StreamContinuation,
-    merge_continuation_responses,
+    StreamContinuation,  # noqa: PLC2701  # google-genai's continuation logic is not public; reusing StreamContinuation keeps continuation requests in step with the SDK's
+    merge_continuation_responses,  # noqa: PLC2701  # google-genai's continuation logic is not public; reusing it keeps merged continuation responses in step with the SDK's
 )
 from google.genai.errors import APIError, ClientError
 from google.genai.types import (

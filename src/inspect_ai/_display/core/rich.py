@@ -341,22 +341,22 @@ def input_screen_recording(console: Console, record_event: bool) -> Iterator[Non
 
     isolate = _reconfigure_in_place
     with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
-        caller_record, caller_buffer = console.record, console._record_buffer
+        caller_record, caller_buffer = console.record, console._record_buffer  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
         if isolate:
-            console._record_buffer = []
+            console._record_buffer = []  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
     console.record = True
     try:
         yield
     finally:
         if isolate:
             with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
-                interaction = list(console._record_buffer)
+                interaction = list(console._record_buffer)  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
             input = console.export_text(clear=False, styles=False)
             input_ansi = console.export_text(clear=False, styles=True)
             with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
                 if caller_record:
                     caller_buffer.extend(interaction)
-                console._record_buffer = caller_buffer
+                console._record_buffer = caller_buffer  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
             console.record = caller_record
         else:
             input = console.export_text(clear=False, styles=False)

@@ -4,7 +4,7 @@ from typing import IO, Any, Generic, Literal, TypeVar
 import httpx2
 import pydantic
 from openai import AsyncOpenAI
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types import Batch as OpenAIBatch
 from openai.types.batch import Errors as OpenAIErrors
 from openai.types.batch_error import BatchError

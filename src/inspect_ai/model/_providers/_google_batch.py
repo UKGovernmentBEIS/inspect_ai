@@ -4,7 +4,7 @@ from typing import Any, TypeAlias
 
 import pydantic
 from google.genai import Client
-from google.genai.models import _GenerateContentResponse_from_mldev
+from google.genai.models import _GenerateContentResponse_from_mldev  # noqa: PLC2701  # google-genai has no public REST to SDK converter; without it batch results fail to parse when the API adds fields
 from google.genai.types import (
     Content,
     CreateBatchJobConfig,

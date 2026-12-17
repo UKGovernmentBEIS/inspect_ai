@@ -23,7 +23,7 @@ from inspect_ai.util._checkpoint.config import CheckpointSampleConfig
 from inspect_ai.util._sandbox.environment import resolve_sandbox_environment
 
 if TYPE_CHECKING:
-    from _typeshed import SupportsRichComparison
+    from _typeshed import SupportsRichComparison  # noqa: PLC2701  # _typeshed exists only for type checkers; typeshed documents importing it under TYPE_CHECKING
 
 
 class Sample(BaseModel):

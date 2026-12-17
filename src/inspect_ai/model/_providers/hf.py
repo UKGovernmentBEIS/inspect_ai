@@ -629,7 +629,7 @@ def resolve_generation_config(
     # transformers 4.x regenerates a config marked as derived from the model
     # config from the model's config.json on generate(), which would restore
     # the repository's legacy generation parameters
-    config._from_model_config = False
+    config._from_model_config = False  # noqa: SLF001  # transformers 4.x has no public option to stop generate() regenerating the config; without this the repository's legacy generation parameters return
     return config
 
 
