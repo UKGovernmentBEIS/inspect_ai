@@ -662,6 +662,7 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
     "input_file,output_file,same",
     [
         ("s3://bucket/logs/log.eval", "s3a://bucket/logs/log.eval", True),
+        ("s3://bucket/logs/log.eval?versionId=1", "s3://bucket/logs/log.eval", True),
         ("s3://bucket/logs/log.eval", "s3://bucket/logs/other.eval", False),
         ("s3://bucket/logs/log.eval", "s3://other/logs/log.eval", False),
         ("s3://bucket/logs/log.eval", "s3://bucket//logs/log.eval", True),
@@ -670,6 +671,7 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
     ],
     ids=[
         "protocol-alias",
+        "version-id",
         "different-key",
         "different-bucket",
         "leading-key-slash",

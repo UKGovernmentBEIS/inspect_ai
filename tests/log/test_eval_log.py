@@ -3916,11 +3916,15 @@ def test_log_without_description_reads(log_file: str) -> None:
 
 
 @pytest.fixture
-def s3_two_json_log_versions(mock_s3: None) -> Iterator[tuple[str, list[str]]]:
+def s3_two_json_log_versions(
+    mock_s3: None, request: pytest.FixtureRequest
+) -> Iterator[tuple[str, list[str]]]:
     """A JSON log on a versioned bucket, written twice with different task names.
 
-    Yields its URL and the version ids, oldest first.
+    Its key is the indirect parameter, if any. Yields its URL and the version
+    ids, oldest first.
     """
+    key = getattr(request, "param", "logs/run.json")
     import boto3
 
     bucket = f"versioned-{uuid.uuid4().hex[:8]}"
@@ -3936,24 +3940,29 @@ def s3_two_json_log_versions(mock_s3: None) -> Iterator[tuple[str, list[str]]]:
     versions = []
     for task in ("old", "new"):
         log["eval"]["task"] = task
-        response = s3.put_object(
-            Bucket=bucket, Key="logs/run.json", Body=json.dumps(log).encode()
-        )
+        response = s3.put_object(Bucket=bucket, Key=key, Body=json.dumps(log).encode())
         versions.append(response["VersionId"])
-    yield f"s3://{bucket}/logs/run.json", versions
+    yield f"s3://{bucket}/{key}", versions
     boto3.resource("s3").Bucket(bucket).object_versions.delete()
     s3.delete_bucket(Bucket=bucket)
 
 
+# s3fs reads the named version only when the URL's query parses to a
+# `versionId`, which a '#' or '?' earlier in the key prevents
+@pytest.mark.parametrize(
+    "s3_two_json_log_versions,task",
+    [("logs/run.json", "old"), ("logs/run#1.json", "new"), ("logs/run?1.json", "new")],
+    indirect=["s3_two_json_log_versions"],
+)
 @pytest.mark.parametrize("header_only", [False, True])
 def test_json_log_reads_the_s3_version_a_url_names(
-    s3_two_json_log_versions: tuple[str, list[str]], header_only: bool
+    s3_two_json_log_versions: tuple[str, list[str]], task: str, header_only: bool
 ) -> None:
     location, (old, _) = s3_two_json_log_versions
     log = read_eval_log(
         f"{location}?versionId={old}", header_only=header_only, format="json"
     )
-    assert log.eval.task == "old"
+    assert log.eval.task == task
 
 
 async def test_async_filesystem_reads_the_s3_key_before_a_version_id(
