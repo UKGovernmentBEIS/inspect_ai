@@ -15,6 +15,7 @@ import time
 import traceback
 import tracemalloc
 from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, NamedTuple
@@ -605,6 +606,31 @@ def test_409_keeps_the_record(tmp_path: Path) -> None:
         assert r.status_code == status
     r = client.get(url, params={"key": "e/x"}, headers=_auth(BOTH_TOKEN))
     assert r.content == b"first"
+
+
+class _ArrivalBackend(_FailingBackend):
+    def __init__(self, arrival: datetime) -> None:
+        self.arrival = arrival
+
+    def list(self, store: str) -> list[Entry]:
+        return [Entry("e/start", self.arrival)]
+
+
+def test_relay_arrival_read_back_in_utc(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An offset with seconds keeps its instant; a naive time is still refused."""
+    monkeypatch.setattr("inspect_ai.log._tamper_evident._http._BACKOFF_BASE", 0.001)
+    offset = timezone(timedelta(seconds=45))
+    noon = datetime(2026, 1, 31, 12, 0, 0, tzinfo=offset)
+    aware = _ArrivalBackend(noon)
+    with http_tamper_evident_server(root, backend=aware) as endpoint:
+        (version,) = HttpStore(f"{endpoint}/{STORE}", READ_TOKEN).versions()
+    assert version.arrival == datetime(2026, 1, 31, 11, 59, 15, tzinfo=timezone.utc)
+    naive = _ArrivalBackend(noon.replace(tzinfo=None))
+    with http_tamper_evident_server(root, backend=naive) as endpoint:
+        with pytest.raises(TamperEvidentStoreError, match="listing failed: HTTP 500"):
+            HttpStore(f"{endpoint}/{STORE}", READ_TOKEN).versions()
 
 
 @pytest.mark.parametrize(

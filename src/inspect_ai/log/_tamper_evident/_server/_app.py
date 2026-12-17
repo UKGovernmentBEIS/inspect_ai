@@ -7,6 +7,7 @@ Protocol version 1. The routes declare the whole contract:
 import re
 import secrets
 from collections.abc import Sequence
+from datetime import timezone
 from typing import Annotated, Any, Literal
 
 import anyio.to_thread
@@ -26,7 +27,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AfterValidator
 
 from .._http import STORE_NAME, ListedKey
-from ._backend import Backend
+from ._backend import Backend, Entry
 from ._tokens import Token
 
 DEFAULT_MAX_RECORD_BYTES = 64 * 1024 * 1024
@@ -108,6 +109,14 @@ Error responses may have any body. The client shows only the status code,
 never the body. It retries a `5xx`, a timeout and a network error, and fails
 at once on any other status, a redirect included.
 """
+
+
+def _listed(entry: Entry) -> ListedKey:
+    """Validated first, so a naive time still fails; then in UTC, since pydantic drops an offset's seconds."""
+    listed = ListedKey(key=entry.key, arrival=entry.arrival)
+    return listed.model_copy(
+        update={"arrival": listed.arrival.astimezone(timezone.utc)}
+    )
 
 
 def create_app(
@@ -265,6 +274,6 @@ def create_app(
             raise HTTPException(
                 500, f"Cannot list the whole store: {ex.strerror}"
             ) from ex
-        return [ListedKey(key=e.key, arrival=e.arrival) for e in entries]
+        return [_listed(e) for e in entries]
 
     return app

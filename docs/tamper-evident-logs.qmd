@@ -295,7 +295,7 @@ The protocol (version 1) is specified in OpenAPI 3.1: download [tamper-evident-s
 
 | Request | Token role | Success |
 |----|----|----|
-| `PUT /v1/stores/<store>/records?key=<key>`, body = the record | `append` | `201` once the record is durable; `409` if the key exists (never replace it) |
+| `PUT /v1/stores/<store>/records?key=<key>`, body = the record | `append` | `201` once the record is durable |
 | `GET /v1/stores/<store>/records?key=<key>` | `read` | `200` with the exact bytes written |
 | `GET /v1/stores/<store>/keys` | `read` | `200` with a JSON array of `{"key": "<key>", "arrival": "<time>"}`, one for every record in the store |
 
