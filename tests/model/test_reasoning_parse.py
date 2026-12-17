@@ -1,8 +1,11 @@
 import base64
 import time
+from array import array
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from inspect_ai.model import _reasoning
 from inspect_ai.model._reasoning import (
     ReasoningCapsule,
     parse_content_with_reasoning,
@@ -533,3 +536,26 @@ def test_reasoning_parse_time_is_linear(unit: str, tail: str) -> None:
     parse_content_with_reasoning(text)
     split_content_with_reasoning(text)
     assert time.perf_counter() - start < 5
+
+
+def test_reasoning_parse_unbalanced_lookups_are_linear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each opening is checked against those with no balanced close in O(1) reads."""
+    reads = 0
+    if TYPE_CHECKING:
+        Base = array[int]
+    else:
+        Base = array
+
+    class CountingArray(Base):
+        def __getitem__(self, index: Any) -> Any:
+            nonlocal reads
+            reads += 1
+            return super().__getitem__(index)
+
+    monkeypatch.setattr(_reasoning, "array", CountingArray)
+    for repetitions in (256, 4096):
+        reads = 0
+        split_content_with_reasoning("<think><think>a</think>" * repetitions)
+        assert reads <= 4 * repetitions

@@ -3,9 +3,8 @@ import html
 import json
 import re
 from array import array
-from bisect import bisect_left
 from logging import getLogger
-from typing import Iterator, Literal, NamedTuple, Sequence
+from typing import Iterator, Literal, NamedTuple
 
 from pydantic import JsonValue
 
@@ -217,10 +216,21 @@ def _think_matches(content: str) -> Iterator[re.Match[str]]:
     # Sorted starts of openings with no balanced close, once known (an array
     # rather than a list or set keeps this to 8 bytes per opening).
     unbalanced: array[int] | None = None
+    # Index of the first of those at or after `start`. `start` only increases,
+    # so this only moves forward (a binary search per opening would not be
+    # linear).
+    cursor = 0
     offset = 0
     while (start := content.find("<think", offset, tags_end)) != -1:
         match: re.Match[str] | None = None
-        if unbalanced is None or not _sorted_contains(unbalanced, start):
+        if unbalanced is not None:
+            while cursor < len(unbalanced) and unbalanced[cursor] < start:
+                cursor += 1
+        if (
+            unbalanced is None
+            or cursor == len(unbalanced)
+            or unbalanced[cursor] != start
+        ):
             opens = array("q")
             for tag in _THINK_TAG.finditer(content, start, tags_end):
                 if tag.group(1) is not None:
@@ -239,11 +249,6 @@ def _think_matches(content: str) -> Iterator[re.Match[str]]:
                 return
         yield match
         offset = match.end()
-
-
-def _sorted_contains(values: Sequence[int], value: int) -> bool:
-    i = bisect_left(values, value)
-    return i < len(values) and values[i] == value
 
 
 def _parse_attr(attrs_str: str, name: str) -> str | None:
