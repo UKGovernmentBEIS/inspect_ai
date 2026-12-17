@@ -580,7 +580,7 @@ def init_openai_request_patch() -> None:
             content=result.model_dump_json().encode(),
             request=client._build_request(options),
         )
-        return await client._process_response(
+        return await client._process_response(  # noqa: SLF001  # openai/anthropic SDK: typed response from local JSON
             cast_to=cast_to,
             options=options,
             response=response,
@@ -718,7 +718,7 @@ def init_anthropic_request_patch() -> None:
             content=result.model_dump_json().encode(),
             request=client._build_request(options),
         )
-        return await client._process_response(
+        return await client._process_response(  # noqa: SLF001  # openai/anthropic SDK: typed response from local JSON
             cast_to=cast_to,
             options=options,
             response=response,

@@ -132,12 +132,18 @@
     }
   },
   "src/inspect_ai/_display/core/rich.py": {
+    "noqa:SLF001": {
+      "count": 5
+    },
     "type: ignore": {
       "count": 2,
       "undescribed": 2
     }
   },
   "src/inspect_ai/_display/textual/app.py": {
+    "noqa:SLF001": {
+      "count": 5
+    },
     "type: ignore[assignment]": {
       "count": 3,
       "undescribed": 3
@@ -291,6 +297,9 @@
     }
   },
   "src/inspect_ai/_util/textual/form.py": {
+    "noqa:SLF001": {
+      "count": 1
+    },
     "type: ignore[override]": {
       "count": 1,
       "undescribed": 1
@@ -321,6 +330,9 @@
     }
   },
   "src/inspect_ai/_view/common.py": {
+    "noqa:SLF001": {
+      "count": 2
+    },
     "type: ignore": {
       "count": 5,
       "undescribed": 5
@@ -399,6 +411,11 @@
     "noqa:B023": {
       "count": 3,
       "undescribed": 3
+    }
+  },
+  "src/inspect_ai/agent/_bridge/bridge.py": {
+    "noqa:SLF001": {
+      "count": 2
     }
   },
   "src/inspect_ai/agent/_bridge/responses_impl.py": {
@@ -490,6 +507,9 @@
     }
   },
   "src/inspect_ai/analysis/_dataframe/samples/table.py": {
+    "noqa:SLF001": {
+      "count": 1
+    },
     "type: ignore[arg-type]": {
       "count": 1,
       "undescribed": 1
@@ -559,6 +579,11 @@
     "type: ignore[overload-overlap]": {
       "count": 1,
       "undescribed": 1
+    }
+  },
+  "src/inspect_ai/log/_convert.py": {
+    "noqa:SLF001": {
+      "count": 2
     }
   },
   "src/inspect_ai/log/_file.py": {
@@ -663,6 +688,11 @@
       "undescribed": 3
     }
   },
+  "src/inspect_ai/model/_providers/_google_batch.py": {
+    "noqa:SLF001": {
+      "count": 1
+    }
+  },
   "src/inspect_ai/model/_providers/_grok_batch.py": {
     "type: ignore": {
       "count": 3,
@@ -670,6 +700,9 @@
     }
   },
   "src/inspect_ai/model/_providers/_openai_batch.py": {
+    "noqa:SLF001": {
+      "count": 1
+    },
     "pyright: ignore[reportPrivateUsage]": {
       "count": 1,
       "undescribed": 1
@@ -700,6 +733,9 @@
     }
   },
   "src/inspect_ai/model/_providers/google.py": {
+    "noqa:SLF001": {
+      "count": 5
+    },
     "type: ignore[arg-type]": {
       "count": 4,
       "undescribed": 4
@@ -710,6 +746,9 @@
     }
   },
   "src/inspect_ai/model/_providers/grok.py": {
+    "noqa:SLF001": {
+      "count": 1
+    },
     "type: ignore": {
       "count": 3,
       "undescribed": 3
@@ -1042,6 +1081,11 @@
     "noqa:B904": {
       "count": 1,
       "undescribed": 1
+    }
+  },
+  "src/inspect_sandbox_tools/tests/test_exec_remote_controller.py": {
+    "noqa:SLF001": {
+      "count": 1
     }
   },
   "src/inspect_sandbox_tools/tests/test_mcp_json_rpc_methods.py": {

@@ -170,7 +170,7 @@ class GoogleBatcher(FileBatcher[GenerateContentResponse, CompletedBatchInfo]):
             # Route through the SDK's REST->SDK converter (as the live path does)
             # so unknown REST fields (e.g. usageMetadata.serviceTier) are dropped
             # instead of failing extra=forbid validation.
-            return key, GenerateContentResponse._from_response(
+            return key, GenerateContentResponse._from_response(  # noqa: SLF001  # google-genai: REST to SDK response converter
                 response=_GenerateContentResponse_from_mldev(line_data["response"]),
                 kwargs={},
             )

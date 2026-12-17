@@ -98,7 +98,7 @@ def _detected_settings(console: Console) -> dict[str, Any]:
     detected = Console(
         file=console._file,
         stderr=console.stderr,
-        force_terminal=console._force_terminal,
+        force_terminal=console._force_terminal,  # noqa: SLF001  # rich: console's force_terminal setting
         force_jupyter=console.is_jupyter,
         legacy_windows=console.legacy_windows,
         _environ=console._environ,
@@ -317,7 +317,7 @@ def input_screen_capture_suspended(console: Console) -> Iterator[None]:
         yield
         return
 
-    thread_locals = console._thread_locals
+    thread_locals = console._thread_locals  # noqa: SLF001  # rich: console's pending output buffer
     pending, pending_index = thread_locals.buffer, thread_locals.buffer_index
     thread_locals.buffer, thread_locals.buffer_index = [], 0
     try:
@@ -340,7 +340,7 @@ def input_screen_recording(console: Console, record_event: bool) -> Iterator[Non
     from inspect_ai.log._transcript import transcript
 
     isolate = _reconfigure_in_place
-    with console._record_buffer_lock:
+    with console._record_buffer_lock:  # noqa: SLF001  # rich: console's record buffer
         caller_record, caller_buffer = console.record, console._record_buffer
         if isolate:
             console._record_buffer = []
@@ -349,11 +349,11 @@ def input_screen_recording(console: Console, record_event: bool) -> Iterator[Non
         yield
     finally:
         if isolate:
-            with console._record_buffer_lock:
+            with console._record_buffer_lock:  # noqa: SLF001  # rich: console's record buffer
                 interaction = list(console._record_buffer)
             input = console.export_text(clear=False, styles=False)
             input_ansi = console.export_text(clear=False, styles=True)
-            with console._record_buffer_lock:
+            with console._record_buffer_lock:  # noqa: SLF001  # rich: console's record buffer
                 if caller_record:
                     caller_buffer.extend(interaction)
                 console._record_buffer = caller_buffer

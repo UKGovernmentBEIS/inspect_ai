@@ -433,7 +433,7 @@ async def get_direct_url(path: str) -> str | None:
     try:
         connection = async_connection(path)
         # _url is the async variant of url() (fsspec convention)
-        url: str = await connection._url(path, expires=3600)
+        url: str = await connection._url(path, expires=3600)  # noqa: SLF001  # s3fs: async url() (fsspec convention)
         return url
     except Exception:
         logger.warning(
@@ -636,7 +636,7 @@ async def stream_log_bytes(
         head = {}
 
     async def _call_and_read() -> AsyncIterable[bytes]:
-        resp = await connection._call_s3(
+        resp = await connection._call_s3(  # noqa: SLF001  # s3fs: raw get_object call
             "get_object",
             Bucket=bucket,
             Key=key,
