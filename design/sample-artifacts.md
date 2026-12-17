@@ -260,14 +260,14 @@ excluding `events` drops its events today.
 a listing. A record the eval logs lists exactly the members its attempt
 wrote (the sealed set), whatever a hook or sample source did to the sample's
 `artifacts` list before the record was written. That sealed-set rule covers
-attempts that ran. Every other record (a record written back, and a prior
-record the eval re-logs without running it: a seed or later admission through
+attempts that ran. Every other record (a record written back, and a prior record
+the eval re-logs without running it: a seed or later admission through
 `Recorder.log_seed()` or `Recorder.log_seed_samples()`, or a prior record that
 an unseeded retry's reuse sweep accepts and logs through `complete_sample()`) is
 written with the listing accepted for that write, the sample's `artifacts` as
 the caller passed it, a cleared or trimmed one included; that one listing both
-selects the members copied, as in "Paths that keep, copy or drop a record", and is
-serialized whole in the body, so a listed member its source no longer held is
+selects the members copied, as in "Paths that keep, copy or drop a record", and
+is serialized whole in the body, so a listed member its source no longer held is
 missing from the destination (unless the zip being written already holds it
 under the key), and its `read()` raises `ValueError`.
 
