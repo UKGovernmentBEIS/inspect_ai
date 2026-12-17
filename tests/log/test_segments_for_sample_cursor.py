@@ -554,10 +554,10 @@ async def test_async_manifest_reads_a_buffer_under_a_double_slash_s3_location(
     manifest = _manifest([Segment(id=1, last_event_id=1, last_attachment_id=0)], [1])
     boto3.client("s3").put_object(
         Bucket="test-bucket",
-        Key="/slash/.buffer/run/manifest.json",
+        Key="/old-buffer/.buffer/run/manifest.json",
         Body=manifest.model_dump_json().encode(),
     )
-    store = SampleBufferFilestore("s3://test-bucket//slash/run.eval", create=False)
+    store = SampleBufferFilestore("s3://test-bucket//old-buffer/run.eval", create=False)
     assert await store.read_manifest_async() == manifest
 
 
