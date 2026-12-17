@@ -53,7 +53,7 @@ from inspect_ai.log._file import (
     read_eval_log,
     write_eval_log,
 )
-from inspect_ai.log._formats._common import output_path
+from inspect_ai.log._formats._common import output_path, source_path
 from inspect_ai.log._log import EvalLog, EvalSample
 from inspect_ai.log._recorders.chunked import convert_eval_logs_to_chunked
 from inspect_ai.log._recorders.chunked.convert import (
@@ -2390,6 +2390,23 @@ def test_file_uri_names_one_file_on_windows(
         ),
     )
     assert _common.source_path("file:///C:/logs/run.eval") == "C:\\logs\\run.eval"
+
+
+_AP = "arn:aws:s3:us-west-1:123456789012:accesspoint/ap"
+
+
+@pytest.mark.parametrize(
+    "log,expected",
+    [
+        ("s3://bucket", "s3://bucket/"),
+        ("s3://bucket/", "s3://bucket/"),
+        (f"s3://{_AP}", f"s3://{_AP}/"),
+        (f"s3://{_AP}/", f"s3://{_AP}/"),
+        ("s3://bucket/logs/", "s3://bucket/logs/"),
+    ],
+)
+def test_source_path_of_an_s3_root(log: str, expected: str) -> None:
+    assert source_path(log) == expected
 
 
 def test_chunked_sample_keeps_existing_attachment_keys() -> None:

@@ -7,7 +7,11 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from inspect_ai._util.async_zip import AsyncZipReader
-from inspect_ai._util.asyncfiles import AsyncFilesystem, is_s3_filename
+from inspect_ai._util.asyncfiles import (
+    AsyncFilesystem,
+    is_s3_filename,
+    s3_bucket_and_key,
+)
 from inspect_ai._util.file import local_path, url_protocol
 from inspect_ai._util.path import native_path
 from inspect_ai.log._file import (
@@ -50,7 +54,11 @@ def source_path(log: str) -> str:
                 f"Log {log} names two files, {literal} and {path}: "
                 "pass the native path of the one to convert."
             )
-    if is_s3_filename(path) and "/" not in path.removeprefix("s3://"):
+    if (
+        is_s3_filename(path)
+        and not path.endswith("/")
+        and not s3_bucket_and_key(path)[1]
+    ):
         # a bucket root: S3 reads `s3://bucket` as `s3://bucket/`
         path = f"{path}/"
     check_s3_location(path)

@@ -2628,10 +2628,12 @@ def s3_bucket_and_key(filename: str) -> tuple[str, str]:
     Takes them from s3fs ``split_path``, so the key keeps ``#`` and ``?``, an
     access point, Outposts or Object Lambda ARN is the bucket, and a
     ``?versionId=`` suffix is not part of the key. Unlike s3fs, slashes at
-    the start of the key are dropped.
+    the start of the key are dropped, and slashes at its end are kept, which
+    s3fs before 2026.2.0 drops.
     """
     bucket, key, _ = s3_path_parser().split_path(filename)
-    return bucket, key.lstrip("/")
+    key = key.strip("/")
+    return bucket, key and key + filename[len(filename.rstrip("/")) :]
 
 
 def is_s3_filename(filename: str) -> bool:
