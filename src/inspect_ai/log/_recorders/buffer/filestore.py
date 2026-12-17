@@ -12,7 +12,7 @@ from functools import partial
 from io import BytesIO
 from logging import getLogger
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Annotated, Any, Literal, TypeAlias
+from typing import IO, TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, cast
 from urllib.parse import urlparse
 from zipfile import ZipFile
 
@@ -775,7 +775,7 @@ class SampleBufferFilestore(SampleBuffer):
             # literal '#' or '?' characters that URL parsing would drop.
             s3 = self._fs.fs
             if s3.split_path(path)[:2] != s3_bucket_and_key(path):
-                return await _run_on_fsspec_loop(s3, s3._cat_file(path))
+                return cast(bytes, await _run_on_fsspec_loop(s3, s3._cat_file(path)))
         if fs is not None:
             return await fs.read_file(path)
         async with AsyncFilesystem() as afs:
