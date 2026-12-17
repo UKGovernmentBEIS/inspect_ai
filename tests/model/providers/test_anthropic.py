@@ -1631,7 +1631,6 @@ async def test_anthropic_multi_pause_turn_shifts_interleaved_tool_call_positions
     ], order
 
 
-
 def _handled_continuation_error(kind: str) -> Exception:
     """An API error that generate() converts into a ModelOutput."""
     import httpx2
