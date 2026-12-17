@@ -436,7 +436,8 @@ class GrokAPI(ModelAPI):
                             chat_response = await chat.sample()
 
             model_call.set_response(
-                MessageToDict(chat_response._proto), time.monotonic() - start_time
+                MessageToDict(chat_response._proto),  # noqa: SLF001  # dec-17-2026 baseline
+                time.monotonic() - start_time,
             )
 
             output = self._model_output_from_response(chat_response, tools)

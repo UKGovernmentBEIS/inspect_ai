@@ -97,7 +97,7 @@ def test_no_value_changed(name, scorer, completion, expected):
         # exact() and f1() with default settings the extracted answer IS the raw
         # completion, so moving the check onto the answer changed nothing and the
         # mutation stayed green.
-        # match(numeric=True) yields answer="" from first_number_normalized
+        # match(numeric=True) yields answer="" from match_str's numeric branch
         # whenever the completion holds no number, so a NON-empty completion
         # produces an empty extracted answer. Without this row the forbidden
         # implementation in _common.py passes the entire suite: the f1 rows

@@ -4477,6 +4477,7 @@ class ClaudeCall(NamedTuple):
 async def _generate_claude(
     proxy: LiteLLMProxy, alias: str, config: GenerateConfig, **model_args: Any
 ) -> ClaudeCall:
+    get_model_args: dict[str, Any] = {"model_info": False} | model_args
     api = _proxy_api(
         get_model(
             f"litellm-proxy/{alias}",
@@ -4484,7 +4485,7 @@ async def _generate_claude(
             api_key=proxy.api_key,
             max_retries=0,
             memoize=False,
-            **({"model_info": False} | model_args),
+            **get_model_args,
         )
     )
     call_id = str(uuid.uuid4())

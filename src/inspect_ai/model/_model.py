@@ -1817,6 +1817,7 @@ class Model:
                     usage=usage,
                     call_duration=elapsed,
                     retries=event.retries or 0,
+                    event_id=event.uuid,
                 )
                 await send_telemetry_legacy(
                     "model_usage",
@@ -2555,6 +2556,7 @@ class Model:
                     usage=output.usage,
                     call_duration=output.time,
                     retries=event.retries or 0,
+                    event_id=event.uuid,
                 )
                 await send_telemetry_legacy(
                     "model_usage",
