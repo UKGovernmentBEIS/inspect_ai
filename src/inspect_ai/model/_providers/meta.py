@@ -3,7 +3,7 @@ import re
 from logging import getLogger
 from typing import Any
 
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from typing_extensions import override
 
 from inspect_ai._util.logger import warn_once

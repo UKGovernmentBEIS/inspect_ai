@@ -99,7 +99,7 @@ class _CleanSelectionList(SelectionList[str]):
         # Unselected: blank out the first three columns (the ▐X▌ toggle).
         # Reuse the underlying line style so the blanks match the row bg
         # (including the cursor-highlight tint when this row is highlighted).
-        segments = list(strip._segments)
+        segments = list(strip._segments)  # noqa: SLF001  # dec-17-2026 baseline
         if not segments:
             return strip
         underlying = next(iter(segments[3:]), Segment(" ")).style

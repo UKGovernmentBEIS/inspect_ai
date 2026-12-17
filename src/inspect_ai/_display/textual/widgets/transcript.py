@@ -143,7 +143,7 @@ class TranscriptView(ScrollableContainer):
 
         # add the sample init event if it isn't already in the event list
         if sample_init and sample_init not in filtered_events:
-            filtered_events = [sample_init] + list(filtered_events)
+            filtered_events.insert(0, sample_init)
 
         # compute how many events we filtered out
         filtered_count = len(events) - len(filtered_events)

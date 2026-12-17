@@ -256,7 +256,11 @@ def chunked_sample(
     # messages-flavor walk (long text left inline), and content-hash dedup
     # against the pool only merges identical bytes
     attachments = dict(sample.attachments)
-    content_fn = events_attachment_fn(attachments, log_images=True)
+    content_fn = events_attachment_fn(
+        attachments,
+        log_images=True,
+        existing_keys={value: hash for hash, value in attachments.items()},
+    )
     context = WalkContext(message_cache={}, only_core=False)
     final_messages = walk_chat_messages(sample.messages, content_fn, context)
     input = walk_input(sample.input, content_fn, context)

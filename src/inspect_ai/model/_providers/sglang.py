@@ -74,7 +74,7 @@ class SGLangAPI(OpenAICompatibleAPI):
     Environment variables:
         SGLANG_BASE_URL: Base URL for an existing SGLang server
         SGLANG_API_KEY: API key for the SGLang server. If neither this nor api_key is set, a server that Inspect starts gets a randomly generated key, which Inspect uses for its own requests.
-        SGLANG_DEFAULT_SERVER_ARGS: JSON string of default server args, e.g. '{"tp": 4, "max_model_len": 8192}'
+        SGLANG_DEFAULT_SERVER_ARGS: JSON string of default server args, e.g. '{"tp": 4, "context_length": 8192}'
     """
 
     def __init__(
