@@ -404,13 +404,15 @@ a failure writing the record is today, not an artifact error the sample can
 record: by then the sample has finished (decision: Ransom, 2026-12-15).
 
 **Appending a record with artifacts is all or nothing.** The append either
-commits the record, its members and its summary journal entry, which the next
-flush then publishes, or, when it fails or is cancelled, leaves the log, the
-summary journal and the recorder's buffered reads as they were before it
-started, including any earlier record of the same sample not yet flushed; bytes
-it wrote into the temp file are dead until compaction, as after a failed sample
-write today (decision: Ransom, 2026-12-17). How the recorder achieves this is
-the implementation's; the cases the guarantee covers, which the implementation
+commits the record, its members and its summary journal entry, which a
+successful flush that includes the record then publishes (below), or, when it
+fails or is interrupted before it commits, leaves the log, the summary journal
+and the recorder's buffered reads as they were before it started, including any
+earlier record of the same sample not yet flushed; bytes it wrote into the temp
+file are dead until compaction, as after a failed sample write today (decision:
+Ransom, 2026-12-17). An append that has committed stays committed, even when its
+caller observes a cancellation afterwards. How the recorder achieves this is the
+implementation's; the cases the guarantee covers, which the implementation
 tests, include:
 
 - a cancellation during the streamed write;
@@ -467,11 +469,13 @@ that appends a record, artifact entries under its key that its listing does not
 name leave the central directory, and `prune_samples()` drops a key's artifact
 entries with the sample member it removes, and only then. So a re-run that
 supersedes a record (a requeue, a seeded sample run again) supersedes that
-record's members, even if the re-run writes none. A record carried raw from a
-prior log or by recovery keeps every member under its key; a parsed record
-re-logged or written back has the members its listing names that its source
-held, and keeps a listed member the zip being written already held under its key
-when the source lacked it (members are named by digest and verified by
+record's members, even if the re-run writes none. Until a replacement succeeds,
+whether or not it has artifacts, the record it would supersede keeps its
+members: a replacing write that fails leaves them as they were. A record carried
+raw from a prior log or by recovery keeps every member under its key; a parsed
+record re-logged or written back has the members its listing names that its
+source held, and keeps a listed member the zip being written already held under
+its key when the source lacked it (members are named by digest and verified by
 `read()`). The destination is always the zip the recorder is writing: a
 whole-log write starts a new zip, so an earlier output file at that location
 supplies no members. A dropped entry's bytes are dead for compaction, which
@@ -898,9 +902,10 @@ a missing listing as no artifacts.
 
 - **Log format.** `.eval` gains `artifacts/` members, and `EvalSample` gains
   `artifacts`; `EvalSampleSummary` is unchanged; the format version stays 2.
-  Older Inspect versions read these logs and lose artifacts when they rewrite
-  or retry them; nothing enforces the boundary ([Older Inspect
-  versions](#older-inspect-versions)).
+  Older Inspect versions read these logs, but can break artifact access when
+  they rewrite, retry or recover them, while a retry that copies the prior
+  archive can keep artifact bytes, excluded samples' included; nothing enforces
+  the boundary ([Older Inspect versions](#older-inspect-versions)).
 - **JSON schema and TypeScript types.** `inspect log schema` and the viewer's
   generated types gain `SampleArtifact` and `EvalSample.artifacts`; the types
   change lands in the ts-mono submodule.
@@ -974,12 +979,13 @@ a missing listing as no artifacts.
 - **Superseded content.** Content of an attempt dropped before the recorder
   starts appending its record is never written to the log; its temporary copy is
   private to the process's user and released with the attempt. A failed or
-  cancelled append, a superseded record and a pruned record leave their members
-  out of the central directory, but the bytes can stay in the file, and in
+  cancelled append leaves its members out of the central directory, as do the
+  entries a replacement or a prune drops (a replacement keeps the members its
+  listing still names); the bytes of those entries can stay in the file, and in
   snapshots flushed from it, until compaction, as a superseded sample member
   does today, so a shared archive can hold unindexed bytes of a failed or
-  cancelled append. A restricted retry seed carries no excluded sample's body
-  or artifact members forward under the conditions above.
+  cancelled append. A restricted retry seed carries no excluded sample's body or
+  artifact members forward under the conditions above.
 - **Tamper evidence.** Tamper-evident logs protect a sample's events and the
   set of samples, not other sample fields ([What Is Not
   Protected](../docs/tamper-evident-logs.qmd#what-is-not-protected)), so they
