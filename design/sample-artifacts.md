@@ -168,12 +168,14 @@ summary there with its `completed_at`. A failed attempt that `retry_on_error`
 retries logs no record; the retried sample's `error_retries` keeps the earlier
 attempts' errors. With `log_samples=False` no sample record is written.
 
-A retry seeds its log before any of its samples run, selecting the prior's
-records by their summaries, errored and unresolved ones included
-(`seed_from_prior_log`; `Recorder.log_seed_samples` for an in-memory or
-`.json` prior and for a limited dynamic feed's later admissions); the reuse
-sweep then reads each planned body and decides which to reuse. Seeded records
-reach the destination at the attempt's flushes.
+A retry seeds its log before any of its samples run, errored and unresolved
+records included. A prior given by its `.eval` location (eval-set passes and
+resumes) is byte-copied by `seed_from_prior_log`, which selects records by their
+summaries. An in-memory prior (`eval_retry` reads the log and passes its samples
+in memory), a `.json` prior and a limited dynamic feed's later admissions are
+re-logged through `Recorder.log_seed_samples`, which selects by sample body. The
+reuse sweep then reads each planned body and decides which to reuse. Seeded
+records reach the destination at the attempt's flushes.
 
 Writing a whole `EvalLog` (`write_eval_log`) runs the recorder chosen by the
 `format` argument or the file's extension. `exclude_samples()` and
@@ -260,9 +262,10 @@ wrote (the sealed set), whatever a hook or sample source did to the sample's
 `artifacts` list before the record was written. That sealed-set rule covers
 attempts that ran. Every other record (a record written back, and a prior
 record the eval re-logs without running it: a seed or later admission through
-`complete_sample()` or `Recorder.log_seed_samples()`) is written with the
-listing accepted for that write, the sample's `artifacts` as the caller
-passed it, a cleared or trimmed one included; that one listing both selects
+`Recorder.log_seed()` or `Recorder.log_seed_samples()`, or a prior record that
+an unseeded retry's reuse sweep accepts and logs through `complete_sample()`) is
+written with the listing accepted for that write, the sample's `artifacts` as
+the caller passed it, a cleared or trimmed one included; that one listing both selects
 the members copied, as in "Paths that keep, copy or drop a record", and is
 serialized whole in the body, so a listed member its source no longer held is
 missing from the destination (unless the zip being written already holds it
@@ -436,10 +439,14 @@ it is a sample's own completion (the record an attempt logs as the sample
 finishes), the task logger treats the sample as complete: live reads and the
 ordinary flush schedule (the batch count and the stale-flush timer) count it as
 they count any completed sample, and a seeded record it supersedes is resolved.
-A committed seed or later admission is not a completion: it stays withheld from
-live reads, as today, until the reuse sweep accepts it or a re-run supersedes
-it. How the recorder and the logger achieve this is the implementation's; the
-cases the guarantee covers, which the implementation tests, include:
+A committed seed or later admission (a record `log_seed()` or
+`log_seed_samples()` writes) is not a completion: it stays withheld from live
+reads, as today, until the reuse sweep accepts it or a re-run supersedes it. A
+prior record an unseeded retry's reuse sweep accepts and logs through
+`complete_sample()` is accepted when it is logged and counts as that sample's
+completion, as today. How the recorder and the logger achieve this is the
+implementation's; the cases the guarantee covers, which the implementation
+tests, include:
 
 - a cancellation during the streamed write;
 - zip work still running after its task is cancelled;
@@ -648,28 +655,32 @@ memory ("Reading after the run").
 - **Exclude and zero**: `exclude_samples()` and `zero_samples()` keep every
   sample and its source, so `write_eval_log` carries every record's artifacts.
 - **Retry attempts** into an `.eval` log (`eval_retry`, eval-set passes,
-  in-process task retries): the byte-copy seed carries each seeded record's
-  members by key from the prior log. Re-logging a prior record through
-  `Recorder.log_seed_samples()` (an in-memory or `.json` prior, a limited
-  dynamic feed's later admissions) copies its listed members from its source by
-  the rule above; a record with a non-empty listing and no source (a `.json`
-  prior, including one written by `inspect log dump`, or a log read from a byte
-  stream) raises `ValueError` naming the sample and artifact before that record
-  is published. At seeding the attempt then fails as a seed failure does today,
+  in-process task retries): a prior given by its `.eval` location (eval-set
+  passes and resumes) is seeded by byte copy, which carries each seeded record's
+  members by key from the prior log. A prior record re-logged through
+  `Recorder.log_seed_samples()` (an in-memory prior, which is how `eval_retry`
+  passes it after reading the log; a `.json` prior; a limited dynamic feed's
+  later admissions) is a parsed copy: it is selected by its body and copies its
+  listed members from its source by the rule above, so a body with no summary
+  can be re-logged and members under its key that its listing does not name stay
+  behind; a record with a non-empty listing and no source (a `.json` prior,
+  including one written by `inspect log dump`, or a log read from a byte stream)
+  raises `ValueError` naming the sample and artifact before that record is
+  published. At seeding the attempt then fails as a seed failure does today,
   with no log written; at a later admission it fails as an admission failure
   does today, and records an earlier flush published stay in the errored log (a
   source deleted mid-retry leaves listed members missing, which `read()`
-  reports). A restricted seed keeps only the members under the kept records'
-  keys, so excluded samples' members never reach the destination, orphan members
-  under keys with no flushed body included, even when every existing sample body
-  is kept. A seed that drops a body (an unrestricted seed drops bodies the
-  prior's summaries do not name) drops that key's artifact entries with it, by
-  the pruning rule; their bytes stay until compaction, and every member under a
-  kept key is carried. An `.eval` retry with `log_samples=False` re-logs no
-  records; its new log holds no samples, and eval-set's default cleanup can then
-  remove the prior that held the artifacts, as it removes any superseded prior
-  today (`retry_cleanup=False` keeps it). A retry into a `.json` log follows the
-  `.json` rule below.
+  reports). A restricted byte-copy seed keeps only the members under the kept
+  records' keys, so excluded samples' members never reach the destination,
+  orphan members under keys with no flushed body included, even when every
+  existing sample body is kept. A byte-copy seed that drops a body (an
+  unrestricted one drops bodies the prior's summaries do not name) drops that
+  key's artifact entries with it, by the pruning rule; their bytes stay until
+  compaction, and every member under a kept key is carried. An `.eval` retry
+  with `log_samples=False` re-logs no records; its new log holds no samples, and
+  eval-set's default cleanup can then remove the prior that held the artifacts,
+  as it removes any superseded prior today (`retry_cleanup=False` keeps it). A
+  retry into a `.json` log follows the `.json` rule below.
 - **Header-only writes** keep every member.
 - **Crash recovery** (`inspect log recover`): a flushed record copied raw
   carries every member under its key; one that recovery parses and re-logs (it
