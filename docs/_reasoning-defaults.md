@@ -41,6 +41,7 @@
 | grok/grok-4.6 | high |
 | grok/grok-4.7 | high |
 | meta/muse-ember-1.0 | max |
+| meta/muse-ember-1.1 | max |
 | meta/muse-spark-1.1 | high |
 | meta/muse-spark-1.2 | high |
 | meta/muse-spark-1.3 | high |
