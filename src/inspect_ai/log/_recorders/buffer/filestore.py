@@ -25,6 +25,7 @@ from inspect_ai._util._async import tg_collect, unwrap_exception_group
 from inspect_ai._util.asyncfiles import (
     AsyncFilesystem,
     is_s3_filename,
+    read_with_filesystem,
     s3_bucket_and_key,
 )
 from inspect_ai._util.constants import DEFAULT_LOG_SHARED, EVAL_LOG_FORMAT
@@ -769,10 +770,28 @@ class SampleBufferFilestore(SampleBuffer):
         )
 
     async def _read_file(self, path: str, fs: AsyncFilesystem | None) -> bytes:
-        if fs is not None:
-            return await fs.read_file(path)
-        async with AsyncFilesystem() as afs:
-            return await afs.read_file(path)
+        if fs is None:
+            async with AsyncFilesystem() as afs:
+                return await self._read_file(path, afs)
+        if self._only_writer_reaches(path, fs):
+            return await read_with_filesystem(self._fs, path)
+        return await fs.read_file(path)
+
+    def _only_writer_reaches(self, path: str, fs: AsyncFilesystem) -> bool:
+        """Whether `fs` would read another S3 object than the one s3fs wrote.
+
+        s3fs keeps slashes at the start of a key, which `s3_bucket_and_key()`
+        drops, and writes through its own configured endpoint.
+        """
+        if not is_s3_filename(path):
+            return False
+        s3 = self._fs.fs
+        if s3.split_path(path)[:2] != s3_bucket_and_key(path):
+            return True
+        endpoint = s3.endpoint_url or s3.client_kwargs.get("endpoint_url")
+        return bool(endpoint) and bool(
+            endpoint.rstrip("/") != fs.s3_client().meta.endpoint_url.rstrip("/")
+        )
 
     def _manifest_file(self) -> str:
         return f"{self._dir}{MANIFEST}"
@@ -887,10 +906,6 @@ def sample_buffer_dir(log_dir: str, fs: FileSystem | None = None) -> str:
     fs = fs or filesystem(log_dir)
     if uses_pinned_buffer_directory(fs):
         return str(Path(fs.fs._strip_protocol(log_dir)) / ".buffer")
-    if is_s3_filename(log_dir):
-        # s3fs writes the buffer and AsyncFilesystem reads it, so give them
-        # one key: s3fs keeps slashes at the start of a key that it drops
-        log_dir = "s3://{}/{}".format(*s3_bucket_and_key(log_dir))
     log_dir = log_dir.rstrip("/\\")
     return f"{log_dir}{fs.sep}.buffer"
 

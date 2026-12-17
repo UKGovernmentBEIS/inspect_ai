@@ -1,8 +1,11 @@
+import os
+import sys
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import BadZipFile
 
 import anyio
+import boto3
 import pytest
 
 from inspect_ai._util.asyncfiles import (
@@ -540,6 +543,32 @@ async def test_async_manifest_reads_the_s3_key_it_wrote(
     mock_s3: None, name: str
 ) -> None:
     store = SampleBufferFilestore(f"s3://test-bucket/{name}.eval")
+    manifest = _manifest([Segment(id=1, last_event_id=1, last_attachment_id=0)], [1])
+    store.write_manifest(manifest)
+    assert await store.read_manifest_async() == manifest
+
+
+async def test_async_manifest_reads_a_buffer_under_a_double_slash_s3_location(
+    mock_s3: None,
+) -> None:
+    manifest = _manifest([Segment(id=1, last_event_id=1, last_attachment_id=0)], [1])
+    boto3.client("s3").put_object(
+        Bucket="test-bucket",
+        Key="/slash/.buffer/run/manifest.json",
+        Body=manifest.model_dump_json().encode(),
+    )
+    store = SampleBufferFilestore("s3://test-bucket//slash/run.eval", create=False)
+    assert await store.read_manifest_async() == manifest
+
+
+async def test_async_manifest_reads_through_the_s3fs_endpoint(
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s3fs_conf = {"endpoint_url": os.environ["AWS_ENDPOINT_URL"]}
+    monkeypatch.setitem(sys.modules["fsspec.config"].conf, "s3", s3fs_conf)
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
+    store = SampleBufferFilestore("s3://test-bucket/run.eval")
     manifest = _manifest([Segment(id=1, last_event_id=1, last_attachment_id=0)], [1])
     store.write_manifest(manifest)
     assert await store.read_manifest_async() == manifest

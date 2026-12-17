@@ -2659,6 +2659,17 @@ def is_s3_filename(filename: str) -> bool:
     return filename.startswith("s3://")
 
 
+async def read_with_filesystem(fsw: FileSystem, filename: str) -> bytes:
+    """Read a whole file through ``fsw``, an async fsspec filesystem, on its loop.
+
+    For a file that only ``fsw``'s own configuration reaches, such as its
+    endpoint, where :class:`AsyncFilesystem` uses its shared clients.
+    """
+    fs = fsw.fs
+    path = fs._strip_protocol(filename)
+    return cast(bytes, await _run_on_fsspec_loop(fs, fs._cat_file(path)))
+
+
 _current_async_fs: ContextVar[AsyncFilesystem | None] = ContextVar(
     "_current_async_fs", default=None
 )
