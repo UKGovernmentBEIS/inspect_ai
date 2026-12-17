@@ -339,9 +339,15 @@ meaning. `AgentBridgeSession` instances are made only by
 `agent_bridge_session()`. `note_operator_message()` is the bridge's
 existing `AgentBridge.note_operator_message()`, which the session
 delegates to unchanged: a scaffold that forwards a human operator's
-message through its own CLI calls it, and the next request records that
-message with `source="operator"`, as for any bridge. Without the call the
-message is recorded with no source, as today.
+message through its own CLI calls it, and the next request the bridge
+processes has its latest user message recorded with `source="operator"`,
+as for any bridge. The method counts pending notifications and does not
+match the message it is given: the next request consumes them all, and
+several notifications before one request mark only its latest user
+message. So the caller orders the notification just before the request
+that carries the operator's message, with no other request in between
+(a title request the scaffold sends first would take the mark). Without
+the call the message is recorded with no source, as today.
 
 `headers` are the client's request headers, one string value per name,
 as any `Mapping[str, str]` (a `dict`, or a web framework's header mapping
@@ -711,7 +717,13 @@ as approval policies and spans do, unless a `model_event_sink` selects
 another span for the generation in its `on_start`, as it can natively;
 so without such a sink a call from a task in another agent
 span (a listener started before a nested `run()`, say) is checked against
-that span's conversation, not the block's.
+that span's conversation, not the block's. A check of a tool result is
+the exception: the bridge attributes it to the span that produced the
+call, as it does for any bridge. Sentinel replay pairs a bridged result
+with its call within one conversation, so a transport whose replay must
+be complete keeps an agent's requests in one agent span; a conversation
+whose requests move between spans is checked live but can lose those
+result steps on replay.
 
 The transport owns the tasks that await handlers; the session owns the
 calls. Each call runs its work inside a cancel scope that the session
@@ -810,11 +822,16 @@ submitted to the provider after its caller was cancelled. So a
 transport's deadlines and concurrency caps bound the calls awaiting
 generations, not provider work already queued or submitted.
 
-A cancelled generation is an accounting undercount, not a way around the
-limits. Inspect records token, cost and turn usage from a generation's
-returned output, so a generation cancelled mid-call is not in the reported
-usage and cost, although the provider may bill for it. The agent gets no
-response for that request, so it gains nothing past its limits. This is
+A generation cancelled before it returns is an accounting undercount, not
+a way around the limits. Inspect records token, cost and turn usage from
+a generation's returned output, so a generation cancelled mid-call is not
+in the reported usage and cost, although the provider may bill for it.
+The agent gets no response for that request, so it gains nothing past its
+limits. Once the generation has returned, its usage and turn are
+recorded before the bridge runs its response filter and approvals, so a
+call cancelled during those (a client that went away, say) is fully
+charged although the client gets no response, and can use up the
+allowance its next request would have had. This is
 an existing limitation of Inspect's generation path, not new with the
 session: a `time_limit` that cancels a generation mid-call leaves its
 usage unrecorded the same way. With a custom transport the likely cause
@@ -897,8 +914,11 @@ does not change.
 <a id="limits"></a>**Limits.** When a generation raises a limit error, the
 error is answered as an error response and kept; every later request is
 refused with it. As natively, the generation that exactly uses up a
-token, cost or turn allowance is answered normally, and the next request
-raises the limit error; a time limit's deadline cancels instead (see
+token, cost or turn allowance succeeds, and the next generation attempt
+raises the limit error. That attempt can be inside the same handler call
+(a refusal retry under `retry_refusals`, say), in which case that
+request is answered with the limit error rather than the last permitted
+generation's output; a time limit's deadline cancels instead (see
 [Cancellation](#cancellation)). When
 the block exits, the session raises the combined error of the kept limits,
 with any limit the block unwound with added, so the scope that set each
@@ -1073,8 +1093,10 @@ control of stopping its calls' generations (deadlines, concurrency caps,
 a client that hangs up), within the provider path's own lifetime (see
 [Cancellation](#cancellation)); a limit opened around a call is refused and an
 `approval()` block opened around it applies (unless `approval=` replaces
-it), rather than either being silently ignored; and the only cost of cancelling is
-the accounting undercount described under [Cancellation](#cancellation).
+it), rather than either being silently ignored; and the cost of cancelling
+is the accounting described under [Cancellation](#cancellation) (an
+undercount for a generation cancelled mid-call, a full charge for one
+cancelled after it returned).
 Which task runs a handler is public behaviour, so switching later changes
 which approvers, limits and spans apply to existing transports.
 
@@ -1258,9 +1280,10 @@ What the session does not do, and a transport must:
   peer check is described in
   [Sandbox identity scopes and the peer check](agent-bridge-trust-model.md#sandbox-identity-scopes-and-the-peer-check).
 - **Resource limits.** Body size, request rate, concurrency and timeouts.
-  The session processes what it is given. A cancelled handler's
-  generation is missing from reported usage and cost, an accounting
-  undercount rather than a way past the limits (see
+  The session processes what it is given. A handler cancelled mid-call
+  leaves its generation out of reported usage and cost, an accounting
+  undercount rather than a way past the limits; one cancelled after its
+  generation returned is charged in full (see
   [Cancellation](#cancellation)).
 - **Reply content.** Error bodies carry provider and Inspect messages, as
   the proxy's do; tracebacks stay in the host log, as today.
