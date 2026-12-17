@@ -47,6 +47,8 @@
 | meta/muse-wonder-1.0 | max |
 | mistral/magistral-medium-2506 | no effort scale |
 | mistral/magistral-small-2506 | no effort scale |
+| mistral/mistral-5-flash | high |
+| mistral/mistral-5-nano | high |
 | mistral/mistral-medium-2604 | none |
 | mistral/mistral-small-2603 | none |
 | moonshotai/kimi-k3 | max |

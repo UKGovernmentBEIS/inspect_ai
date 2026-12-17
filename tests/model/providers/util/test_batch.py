@@ -1066,7 +1066,10 @@ class TestBatcher:
                 config=BatchConfig(
                     size=1,
                     max_size=1000,  # Very large max size
-                    send_delay=1.0,  # Moderate delay
+                    # The batch must be sent because `size` is met, never
+                    # because send_delay elapsed. Kept far above the bound
+                    # below so a stall on a loaded runner cannot fail it.
+                    send_delay=10.0,
                     tick=0.001,  # Very fast tick
                     max_batches=100,  # Many concurrent batches
                 )
@@ -1085,8 +1088,9 @@ class TestBatcher:
 
             assert len(results) == 5
 
-            # Should complete much faster than send_delay since we meet minimum size
-            assert elapsed < 0.5  # Much less than the 1s send_delay
+            # Should complete much faster than send_delay since we meet minimum
+            # size. Nominal is ~20ms; a loaded runner has stalled it to ~2s.
+            assert elapsed < 5.0  # Far less than the 10s send_delay
 
         await self._run_with_task_group(test_logic)
 
