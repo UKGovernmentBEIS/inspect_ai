@@ -31,7 +31,6 @@ That proxy belongs to all of them and is removed when the last one is gone.
 """
 
 import functools
-import hashlib
 import json
 import os
 import shutil
@@ -219,13 +218,13 @@ def skip_if_no_litellm_proxy_database(func: F) -> F:
 OWNER_LABEL = "inspect-litellm-proxy-test.owner"
 
 # Waits until its stdin closes, which is when the owner exits, then removes the
-# owner's containers and networks. Given a lock file, it waits instead until
-# no process holds that file's lock, and keeps the lock for its first pass so
-# that the next process to take it finds the containers gone. Processes wait
-# for that pass, so its Docker commands have a deadline. It ignores
-# SIGTERM so that whatever terminates the owner does not stop it first, and
-# says so on stdout once it does. A `docker run` the owner had in flight can
-# finish after the owner is gone, hence the later passes.
+# owner's containers and networks. Given a lock file, each pass waits instead
+# until no process holds that file's lock, and keeps the lock while it runs,
+# so that the next process to take it finds the containers gone. Processes
+# wait for a pass, so its Docker commands have a deadline. It ignores SIGTERM
+# so that whatever terminates the owner does not stop it first, and says so
+# on stdout once it does. A `docker run` the owner had in flight can finish
+# after the owner is gone, hence the later passes.
 _REAPER_SOURCE = """\
 import signal
 import subprocess
@@ -239,28 +238,32 @@ if len(sys.argv) > 2:
     import fcntl
 
     users = open(sys.argv[2])
-    fcntl.flock(users, fcntl.LOCK_EX)
 else:
     sys.stdin.read()
 label = "label=" + sys.argv[1]
 for delay in (0, 5, 25):
     time.sleep(delay)
-    for list_args, remove_args in (
-        (["ps", "-aq"], ["rm", "-f", "-v"]),
-        (["network", "ls", "-q"], ["network", "rm"]),
-    ):
-        ids = subprocess.run(
-            ["docker", *list_args, "--filter", label],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        ).stdout.split()
-        if ids:
-            subprocess.run(
-                ["docker", *remove_args, *ids], capture_output=True, timeout=120
-            )
     if users:
-        users.close()
+        fcntl.flock(users, fcntl.LOCK_EX)
+    try:
+        for list_args, remove_args in (
+            (["ps", "-aq"], ["rm", "-f", "-v"]),
+            (["network", "ls", "-q"], ["network", "rm"]),
+        ):
+            ids = subprocess.run(
+                ["docker", *list_args, "--filter", label],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            ).stdout.split()
+            if ids:
+                subprocess.run(
+                    ["docker", *remove_args, *ids], capture_output=True, timeout=120
+                )
+    except subprocess.TimeoutExpired:
+        pass
+    if users:
+        fcntl.flock(users, fcntl.LOCK_UN)
 """
 
 _reapers: list[subprocess.Popen[bytes]] = []
@@ -413,8 +416,16 @@ SHARED_LABEL = "inspect-litellm-proxy-test.shared"
 
 
 def shared_label(directory: Path) -> str:
-    """Label of the proxy that `shared_litellm_proxy(directory)` runs."""
-    return f"{SHARED_LABEL}={hashlib.sha256(os.fsencode(directory)).hexdigest()[:16]}"
+    """Label of the proxy that `shared_litellm_proxy(directory)` runs.
+
+    Kept in a file the first call writes, not derived from the path, so a
+    directory made again at the same path does not find an earlier one's
+    proxy.
+    """
+    file = directory / "label"
+    if not file.exists():
+        file.write_text(uuid.uuid4().hex)
+    return f"{SHARED_LABEL}={file.read_text()}"
 
 
 @contextmanager

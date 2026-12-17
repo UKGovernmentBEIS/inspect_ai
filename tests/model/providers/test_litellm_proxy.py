@@ -11,6 +11,7 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -5128,8 +5129,6 @@ def test_machine_slot_is_held_by_one_process_until_it_dies(tmp_path: Path) -> No
 @skip_if_no_litellm_proxy
 @pytest.mark.skipif(sys.platform == "win32", reason="shared through POSIX file locks")
 def test_shared_proxy_runs_once_until_its_last_user_is_gone(tmp_path: Path) -> None:
-    label = shared_label(tmp_path)
-
     def base_url(user: subprocess.Popen[str]) -> str:
         assert user.stdout is not None
         assert select.select([user.stdout], [], [], 180)[0], "no proxy"
@@ -5140,7 +5139,9 @@ def test_shared_proxy_runs_once_until_its_last_user_is_gone(tmp_path: Path) -> N
         _helper_process(_SHARED_PROXY_SCRIPT, str(tmp_path)) as second,
     ):
         try:
-            assert base_url(first) == base_url(second) != ""
+            url = base_url(first)
+            assert url and base_url(second) == url
+            label = shared_label(tmp_path)
             containers = _owned(["ps", "-aq"], label)
             assert len(containers) == 1
             # the process that started the proxy can be either, so both take a turn
@@ -5148,7 +5149,7 @@ def test_shared_proxy_runs_once_until_its_last_user_is_gone(tmp_path: Path) -> N
             first.wait()
             with _helper_process(_SHARED_PROXY_SCRIPT, str(tmp_path)) as third:
                 try:
-                    base_url(third)
+                    assert base_url(third) == url
                     assert _owned(["ps", "-aq"], label) == containers
                     second.kill()
                     second.wait()
@@ -5164,5 +5165,56 @@ def test_shared_proxy_runs_once_until_its_last_user_is_gone(tmp_path: Path) -> N
         finally:
             first.kill()
             second.kill()
-            if ids := _owned(["ps", "-aq"], label):
+            if ids := _owned(["ps", "-aq"], shared_label(tmp_path)):
                 subprocess.run(["docker", "rm", "-f", "-v", *ids], capture_output=True)
+
+
+def test_shared_label_is_new_for_a_directory_made_again(tmp_path: Path) -> None:
+    directory = tmp_path / "shared"
+    directory.mkdir()
+    label = shared_label(directory)
+    assert shared_label(directory) == label
+    shutil.rmtree(directory)
+    directory.mkdir()
+    assert shared_label(directory) != label
+
+
+@skip_if_no_litellm_proxy
+@pytest.mark.skipif(sys.platform == "win32", reason="waits on a POSIX file lock")
+def test_reaper_with_a_lock_file_waits_for_it_on_every_pass(tmp_path: Path) -> None:
+    import fcntl
+
+    label = f"{OWNER_LABEL}={uuid.uuid4().hex}"
+
+    def network() -> None:
+        subprocess.run(
+            ["docker", "network", "create", "--label", label, uuid.uuid4().hex],
+            capture_output=True,
+            check=True,
+        )
+
+    def wait_until_removed() -> None:
+        deadline = time.monotonic() + 60
+        while _owned(["network", "ls", "-q"], label):
+            assert time.monotonic() < deadline, "the network stayed"
+            time.sleep(0.5)
+
+    users = tmp_path / "users.lock"
+    users.touch()
+    network()
+    with start_reaper(label, users) as reaper:
+        try:
+            wait_until_removed()
+            # what a `docker run` in flight during the first pass leaves, with
+            # a process using it
+            with open(users) as user:
+                fcntl.flock(user, fcntl.LOCK_SH)
+                network()
+                # the second pass is 5 seconds after the first
+                time.sleep(7)
+                assert _owned(["network", "ls", "-q"], label)
+            wait_until_removed()
+        finally:
+            reaper.kill()
+            if ids := _owned(["network", "ls", "-q"], label):
+                subprocess.run(["docker", "network", "rm", *ids], capture_output=True)
