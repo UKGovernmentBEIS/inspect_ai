@@ -1323,10 +1323,15 @@ class Model:
 
         # after an in-process sentinel, which judges a request before the
         # proxy does; a cached reply would skip the sidecar's judging
-        from inspect_ai._sentinel._sidecar._call import sidecar_call
+        from inspect_ai._sentinel._sidecar._call import (
+            sidecar_call,
+            without_sidecar_context,
+        )
 
         through_sidecar = await sidecar_call(self)
-        if through_sidecar is not None:
+        if through_sidecar is None:
+            config = without_sidecar_context(config)
+        else:
             config = through_sidecar.config(config)
             if cache:
                 warn_once(

@@ -56,6 +56,26 @@ class SidecarCall(NamedTuple):
         return config.model_copy(update={"extra_headers": headers})
 
 
+def without_sidecar_context(config: GenerateConfig) -> GenerateConfig:
+    """The config of a call no sidecar judges, without an `x-inspect-context` it was given, where the task has a sidecar.
+
+    A config taken from an agent call's `ModelEvent`, as a scorer may reuse, holds that call's header. Sent on, it would be signed, and the sidecar would take the call for the agent's: judge and count it, or refuse it once the attempt is closed. With no sidecar nothing signs the header, and it is sent as the caller gave it.
+    """
+    headers = config.extra_headers
+    if (
+        not headers
+        or not any(name.lower() in INSPECT_HEADERS for name in headers)
+        or task_sidecars() is None
+    ):
+        return config
+    kept = {
+        name: value
+        for name, value in headers.items()
+        if name.lower() not in INSPECT_HEADERS
+    }
+    return config.model_copy(update={"extra_headers": kept or None})
+
+
 async def sidecar_call(model: "Model") -> SidecarCall | None:
     """The sidecar an agent call goes through, with the sample's facts taken for its registration there, or None for a call no sidecar judges.
 
