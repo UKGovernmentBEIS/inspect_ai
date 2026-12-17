@@ -248,8 +248,9 @@ _ANNOTATIVE_SCHEMA_KEYWORDS = frozenset(
 def _unmodelled_schema_keywords(schema: Any) -> set[str]:
     """Collect keywords in a client schema that `JSONSchema` does not model.
 
-    `JSONSchema` is a pydantic model with the default `extra="ignore"`, so any
-    keyword it lacks a field for is dropped on validation rather than rejected.
+    `JSONSchema` keeps a keyword it lacks a field for as an extra field rather
+    than rejecting it, and `json_schema_dump` leaves extra fields out unless
+    asked, so the keyword is dropped from what most providers send.
     Walks the nested schema positions `JSONSchema` itself models; keys under
     `properties` are client-chosen property names rather than keywords, so only
     their values are inspected. Purely annotative keywords are not reported --

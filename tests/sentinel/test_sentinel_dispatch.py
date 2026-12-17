@@ -135,6 +135,7 @@ if TYPE_CHECKING:
         monitor,
         protocol,
     )
+    from inspect_sentinel._times import Fetched
 
     # input_budget and count_tokens are not yet on inspect_sentinel's Host
     # protocol (a later PR adds them there); cast the in-process host to call them
@@ -149,6 +150,7 @@ else:
         Decision,
         Escalations,
         Failed,
+        Fetched,
         Monitor,
         MonitorGroup,
         Observation,
@@ -4608,6 +4610,50 @@ class RunnerTimes(NamedTuple):
     timestamp: datetime
     completed: datetime
     working_time: float
+    fetches: tuple[Fetched, ...] = ()
+
+
+def _record_with(kind: str, passed: dict[str, Any]) -> SentinelEvent:
+    """Record a report of `kind` with the keyword arguments the runner passes, and return its event."""
+    from inspect_ai._sentinel._dispatch import _host_context, _Recorder
+
+    init_transcript(Transcript())
+    call = addition_call()
+    step = BeforeToolCall(
+        conversation="c",
+        message="",
+        message_id="m1",
+        call=call,
+        view=ToolCallView(),
+        input=[],
+        agent_messages=[],
+    )
+    recorder = _Recorder(call.id)
+    # what makes the runner pass the times
+    assert recorder.takes_times
+    context = replace(_host_context(recorder).context, path="p")
+    decision = Reported(name="n", path="p", function="f", report=Decision.reject("no"))
+    if kind == "record":
+        recorder.record(context, "factory", step, decision, **passed)
+    elif kind == "observation":
+        observed = Reported(
+            name="n", path="p", function="f", report=Observation.score(0.5)
+        )
+        recorder.record(context, "factory", step, observed, **passed)
+    elif kind == "failed":
+        failure = Failed(name="n", path="p", function="f", error=RuntimeError("no"))
+        recorder.failed(context, "factory", step, failure, **passed)
+    elif kind == "cancelled":
+        recorder.cancelled(context, "factory", step, "n", **passed)
+    elif kind == "bypassed":
+        recorder.bypassed(context, "factory", step, "n", **passed)
+    elif kind == "abstained":
+        recorder.abstained(context, "factory", step, "n", "f", **passed)
+    else:
+        recorder.superseded(context, "factory", step, decision, **passed)
+
+    [event] = [e for e in transcript().events if isinstance(e, SentinelEvent)]
+    return event
 
 
 @pytest.mark.parametrize(
@@ -4626,51 +4672,70 @@ class RunnerTimes(NamedTuple):
 def test_an_event_has_the_times_the_runner_passes_with_its_record(
     kind: str, timed: bool
 ) -> None:
-    from inspect_ai._sentinel._dispatch import _host_context, _Recorder
-
-    init_transcript(Transcript())
-    call = addition_call()
-    step = BeforeToolCall(
-        conversation="c",
-        message="",
-        message_id="m1",
-        call=call,
-        view=ToolCallView(),
-        input=[],
-        agent_messages=[],
-    )
-    recorder = _Recorder(call.id)
-    # what makes the runner pass the times
-    assert recorder.takes_times
-    context = replace(_host_context(recorder).context, path="p")
     started = datetime(2026, 1, 1, tzinfo=timezone.utc)
     times = RunnerTimes(started, started + timedelta(seconds=5), 2.0)
-    passed: dict[str, Any] = {"times": times} if timed else {}
-    decision = Reported(name="n", path="p", function="f", report=Decision.reject("no"))
-    if kind == "record":
-        recorder.record(context, "factory", step, decision, **passed)
-    elif kind == "observation":
-        observed = Reported(
-            name="n", path="p", function="f", report=Observation.score(0.5)
-        )
-        recorder.record(context, "factory", step, observed, **passed)
-    elif kind == "failed":
-        failure = Failed(name="n", path="p", function="f", error=RuntimeError("no"))
-        recorder.failed(context, "factory", step, failure, **passed)
-    elif kind == "cancelled":
-        recorder.cancelled(context, "factory", step, "n", **passed)
-    elif kind == "bypassed":
-        recorder.bypassed(context, "factory", step, "n", **passed)
-    else:
-        recorder.superseded(context, "factory", step, decision, **passed)
+    event = _record_with(kind, {"times": times} if timed else {})
 
-    [event] = [e for e in transcript().events if isinstance(e, SentinelEvent)]
     if timed:
         # the wait for a person the runner left out is not put back
-        assert (event.timestamp, event.completed, event.working_time) == times
+        assert (event.timestamp, event.completed, event.working_time) == times[:3]
     else:
         assert event.completed is None
         assert event.working_time is None
+        assert event.fetches is None
+
+
+FETCHED = (
+    Fetched("classifier", "POST", 200, None, 2, 0.25),
+    Fetched("siem", "POST", None, "timeout", 1, 5.0),
+)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "record",
+        "observation",
+        "failed",
+        "cancelled",
+        "bypassed",
+        "superseded",
+        "abstained",
+    ],
+)
+@pytest.mark.parametrize("fetched", [FETCHED, ()], ids=["two calls", "no calls"])
+def test_an_event_has_the_fetches_the_runner_passes_with_its_record(
+    kind: str, fetched: tuple[Fetched, ...]
+) -> None:
+    started = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    times = RunnerTimes(started, started + timedelta(seconds=5), 2.0, fetched)
+    event = _record_with(kind, {"times": times})
+
+    if fetched:
+        assert event.fetches is not None
+        assert [f.model_dump() for f in event.fetches] == [
+            {
+                "endpoint": "classifier",
+                "method": "POST",
+                "status": 200,
+                "error": None,
+                "attempts": 2,
+                "time": 0.25,
+            },
+            {
+                "endpoint": "siem",
+                "method": "POST",
+                "status": None,
+                "error": "timeout",
+                "attempts": 1,
+                "time": 5.0,
+            },
+        ]
+    else:
+        assert event.fetches is None
+    if kind == "abstained":
+        # no function, so that an Inspect from before the status reads the log
+        assert (event.status, event.function) == ("abstained", None)
 
 
 @pytest.mark.parametrize(("action", "kept"), [("reject", 0), ("terminate", 1)])
@@ -7387,6 +7452,33 @@ async def test_a_bridge_request_restores_the_agent_state_when_it_raises() -> Non
     )
     assert during_filter == [None]
     assert read[0] is state.messages
+
+
+@pytest.mark.parametrize("kind", ["root", "utility"])
+async def test_a_utility_bridge_request_is_checked_at_generate(kind: str) -> None:
+    from inspect_ai.agent._bridge.context import (
+        AgentBridgeContext,
+        set_agent_bridge_context,
+    )
+
+    async def classifying_filter(
+        model: Model,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: Any,
+        config: GenerateConfig,
+    ) -> None:
+        set_agent_bridge_context(AgentBridgeContext(cast(Any, kind)))
+        return None
+
+    seen: list[StageSeen] = []
+    await run_bridge_request(seen, filter=classifying_filter)
+    # marked utility, and checked as the agent turn it is
+    assert stages(seen) == {BeforeGenerate, AfterGenerate}
+    events = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    assert [(e.origin, e.utility) for e in events] == [
+        ("agent", True if kind == "utility" else None)
+    ]
 
 
 async def test_a_bridge_request_restores_the_agent_state_when_cancelled() -> None:

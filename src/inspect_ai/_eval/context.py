@@ -1,4 +1,4 @@
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from anyio.abc import TaskGroup
 
@@ -25,6 +25,9 @@ from inspect_ai.review._policy import ReviewPolicy
 from inspect_ai.util._concurrency import init_concurrency
 from inspect_ai.util._input.manager import init_human_question_manager
 from inspect_ai.util._subprocess import init_max_subprocesses
+
+if TYPE_CHECKING:
+    from inspect_sentinel._integration import HostEndpoints
 
 
 def init_runtime_context(
@@ -74,10 +77,11 @@ def init_task_context(
     sentinel: "SentinelRoot | None" = None,
     task_metadata: dict[str, Any] | None = None,
     task_description: str | None = None,
+    sentinel_endpoints: "HostEndpoints | None" = None,
 ) -> None:
     init_model_context(model, model_roles, config)
     if not have_tool_approval():
         init_tool_approval(approval)
     if not have_tool_review():
         init_tool_review(review)
-    init_sentinel(sentinel, task_metadata, task_description)
+    init_sentinel(sentinel, task_metadata, task_description, sentinel_endpoints)

@@ -9,14 +9,17 @@ from typing import Any, Callable
 import pandas as pd
 import pytest
 from pydantic import JsonValue
+from test_helpers.mm3_collision import OTHER_USER_TURN, USER_TURN
 
-from inspect_ai import eval
+from inspect_ai import Epochs, eval
 from inspect_ai._eval.task.task import Task
+from inspect_ai._util.hash import mm3_hash
 from inspect_ai.analysis import (
     EvalColumn,
     EvalInfo,
     EvalModel,
     EvalResults,
+    EvalScores,
     EventInfo,
     EventTiming,
     MessageColumns,
@@ -49,9 +52,15 @@ from inspect_ai.log import (
     read_eval_log,
     write_eval_log,
 )
-from inspect_ai.model import ChatMessage, ChatMessageUser, ModelOutput, get_model
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageUser,
+    GenerateConfig,
+    ModelOutput,
+    get_model,
+)
 from inspect_ai.model._model import requested_model
-from inspect_ai.scorer import Score, Scorer, Target, scorer
+from inspect_ai.scorer import Score, Scorer, Target, accuracy, mean, scorer
 from inspect_ai.solver import Generate, TaskState, generate, solver, use_tools
 from inspect_ai.tool import Tool, tool
 
@@ -71,6 +80,88 @@ def test_evals_df_total_samples_falls_back_to_header():
     log.total_samples = 20
     df = evals_df([log])
     assert df.iloc[0]["total_samples"] == 20
+
+
+def _dict_judge(
+    name: str, key: str = "quality", *, extra_metric: bool = False
+) -> Callable[[float], Scorer]:
+    @scorer(
+        name=name, metrics={key: [mean(), accuracy()] if extra_metric else [mean()]}
+    )
+    def judge(value: float) -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            return Score(value={key: value * state.epoch})
+
+        return score
+
+    return judge
+
+
+def _eval_score_columns(
+    tmp_path: Path, scorers: list[Scorer], epochs: Epochs | None = None
+) -> dict[str, float]:
+    eval(
+        Task(dataset=[Sample(input="a")], scorer=scorers, epochs=epochs),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path),
+    )
+    df = evals_df(tmp_path, columns=EvalScores, quiet=True)
+    return {
+        column: df[column].iloc[0]
+        for column in df
+        if isinstance(column, str) and column.startswith("score_")
+    }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_evals_df_scores_with_shared_dict_key(tmp_path: Path, reverse: bool) -> None:
+    scorers = [_dict_judge("strict_judge")(0.0), _dict_judge("lenient_judge")(1.0)]
+    if reverse:
+        scorers.reverse()
+
+    assert _eval_score_columns(tmp_path, scorers) == {
+        "score_strict_judge_quality_mean": 0.0,
+        "score_lenient_judge_quality_mean": 1.0,
+    }
+
+
+def test_evals_df_scores_with_repeated_dict_scorer(tmp_path: Path) -> None:
+    judge = _dict_judge("judge")
+
+    assert _eval_score_columns(tmp_path, [judge(0.0), judge(1.0)]) == {
+        "score_judge_quality_mean": 0.0,
+        "score_judge1_quality_mean": 1.0,
+    }
+
+
+@pytest.mark.parametrize("multiple_scorers", [False, True])
+def test_evals_df_scores_without_collisions_keep_names(
+    tmp_path: Path, multiple_scorers: bool
+) -> None:
+    scorers = [_dict_judge("judge")(0.0)]
+    expected = {"score_quality_mean": 0.0}
+    if multiple_scorers:
+        scorers.append(_dict_judge("other_judge", "helpfulness")(1.0))
+        expected["score_helpfulness_mean"] = 1.0
+
+    assert _eval_score_columns(tmp_path, scorers) == expected
+
+
+def test_evals_df_scores_with_shared_dict_key_and_reducers(tmp_path: Path) -> None:
+    scorers = [
+        _dict_judge("strict_judge", extra_metric=True)(0.0),
+        _dict_judge("lenient_judge")(1.0),
+    ]
+
+    assert _eval_score_columns(tmp_path, scorers, Epochs(2, ["mean", "max"])) == {
+        "score_strict_judge_quality_mean_mean": 0.0,
+        "score_strict_judge_quality_max_mean": 0.0,
+        "score_lenient_judge_quality_mean_mean": 1.5,
+        "score_lenient_judge_quality_max_mean": 2.0,
+        "score_quality_mean_accuracy": 0.0,
+        "score_quality_max_accuracy": 0.0,
+    }
 
 
 def test_evals_df_scores_with_reducers():
@@ -649,6 +740,54 @@ def test_evals_df_multiple_eval_logs():
     assert len(df) == 4
 
 
+def test_dataframes_resolve_eval_log_attachments(tmp_path: Path):
+    text = " ".join(["attachment content"] * 100)
+    log = eval(
+        Task(dataset=[Sample(input=text)]),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+
+    assert log.samples is not None
+    assert log.samples[0].attachments
+
+    path_content = messages_df(log.location, quiet=True)["content"].iloc[0]
+    object_content = messages_df(log, quiet=True)["content"].iloc[0]
+    assert object_content == path_content
+    assert "attachment://" not in object_content
+
+    path_input = events_df(
+        log.location,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+        quiet=True,
+    )["model_event_input"].iloc[0]
+    object_input = events_df(
+        log,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+        quiet=True,
+    )["model_event_input"].iloc[0]
+    assert object_input == path_input
+    assert "attachment://" not in object_input
+
+    path_call = events_df(
+        log.location,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+        quiet=True,
+    )["model_event_call"].iloc[0]
+    object_call = events_df(
+        log,
+        columns=EventInfo + ModelEventColumns,
+        filter=lambda e: e.event == "model",
+        quiet=True,
+    )["model_event_call"].iloc[0]
+    assert object_call == path_call
+    assert "attachment://" not in object_call
+
+
 def test_messages_df_eval_log():
     log = read_eval_log(str(SECURITY_GUIDE_LOG))
     df = messages_df(log)
@@ -734,16 +873,11 @@ def test_dataframe_functions_empty_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     log_dir = str(tmp_path)
+    monkeypatch.setenv("INSPECT_LOG_DIR", log_dir)
     eval(
         Task(),
         model="mockllm/model",
         log_dir=log_dir,
-    )
-    # list_eval_logs() reads INSPECT_LOG_DIR at import, so setting the env var
-    # here has no effect; point the default listing at log_dir directly
-    monkeypatch.setattr(
-        "inspect_ai.analysis._dataframe.util.list_eval_logs",
-        lambda: list_eval_logs(log_dir),
     )
     assert len(resolve_logs(None)) > 0
 
@@ -852,3 +986,52 @@ def test_message_render_cache_does_not_outlive_its_scope():
     message.content = "after"
     with message_render_cache():
         assert messages_as_str([message]) == "user:\nafter\n"
+
+
+def test_messages_without_ids_are_told_apart_by_their_text() -> None:
+    """Messages without an id (older logs) are the same only when their text is."""
+    from inspect_ai.analysis._dataframe.samples.table import (
+        sample_messages_from_events,
+    )
+
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content=text).model_copy(update={"id": None})
+        for text in [USER_TURN, OTHER_USER_TURN, USER_TURN]
+    ]
+    assert mm3_hash(extract.message_as_str(messages[0])) == mm3_hash(
+        extract.message_as_str(messages[1])
+    )
+    event = ModelEvent(
+        model="mockllm/model",
+        input=messages,
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=ModelOutput(),
+    )
+
+    listed = sample_messages_from_events([event], None)
+
+    assert [m.text for m in listed] == [USER_TURN, OTHER_USER_TURN]
+
+
+def test_message_id_equal_to_another_messages_text_is_kept() -> None:
+    """A message whose id equals the text of a message without an id is listed too."""
+    from inspect_ai.analysis._dataframe.samples.table import (
+        sample_messages_from_events,
+    )
+
+    without_id = ChatMessageUser(content="hello").model_copy(update={"id": None})
+    with_id = ChatMessageUser(content="other", id=extract.message_as_str(without_id))
+    event = ModelEvent(
+        model="mockllm/model",
+        input=[without_id, with_id],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=ModelOutput(),
+    )
+
+    listed = sample_messages_from_events([event], None)
+
+    assert [m.text for m in listed] == ["hello", "other"]

@@ -17,6 +17,7 @@ from inspect_ai._util.local_server import (
     start_local_server,
     terminate_process,
 )
+from inspect_ai._util.redact import redact_url
 from inspect_ai.model._chat_message import ChatMessage
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
@@ -72,7 +73,7 @@ class SGLangAPI(OpenAICompatibleAPI):
     Environment variables:
         SGLANG_BASE_URL: Base URL for an existing SGLang server
         SGLANG_API_KEY: API key for the SGLang server
-        SGLANG_DEFAULT_SERVER_ARGS: JSON string of default server args, e.g. '{"tp": 4, "max_model_len": 8192}'
+        SGLANG_DEFAULT_SERVER_ARGS: JSON string of default server args, e.g. '{"tp": 4, "context_length": 8192}'
     """
 
     def __init__(
@@ -124,7 +125,9 @@ class SGLangAPI(OpenAICompatibleAPI):
                 service="SGLang",
                 service_base_url=base_url,
             )
-            logger.info(f"Using existing SGLang server at {self.base_url}")
+            logger.info(
+                f"Using existing SGLang server at {redact_url(str(self.base_url))}"
+            )
         except PrerequisiteError:
             self.server_found = False
 

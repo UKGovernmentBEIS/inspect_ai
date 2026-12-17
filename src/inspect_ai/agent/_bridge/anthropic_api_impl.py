@@ -59,6 +59,7 @@ from inspect_ai.model._providers.anthropic import (
     anthropic_extra_body_fields,
     assistant_message_blocks,
     content_and_tool_calls_from_assistant_content_blocks,
+    deferred_tool_options,
     is_advisor_tool,
     is_bash_tool,
     is_code_execution_tool,
@@ -406,6 +407,8 @@ def tools_from_anthropic_tools(
 
     An advisor tool declaration is read into a `ToolInfo` that carries it; the
     bridge refuses it before this point (see `inspect_anthropic_api_request_impl`).
+    A client tool that sets `defer_loading` (Claude Code's tool search) keeps it
+    in `ToolInfo.options`, and the Anthropic provider sends it back.
     """
     tools: list[ToolInfo | Tool] = []
 
@@ -418,6 +421,7 @@ def tools_from_anthropic_tools(
                     parameters=ToolParams.model_validate(
                         anthropic_tool["input_schema"]
                     ),
+                    options=deferred_tool_options(anthropic_tool),
                 )
             )
         elif is_text_editor_tool(anthropic_tool):

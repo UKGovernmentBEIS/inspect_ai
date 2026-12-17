@@ -1,7 +1,8 @@
 """Cache safety for the workflows' jobs.
 
-Jobs that hold credentials, and the viewer bundle check, restore no cache.
-Every job that does not save to the Actions cache declares a cache-mode.
+Jobs that hold credentials, and the jobs that check the viewer bundle, restore
+no cache. Every job that does not save to the Actions cache declares a
+cache-mode.
 
 A malicious package installed by any job can write to the shared Actions
 cache, so a job holding secrets, an id-token or write permissions must not
@@ -9,9 +10,11 @@ restore one. The shared install actions move the uv setup behind a call, so a
 call counts as a restore from the Actions cache unless it sets
 actions-cache: none.
 
-The viewer bundle check compares the committed bundle with a fresh build. An
-earlier revision of a PR can write that PR's cache, so a restored package
-store could make the build emit the committed bundle.
+The viewer bundle check compares the committed bundle with a fresh build, in
+dist-validation and in the viewer job that each job building the distributions
+needs (the check-viewer-dist action). An earlier revision of a PR can write
+that PR's cache, so a restored package store could make the build emit the
+committed bundle.
 
 cache-mode, which the Actions cache enforces, is the only setting that stops a
 write by any step holding the Actions cache token (save-cache: false stops only
@@ -54,9 +57,15 @@ CREDENTIAL_JOBS = [
     ("sandbox-tools-publish.yml", "publish"),
 ]
 
-# dist-validation is the only check tying the committed viewer bundle, which
-# the wheel ships, to the pinned ts-mono source.
-INTEGRITY_GATE_JOBS = [("log_viewer.yml", "dist-validation")]
+# The jobs that tie the committed viewer bundle, which the wheel ships, to the
+# pinned ts-mono source: dist-validation and the callers of check-viewer-dist.
+INTEGRITY_GATE_JOBS = [
+    ("log_viewer.yml", "dist-validation"),
+    ("release.yml", "viewer"),
+    ("publish.yml", "viewer"),
+    ("release-pr-checks.yml", "viewer"),
+    ("publish-parity.yml", "viewer"),
+]
 
 # The cache-mode each job that does not save to the Actions cache must declare.
 # actions-cache none -> cache-mode none; restore-only -> a cache-mode that
@@ -69,6 +78,10 @@ CACHE_MODE_JOBS = {
     ("suppressions-comment.yml", "comment"): "none",
     ("build.yml", "slow-tool-tests-dev"): "read",
     ("log_viewer.yml", "dist-validation"): "none",
+    ("release.yml", "viewer"): "none",
+    ("publish.yml", "viewer"): "none",
+    ("release-pr-checks.yml", "viewer"): "none",
+    ("publish-parity.yml", "viewer"): "none",
 }
 NO_CACHE_MODE_JOBS = {("build.yml", "docs")}
 
@@ -89,7 +102,7 @@ def job_steps(workflow: str, job: str) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     for step in config["jobs"][job]["steps"]:
         steps.append(step)
-        # The build-dist and publish-dist composite actions (in this repo).
+        # The composite actions in this repo (build-dist, for example).
         if ".github/actions/" in step.get("uses", ""):
             action = REPO / ".github" / "actions" / step["uses"].split("/")[-1]
             steps += yaml.safe_load((action / "action.yml").read_text())["runs"][

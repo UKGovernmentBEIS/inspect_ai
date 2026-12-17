@@ -82,3 +82,11 @@ updates:
       build-toolchain:
         patterns:
           - "*"
+  # Bumps the LiteLLM proxy and Postgres images that the litellm-proxy tests
+  # run, tag and digest together.
+  - package-ecosystem: docker-compose
+    directory: "/tests/test_helpers/litellm_proxy"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

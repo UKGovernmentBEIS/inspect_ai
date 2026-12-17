@@ -2282,7 +2282,7 @@ async def test_task_complete_error_keeps_task_log(
         (record,) = [
             r for r in caplog.records if "task_complete() raised" in r.getMessage()
         ]
-        assert record.exc_info is not None
+        assert record.exc_info
         assert record.exc_info[1] is not None
         assert str(record.exc_info[1]) == "task_complete failed"
         assert any(

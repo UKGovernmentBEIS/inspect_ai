@@ -1,6 +1,6 @@
 import os
 from logging import getLogger
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import anyio
 from openai import (
@@ -13,7 +13,7 @@ from openai import (
     NotGiven,
     RateLimitError,
 )
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.chat import ChatCompletion
 from openai.types.responses import Response, ResponseCompactionItem
 from openai.types.shared_params.reasoning import Reasoning
@@ -23,6 +23,10 @@ from inspect_ai._util.http_defaults_httpx2 import default_client_kwargs
 from inspect_ai._util.logger import warn_once
 from inspect_ai.log._samples import set_active_model_event_call
 from inspect_ai.model._generate_config import has_image_output, normalized_batch_config
+from inspect_ai.model._providers._openai_timeout import (
+    openai_client_timeout,
+    openai_http_timeout,
+)
 from inspect_ai.model._providers.openai_completions import (
     generate_completions,
 )
@@ -238,8 +242,13 @@ class OpenAIAPI(ModelAPI):
         self.service_tier = service_tier
 
         # bump up default client timeout to 15 minutes for service_tier=="flex"
-        self.client_timeout = client_timeout or (
-            900.0 if self.service_tier == "flex" else None
+        resolved_timeout = openai_client_timeout(
+            client_timeout or None, model_args.pop("timeout", None)
+        )
+        self.client_timeout = (
+            resolved_timeout
+            if resolved_timeout is not None
+            else (900.0 if self.service_tier == "flex" else None)
         )
 
         # resolve the AWS region for Bedrock (also pop the aws_region model arg
@@ -282,7 +291,11 @@ class OpenAIAPI(ModelAPI):
 
         # extract http_client and api_version before storing model_args
         self.http_client = model_args.pop("http_client", None) or (
-            DefaultAsyncHttpxClient(**default_client_kwargs())
+            DefaultAsyncHttpxClient(
+                **default_client_kwargs(
+                    timeout=openai_http_timeout(self.client_timeout)
+                )
+            )
         )
         if self.is_azure():
             # resolve version
@@ -358,7 +371,11 @@ class OpenAIAPI(ModelAPI):
         super().initialize()
 
         if self.http_client.is_closed:
-            self.http_client = DefaultAsyncHttpxClient(**default_client_kwargs())
+            self.http_client = DefaultAsyncHttpxClient(
+                **default_client_kwargs(
+                    timeout=openai_http_timeout(self.client_timeout)
+                )
+            )
 
         self.client = self._create_client()
 
@@ -450,7 +467,9 @@ class OpenAIAPI(ModelAPI):
         # Call the input_tokens endpoint with reasoning settings
         response = await self.client.responses.input_tokens.count(
             model=self.api_model_name(),
-            input=padded_items,
+            # openai>=3.67 types `input` as a narrower item union that does
+            # not exist in earlier versions.
+            input=cast(Any, padded_items),
             reasoning=self._get_reasoning_params_for_config(config),
         )
 

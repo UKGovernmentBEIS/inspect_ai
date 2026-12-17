@@ -16,7 +16,11 @@ from pydantic import (
 from shortuuid import uuid
 from typing_extensions import TypedDict
 
-from inspect_ai._sentinel._config import SentinelConfig, SentinelProxy
+from inspect_ai._sentinel._config import (
+    SentinelConfig,
+    SentinelEndpointConfig,
+    SentinelProxy,
+)
 from inspect_ai._util.constants import DESERIALIZING
 from inspect_ai._util.dateutil import UtcDatetimeStr
 from inspect_ai._util.error import EvalError, exception_message
@@ -25,7 +29,9 @@ from inspect_ai._util.json import to_json_str_safe
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.metadata import MT, metadata_as
 from inspect_ai._util.model_validator import model_wrap_validator
+from inspect_ai._util.redact import redact_url
 from inspect_ai._util.rich import format_traceback
+from inspect_ai._util.url import is_http_url
 from inspect_ai.approval._policy import ApprovalPolicyConfig
 from inspect_ai.event._timeline import Timeline
 from inspect_ai.log._config_update import ConfigUpdate
@@ -1033,6 +1039,18 @@ class EvalResults(BaseModel):
         return values
 
 
+def dataset_location_for_log(location: str | None) -> str | None:
+    """`location` as an eval log records it: an HTTP URL has its credentials redacted.
+
+    Any other location is recorded as given. In a path, or in a URL of another
+    protocol (`abfs://container@account/data.csv`), an `@`, `?` or `#` need not
+    mean what it does in an HTTP URL.
+    """
+    if location and is_http_url(location.lower()):
+        return redact_url(location)
+    return location
+
+
 class EvalDataset(BaseModel):
     """Dataset used for evaluation."""
 
@@ -1041,6 +1059,10 @@ class EvalDataset(BaseModel):
 
     location: str | None = Field(default=None)
     """Dataset location (file path or remote URL)"""
+
+    @field_serializer("location")
+    def _serialize_location(self, location: str | None) -> str | None:
+        return dataset_location_for_log(location)
 
     samples: int | None = Field(default=None)
     """Number of samples in the dataset."""
@@ -1228,6 +1250,12 @@ class EvalSpec(BaseModel):
 
     model_roles: dict[str, ModelConfig | list[ModelConfig]] | None = Field(default=None)
     """Model roles (a role bound to a list of models holds a list of configs)."""
+
+    sentinel_endpoints: dict[str, SentinelEndpointConfig] | None = Field(default=None)
+    """The endpoints the eval's own host let sentinel monitors call through `Host.fetch`, by name. A sidecar's endpoints are in its record log, not here.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
 
     config: EvalConfig
     """Configuration values for eval."""

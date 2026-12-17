@@ -142,6 +142,18 @@ class TestGetModelInfo:
         assert info.knowledge_cutoff_date == knowledge_cutoff
         assert info.release_date == date(2026, 11, 17)
 
+    def test_gpt_6_3_astra_model_info(self) -> None:
+        info = get_model_info("openai/gpt-6.3-astra")
+        assert info is not None
+        assert info.model == "GPT-6.3 Astra"
+        assert info.context_length == 1050000
+        assert info.output_tokens == 128000
+        assert info.input_tokens == 922000
+        assert info.reasoning is True
+        assert info.reasoning_effort_default == "medium"
+        assert info.knowledge_cutoff_date == date(2026, 5, 18)
+        assert info.release_date == date(2026, 12, 11)
+
     def test_known_kimi_model(self):
         """Test lookup of a known Moonshot AI Kimi model."""
         info = get_model_info("moonshotai/kimi-k3")
@@ -192,6 +204,24 @@ class TestGetModelInfo:
         assert info.organization == "Mistral"
         assert info.model == "Mistral Large 4"
         assert info.context_length == 1048576
+
+    @pytest.mark.parametrize(
+        "model,display_name",
+        [
+            ("mistral-5-flash", "Mistral 5 Flash"),
+            ("mistral-5-0-flash", "Mistral 5 Flash"),
+            ("mistral-5-nano", "Mistral 5 Nano"),
+            ("mistral-5-0-nano", "Mistral 5 Nano"),
+        ],
+    )
+    def test_known_mistral_5_model(self, model, display_name):
+        """Test lookup of the Mistral 5 models and their aliases."""
+        info = get_model_info(f"mistral/{model}")
+        assert info is not None
+        assert info.model == display_name
+        assert info.context_length == 1048576
+        assert info.output_tokens == 262144
+        assert info.reasoning_effort_default == "high"
 
     def test_known_deepseek_v4_model(self):
         """Test lookup of a known DeepSeek V4 model."""

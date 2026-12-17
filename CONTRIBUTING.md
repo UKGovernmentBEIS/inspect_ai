@@ -38,6 +38,11 @@ that work right now. PRs against a deferred issue are closed automatically —
 comment on the issue with new evidence or demand if you think it should be
 revisited.
 
+Issues labeled `maintainer-only` are work we want done but have reserved for
+a maintainer, usually because it touches a design or an area we need to own
+directly. PRs against a `maintainer-only` issue are closed automatically; use
+cases and evidence are still welcome as comments on the issue.
+
 **Why:** like most open-source projects, we now receive a large volume of
 unrequested, often agent-generated PRs. Reviewing a PR is time-consuming;
 agreeing on a direction in an issue first is much easier. This policy spends
@@ -52,9 +57,12 @@ can't merge.
    failing test that ordinary use reaches — makes acceptance much more
    likely.
 3. **Maintainers triage frequently** and aim to decide within 7 days: the issue
-   is labeled `accepted`, labeled `deferred`, closed as "not planned", or
-   redirected to the extension ecosystem (see below). See
-   [What we accept](#what-we-accept) for how we decide.
+   is labeled `accepted`, labeled `maintainer-only`, labeled `deferred`,
+   closed as "not planned", or redirected to the extension ecosystem (see
+   below). See [What we accept](#what-we-accept) for how we decide. If we
+   can't decide without more from you, the issue is labeled `needs-info` with
+   a comment saying what's missing; it goes back into triage when you reply,
+   and may be closed if there is no reply after 30 days.
 4. Once your issue is `accepted`, comment to claim it, then open a PR that
    references it (`Fixes #NNN`).
 
@@ -73,7 +81,9 @@ report is correct. We accept issues that meet at least one of these:
   Tell us the last version that worked.
 - **It silently gives a wrong score.** A built-in scorer, metric or reducer,
   used as documented, produces a wrong value without an error, on input that
-  a real dataset or model could plausibly produce. We take these even when
+  a real dataset or model actually produces. Show that input in the report,
+  for example a real model completion or a row from a real dataset; an input
+  constructed to reach the code path does not count. We take these even when
   nobody has reported hitting one, because a silently wrong score is the
   failure nobody can report. Crashes, hangs, usage accounting, custom
   scorers and crafted inputs are judged by the other criteria.
@@ -82,8 +92,10 @@ Reports that are technically correct but meet none of these are usually
 labeled `deferred`. That covers most findings from reading or scanning the
 code: edge cases that need a mock model or a hand-built input to trigger,
 inconsistencies with no visible effect, and small gaps between the docs and
-the code. Deferred is not rejected. If you later hit the problem in real use,
-comment with what happened and we will look again.
+the code. Findings from reading or scanning the code are labeled `deferred`
+without individual review unless they meet the silently-wrong-score
+criterion above. Deferred is not rejected. If you later hit the problem in
+real use, comment with what happened and we will look again.
 
 Some changes make things worse even when they are correct. Tutorials and
 onboarding pages are simplified on purpose, and an extra option or warning
@@ -164,13 +176,13 @@ cd inspect_ai
 uv sync --locked
 ```
 
-`uv sync --locked` installs Inspect in editable mode with its development dependencies (the `dev` dependency group, which uv installs by default) at exactly the versions recorded in `uv.lock`. It fails if `uv.lock` is out of date with `pyproject.toml`. Inspect's dependencies are declared in `pyproject.toml`, in `dependencies` and the `optional-dependencies` extras.
+`uv sync --locked` installs Inspect in editable mode with its development dependencies (the `dev` dependency group, which uv installs by default) at exactly the versions recorded in `uv.lock`. It fails if `uv.lock` is out of date with `pyproject.toml`. The development environment needs Python 3.11.5 or later, the Python versions `uv.lock` supports (`environments` in `pyproject.toml`). Inspect's dependencies are declared in `pyproject.toml`, in `dependencies` and the `optional-dependencies` extras.
 
 [DEPENDENCIES.md](https://github.com/meridianlabs-ai/actions/blob/main/DEPENDENCIES.md) in the meridianlabs-ai/actions repository tells how Inspect and the other Inspect repositories install and change dependencies. It covers the lock file, the seven-day cooldown and its six-hour exception, emergency entries, Dependabot, the canaries, and the procedures to add or update a dependency. Follow it. This file does not repeat it. For this repository:
 
 - Model provider SDKs have a six-hour cooldown (`"6 hours"`), and Inspect's own packages (`inspect-*`) have no cooldown (`false`). Both are in `[tool.uv.exclude-newer-package]` in `pyproject.toml`.
 - `src/inspect_sandbox_tools/tests/requirements.txt` is a separate hashed lock for the `sandbox-tools-unit` CI job. Its header is the command that makes it again.
-- `src/inspect_ai/model/_model_data/sync_models.py` has its own lock. Its workflow runs uv with `--no-config`, so it does not read `pyproject.toml`. If the script locks a package that gets an emergency entry, add the same entry to the script's inline metadata. Then run `uv lock --script src/inspect_ai/model/_model_data/sync_models.py --no-config --upgrade-package <package>`. When you remove the emergency entry, put back the previous setting in the script and run that command again.
+- `src/inspect_ai/model/_model_data/sync_models.py` has its own lock. Its workflow installs the script with the uv settings in `pyproject.toml`, then runs it with `--no-config`, which does not read them. If the script locks a package that gets an emergency entry, add the same entry to the script's inline metadata, so both steps resolve with the same settings. Then run `uv lock --script src/inspect_ai/model/_model_data/sync_models.py --no-config --upgrade-package <package>`. When you remove the emergency entry, put back the previous setting in the script and run that command again.
 
 When a major or breaking model provider SDK release breaks Inspect, raise the minimum supported version instead of adding compatibility code for both versions. Users install provider SDKs themselves, so the floor they get, where one exists, is the provider's runtime minimum check (`MIN_VERSION`, usually in `src/inspect_ai/model/_providers/providers.py`): always raise it when it exists. Some providers have no runtime version check yet. `azureai()`, `nnterp()` and `transformer_lens()` only try the import and raise `pip_dependency_error`. When you first raise a floor for one of these providers, add a `verify_required_version` check with a `MIN_VERSION`. Many provider SDKs are also dev dependencies, listed in the `pyproject.toml` `dev` extra. For those, set or raise the floor there to match the runtime minimum and update `uv.lock` in the same PR. Some provider SDKs (for example `nnterp` and `transformer_lens`) aren't in `pyproject.toml` at all, so that new runtime check is then their only floor.
 
@@ -191,7 +203,7 @@ Run these as `uv run make check` and `uv run make test`, or activate the environ
 
 If any tests are failing, fix the code and run both commands again to verify. Once all the tests are passing, push your branch to GitHub.
 
-`make test` skips the gated tests: slow Docker tests, most live model-provider tests, flaky tests, and trio variants. PR CI runs only some of the slow tests and none of the live provider tests. If you change model providers, sandbox or tool code, agents, or async plumbing, run the gated tests that cover your change locally. Report the commands and results in the "Slow tests" section of the PR description. Every PR must state that you ran the tests that cover your change, including any opt-in suites (slow, API-key, Docker) that cover it, name them, and give their results. A PR without that statement is not ready for review. This applies to human contributors and AI agents alike. See [Gated tests](AGENTS.md#gated-tests-slow-api-flaky-trio) in AGENTS.md for common commands and the [slow-tests skill](.agents/skills/slow-tests/SKILL.md) for the full list of flags, directories, and requirements.
+`make test` skips the opt-in tests: slow Docker tests, most live model-provider tests, flaky tests, and trio variants. PR CI runs only some of the slow tests and none of the live provider tests. If you change model providers, sandbox or tool code, agents, or async plumbing, run the opt-in tests that cover your change locally. Report the commands and results in the "Slow tests" section of the PR description. Every PR must state that you ran the tests that cover your change, including any opt-in suites (slow, API-key, Docker) that cover it, name them, and give their results. A PR without that statement is not ready for review. This applies to human contributors and AI agents alike. See [Opt-in tests](AGENTS.md#opt-in-tests-slow-api-flaky-trio) in AGENTS.md for common commands and the [slow-tests skill](.agents/skills/slow-tests/SKILL.md) for the full list of flags, directories, and requirements.
 
 ## Creating a pull request
 

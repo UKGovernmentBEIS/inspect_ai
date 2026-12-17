@@ -683,8 +683,10 @@ For other model families, the default `max_tokens` on the `bedrock` provider is:
 | OpenAI GPT-OSS | 64,000 |
 | Amazon Nova 2 | 32,000 (no limit with `reasoning_effort="high"`, which Nova requires) |
 | Other Amazon Nova models | 10,000 |
-| Llama 3 | 4,096 (2,048 for the 8B and 70B models) |
-| Llama 4, Mistral Large, Mistral 7B | 8,192 |
+| Mistral Large 3 | 32,768 |
+| Llama 3.1 8B and 70B, Llama 3.3 70B | 8,192 |
+| Other Llama 3 models | 4,096 (2,048 for Llama 3 8B and 70B) |
+| Llama 4, other Mistral Large models, Mistral 7B | 8,192 |
 | Mixtral | 4,096 |
 | Writer Palmyra X4, X5 | 8,192 |
 | Any other family | no limit sent |
@@ -1541,7 +1543,7 @@ The `nnterp` provider works with Hugging Face models. For example:
 inspect eval arc.py --model nnterp/openai-community/gpt2
 ```
 
-The `nnterp` provider supports the following custom model args (other model args are forwarded to the constructor of the `StandardizedTransformer` class):
+The `nnterp` provider supports the following custom model args (other model args are forwarded to the constructor of the `StandardizedTransformer` class; `do_sample` is used for generation):
 
 | Model Arg | Description | Default |
 |--------------------|--------------------------|--------------------------|
@@ -1549,6 +1551,7 @@ The `nnterp` provider supports the following custom model args (other model args
 | `device_map` | Model device map. | "auto" |
 | `dtype` | Torch data type | float16 |
 | `hidden_states` | Provide hidden states in `ModelOutput.metadata` | False |
+| `do_sample` | Sample from the model distribution. Set to `False` for greedy decoding. | True |
 
 : {tbl-colwidths="\[30,45,25\]"}
 
@@ -1571,9 +1574,17 @@ eval(
 )
 ```
 
+To run greedily (for example with `temperature=0`), set `do_sample=false`:
+
+``` bash
+inspect eval arc.py --model nnterp/openai-community/gpt2 -M do_sample=false
+```
+
 ## TransformerLens {#transformer-lens}
 
 The [TransformerLens](https://github.com/neelnanda-io/TransformerLens) provider allows you to use `TransformerBridge` models with Inspect.
+
+When the tokenizer defines a non-empty chat template, the provider uses it to render the conversation and add a generation prompt. Otherwise, it sends one `role: content` line per message. Template formatting can change scores compared with earlier runs. If a template rejects a message role or turn order, the provider raises a template error. To keep the plain-text format, pass a bridge whose tokenizer has no chat template.
 
 To use the TransformerLens provider, install the `transformer_lens` package (version 4.0 or later):
 
@@ -1873,7 +1884,7 @@ A model that does not accept a conversation ending with an assistant message (as
 When the upstream model is a Gemini model (recognized by its name), requests with tools follow the native `google` provider's retry of malformed function calls:
 
 -   No function-calling hint is added to the system prompt. In live trials through the proxy, the hint made Gemini 2.5 Pro loop on repeated tool calls and did not reduce malformed calls.
--   A turn that comes back as a malformed function call is retried up to 3 times with a corrective exchange, with tool calling required when the tool choice was `auto`. LiteLLM reports Gemini's `MALFORMED_FUNCTION_CALL` as an ordinary stop, so Inspect recognizes such a turn by its shape: no text and no tool call, or text that is a function call written as code. When the retries run out, the assistant message says that it had trouble calling a function. Usage covers every attempt, and `ModelOutput.metadata` records `malformed_function_call_attempts`.
+-   A turn that comes back as a malformed function call is retried up to 3 times with a corrective exchange, with tool calling required when the tool choice was `auto`. LiteLLM reports Gemini's `MALFORMED_FUNCTION_CALL` as an ordinary stop, so Inspect recognizes such a turn by its shape: no text and no tool call, or text that is a function call written as code. LiteLLM 1.112 and later answer a turn that finished `MALFORMED_FUNCTION_CALL` with no text and no tool call with an error when it is not streamed, and Inspect retries that error the same way. Before Inspect sees the error, LiteLLM resends the request (twice by default, its `num_retries`) and the OpenAI client resends it twice more, so with default settings each of Inspect's attempts is up to 9 requests to Gemini. When the retries run out, the assistant message says that it had trouble calling a function. Usage covers every attempt the proxy reported usage for. An error reports none, so under a cost limit a turn whose every attempt ends in that error fails as unmetered, which streaming avoids. `ModelOutput.metadata` records `malformed_function_call_attempts`.
 -   Each replayed tool call carries its thought signature in `provider_specific_fields` as well as in its id. LiteLLM strips the id-embedded signature when the proxy's `model_name` does not contain "gemini" and then sends a placeholder signature, which Google documents as degrading the model.
 
 ### Grok Models {#litellm-proxy-grok}
@@ -1881,7 +1892,7 @@ When the upstream model is a Gemini model (recognized by its name), requests wit
 When the upstream model is an xAI Grok model (recognized by its name, or the `xai` provider), requests follow the native `grok` provider:
 
 -   Grok 4 and later models served directly by xAI use the Responses API (see [Responses API and Streaming](#litellm-proxy-streaming)), so their encrypted reasoning is carried from one turn to the next. On the Chat Completions API, xAI returns only a summary of the reasoning. As with the `grok` provider, any model name on LiteLLM's `xai` provider other than Grok 2 and Grok 3 (including predeployment codenames) counts as Grok 4 or later.
--   `reasoning_effort` values the model rejects are lowered: `max` to `xhigh`, and `none` is not sent.
+-   A `reasoning_effort` of `max` is sent as `xhigh`, and `none`, which Grok rejects, is not sent.
 -   Requests made within a sample carry its id in the `x-grok-conv-id` header, which keeps the sample's requests on one xAI server so that they reuse its prompt cache. The proxy forwards the header only when its config has `forward_client_headers_to_llm_api: true` under `general_settings`.
 -   xAI's context window errors end the turn with stop reason `model_length`, and its safety refusals with `content_filter`.
 
