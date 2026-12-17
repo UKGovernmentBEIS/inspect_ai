@@ -1,9 +1,12 @@
 mistral:
   display_name: Mistral
   models:
-    # Mistral 5 Flash and Nano are public previews. Their reasoning levels
-    # are low, high and max, default high (model cards on Hugging Face).
+    # Mistral 5 Flash and Nano are public previews, released 2026-12-17.
     # https://docs.mistral.ai/models/mistral-5-flash
+    # https://docs.mistral.ai/models/mistral-5-nano
+    # Reasoning levels are low, high and max, default high:
+    # https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview
+    # https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
     mistral-5-flash:
       display_name: Mistral 5 Flash
       release_date: 2026-12-17

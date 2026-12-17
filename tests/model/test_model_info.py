@@ -205,6 +205,24 @@ class TestGetModelInfo:
         assert info.model == "Mistral Large 4"
         assert info.context_length == 1048576
 
+    @pytest.mark.parametrize(
+        "model,display_name",
+        [
+            ("mistral-5-flash", "Mistral 5 Flash"),
+            ("mistral-5-0-flash", "Mistral 5 Flash"),
+            ("mistral-5-nano", "Mistral 5 Nano"),
+            ("mistral-5-0-nano", "Mistral 5 Nano"),
+        ],
+    )
+    def test_known_mistral_5_model(self, model, display_name):
+        """Test lookup of the Mistral 5 models and their aliases."""
+        info = get_model_info(f"mistral/{model}")
+        assert info is not None
+        assert info.model == display_name
+        assert info.context_length == 1048576
+        assert info.output_tokens == 262144
+        assert info.reasoning_effort_default == "high"
+
     def test_known_deepseek_v4_model(self):
         """Test lookup of a known DeepSeek V4 model."""
         info = get_model_info("deepseek/deepseek-v4-pro")
