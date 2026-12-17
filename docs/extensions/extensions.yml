@@ -105,6 +105,12 @@
   author: "[Eirik Botten Nicolaysen](https://github.com/avalyset)"
   categories: ["Analysis"]
 
+- name: "[Inspect Citations](https://github.com/ablancetheduke/inspect-citations)"
+  description: |
+    Scorers for answers that cite their sources by id: exact citation match, a no-judge check that every cited source was actually read, and a grader check that the cited source text supports the answer. Includes a helper to measure a scorer's agreement with labels.
+  author: "[ablancetheduke](https://github.com/ablancetheduke)"
+  categories: ["Analysis"]
+
 - name: "[Grader Variance](https://github.com/joanna-ciesielski/grader-variance)"
   description: |
     Grader-variance decomposition — repeatedly re-scores hash-verified frozen completions with one judge, separating grader noise from question and model-sampling variance and reporting the repeats a target dependability needs.
