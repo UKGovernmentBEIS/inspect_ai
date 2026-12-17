@@ -77,12 +77,15 @@ class FakeBatcher(Batcher[str, FakeCompletionInfo]):
         # Track batches for simulation
         self._created_batches: dict[str, list[str]] = {}  # batch_id -> request_ids
         self._batch_creation_times: dict[str, float] = {}
+        # batches already in flight when each batch was created
+        self._inflight_at_creation: list[int] = []
         self._next_batch_id = 0
 
     async def _create_batch(self, batch_requests) -> str:
         """Simulate creating a batch in an external service."""
         batch_id = f"batch-{self._next_batch_id}"
         self._next_batch_id += 1
+        self._inflight_at_creation.append(len(self._inflight_batches))
 
         # Simulate some creation delay
         await anyio.sleep(0.001)
@@ -461,7 +464,6 @@ class TestBatcher:
             num_requests = 20
 
             # All should complete successfully
-            start_time = time.time()
             results = await tg_collect(
                 [
                     lambda i=i: batcher.generate_for_request(
@@ -470,14 +472,13 @@ class TestBatcher:
                     for i in range(num_requests)
                 ]
             )
-            elapsed = time.time() - start_time
 
             assert len(results) == num_requests
             for result in results:
                 assert result.startswith("result-for-")
 
-            # Should be reasonably fast due to batching
-            assert elapsed < 2.0  # Generous upper bound
+            # Batches should be in flight together rather than sent one at a time
+            assert max(batcher._inflight_at_creation) > 0
 
             # Should have created fewer batches than requests for efficiency
             # With size=5 (min) and max_batch_request_count=10, 50 requests should create at most 10 batches
