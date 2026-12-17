@@ -70,10 +70,6 @@ from inspect_ai._util.constants import (
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import absolute_file_path, filesystem
 from inspect_ai._util.log_context import set_run_shape
-from inspect_ai._util.log_layout import (
-    checkpoint_launch_dir,
-    in_checkpoint_launch_dir,
-)
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.platform import platform_init
 from inspect_ai._util.redact import fill_redacted, redacted_names
@@ -745,9 +741,8 @@ async def eval_async(
             tg.cancel_scope.cancel()
 
     try:
-        with checkpoint_launch_dir():
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(run, tg)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run, tg)
     except Exception as ex:
         raise_unwrapped(ex, inner_exception(ex))
     except anyio.get_cancelled_exc_class():
@@ -902,7 +897,6 @@ async def _eval_async_inner(
             approval,
             sandbox,
             sample_shuffle,
-            checkpoint,
             notification,
             task_source=task_source,
             input_media_policy="trusted_pre_run",
@@ -1106,7 +1100,6 @@ async def _eval_async_inner(
             config=GenerateConfig(**kwargs),
             sandbox=sandbox,
             sample_shuffle=sample_shuffle,
-            checkpoint=checkpoint,
             cost_limit=cost_limit,
         )
         # every task name the run has seen, so `task:id` sample selectors
@@ -1292,7 +1285,6 @@ def _resolve_enqueued_tasks(
     config: GenerateConfig,
     sandbox: SandboxEnvironmentType | None,
     sample_shuffle: bool | int | None,
-    checkpoint: CheckpointConfig | None,
     cost_limit: float | None,
 ) -> list[ResolvedTask]:
     """Resolve tasks added to a running eval (via ``enqueue_task``).
@@ -1324,7 +1316,6 @@ def _resolve_enqueued_tasks(
                     resolved_roles,
                     sandbox,
                     sample_shuffle,
-                    checkpoint,
                     input_media_policy="inline_only",
                 )
             )
@@ -1713,7 +1704,6 @@ def _check_merged_log_retry(eval_log: EvalLog) -> None:
         )
 
 
-@in_checkpoint_launch_dir
 async def eval_retry_async(
     tasks: str | EvalLogInfo | EvalLog | list[str] | list[EvalLogInfo] | list[EvalLog],
     log_level: str | None = None,
@@ -2288,7 +2278,6 @@ def eval_resolve_tasks(
     approval: str | list[ApprovalPolicy] | ApprovalPolicyConfig | None,
     sandbox: SandboxEnvironmentType | None,
     sample_shuffle: bool | int | None,
-    eval_checkpoint: CheckpointConfig | None = None,
     notification: bool | str | None = None,
     task_source: TaskSource | None = None,
     input_media_policy: InputMediaPolicy = "inline_only",
@@ -2328,7 +2317,6 @@ def eval_resolve_tasks(
                     resolved_model_roles,
                     sandbox,
                     sample_shuffle,
-                    eval_checkpoint,
                     # warn once (not per model) if args can't be applied. A
                     # TaskSource already consumed task_args to build its seed
                     # (resolve_task_source), so don't warn for that path.

@@ -52,7 +52,6 @@ from inspect_ai.log._log import EvalSample, EvalSampleSummary, EvalSpec
 from inspect_ai.scorer import CORRECT, SampleScore, Score, Target, accuracy, scorer
 from inspect_ai.solver import Generate, TaskState, solver
 from inspect_ai.util import EarlyStop
-from inspect_ai.util._checkpoint._layout._paths import CheckpointNameError
 from inspect_ai.util._display import init_display_type
 
 
@@ -643,20 +642,15 @@ async def test_requeue_dry_run_does_not_accept(
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
-@pytest.mark.parametrize("refusal", ["link", "name"])
 async def test_requeue_refused_checkpoint_path_is_rejected(
-    monkeypatch: pytest.MonkeyPatch, dry_run: bool, refusal: str
+    monkeypatch: pytest.MonkeyPatch, dry_run: bool
 ) -> None:
-    """A path or name refused by the resume probe is a requeue rejection.
+    """A link refused by the resume probe is a requeue rejection.
 
     Nothing is queued.
     """
     _patch_active_samples(monkeypatch, [])
-    error: Exception = (
-        UnsafePathError("Refusing to use /x/s1__1: it is a link.")
-        if refusal == "link"
-        else CheckpointNameError("Checkpoint dir name 'a::b' holds '::'.")
-    )
+    error = UnsafePathError("Refusing to use /x/s1__1: it is a link.")
     handle = _register_requeueable(
         prior=_errored_sample(), handle=_FakeRequeueHandle(checkpoint=error)
     )

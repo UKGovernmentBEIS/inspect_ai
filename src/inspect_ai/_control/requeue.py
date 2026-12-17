@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Literal
 from typing_extensions import TypedDict
 
 from inspect_ai._util.nofollow import UnsafePathError
-from inspect_ai.util._checkpoint._layout._paths import CheckpointNameError
 
 if TYPE_CHECKING:
     from inspect_ai._control.eval_state import EvalState
@@ -239,7 +238,7 @@ async def requeue_sample(
     )
     try:
         resume = await handle.checkpoint_available(prior.id, epoch)
-    except (UnsafePathError, CheckpointNameError) as ex:
+    except UnsafePathError as ex:
         return _reject(f"sample {prior.id} (epoch {epoch}) cannot be requeued: {ex}")
     retries = len(prior.error_retries or [])
     detail: RequeueAccepted = {

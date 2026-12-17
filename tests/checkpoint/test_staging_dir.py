@@ -352,49 +352,6 @@ async def test_s3_resume_refuses_link_at_eval_staging_dir(
     assert (outside / "s1__0" / "kept").read_text() == "kept"
 
 
-@pytest.mark.parametrize("resume", [False, True])
-async def test_s3_hydrate_refuses_staging_cache_dir_holding_double_colon(
-    tmp_path: Path, mock_s3: None, resume: bool
-) -> None:
-    """An S3 eval refuses a staging path holding ``::`` before any checkpoint I/O.
-
-    The absent cache dir is not created either.
-    """
-    if os.name == "nt":
-        pytest.skip("':' is not allowed in Windows file names")
-    cache = tmp_path / "a::b"
-    with (
-        _patch_cache_dir(cache),
-        patch(
-            "inspect_ai.util._checkpoint.hydrate.ensure_sample_checkpoints_dir"
-        ) as ensure_dir,
-        pytest.raises(ValueError, match="holds '::'"),
-    ):
-        await hydrate(
-            config=ResolvedCheckpointConfig(trigger=Manual()),
-            log_location="s3://test-bucket/logs/foo.eval",
-            sample_id="s1",
-            epoch=0,
-            resume_checkpoint=ResumeCheckpoint(attempt="resume") if resume else None,
-        )
-    ensure_dir.assert_not_called()
-    assert not cache.exists()
-
-
-async def test_clear_refuses_staging_path_holding_double_colon(tmp_path: Path) -> None:
-    """Clearing refuses a staging path provisioning would refuse, removing nothing."""
-    if os.name == "nt":
-        pytest.skip("':' is not allowed in Windows file names")
-    cache = tmp_path / "a::b"
-    with _patch_cache_dir(cache):
-        staging = Path(sample_staging_dir("s3://test-bucket/logs/foo.eval", "s1", 0))
-        staging.mkdir(parents=True)
-        (staging / "kept").write_text("kept")
-        with pytest.raises(ValueError, match="holds '::'"):
-            await clear_sample_staging_dir("s3://test-bucket/logs/foo.eval", "s1", 0)
-    assert (staging / "kept").read_text() == "kept"
-
-
 @pytest.mark.parametrize("name", ["...eval", ".eval"])
 async def test_staging_refuses_log_name_that_is_not_one_component(
     cache_dir: Path, name: str
@@ -472,11 +429,14 @@ async def test_fresh_hydrate_refuses_unsafe_entry_in_reused_dir(
     assert (sample_root / "context").exists() == (entry == "in_context")
 
 
-@pytest.mark.parametrize("entry", ["in_context", "repo", "archive"])
+@pytest.mark.parametrize("entry", ["in_context", "repo", "archive", "config", "pin"])
 async def test_resume_hydrate_refuses_link_in_payload(
     tmp_path: Path, outside: Path, entry: str
 ) -> None:
-    """Resume checks the sample dir before restoring anything from it."""
+    """Resume checks the sample dir before restoring anything from it.
+
+    That includes the restic config and the strategy pin, before either is read.
+    """
     log_location = str(tmp_path / "logs" / "foo.eval")
     sample_root = tmp_path / "logs" / "foo.checkpoints" / "s1__0"
     sample_root.mkdir(parents=True)
@@ -485,12 +445,15 @@ async def test_resume_hydrate_refuses_link_in_payload(
         "in_context": sample_root / "context" / "events.json",
         "repo": sample_root / "restic" / "host",
         "archive": sample_root / "sandboxes" / "default" / "archive" / "ckpt.tar.gz",
+        "config": sample_root / "restic" / "restic-config.json",
+        "pin": sample_root / "restic" / "snapshot-strategies.json",
     }[entry]
     link.parent.mkdir(parents=True, exist_ok=True)
     _symlink(link, outside / "kept" if entry != "repo" else outside)
 
     with (
         patch("inspect_ai.util._checkpoint.hydrate._inherit_restic_config") as inherit,
+        patch("inspect_ai.util._checkpoint.hydrate.read_strategy_pin") as read_pin,
         pytest.raises(UnsafePathError, match="it is a link"),
     ):
         await hydrate(
@@ -502,4 +465,5 @@ async def test_resume_hydrate_refuses_link_in_payload(
         )
 
     inherit.assert_not_called()
+    read_pin.assert_not_called()
     assert (outside / "kept").read_text() == "kept"

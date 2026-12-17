@@ -88,12 +88,6 @@ from inspect_ai.scorer._scorer import as_scorer_spec
 from inspect_ai.solver._solver import Solver, SolverSpec
 from inspect_ai.util._anyio import inner_exception
 from inspect_ai.util._checkpoint import CheckpointConfig
-from inspect_ai.util._checkpoint._layout import (
-    prior_eval_checkpoints_dir,
-)
-from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
-    with_resolved_checkpoints_location,
-)
 from inspect_ai.util._checkpoint.config import merge_checkpoint_configs
 from inspect_ai.util._display import display_type
 from inspect_ai.util._sandbox.environment import (
@@ -219,13 +213,7 @@ async def eval_run(
 
         # create run tasks
         task_run_options: list[TaskRunOptions] = []
-        # a relative checkpoints location is resolved here, against the eval's
-        # working directory, before the per-task chdir below
-        resolved_eval_checkpoint = with_resolved_checkpoints_location(eval_checkpoint)
         for resolved_task in resolved_tasks:
-            resolved_task_checkpoint = with_resolved_checkpoints_location(
-                resolved_task.checkpoint
-            )
             # the logger's constructor reads the git context and relative
             # paths against the process directory; nothing here awaits, so no
             # other coroutine sees the change
@@ -488,8 +476,8 @@ async def eval_run(
                         model=resolved_task.model,
                         model_roles=resolved_task.model_roles,
                         sandbox=resolved_task.sandbox,
-                        checkpoint=resolved_task_checkpoint,
-                        eval_checkpoint=resolved_eval_checkpoint,
+                        checkpoint=resolved_task.checkpoint,
+                        eval_checkpoint=eval_checkpoint,
                         logger=logger,
                         eval_wd=eval_wd,
                         config=task_eval_config,
@@ -1199,11 +1187,7 @@ async def dispatch_tasks(
                                     result,
                                     failed_log_info,
                                     options.task.dataset,
-                                    prior_eval_checkpoints_dir(
-                                        failed_location,
-                                        options.checkpoint,
-                                        options.eval_checkpoint,
-                                    ),
+                                    failed_location,
                                 )
                             else:
                                 log.info(

@@ -89,7 +89,6 @@ from ._layout.sample_checkpoints_dir import (
 from ._layout.schemas import Checkpoint, ResticConfig
 from ._layout.staging_dir import (
     RESTIC_CONFIG_SUBPATH,
-    check_sample_staging_dir,
     clear_sample_staging_dir,
     ensure_context_dir,
     ensure_sample_staging_dir,
@@ -292,8 +291,6 @@ async def hydrate(
     )
     if not resume_checkpoint:
         _warn_if_sample_dir_renamed(sample_id)
-    if is_remote_destination(new_eval_checkpoints_dir):
-        check_sample_staging_dir(log_location, sample_id, epoch)
     new_sample_checkpoints_dir = await ensure_sample_checkpoints_dir(
         new_eval_checkpoints_dir, sample_id, epoch
     )

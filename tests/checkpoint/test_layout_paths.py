@@ -118,12 +118,13 @@ def test_sample_dir_segment_hashes_over_long_ids(sample_id: str) -> None:
     assert len(f"{segment}__{10**6}".encode()) < 255
 
 
-def test_sample_dir_segment_refuses_chain_syntax() -> None:
-    """An id whose dir name would hold ``::`` (read by fsspec as a chain) is refused."""
-    with pytest.raises(ValueError, match="holds '::'"):
-        sample_dir_segment("a::b")
-    # a hashed name does not keep the colons
-    assert "::" not in sample_dir_segment("x/a::b")
+@pytest.mark.parametrize("sample_id", ["a::b", "x/a::b", "::"])
+def test_sample_dir_segment_hashes_chain_syntax(sample_id: str) -> None:
+    """An id holding ``::`` (read by fsspec as a chain) gets a hashed name without it."""
+    segment = sample_dir_segment(sample_id)
+    assert "::" not in segment
+    assert "~" in segment
+    assert segment != sample_dir_segment(sample_id + "x")
 
 
 @pytest.mark.parametrize("sample_id", [0, 1, 42, 10**12, -1])

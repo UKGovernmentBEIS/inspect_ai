@@ -37,12 +37,7 @@ from inspect_ai._util.nofollow import UnsafePathError, is_link
 from .._async_fs import async_mkdir, check_adoptable_dir, require_plain_local
 from ._paths import sample_dir_segment
 from .schemas import Checkpoint, ResticConfig
-from .staging_dir import (
-    clear_sample_staging_dir,
-    is_remote_destination,
-    restic_config_path,
-    restic_dir,
-)
+from .staging_dir import clear_sample_staging_dir, restic_config_path, restic_dir
 
 logger = getLogger(__name__)
 
@@ -236,14 +231,12 @@ async def delete_sample_checkpoints_dir(
     first, newest first: they are the dir's commit point, so an
     interrupted delete leaves at most an older checkpoint behind. The
     host-local staging dir a remote destination stages through is
-    cleared too, so fresh provisioning starts from nothing on both sides;
-    a local ``eval_dir`` has no staging dir to clear.
+    cleared too, so fresh provisioning starts from nothing on both sides.
     A local ``eval_dir`` is a plain path; a ``file://`` or ``local://`` URI
     raises ``ValueError`` before anything is deleted.
     """
     require_plain_local("checkpoint delete", eval_dir)
-    if is_remote_destination(eval_dir):
-        await clear_sample_staging_dir(log_location, sample_id, epoch)
+    await clear_sample_staging_dir(log_location, sample_id, epoch)
     await _delete_tree_checkpoints_first(
         sample_checkpoints_dir(eval_dir, sample_id, epoch), eval_dir=False
     )

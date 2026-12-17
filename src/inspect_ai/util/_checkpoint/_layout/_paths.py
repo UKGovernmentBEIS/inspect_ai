@@ -95,10 +95,11 @@ def sample_dir_segment(sample_id: int | str) -> str:
     """Return the single directory-name segment for a sample id.
 
     An id whose ``str()`` is a single path component (per
-    :func:`contained_component`), does not contain the reserved ``~``,
-    and is at most 200 UTF-8 bytes passes through unchanged, so such an
-    id keeps its name and its existing checkpoint dirs stay resumable.
-    Anything else (an id with a slash, a backslash, NUL or ``~``, an
+    :func:`contained_component`), does not contain the reserved ``~`` or
+    ``::`` (a chained URL to fsspec), and is at most 200 UTF-8 bytes passes
+    through unchanged, so such an id keeps its name and its existing
+    checkpoint dirs stay resumable.
+    Anything else (an id with a slash, a backslash, NUL, ``::`` or ``~``, an
     empty id, ``.``/``..``, or an id over 200 bytes, even one that
     previously fit under NAME_MAX) becomes
     ``safe_filename(id)[:64] + "~" + sha256(id)[:12]``:
@@ -111,15 +112,10 @@ def sample_dir_segment(sample_id: int | str) -> str:
     resume lookup (``resolve_resume_checkpoint`` via
     ``sample_checkpoints_dir``) derive the dir name here, so they agree
     by construction.
-
-    Raises:
-        CheckpointNameError: The segment holds ``::``, which fsspec reads
-            as a chained URL, so checkpoint files and the native checks
-            would use different paths.
     """
     text = str(sample_id)
     if _is_passthrough_segment(text):
-        return _refuse_chain(text, text)
+        return text
     # `surrogatepass` only here: a lone surrogate never passes through (the
     # filesystem could not encode it as a name), but it still needs a
     # deterministic hash.
@@ -129,27 +125,11 @@ def sample_dir_segment(sample_id: int | str) -> str:
     # leading `-`/`_` and prepends `_` to a hidden name, so strip that
     # debris (e.g. `../../escape` reads `escape~<hash>`, not `_.._.._escape~...`).
     prefix = safe_filename(text).lstrip("._-")
-    return _refuse_chain(
-        f"{prefix[:_SAFE_PREFIX_LEN] or 'id'}{_HASH_JOINER}{digest[:_HASH_LEN]}", text
-    )
-
-
-class CheckpointNameError(ValueError):
-    """A sample id has no usable checkpoint directory name."""
-
-
-def _refuse_chain(segment: str, sample_id: str) -> str:
-    if "::" in segment:
-        raise CheckpointNameError(
-            f"Sample id {sample_id!r} cannot be checkpointed: its checkpoint "
-            f"directory name {segment!r} holds '::', which fsspec reads as a "
-            "chained URL."
-        )
-    return segment
+    return f"{prefix[:_SAFE_PREFIX_LEN] or 'id'}{_HASH_JOINER}{digest[:_HASH_LEN]}"
 
 
 def _is_passthrough_segment(text: str) -> bool:
-    if _HASH_JOINER in text:
+    if _HASH_JOINER in text or "::" in text:
         return False
     try:
         encoded = text.encode("utf-8")

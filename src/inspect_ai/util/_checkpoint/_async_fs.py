@@ -47,13 +47,12 @@ def is_local_path(path: str) -> bool:
 
 
 def require_plain_local(action: str, *paths: str) -> None:
-    """Raise ``ValueError`` for a local URI or a chained URL among ``paths``.
+    """Raise ``ValueError`` for a local URI among ``paths``.
 
     Checkpoint steps check and use a local side as a plain path, as
     ``eval_checkpoints_dir`` returns it. A ``file:`` or ``local:`` URI, in
-    any spelling, or a local path holding ``::`` (a chained URL to fsspec)
-    would be read differently by fsspec and by the native checks, so it is
-    refused.
+    any spelling, would be read differently by fsspec and by the native
+    checks, so it is refused.
     """
     for path in paths:
         if url_protocol(path) in ("file", "local") or path.startswith(
@@ -62,10 +61,6 @@ def require_plain_local(action: str, *paths: str) -> None:
             raise ValueError(
                 f"{action}: {path} is a local URI; expected a plain path "
                 "(see eval_checkpoints_dir)."
-            )
-        if is_local_path(path) and "::" in path:
-            raise ValueError(
-                f"{action}: {path} holds '::', which fsspec reads as a chained URL."
             )
 
 

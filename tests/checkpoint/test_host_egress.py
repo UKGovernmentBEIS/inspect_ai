@@ -262,6 +262,18 @@ async def test_egress_refuses_link_at_staged_file(
     assert list(dest.iterdir()) == []
 
 
+async def test_egress_refuses_link_at_already_shipped_name(
+    staging: Path, dest: Path, outside: Path
+) -> None:
+    """A link swapped in at a name the manifest lists as shipped is still refused."""
+    _write(staging / "restic" / "host" / "keys" / "k1")
+    await host_egress(staging_dir=str(staging), destination_dir=str(dest))
+    (staging / "restic" / "host" / "keys" / "k1").unlink()
+    _symlink(staging / "restic" / "host" / "keys" / "k1", outside / "target")
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        await host_egress(staging_dir=str(staging), destination_dir=str(dest))
+
+
 async def test_egress_refuses_link_at_staged_directory(
     staging: Path, dest: Path, outside: Path
 ) -> None:

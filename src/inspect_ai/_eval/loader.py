@@ -36,10 +36,6 @@ from inspect_ai.scorer._scorer import Scorer, ScorerSpec, scorer_create
 from inspect_ai.solver._constants import SOLVER_ALL_PARAMS_ATTR
 from inspect_ai.solver._solver import Solver, SolverSpec
 from inspect_ai.util import SandboxEnvironmentSpec, SandboxEnvironmentType
-from inspect_ai.util._checkpoint._layout import (
-    prior_eval_checkpoints_dir,
-)
-from inspect_ai.util._checkpoint.config import CheckpointConfig
 from inspect_ai.util._sandbox.compose import (
     is_docker_compatible_config,
     is_docker_compatible_sandbox_type,
@@ -98,7 +94,6 @@ def resolve_tasks(
     model_roles: dict[str, Model | list[Model]] | None,
     sandbox: SandboxEnvironmentType | None,
     sample_shuffle: bool | int | None,
-    eval_checkpoint: CheckpointConfig | None = None,
     warn_unconsumed_task_args: bool = False,
     input_media_policy: InputMediaPolicy = "inline_only",
 ) -> list[ResolvedTask]:
@@ -157,7 +152,6 @@ def resolve_tasks(
             sample_shuffle=sample_shuffle,
             model=model,
             model_roles=model_roles,
-            eval_checkpoint=eval_checkpoint,
         )
 
     # simple cases of passing us Task objects -- task_args are never applied
@@ -327,7 +321,6 @@ def resolve_previous_tasks(
     sample_shuffle: bool | int | None,
     model: Model,
     model_roles: dict[str, Model | list[Model]] | None,
-    eval_checkpoint: CheckpointConfig | None = None,
 ) -> list[ResolvedTask]:
     result = []
     for sequence, task in enumerate(tasks):
@@ -357,7 +350,6 @@ def resolve_previous_tasks(
                     model_roles,
                     previous_task,
                     sequence,
-                    eval_checkpoint,
                 )
             )
     return result
@@ -431,7 +423,6 @@ def resolve_previous_task(
     model_roles: dict[str, Model | list[Model]] | None,
     previous_task: PreviousTask,
     sequence: int,
-    eval_checkpoint: CheckpointConfig | None = None,
 ) -> ResolvedTask:
     # carry token usage forward from the prior log so cumulative totals stay
     # accurate across retries. Deep-copy so the prior log is never mutated.
@@ -444,14 +435,6 @@ def resolve_previous_task(
     )
 
     _retain_untrusted_content(loaded_task, previous_task.log)
-
-    # a log read from a byte stream has no location: there is no companion
-    # dir to resume from, and an empty path would resolve to the current dir
-    prior_location = (
-        previous_task.log_info.name
-        if previous_task.log_info is not None
-        else previous_task.log.location
-    )
 
     return ResolvedTask(
         task=loaded_task,
@@ -470,11 +453,9 @@ def resolve_previous_task(
             previous_task.log,
             previous_task.log_info,
             loaded_task.dataset,
-            prior_eval_checkpoints_dir(
-                prior_location, loaded_task.checkpoint, eval_checkpoint
-            )
-            if prior_location
-            else None,
+            previous_task.log_info.name
+            if previous_task.log_info is not None
+            else previous_task.log.location,
         ),
         initial_model_usage=initial_model_usage,
         initial_role_usage=initial_role_usage,

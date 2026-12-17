@@ -509,36 +509,6 @@ async def test_copy_refuses_local_uris(
     assert not dest_eval.exists()
 
 
-@pytest.mark.parametrize("level", ["sample", "payload"])
-async def test_copy_refuses_entry_fsspec_would_read_as_chained_url(
-    tmp_path: Path, level: str
-) -> None:
-    """A listed entry whose joined local path holds ``::`` is refused.
-
-    fsspec would read that path as a chained URL, so the checked tree and
-    the copied one would differ. Nothing is created for it.
-    """
-    if os.name == "nt":
-        pytest.skip("':' is not allowed in Windows file names")
-    source_eval = tmp_path / "old.checkpoints"
-    dest_eval = tmp_path / "new.checkpoints"
-    if level == "sample":
-        _build_payload(source_eval / "a::b__1", checkpoint_ids=[1])
-        with pytest.raises(ValueError, match="chained URL"):
-            await copy_resume_payloads(
-                source_eval_dir=str(source_eval), destination_eval_dir=str(dest_eval)
-            )
-        assert list(dest_eval.iterdir()) == []
-    else:
-        _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
-        (source_eval / "s1__1" / "restic" / "x::y").write_text("data")
-        with pytest.raises(ValueError, match="chained URL"):
-            await resume_copy.copy_payload_files(
-                str(source_eval / "s1__1"), str(dest_eval / "s1__1")
-            )
-        assert not dest_eval.exists()
-
-
 async def test_copied_sample_dirs_are_used_by_the_resumed_attempt(
     tmp_path: Path,
 ) -> None:
