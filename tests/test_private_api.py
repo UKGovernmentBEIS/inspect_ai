@@ -6,7 +6,6 @@ import subprocess
 import sys
 import tokenize
 from collections.abc import Iterator
-from functools import cache
 from importlib.machinery import PathFinder
 from pathlib import Path
 
@@ -116,12 +115,6 @@ def _script_modules(file: Path) -> set[str]:
     return {path.stem for path in file.parent.glob("_*.py")}
 
 
-@cache
-def _parse(file: Path) -> tuple[str, ast.Module]:
-    source = file.read_text()
-    return source, ast.parse(source)
-
-
 def _noqa_lines(source: str, code: str) -> set[int]:
     """Lines whose comment suppresses `code`, read as ruff and the suppression ledger read them."""
     return {
@@ -136,7 +129,6 @@ def _noqa_lines(source: str, code: str) -> set[int]:
     }
 
 
-@cache
 def _own_names() -> set[str]:
     """Names declared (as modules, functions, classes or assignments) in our code."""
     roots = [REPO_ROOT / "src"] + [
@@ -147,7 +139,7 @@ def _own_names() -> set[str]:
     ]
     files = [file for root in roots for file in root.rglob("*.py")]
     return {file.stem for file in files} | {
-        name for file in files for name in _declared_names(_parse(file)[1])
+        name for file in files for name in _declared_names(ast.parse(file.read_bytes()))
     }
 
 
@@ -206,8 +198,10 @@ def test_no_new_third_party_private_import() -> None:
     offenders = [
         f"{file.relative_to(REPO_ROOT)}:{line}: {name}"
         for file in (REPO_ROOT / "src").rglob("*.py")
-        for source, tree in [_parse(file)]
-        for lines, name in _private_imports(tree, own | _script_modules(file))
+        for source in [file.read_text()]
+        for lines, name in _private_imports(
+            ast.parse(source), own | _script_modules(file)
+        )
         if not lines & _noqa_lines(source, "PLC2701")
         for line in [min(lines)]
     ]
