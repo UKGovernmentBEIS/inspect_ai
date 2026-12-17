@@ -23,7 +23,7 @@ def f1(
 
     Args:
        answer_fn: Custom function to extract the answer from the completion (defaults to using the completion).
-       stop_words: Stop words to include in answer tokenization.
+       stop_words: Stop words to exclude from answer tokenization.
     """
 
     async def score(state: TaskState, target: Target) -> Score:
@@ -75,10 +75,17 @@ def max_f1_score(
     # Find the maximum F1 score for this answer
     max_f1 = 0.0
     for target in targets:
-        # A target with no words after normalization (e.g. "a", "the")
-        # carries no scorable content; skip it like an empty target.
+        # A target with no words after normalization (e.g. "-", or only stop
+        # words) carries no scorable content; skip it like an empty target.
         if _to_word_counts(target, stop_words):
             f1_score = compute_f1(answer, target, stop_words)
+            max_f1 = max(max_f1, f1_score)
+        elif target_articles := _only_articles(target, stop_words):
+            # A target of only articles (e.g. the letter "A") still has
+            # content: its articles are compared with an answer of only
+            # articles.
+            answer_articles = _only_articles(answer, stop_words)
+            f1_score = _f1(Counter(answer_articles), Counter(target_articles))
             max_f1 = max(max_f1, f1_score)
     return round(max_f1, 2)
 
@@ -89,10 +96,16 @@ def max_exact_score(answer: str, targets: List[str]) -> float:
     answer_norm = _normalize(answer)
     for target in targets:
         target_norm = _normalize(target)
-        # Skip targets with no content after normalization (e.g. "a",
-        # "the", "-"): an empty normalized target must never match.
+        # Skip targets with no content after normalization (e.g. "-"): an
+        # empty normalized target must never match.
         if target_norm:
             exact_score = 1.0 if target_norm == answer_norm else 0.0
+            max_exact = max(max_exact, exact_score)
+        elif not answer_norm and (target_articles := _only_articles(target)):
+            # A target of only articles (e.g. the letter "A") still has
+            # content: it matches an answer of the same articles and nothing
+            # else.
+            exact_score = 1.0 if target_articles == _only_articles(answer) else 0.0
             max_exact = max(max_exact, exact_score)
     return max_exact
 
@@ -103,6 +116,22 @@ def compute_f1(answer: str, target: str, stop_words: list[str] | None = None) ->
     target_words = _to_word_counts(target, stop_words)
 
     return _f1(answer_words=answer_words, target_words=target_words)
+
+
+def _only_articles(text: str, stop_words: list[str] | None = None) -> list[str]:
+    """Return the articles of a text that is made of nothing else.
+
+    The letter "A" (a multiple-choice key, a grade, a blood type) reads as an
+    article, so `_normalize()` leaves nothing of it to compare. Returns an
+    empty list for a text with other words, or with no articles. Articles
+    configured as stop words are left out.
+    """
+    if _normalize(text):
+        return []
+    stops = [_normalize_token(word, keep_articles=True) for word in stop_words or []]
+    # with nothing left by _normalize(), every token is an article or empty
+    words = [_normalize_token(token, keep_articles=True) for token in _tokenize(text)]
+    return [word for word in words if word and word not in stops]
 
 
 def _to_word_counts(answer: str, stop_words: list[str] | None = None) -> Counter[str]:
@@ -142,7 +171,9 @@ def _remove_punc(text: str) -> str:
     # from the finite-number check above — strip the boundary and re-check
     stripped = strip_punctuation(text)
     if is_finite_number(stripped):
-        return stripped
+        # a minus directly before the number is its sign, not punctuation
+        leading = text[: text.index(stripped)]
+        return f"-{stripped}" if leading.endswith("-") else stripped
     return "".join(ch for ch in text if ch not in string.punctuation)
 
 
@@ -158,7 +189,30 @@ def _normalize_number(text: str) -> str:
 
 
 def _tokenize(text: str) -> List[str]:
-    return re.split(" |-", text)
+    # split on whitespace and hyphens, except a minus sign that opens a number
+    # ("-5", "(-5)", "((-5))"); a minus after a word and any run of opening
+    # brackets ("f(-1)", "f([-1])") still splits, as before. Any whitespace
+    # character separates tokens, so stop words after a newline or tab are
+    # removed like the ones after a space.
+    tokens = []
+    start = 0
+    for match in re.finditer(r"\s|-", text):
+        index = match.start()
+        if text[index] == "-" and _is_minus_sign(text, index):
+            continue
+        tokens.append(text[start:index])
+        start = index + 1
+    tokens.append(text[start:])
+    return tokens
+
+
+def _is_minus_sign(text: str, index: int) -> bool:
+    if not re.match(r"-\.?\d", text[index:]):
+        return False
+    before = index
+    while before > 0 and text[before - 1] in "([{":
+        before -= 1
+    return before == 0 or text[before - 1].isspace()
 
 
 def _normalize(text: str, stop_words: list[str] | None = None) -> str:
@@ -184,9 +238,10 @@ def _normalize(text: str, stop_words: list[str] | None = None) -> str:
     return normalized
 
 
-def _normalize_token(token: str) -> str:
+def _normalize_token(token: str, *, keep_articles: bool = False) -> str:
     token = _remove_punc(token.casefold())
     token = _normalize_number(token)
-    token = _remove_articles(token)
+    if not keep_articles:
+        token = _remove_articles(token)
     token = _normalize_whitespace(token)
     return token

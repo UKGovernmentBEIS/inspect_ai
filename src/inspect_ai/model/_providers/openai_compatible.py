@@ -1,9 +1,8 @@
 import os
 from collections.abc import AsyncIterable
 from logging import getLogger
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 
-import httpx2
 from openai import (
     APIError,
     APIStatusError,
@@ -13,7 +12,7 @@ from openai import (
     PermissionDeniedError,
     UnprocessableEntityError,
 )
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN, NotGiven  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.chat import (
     ChatCompletion,
     ChatCompletionChunk,
@@ -26,10 +25,15 @@ from inspect_ai._util.logger import warn_once
 from inspect_ai.log._samples import set_active_model_event_call
 from inspect_ai.model._openai import (
     chat_choices_from_openai,
+    chat_completion_stream_receipt,
     openai_chat_completion_stream_final,
     openai_classify_retry,
 )
 from inspect_ai.model._openai_responses import ResponsesModelInfo
+from inspect_ai.model._providers._openai_timeout import (
+    openai_client_timeout,
+    openai_http_timeout,
+)
 from inspect_ai.model._providers.openai_responses import generate_responses
 from inspect_ai.model._providers.util.chatapi import (
     ChatAPIHandler,
@@ -41,7 +45,7 @@ from inspect_ai.model._providers.util.llama31 import Llama31Handler
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util._json import JSON_SCHEMA_EXTENDED_FIELDS
 
-from ..._util.http_defaults_httpx2 import connect_timeout, default_client_kwargs
+from ..._util.http_defaults_httpx2 import default_client_kwargs
 from .._chat_message import ChatMessage, ChatMessageTool
 from .._generate_config import GenerateConfig
 from .._model import ModelAPI, RetryDecision
@@ -49,10 +53,6 @@ from .._model_call import ModelCall, as_error_response
 from .._model_output import ChatCompletionChoice, ModelOutput
 from .._openai import (
     OpenAIResponseError,
-    always_reasons_model,
-    is_gpt_5_model,
-    is_gpt_5_plus_model,
-    is_o_series_model,
     messages_to_openai,
     model_output_from_openai,
     needs_max_completion_tokens,
@@ -63,6 +63,13 @@ from .._openai import (
     openai_handle_stream_error,
     openai_media_filter,
     reasons_by_default_model,
+)
+from .._openai_models import (
+    TopEffort,
+    always_reasons_model,
+    is_gpt_5_model,
+    is_gpt_5_plus_model,
+    is_o_series_model,
     supports_native_max_reasoning_effort,
 )
 from .._stream import model_stream_requested
@@ -73,6 +80,13 @@ from .util import (
 )
 
 logger = getLogger(__name__)
+
+
+class PromptCacheParams(NamedTuple):
+    """`prompt_cache_key` and `prompt_cache_retention` for a Responses request."""
+
+    key: str | NotGiven
+    retention: str | NotGiven
 
 
 class OpenAICompatibleAPI(ModelAPI):
@@ -129,8 +143,15 @@ class OpenAICompatibleAPI(ModelAPI):
                 )
 
         # use service prefix to lookup base_url
+        base_url_var = f"{service_env_name}_BASE_URL"
+        # a sentinel sidecar is looked for only behind a URL someone set, as
+        # an argument or in the environment, never the service's own address
+        # (which a subclass may pass as the base_url argument too)
+        set_url = model_base_url(base_url, [base_url_var])
+        self._explicit_base_url: str | None = (
+            set_url if set_url is not None and set_url != service_base_url else None
+        )
         if not self.base_url:
-            base_url_var = f"{service_env_name}_BASE_URL"
             self.base_url = model_base_url(base_url, [base_url_var]) or service_base_url
             if not self.base_url:
                 raise environment_prerequisite_error(
@@ -157,7 +178,9 @@ class OpenAICompatibleAPI(ModelAPI):
         self.strict_tools = strict_tools
 
         # store client_timeout for http client creation
-        self.client_timeout = client_timeout
+        self.client_timeout = openai_client_timeout(
+            client_timeout, model_args.pop("timeout", None)
+        )
 
         # store http_client and model_args for reinitialization
         self.http_client = model_args.pop("http_client", self._create_http_client())
@@ -172,18 +195,9 @@ class OpenAICompatibleAPI(ModelAPI):
         # than hand-building one: a client and its config objects must be the
         # same httpx flavor — a mismatch silently corrupts the timeout config
         # (#4837). Our kwargs win over its setdefaults.
-        if self.client_timeout is not None:
-            # client_timeout is the overall budget and must not shorten the
-            # connect deadline.
-            return DefaultAsyncHttpxClient(
-                **default_client_kwargs(
-                    timeout=httpx2.Timeout(
-                        timeout=self.client_timeout,
-                        connect=max(self.client_timeout, connect_timeout()),
-                    )
-                )
-            )
-        return DefaultAsyncHttpxClient(**default_client_kwargs())
+        return DefaultAsyncHttpxClient(
+            **default_client_kwargs(timeout=openai_http_timeout(self.client_timeout))
+        )
 
     def _create_client(self) -> AsyncOpenAI:
         return AsyncOpenAI(
@@ -214,6 +228,15 @@ class OpenAICompatibleAPI(ModelAPI):
     async def aclose(self) -> None:
         await self.client.close()
 
+    async def proxy_endpoint(self) -> tuple[AsyncOpenAI, str] | None:
+        """The SDK client and the base URL a sentinel sidecar may sit behind: the URL someone set, or None where the model is called at its provider's own address.
+
+        Awaited, so a provider that builds its client lazily may do that here as it does before a generate.
+        """
+        if self._explicit_base_url is None:
+            return None
+        return self.client, self._explicit_base_url
+
     def uses_responses_api(self, tools: list[ToolInfo], config: GenerateConfig) -> bool:
         """Whether `generate()` sends a request with these tools to the Responses API."""
         return bool(self.responses_api)
@@ -228,8 +251,7 @@ class OpenAICompatibleAPI(ModelAPI):
         tools, tool_choice, config = self.resolve_tools(tools, tool_choice, config)
 
         if self.uses_responses_api(tools, config):
-            # supports_explicit_prompt_cache intentionally left False: other
-            # OpenAI-compatible providers' support for these fields is unverified.
+            prompt_cache = self.prompt_cache_params(config)
             return await generate_responses(
                 client=self.client,
                 http_hooks=self._http_hooks,
@@ -241,8 +263,8 @@ class OpenAICompatibleAPI(ModelAPI):
                 config=config,
                 background=None,
                 service_tier=None,
-                prompt_cache_key=NOT_GIVEN,
-                prompt_cache_retention=NOT_GIVEN,
+                prompt_cache_key=prompt_cache.key,
+                prompt_cache_retention=prompt_cache.retention,
                 safety_identifier=NOT_GIVEN,
                 responses_store=self.responses_store,
                 synthesize_phase=self.responses_phase,
@@ -267,7 +289,10 @@ class OpenAICompatibleAPI(ModelAPI):
                 input = chat_api_messages_for_handler(input, tools, handler)
 
             # allocate request_id (so we can see it from ModelCall)
-            with self._http_hooks.request() as request_id:
+            with (
+                self._http_hooks.request() as request_id,
+                chat_completion_stream_receipt() as receipt,
+            ):
                 # get completion params (slice off service from model name)
                 completion_params = self.completion_params(
                     config=config,
@@ -342,7 +367,9 @@ class OpenAICompatibleAPI(ModelAPI):
                         as_error_response(ex.body),
                         self._http_hooks.end_request(request_id),
                     )
-                    return self.handle_bad_request(ex), model_call
+                    handled = self.handle_bad_request(ex)
+                    receipt.settle(handled)
+                    return handled, model_call
                 except APIStatusError as ex:
                     # 413 (payload too large) has no dedicated SDK exception type but
                     # is a bad-request-class error (e.g. CloudFlare signals context
@@ -352,7 +379,9 @@ class OpenAICompatibleAPI(ModelAPI):
                             as_error_response(ex.body),
                             self._http_hooks.end_request(request_id),
                         )
-                        return self.handle_bad_request(ex), model_call
+                        handled = self.handle_bad_request(ex)
+                        receipt.settle(handled)
+                        return handled, model_call
                     raise
                 except APIError as ex:
                     output = self.handle_stream_error(ex)
@@ -362,6 +391,7 @@ class OpenAICompatibleAPI(ModelAPI):
                         as_error_response(ex.body),
                         self._http_hooks.end_request(request_id),
                     )
+                    receipt.settle(output)
                     return output, model_call
 
     def resolve_tools(
@@ -418,6 +448,10 @@ class OpenAICompatibleAPI(ModelAPI):
         return decision if decision is not None else RetryDecision.no()
 
     @override
+    def _client_endpoint(self) -> str | None:
+        return str(self.client.base_url)
+
+    @override
     def connection_key(self) -> str:
         """Scope adaptive concurrency per (key, model).
 
@@ -472,6 +506,16 @@ class OpenAICompatibleAPI(ModelAPI):
             params["max_completion_tokens"] = params.pop("max_tokens")
 
         return params
+
+    def prompt_cache_params(self, config: GenerateConfig) -> PromptCacheParams:
+        """`prompt_cache_key` and `prompt_cache_retention` for a Responses request.
+
+        Not sent by default: other OpenAI-compatible providers' support for
+        these fields is unverified. A provider that documents them overrides
+        this. Explicit cache breakpoints (`supports_explicit_prompt_cache`) are
+        not enabled for any OpenAI-compatible provider.
+        """
+        return PromptCacheParams(key=NOT_GIVEN, retention=NOT_GIVEN)
 
     def request_headers(self, config: GenerateConfig) -> dict[str, str]:
         """Provider-specific headers to send with this request.
@@ -644,6 +688,9 @@ class ModelInfo(ResponsesModelInfo):
         if self._supports_max_reasoning_effort is not None:
             return self._supports_max_reasoning_effort
         return supports_native_max_reasoning_effort(self.model_family)
+
+    def top_reasoning_effort(self) -> TopEffort:
+        return "max" if self.supports_max_reasoning_effort() else "xhigh"
 
     def reasons_by_default(self) -> bool:
         return reasons_by_default_model(self.model_family) and not self.is_gpt_5_chat()

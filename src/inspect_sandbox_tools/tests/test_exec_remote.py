@@ -24,6 +24,20 @@ LONG_RUNNING_SLEEP_SECONDS = 10
 NONEXISTENT_PID = 99999
 
 
+def joined(result: dict[str, Any], ack_seq: int = 0) -> dict[str, Any]:
+    """A reply with its output chunks joined into `stdout` and `stderr`.
+
+    `seq` is the highest chunk seq, or `ack_seq` when the reply has no chunks.
+    """
+    chunks = result["chunks"]
+    return {
+        **result,
+        "seq": max([ack_seq, *(chunk["seq"] for chunk in chunks)]),
+        "stdout": "".join(chunk["stdout"] for chunk in chunks),
+        "stderr": "".join(chunk["stderr"] for chunk in chunks),
+    }
+
+
 def poll_until_complete(
     rpc_client: RpcClient,
     pid: int,
@@ -68,7 +82,7 @@ def poll_until_complete(
         if "error" in response:
             pytest.fail(f"Poll failed: {response['error']}")
 
-        result = response["result"]
+        result = joined(response["result"], ack_seq)
         ack_seq = result["seq"]
         stdout_parts.append(result["stdout"])
         stderr_parts.append(result["stderr"])
@@ -248,12 +262,85 @@ class TestExecRemotePoll:
             DEFAULT_RPC_TIMEOUT,
         )
 
+    def test_submit_advertises_poll_wait(self, rpc_client: RpcClient) -> None:
+        response = rpc_client(
+            {
+                "jsonrpc": "2.0",
+                "method": "exec_remote_start",
+                "params": {"command": "true"},
+                "id": 1,
+            },
+            DEFAULT_RPC_TIMEOUT,
+        )
+
+        assert response["result"]["poll_wait"] is True
+
+    def test_waiting_poll_replies_with_output_and_exit(
+        self, rpc_client: RpcClient
+    ) -> None:
+        """A waiting poll returns a short command's output without a fixed wait.
+
+        The exit status usually shares that reply. On a loaded machine the exit
+        can come after the 0.1 s output wait, so a follow-up poll may carry it.
+        The output arrives once in total.
+        """
+        response = rpc_client(
+            {
+                "jsonrpc": "2.0",
+                "method": "exec_remote_start",
+                "params": {"command": "sleep 0.5; printf done; exit 3"},
+                "id": 1,
+            },
+            DEFAULT_RPC_TIMEOUT,
+        )
+        pid = response["result"]["pid"]
+
+        start = time.monotonic()
+        poll_response = rpc_client(
+            {
+                "jsonrpc": "2.0",
+                "method": "exec_remote_poll",
+                "params": {"pid": pid, "ack_seq": 0, "wait": 10},
+                "id": 2,
+            },
+            DEFAULT_RPC_TIMEOUT,
+        )
+        elapsed = time.monotonic() - start
+
+        result = joined(poll_response["result"])
+        assert result["stdout"] == "done"
+        assert elapsed < 5
+        if result["state"] == "running":
+            result = poll_until_complete(rpc_client, pid, ack_seq=result["seq"])
+            result["stdout"] = "done" + result["stdout"]
+        assert (result["state"], result["exit_code"], result["stdout"]) == (
+            "completed",
+            3,
+            "done",
+        )
+
+    @pytest.mark.parametrize("wait", [-1, 61])
+    def test_poll_rejects_wait_out_of_range(
+        self, rpc_client: RpcClient, wait: float
+    ) -> None:
+        response = rpc_client(
+            {
+                "jsonrpc": "2.0",
+                "method": "exec_remote_poll",
+                "params": {"pid": NONEXISTENT_PID, "ack_seq": 0, "wait": wait},
+                "id": 1,
+            },
+            DEFAULT_RPC_TIMEOUT,
+        )
+
+        assert "error" in response
+
 
 class TestExecRemoteKill:
     """Tests for exec_remote_kill."""
 
     def test_kill_running_job(self, rpc_client: RpcClient) -> None:
-        """Test killing a running job returns stdout and stderr fields."""
+        """Test killing a running job returns its output chunks."""
         # Start a long-running job
         response = rpc_client(
             {
@@ -278,8 +365,7 @@ class TestExecRemoteKill:
         )
 
         assert "result" in kill_response
-        assert "stdout" in kill_response["result"]
-        assert "stderr" in kill_response["result"]
+        assert kill_response["result"] == {"chunks": []}
 
     def test_kill_returns_buffered_output(self, rpc_client: RpcClient) -> None:
         """Test that kill returns any output buffered since the last poll."""
@@ -312,8 +398,67 @@ class TestExecRemoteKill:
         )
 
         assert "result" in kill_response
-        assert "hello_from_kill" in kill_response["result"]["stdout"]
-        assert "err_from_kill" in kill_response["result"]["stderr"]
+        result = joined(kill_response["result"])
+        assert "hello_from_kill" in result["stdout"]
+        assert "err_from_kill" in result["stderr"]
+
+
+class TestExecRemoteKillKey:
+    """Tests for exec_remote_kill_key."""
+
+    JOB_KEY = "fedcba9876543210fedcba9876543210"
+
+    def test_kill_key_kills_the_job_started_with_it(
+        self, rpc_client: RpcClient
+    ) -> None:
+        response = rpc_client(
+            {
+                "jsonrpc": "2.0",
+                "method": "exec_remote_start",
+                "params": {
+                    "command": f"sleep {LONG_RUNNING_SLEEP_SECONDS * 10}",
+                    "job_key": self.JOB_KEY,
+                },
+                "id": 1,
+            },
+            DEFAULT_RPC_TIMEOUT,
+        )
+        pid = response["result"]["pid"]
+
+        kill_response = rpc_client(
+            {
+                "jsonrpc": "2.0",
+                "method": "exec_remote_kill_key",
+                "params": {"job_key": self.JOB_KEY},
+                "id": 2,
+            },
+            DEFAULT_RPC_TIMEOUT,
+        )
+        poll_response = rpc_client(
+            {
+                "jsonrpc": "2.0",
+                "method": "exec_remote_poll",
+                "params": {"pid": pid, "ack_seq": 0},
+                "id": 3,
+            },
+            DEFAULT_RPC_TIMEOUT,
+        )
+
+        assert kill_response["result"] == {"killed": True}
+        assert "No job found" in poll_response["error"]["message"]
+
+    def test_job_key_must_be_hex(self, rpc_client: RpcClient) -> None:
+        response = rpc_client(
+            {
+                "jsonrpc": "2.0",
+                "method": "exec_remote_kill_key",
+                "params": {"job_key": "not-a-key"},
+                "id": 1,
+            },
+            DEFAULT_RPC_TIMEOUT,
+        )
+
+        assert "error" in response
 
 
 class TestNonexistentJobErrors:
@@ -723,7 +868,7 @@ class TestIncrementalOutput:
             if "error" in poll_response:
                 break
 
-            result = poll_response["result"]
+            result = joined(poll_response["result"], ack_seq)
             ack_seq = result["seq"]
             if result["stdout"]:
                 all_stdout.append(result["stdout"])
@@ -859,8 +1004,9 @@ class TestWriteStdinAndCloseStdin:
             DEFAULT_RPC_TIMEOUT,
         )
         assert "result" in response, f"write_stdin failed: {response}"
-        self._ack_seq = response["result"]["seq"]
-        return response["result"]
+        result = joined(response["result"], self._ack_seq)
+        self._ack_seq = result["seq"]
+        return result
 
     def _close_stdin(self, rpc_client: RpcClient, pid: int) -> dict[str, Any]:
         """Close a process's stdin and return the result."""
@@ -874,8 +1020,9 @@ class TestWriteStdinAndCloseStdin:
             DEFAULT_RPC_TIMEOUT,
         )
         assert "result" in response, f"close_stdin failed: {response}"
-        self._ack_seq = response["result"]["seq"]
-        return response["result"]
+        result = joined(response["result"], self._ack_seq)
+        self._ack_seq = result["seq"]
+        return result
 
     def test_write_then_close_produces_output(self, rpc_client: RpcClient) -> None:
         """Write lines to stdin, close it, and verify the process echoes them back."""

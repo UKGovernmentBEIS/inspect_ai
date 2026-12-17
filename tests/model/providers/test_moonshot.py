@@ -68,20 +68,47 @@ def test_moonshot_kimi_k3_no_warning_when_params_unset(
     assert not any("fixed sampling" in m for m in _warn_once_messages)
 
 
-def test_moonshot_kimi_k3_coerces_reasoning_effort(mock_moonshot_env):
-    """K3 thinking effort only accepts "max" — other values are coerced silently."""
+@pytest.mark.parametrize(
+    "effort,expected",
+    [
+        ("none", "low"),
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "max"),
+        ("max", "max"),
+    ],
+)
+def test_moonshot_kimi_k3_maps_reasoning_effort(
+    mock_moonshot_env, _warn_once_messages, effort, expected
+):
+    """K3 accepts low/high/max — supported values pass through, others map silently.
+
+    `none` maps to `low` because omitting the field would select K3's default, `max`.
+    """
     from inspect_ai.model._providers.moonshot import MoonshotAPI
 
     api = MoonshotAPI(model_name="kimi-k3")
     params = api.completion_params(
-        config=GenerateConfig(reasoning_effort="high"), tools=False
+        config=GenerateConfig(reasoning_effort=effort), tools=False
     )
-    assert params["reasoning_effort"] == "max"
+    assert params["reasoning_effort"] == expected
+    assert not any("reasoning_effort" in m for m in _warn_once_messages)
 
+
+def test_moonshot_kimi_k2_6_preserves_reasoning_effort(
+    mock_moonshot_env, _warn_once_messages
+):
+    """The K3 effort mapping doesn't apply to other Kimi models."""
+    from inspect_ai.model._providers.moonshot import MoonshotAPI
+
+    api = MoonshotAPI(model_name="kimi-k2.6")
     params = api.completion_params(
-        config=GenerateConfig(reasoning_effort="max"), tools=False
+        config=GenerateConfig(reasoning_effort="medium"), tools=False
     )
-    assert params["reasoning_effort"] == "max"
+    assert params["reasoning_effort"] == "medium"
+    assert not _warn_once_messages
 
 
 def test_moonshot_kimi_k3_coerces_forced_tool_choice(
@@ -150,6 +177,35 @@ def test_moonshot_kimi_k2_6_coerces_any_tool_choice(
     )
     assert tool_choice == "any"
     assert not _warn_once_messages
+
+
+@pytest.mark.parametrize("model", ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"])
+def test_moonshot_kimi_k3_1_pro_uses_k3_handling(
+    mock_moonshot_env, _warn_once_messages, model
+):
+    """K3.1 Pro shares K3's constraints: fixed sampling, 'required' allowed, named tool_choice not."""
+    from inspect_ai.model._providers.moonshot import MoonshotAPI
+    from inspect_ai.tool import ToolFunction
+
+    api = MoonshotAPI(model_name=model)
+    params = api.completion_params(
+        config=GenerateConfig(temperature=0.7, top_p=0.9), tools=False
+    )
+    assert "temperature" not in params
+    assert "top_p" not in params
+
+    _, tool_choice, _ = api.resolve_tools(
+        tools=[], tool_choice=ToolFunction(name="addition"), config=GenerateConfig()
+    )
+    assert tool_choice == "any"
+    assert any("addition" in m and model in m for m in _warn_once_messages), (
+        "expected a warning for coerced tool_choice"
+    )
+
+    _, tool_choice, _ = api.resolve_tools(
+        tools=[], tool_choice="any", config=GenerateConfig()
+    )
+    assert tool_choice == "any"
 
 
 def test_moonshot_thinking_disabled_preserves_forced_tool_choice(mock_moonshot_env):
@@ -322,6 +378,73 @@ async def test_moonshot_fills_empty_assistant_content(mock_moonshot_env):
     assert messages[2]["content"] == "Hello!"
 
 
+def _tool_call_completion(arguments: str):
+    from openai.types.chat import ChatCompletion
+
+    return ChatCompletion.model_validate(
+        {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "kimi-k3",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "camera_0",
+                                "type": "function",
+                                "function": {"name": "camera", "arguments": arguments},
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    )
+
+
+def test_moonshot_reads_doubled_empty_tool_arguments(mock_moonshot_env) -> None:
+    """Moonshot returns `{}{}` for a call to a tool with no parameters."""
+    from inspect_ai.model._providers.moonshot import MoonshotAPI
+    from inspect_ai.tool import ToolInfo
+
+    api = MoonshotAPI(model_name="kimi-k3")
+    tools = [ToolInfo(name="camera", description="Take a picture.")]
+    completion = _tool_call_completion("{}{}")
+
+    choices = api.chat_choices_from_completion(completion, tools)
+
+    tool_calls = choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert tool_calls[0].function == "camera"
+    assert tool_calls[0].arguments == {}
+    assert tool_calls[0].parse_error is None
+    # the completion recorded in the log keeps what the API returned
+    assert completion.choices[0].message.tool_calls[0].function.arguments == "{}{}"
+
+
+@pytest.mark.parametrize("arguments", ['{"a": 1}{"a": 2}', '{}{"a": 1}', "{}{}{}"])
+def test_moonshot_other_malformed_tool_arguments_still_fail(
+    mock_moonshot_env, arguments: str
+) -> None:
+    from inspect_ai.model._providers.moonshot import MoonshotAPI
+    from inspect_ai.tool import ToolInfo
+
+    api = MoonshotAPI(model_name="kimi-k3")
+    tools = [ToolInfo(name="camera", description="Take a picture.")]
+
+    choices = api.chat_choices_from_completion(_tool_call_completion(arguments), tools)
+
+    tool_calls = choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert tool_calls[0].parse_error is not None
+
+
 @skip_if_no_moonshot
 async def test_moonshot_compatible() -> None:
     # K3 thinking is always on, so the token budget must cover reasoning
@@ -381,3 +504,35 @@ async def test_moonshot_kimi_k3_reasoning_content() -> None:
     content = res.choices[0].message.content
     assert isinstance(content, list)
     assert any(isinstance(c, ContentReasoning) for c in content)
+
+
+@skip_if_no_moonshot
+@pytest.mark.parametrize("model", ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"])
+async def test_moonshot_kimi_k3_1_pro_tool_loop(model: str) -> None:
+    """A forced tool call (sent as 'required') and its reasoning replay must not 400."""
+    from test_helpers.tools import addition
+
+    from inspect_ai.model import ChatMessage, execute_tools
+    from inspect_ai.tool import ToolFunction
+
+    model_api = get_model(
+        f"moonshot/{model}",
+        config=GenerateConfig(temperature=0.7, reasoning_effort="max", max_tokens=8192),
+    )
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content="Use the addition tool to compute 1 + 1.")
+    ]
+    res = await model_api.generate(
+        input=messages,
+        tools=[addition()],
+        tool_choice=ToolFunction(name="addition"),
+    )
+    assert res.message.tool_calls
+    content = res.message.content
+    assert isinstance(content, list)
+    assert any(isinstance(c, ContentReasoning) for c in content)
+    messages.append(res.message)
+    result = await execute_tools(messages, [addition()])
+    messages.extend(result.messages)
+    res = await model_api.generate(input=messages, tools=[addition()])
+    assert "2" in res.completion

@@ -1,0 +1,19 @@
+{
+  "wire": "xai-grpc",
+  "case": "content_filter",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "incident",
+    "date": "2026-09-24",
+    "model": "grok-4.7",
+    "evidence": "https://github.com/UKGovernmentBEIS/inspect_ai/issues/5544: a user's eval failed with AioRpcError status StatusCode.PERMISSION_DENIED and these details, verbatim. The traceback shows the call in xai_sdk's chat.sample (GetCompletion), so the request was non-streamed."
+  },
+  "response": {
+    "status": 200,
+    "headers": {},
+    "grpc": {
+      "status": "PERMISSION_DENIED",
+      "details": "I can't help with that request."
+    }
+  }
+}

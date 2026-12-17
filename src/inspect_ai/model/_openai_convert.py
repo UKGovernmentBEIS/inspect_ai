@@ -52,15 +52,22 @@ async def messages_from_openai_responses(
 ) -> list[ChatMessage]:
     """Convert OpenAI Responses API messages into Inspect messages.
 
+    A `compaction` item, which OpenAI's native compaction returns, is read as the OpenAI provider reads one: a user message holding its `ContentData`, which `messages_to_openai_responses()` writes back as the same item.
+
     Args:
         messages: OpenAI Responses API Messages
         model: Optional model name to tag assistant messages with.
+
+    Raises:
+        ValueError: If a `compaction` item's `encrypted_content` is not a string, or its `id` is neither a non-empty string nor null.
     """
     validate_openai_client("messages_from_openai_responses()")
 
     from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
 
-    return messages_from_responses_input(messages, tools=[], model_name=model)
+    return messages_from_responses_input(
+        messages, tools=[], model_name=model, read_compactions=True
+    )
 
 
 async def messages_to_openai_responses(

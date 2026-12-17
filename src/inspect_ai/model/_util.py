@@ -4,8 +4,12 @@ from copy import copy
 from typing import TYPE_CHECKING, Sequence
 
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai.model._model import Model, ModelRoles, get_model
-from inspect_ai.model._model_info import _get_model_info_direct
+from inspect_ai.model._model import (
+    Model,
+    ModelRoles,
+    get_model,
+    unpriced_model_message,
+)
 
 if TYPE_CHECKING:
     from inspect_ai._eval.task.resolved import ResolvedTask
@@ -67,32 +71,22 @@ def resolve_model(model: str | Model | None) -> Model | None:
 def resolve_model_costs(
     resolved_tasks: list[ResolvedTask], cost_limit: float | None
 ) -> None:
+    """Require cost data for each task's own model when the task has a cost limit.
+
+    Model-role models are not checked: a role may serve only calls made with
+    cost suspended (an approver, a sentinel monitor), which need no price,
+    and this check cannot tell how a role will be used. An unsuspended call
+    to an unpriced model under a cost limit is refused when it is made
+    (`UnmeteredCallError`).
+
+    Raises:
+        PrerequisiteError: If a task under a cost limit has a model with no
+            cost data.
+    """
     for task in resolved_tasks:
         task_cost_limit = cost_limit if cost_limit is not None else task.task.cost_limit
         if task_cost_limit is None:
             continue
-
-        models: set[Model] = {task.model}
-        if task.model_roles:
-            for role_models in task.model_roles.values():
-                models.update(
-                    role_models if isinstance(role_models, list) else [role_models]
-                )
-
-        missing: list[str] = []
-        for model in models:
-            model_name = f"{model}"
-            # direct (non provider-resolving) lookup: these models are already
-            # instantiated, so resolving a provider here would re-instantiate
-            # them (reloading local weights)
-            info = _get_model_info_direct(model)
-            if info is None or info.cost is None:
-                missing.append(model_name)
-
-        if missing:
-            raise PrerequisiteError(
-                f"cost_limit requires cost data for all models. "
-                f"Missing cost data for: {', '.join(missing)}. "
-                f"Use set_model_cost() or --model-cost-config to "
-                f"configure pricing."
-            )
+        message = unpriced_model_message(task.model)
+        if message is not None:
+            raise PrerequisiteError(message)

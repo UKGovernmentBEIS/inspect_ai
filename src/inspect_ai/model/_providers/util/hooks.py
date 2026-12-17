@@ -11,15 +11,24 @@ from typing import (
     Iterator,
     Literal,
     Mapping,
+    MutableMapping,
     NamedTuple,
     Protocol,
     cast,
 )
 
+import httpx
 from shortuuid import uuid
 
+from inspect_ai._sentinel._sidecar._received import (
+    report_request_id,
+    report_sent,
+    request_id_to_reuse,
+    route_fetch_to_sidecar,
+)
 from inspect_ai._util.constants import HTTP
 from inspect_ai._util.http import parse_retry_after
+from inspect_ai._util.redact import redact_url
 from inspect_ai._util.retry import report_http_retry
 
 if TYPE_CHECKING:
@@ -106,9 +115,9 @@ class HttpHooks:
         # The owning ModelAPI, read lazily for the qualified model name when
         # reporting retries: hooks are constructed in provider __init__s,
         # *before* get_model() stamps `qualified_model_name` on the instance,
-        # so the name can't be captured here. None (e.g. the urllib3 global
-        # hooks, or a bare ModelAPI used outside get_model) leaves retries
-        # unattributed in the throughput registry.
+        # so the name can't be captured here. None (e.g. a bare ModelAPI used
+        # outside get_model) leaves retries unattributed in the throughput
+        # registry.
         self._api = api
 
     def _start_request(self) -> str:
@@ -117,14 +126,25 @@ class HttpHooks:
         Use `request()` instead, which also removes the entry when the
         request ends.
         """
-        request_id = uuid()
+        # An agent call that a sentinel sidecar paused for a person keeps its
+        # id on every later send. Any other request gets a new id.
+        request_id = request_id_to_reuse() or uuid()
         self._requests[request_id] = RequestInfo(0, time.monotonic())
+        report_request_id(request_id)
         return request_id
 
-    def restart_request(self, request_id: str) -> None:
-        """Count the next attempt as a new request, not a retry (e.g. a fallback)."""
-        if request_id in self._requests:
-            self._requests[request_id] = RequestInfo(0, time.monotonic())
+    def restart_request(self, request_id: str) -> float:
+        """Count the next attempt as a new request, not a retry (e.g. a fallback).
+
+        Returns the time since the current attempt started, as `end_request`
+        does (0 if the request is not registered).
+        """
+        request_info = self._requests.get(request_id)
+        if request_info is None:
+            return 0
+        now = time.monotonic()
+        self._requests[request_id] = RequestInfo(0, now)
+        return now - request_info.last_request
 
     def end_request(self, request_id: str) -> float:
         # read the request info (if available) and purge from dict
@@ -338,7 +358,7 @@ class ConverseHooks(HttpHooks):
         status = response_dict.get("status_code")
         if status is None:
             return
-        url = response_dict.get("url", "")
+        url = redact_url(response_dict.get("url", ""))
         logger.log(HTTP, f"POST {url} - {status}")
         request_id = (
             context.get(self._CTX_REQUEST_ID) if isinstance(context, dict) else None
@@ -383,7 +403,7 @@ class HttpxRequestLike(Protocol):
     @property
     def url(self) -> object: ...
     @property
-    def headers(self) -> Mapping[str, str]: ...
+    def headers(self) -> MutableMapping[str, str]: ...
 
 
 class HttpxResponseLike(Protocol):
@@ -393,8 +413,6 @@ class HttpxResponseLike(Protocol):
     def status_code(self) -> int: ...
     @property
     def http_version(self) -> str: ...
-    @property
-    def reason_phrase(self) -> str: ...
     @property
     def headers(self) -> Mapping[str, str]: ...
 
@@ -422,10 +440,39 @@ class HttpxHooks(HttpHooks):
         # update the last request time for this request id (as there could be retries)
         request_id = request.headers.get(self.REQUEST_ID_HEADER, None)
         if request_id:
+            if "x-inspect-context" in request.headers:
+                # An agent call through a sentinel sidecar makes sure of its
+                # sample's registration there as each request is sent, and
+                # nowhere else: a request may have waited long, and a retry
+                # comes after a backoff. A registration the sidecar can't
+                # take raises here, so the request is never sent. It comes
+                # before the request's time is taken, so the registration
+                # isn't timed as the model's, nor a try it stops counted.
+                from inspect_ai._sentinel._sidecar._call import ensure_registration
+
+                await ensure_registration(request_id)
             self.update_request_time(request_id)
+            # an agent call through a sentinel sidecar is looked up there
+            # only once a request of it is sent: an error before this is
+            # Inspect's own, and the sidecar knows nothing of the call
+            report_sent(request_id)
+
+        # an agent call through a sentinel sidecar is signed as each try is
+        # sent, so a retry after a long backoff isn't refused as stale
+        if "x-inspect-context" in request.headers:
+            from inspect_ai._sentinel._sidecar._call import sign_context
+
+            sign_context(request.headers, str(request.url))
+            route_fetch_to_sidecar(request)
 
     async def response_hook(self, response: HttpxResponseLike) -> None:
-        message = f'{response.request.method} {response.request.url} "{response.http_version} {response.status_code} {response.reason_phrase}" '
+        # this message can be written to the eval log's transcript
+        url = redact_url(str(response.request.url))
+        # the standard reason phrase: a server's own can repeat the request
+        # target. A status code outside the standard (529) has none.
+        reason = httpx.codes.get_reason_phrase(response.status_code)
+        status = f"{response.status_code} {reason}".rstrip()
+        message = f'{response.request.method} {url} "{response.http_version} {status}" '
         logger.log(HTTP, message)
         # record status + Retry-After / x-ratelimit-reset-* for next retry classification
         request_id = response.request.headers.get(self.REQUEST_ID_HEADER, None)
@@ -485,61 +532,3 @@ def _header_recording() -> tuple[type[Any], type[Any]]:
             return merged
 
     return HeaderRecordingConfig, HeaderRecordingSession
-
-
-def urllib3_hooks() -> HttpHooks:
-    import urllib3
-    from urllib3.connectionpool import HTTPConnectionPool
-    from urllib3.response import BaseHTTPResponse
-
-    class Urllib3Hooks(HttpHooks):
-        def request_hook(self, headers: Mapping[str, str]) -> None:
-            # update the last request time for this request id (as there could be retries)
-            request_id = headers.get(self.REQUEST_ID_HEADER, None)
-            if request_id:
-                self.update_request_time(request_id)
-
-        def response_hook(
-            self,
-            method: str,
-            url: str,
-            response: BaseHTTPResponse,
-            request_headers: Mapping[str, str] | None = None,
-        ) -> None:
-            message = f'{method} {url} "{response.version_string} {response.status} {response.reason}" '
-            logger.log(HTTP, message)
-            # record status + headers for next retry classification
-            request_id = (
-                request_headers.get(self.REQUEST_ID_HEADER) if request_headers else None
-            )
-            # urllib3 BaseHTTPResponse.headers is HTTPHeaderDict, treat as Mapping[str, str]
-            self.record_response(
-                request_id,
-                response.status,
-                cast(Mapping[str, str], response.headers),
-            )
-
-    global _urlilb3_hooks
-    if _urlilb3_hooks is None:
-        # one time patch of urlopen
-        urlilb3_hooks = Urllib3Hooks()
-        original_urlopen = urllib3.connectionpool.HTTPConnectionPool.urlopen
-
-        def patched_urlopen(
-            self: HTTPConnectionPool, method: str, url: str, **kwargs: Any
-        ) -> BaseHTTPResponse:
-            headers = kwargs.get("headers", {})
-            urlilb3_hooks.request_hook(headers)
-            response = original_urlopen(self, method, url, **kwargs)
-            urlilb3_hooks.response_hook(method, f"{self.host}{url}", response, headers)
-            return response
-
-        urllib3.connectionpool.HTTPConnectionPool.urlopen = patched_urlopen  # type: ignore[assignment,method-assign]
-
-        # assign to global hooks instance
-        _urlilb3_hooks = urlilb3_hooks
-
-    return _urlilb3_hooks
-
-
-_urlilb3_hooks: HttpHooks | None = None

@@ -1,12 +1,15 @@
 import copy
+import hashlib
 import json
 import logging
 import math
 import os
+import re
 import shutil
+import sys
 import tempfile
 import warnings
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from functools import partial
 from io import BytesIO
@@ -39,13 +42,20 @@ from tenacity import (
     stop_after_attempt,
     wait_exponential_jitter,
 )
-from typing_extensions import override
+from typing_extensions import Self, override
 
 from inspect_ai._util._async import current_async_backend, tg_collect
 from inspect_ai._util.async_bytes_reader import adapt_to_reader
 from inspect_ai._util.async_zip import AsyncZipReader
-from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.asyncfiles import (
+    S3_COMPOSE_MIN_PREFIX,
+    AsyncFilesystem,
+    ComposeSource,
+    ComposeSourceChangedError,
+    is_s3_filename,
+)
 from inspect_ai._util.atomic_write import atomic_write
+from inspect_ai._util.compression import DecompressedSizeError
 from inspect_ai._util.constants import (
     LOG_SCHEMA_VERSION,
     get_deserializing_context,
@@ -54,22 +64,29 @@ from inspect_ai._util.error import EvalError, WriteConflictError
 from inspect_ai._util.file import FileSystem, dirname, file, filesystem, local_path
 from inspect_ai._util.json import (
     ExcludingObjectBuilder,
+    is_ijson_float_overflow_error,
     is_ijson_int_overflow_error,
     is_ijson_nan_inf_error,
     jsonable_dict,
     to_json_safe,
 )
+from inspect_ai._util.retry import backoff_multiplier
 from inspect_ai._util.trace import trace_action
 from inspect_ai._util.zip_common import ZipEntry
 from inspect_ai._util.zipfile import (
     compact_zip,
     copy_live_members,
+    read_zip_member_bounded,
     zip_dead_bytes,
     zip_needs_rewrite,
     zipfile_compress_kwargs,
 )
 
-from .._condense import ATTACHMENT_PROTOCOL, condense_sample
+from .._condense import (
+    ATTACHMENT_PROTOCOL,
+    condense_sample,
+    condensed_sample_summary,
+)
 from .._config_update import ConfigUpdate
 from .._edit import LogUpdate
 from .._log import (
@@ -87,11 +104,19 @@ from .._log import (
 )
 from .._resolve import rebind_sample_timelines, resolve_sample_events_data
 from .file import FileRecorder, write_local_snapshot
+from .json_write import (
+    BinaryWriteStream,
+    write_events_data_field,
+    write_json_array_field,
+    write_json_object_field,
+)
 from .recorder import SampleRecordKey, exclude_sample_fields, sample_read_exclusions
 
 logger = getLogger(__name__)
 
 if TYPE_CHECKING:
+    from _typeshed import SupportsRichComparison, SupportsRichComparisonT  # noqa: PLC2701  # the annotations mirror list.sort's key contract, which typeshed states only with these _typeshed protocols
+
     from inspect_ai.log._recorders.buffer.history import SampleHistory
 
 
@@ -301,6 +326,11 @@ class EvalRecorder(FileRecorder):
         await log.flush(fsync=False)
 
     @override
+    async def write_buffered_samples(self, eval: EvalSpec) -> None:
+        log = self.data[self._log_file_key(eval)]
+        await log.write_buffered_samples()
+
+    @override
     async def log_finish(
         self,
         eval: EvalSpec,
@@ -313,6 +343,7 @@ class EvalRecorder(FileRecorder):
         invalidated: bool = False,
         log_updates: list[LogUpdate] | None = None,
         config_updates: list[ConfigUpdate] | None = None,
+        total_samples: int | None = None,
     ) -> EvalLog:
         await self.close_seed_source(eval)
         # get the key and log
@@ -361,6 +392,7 @@ class EvalRecorder(FileRecorder):
             stats=log_results.stats,
             status=log_results.status,
             error=log_results.error,
+            total_samples=total_samples,
         )
         await log.write(HEADER_JSON, eval_header)
 
@@ -507,6 +539,23 @@ class EvalRecorder(FileRecorder):
 
     @classmethod
     @override
+    async def read_log_sample_keys(cls, location: str) -> list[SampleRecordKey]:
+        async with AsyncFilesystem() as fs:
+            cd = await AsyncZipReader(fs, location).entries()
+        keys = (_sample_key(entry.filename) for entry in cd.entries)
+        # a re-logged sample repeats its member name
+        return list(dict.fromkeys(key for key in keys if key is not None))
+
+    @classmethod
+    @override
+    async def read_log_reductions(
+        cls, location: str
+    ) -> list[EvalSampleReductions] | None:
+        log = await cls.read_log(location, header_only=True)
+        return log.reductions
+
+    @classmethod
+    @override
     async def write_log(
         cls,
         location: str,
@@ -625,6 +674,7 @@ def _eval_log_header(log: EvalLog) -> EvalLog:
         stats=log.stats,
         status=log.status,
         error=log.error,
+        total_samples=log.total_samples,
     )
 
 
@@ -648,7 +698,8 @@ def _read_local_sample_excluding(
     """Stream a local member's included JSON fields in a worker thread.
 
     Like the async disk reader, retain the stdlib fallback for Python's
-    non-finite numbers and integers too large for the streaming parser.
+    non-finite numbers and integers or floats too large for the streaming
+    parser.
     """
     from inspect_ai._util.json import get_ijson_backend
 
@@ -661,7 +712,11 @@ def _read_local_sample_excluding(
                 builder.event(event, value)
         return builder.data
     except (ValueError, IncompleteJSONError, UnexpectedSymbol) as ex:
-        if not (is_ijson_nan_inf_error(ex) or is_ijson_int_overflow_error(ex)):
+        if not (
+            is_ijson_nan_inf_error(ex)
+            or is_ijson_int_overflow_error(ex)
+            or is_ijson_float_overflow_error(ex)
+        ):
             raise
         with zip.open(member) as stream:
             data: dict[str, Any] = json.load(stream)
@@ -694,7 +749,11 @@ async def _read_member_json_excluding(
         IncompleteJSONError,
         UnexpectedSymbol,
     ) as ex:
-        if is_ijson_nan_inf_error(ex) or is_ijson_int_overflow_error(ex):
+        if (
+            is_ijson_nan_inf_error(ex)
+            or is_ijson_int_overflow_error(ex)
+            or is_ijson_float_overflow_error(ex)
+        ):
             data = json.loads(await reader.read_member_fully(member))
             for field in exclude_fields:
                 data.pop(field, None)
@@ -730,6 +789,7 @@ async def _write_eval_log_with_recorder(
         invalidated=log.invalidated,
         log_updates=log.log_updates,
         config_updates=log.config_updates,
+        total_samples=log.total_samples,
     )
     return result.etag
 
@@ -843,7 +903,7 @@ SEED_COPY_BACKOFF_SECONDS = 1.0
 _SEED_COPY_CHUNK_SIZE = 1024 * 1024
 
 
-async def _copy_prior_log(prior_log: str, dest: BinaryIO) -> None:
+async def _copy_prior_log(prior_log: str, dest: BinaryIO) -> str | None:
     """Copy a prior log's bytes into ``dest`` (empty, positioned at 0).
 
     ``AsyncFilesystem.read_file_into`` does the copy (``dest`` is an
@@ -851,6 +911,9 @@ async def _copy_prior_log(prior_log: str, dest: BinaryIO) -> None:
     target). Transient failures are retried with backoff (the same
     ``AsyncRetrying`` idiom as the S3 put retry in ``asyncfiles``); a
     missing prior log raises ``FileNotFoundError`` immediately.
+
+    Returns the ETag ``read_file_into`` returned for the copy that landed
+    in ``dest`` (S3 under asyncio; otherwise ``None``).
     """
 
     def is_transient_failure(exception: BaseException) -> bool:
@@ -872,10 +935,12 @@ async def _copy_prior_log(prior_log: str, dest: BinaryIO) -> None:
             f"{outcome.exception() if outcome is not None else 'unknown error'}"
         )
 
+    etag: str | None = None
     async for attempt in AsyncRetrying(
         retry=retry_if_exception(is_transient_failure),
         wait=wait_exponential_jitter(
-            initial=SEED_COPY_BACKOFF_SECONDS, jitter=SEED_COPY_BACKOFF_SECONDS
+            **backoff_multiplier(SEED_COPY_BACKOFF_SECONDS),
+            jitter=SEED_COPY_BACKOFF_SECONDS,
         ),
         stop=stop_after_attempt(SEED_COPY_ATTEMPTS),
         sleep=anyio.sleep,
@@ -884,7 +949,10 @@ async def _copy_prior_log(prior_log: str, dest: BinaryIO) -> None:
     ):
         with attempt:
             async with AsyncFilesystem() as async_fs:
-                await async_fs.read_file_into(prior_log, dest, _SEED_COPY_CHUNK_SIZE)
+                etag = await async_fs.read_file_into(
+                    prior_log, dest, _SEED_COPY_CHUNK_SIZE
+                )
+    return etag
 
 
 def _read_prior_summaries(prior: BinaryIO) -> list[EvalSampleSummary]:
@@ -935,6 +1003,51 @@ def _parse_sample_data(data: bytes | dict[str, Any]) -> EvalSample:
     return rebind_sample_timelines(resolve_sample_events_data(sample))
 
 
+class ComposePrefixInvariantError(RuntimeError):
+    """The temp file's compose prefix changed after it was recorded.
+
+    Raised only in verify mode (``INSPECT_VERIFY_COMPOSE_PREFIX``). Composing
+    would have written an object that differs from the temp file.
+    """
+
+
+_VERIFY_COMPOSE_PREFIX_ENV = "INSPECT_VERIFY_COMPOSE_PREFIX"
+
+
+def _verify_compose_prefix() -> bool:
+    """Whether verify mode is on (``INSPECT_VERIFY_COMPOSE_PREFIX`` is truthy).
+
+    Read on every call, so a test can change it. The test suite turns it on
+    (``tests/conftest.py``); production leaves it off.
+    """
+    return os.environ.get(_VERIFY_COMPOSE_PREFIX_ENV, "").strip().lower() in (
+        "1",
+        "true",
+        "t",
+        "yes",
+        "y",
+        "on",
+    )
+
+
+def _digest_prefix(file: BinaryIO, length: int) -> bytes:
+    """Digest ``file``'s bytes ``[0, length)``, restoring its position. Blocking."""
+    position = file.tell()
+    try:
+        file.seek(0)
+        digest = hashlib.blake2b()
+        remaining = length
+        while remaining > 0:
+            chunk = file.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                break
+            digest.update(chunk)
+            remaining -= len(chunk)
+        return digest.digest()
+    finally:
+        file.seek(position)
+
+
 class _BufferedSample(NamedTuple):
     """A buffered sample paired with its summary, computed once at buffer time.
 
@@ -980,6 +1093,19 @@ class ZipLogFile:
         # than deferring to the destination log
         self._local_sample_names: set[str] = set()
         self._etag: str | None = None
+        # An S3 object whose leading bytes equal the temp file's
+        # [0, length): the next remote flush copies them server-side and
+        # uploads only the rest. Set by a byte-copy seed from an S3 prior and
+        # by every successful S3 flush (the log's own object); cleared by a
+        # failed write and by anything that replaces the temp file (see
+        # design/s3-incremental-log-flush.md).
+        self._compose_prefix: ComposeSource | None = None
+        # verify mode: the prefix's local digest when it was recorded, and
+        # the first mismatch found, which every later flush and close re-raise
+        self._compose_prefix_digest: bytes | None = None
+        self._compose_prefix_violation: ComposePrefixInvariantError | None = None
+        # an S3 failure other than a changed source: upload whole logs from now on
+        self._compose_disabled = False
 
     async def init(
         self,
@@ -1045,7 +1171,9 @@ class ZipLogFile:
             self._zip_writestr(_journal_path(START_JSON), start)
 
     async def buffer_sample(self, sample: EvalSample) -> None:
-        buffered = _BufferedSample(sample=sample, summary=sample.summary())
+        buffered = _BufferedSample(
+            sample=sample, summary=condensed_sample_summary(sample)
+        )
         async with self._lock:
             # supersede any not-yet-flushed prior record for the same
             # (id, epoch) — e.g. a requeued sample's re-run going terminal
@@ -1092,7 +1220,7 @@ class ZipLogFile:
         eval_retry / score --overwrite). Caller must hold ``self._lock``.
         """
         self._summary_counter += 1
-        summary = sample.summary()
+        summary = condensed_sample_summary(sample)
         summary_file = _journal_summary_file(self._summary_counter)
         summary_path = _journal_summary_path(summary_file)
         self._zip_writestr(summary_path, [summary])
@@ -1113,7 +1241,8 @@ class ZipLogFile:
             attachments = _sample_history_attachments(
                 sample, history, events, events_data
             )
-            sample_data: dict[str, Any] = jsonable_dict(
+            # Serialize history separately to avoid a second full-sample copy.
+            header: dict[str, JsonValue] = jsonable_dict(
                 sample.model_dump(
                     mode="python",
                     exclude_none=True,
@@ -1121,15 +1250,34 @@ class ZipLogFile:
                     fallback=lambda _x: None,
                 )
             )
-            sample_data.update(
-                {
-                    "events": events,
-                    "attachments": attachments,
-                    "events_data": events_data,
-                }
-            )
-
-            self._zip_writestr(_sample_filename(sample.id, sample.epoch), sample_data)
+            header_bytes = to_json_safe(header, indent=None)
+            # A truncated sample member makes the entire log unreadable.
+            # Keep yielding, but defer cancellation until the entry is complete.
+            with anyio.CancelScope(shield=True):
+                filename = _sample_filename(sample.id, sample.epoch)
+                assert self._zip
+                member_count = len(self._zip.filelist)
+                try:
+                    with self._zip_open_write(filename) as stream:
+                        # Required id/epoch fields make the header non-empty.
+                        stream.write(header_bytes[:-1])
+                        await write_json_array_field(
+                            stream, "events", events, comma=True
+                        )
+                        await write_json_object_field(
+                            stream, "attachments", attachments, comma=True
+                        )
+                        await write_events_data_field(stream, events_data, comma=True)
+                        stream.write(b"}")
+                except BaseException:
+                    # Drop the failed write, preserving any earlier entry.
+                    del self._zip.filelist[member_count:]
+                    prior = [i for i in self._zip.filelist if i.filename == filename]
+                    if prior:
+                        self._zip.NameToInfo[filename] = prior[-1]
+                    else:
+                        self._zip.NameToInfo.pop(filename, None)
+                    raise
 
             key = SampleRecordKey(str(sample.id), sample.epoch)
             # evict a buffered prior record for the same (id, epoch): its
@@ -1279,18 +1427,24 @@ class ZipLogFile:
                 ``write_local_snapshot``). Local paths only.
         """
         async with self._lock:
-            # close the zip file so it is flushed
+            self._raise_compose_prefix_violation()
+
+            # close the zip file so it is flushed; the closed zip keeps the
+            # end of its member area, the next flush's compose prefix
+            member_end: int | None = None
             if self._zip:
                 self._zip.close()
+                member_end = self._zip.start_dir
 
             # Stream temp file to output using the appropriate backend
             # (atomic local write, native S3 multipart upload, or chunked
             # copy via fsspec).
             written = True
             etag: str | None = None
-            with trace_action(logger, "Log Write", self._file):
-                try:
-                    if self._fs.is_local():
+            can_compose = False
+            try:
+                if self._fs.is_local():
+                    with trace_action(logger, "Log Write", self._file):
                         # Safe under self._lock: nothing else touches
                         # _temp_file until we return, and the helper waits
                         # for the thread on cancellation, so the finally
@@ -1306,15 +1460,18 @@ class ZipLogFile:
                                 fsync,
                             ),
                         )
-                    else:
-                        self._temp_file.seek(0)
-                        async with AsyncFilesystem() as async_fs:
-                            etag = await async_fs.write_file_streaming(
-                                self._file, self._temp_file
-                            )
-                finally:
-                    # re-open zip file w/ self.temp_file pointer at end
-                    self._open()
+                else:
+                    async with AsyncFilesystem() as async_fs:
+                        etag = await self._write_remote(async_fs)
+                        can_compose = async_fs.can_compose(self._file)
+            except BaseException:
+                # whether the destination still holds the prefix's object is
+                # unknown: the next write uploads whole
+                self._clear_compose_prefix()
+                raise
+            finally:
+                # re-open zip file w/ self.temp_file pointer at end
+                self._open()
 
             # Everything written so far is now in the uploaded file's central
             # directory and readable from disk, so the streaming-path samples no
@@ -1329,6 +1486,109 @@ class ZipLogFile:
                 self._streaming_samples.clear()
                 self._destination_written = True
                 self._etag = etag
+                # the object now holds the temp file's member area, so the
+                # next flush composes onto it and uploads only what follows
+                self._clear_compose_prefix()
+                if etag is not None and can_compose and member_end is not None:
+                    await self._record_compose_prefix(
+                        ComposeSource(self._file, etag, member_end)
+                    )
+
+    async def _write_remote(self, async_fs: AsyncFilesystem) -> str | None:
+        """Write the closed temp zip to a remote destination; return the ETag.
+
+        Composes the object from the compose prefix plus the temp file's
+        bytes after it when that is possible, and otherwise uploads the
+        whole file. A changed prefix source falls back to the whole upload
+        once; any other S3 failure of the compose also disables composing
+        for the rest of this log (the store likely does not support it).
+        Caller holds ``_lock``.
+        """
+        from botocore.exceptions import ClientError
+
+        prefix = self._compose_prefix
+        if (
+            prefix is not None
+            and not self._compose_disabled
+            and prefix.length >= S3_COMPOSE_MIN_PREFIX
+            and async_fs.can_compose(self._file)
+        ):
+            await self._check_compose_prefix(prefix)
+            size = self._temp_file.seek(0, os.SEEK_END)
+            self._temp_file.seek(prefix.length)
+            try:
+                with trace_action(
+                    logger,
+                    "Log Write",
+                    f"{self._file} (compose: copy {prefix.length} bytes + "
+                    f"upload {size - prefix.length} bytes)",
+                ):
+                    return await async_fs.compose_file(
+                        self._file, prefix, self._temp_file
+                    )
+            except ComposeSourceChangedError as ex:
+                logger.warning(
+                    f"Log {self._file}: compose source changed ({ex}); "
+                    "uploading the whole log"
+                )
+            except ClientError as ex:
+                logger.warning(
+                    f"Log {self._file}: server-side compose failed ({ex}); "
+                    "uploading whole logs from now on"
+                )
+                self._compose_disabled = True
+        self._temp_file.seek(0)
+        with trace_action(logger, "Log Write", self._file):
+            return await async_fs.write_file_streaming(self._file, self._temp_file)
+
+    async def _record_compose_prefix(self, prefix: ComposeSource) -> None:
+        """Set the compose prefix; in verify mode, digest the bytes it covers.
+
+        Caller holds ``_lock``.
+        """
+        digest = (
+            await anyio.to_thread.run_sync(
+                _digest_prefix, self._temp_file, prefix.length
+            )
+            if _verify_compose_prefix()
+            else None
+        )
+        self._compose_prefix = prefix
+        self._compose_prefix_digest = digest
+
+    def _clear_compose_prefix(self) -> None:
+        self._compose_prefix = None
+        self._compose_prefix_digest = None
+
+    async def _check_compose_prefix(self, prefix: ComposeSource) -> None:
+        """Fail if the temp file's prefix bytes changed since they were recorded.
+
+        Runs when the prefix was recorded in verify mode. A mismatch means a
+        write rewrote the temp file's leading bytes without clearing the
+        prefix: composing would write an object that differs from the temp
+        file. The violation is kept, so every later flush and close fail
+        too, including after the stale-flush timer swallows this one.
+        Caller holds ``_lock``.
+        """
+        recorded = self._compose_prefix_digest
+        if recorded is None:
+            return
+        digest = await anyio.to_thread.run_sync(
+            _digest_prefix, self._temp_file, prefix.length
+        )
+        if digest != recorded:
+            self._compose_prefix_violation = ComposePrefixInvariantError(
+                f"compose prefix of {self._file} changed since it was recorded: "
+                f"source={prefix.filename} length={prefix.length} "
+                f"recorded={recorded.hex()} now={digest.hex()}"
+            )
+            raise self._compose_prefix_violation
+
+    def _raise_compose_prefix_violation(self) -> None:
+        violation = self._compose_prefix_violation
+        if violation is not None:
+            # a fresh instance, so one traceback does not grow per re-raise
+            raise ComposePrefixInvariantError(str(violation)) from violation
 
     async def discard(self, *, keep_destination: bool = False) -> None:
         """Release this never-finished log's resources without writing.
@@ -1369,6 +1629,12 @@ class ZipLogFile:
     async def close(self, header_only: bool) -> EvalLog:
         async with self._lock:
             try:
+                if self._compose_prefix_violation is not None:
+                    # not read: close the zip before the finally closes its file
+                    if self._zip:
+                        self._zip.close()
+                        self._zip = None
+                    self._raise_compose_prefix_violation()
                 self._temp_file.seek(0)
                 # Under trio, read the full log eagerly from the temp file
                 # bytes: LazyList materialization goes through the sync
@@ -1452,8 +1718,9 @@ class ZipLogFile:
         ):
             raise RuntimeError("An eval log can only be seeded before it starts")
         seeded: BinaryIO = tempfile.TemporaryFile()
+        rewritten = False
         try:
-            await _copy_prior_log(prior_log, seeded)
+            prior_etag = await _copy_prior_log(prior_log, seeded)
             summaries = await anyio.to_thread.run_sync(_read_prior_summaries, seeded)
             if keep is not None:
                 keep_names = {_sample_filename(id, epoch) for id, epoch in keep}
@@ -1472,14 +1739,16 @@ class ZipLogFile:
                 if await anyio.to_thread.run_sync(
                     zip_needs_rewrite,
                     seeded,
-                    lambda name: not name.startswith(f"{SAMPLES_DIR}/")
-                    or name in kept_names,
+                    lambda name: (
+                        not name.startswith(f"{SAMPLES_DIR}/") or name in kept_names
+                    ),
                 ):
                     restricted = await anyio.to_thread.run_sync(
                         compact_zip, seeded, kept_names
                     )
                     seeded.close()
                     seeded = restricted
+                    rewritten = True
         except BaseException:
             seeded.close()
             raise
@@ -1493,8 +1762,24 @@ class ZipLogFile:
             self._zip = None
             self._temp_file.close()
             self._temp_file = seeded
+            # a prefix from an earlier seed describes the replaced file
+            self._clear_compose_prefix()
             self._open()
             assert self._zip is not None
+
+            # an unrewritten copy is the prior object byte for byte, so its
+            # member area (everything before the central directory, which the
+            # writes below overwrite) can be copied server-side by the first
+            # flush instead of uploaded
+            if (
+                prior_etag is not None
+                and not rewritten
+                and is_s3_filename(prior_log)
+                and is_s3_filename(self._file)
+            ):
+                await self._record_compose_prefix(
+                    ComposeSource(prior_log, prior_etag, self._zip.start_dir)
+                )
 
             kept_names = {_sample_filename(s.id, s.epoch) for s in summaries}
             self._prune_prior_members(kept_names)
@@ -1675,6 +1960,7 @@ class ZipLogFile:
                 if compacted is not None:
                     self._temp_file.close()
                     self._temp_file = compacted
+                    self._clear_compose_prefix()
                     self._open()
                 else:
                     self._open()
@@ -1722,16 +2008,21 @@ class ZipLogFile:
             )
 
     @contextmanager
-    def _zip_open_write(self, filename: str) -> Generator[IO[bytes], None, None]:
-        """Open a ZIP entry for streaming writes.
-
-        Returns a writable binary stream. The caller writes raw bytes
-        (typically JSON) directly. The entry is finalized when the
-        context manager exits.
-        """
+    def _zip_open_write(
+        self, filename: str
+    ) -> Generator[BinaryWriteStream, None, None]:
+        """Open a ZIP entry, finalizing it on exit; duplicate names supersede."""
         assert self._zip
-        with self._zip.open(filename, "w", force_zip64=True) as stream:
+        # Warning filters are process-global; don't hold them across caller awaits.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message="Duplicate name:", category=UserWarning
+            )
+            stream = self._zip.open(filename, "w", force_zip64=True)
+        try:
             yield stream
+        finally:
+            stream.close()
 
 
 def _sample_history_attachments(
@@ -1860,22 +2151,74 @@ async def _read_member_json(reader: AsyncZipReader, member: str | ZipEntry) -> A
     return json.loads(await reader.read_member_fully(member))
 
 
+MAX_HEADER_SIZE_ENV = "INSPECT_EVAL_LOG_MAX_HEADER_SIZE"
+DEFAULT_MAX_HEADER_SIZE = 256 * 1024 * 1024
+
+
+def _max_header_size() -> int:
+    """Largest decompressed size (in bytes) accepted for a log header member.
+
+    Headers are read whole into memory, so without a limit a small crafted
+    log could expand to exhaust memory when it is opened or listed. Real
+    headers are far smaller than the default (a few KiB to a few MiB).
+    """
+    value = os.environ.get(MAX_HEADER_SIZE_ENV)
+    if value is None or not value.strip():
+        return DEFAULT_MAX_HEADER_SIZE
+    try:
+        size = int(value)
+    except ValueError:
+        size = 0
+    if size <= 0:
+        raise ValueError(
+            f"{MAX_HEADER_SIZE_ENV} must be a positive number of bytes (got '{value}')."
+        )
+    return size
+
+
+def _header_too_large_error(member: str, max_size: int) -> ValueError:
+    return ValueError(
+        f"'{member}' in this log is larger than the {max_size:,} byte limit for "
+        f"log headers, so the log was not read. If you trust this log, raise "
+        f"the limit with the {MAX_HEADER_SIZE_ENV} environment variable (in bytes)."
+    )
+
+
+async def _read_header_member_json(
+    reader: AsyncZipReader, member: str | ZipEntry
+) -> Any:
+    max_size = _max_header_size()
+    try:
+        return json.loads(await reader.read_member_fully(member, max_size))
+    except DecompressedSizeError:
+        name = member.filename if isinstance(member, ZipEntry) else member
+        raise _header_too_large_error(name, max_size) from None
+
+
+def _read_header_member_json_sync(zip: ZipFile, member: str) -> Any:
+    max_size = _max_header_size()
+    try:
+        return json.loads(read_zip_member_bounded(zip, member, max_size))
+    except DecompressedSizeError:
+        raise _header_too_large_error(member, max_size) from None
+
+
 async def _read_header_async(
     reader: AsyncZipReader, entry_names: set[str], location: str
 ) -> EvalLog:
     if HEADER_JSON in entry_names:
-        data = await _read_member_json(reader, HEADER_JSON)
+        data = await _read_header_member_json(reader, HEADER_JSON)
         log = EvalLog.model_validate(data, context=get_deserializing_context())
         log.location = location
         return log
     else:
-        data = await _read_member_json(reader, _journal_path(START_JSON))
+        data = await _read_header_member_json(reader, _journal_path(START_JSON))
         start = LogStart.model_validate(data, context=get_deserializing_context())
         # an in-progress/crashed log has no consolidated header — read any
         # journaled config updates so the header still reports mid-run retunes
         config_updates: list[ConfigUpdate] = []
         for name in _sorted_config_update_entries(entry_names):
-            update_data = await _read_member_json(reader, name)
+            update_data = await _read_header_member_json(reader, name)
             config_updates.append(
                 ConfigUpdate.model_validate(
                     update_data, context=get_deserializing_context()
@@ -1894,7 +2237,7 @@ async def _read_start_async(reader: AsyncZipReader) -> LogStart | None:
     cd = await reader.entries()
     start_path = _journal_path(START_JSON)
     if any(e.filename == start_path for e in cd.entries):
-        return cast(LogStart, await _read_member_json(reader, start_path))
+        return cast(LogStart, await _read_header_member_json(reader, start_path))
     else:
         return None
 
@@ -1937,9 +2280,28 @@ def _dedupe_summaries(
     return list(by_key.values())
 
 
+JournalSummaryReader = Callable[
+    [AsyncZipReader, str], Awaitable[list[EvalSampleSummary]]
+]
+"""Reads one journal summary member (by its path in the archive)."""
+
+
+async def _read_journal_summaries(
+    reader: AsyncZipReader, path: str
+) -> list[EvalSampleSummary]:
+    return _parse_summaries(await _read_member_json(reader, path), path.split("/")[-1])
+
+
 async def _read_all_summaries_async(
     reader: AsyncZipReader,
+    read_journal_summaries: JournalSummaryReader = _read_journal_summaries,
 ) -> tuple[list[EvalSampleSummary], int]:
+    """Every sample summary, with the journal summary counter.
+
+    ``read_journal_summaries`` reads each journal member of a running log
+    (no ``summaries.json``); a caller can pass one that serves unchanged
+    members from a cache.
+    """
     cd = await reader.entries()
     entry_names = {e.filename for e in cd.entries}
     count = await _read_summary_counter(reader)
@@ -1958,12 +2320,10 @@ async def _read_all_summaries_async(
         semaphore = anyio.Semaphore(25)
 
         async def read_summary_file(i: int) -> list[EvalSampleSummary]:
-            summary_file = _journal_summary_file(i)
             async with semaphore:
-                data = await _read_member_json(
-                    reader, _journal_summary_path(summary_file)
+                return await read_journal_summaries(
+                    reader, _journal_summary_path(_journal_summary_file(i))
                 )
-            return _parse_summaries(data, summary_file)
 
         per_file = await tg_collect(
             [partial(read_summary_file, i) for i in range(1, count + 1)]
@@ -1978,26 +2338,26 @@ async def _read_all_summaries_async(
 def _read_header(zip: ZipFile, location: str) -> EvalLog:
     # first see if the header is here
     if HEADER_JSON in zip.namelist():
-        with zip.open(HEADER_JSON, "r") as f:
-            log = EvalLog.model_validate(
-                json.load(f), context=get_deserializing_context()
-            )
-            log.location = location
-            return log
+        log = EvalLog.model_validate(
+            _read_header_member_json_sync(zip, HEADER_JSON),
+            context=get_deserializing_context(),
+        )
+        log.location = location
+        return log
     else:
-        with zip.open(_journal_path(START_JSON), "r") as f:
-            start = LogStart.model_validate(
-                json.load(f), context=get_deserializing_context()
-            )
+        start = LogStart.model_validate(
+            _read_header_member_json_sync(zip, _journal_path(START_JSON)),
+            context=get_deserializing_context(),
+        )
         # see the equivalent journal read in _read_header_async
         config_updates: list[ConfigUpdate] = []
         for name in _sorted_config_update_entries(set(zip.namelist())):
-            with zip.open(name, "r") as f:
-                config_updates.append(
-                    ConfigUpdate.model_validate(
-                        json.load(f), context=get_deserializing_context()
-                    )
+            config_updates.append(
+                ConfigUpdate.model_validate(
+                    _read_header_member_json_sync(zip, name),
+                    context=get_deserializing_context(),
                 )
+            )
         return EvalLog(
             version=start.version,
             eval=start.eval,
@@ -2009,6 +2369,16 @@ def _read_header(zip: ZipFile, location: str) -> EvalLog:
 
 def _sample_filename(id: str | int, epoch: int) -> str:
     return f"{SAMPLES_DIR}/{id}_epoch_{epoch}.json"
+
+
+# an id may be empty or contain a newline
+_SAMPLE_FILENAME_RE = re.compile(rf"{SAMPLES_DIR}/(.*)_epoch_(\d+)\.json", re.DOTALL)
+
+
+def _sample_key(filename: str) -> SampleRecordKey | None:
+    """The key `_sample_filename` named this member by, or `None` for other members."""
+    match = _SAMPLE_FILENAME_RE.fullmatch(filename)
+    return SampleRecordKey(match[1], int(match[2])) if match else None
 
 
 def _journal_path(file: str) -> str:
@@ -2072,14 +2442,14 @@ async def _read_config_updates_async(
     if entries:
         updates = []
         for name in entries:
-            data = await _read_member_json(reader, name)
+            data = await _read_header_member_json(reader, name)
             updates.append(
                 ConfigUpdate.model_validate(data, context=get_deserializing_context())
             )
         counter = int(entries[-1].split("/")[-1].split(".")[0])
         return updates, counter
     elif HEADER_JSON in entry_names:
-        data = await _read_member_json(reader, HEADER_JSON)
+        data = await _read_header_member_json(reader, HEADER_JSON)
         raw_updates = data.get("config_updates") or []
         return [
             ConfigUpdate.model_validate(u, context=get_deserializing_context())
@@ -2090,6 +2460,7 @@ async def _read_config_updates_async(
 
 
 T = TypeVar("T")
+U = TypeVar("U")
 
 
 class _LazyLogData:
@@ -2107,6 +2478,10 @@ class _LazyLogData:
         from .._file import read_eval_log
 
         log = read_eval_log(self.location, header_only=False)
+        # The synchronous reader can re-enter asyncio. Another access may
+        # have loaded (and edited) these lists while this read was pending.
+        if self.loaded:
+            return
         if self.samples_list is not None:
             list.extend(self.samples_list, log.samples or [])
         if self.reductions_list is not None:
@@ -2117,19 +2492,27 @@ class _LazyLogData:
 class LazyList(list[T], Generic[T]):
     """A list subclass that defers loading until first access.
 
-    Used by ZipLogFile.close() to avoid deserializing all samples into memory
-    when the caller doesn't actually need them (which is the common case after
-    eval() returns).
+    Used by ZipLogFile.close() to avoid deserializing samples or reductions
+    until the caller reads or modifies the list.
+    Explicit base-class calls such as list.copy(x) bypass loading.
     """
+
+    # Pickle can populate list items before restoring instance attributes.
+    _lazy_data: _LazyLogData | None = None
 
     def __init__(self, lazy_data: _LazyLogData) -> None:
         super().__init__()
-        self._lazy_data: _LazyLogData | None = lazy_data
+        self._lazy_data = lazy_data
 
     def _ensure_loaded(self) -> None:
         if self._lazy_data is not None and not self._lazy_data.loaded:
             self._lazy_data.load()
             self._lazy_data = None
+
+    def _ensure_operands_loaded(self, other: object) -> None:
+        self._ensure_loaded()
+        if isinstance(other, LazyList):
+            other._ensure_loaded()
 
     def __len__(self) -> int:
         self._ensure_loaded()
@@ -2146,6 +2529,23 @@ class LazyList(list[T], Generic[T]):
     def __getitem__(self, index: SupportsIndex | slice) -> T | list[T]:
         self._ensure_loaded()
         return super().__getitem__(index)
+
+    @overload
+    def __setitem__(self, index: SupportsIndex, value: T, /) -> None: ...
+    @overload
+    def __setitem__(self, index: slice, value: Iterable[T], /) -> None: ...
+    def __setitem__(
+        self, index: SupportsIndex | slice, value: T | Iterable[T], /
+    ) -> None:
+        self._ensure_loaded()
+        if isinstance(index, slice):
+            super().__setitem__(index, cast(Iterable[T], value))
+        else:
+            super().__setitem__(index, cast(T, value))
+
+    def __delitem__(self, index: SupportsIndex | slice, /) -> None:
+        self._ensure_loaded()
+        super().__delitem__(index)
 
     def __contains__(self, item: object) -> bool:
         self._ensure_loaded()
@@ -2164,20 +2564,52 @@ class LazyList(list[T], Generic[T]):
         return copy.deepcopy(list(self), memo)
 
     def __eq__(self, other: object) -> bool:
-        self._ensure_loaded()
-        if isinstance(other, LazyList):
-            other._ensure_loaded()
+        self._ensure_operands_loaded(other)
         return super().__eq__(other)
 
+    def __ne__(self, other: object, /) -> bool:
+        self._ensure_operands_loaded(other)
+        return super().__ne__(other)
+
+    def __lt__(self, other: list[T], /) -> bool:
+        self._ensure_operands_loaded(other)
+        return super().__lt__(other)
+
+    def __le__(self, other: list[T], /) -> bool:
+        self._ensure_operands_loaded(other)
+        return super().__le__(other)
+
+    def __gt__(self, other: list[T], /) -> bool:
+        self._ensure_operands_loaded(other)
+        return super().__gt__(other)
+
+    def __ge__(self, other: list[T], /) -> bool:
+        self._ensure_operands_loaded(other)
+        return super().__ge__(other)
+
     def __add__(self, other: list[Any]) -> list[Any]:
-        self._ensure_loaded()
-        if isinstance(other, LazyList):
-            other._ensure_loaded()
+        self._ensure_operands_loaded(other)
         return super().__add__(other)
 
     def __radd__(self, other: list[Any]) -> list[Any]:
         self._ensure_loaded()
         return other.__add__(list(self))
+
+    def __iadd__(self, other: Iterable[U], /) -> "LazyList[T | U]":
+        self._ensure_loaded()
+        return list.__iadd__(cast("LazyList[T | U]", self), other)
+
+    def __mul__(self, count: SupportsIndex, /) -> list[T]:
+        self._ensure_loaded()
+        return super().__mul__(count)
+
+    def __rmul__(self, count: SupportsIndex, /) -> list[T]:
+        self._ensure_loaded()
+        return super().__rmul__(count)
+
+    def __imul__(self, count: SupportsIndex, /) -> Self:
+        self._ensure_loaded()
+        return super().__imul__(count)
 
     def __copy__(self) -> list[T]:
         self._ensure_loaded()
@@ -2186,3 +2618,65 @@ class LazyList(list[T], Generic[T]):
     def __repr__(self) -> str:
         self._ensure_loaded()
         return super().__repr__()
+
+    def copy(self) -> list[T]:
+        self._ensure_loaded()
+        return super().copy()
+
+    @overload
+    def sort(
+        self: "LazyList[SupportsRichComparisonT]",
+        *,
+        key: None = None,
+        reverse: bool = False,
+    ) -> None: ...
+    @overload
+    def sort(
+        self, *, key: Callable[[T], "SupportsRichComparison"], reverse: bool = False
+    ) -> None: ...
+    def sort(
+        self,
+        *,
+        key: Callable[[T], "SupportsRichComparison"] | None = None,
+        reverse: bool = False,
+    ) -> None:
+        self._ensure_loaded()
+        super().sort(key=key, reverse=reverse)
+
+    def reverse(self) -> None:
+        self._ensure_loaded()
+        super().reverse()
+
+    def clear(self) -> None:
+        self._ensure_loaded()
+        super().clear()
+
+    def pop(self, index: SupportsIndex = -1, /) -> T:
+        self._ensure_loaded()
+        return super().pop(index)
+
+    def remove(self, value: T, /) -> None:
+        self._ensure_loaded()
+        super().remove(value)
+
+    def index(
+        self, value: T, start: SupportsIndex = 0, stop: SupportsIndex = sys.maxsize, /
+    ) -> int:
+        self._ensure_loaded()
+        return super().index(value, start, stop)
+
+    def count(self, value: T, /) -> int:
+        self._ensure_loaded()
+        return super().count(value)
+
+    def append(self, value: T, /) -> None:
+        self._ensure_loaded()
+        super().append(value)
+
+    def extend(self, values: Iterable[T], /) -> None:
+        self._ensure_loaded()
+        super().extend(values)
+
+    def insert(self, index: SupportsIndex, value: T, /) -> None:
+        self._ensure_loaded()
+        super().insert(index, value)

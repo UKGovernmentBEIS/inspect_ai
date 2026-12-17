@@ -17,9 +17,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  UV_VERSION: 0.9.4
-
 jobs:
   # Keep the existing check names on Markdown-only PRs, but skip the viewer
   # checkout and toolchains. Pushes to main still run every check.
@@ -50,30 +47,22 @@ jobs:
           filter: "blob:none"
           submodules: recursive
 
-      - name: Set up Python
-        if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: 3.11
-
-      - name: Install uv
-        if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
-        with:
-          enable-cache: true
-          version: "${{ env.UV_VERSION }}"
-
+      # Exactly what uv.lock pins, so the check changes only with the code or
+      # the lockfile.
       - name: Install Python dependencies
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
-        run: uv pip install --system .[dev]
+        uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
+        with:
+          versions: locked
+          python-version: "3.11"
 
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
         with:
           package_json_file: src/inspect_ai/_view/ts-mono/package.json
       - name: Set up Node.js
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.x"
           cache: pnpm
@@ -105,11 +94,11 @@ jobs:
 
       - name: Regenerate schema from Python source
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
-        run: python src/inspect_ai/_view/schema.py
+        run: uv run --no-sync python src/inspect_ai/_view/schema.py
 
       - name: Check schema is up to date (docstring-only drift tolerated)
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
-        run: python .github/scripts/check_openapi_drift.py
+        run: uv run --no-sync python .github/scripts/check_openapi_drift.py
 
       - name: Ensure regeneration produced no other changes
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
@@ -128,6 +117,10 @@ jobs:
             git -C src/inspect_ai/_view/ts-mono diff -- . ':!packages/inspect-common/src/types/generated.ts'
             exit 1
           fi
+
+      - name: Minimize uv cache
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.filter.outputs.code == 'true') }}
+        run: uv cache prune --ci
 
   submodule-on-main:
     runs-on: ubuntu-latest
@@ -193,14 +186,14 @@ jobs:
         with:
           submodules: true
 
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
         with:
           package_json_file: src/inspect_ai/_view/ts-mono/package.json
 
       - name: Set up Node.js
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.x"
           cache: pnpm
@@ -222,6 +215,10 @@ jobs:
 
   dist-validation:
     runs-on: ubuntu-latest
+    # Build with no cache. An earlier revision of a PR can write its PR's cache,
+    # so a restored pnpm store could plant tooling that emits a tampered bundle
+    # and makes it match. cache-mode none also stops this job writing entries.
+    cache-mode: none
     permissions:
       contents: read
       pull-requests: read
@@ -242,18 +239,17 @@ jobs:
         with:
           submodules: true
 
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
         with:
           package_json_file: src/inspect_ai/_view/ts-mono/package.json
 
       - name: Set up Node.js
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.x"
-          cache: pnpm
-          cache-dependency-path: src/inspect_ai/_view/ts-mono/pnpm-lock.yaml
+          package-manager-cache: false
 
       - name: Install dependencies
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
@@ -265,17 +261,9 @@ jobs:
         working-directory: src/inspect_ai/_view/ts-mono
         run: pnpm --filter @meridianlabs/log-viewer build
 
+      # The comparison is shared with the release build
+      # (.github/actions/build-dist): the build output and the committed dist
+      # are compared as git trees, with source maps left out.
       - name: Check dist is up-to-date
         if: github.event_name != 'pull_request' || steps.filter.outputs.code == 'true'
-        run: |
-          if ! git diff --exit-code src/inspect_ai/_view/dist
-          then
-            echo "❌ dist/ is out of sync with the frontend source!"
-            echo ""
-            echo "The build output has changed. Run:"
-            echo "  cd src/inspect_ai/_view/ts-mono"
-            echo "  pnpm --filter @meridianlabs/log-viewer build"
-            echo ""
-            echo "Then commit the updated dist/ directory."
-            exit 1
-          fi
+        run: bash scripts/build-dist/viewer-dist.sh check src/inspect_ai/_view/ts-mono/apps/inspect/dist

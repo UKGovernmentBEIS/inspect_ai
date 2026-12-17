@@ -1,7 +1,7 @@
 """Unit tests for the pluggable sandbox snapshot strategies.
 
-Covers the §4.7 strategy pin semantics, the shared chunked copy-out
-primitive, and the ``archive`` strategy's mechanics (snapshot → restore
+Covers the §4.7 strategy pin semantics, the shared chunked copy-out and
+copy-in primitives, and the ``archive`` strategy's mechanics (snapshot → restore
 roundtrip, hash verification, restore scoping, orphan discard) against a
 *local shell* sandbox fake: ``exec`` runs the scripts with the host's
 ``sh`` and file APIs map to host paths, so the strategy's real shell
@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable
 from unittest.mock import patch
 
 import anyio
@@ -41,7 +41,8 @@ from test_helpers.local_shell_sandbox import (
     sandbox_path,
 )
 
-from inspect_ai.util._checkpoint._copy import copy_out, copy_out_partial_path
+from inspect_ai._util.nofollow import Directory, UnsafePathError
+from inspect_ai.util._checkpoint._copy import copy_in, copy_out, copy_out_partial_path
 from inspect_ai.util._checkpoint._layout.schemas import Checkpoint, SnapshotDetails
 from inspect_ai.util._checkpoint._restore_scope import (
     MAX_LONG_HEADER_BYTES,
@@ -80,6 +81,13 @@ from inspect_ai.util._checkpoint.sandbox_paths import SandboxBackupPaths
 from inspect_ai.util._sandbox import _privileged as privileged
 from inspect_ai.util._sandbox._framework_directory import FrameworkDirectoryError
 from inspect_ai.util._sandbox._privileged import pinned_shell_command
+from inspect_ai.util._sandbox.context import (
+    sandbox_default_context_var,
+    sandbox_environments_context_var,
+)
+from inspect_ai.util._sandbox.environment import SandboxUserUnsupportedError
+from inspect_ai.util._sandbox.events import SandboxEnvironmentProxy
+from inspect_ai.util._sandbox.identity import sandbox_identity
 from inspect_ai.util._subprocess import ExecResult
 
 
@@ -335,11 +343,12 @@ async def test_archive_snapshot_tolerates_staging_cleanup_exception(
 
 
 class _CountingSandbox(LocalShellSandbox):
-    """Counts ``exec`` calls: a refused restore must run none."""
+    """Counts ``exec`` calls and records input sizes: a refused restore must run none."""
 
     def __init__(self) -> None:
         super().__init__()
         self.execs = 0
+        self.input_sizes: list[int] = []
 
     async def exec(
         self,
@@ -353,6 +362,8 @@ class _CountingSandbox(LocalShellSandbox):
         concurrency: bool = True,
     ) -> ExecResult[str]:
         self.execs += 1
+        if input is not None:
+            self.input_sizes.append(len(input))
         return await super().exec(
             cmd, input, cwd, env, user, timeout, timeout_retry, concurrency
         )
@@ -1378,6 +1389,113 @@ def test_copy_out_partial_path_hides_once(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("modern", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    [None, PermissionError, TimeoutError, TypeError, SandboxUserUnsupportedError],
+)
+async def test_copy_out_file_user_compatibility(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    modern: bool,
+    wrapped: bool,
+    failure: type[Exception] | None,
+) -> None:
+    env = LocalShellSandbox()
+    calls: list[str | None] = []
+
+    async def legacy_read(file: str, text: bool = True) -> bytes:
+        calls.append(None)
+        if failure:
+            raise failure("transfer failed")
+        return Path(file).read_bytes()
+
+    async def modern_read(
+        file: str, text: bool = True, *, user: str | None = None
+    ) -> bytes:
+        calls.append(user)
+        if failure:
+            raise failure("transfer failed")
+        return Path(file).read_bytes()
+
+    monkeypatch.setattr(env, "read_file", modern_read if modern else legacy_read)
+    provider = SandboxEnvironmentProxy(SandboxEnvironmentProxy(env)) if wrapped else env
+    src = tmp_path / "source"
+    src.write_bytes(b"checkpoint")
+    dest = tmp_path / "destination"
+
+    async def copy() -> None:
+        await copy_out(
+            provider,
+            src=str(src),
+            chunk_path=str(tmp_path / "chunk"),
+            size=src.stat().st_size,
+            dest=dest,
+            max_bytes=100,
+            label="test",
+            chunk_size=100,
+        )
+
+    if failure:
+        with pytest.raises(failure, match="transfer failed"):
+            await copy()
+        assert not dest.exists()
+        assert not copy_out_partial_path(dest).exists()
+    else:
+        if isinstance(provider, SandboxEnvironmentProxy):
+            with provider.no_events():
+                await copy()
+        else:
+            await copy()
+        assert dest.read_bytes() == b"checkpoint"
+    assert calls == ["root" if modern else None]
+
+
+@pytest.mark.parametrize("modern", [False, True])
+async def test_copy_out_inside_a_scope_keeps_the_chunk_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, modern: bool
+) -> None:
+    """A checkpoint taken inside a member's scope reads chunks as before."""
+    env = LocalShellSandbox()
+    calls: list[str | None] = []
+
+    async def legacy_read(file: str, text: bool = True) -> bytes:
+        calls.append(None)
+        return Path(file).read_bytes()
+
+    async def modern_read(
+        file: str, text: bool = True, *, user: str | None = None
+    ) -> bytes:
+        calls.append(user)
+        return Path(file).read_bytes()
+
+    monkeypatch.setattr(env, "read_file", modern_read if modern else legacy_read)
+    proxy = SandboxEnvironmentProxy(env)
+    src = tmp_path / "source"
+    src.write_bytes(b"checkpoint")
+    dest = tmp_path / "destination"
+    envs_token = sandbox_environments_context_var.set({"default": proxy})
+    default_token = sandbox_default_context_var.set("default")
+    try:
+        with sandbox_identity("w-1"), proxy.no_events():
+            await copy_out(
+                proxy,
+                src=str(src),
+                chunk_path=str(tmp_path / "chunk"),
+                size=src.stat().st_size,
+                dest=dest,
+                max_bytes=100,
+                label="test",
+                chunk_size=100,
+            )
+    finally:
+        sandbox_default_context_var.reset(default_token)
+        sandbox_environments_context_var.reset(envs_token)
+    assert dest.read_bytes() == b"checkpoint"
+    assert calls == ["root" if modern else None]
+
+
 async def test_copy_out_roundtrip_multi_chunk(tmp_path: Path) -> None:
     sandbox_dir, payload = _copy_fixture(tmp_path, 5 * _COPY_CHUNK + 123)
     dest = tmp_path / "host" / "blob.out"
@@ -1559,6 +1677,127 @@ async def test_copy_out_cancelled_mid_transfer_leaves_no_partial(
 
     assert not dest.exists()
     assert not partial.exists()
+
+
+async def _copy_payload(tmp_path: Path, dest: Path) -> bytes:
+    sandbox_dir, payload = _copy_fixture(tmp_path, 3 * _COPY_CHUNK + 5)
+    await copy_out(
+        LocalShellSandbox(),
+        src=str(sandbox_dir / "blob"),
+        chunk_path=str(sandbox_dir / "chunk"),
+        size=len(payload),
+        dest=dest,
+        max_bytes=len(payload),
+        label="test copy",
+        chunk_size=_COPY_CHUNK,
+    )
+    return payload
+
+
+def _symlink(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError as ex:
+        pytest.skip(f"cannot create symbolic links here: {ex}")
+
+
+@pytest.mark.parametrize("at", ["partial", "dest"])
+async def test_copy_out_replaces_link_at_file_name(tmp_path: Path, at: str) -> None:
+    """A link at the in-flight or final name is replaced, never written through."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "target").write_bytes(b"outside")
+    dest = tmp_path / "host" / "blob.out"
+    _symlink(
+        copy_out_partial_path(dest) if at == "partial" else dest, outside / "target"
+    )
+
+    payload = await _copy_payload(tmp_path, dest)
+
+    assert (outside / "target").read_bytes() == b"outside"
+    assert not dest.is_symlink()
+    assert dest.read_bytes() == payload
+    assert not os.path.lexists(copy_out_partial_path(dest))
+
+
+async def test_copy_out_failed_create_keeps_existing_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A partial created by someone else after the stale one is removed is kept."""
+    dest = tmp_path / "host" / "blob.out"
+    partial = copy_out_partial_path(dest)
+    original = Directory.create_file
+
+    def racing_create(self: Directory, name: str, mode: int = 0o666) -> BinaryIO:
+        partial.write_bytes(b"other")
+        return original(self, name, mode)
+
+    monkeypatch.setattr(Directory, "create_file", racing_create)
+    with pytest.raises(FileExistsError):
+        await _copy_payload(tmp_path, dest)
+
+    assert partial.read_bytes() == b"other"
+    assert not dest.exists()
+
+
+async def test_copy_out_relative_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A destination in the current directory has no named parent to open."""
+    sandbox_dir, payload = _copy_fixture(tmp_path, _COPY_CHUNK + 1)
+    monkeypatch.chdir(tmp_path)
+    await copy_out(
+        LocalShellSandbox(),
+        src=str(sandbox_dir / "blob"),
+        chunk_path=str(sandbox_dir / "chunk"),
+        size=len(payload),
+        dest=Path("snapshot"),
+        max_bytes=len(payload),
+        label="test copy",
+        chunk_size=_COPY_CHUNK,
+    )
+    assert (tmp_path / "snapshot").read_bytes() == payload
+
+
+async def test_copy_out_refuses_link_at_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink(tmp_path / "host", outside)
+
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        await _copy_payload(tmp_path, tmp_path / "host" / "blob.out")
+
+    assert list(outside.iterdir()) == []
+
+
+async def test_copy_in_roundtrip_multi_chunk(tmp_path: Path) -> None:
+    sandbox_dir, payload = _copy_fixture(tmp_path, 5 * _COPY_CHUNK + 123)
+    dest = sandbox_dir / "blob.in"
+    env = _CountingSandbox()
+
+    await copy_in(
+        env,
+        src=sandbox_dir / "blob",
+        dest=str(dest),
+        label="test copy",
+        chunk_size=_COPY_CHUNK,
+    )
+
+    assert dest.read_bytes() == payload
+    assert env.input_sizes == [_COPY_CHUNK] * 5 + [123]
+
+
+async def test_copy_in_reports_failed_chunk(tmp_path: Path) -> None:
+    sandbox_dir, _ = _copy_fixture(tmp_path, 10)
+
+    with pytest.raises(RuntimeError, match="test copy: copy-in failed"):
+        await copy_in(
+            LocalShellSandbox(),
+            src=sandbox_dir / "blob",
+            dest=str(tmp_path / "missing" / "blob.in"),
+            label="test copy",
+        )
 
 
 async def test_archive_setup_reports_missing_tool(tmp_path: Path) -> None:

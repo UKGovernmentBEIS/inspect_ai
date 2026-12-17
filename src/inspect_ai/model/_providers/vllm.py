@@ -3,11 +3,11 @@ import logging
 import os
 import socket
 from subprocess import Popen
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse
 
 import anyio
-from openai import APIConnectionError, APIStatusError
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 from tenacity.wait import WaitBaseT, wait_fixed
 from typing_extensions import override
 
@@ -25,6 +25,7 @@ from inspect_ai._util.local_server import (
     start_local_server,
     terminate_process,
 )
+from inspect_ai._util.redact import is_redacted_url
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageTool,
@@ -181,6 +182,7 @@ class VLLMAPI(OpenAICompatibleAPI):
         self.api_key_vars = ["VLLM_API_KEY"]
         self.model_name = model_name
         self.base_url: str | None = None
+        self._init_client_requests()
 
         # Store for deferred OpenAICompatibleAPI.__init__()
         self._init_config = config
@@ -217,7 +219,13 @@ class VLLMAPI(OpenAICompatibleAPI):
             if rank is not None:
                 self._server.max_lora_rank = max(self._server.max_lora_rank or 0, rank)
 
-        if not lazy_init:
+        # a base URL read back from an eval log is redacted, and the model
+        # refuses to send requests. The server is left unresolved, so that
+        # nothing is sent to it first, and the URL is kept, so that a log of
+        # this model records it again.
+        if is_redacted_url(self._init_base_url):
+            self.base_url = self._init_base_url
+        elif not lazy_init:
             self._resolve_server()
 
     # -- server lifecycle ----------------------------------------------------
@@ -259,10 +267,12 @@ class VLLMAPI(OpenAICompatibleAPI):
             service_base_url=server.base_url,
             client_timeout=self._client_timeout,
         )
-        self._resolved_epoch = self._server._epoch
-
         if self.adapter:
             ensure_adapter_loaded(self._server, self.adapter)
+
+        # resolved only once the adapter is loaded: a caller that finds the
+        # epoch current skips the lock and uses the server at once
+        self._resolved_epoch = self._server._epoch
 
     @override
     def _apply_api_key_overrides(self) -> None:
@@ -301,10 +311,29 @@ class VLLMAPI(OpenAICompatibleAPI):
 
     async def _ensure_server_started(self) -> None:
         """Lazy version of ``_resolve_server`` — thread-safe for concurrent ``generate()`` calls."""
+        await self._resolve_server_off_loop()
+        await self._register_context_window()
+
+    async def _resolve_server_off_loop(self) -> None:
+        """Resolve the server in a worker thread, under the server's lock.
+
+        Resolving may load a LoRA adapter with blocking requests, and two
+        models sharing a server must not resolve it at once.
+        """
         if self._resolved_epoch != self._server._epoch:
             async with self._server._init_lock:
                 await anyio.to_thread.run_sync(self._resolve_server)
-        await self._register_context_window()
+
+    @override
+    async def proxy_endpoint(self) -> tuple[AsyncOpenAI, str] | None:
+        # An existing server someone named may sit behind a proxy; a server this
+        # process starts never does. Resolving with a named server builds the
+        # client and starts nothing, and runs as it does before a generate.
+        url = self._init_base_url or os.environ.get("VLLM_BASE_URL")
+        if not url:
+            return None
+        await self._resolve_server_off_loop()
+        return self.client, url
 
     def _server_root(self) -> str:
         """Base URL with any trailing ``/v1`` removed.
@@ -463,8 +492,10 @@ class VLLMAPI(OpenAICompatibleAPI):
         )
 
         timeout = server_args.pop("timeout", None)
-        host = server_args.pop("host", "0.0.0.0")
+        host: str = server_args.pop("host", "0.0.0.0")
 
+        # the key is a str here: __init__ and the override paths set only strs
+        api_key = cast(str, self.api_key)
         cmd = [
             "vllm",
             "serve",
@@ -472,7 +503,7 @@ class VLLMAPI(OpenAICompatibleAPI):
             "--host",
             host,
             "--api-key",
-            self.api_key,
+            api_key,
         ]
 
         base_url, process, found_port = start_local_server(
@@ -582,6 +613,13 @@ class VLLMAPI(OpenAICompatibleAPI):
         if tokens is None:
             raise ValueError(f"vLLM /tokenize response missing 'tokens' key: {data}")
         return list(tokens)
+
+    @override
+    def _client_endpoint(self) -> str | None:
+        # a lazy instance has no client until a call resolves its server
+        if self._resolved_epoch < 0:
+            return self.base_url
+        return super()._client_endpoint()
 
     @override
     def connection_key(self) -> str:

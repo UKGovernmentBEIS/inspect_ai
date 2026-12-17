@@ -57,6 +57,8 @@ class NNterpAPI(ModelAPI):
         device_map = collect_model_arg("device_map", "auto")
         dtype = collect_model_arg("dtype", torch.float16)
         self.hidden_states = collect_model_arg("hidden_states", False)
+        do_sample = collect_model_arg("do_sample")
+        self.do_sample: bool = do_sample if do_sample is not None else True
 
         if self.api_key is not None:
             model_args["token"] = self.api_key
@@ -105,7 +107,7 @@ class NNterpAPI(ModelAPI):
         attention_mask = tokenized["attention_mask"]
 
         # prepare generator kwargs
-        kwargs: dict[str, Any] = dict(do_sample=True)
+        kwargs: dict[str, Any] = dict(do_sample=self.do_sample)
         if config.max_tokens is not None:
             kwargs["max_new_tokens"] = config.max_tokens
         if config.temperature is not None:

@@ -23,7 +23,7 @@ from inspect_ai.util._checkpoint.config import CheckpointSampleConfig
 from inspect_ai.util._sandbox.environment import resolve_sandbox_environment
 
 if TYPE_CHECKING:
-    from _typeshed import SupportsRichComparison
+    from _typeshed import SupportsRichComparison  # noqa: PLC2701  # the annotations mirror list.sort's key contract, which typeshed states only with these _typeshed protocols
 
 
 class Sample(BaseModel):
@@ -247,14 +247,17 @@ class FieldSpec:
     metadata: list[str] | Type[BaseModel] | None = field(default=None)
     """List of additional field names that should be read as metadata."""
 
-    sandbox: str = field(default="sandbox")
-    """Sandbox type along with optional config file."""
+    sandbox: str | None = field(default=None)
+    """Name of the field containing the sandbox type along with optional config file (not read unless specified)."""
 
-    files: str = field(default="files")
-    """Files that go along wtih the sample."""
+    files: str | None = field(default=None)
+    """Name of the field containing files that go along with the sample (not read unless specified)."""
 
-    setup: str = field(default="setup")
-    """Setup script to run for sample (run within default SandboxEnvironment)."""
+    setup: str | None = field(default=None)
+    """Name of the field containing the setup script to run for the sample (not read unless specified)."""
+
+    checkpoint: str | None = field(default="checkpoint", kw_only=True)
+    """Name of the field containing the sample checkpoint configuration (`None` to not read one)."""
 
     description: str | None = field(default=None, kw_only=True)
     """Name of the field containing a short statement of what the sample asks of the agent (not read unless specified)."""

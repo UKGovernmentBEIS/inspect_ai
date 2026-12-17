@@ -1,0 +1,36 @@
+{
+  "wire": "anthropic-messages",
+  "case": "model_length",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-09",
+    "url": "https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#model-context-window-exceeded",
+    "evidence": "The page shows no response body for this stop. The body is the page's 'Example response' with two changes: stop_reason is the value this section says a response has when it fills the context window, and model, which that example omits, is the model of this section's request. The section's requests are not streamed."
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "msg_01234",
+      "type": "message",
+      "role": "assistant",
+      "model": "claude-opus-5-5",
+      "content": [
+        {
+          "type": "text",
+          "text": "Here's the answer to your question..."
+        }
+      ],
+      "stop_reason": "model_context_window_exceeded",
+      "stop_sequence": null,
+      "stop_details": null,
+      "usage": {
+        "input_tokens": 100,
+        "output_tokens": 50
+      }
+    }
+  }
+}

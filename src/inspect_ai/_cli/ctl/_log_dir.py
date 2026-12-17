@@ -9,7 +9,6 @@ See ``design/ctl/log-dir-mode.md``.
 
 from __future__ import annotations
 
-import shlex
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, TypeVar
@@ -22,15 +21,17 @@ from botocore.exceptions import BotoCoreError, ClientError
 # design/ctl/cli-refactor.md).
 from . import _http
 from ._failure import _CtlFailure, _exception_name, _fail
-from ._render import _echo, _format_duration, _short_id
+from ._render import _command_hint, _echo, _format_duration, _short_id
 
 if TYPE_CHECKING:
+    from inspect_ai._control.log_dir.cache import LogDirCache
     from inspect_ai._control.log_dir.snapshot import LogDirIndex, LogicalTask
     from inspect_ai._util.asyncfiles import AsyncFilesystem
 
 _LOG_DIR_META_KEY = "inspect_ai.ctl.log_dir"
 _INDEX_META_KEY = "inspect_ai.ctl.log_dir_index"
 _BANNER_META_KEY = "inspect_ai.ctl.log_dir_banner"
+_CACHE_META_KEY = "inspect_ai.ctl.log_dir_cache"
 
 # A running task whose current log has not changed for this long is flagged
 # in the human table footer: a crashed worker leaves its log `started`, so a
@@ -96,14 +97,19 @@ def _run_reader(
 ) -> _T:
     """Run one reader coroutine on a fresh filesystem, mapping its failures.
 
-    ``walking`` marks a read that lists the root, where a missing object is
-    the directory itself rather than a log removed during the read.
+    The read uses the invocation's local cache. ``walking`` marks a read that
+    lists the root, where a missing object is the directory itself rather
+    than a log removed during the read.
     """
+    from inspect_ai._control.log_dir.cache import use_cache
     from inspect_ai._util.asyncfiles import AsyncFilesystem
+
+    cache = _cache()
 
     async def run() -> _T:
         async with AsyncFilesystem() as fs:
-            return await read(fs)
+            with use_cache(cache):
+                return await read(fs)
 
     try:
         return _http._run_async(run)
@@ -111,6 +117,24 @@ def _run_reader(
         raise
     except Exception as ex:
         _fail_from(ex, walking=walking)
+
+
+def _cache() -> LogDirCache | None:
+    """The invocation's log-dir cache, opened once and shared by its reads.
+
+    It is written when the context that opened it closes, so an entry read
+    by several of the invocation's reads is written once.
+    """
+    from inspect_ai._control.log_dir.cache import open_cache
+
+    ctx = click.get_current_context()
+    if _CACHE_META_KEY not in ctx.meta:
+        opened = open_cache()
+        ctx.meta[_CACHE_META_KEY] = opened
+        if opened is not None:
+            ctx.call_on_close(opened.close)
+    cache: LogDirCache | None = ctx.meta[_CACHE_META_KEY]
+    return cache
 
 
 def _fail_from(ex: BaseException, *, walking: bool) -> NoReturn:
@@ -128,10 +152,17 @@ def _fail_from(ex: BaseException, *, walking: bool) -> NoReturn:
         StrayLogError,
         UnsupportedLogFormatError,
     )
+    from inspect_ai.log._file import LogExcludeDirsError
+    from inspect_ai.log._shards._errors import ShardSetError
 
     root = _log_dir_root()
     kind: Literal[
-        "not_found", "ambiguous", "unsupported", "storage_error", "invalid_response"
+        "not_found",
+        "ambiguous",
+        "unsupported",
+        "storage_error",
+        "invalid_response",
+        "invalid_request",
     ]
     status: int | None = None
     if isinstance(ex, SampleNotFoundError):
@@ -143,27 +174,24 @@ def _fail_from(ex: BaseException, *, walking: bool) -> NoReturn:
     elif isinstance(ex, (UnsupportedLogFormatError, StrayLogError)):
         kind, message = "unsupported", str(ex)
     elif isinstance(ex, SampleUnsupportedError):
-        events = " ".join(
-            shlex.quote(arg)
-            for arg in (
-                "inspect",
-                "ctl",
-                "sample",
-                "events",
-                ex.task_id,
-                ex.sample_id,
-                str(ex.epoch),
-                "--type",
-                "model",
-                "--log-dir",
-                root or "",
-            )
+        events = _command_hint(
+            ["inspect", "ctl", "sample", "events", ex.task_id, ex.sample_id]
+            + [str(ex.epoch), "--type", "model", "--log-dir", root or ""],
+            fallback=(
+                f"inspect ctl sample events TASK SAMPLE_ID {ex.epoch} --type model "
+                "--log-dir DIR"
+            ),
         )
-        kind, message = "unsupported", f"{ex} `{events}` shows its model calls."
+        kind, message = "unsupported", f"{ex} {events} shows its model calls."
     elif isinstance(ex, LogUnparseableError):
         kind, message = "invalid_response", f"{ex}."
     elif isinstance(ex, LogChangedError):
         kind, message = "storage_error", f"{ex}."
+    elif isinstance(ex, ShardSetError):
+        # a shard-set name S3 would read as another key (see list_shard_set)
+        kind, message = "storage_error", str(ex)
+    elif isinstance(ex, LogExcludeDirsError):
+        kind, message = "invalid_request", str(ex)
     elif isinstance(ex, (FileNotFoundError, NotADirectoryError)) and walking:
         kind, message = "not_found", f"Log directory {root} not found."
     elif isinstance(ex, FileNotFoundError):
@@ -494,9 +522,12 @@ def _warn_unreadable(entries: list[dict[str, str]]) -> None:
         _echo(f"warning: skipped {entry['log_location']}: {entry['reason']}", err=True)
 
 
-def _errors_command() -> str:
-    """The ``sample errors`` command for this mode's directory, shell-quoted."""
-    return f"inspect ctl sample errors --log-dir {shlex.quote(_log_dir_root() or '')}"
+def _errors_hint() -> str:
+    """The hint naming the ``sample errors`` command for this mode's directory."""
+    return _command_hint(
+        ["inspect", "ctl", "sample", "errors", "--log-dir", _log_dir_root() or ""],
+        fallback="inspect ctl sample errors --log-dir DIR",
+    )
 
 
 def _print_quiet_footer(rows: list[dict[str, Any]]) -> None:

@@ -1,4 +1,4 @@
-//#region ../../node_modules/.pnpm/mathxyjax3@0.8.3/node_modules/mathxyjax3/dist/tex-svg-full-BI3fonbT.js
+// ../../node_modules/.pnpm/mathxyjax3@0.8.3/node_modules/mathxyjax3/dist/tex-svg-full-BI3fonbT.js
 var e = { env: {} };
 (function() {
 	var t = {
@@ -591,10 +591,7 @@ var e = { env: {} };
 						})));
 					};
 					try {
-						for (var u = a(i), d = u.next(); !d.done; d = u.next()) {
-							var f = d.value;
-							l(f);
-						}
+						for (var u = a(i), d = u.next(); !d.done; d = u.next()) l(d.value);
 					} catch (e) {
 						n = { error: e };
 					} finally {
@@ -7576,7 +7573,7 @@ var e = { env: {} };
 					var i, a, c = this.adaptor;
 					try {
 						for (var l = s(r[e]), u = l.next(); !u.done; u = l.next()) {
-							var d = u.value, f = o(d, 2), p = f[0], m = f[1];
+							var f = o(u.value, 2), p = f[0], m = f[1];
 							if (t <= m && c.kind(p) === `#text`) return {
 								node: p,
 								n: Math.max(t, 0),
@@ -22629,7 +22626,7 @@ var e = { env: {} };
 						return Math.max(this.baseCharZero(e.d * this.baseScale + n.sub_drop * t.rscale), r, t.h * t.rscale - .8 * n.x_height);
 					}, t.prototype.getU = function() {
 						var e = this.baseCore.getOuterBBox(), t = this.scriptChild.getOuterBBox(), n = this.font.params, r = this.node.attributes.getList(`displaystyle`, `superscriptshift`), i = this.node.getProperty(`texprimestyle`) ? n.sup3 : r.displaystyle ? n.sup1 : n.sup2, a = this.length2em(r.superscriptshift, i);
-						return Math.max(this.baseCharZero(e.h * this.baseScale - n.sup_drop * t.rscale), a, t.d * t.rscale + 1 / 4 * n.x_height);
+						return Math.max(this.baseCharZero(e.h * this.baseScale - n.sup_drop * t.rscale), a, t.d * t.rscale + .25 * n.x_height);
 					}, t.prototype.hasMovableLimits = function() {
 						var e = this.node.attributes.get(`displaystyle`), t = this.baseChild.coreMO().node;
 						return !e && !!t.attributes.get(`movablelimits`);
@@ -43871,7 +43868,7 @@ var e = { env: {} };
 					for (var e, t, n = [], r = 0; r < arguments.length; r++) n[r] = arguments[r];
 					try {
 						for (var i = a(n), s = i.next(); !s.done; s = i.next()) {
-							var c = s.value, l = new o(c);
+							var l = new o(s.value);
 							l.next = this.list, l.prev = this.list.prev, this.list.prev = l, l.prev.next = l;
 						}
 					} catch (t) {
@@ -43891,7 +43888,7 @@ var e = { env: {} };
 					for (var e, t, n = [], r = 0; r < arguments.length; r++) n[r] = arguments[r];
 					try {
 						for (var i = a(n.slice(0).reverse()), s = i.next(); !s.done; s = i.next()) {
-							var c = s.value, l = new o(c);
+							var l = new o(s.value);
 							l.next = this.list.next, l.prev = this.list, this.list.next = l, l.next.prev = l;
 						}
 					} catch (t) {
@@ -49722,10 +49719,7 @@ $2$3`).split(`\r
 			let a = r(1377);
 			class o {
 				static extRequire(e) {
-					{
-						let t = globalThis.MathJax_require;
-						return t(e);
-					}
+					return (0, globalThis.MathJax_require)(e);
 				}
 			}
 			exports.default = o, o.windowSupported = !1, o.documentSupported = o.windowSupported && window.document !== void 0, o.xmldom = o.documentSupported ? window : o.extRequire(`xmldom-sre`), o.document = o.documentSupported ? window.document : new o.xmldom.DOMImplementation().createDocument(``, ``, 0), o.xpath = o.documentSupported ? document : function() {
@@ -60320,6 +60314,5 @@ In order to be iterable, non-array objects must have a [Symbol.iterator]() metho
 		}));
 	})();
 })();
-//#endregion
 
 //# sourceMappingURL=tex-svg-full-BI3fonbT.js.map

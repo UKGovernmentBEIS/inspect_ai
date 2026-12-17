@@ -1,5 +1,6 @@
 # type: ignore
 
+import importlib
 from typing import Any
 
 import pytest
@@ -100,6 +101,12 @@ def test_no_scorer():
     )
     log = eval(tasks=task, model="mockllm/model")[0]
     assert log.samples[0].score is None
+
+
+def test_scorers_module_imports() -> None:
+    # other modules import `Scorers` only under TYPE_CHECKING, so nothing
+    # else exercises this module at runtime
+    importlib.import_module("inspect_ai.scorer._scorers")
 
 
 def test_score_function():

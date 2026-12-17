@@ -267,8 +267,8 @@ def _record(model: str, now: float | None) -> tuple[ModelThroughput, float]:
 def record_generate(model: str, usage: ModelUsage, now: float | None = None) -> None:
     """Record a completed generate's usage for ``model`` (qualified name).
 
-    Called from ``record_and_check_model_usage()`` — which cache hits bypass
-    via their early return, so cached reads (which consume no provider
+    Called from ``record_and_check_model_usage()`` for a call with usage.
+    Cache hits pass no usage, so cached reads (which consume no provider
     capacity) never inflate the reported rate.
 
     Input tokens follow ``ModelUsage``: ``input_tokens`` excludes cache reads

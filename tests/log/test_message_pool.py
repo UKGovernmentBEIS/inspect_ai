@@ -7,9 +7,16 @@ from typing import Literal
 
 import pytest
 from pydantic import JsonValue
+from test_helpers.mm3_collision import (
+    CALL_MESSAGE,
+    OTHER_CALL_MESSAGE,
+    OTHER_POOL_MESSAGE,
+    POOL_MESSAGE,
+)
 
 from inspect_ai._util.constants import LOG_SCHEMA_VERSION
 from inspect_ai._util.content import ContentReasoning, ContentText
+from inspect_ai._util.hash import content_key
 from inspect_ai.event import Event, Timeline, TimelineEvent, TimelineSpan
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._pool import (
@@ -44,6 +51,7 @@ from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageSystem,
+    ChatMessageTool,
     ChatMessageUser,
 )
 from inspect_ai.model._generate_config import GenerateConfig
@@ -276,6 +284,53 @@ def test_write_read_round_trip(
         assert len(model_events[2].input) == 5
         for event in model_events:
             assert event.input_refs is None
+
+
+@pytest.mark.parametrize("format", ["eval", "json"])
+def test_write_read_keeps_message_ids(format: str) -> None:
+    """Messages with equal content but their own ids read back with those ids."""
+    first = ChatMessageUser(content="continue")
+    reply = ChatMessageAssistant(content="ok")
+    second = ChatMessageUser(content="continue")
+    inputs: list[list[ChatMessage]] = [
+        [first],
+        [first.model_copy(), reply, second],
+    ]
+    sample = EvalSample(
+        id="test",
+        epoch=1,
+        input="test",
+        target="test",
+        messages=[first, reply, second],
+        events=[
+            ModelEvent(
+                model="test-model",
+                input=input,
+                tools=[],
+                tool_choice="auto",
+                config=GenerateConfig(),
+                output=ModelOutput(),
+            )
+            for input in inputs
+        ],
+    )
+    log = _make_eval_log_with_model_events()
+    log.samples = [condense_sample(sample)]
+    assert log.samples[0].events_data is not None
+    assert len(log.samples[0].events_data["messages"]) == 3
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, f"test.{format}")
+        write_eval_log(log, path)
+        read_log = read_eval_log(path)
+
+    assert read_log.samples is not None
+    read_sample = read_log.samples[0]
+    model_events = [e for e in read_sample.events if isinstance(e, ModelEvent)]
+    assert [[m.id for m in e.input] for e in model_events] == [
+        [m.id for m in input] for input in inputs
+    ]
+    assert [m.id for m in read_sample.messages] == [first.id, reply.id, second.id]
 
 
 def test_eval_sample_validation_preserves_condensed_timeline_events_data():
@@ -1096,11 +1151,12 @@ def test_msg_hash_stable_across_serialization_roundtrip() -> None:
         [reparsed] = validate_chat_messages([json.loads(msg.model_dump_json())])
         assert _msg_hash(reparsed) == _msg_hash(msg)
 
-    # the hash excludes .id: same content under different ids hashes equal
+    # the hash includes .id: copies hash equal, other ids do not
     a = ChatMessageUser(content="same content")
     b = ChatMessageUser(content="same content")
     assert a.id != b.id
-    assert _msg_hash(a) == _msg_hash(b)
+    assert _msg_hash(a) == _msg_hash(a.model_copy())
+    assert _msg_hash(a) != _msg_hash(b)
 
 
 def test_pool_json_helpers_roundtrip_to_own_hash() -> None:
@@ -1120,3 +1176,120 @@ def test_pool_json_helpers_roundtrip_to_own_hash() -> None:
     call_msg: JsonValue = {"role": "user", "b": 1, "a": 2}
     stored_call = _call_pool_json(call_msg)
     assert _call_hash(json.loads(stored_call)) == _call_hash(call_msg)
+
+
+def test_msg_hash_handles_lone_surrogates_across_pool_roundtrip() -> None:
+    """A surrogate-bearing message hashes safely and matches after a pool roundtrip."""
+    messages: list[ChatMessage] = [
+        ChatMessageSystem(content="system: \ud800"),
+        ChatMessageUser(
+            content="user: \udc00",
+            metadata={"key-\ud800": ["value-\udc00"]},
+        ),
+        ChatMessageAssistant(
+            content="assistant: \ud800",
+            tool_calls=[
+                ToolCall(
+                    id="call-surrogate",
+                    function="lookup",
+                    arguments={
+                        "query": "value: \udc00",
+                        "nested": {"items": ["value-\ud800", "value-\udc00"]},
+                    },
+                )
+            ],
+        ),
+        ChatMessageTool(
+            tool_call_id="call-1",
+            function="lookup",
+            content="tool: \udc00",
+        ),
+    ]
+
+    for message in messages:
+        stored = _msg_pool_json(_msg_pool_jsonable(message))
+        [reparsed] = validate_chat_messages([json.loads(stored)])
+        message_hash = _msg_hash(message)
+
+        assert len(message_hash) == 32
+        assert _msg_hash(reparsed) == message_hash
+        assert reparsed.id == message.id
+        assert (
+            _msg_hash(message.model_copy(update={"id": "different-id"})) != message_hash
+        )
+
+
+def test_msg_hash_matches_pydantic_json_for_valid_messages() -> None:
+    """Surrogate-safe serialization must not change hashes for valid messages."""
+    messages: list[ChatMessage] = [
+        ChatMessageSystem(content="system"),
+        ChatMessageUser(
+            content="中文 café 💡",
+            metadata={
+                "b": 1,
+                "a": [1, {"k": "v"}],
+                "nan": float("nan"),
+                "inf": float("inf"),
+                "small_exponent": 1e-7,
+                "small_decimal": 1e-5,
+            },
+        ),
+        ChatMessageAssistant(
+            content=[
+                ContentText(text="visible"),
+                ContentReasoning(reasoning="private reasoning"),
+            ],
+            tool_calls=[
+                ToolCall(
+                    id="call-1",
+                    function="lookup",
+                    arguments={
+                        "query": "café",
+                        "small_exponent": 1e-7,
+                        "small_decimal": 1e-5,
+                    },
+                )
+            ],
+        ),
+        ChatMessageTool(
+            tool_call_id="call-2",
+            function="lookup",
+            content="tool result",
+        ),
+    ]
+
+    for message in messages:
+        assert _msg_hash(message) == content_key(message.model_dump_json())
+
+
+def test_pool_entries_with_one_mm3_hash_are_kept_apart() -> None:
+    """Messages are pooled apart, also when the mm3 hashes of their keys' inputs are equal."""
+    messages = [
+        ChatMessageUser(id="pool-test", content=text)
+        for text in [POOL_MESSAGE, OTHER_POOL_MESSAGE]
+    ]
+    calls: list[JsonValue] = [
+        {"role": "user", "content": text} for text in [CALL_MESSAGE, OTHER_CALL_MESSAGE]
+    ]
+    events: list[Event] = [
+        ModelEvent(
+            model="mockllm/model",
+            input=[message],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+            output=ModelOutput(),
+            call=ModelCall.create({"messages": [call]}, {}),
+        )
+        for message, call in zip(messages, calls)
+    ]
+
+    condensed, data = condense_events(events)
+
+    assert data["messages"] == messages
+    assert data["calls"] == calls
+    expanded = [e for e in expand_events(condensed, data) if isinstance(e, ModelEvent)]
+    assert [e.input for e in expanded] == [[m] for m in messages]
+    assert [e.call.request["messages"] for e in expanded if e.call is not None] == [
+        [c] for c in calls
+    ]

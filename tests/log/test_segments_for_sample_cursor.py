@@ -1,13 +1,33 @@
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import BadZipFile
+
+import anyio
 import pytest
 
+from inspect_ai._util.asyncfiles import (
+    AsyncFilesystem,
+    bind_async_filesystem,
+    get_async_filesystem,
+)
 from inspect_ai.log._log import EvalSampleSummary
+from inspect_ai.log._recorders.buffer import filestore
 from inspect_ai.log._recorders.buffer.filestore import (
     Manifest,
+    SampleBufferFilestore,
     SampleManifest,
     SampleSegment,
     SampleSegmentEntry,
     Segment,
+    SegmentFile,
     segments_for_sample_cursor,
+)
+from inspect_ai.log._recorders.buffer.types import (
+    AttachmentData,
+    CallPoolData,
+    EventData,
+    MessagePoolData,
+    SampleData,
 )
 
 
@@ -308,3 +328,181 @@ def test_segments_for_sample_cursor_skips_sample_segment_with_missing_global_seg
     )
 
     assert out == []
+
+
+def _rows(i: int) -> SampleData:
+    return SampleData(
+        events=[EventData(id=i, sample_id="s", epoch=0, event_id=str(i), event={})],
+        attachments=[
+            AttachmentData(id=i, sample_id="s", epoch=0, hash=str(i), content="a")
+        ],
+        message_pool=[
+            MessagePoolData(id=i, sample_id="s", epoch=0, msg_id=str(i), data="m")
+        ],
+        call_pool=[CallPoolData(id=i, sample_id="s", epoch=0, hash=str(i), data="c")],
+    )
+
+
+@pytest.fixture
+def buffer_log(tmp_path: Path) -> Path:
+    log = tmp_path / "sample.eval"
+    writer = SampleBufferFilestore(str(log))
+    segments = [
+        Segment(
+            id=i,
+            last_event_id=i,
+            last_attachment_id=i,
+            last_message_pool_id=i,
+            last_call_pool_id=i,
+        )
+        for i in (1, 2, 3)
+    ]
+    # Mixed legacy and per-sample entries, deliberately out of order.
+    writer.write_manifest(_manifest(segments, [3, segments[0], 2]))
+    for i in (1, 2, 3):
+        writer.write_segment(i, [SegmentFile(id="s", epoch=0, data=_rows(i))])
+    return log
+
+
+async def test_async_sample_data_matches_sync(buffer_log: Path) -> None:
+    store = SampleBufferFilestore(buffer_log.as_uri(), create=False)
+    assert await store.get_sample_data_async("s", 0) == store.get_sample_data("s", 0)
+    assert await store.get_sample_data_async("s", 1) is None
+    assert await store.read_manifest_async() == store.read_manifest()
+    with patch.object(
+        AsyncFilesystem,
+        "read_file",
+        side_effect=AssertionError("read entire local zip"),
+    ):
+        assert await store.read_segment_data_async(1, "s", 0) == _rows(1)
+
+    cursors = dict(
+        after_event_id=1,
+        after_attachment_id=2,
+        after_message_pool_id=3,
+        after_call_pool_id=0,
+    )
+    data = await store.get_sample_data_async("s", 0, **cursors)
+    assert data == store.get_sample_data("s", 0, **cursors)
+    assert data is not None
+    assert [e.id for e in data.events] == [2, 3]
+    assert [a.id for a in data.attachments] == [3]
+    assert data.message_pool == []
+    assert [c.id for c in data.call_pool] == [1, 2, 3]
+
+    empty = await store.get_sample_data_async("s", 0, 3, 3, 3, 3)
+    assert (
+        empty
+        == store.get_sample_data("s", 0, 3, 3, 3, 3)
+        == SampleData(events=[], attachments=[])
+    )
+
+
+async def test_async_sample_data_bounds_reads_and_preserves_order(
+    buffer_log: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SampleBufferFilestore("memory://logs/sample.eval", create=False)
+    directory = buffer_log.parent / ".buffer" / buffer_log.stem
+    monkeypatch.setattr(filestore, "_MAX_CONCURRENT_SEGMENTS", 2)
+    shared = AsyncFilesystem()
+    second_done = anyio.Event()
+    completed: list[str] = []
+    active = peak = 0
+
+    async def read(path: str) -> bytes:
+        nonlocal active, peak
+        name = Path(path).name
+        if name == "manifest.json":
+            return (directory / name).read_bytes()
+        active += 1
+        peak = max(active, peak)
+        await anyio.lowlevel.checkpoint()
+        if name == "segment.1.zip":
+            await second_done.wait()
+        contents = (directory / name).read_bytes()
+        if name == "segment.2.zip":
+            second_done.set()
+        completed.append(name)
+        active -= 1
+        return contents
+
+    monkeypatch.setattr(shared, "read_file", read)
+    with bind_async_filesystem(shared), anyio.fail_after(5):
+        data = await store.get_sample_data_async("s", 0)
+        assert get_async_filesystem() is shared
+
+    assert peak == 2
+    assert completed.index("segment.2.zip") < completed.index("segment.1.zip")
+    assert data is not None
+    assert [e.id for e in data.events] == [1, 2, 3]
+
+
+@pytest.mark.parametrize("cleanup_error", [False, True])
+async def test_missing_segment_cancels_siblings(
+    buffer_log: Path, monkeypatch: pytest.MonkeyPatch, cleanup_error: bool
+) -> None:
+    store = SampleBufferFilestore(str(buffer_log), create=False)
+    started = anyio.Event()
+    cancelled = anyio.Event()
+
+    async def read(
+        id: int, sample_id: str | int, epoch_id: int, fs: AsyncFilesystem
+    ) -> SampleData:
+        if id == 1:
+            await started.wait()
+            raise FileNotFoundError
+        if id == 2:
+            started.set()
+            try:
+                await anyio.sleep_forever()
+            except anyio.get_cancelled_exc_class():
+                cancelled.set()
+                if cleanup_error:
+                    raise RuntimeError("cleanup failed") from None
+                raise
+        return _rows(id)
+
+    monkeypatch.setattr(store, "read_segment_data_async", read)
+    with anyio.fail_after(5):
+        if cleanup_error:
+            with pytest.raises(RuntimeError, match="cleanup failed"):
+                await store.get_sample_data_async("s", 0)
+        else:
+            assert await store.get_sample_data_async("s", 0) is None
+    assert cancelled.is_set()
+
+
+async def test_async_sample_data_missing_manifest_and_corrupt_segment(
+    tmp_path: Path,
+) -> None:
+    store = SampleBufferFilestore(str(tmp_path / "sample.eval"))
+    assert await store.get_sample_data_async("s", 0) is None
+    store.write_manifest(
+        _manifest([Segment(id=1, last_event_id=1, last_attachment_id=0)], [1])
+    )
+    (tmp_path / ".buffer" / "sample" / "segment.1.zip").write_bytes(b"corrupt")
+    with pytest.raises(BadZipFile):
+        await store.get_sample_data_async("s", 0)
+
+
+async def test_async_sample_data_empty_segments(tmp_path: Path) -> None:
+    store = SampleBufferFilestore(str(tmp_path / "sample.eval"))
+    store.write_manifest(_manifest([], []))
+    assert (
+        await store.get_sample_data_async("s", 0)
+        == store.get_sample_data("s", 0)
+        == SampleData(events=[], attachments=[])
+    )
+
+
+async def test_async_manifest_preserves_s3_access_point() -> None:
+    bucket = "arn:aws:s3:us-west-1:123456789012:accesspoint/logs"
+    store = SampleBufferFilestore(f"s3://{bucket}/run.eval", create=False)
+    with (
+        patch.object(store._fs.fs, "_cat_file", return_value=b"{}") as read,
+        patch.object(
+            AsyncFilesystem, "read_file", side_effect=AssertionError("truncated ARN")
+        ),
+    ):
+        assert await store.read_manifest_async() == Manifest()
+    read.assert_awaited_once_with(f"s3://{bucket}/.buffer/run/manifest.json")

@@ -13,6 +13,13 @@ from inspect_ai.model import (
 )
 from inspect_ai.model._model_info import clear_model_info_cache
 from inspect_ai.model._openai_responses import ResponsesModelInfo
+from inspect_ai.model._providers._bedrock_family import CLAUDE
+from inspect_ai.model._providers._claude import (
+    AdaptiveOnly,
+    ClaudeModel,
+    NoThinking,
+    parse_claude_model,
+)
 from inspect_ai.model._providers.anthropic import AnthropicAPI
 from inspect_ai.model._providers.azureai import AzureAIAPI
 from inspect_ai.model._providers.bedrock import BedrockAPI
@@ -39,8 +46,7 @@ def test_anthropic_alias_uses_family_for_capabilities() -> None:
     api.service = None
 
     assert api.model_family() == "claude-opus-4-7"
-    assert api.is_claude_4_7()
-    assert api.is_claude_4_opus()
+    assert parse_claude_model(api.model_family()) == ClaudeModel("opus", 4, 7)
     assert api.service_model_name() == "custom-alias"
 
 
@@ -179,11 +185,10 @@ def test_bedrock_alias_uses_family_for_capabilities() -> None:
     api = BedrockAPI.__new__(BedrockAPI)
     api.model_name = "custom-alias"
 
-    assert api.is_claude()
-    assert api.is_claude_4_7_or_later()
-    assert api.is_claude_4_6_or_later()
-    assert api.is_thinking_model()
-    assert not api.is_nova()
+    assert api.family() is CLAUDE
+    caps = api.claude_capabilities()
+    assert caps is not None
+    assert isinstance(caps.thinking, AdaptiveOnly)
     assert api.model_name == "custom-alias"
 
 
@@ -192,10 +197,10 @@ def test_bedrock_alias_uses_family_for_thinking_detection() -> None:
     api = BedrockAPI.__new__(BedrockAPI)
     api.model_name = "custom-alias"
 
-    assert api.is_claude()
-    assert api.is_claude_3_5()
-    assert not api.is_thinking_model()
-    assert not api.is_claude_4_6_or_later()
+    assert api.family() is CLAUDE
+    caps = api.claude_capabilities()
+    assert caps is not None
+    assert isinstance(caps.thinking, NoThinking)
 
 
 def test_bedrock_alias_uses_family_for_default_max_tokens() -> None:

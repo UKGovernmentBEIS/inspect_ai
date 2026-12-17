@@ -37,7 +37,8 @@ def grouped(
 
     Returns:
         A new metric function that returns a dictionary mapping group names to their scores,
-        with an optional "all" key for the aggregate score.
+        with the optional aggregate first. The groups follow, sorted by the string
+        form of the group value.
     """
 
     def grouped_metric(scores: list[SampleScore]) -> Value:
@@ -72,15 +73,15 @@ def grouped(
         # Compute the per group metric
         grouped_scores = {
             name_template.format(group_name=group_name): metric_protocol(values)
-            for group_name, values in scores_dict.items()
+            for group_name, values in sorted(
+                scores_dict.items(), key=lambda item: item[0]
+            )
         }
 
         if not all:
             return cast(Value, grouped_scores)
         else:
-            # Guard against a group whose name collides with all_label —
-            # otherwise the per-group metric would be silently overwritten
-            # by the aggregate below.
+            # The aggregate and each group need distinct keys in the result.
             if all_label in grouped_scores:
                 raise ValueError(
                     f"The group name '{all_label}' collides with the `all_label` "
@@ -102,6 +103,6 @@ def grouped(
                         [value_to_float(val) for val in grouped_scores.values()]
                     ).item()
 
-            return cast(Value, {**grouped_scores, all_label: all_group_metric})
+            return cast(Value, {all_label: all_group_metric, **grouped_scores})
 
     return grouped_metric

@@ -15,6 +15,17 @@ from pathlib import Path
 import httpx
 import pytest
 
+from inspect_ai.event import (
+    CommunicationDelivery,
+    CommunicationEvent,
+    CommunicationRecord,
+    CommunicationRejection,
+    CommunicationSend,
+    CommunicationWait,
+    Event,
+    SwarmEvent,
+)
+
 
 def _worker_threads() -> int:
     return sum(1 for t in threading.enumerate() if t.name == "AnyIO worker thread")
@@ -101,6 +112,9 @@ def test_stop_reraises_cancellation_without_warning(
             await stop_task
         # the cancellation must have propagated (stop did not swallow it)...
         assert stop_task.cancelled()
+        # ...and stop() dropped the uvicorn server, whose listeners hold the
+        # run's context on Python 3.15+
+        assert server._uvicorn_server is None
         return cleaned_up
 
     with caplog.at_level(logging.WARNING, logger="inspect_ai._control.server"):
@@ -856,6 +870,179 @@ async def test_sample_events_endpoint_parses_type_and_404(
         assert missing.status_code == 404
 
 
+_SURROGATE = "x\ud800y"
+_SURROGATE_ESCAPED = "x\\ud800y"
+
+
+def _sent_event(**fields: object) -> Event:
+    record_fields: dict[str, object] = {
+        "kind": "message",
+        "sender": "a",
+        "content": fields.pop("content", "hi"),
+    }
+    rejection = CommunicationRejection(
+        control=str(fields.pop("control", "admit")),
+        reason=str(fields.pop("reason", "no")),
+    )
+    event_fields: dict[str, object] = {
+        "kind": "sent",
+        "source": "inspect_swarm",
+        "agent": "a",
+        "channel": "bus",
+        "send": CommunicationSend(
+            record=CommunicationRecord.model_validate(record_fields),
+            rejected=rejection,
+        ),
+    }
+    return CommunicationEvent.model_validate(event_fields | fields)
+
+
+def _delivered_event(recipients: list[str]) -> Event:
+    return CommunicationEvent(
+        kind="delivered",
+        source="inspect_swarm",
+        agent="a",
+        channel="bus",
+        delivery=CommunicationDelivery(recipients=recipients),
+    )
+
+
+def _waited_event(**fields: object) -> Event:
+    wait_fields: dict[str, object] = {"outcome": "ready", "duration": 1.0} | fields
+    return CommunicationEvent(
+        kind="waited",
+        source="inspect_swarm",
+        agent="a",
+        wait=CommunicationWait.model_validate(wait_fields),
+    )
+
+
+def _swarm_event(**fields: object) -> Event:
+    return SwarmEvent.model_validate({"kind": "final", "data": {}} | fields)
+
+
+# (projected key, expected value, content tier only, event)
+_SURROGATE_FIELDS: dict[str, tuple[str, object, bool, Event]] = {
+    "communication.source": (
+        "source",
+        _SURROGATE_ESCAPED,
+        False,
+        _sent_event(source=_SURROGATE),
+    ),
+    "communication.agent": (
+        "agent",
+        _SURROGATE_ESCAPED,
+        False,
+        _sent_event(agent=_SURROGATE),
+    ),
+    "communication.channel": (
+        "channel",
+        _SURROGATE_ESCAPED,
+        False,
+        _sent_event(channel=_SURROGATE),
+    ),
+    "communication.record_ids": (
+        "record_ids",
+        [_SURROGATE_ESCAPED],
+        False,
+        _sent_event(record_ids=[_SURROGATE]),
+    ),
+    "communication.data": (
+        "data",
+        '{"k": "x\\ud800y"}',
+        True,
+        _sent_event(data={"k": _SURROGATE}),
+    ),
+    "send.record.content": (
+        "content",
+        _SURROGATE_ESCAPED,
+        True,
+        _sent_event(content=_SURROGATE),
+    ),
+    "send.rejected.control": (
+        "rejected",
+        _SURROGATE_ESCAPED,
+        False,
+        _sent_event(control=_SURROGATE),
+    ),
+    "send.rejected.reason": (
+        "reason",
+        _SURROGATE_ESCAPED,
+        True,
+        _sent_event(reason=_SURROGATE),
+    ),
+    "delivery.recipients": (
+        "recipients",
+        [_SURROGATE_ESCAPED],
+        False,
+        _delivered_event([_SURROGATE]),
+    ),
+    "wait.channels": (
+        "channels",
+        [_SURROGATE_ESCAPED],
+        False,
+        _waited_event(channels=[_SURROGATE]),
+    ),
+    "wait.outcome": (
+        "outcome",
+        _SURROGATE_ESCAPED,
+        False,
+        _waited_event(outcome=_SURROGATE),
+    ),
+    "swarm.kind": ("kind", _SURROGATE_ESCAPED, False, _swarm_event(kind=_SURROGATE)),
+    "swarm.member": (
+        "member",
+        _SURROGATE_ESCAPED,
+        False,
+        _swarm_event(member=_SURROGATE),
+    ),
+    "swarm.data": (
+        "data",
+        '{"k": "x\\ud800y"}',
+        True,
+        _swarm_event(data={"k": _SURROGATE}),
+    ),
+}
+
+
+@pytest.mark.parametrize("content", [False, True], ids=["metadata", "content"])
+@pytest.mark.parametrize("field", list(_SURROGATE_FIELDS))
+async def test_sample_events_endpoint_serializes_surrogates_in_swarm_events(
+    monkeypatch: pytest.MonkeyPatch, field: str, content: bool
+) -> None:
+    """A lone surrogate in any projected string of the swarm events is escaped.
+
+    Producers record these strings as given, so any of them can hold one; the
+    response escapes it rather than failing to encode, at both compact tiers.
+    """
+    from inspect_ai._control import server as server_mod
+    from inspect_ai._control.events import _project
+
+    key, expected, content_only, event = _SURROGATE_FIELDS[field]
+
+    async def _fake(
+        eval_id: str, sample_id: str, epoch: int, *, content: bool, **kwargs: object
+    ) -> dict[str, object]:
+        projected = _project(event, content=content, full=False)
+        return {"events": [projected], "next": "c", "done": True}
+
+    monkeypatch.setattr(server_mod, "sample_events", _fake)
+
+    params = {"sample_id": "1"} | ({"content": "true"} if content else {})
+    app = server_mod.ControlServer(run_id="test")._build_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://localhost"
+    ) as client:
+        response = await client.get("/evals/e1/sample/events", params=params)
+    assert response.status_code == 200, response.text
+    [projected] = response.json()["events"]
+    if content or not content_only:
+        assert projected[key] == expected
+    else:
+        assert key not in projected
+
+
 async def test_sample_messages_endpoint_round_trips_and_404(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1189,6 +1376,51 @@ def test_eval_honours_ctl_server_env(
     assert published == [1]
 
 
+@pytest.mark.real_ctl_server
+def test_eval_logs_freed_after_control_server_stops(short_data_dir: Path) -> None:
+    """The logs ``eval()`` returns are freed once the caller drops them.
+
+    The process-wide app keeps the last control server after it stops, so the
+    server must not keep the run's context (the run queue and its logs).
+    """
+    import gc
+    import time
+    import weakref
+
+    from inspect_ai import Task, eval
+    from inspect_ai._control.discovery import list_discovered_servers
+    from inspect_ai.dataset import Sample
+    from inspect_ai.solver import Generate, Solver, TaskState, solver
+
+    published: list[int] = []
+
+    @solver
+    def probe() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            published.append(len(list_discovered_servers()))
+            return state
+
+        return solve
+
+    logs = eval(
+        Task(dataset=[Sample(input="hi")], solver=probe()),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(short_data_dir),
+    )
+    assert published == [1]
+    log_ref = weakref.ref(logs[0])
+    del logs
+    # anyio's worker thread holds the root task's result (the eval() logs)
+    # until it exits, which can lag on a busy machine
+    for _ in range(100):
+        gc.collect()
+        if log_ref() is None:
+            break
+        time.sleep(0.01)
+    assert log_ref() is None
+
+
 def test_eval_set_honours_ctl_server_env_from_dotenv(
     monkeypatch: pytest.MonkeyPatch, short_data_dir: Path, tmp_path: Path
 ) -> None:
@@ -1351,10 +1583,21 @@ def test_uvicorn_shutdown_mirror_is_current() -> None:
     assert not isinstance(
         inspect.getattr_static(uvicorn.server.Server, "should_exit", None), property
     )
-    assert {name: digest(name) for name in ("shutdown", "main_loop")} == {
-        "shutdown": "248c7bf71a637115",
-        "main_loop": "c50e6ef76aa27676",
-    }, "uvicorn changed a method PromptExitServer mirrors — re-check it"
+    accepted = {
+        # uvicorn 0.54.0, 0.55.0 (asyncio.timeout in place of wait_for),
+        # 0.57.0 (opt-in lame-duck phase; off unless timeout_lame_duck > 0)
+        "shutdown": {"248c7bf71a637115", "2ce3eb89b04d05a7", "7b1754afd5ad610e"},
+        "main_loop": {"c50e6ef76aa27676"},
+    }
+    changed = {
+        name: digest(name)
+        for name, digests in accepted.items()
+        if digest(name) not in digests
+    }
+    assert not changed, (
+        f"uvicorn {uvicorn.__version__} changed {changed}, which PromptExitServer"
+        " mirrors. Re-check it, then add the new digest."
+    )
 
 
 def test_stop_drains_an_open_connection(short_data_dir: Path) -> None:

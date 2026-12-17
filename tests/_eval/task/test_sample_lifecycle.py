@@ -5,7 +5,8 @@ outcome must perform (see design/sample-lifecycle.md's side-effect table);
 these tests pin that matrix — including the counter → slot-release → metrics
 order — so a change to one outcome's bookkeeping is deliberate.
 `SampleAttempt` derives the retry budget from the accrued error history; the
-tests pin that derivation.
+tests pin that derivation. `_attempt_outcome` resolves an attempt's terminal
+or retry outcome; the tests pin its decision table.
 """
 
 from typing import Any
@@ -21,10 +22,20 @@ from inspect_ai._control.eval_state import (
 from inspect_ai._eval.task.run import (
     SampleAttempt,
     SampleTerminalReporter,
+    _attempt_outcome,
+    _AttemptCancel,
+    _AttemptCancelled,
+    _AttemptCompleted,
+    _AttemptError,
+    _AttemptErrored,
+    _AttemptOutcome,
+    _AttemptRetry,
     _SampleRetry,
     _SampleUsage,
 )
+from inspect_ai.log import EvalError
 from inspect_ai.log._log import EvalRetryError
+from inspect_ai.log._samples import SampleCancelAction
 from inspect_ai.scorer._metric import SampleScore, Score
 
 EVAL_ID = "reporter-test-eval"
@@ -289,10 +300,11 @@ def test_progress_ticks_one_unit(monkeypatch: pytest.MonkeyPatch) -> None:
     assert harness.calls == [("progress", 1)]
 
 
-def retry(message: str) -> _SampleRetry:
+def retry(message: str, sample_started: bool = False) -> _SampleRetry:
     return _SampleRetry(
         error=EvalRetryError(message=message, traceback="", traceback_ansi=""),
         sample_uuid="uuid-1",
+        sample_started=sample_started,
     )
 
 
@@ -314,9 +326,66 @@ def test_sample_attempt_budget_derives_from_errors() -> None:
     assert [e.message for e in attempt.errors] == ["first failure", "second failure"]
 
 
+def test_sample_attempt_sample_started_is_sticky() -> None:
+    attempt = SampleAttempt(retry_limit=3)
+    assert not attempt.sample_started
+
+    # an attempt that failed before it started leaves sample start pending
+    attempt = attempt.advance(retry("init failure"))
+    assert not attempt.sample_started
+
+    attempt = attempt.advance(retry("solver failure", sample_started=True))
+    assert attempt.sample_started
+
+    attempt = attempt.advance(retry("later failure"))
+    assert attempt.sample_started
+
+
 def test_sample_attempt_advance_does_not_mutate() -> None:
     first = SampleAttempt(retry_limit=1)
     second = first.advance(retry("boom"))
     assert first.errors == ()
     assert first.sample_uuid is None
     assert second is not first
+
+
+_ERROR = EvalError(message="boom", traceback="", traceback_ansi="")
+_RAISE = RuntimeError("fails the eval")
+_CANCEL = BaseException("cancelled")
+_ERRORED = _AttemptError(_ERROR, None)
+_RAISED = _AttemptError(_ERROR, _RAISE)
+_CANCELLED = _AttemptCancel(_CANCEL, _ERROR)
+
+
+@pytest.mark.parametrize(
+    "failure,handled_interrupt,retries,expected",
+    [
+        # no error
+        (None, None, 0, _AttemptCompleted()),
+        (None, None, 2, _AttemptCompleted()),
+        (None, "score", 1, _AttemptCompleted()),
+        # error with retries remaining: retried (the tail may abandon it)
+        (_ERRORED, None, 1, _AttemptRetry(_ERROR)),
+        (_ERRORED, "error", 1, _AttemptRetry(_ERROR)),
+        # error on the final attempt: returned, or raised under fail_on_error
+        (_ERRORED, None, 0, _AttemptErrored(None)),
+        (_RAISED, None, 0, _AttemptErrored(_RAISE)),
+        # cancelled: wins over retries
+        (_CANCELLED, None, 1, _AttemptCancelled(_CANCEL, False)),
+        (_CANCELLED, "score", 0, _AttemptCancelled(_CANCEL, False)),
+        # an operator 'cancel' the solver phase handled is sample-scoped
+        (_CANCELLED, "cancel", 1, _AttemptCancelled(_CANCEL, True)),
+    ],
+)
+def test_attempt_outcome(
+    failure: _AttemptError | _AttemptCancel | None,
+    handled_interrupt: SampleCancelAction | None,
+    retries: int,
+    expected: _AttemptOutcome,
+) -> None:
+    outcome = _attempt_outcome(
+        failure=failure,
+        handled_interrupt=handled_interrupt,
+        retries_remaining=retries,
+    )
+    assert outcome == expected

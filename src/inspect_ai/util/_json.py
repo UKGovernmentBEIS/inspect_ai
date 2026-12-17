@@ -1,3 +1,4 @@
+import dataclasses
 import types
 import typing
 from copy import deepcopy
@@ -9,10 +10,12 @@ from typing import (
     Dict,
     List,
     Literal,
+    NamedTuple,
     Optional,
     Set,
     Tuple,
     Type,
+    TypeVar,
     Union,
     cast,
     get_args,
@@ -20,15 +23,81 @@ from typing import (
     get_type_hints,
 )
 
-from pydantic import BaseModel, Field, create_model
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    create_model,
+    model_serializer,
+)
 from typing_extensions import is_typeddict
+
+T = TypeVar("T")
 
 JSONType = Literal["string", "integer", "number", "boolean", "array", "object", "null"]
 """Valid types within JSON schema."""
 
 
+def omit_additional_properties(schema: dict[str, Any]) -> None:
+    """Remove `additionalProperties` from a schema model's own JSON Schema.
+
+    Pydantic states `extra="allow"` as `additionalProperties: true`. JSON
+    Schema already allows unknown keys when `additionalProperties` is absent,
+    so leaving it out means the same thing and keeps an index signature out of
+    the TypeScript types generated from the log schema.
+    """
+    schema.pop("additionalProperties", None)
+
+
+def dump_with_null_extra_fields(
+    model: BaseModel, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+) -> Any:
+    """Serialize a schema model, keeping extra fields whose value is null.
+
+    Extra fields hold schema keywords as their author wrote them, so a null
+    there is a value (e.g. `const: null`), not an unset keyword. Without this,
+    `exclude_none`, which the log writers use, drops them and a schema read
+    back from a log differs from the one that was sent. Only the model's own
+    extra fields are put back; a null modelled field such as `default` is
+    still treated as unset.
+    """
+    result = handler(model)
+    if not (
+        info.exclude_none and model.__pydantic_extra__ and isinstance(result, dict)
+    ):
+        return result
+    include, exclude = info.include, info.exclude
+    for key, value in model.__pydantic_extra__.items():
+        if (
+            value is None
+            and key not in result
+            and (include is None or key in include)
+            and (exclude is None or key not in exclude)
+        ):
+            result[key] = None
+    return result
+
+
 class JSONSchema(BaseModel):
-    """JSON Schema for type."""
+    """JSON Schema for type.
+
+    Keywords without a field here (e.g. `oneOf`, `const`, `minItems`, `$ref`)
+    are kept as extra fields, so a schema validated from a dict keeps them.
+    `json_schema_dump()` leaves them out unless asked to include them.
+    """
+
+    model_config = ConfigDict(
+        extra="allow", json_schema_extra=omit_additional_properties
+    )
+
+    # A lambda, because pydantic takes a return annotation as the JSON Schema
+    # of the dump (`Any` would erase this model from the log schema). With
+    # none, the schema still comes from the fields.
+    _keep_null_extra_fields = model_serializer(mode="wrap")(
+        lambda self, handler, info: dump_with_null_extra_fields(self, handler, info)
+    )
 
     type: JSONType | list[JSONType] | None = Field(default=None)
     """JSON type of tool parameter."""
@@ -93,12 +162,15 @@ JSON_SCHEMA_EXTENDED_FIELDS = {
 def json_schema_dump(
     schema: BaseModel,
     exclude: set[str] | None = None,
+    include_extra: bool = False,
 ) -> dict[str, Any]:
     """Dump a JSON Schema model to a dict, excluding None values.
 
-    Centralises the `model_dump(exclude_none=True)` pattern used by every model
-    provider when forwarding tool parameter or response schemas to an API, and
-    adds an optional *exclude* set for provider-specific field filtering.
+    Centralises the `model_dump(mode="json", exclude_none=True)` pattern used
+    wherever a tool parameter or response schema is sent as JSON, and adds an
+    optional *exclude* set for provider-specific field filtering. JSON mode
+    converts Python values a schema can hold, such as an `Enum` or `date`
+    default, to their JSON form.
 
     The *exclude* set is applied recursively to all nested dicts (e.g. inside
     ``properties``, ``items``, ``anyOf``), not just the top-level schema.
@@ -107,14 +179,40 @@ def json_schema_dump(
         schema: A JSONSchema, ToolParams, ToolInfo, or similar Pydantic model.
         exclude: Optional set of field names to strip from the output
             (e.g. ``{"additionalProperties"}`` for providers that reject it).
+        include_extra: Include schema keywords kept as extra fields because
+            `JSONSchema` has no field for them (e.g. `oneOf`, `minItems`).
+            Only the modelled keywords are dumped by default.
 
     Returns:
-        Dict representation of the schema with None values removed.
+        Dict representation of the schema with unset (None) fields removed.
     """
-    result = schema.model_dump(exclude_none=True)
+    if not include_extra:
+        schema = without_extra_fields(schema)
+    result = schema.model_dump(mode="json", exclude_none=True)
     if exclude:
         _strip_keys_recursive(result, exclude)
     return result
+
+
+def without_extra_fields(value: T) -> T:
+    """Copy *value* with the extra fields of every nested model removed.
+
+    For a schema model this leaves only the keywords `JSONSchema` has a field
+    for. Lists and dicts are copied so their models can be replaced; other
+    values are shared.
+    """
+    if isinstance(value, BaseModel):
+        copy = value.model_copy()
+        for name in type(value).model_fields:
+            copy.__dict__[name] = without_extra_fields(getattr(value, name))
+        if copy.__pydantic_extra__:
+            object.__setattr__(copy, "__pydantic_extra__", {})
+        return cast(T, copy)
+    if isinstance(value, list):
+        return cast(T, [without_extra_fields(item) for item in value])
+    if isinstance(value, dict):
+        return cast(T, {key: without_extra_fields(item) for key, item in value.items()})
+    return value
 
 
 def _strip_keys_recursive(d: dict[str, Any], keys: set[str]) -> None:
@@ -163,6 +261,12 @@ def json_schema(t: Type[Any]) -> JSONSchema:
     Returns:
         JSON Schema for type.
     """
+    return _json_schema(t, frozenset())
+
+
+def _json_schema(t: Type[Any], expanding: frozenset[Any]) -> JSONSchema:
+    # `expanding` holds the classes whose schema is being built further up the
+    # stack, so a recursive dataclass or TypedDict does not recurse forever
     origin = get_origin(t)
     args = get_args(t)
 
@@ -190,7 +294,9 @@ def json_schema(t: Type[Any]) -> JSONSchema:
             or is_typeddict(t)
             or (isinstance(t, type) and issubclass(t, BaseModel))
         ):
-            return cls_json_schema(t)
+            if t in expanding:
+                return JSONSchema()
+            return cls_json_schema(t, expanding)
         elif isinstance(t, EnumMeta):
             enum_values = [item.value for item in t]
             # Determine the type from the enum values
@@ -221,20 +327,22 @@ def json_schema(t: Type[Any]) -> JSONSchema:
         or origin is Set
     ):
         return JSONSchema(
-            type="array", items=json_schema(args[0]) if args else JSONSchema()
+            type="array",
+            items=_json_schema(args[0], expanding) if args else JSONSchema(),
         )
     elif origin is dict or origin is Dict:
         return JSONSchema(
             type="object",
-            additionalProperties=json_schema(args[1])
+            additionalProperties=_json_schema(args[1], expanding)
             if len(args) > 1
             else JSONSchema(),
         )
     elif origin is Union or origin is types.UnionType:
-        return JSONSchema(anyOf=[json_schema(arg) for arg in args])
+        return JSONSchema(anyOf=[_json_schema(arg, expanding) for arg in args])
     elif origin is Optional:
         return JSONSchema(
-            anyOf=[json_schema(arg) for arg in args] + [JSONSchema(type="null")]
+            anyOf=[_json_schema(arg, expanding) for arg in args]
+            + [JSONSchema(type="null")]
         )
     elif origin is typing.Literal:
         # Determine the type from the literal values
@@ -258,26 +366,31 @@ def json_schema(t: Type[Any]) -> JSONSchema:
     return JSONSchema()  # Default case if we can't determine the type
 
 
-def cls_json_schema(cls: Type[Any]) -> JSONSchema:
+def cls_json_schema(
+    cls: Type[Any], expanding: frozenset[Any] = frozenset()
+) -> JSONSchema:
     properties: Dict[str, JSONSchema] = {}
     required: List[str] = []
+    expanding = expanding | {cls}
 
     if is_dataclass(cls):
-        fields = cls.__dataclass_fields__  # type: ignore
-        for name, field in fields.items():
-            properties[name] = json_schema(field.type)  # type: ignore
+        for name, (field, field_type) in dataclass_fields(cls).items():
+            if not field.init:
+                continue
+            properties[name] = _json_schema(field_type, expanding)
             if field.default is MISSING and field.default_factory is MISSING:
                 required.append(name)
     elif isinstance(cls, type) and issubclass(cls, BaseModel):
         schema = cls.model_json_schema()
         schema = resolve_schema_references(schema)
         for name, prop in schema.get("properties", {}).items():
-            properties[name] = JSONSchema(**prop)
+            # Inspect generates this schema, so keep only the keywords it models
+            properties[name] = without_extra_fields(JSONSchema(**prop))
         required = schema.get("required", [])
     elif is_typeddict(cls):
         annotations = get_type_hints(cls)
         for name, type_hint in annotations.items():
-            properties[name] = json_schema(type_hint)
+            properties[name] = _json_schema(type_hint, expanding)
             if name in cls.__required_keys__:
                 required.append(name)
 
@@ -287,6 +400,32 @@ def cls_json_schema(cls: Type[Any]) -> JSONSchema:
         required=required if required else None,
         additionalProperties=False,
     )
+
+
+class DataclassField(NamedTuple):
+    field: dataclasses.Field[Any]
+    type: Any
+    """The field's annotation, resolved where possible (see `dataclass_fields`)."""
+
+
+def dataclass_fields(cls: Type[Any]) -> dict[str, DataclassField]:
+    """Every entry in ``cls.__dataclass_fields__`` with its resolved annotation.
+
+    ``field.type`` is the unevaluated string under PEP 563 (``from __future__
+    import annotations``), so annotations are resolved with ``get_type_hints``
+    as the TypedDict code paths already do. If they cannot be resolved (e.g. a
+    forward reference to a name only imported under ``TYPE_CHECKING``) the raw
+    ``field.type`` values are used so the dataclass is handled as before.
+    """
+    fields: dict[str, dataclasses.Field[Any]] = cls.__dataclass_fields__  # type: ignore
+    try:
+        type_hints = get_type_hints(cls)
+    except (NameError, TypeError):
+        type_hints = {}
+    return {
+        name: DataclassField(field, type_hints.get(name, field.type))
+        for name, field in fields.items()
+    }
 
 
 def python_type_to_json_type(python_type: str | None) -> JSONType:
@@ -321,8 +460,10 @@ def resolve_schema_references(schema: dict[str, Any]) -> dict[str, Any]:
 
     def _resolve_refs(obj: Any, expanding: frozenset[str] = frozenset()) -> Any:
         if isinstance(obj, dict):
-            if "$ref" in obj and obj["$ref"].startswith("#/$defs/"):
-                ref_key = obj["$ref"].split("/")[-1]
+            # "$ref" can also be a property name, whose value is a schema
+            ref = obj.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                ref_key = ref.split("/")[-1]
                 if ref_key in definitions:
                     # Replace with a deep copy of the definition
                     resolved = deepcopy(definitions[ref_key])
@@ -393,7 +534,7 @@ def json_schema_to_base_model(
     }
 
     if isinstance(schema, JSONSchema):
-        schema = schema.model_dump(exclude_none=True)
+        schema = without_extra_fields(schema).model_dump(exclude_none=True)
 
     # Validate schema structure
     if not isinstance(schema, dict):

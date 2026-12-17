@@ -19,12 +19,12 @@ from typing import (
 from pydantic import BaseModel, Field, ValidationError
 from pydantic_core import to_json
 
-from inspect_ai._sentinel._context import warn_sentinel_bridged
 from inspect_ai._util._async import is_callable_coroutine
 from inspect_ai._util.logger import warn_once
 from inspect_ai.agent._agent import Agent, AgentState, agent
 from inspect_ai.agent._bridge.types import AgentBridge
 from inspect_ai.log._samples import sample_active
+from inspect_ai.log._tamper_evident._writer import sample_record_writer
 from inspect_ai.model._compaction.types import CompactionStrategy
 from inspect_ai.model._model import (
     GenerateFilter,
@@ -41,6 +41,7 @@ from inspect_ai.model._providers.providers import (
     validate_anthropic_client,
     validate_openai_client,
 )
+from inspect_ai.tool._mcp._remote import redact_anthropic_sdk_debug_log
 from inspect_ai.tool._tools._code_execution import CodeExecutionProviders
 from inspect_ai.tool._tools._web_search._web_search import (
     WebSearchProviders,
@@ -200,13 +201,13 @@ def _decodable_content_codings() -> frozenset[str]:
     decodable and the client's `Accept-Encoding` is dropped.
     """
     try:
-        from httpx._decoders import SUPPORTED_DECODERS as httpx_decoders
+        from httpx._decoders import SUPPORTED_DECODERS as httpx_decoders  # noqa: PLC2701  # httpx has no public list of the content codings it decodes; without it the bridge could advertise one the client cannot decode
     except ImportError:
         return frozenset()
 
     codings = set(httpx_decoders)
     try:
-        from httpx2._decoders import SUPPORTED_DECODERS as httpx2_decoders
+        from httpx2._decoders import SUPPORTED_DECODERS as httpx2_decoders  # noqa: PLC2701  # httpx has no public list of the content codings it decodes; without it the bridge could advertise one the client cannot decode
     except ImportError:
         pass
     else:
@@ -412,8 +413,10 @@ async def agent_bridge(
           may name any server URL and the model provider will connect to it.
        model_event_sink: Optional sink that takes ownership of `ModelEvent`
           emission for calls routed through the bridge. When set, the bridge
-          installs it around `model.generate()` so the sink decides when and
-          under which span each event is emitted to the transcript.
+          installs it around `model.generate()`. The sink decides under which
+          span each generation runs (its optional `on_start`) and when each
+          event is emitted to the transcript (`on_pending`/`on_complete`); see
+          `ModelEventSink`.
        forward_generation_config: Forward client generation parameters (e.g.
           `max_tokens`, `temperature`, reasoning effort) to the model. Defaults
           to `False`, in which case those parameters are dropped and the resolved
@@ -430,9 +433,11 @@ async def agent_bridge(
           (see ``ModelResponseFilter``). Return ``None`` to pass through; return
           a ``ModelOutput`` to replace the response.
     """
+    if (writer := sample_record_writer()) is not None:
+        writer.check_supported(in_process_bridge=True)
+
     # ensure one time init
     init_bridge_request_patch()
-    warn_sentinel_bridged()
 
     # resolve granted capabilities (in-process bridges grant by default: the
     # scaffold already shares the host's network, so withholding buys nothing)
@@ -519,10 +524,10 @@ def init_openai_request_patch() -> None:
     # inspect_ai (we only get it transitively via openai >= 3), and this
     # module must import without openai installed
     import httpx2
-    from openai._base_client import AsyncAPIClient, _AsyncStreamT
-    from openai._constants import RAW_RESPONSE_HEADER
-    from openai._models import FinalRequestOptions
-    from openai._types import NotGiven, Omit, ResponseT
+    from openai._base_client import AsyncAPIClient, _AsyncStreamT  # noqa: PLC2701  # the bridge patches AsyncAPIClient.request, which has no public hook, to route the SDK's requests to Inspect models
+    from openai._constants import RAW_RESPONSE_HEADER  # noqa: PLC2701  # the SDK has no public way to detect a .with_raw_response call; without the header check those callers crash
+    from openai._models import FinalRequestOptions  # noqa: PLC2701  # parameter type of the patched AsyncAPIClient.request; the SDK does not export it publicly
+    from openai._types import NotGiven, Omit, ResponseT  # noqa: PLC2701  # dec-17-2026 baseline
 
     # extract headers
     def request_headers(options: FinalRequestOptions) -> dict[str, str] | None:
@@ -575,7 +580,7 @@ def init_openai_request_patch() -> None:
             content=result.model_dump_json().encode(),
             request=client._build_request(options),
         )
-        return await client._process_response(
+        return await client._process_response(  # noqa: SLF001  # the SDK has no public way to wrap a result as a raw response; without it .with_raw_response callers (e.g. langchain-openai) crash
             cast_to=cast_to,
             options=options,
             response=response,
@@ -657,13 +662,18 @@ def init_anthropic_request_patch() -> None:
 
     validate_anthropic_client("agent bridge")
 
+    # the agent's own requests carry its MCP credentials, and the target model
+    # may not be Anthropic (which would otherwise install the redactor)
+    redact_anthropic_sdk_debug_log()
+
     # httpx2 deferred for the same reason as in init_openai_request_patch
     # above (it arrives transitively via anthropic >= 1)
     import httpx2
-    from anthropic._base_client import AsyncAPIClient, _AsyncStreamT
-    from anthropic._constants import RAW_RESPONSE_HEADER
-    from anthropic._models import FinalRequestOptions
-    from anthropic._types import NotGiven, Omit, ResponseT
+    from anthropic._base_client import AsyncAPIClient, _AsyncStreamT  # noqa: PLC2701  # the bridge patches AsyncAPIClient.request, which has no public hook, to route the SDK's requests to Inspect models
+    from anthropic._constants import RAW_RESPONSE_HEADER  # noqa: PLC2701  # the SDK has no public way to detect a .with_raw_response call; without the header check those callers crash
+    from anthropic._models import FinalRequestOptions  # noqa: PLC2701  # parameter type of the patched AsyncAPIClient.request; the SDK does not export it publicly
+    from anthropic._types import Omit, ResponseT  # noqa: PLC2701  # dec-17-2026 baseline
+    from anthropic.types.beta import BetaMessage
 
     # extract headers
     def request_headers(options: FinalRequestOptions) -> dict[str, str] | None:
@@ -708,38 +718,12 @@ def init_anthropic_request_patch() -> None:
             content=result.model_dump_json().encode(),
             request=client._build_request(options),
         )
-        return await client._process_response(
+        return await client._process_response(  # noqa: SLF001  # the SDK has no public way to wrap a result as a raw response; without it .with_raw_response callers crash
             cast_to=cast_to,
             options=options,
             response=response,
             stream=stream,
             stream_cls=stream_cls,
-        )
-
-    async def prepare_request_options(
-        client: AsyncAPIClient, options: FinalRequestOptions
-    ) -> FinalRequestOptions:
-        """Prepare the request body the way the SDK would before sending it.
-
-        anthropic >= 1.8.0 prepares the body inside `request()`, below the
-        bridge's interception point, so run its `_copy_and_prepare()`. Older
-        SDKs prepare at the resource layer but defer `extra_body` to
-        `_build_request()`, so merge and clean it here and clear `extra_json`
-        so it isn't merged again.
-        """
-        copy_and_prepare = getattr(client, "_copy_and_prepare", None)
-        if copy_and_prepare is not None:
-            prepared: FinalRequestOptions = await copy_and_prepare(options)
-            return prepared
-
-        json_data = cast(dict[str, Any], options.json_data)
-        if options.extra_json:
-            json_data = json_data | dict(options.extra_json)
-        return options.model_copy(
-            update={
-                "json_data": strip_omitted_params(json_data, (Omit, NotGiven)),
-                "extra_json": None,
-            }
         )
 
     # get reference to original method
@@ -773,9 +757,11 @@ def init_anthropic_request_patch() -> None:
                 if stream:
                     raise_stream_error()
 
-                options = await prepare_request_options(self, options)
+                # the SDK prepares the body inside request(), below this patch
+                options = await self._copy_and_prepare(options)  # noqa: SLF001  # the SDK has no public way to run its request preparation, which happens inside request() below this patch; without it the bridge reads an unprepared body
                 json_data = cast(dict[str, Any], options.json_data)
-                is_beta = "beta" in options.url
+                # anthropic >= 2.3 no longer puts ?beta=true on the url
+                is_beta = isinstance(cast_to, type) and issubclass(cast_to, BetaMessage)
                 result = await inspect_anthropic_api_request(
                     json_data,
                     filter_bridge_headers(request_headers(options)),
@@ -807,7 +793,7 @@ def init_google_request_patch() -> None:
     except ModuleNotFoundError:
         return
 
-    from google.genai._api_client import BaseApiClient
+    from google.genai._api_client import BaseApiClient  # noqa: PLC2701  # the bridge patches BaseApiClient.async_request, which has no public hook, to route google-genai requests to Inspect models
     from google.genai.types import HttpResponse as SdkHttpResponse
 
     # get reference to original method

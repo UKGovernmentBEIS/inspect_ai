@@ -1,7 +1,7 @@
 import json
 from io import TextIOWrapper
-from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import jsonlines
 
@@ -21,7 +21,31 @@ from .._util import (
     resolve_shuffle,
     shuffle_choices_if_requested,
 )
-from .util import resolve_sample_files
+from .util import (
+    check_sample_input_media,
+    dataset_dir,
+    default_dataset_name,
+    resolve_sample_files,
+)
+
+
+def _reader_extension_path(json_file: str) -> str:
+    """Return the part of `json_file` whose extension selects the reader.
+
+    A query string or a fragment is URL syntax, so it is stripped before the
+    extension is read. That is only true for `http(s)`: in a local path or in
+    an object-store key, `#` and `?` are ordinary characters, and treating them
+    as URL delimiters hides a `.jsonl` extension that is really there.
+
+    Args:
+        json_file: Path or URL of the dataset.
+
+    Returns:
+        The string to read the extension from.
+    """
+    if json_file.lower().startswith(("http://", "https://")):
+        return urlparse(json_file).path
+    return json_file
 
 
 def json_dataset(
@@ -77,7 +101,7 @@ def json_dataset(
     # pick the right reader for the file extension
     dataset_reader = (
         jsonlines_dataset_reader
-        if json_file.lower().endswith(".jsonl")
+        if _reader_extension_path(json_file).lower().endswith(".jsonl")
         else json_dataset_reader
     )
 
@@ -87,7 +111,7 @@ def json_dataset(
 
     # read and convert samples
     with file(json_file, "r", encoding=encoding, fs_options=fs_options or {}) as f:
-        name = name if name else Path(json_file).stem
+        name = name if name else default_dataset_name(json_file)
         dataset = MemoryDataset(
             samples=data_to_samples(
                 dataset_reader(f, **reader_kwargs), data_to_sample, auto_id
@@ -98,6 +122,13 @@ def json_dataset(
 
         # resolve relative file paths
         resolve_sample_files(dataset)
+
+        # input read from data (not built by a record_to_sample function) may
+        # only reference media in the dataset's directory
+        if not callable(sample_fields):
+            check_sample_input_media(
+                dataset, dataset_dir(dataset.location) if dataset.location else None
+            )
 
         # shuffle if requested
         if resolved_shuffle.enabled:

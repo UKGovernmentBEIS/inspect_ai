@@ -75,7 +75,7 @@ RangeIndex: 408 entries, 0 to 407
 Columns: 19 entries, sample_id to fallbacks
 ```
 
-By default, `sample_df()` reads all of the columns in the `EvalSampleSummary` data structure (18 columns), along with the `eval_id` for linking back to the parent eval log file.
+By default, `samples_df()` reads all of the columns in the `EvalSampleSummary` data structure (18 columns), along with the `eval_id` for linking back to the parent eval log file.
 
 ### Column Groups
 
@@ -162,7 +162,7 @@ If you need to read full samples, events, or messages and the read is taking lon
 
 ``` python
 from inspect_ai.analysis import (
-    SampleMessages, SampleSummary samples_df, events_df
+    SampleMessages, SampleSummary, samples_df, events_df
 )
 
 # we need to read full sample messages so we parallelize
@@ -421,6 +421,7 @@ if len(errors) > 0:
 | `EvalConfiguration` | Epochs, approval, sample limits, etc. |
 | `EvalResults` | Status, errors, samples completed, headline metric (see [`headline_metric`](metrics.qmd#headline-metric) to control which metric that is). |
 | `EvalScores` | All scores and metrics broken into separate columns. |
+| `EvalSentinelStats` | What each sentinel did, added up over the samples whose stats are complete, as JSON keyed by sentinel. Not read by default: use `EvalColumns + EvalSentinelStats`. |
 
 The `eval_id` field is automatically included in all eval data frames. Additionally, a `log` field which includes the URI of the log file read from is included.
 
@@ -433,7 +434,9 @@ EvalColumn("task_arg_*", path="eval.task_args")
 EvalColumn("score_*_*", path=eval_log_scores_dict)
 ```
 
-Note that scores are a two-level dictionary of `score_<scorer>_<metric>` and are extracted using a custom function. If you want to handle scores a different way you can build your own set of eval columns with a custom scores handler. For example, here we take a subset of eval columns along with our own custom handler (`custom_scores_fn`) for scores:
+The score extractor expands a two-level dictionary into `score_<name>_<metric>` columns. When multiple scorers report the same score name and metric key, those columns use `score_<scorer>_<name>_<metric>`, with any reducer suffix applied to the name as usual.
+
+If you want to handle scores a different way you can build your own set of eval columns with a custom scores handler. For example, here we take a subset of eval columns along with our own custom handler (`custom_scores_fn`) for scores:
 
 ``` python
 evals_df(
@@ -512,7 +515,7 @@ The `description` column is the sample's `description` (`None` when the sample h
 
 The `turn_count` column is the number of turns (top-level model generations) used by the sample, and `token_limit_usage` is the metered value of the sample's token limit, respecting the limit's type (`None` when no token limit was configured). Both are `None` for logs written by older versions of Inspect.
 
-The `working_time` column is clock time minus the time when any wait was open in the sample, so work done during a wait is not counted. See [Working Limit](setting-limits.qmd#working-limit) for its limitations.
+The `working_time` column is clock time minus the time when a wait was open in the sample and no model call, sandbox command or tool call was running (not counting commands run with `exec_remote()` or inside `sandbox_agent_bridge()`). See [Working Limit](setting-limits.qmd#working-limit) for its limitations.
 
 The `fallbacks` column is the total number of requests served by a [fallback model](providers.qmd#anthropic-refusal-fallback) (0 if none). One generate call can add more than 1 when Anthropic continues a turn after `pause_turn`. For the full per-pair rollup, add a custom column reading the underlying summary field: `SampleColumn("model_fallbacks", path="model_fallbacks")`.
 
@@ -528,6 +531,19 @@ from inspect_ai.analysis import (
 samples_df(
     logs="logs", 
     columns = SampleSummary + SampleScores
+)
+```
+
+To read what each sentinel did over the sample, add the `SampleSentinelStats` column group. Its `sentinel_stats` column is JSON, keyed by sentinel, and is read from the summary, so reading it from a `.eval` log doesn't load the sample. An entry whose `complete` is false doesn't cover the whole sample, and `incomplete_reason` says why: its counts, or their absence, aren't zeros.
+
+``` python
+from inspect_ai.analysis import (
+    SampleSentinelStats, SampleSummary, samples_df
+)
+
+samples = samples_df(
+    logs="logs",
+    columns = SampleSummary + SampleSentinelStats
 )
 ```
 
@@ -623,10 +639,13 @@ Note that `samples_df()` also includes `id` and `epoch` fields that serve distin
 
 The `messages_df()` function enables reading message level data from a set of eval logs. Each row corresponds to a message, and includes a `sample_id` and `eval_id` for linking back to its parents.
 
-The `messages_df()` function takes a `filter` parameter which can either be a list of `role` designations or a function that performs filtering. For example:
+The `messages_df()` function takes a `filter` parameter which can provide a function that performs filtering. For example, to read only assistant messages:
 
 ``` python
-assistant_messages = messages_df("logs", filter=["assistant"])
+def assistant_message_filter(message: ChatMessage) -> bool:
+    return message.role == "assistant"
+
+assistant_messages = messages_df("logs", filter=assistant_message_filter)
 ```
 
 #### Default Columns
@@ -696,6 +715,7 @@ Because events are so heterogeneous, there is no default `columns` specification
 | `EventTiming` | Start and end times (both clock time and working time; see [Working Limit](setting-limits.qmd#working-limit)) |
 | `ModelEventColumns` | Read data from model events. |
 | `ToolEventColumns` | Read data from tool events. |
+| `SentinelEventColumns` | Read data from sentinel events: which monitor or protocol reported, at which step and stage, its status and action, and, for a sentinel outside the eval, its `remote` fields. |
 
 The `eval_id`, `sample_id`, and `event_id` fields are automatically included in all event data frames. Additionally, a `log` field which includes the URI of the log file read from is included.
 
@@ -726,6 +746,21 @@ model_events = events_df(
 ```
 
 Note that for tool events we also include the `EvalModel` column group as model information is not directly embedded in tool events (whereas it is within model events).
+
+To read what each sentinel reported, with the times it took:
+
+``` python
+def sentinel_event_filter(event: Event) -> bool:
+    return event.event == "sentinel"
+
+sentinel_events = events_df(
+    logs="logs",
+    columns=EventTiming + SentinelEventColumns,
+    filter=sentinel_event_filter
+)
+```
+
+A sentinel event's `timestamp` is when its monitor or protocol started only where `completed` has a value, so compute a duration only for those events. The `sentinel_event_suspicion` column is a string where any report read has scores for several dimensions, which are JSON.
 
 ### Custom
 

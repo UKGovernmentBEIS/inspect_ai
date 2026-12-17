@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import logging
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
@@ -11,10 +12,12 @@ from typing import (
     AsyncContextManager,
     AsyncGenerator,
     Callable,
+    Iterable,
     Literal,
     NamedTuple,
     Sequence,
     Tuple,
+    cast,
 )
 
 if TYPE_CHECKING:
@@ -24,39 +27,77 @@ import anyio
 
 from inspect_ai._display import display as display_manager
 from inspect_ai._eval.context import init_task_context
-from inspect_ai._eval.loader import load_file_tasks, scorer_from_spec
+from inspect_ai._eval.loader import (
+    load_file_tasks,
+    scorer_from_log_name,
+    scorer_from_spec,
+)
 from inspect_ai._eval.task.task import resolve_scorer, resolve_scorer_metrics
+from inspect_ai._sentinel._scope import sentinel_scope
 from inspect_ai._util._async import configured_async_backend, run_coroutine, tg_collect
 from inspect_ai._util.platform import platform_init, running_in_notebook
+from inspect_ai._util.redact import redact_url
 from inspect_ai._util.registry import (
+    LOG_METRIC_OPTION_TYPES,
+    DisallowedRegistryArg,
+    RegistryNameNotFound,
+    create_registry_object,
     has_registry_params,
+    is_model_dict,
+    is_registry_dict,
     registry_lookup,
     registry_params,
     registry_unqualified_name,
 )
+from inspect_ai._util.rich import escape_control_characters
 from inspect_ai.event._event import Event
+from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._score import ScoreEvent
+from inspect_ai.event._span import SpanBeginEvent, SpanEndEvent
 from inspect_ai.event._tree import (
     EventTreeSpan,
     event_sequence,
     event_tree,
-    walk_node_spans,
 )
 from inspect_ai.log import (
     EvalLog,
 )
-from inspect_ai.log._condense import resolve_sample_attachments
+from inspect_ai.log._condense import (
+    AttachmentKeyConflictError,
+    attachment_refs_from_object,
+    attachment_state,
+    escape_literal_event_refs,
+    resolve_event_calls,
+    resolve_sample_attachments,
+)
 from inspect_ai.log._headline import headline_metric_ref, resolve_headline_metric
 from inspect_ai.log._log import EvalMetricDefinition, EvalSample, EvalScorer
 from inspect_ai.log._resolve import rebind_sample_timelines
 from inspect_ai.log._score import _find_scorers_span
+from inspect_ai.log._tamper_evident import RescoreRecordWriter, store_from_url
+from inspect_ai.log._tamper_evident._records import latest_marker
+from inspect_ai.log._tamper_evident._supported import check_supported
+from inspect_ai.log._tamper_evident._writer import rescore_nonce
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import ModelName
-from inspect_ai.model._model import Model, ModelRoles, get_model
+from inspect_ai.model._model import (
+    Model,
+    ModelRoles,
+    get_model,
+    init_model_usage,
+    init_role_usage,
+    init_sample_model_data,
+    model_usage,
+    role_usage,
+    sample_model_fallbacks,
+    sample_model_usage,
+    sample_role_usage,
+    set_model_usage,
+)
 from inspect_ai.model._model_config import model_roles_config_to_model_roles
 from inspect_ai.model._util import resolve_model_roles
 from inspect_ai.scorer import Metric, Scorer, Target
-from inspect_ai.scorer._metric import SampleScore, Score, metric_create
+from inspect_ai.scorer._metric import SampleScore, Score
 from inspect_ai.scorer._reducer import (
     ScoreReducer,
     ScoreReducers,
@@ -67,14 +108,18 @@ from inspect_ai.scorer._scorer import ScorerSpec, as_scorer_spec, unique_scorer_
 from inspect_ai.solver import TaskState
 from inspect_ai.util._display import (
     DisplayType,
+    display_type,
     display_type_initialized,
     init_display_type,
 )
 from inspect_ai.util._span import SCORER_SPAN_TYPE, SCORERS_SPAN_NAME, span
 from inspect_ai.util._store import init_subtask_store
 
+from .task.hf import HF_SCORER_METADATA, hf_scorer_from_log
 from .task.log import resolve_eval_scorers
 from .task.results import ScorerInfo, eval_results
+
+logger = logging.getLogger(__name__)
 
 ScoreAction = Literal["append", "overwrite"]
 
@@ -91,8 +136,13 @@ def score(
     action: ScoreAction | None = None,
     display: DisplayType | None = None,
     copy: bool = True,
+    tamper_evident_store: str | None = None,
 ) -> EvalLog:
     """Score an evaluation log.
+
+    Scoring uses the model (unless `model` is passed) and model roles recorded
+    in the log, with their base URLs and model args. Only score logs you
+    trust. The log's metrics are rebuilt without importing its task file.
 
     Args:
        log (EvalLog): Evaluation log.
@@ -103,7 +153,9 @@ def score(
            specified scorer and log).
        epochs_reducer (ScoreReducers | None):
            Reducer function(s) for aggregating scores in each sample.
-           Defaults to previously used reducer(s).
+           Defaults to previously used reducer(s). When appending to existing
+           scores, reducer names, parameters, and order must match those
+           reconstructed from the log (mean by default), or `ValueError` is raised.
        model: Optional. Model used for re-scoring (replaces the primary
            model reconstructed from the log header).
        model_roles: Optional. Named model roles used for re-scoring
@@ -111,6 +163,13 @@ def score(
        action: Whether to append or overwrite this score
        display: Progress/status display
        copy: Whether to deepcopy the log before scoring.
+       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`) of a
+           tamper-evident log, as `eval()` takes it. The rescore writes its
+           new scores and events there, so tamper-check finds no
+           evidence of tampering in the rescored log.
+           Requires the eval's nonce in the `INSPECT_TAMPER_EVIDENT_NONCE`
+           environment variable. Experimental: not yet a stable API; may
+           change without notice.
 
     Returns:
        Log with scores yielded by scorer.
@@ -118,8 +177,8 @@ def score(
     # standard platform init for top level entry points
     platform_init()
 
-    # initialize display type
-    init_display_type(display)
+    # initialize display type (keeping the current one by default, as eval does)
+    init_display_type(display or display_type())
 
     # resolve scorers into a list
     scorers = [scorers] if isinstance(scorers, Scorer) else scorers
@@ -135,6 +194,7 @@ def score(
                 model_roles=model_roles,
                 action=action,
                 copy=copy,
+                tamper_evident_store=tamper_evident_store,
             )
         )
     else:
@@ -145,6 +205,7 @@ def score(
                 model_roles=model_roles,
                 action=action,
                 copy=copy,
+                tamper_evident_store=tamper_evident_store,
             ),
             log,
             scorers,
@@ -177,39 +238,96 @@ def _get_updated_scores(
 def _get_updated_events(
     sample: EvalSample, new_events: Sequence[Event], action: ScoreAction
 ) -> list[Event]:
+    """Return `sample.events` updated with `new_events` while preserving flat event order.
+
+    Edits the flat `sample.events` list around the final scorers span instead of
+    flattening `event_tree(sample.events)` back via `event_sequence()`, which
+    would reorder unrelated events whose recorded position differs from
+    depth-first span traversal (e.g. a tool event recorded inside a tool span
+    with its parent's `span_id`).
+
+    An append drops the begin and end of the new scorers span, so the events
+    that pointed directly at it are copied to point at the final scorers span.
+    An overwrite gives a copy of the new scorers span's begin the parent of the
+    span it replaces.
+    """
     sample_event_tree = event_tree(sample.events)
     final_scorers_node = _find_scorers_span(sample_event_tree)
 
     if final_scorers_node is None:
         return [*sample.events, *new_events]
 
-    (new_scorers_tree,) = event_tree(new_events)
-    assert isinstance(new_scorers_tree, EventTreeSpan)
+    if action == "append" and not new_events:
+        return list(sample.events)
+    new_scorers_node = next(
+        (
+            node
+            for node in event_tree(new_events)
+            if isinstance(node, EventTreeSpan)
+            and node.type == SCORERS_SPAN_NAME
+            and node.name == SCORERS_SPAN_NAME
+        ),
+        None,
+    )
+
     if action == "append":
-        # Add the new score nodes to the existing scorer node's children
-        for child in new_scorers_tree.children:
-            if isinstance(child, EventTreeSpan):
-                child.parent_id = final_scorers_node.id
-        final_scorers_node.children.extend(new_scorers_tree.children)
-    else:
-        # Entirely replace the existing scorer node and its children, which will
-        # also mean updating the timestamps associated with the scorers span
-        if final_scorers_node.parent_id is None:
-            siblings = sample_event_tree
+        if new_scorers_node is None:
+            raise ValueError("Expected a top-level 'scorers' span in new_events.")
+        new_children = [
+            _reparented(ev, new_scorers_node.id, final_scorers_node.id)
+            for ev in new_events
+            if ev is not new_scorers_node.begin and ev is not new_scorers_node.end
+        ]
+        if final_scorers_node.end is not None:
+            insert_idx = next(
+                i for i, ev in enumerate(sample.events) if ev is final_scorers_node.end
+            )
         else:
-            scorer_insert_point = None
-            for node in walk_node_spans(sample_event_tree):
-                if node.id == final_scorers_node.parent_id:
-                    scorer_insert_point = node
-                    break
+            scorers_event_ids = {id(ev) for ev in event_sequence(final_scorers_node)}
+            insert_idx = (
+                max(
+                    i
+                    for i, ev in enumerate(sample.events)
+                    if id(ev) in scorers_event_ids
+                )
+                + 1
+            )
+        return [
+            *sample.events[:insert_idx],
+            *new_children,
+            *sample.events[insert_idx:],
+        ]
 
-            assert scorer_insert_point is not None
-            siblings = scorer_insert_point.children
+    replacement = [
+        ev.model_copy(update={"parent_id": final_scorers_node.parent_id})
+        if new_scorers_node is not None and ev is new_scorers_node.begin
+        else ev
+        for ev in new_events
+    ]
+    scorers_event_ids = {id(ev) for ev in event_sequence(final_scorers_node)}
+    updated: list[Event] = []
+    replaced = False
+    for ev in sample.events:
+        if ev is final_scorers_node.begin and not replaced:
+            updated.extend(replacement)
+            replaced = True
+        elif id(ev) not in scorers_event_ids:
+            updated.append(ev)
+    return updated
 
-        idx_scorer_event = siblings.index(final_scorers_node)
-        siblings[idx_scorer_event] = new_scorers_tree
-        new_scorers_tree.parent_id = final_scorers_node.parent_id
-    return list(event_sequence(sample_event_tree))
+
+def _reparented(event: Event, old_span_id: str, new_span_id: str) -> Event:
+    """A copy of `event` pointing at span `new_span_id` if it points directly at `old_span_id`, else `event` itself.
+
+    A span begin points at its parent span with `parent_id`; any other event
+    except a span end points at its span with `span_id`.
+    """
+    if isinstance(event, SpanBeginEvent):
+        if event.parent_id == old_span_id:
+            return event.model_copy(update={"parent_id": new_span_id})
+    elif not isinstance(event, SpanEndEvent) and event.span_id == old_span_id:
+        return event.model_copy(update={"span_id": new_span_id})
+    return event
 
 
 async def score_async(
@@ -225,8 +343,15 @@ async def score_async(
     display: DisplayType | None = None,
     copy: bool = True,
     samples: Callable[[int], AsyncContextManager[EvalSample]] | None = None,
+    tamper_evident_store: str | None = None,
+    *,
+    _log_scorers: bool = False,
 ) -> EvalLog:
     """Score an evaluation log.
+
+    Scoring uses the model (unless `model` is passed) and model roles recorded
+    in the log, with their base URLs and model args. Only score logs you
+    trust. The log's metrics are rebuilt without importing its task file.
 
     Args:
        log (EvalLog):
@@ -239,7 +364,9 @@ async def score_async(
          specified scorer and log).
        epochs_reducer (ScoreReducers  | None):
          Reducer function(s) for aggregating scores in each sample.
-         Defaults to previously used reducer(s).
+         Defaults to previously used reducer(s). When appending to existing
+         scores, reducer names, parameters, and order must match those
+         reconstructed from the log (mean by default), or `ValueError` is raised.
        model: Optional. Model used for re-scoring (replaces the primary
          model reconstructed from the log header).
        model_roles: Optional. Named model roles used for re-scoring
@@ -251,12 +378,22 @@ async def score_async(
          Function to read samples from the log, which accepts the
          sample index and async yields an EvalSample. Can be used to
          stream samples without loading the entire log into memory.
+       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`) of a
+         tamper-evident log, as `eval()` takes it. The rescore writes its new
+         scores and events there before each sample is yielded back, so
+         tamper-check finds no evidence of tampering in the rescored log.
+         Requires the eval's nonce in the
+         `INSPECT_TAMPER_EVIDENT_NONCE` environment variable. Experimental:
+         not yet a stable API; may change without notice.
 
     Returns:
        Log with scores yielded by scorer.
     """
     if samples is None and log.samples is None:
         raise ValueError("There are no samples to score in the log.")
+    if tamper_evident_store is not None:
+        check_supported(rescore_file=log.location)
+    nonce = rescore_nonce() if tamper_evident_store is not None else None
 
     # Resolve scorers and their score names once, before any sample is scored.
     # When appending, the header is validated and the names it records count as
@@ -268,21 +405,58 @@ async def score_async(
     if appending:
         _header_score_names(header)
         existing = _existing_score_names(log, header)
+    records_names = appending and any(_score_name(s) is not None for s in header)
     if isinstance(scorers, Mapping):
         score_names: list[str] | None = list(scorers.keys())
         resolved_scorers = resolve_scorer(list(scorers.values()))
         _validate_score_names(list(scorers.keys()), existing)
     else:
         resolved_scorers = resolve_scorer(scorers)
-        records_names = appending and any(_score_name(s) is not None for s in header)
         score_names = (
             _generated_score_names(resolved_scorers, existing)
             if records_names
             else None
         )
 
+    action = action or "append"
+    reducers = create_reducers(epochs_reducer)
+    if (
+        action == "append"
+        and reducers is not None
+        and log.results is not None
+        and (log.results.scores or log.reductions)
+    ):
+        recorded = log.eval.config.epochs_reducer
+        names = ["mean"] if recorded is None else recorded
+        requested_names = reducer_log_names(reducers)
+        remedy = (
+            "Omit epochs_reducer to keep the existing reduction, or use "
+            "action='overwrite' with all scorers to change it."
+        )
+        if requested_names != names:
+            reason = (
+                f"the log uses {names!r}"
+                if names
+                else "epoch reduction is disabled in the log"
+            )
+            raise ValueError(
+                f"Cannot append scores with epochs_reducer names {requested_names!r}: "
+                f"{reason}. {remedy}"
+            )
+        if [registry_params(r) for r in reducers] != [
+            registry_params(r) for r in create_reducers(names)
+        ]:
+            raise ValueError(
+                f"Cannot append scores: epochs_reducer parameters for {names!r} "
+                f"differ from those reconstructed from the log. {remedy}"
+            )
+        # Preserve the header, including the unnamed result view for implicit mean.
+        reducers = None
+
     # resolve the active model and model_roles for the scoring task context.
     # caller-supplied overrides win; otherwise reconstruct from the log header
+    if model is None and (record := log_model_record(log)) is not None:
+        logger.info(record)
     active_model = (
         model
         if isinstance(model, Model)
@@ -290,7 +464,7 @@ async def score_async(
         if model is not None
         else get_model(
             model=log.eval.model,
-            config=log.plan.config.merge(log.eval.model_generate_config),
+            config=log.eval.model_generate_config.merge(log.plan.config),
             base_url=log.eval.model_base_url,
             **log.eval.model_args,
         )
@@ -321,8 +495,33 @@ async def score_async(
     if not display_type_initialized():
         init_display_type(display or "plain")
 
-    # prime the scoring tasks
-    action = action or "append"
+    tamper_evident = (
+        await RescoreRecordWriter.start(
+            store_from_url(tamper_evident_store),
+            log.eval.eval_id,
+            nonce,
+            action,
+        )
+        if tamper_evident_store is not None and nonce is not None
+        else None
+    )
+
+    # collect metrics from EvalLog (they may overlap w/ the scorer metrics,
+    # that will be taken care of in eval_results). For append, the new scorer
+    # uses its own metrics -- the original eval's metrics are already baked
+    # into log.results.scores and don't need to be recreated. Resolved before
+    # scoring so that a metric that can't be rebuilt fails before any scorer
+    # runs. The log is trusted only when its own scorers are being run.
+    log_metrics = metrics or (
+        metrics_from_log_header(
+            log,
+            task_import=LogTaskFileImport(log, trust_log=True, import_task_file=False)
+            if _log_scorers
+            else LogTaskFileImport(log, trust_log=False, opt_in=SCORE_OPT_IN),
+        )
+        if action != "append"
+        else None
+    )
 
     with display_manager().progress(total=total_samples) as p:
         scorer_names: list[str] | None = None
@@ -354,8 +553,13 @@ async def score_async(
                     active_model,
                     active_roles,
                     action,
+                    tamper_evident,
                     score_names=score_names,
                 )
+                for model_name, usage in model_usage().items():
+                    set_model_usage(model_name, usage, log.stats.model_usage)
+                for role_name, usage in role_usage().items():
+                    set_model_usage(role_name, usage, log.stats.role_usage)
 
             assert sample.scores is not None
             scores[idx_sample] = sample_score
@@ -371,29 +575,20 @@ async def score_async(
             )
         )
 
-        # collect metrics from EvalLog (they may overlap w/ the scorer metrics,
-        # that will be taken care of in eval_results). For append, the new scorer
-        # uses its own metrics -- the original eval's metrics are already baked
-        # into log.results.scores and don't need to be recreated.
-        log_metrics = metrics or (
-            metrics_from_log_header(log) if action != "append" else None
-        )
-
         # resolve the scorer metrics onto the scorers
         resolved_scorers = resolve_scorer_metrics(resolved_scorers, log_metrics) or []
 
-        # override epochs_reducer if specified
-        epochs_reducer = create_reducers(epochs_reducer)
-        if epochs_reducer is not None:
-            log.eval.config.epochs_reducer = reducer_log_names(epochs_reducer)
+        # Only first scoring and overwrite can record a new reduction.
+        if reducers is None:
+            reducers = reducers_from_log_header(log)
         else:
-            epochs_reducer = reducers_from_log_header(log)
+            log.eval.config.epochs_reducer = reducer_log_names(reducers)
 
         # compute metrics
         results, reductions = eval_results(
             total_samples,
             list(filter(None, scores)),
-            epochs_reducer,
+            reducers,
             resolved_scorers,
             log_metrics,
             scorer_names if scorer_names is not None else score_names,
@@ -422,7 +617,13 @@ async def score_async(
         # Since the metrics calculation above is only be done using the scorers
         # and scores that were generated during this scoring run, we need to process
         # the results carefully, depending upon whether the action was "append" or "overwrite"
-        replace_header = bool(score_names) and _held_no_scores(log, sample_held_scores)
+        # A header that records names was written by score(): its scorers may
+        # have run without leaving a score, so an append never replaces it.
+        replace_header = (
+            bool(score_names)
+            and not records_names
+            and _held_no_scores(log, sample_held_scores)
+        )
         if action == "overwrite" or log.results is None or replace_header:
             # Completely replace the results (and reductions) with the new ones
             log.reductions = reductions
@@ -445,6 +646,9 @@ async def score_async(
         log.results.headline = (
             headline_metric_ref(resolved_headline) if resolved_headline else None
         )
+
+    if tamper_evident is not None:
+        await tamper_evident.close(log.results)
 
     return log
 
@@ -509,8 +713,18 @@ def task_state_from_sample(
         sample_uuid=resolved_sample.uuid,
     )
 
-    # initialize active model and store
+    # initialize active model, usage accumulators, and store
     init_task_context(model, model_roles)
+    init_model_usage({})
+    init_role_usage({})
+    init_sample_model_data(
+        initial_model_usage=resolved_sample.model_usage,
+        initial_role_usage=resolved_sample.role_usage,
+        initial_model_fallbacks={
+            (fallback.model, fallback.fallback_model): fallback.count
+            for fallback in resolved_sample.model_fallbacks or []
+        },
+    )
     init_subtask_store(state.store)
 
     # load a copy of the current sample events into the transcript
@@ -533,6 +747,7 @@ async def _run_score_task(
     model: Model,
     model_roles: dict[str, Model | list[Model]],
     action: ScoreAction,
+    tamper_evident: RescoreRecordWriter | None = None,
     score_names: list[str] | None = None,
 ) -> Tuple[dict[str, SampleScore], list[str]]:
     state, target, resolved_sample = task_state_from_sample(
@@ -556,8 +771,43 @@ async def _run_score_task(
 
     results: dict[str, SampleScore] = {}
     scorer_names: list[str] = []
-    async with span(name=SCORERS_SPAN_NAME):
+
+    # A sample whose monitor state a sentinel sidecar kept, and whose copy of
+    # it failed when the sample was saved, runs no scorer: no copy is possible
+    # now, and a scorer would read defaults as nothing flagged. Its scores and
+    # events are still updated as the action says, so an overwrite leaves it
+    # with none, as the metrics count it.
+    from inspect_ai._sentinel._sidecar._state import monitor_state_missing
+
+    missing = monitor_state_missing(state.store)
+    not_scored = (
+        None
+        if missing is None
+        else f"The sample isn't scored, as its monitor state wasn't copied from the sentinel sidecar: {missing}."
+    )
+    if not_scored is not None:
         for i, scorer in enumerate(scorers):
+            scorer_names.append(
+                score_names[i]
+                if score_names is not None
+                else unique_scorer_name(
+                    scorer, list({*existing_score_names, *scorer_names})
+                )
+            )
+
+    latest = latest_marker(sample.events)
+    async with span(name=SCORERS_SPAN_NAME):
+        if tamper_evident is not None:
+            transcript()._event(tamper_evident.marker(latest))
+        if not_scored is not None:
+            # said in the scorers' span, where the scores would be, which an
+            # overwrite replaces and an append adds to; the warning is recorded
+            # in the transcript too, so it is said here as well
+            logger.warning(f"Sample {sample.id} (epoch {sample.epoch}): {not_scored}")
+            transcript()._event(
+                InfoEvent(source="sentinel_sidecar", data={"not_scored": not_scored})
+            )
+        for i, scorer in enumerate(scorers if not_scored is None else []):
             scorer_name = (
                 score_names[i]
                 if score_names is not None
@@ -565,7 +815,8 @@ async def _run_score_task(
             )
             scorer_names.append(scorer_name)
             async with span(name=scorer_name, type=SCORER_SPAN_TYPE):
-                score_result = await scorer(state, target)
+                with sentinel_scope("scorer", final=True):
+                    score_result = await scorer(state, target)
                 if scorer_name in state.scores:
                     raise RuntimeError(
                         f"Scorer {scorer_name} has modified state.scores"
@@ -581,8 +832,8 @@ async def _run_score_task(
                             scorer_args=registry_params(scorer)
                             if has_registry_params(scorer)
                             else None,
-                            model_usage=resolved_sample.model_usage or None,
-                            role_usage=resolved_sample.role_usage or None,
+                            model_usage=dict(sample_model_usage()) or None,
+                            role_usage=dict(sample_role_usage()) or None,
                         )
                     )
 
@@ -593,9 +844,38 @@ async def _run_score_task(
                         scorer=registry_unqualified_name(scorer),
                     )
 
-    # slice off only the newly added events
-    new_events = transcript().events[len(resolved_sample.events) :]
+    # slice off only the newly added events. They are raw except for model
+    # calls (scoring keeps error calls), which the scoring transcript condensed
+    # into its own attachments; bring both to the state of the sample they join
+    scoring_transcript = transcript()
+    scored_events = list(scoring_transcript.events[len(resolved_sample.events) :])
+    new_events = scored_events
+    if attachment_state(sample) == "full":
+        new_events = resolve_event_calls(new_events, scoring_transcript.attachments)
+    else:
+        attachments = dict(sample.attachments)
+        if attachment_state(sample) == "condensed":
+            new_events = escape_literal_event_refs(new_events, attachments)
+        call_refs = attachment_refs_from_object(new_events)
+        for hash, value in scoring_transcript.attachments.items():
+            if hash in call_refs and attachments.setdefault(hash, value) != value:
+                raise AttachmentKeyConflictError(
+                    f"Attachment key {hash} is already stored with different content."
+                )
+        sample.attachments = attachments
 
+    if tamper_evident is not None:
+        await tamper_evident.write_sample(
+            sample.id,
+            sample.epoch,
+            latest.rescore if latest else None,
+            results,
+            resolve_event_calls(scored_events, scoring_transcript.attachments),
+        )
+
+    sample.model_usage = sample_model_usage()
+    sample.role_usage = sample_role_usage()
+    sample.model_fallbacks = sample_model_fallbacks() or None
     sample.scores = _get_updated_scores(sample, results, action=action)
     sample.events = _get_updated_events(sample, new_events, action=action)
 
@@ -604,40 +884,281 @@ async def _run_score_task(
     return results, scorer_names
 
 
-def metrics_from_log_header(
-    log: EvalLog,
-) -> list[Metric | dict[str, list[Metric]]] | dict[str, list[Metric]] | None:
-    # See if we have metrics in the eval itself
-    if log.eval.metrics:
-        if isinstance(log.eval.metrics, list):
-            result: list[Metric | dict[str, list[Metric]]] = []
-            for metric_item in log.eval.metrics:
-                if isinstance(metric_item, dict):
-                    # It's a dict of metric groups
-                    result.append(
-                        {
-                            key: [metric_from_log(metric) for metric in metrics]
-                            for key, metrics in metric_item.items()
-                        }
-                    )
-                else:
-                    # It's a direct metric
-                    result.append(metric_from_log(metric_item))
-            return result
+TRUST_LOG_OPT_IN = (
+    "To trust the log, pass trust_log=True (inspect log recover: --trust-log); "
+    "this imports the log's task file and runs its code, so do it only for logs "
+    "you trust."
+)
+"""Closing advice of untrusted-log metric errors for recompute, edit and recovery."""
+
+SCORE_OPT_IN = (
+    "To score without the log's metrics, pass metrics= (inspect score: --metric). "
+    "If you trust the log, rescore with its own scorers instead (inspect score "
+    "without --scorer)."
+)
+"""Closing advice of untrusted-log metric errors when rescoring with the caller's scorers."""
+
+LogMetricDefinitions = (
+    list[EvalMetricDefinition | dict[str, list[EvalMetricDefinition]]]
+    | dict[str, list[EvalMetricDefinition]]
+)
+
+
+class LogTaskFileImport:
+    """The trust decision and task-file import for one recompute, recovery or rescore.
+
+    Shared by the metric resolvers of one operation (scorer metrics and
+    task-level metrics), so the task file is imported at most once per
+    operation and reported once.
+    """
+
+    def __init__(
+        self,
+        log: EvalLog,
+        *,
+        trust_log: bool,
+        import_task_file: bool = True,
+        opt_in: str | None = TRUST_LOG_OPT_IN,
+        dependency_advice: str | None = None,
+    ) -> None:
+        """Create the tracker.
+
+        Args:
+            log: Log whose metrics are being rebuilt.
+            trust_log: Whether the log may choose code: import the task file
+                for unregistered metrics, and rebuild metric options without
+                restriction.
+            import_task_file: With `trust_log`, whether to import the task
+                file for unregistered metrics. `False` is for rescoring with
+                the log's own scorers, which trusts options but fails on a
+                missing metric as it always has.
+            opt_in: Closing advice of untrusted-log errors, naming an option
+                the caller actually has (`None` for no advice).
+            dependency_advice: Advice appended to the error for an object
+                nested in metric options that is not registered (the task
+                file is not imported for those).
+        """
+        self.trust_log = trust_log
+        self.import_task_file = import_task_file
+        self.opt_in = opt_in
+        self.dependency_advice = dependency_advice
+        self.task_file = log.eval.task_file
+        self.task_path = Path(self.task_file).absolute() if self.task_file else None
+        self.imported = False
+
+    def import_metrics_file(self, name: str) -> bool:
+        """Import the task file to load metric `name`, if trusted and not yet done.
+
+        Returns:
+            Whether the task file has been imported.
+        """
+        if self.imported:
+            return True
+        if (
+            not self.trust_log
+            or not self.import_task_file
+            or self.task_path is None
+            or not self.task_path.exists()
+        ):
+            return False
+        load_file_tasks(self.task_path)
+        self.imported = True
+        logger.info(
+            f"Imported task file {self.task_path} (recorded in the log) to load "
+            f"metric '{name}'."
+        )
+        return True
+
+    def missing_metric_error(self, name: str, used_by: str) -> RegistryNameNotFound:
+        message = f"Metric '{name}' ({used_by}) is not registered."
+        if self.task_file:
+            message += (
+                f" If it is defined in the task file ('{self.task_file}'), import "
+                "that module first."
+            )
         else:
-            return {
-                key: [metric_from_log(metric) for metric in metrics]
-                for key, metrics in log.eval.metrics.items()
-            }
-    return None
+            message += " Install or import the module that defines it first."
+        if not self.trust_log and self.opt_in:
+            message += f" {self.opt_in}"
+        return RegistryNameNotFound(message, registry_type="metric", name=name)
 
 
-def metric_from_log(metric: EvalMetricDefinition) -> Metric:
-    return metric_create(metric.name, **(metric.options or {}))
+def ensure_metrics_registered(
+    definitions: Iterable[tuple[EvalMetricDefinition, str]],
+    task_import: LogTaskFileImport,
+) -> None:
+    """Import the task file for unregistered metrics, when trusted to.
+
+    Only runs when `task_import` may import the task file, which must happen
+    before anything is built. Otherwise metrics are found missing as they are
+    built, in order, so an earlier failure decides the outcome.
+
+    Each definition comes with the label used in the error ("used by scorer
+    'my_scorer'" or "a task-level metric"). Metric registry dicts nested in
+    options are checked too.
+
+    Raises:
+        RegistryNameNotFound: A metric is still not registered after the
+            import (a `LookupError`).
+    """
+    if not (task_import.trust_log and task_import.import_task_file):
+        return
+    missing = [
+        (name, used_by)
+        for definition, used_by in definitions
+        for name in _metric_names(definition)
+        if registry_lookup("metric", name) is None
+    ]
+    if missing and task_import.import_metrics_file(missing[0][0]):
+        missing = [m for m in missing if registry_lookup("metric", m[0]) is None]
+    if missing:
+        raise task_import.missing_metric_error(*missing[0])
+
+
+def _metric_names(definition: EvalMetricDefinition) -> list[str]:
+    """Names of the metric and the metrics nested in its options.
+
+    Walks the options the way `registry_arg()` resolves them: a mapping of
+    arguments is never itself a registry dict, and a model dict is passed to
+    the model as is.
+    """
+    names = [definition.name]
+
+    def walk_args(args: dict[str, Any]) -> None:
+        for value in args.values():
+            walk(value)
+
+    def walk(value: Any) -> None:
+        if is_registry_dict(value):
+            if value["type"] == "metric":
+                names.append(value["name"])
+            walk_args(value["params"])
+        elif is_model_dict(value):
+            return
+        elif isinstance(value, dict):
+            walk_args(value)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+
+    walk_args(definition.options or {})
+    return names
+
+
+def _flatten_metric_definitions(
+    metrics: LogMetricDefinitions,
+) -> list[EvalMetricDefinition]:
+    if isinstance(metrics, dict):
+        return [md for mds in metrics.values() for md in mds]
+    flat: list[EvalMetricDefinition] = []
+    for item in metrics:
+        if isinstance(item, dict):
+            flat.extend(md for mds in item.values() for md in mds)
+        else:
+            flat.append(item)
+    return flat
+
+
+def _metrics_from_definitions(
+    metrics: LogMetricDefinitions, task_import: LogTaskFileImport, used_by: str
+) -> list[Metric | dict[str, list[Metric]]] | dict[str, list[Metric]]:
+    def build(metric: EvalMetricDefinition) -> Metric:
+        return metric_from_log(metric, task_import=task_import, used_by=used_by)
+
+    if isinstance(metrics, dict):
+        return {key: [build(md) for md in mds] for key, mds in metrics.items()}
+    result: list[Metric | dict[str, list[Metric]]] = []
+    for item in metrics:
+        if isinstance(item, dict):
+            result.append({key: [build(md) for md in mds] for key, mds in item.items()})
+        else:
+            result.append(build(item))
+    return result
+
+
+def metrics_from_log_header(
+    log: EvalLog, *, task_import: LogTaskFileImport | None = None
+) -> list[Metric | dict[str, list[Metric]]] | dict[str, list[Metric]] | None:
+    """Rebuild the log's task-level metrics (`eval.metrics`).
+
+    Args:
+        log: Log to read.
+        task_import: Trust decision for this operation (default: untrusted).
+
+    Raises:
+        LookupError: A metric is not registered.
+        DisallowedRegistryArg: Untrusted metric options name a model or a
+            non-metric registry object.
+    """
+    if not log.eval.metrics:
+        return None
+    task_import = task_import or LogTaskFileImport(log, trust_log=False)
+    ensure_metrics_registered(
+        (
+            (md, "a task-level metric")
+            for md in _flatten_metric_definitions(log.eval.metrics)
+        ),
+        task_import,
+    )
+    return _metrics_from_definitions(
+        log.eval.metrics, task_import, "a task-level metric"
+    )
+
+
+def metric_from_log(
+    metric: EvalMetricDefinition,
+    *,
+    task_import: LogTaskFileImport | None = None,
+    used_by: str = "a metric",
+) -> Metric:
+    """Rebuild one metric definition from a log.
+
+    Untrusted (the default) options may construct only metrics and reducers.
+    `used_by` labels the metric in a missing-metric error.
+    """
+    trusted = task_import is not None and task_import.trust_log
+    try:
+        return cast(
+            Metric,
+            create_registry_object(
+                "metric",
+                metric.name,
+                metric.options or {},
+                allowed_types=None if trusted else LOG_METRIC_OPTION_TYPES,
+            ),
+        )
+    except DisallowedRegistryArg as ex:
+        ex.advice = task_import.opt_in if task_import else TRUST_LOG_OPT_IN
+        raise
+    except RegistryNameNotFound as ex:
+        if ex.registry_type == "metric" and ex.name is not None and task_import:
+            # the metric itself, or one nested in its options
+            raise task_import.missing_metric_error(ex.name, used_by) from ex
+        message = (
+            f"Metric '{metric.name}' needs an object that is not registered "
+            f"({ex}). Install the package that defines it, or import the module "
+            "that defines it, first."
+        )
+        if task_import and task_import.dependency_advice:
+            message = f"{message} {task_import.dependency_advice}"
+        raise RegistryNameNotFound(message) from ex
 
 
 def reducers_from_log_header(log: EvalLog) -> list[ScoreReducer] | None:
     return create_reducers(log.eval.config.epochs_reducer)
+
+
+def log_model_record(log: EvalLog) -> str | None:
+    """Record line for scoring with the log's model at the base URL it records.
+
+    Returns `None` when the log records no base URL.
+    """
+    if log.eval.model_base_url is None:
+        return None
+    return escape_control_characters(
+        f"Scoring model {log.eval.model} from the log, "
+        f"base URL {redact_url(log.eval.model_base_url)}."
+    )
 
 
 def resolve_scorers(
@@ -645,6 +1166,11 @@ def resolve_scorers(
 ) -> list[Scorer]:
     """
     Create a list of Scorer objects from an evaluation log.
+
+    Scorer names recorded in the log are looked up in the registry only, never
+    as paths. A recorded name or bare `scorer` name the registry cannot build
+    falls back to importing the log's task file. Recorded scorers that a
+    Hugging Face task built from its `eval.yaml` are rebuilt with the same rules.
 
     Args:
         log: EvalLog object containing evaluation configuration and results
@@ -669,20 +1195,16 @@ def resolve_scorers(
     # See if we can create scorers from the eval itself
     elif log.eval.scorers is not None:
         return [
-            scorer_from_spec(
-                spec=ScorerSpec(scorer=score.name),
-                task_path=task_path,
-                **(score.options or {}),
-            )
+            hf_scorer_from_log(log.eval.task, score.name, score.options or {})
+            if (score.metadata or {}).get(HF_SCORER_METADATA) is True
+            else scorer_from_log_name(score.name, task_path, **(score.options or {}))
             for score in log.eval.scorers
         ]
 
     # Otherwise, perhaps we can re-create them from the results
     return (
         [
-            scorer_from_spec(
-                spec=ScorerSpec(scorer=score.name), task_path=task_path, **score.params
-            )
+            scorer_from_log_name(score.name, task_path, **score.params)
             for score in log.results.scores
         ]
         if log.results
@@ -706,62 +1228,50 @@ def named_scorers_from_log_header(
     return dict(zip(score_names, scorers, strict=True))
 
 
-def resolve_scorers_info(log: EvalLog) -> list[ScorerInfo]:
-    """Build ScorerInfo objects from an evaluation log for metrics recomputation."""
+def resolve_scorers_info(
+    log: EvalLog, *, task_import: LogTaskFileImport | None = None
+) -> list[ScorerInfo]:
+    """Build ScorerInfo objects from an evaluation log for metrics recomputation.
+
+    Args:
+        log: Log to read.
+        task_import: Trust decision for this operation (default: untrusted).
+
+    Raises:
+        LookupError: A scorer metric is not registered.
+        DisallowedRegistryArg: Untrusted metric options name a model or a
+            non-metric registry object.
+    """
     if log.eval.scorers is None:
         return []
 
-    task_file = log.eval.task_file
-    task_path = Path(task_file).absolute() if task_file else None
-    task_loaded = False
+    task_import = task_import or LogTaskFileImport(log, trust_log=False)
+    ensure_metrics_registered(
+        (
+            (md, f"used by scorer '{s.name}'")
+            for s in log.eval.scorers
+            if s.metrics
+            for md in _flatten_metric_definitions(s.metrics)
+        ),
+        task_import,
+    )
 
-    def resolve_metric(metric: EvalMetricDefinition) -> Metric:
-        nonlocal task_loaded
-        if (
-            task_path is not None
-            and not task_loaded
-            and registry_lookup("metric", metric.name) is None
-        ):
-            load_file_tasks(task_path)
-            task_loaded = True
-        return metric_from_log(metric)
-
-    infos: list[ScorerInfo] = []
-    for s in log.eval.scorers:
-        # s.metrics holds EvalMetricDefinition entries (serialized name + options).
-        # ScorerInfo needs callable Metric instances since eval_results invokes them
-        # via call_metric(). Walk the (possibly nested) list/dict structure and run
-        # each leaf through metric_from_log to instantiate it from the registry.
-        metrics: list[Metric | dict[str, list[Metric]]] | dict[str, list[Metric]]
-        if not s.metrics:
-            metrics = []
-        elif isinstance(s.metrics, list):
-            metrics_list: list[Metric | dict[str, list[Metric]]] = []
-            for m in s.metrics:
-                if isinstance(m, dict):
-                    metrics_list.append(
-                        {
-                            key: [resolve_metric(md) for md in mds]
-                            for key, mds in m.items()
-                        }
-                    )
-                else:
-                    metrics_list.append(resolve_metric(m))
-            metrics = metrics_list
-        else:
-            metrics = {
-                key: [resolve_metric(md) for md in mds]
-                for key, mds in s.metrics.items()
-            }
-        infos.append(
-            ScorerInfo(
-                name=s.name,
-                metrics=metrics,
-                params=s.options or {},
-                metadata=s.metadata or {},
+    # s.metrics holds EvalMetricDefinition entries (serialized name + options).
+    # ScorerInfo needs callable Metric instances since eval_results invokes them
+    # via call_metric().
+    return [
+        ScorerInfo(
+            name=s.name,
+            metrics=_metrics_from_definitions(
+                s.metrics, task_import, f"used by scorer '{s.name}'"
             )
+            if s.metrics
+            else [],
+            params=s.options or {},
+            metadata=s.metadata or {},
         )
-    return infos
+        for s in log.eval.scorers
+    ]
 
 
 def _score_name(eval_scorer: EvalScorer) -> str | None:

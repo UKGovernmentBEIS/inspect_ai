@@ -42,6 +42,7 @@ from typing import (
 if TYPE_CHECKING:
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
+    from inspect_ai._control.operator import OperatorGroup
     from inspect_ai.agent._acp.transport import AcpTransport
     from inspect_ai.agent._channel import ExecutionObserver
     from inspect_ai.hooks._hooks import SampleEvent
@@ -238,10 +239,13 @@ class ActiveSample:
         self.retry_wait: ActiveSampleRetryWait | None = None
         self._interrupt_action: SampleCancelAction | None = None
         self._limit_exceeded_error: LimitExceededError | None = None
+        self._sentinel_failure: Exception | None = None
+        self._solve_ended = False
         # One-shot terminal signal (see `terminal` / `wait_terminal`).
         # Created lazily on first wait — anyio.Event() needs a running async
         # context — and set by whichever terminal transition fires first
-        # (complete / interrupt / limit_exceeded, all on the eval's loop).
+        # (complete / interrupt / limit_exceeded / sentinel_failed, all on the
+        # eval's loop).
         self._terminal_event: anyio.Event | None = None
         self.event_send: MemoryObjectSendStream[SampleEvent] | None = None
         self.event_receive: MemoryObjectReceiveStream[SampleEvent] | None = None
@@ -251,6 +255,9 @@ class ActiveSample:
         # The Inspect TUI reads this to decide whether to render the
         # Interrupt button and to dispatch session/cancel + session/prompt.
         self.acp_transport: "AcpTransport | None" = None
+        # Named agents the control channel can act on, by group name. Added
+        # and removed by `operator_group()` (see `inspect_ai._control.operator`).
+        self.operator_groups: dict[str, "OperatorGroup"] = {}
         # In-flight human-in-the-loop waits, appended by the ACP routing
         # shims (approval/_human/acp.py, input/acp.py) through
         # `awaiting_human` below. A list (not a single slot) because
@@ -272,10 +279,10 @@ class ActiveSample:
 
         self.execution_observer: "ExecutionObserver" = null_execution_observer()
         # Lifecycle callbacks owned by whoever bound to this sample
-        # (in practice, the live ACP session). Kept here rather than
-        # in the ACP layer so the eval primitive doesn't have to
-        # import or call into ACP — it just fires the registered hook
-        # if present. `on_complete` runs after scoring + logging
+        # (the live ACP session registers `on_interrupt`). Kept here
+        # rather than in the ACP layer so the eval primitive doesn't
+        # have to import or call into ACP — it just fires the
+        # registered hook if present. `on_complete` runs after scoring + logging
         # finish; `on_interrupt` runs inside `interrupt()` /
         # `limit_exceeded()` before the task-group cancel propagates,
         # giving the binder a chance to clean up in-flight state that
@@ -298,8 +305,16 @@ class ActiveSample:
         return len(self.error_retries)
 
     def start(self, tg: TaskGroup) -> None:
+        """Mark the sample started, firing an interrupt stamped while it initialized."""
         self.started = datetime.now(timezone.utc).timestamp()
         self.tg = tg
+        if self._interrupt_action is not None:
+            self._fire_on_interrupt("user_cancel")
+            tg.cancel_scope.cancel()
+        elif self._sentinel_failure is not None:
+            # kept while the sample initialized (a checked step in a sample
+            # hook), when there was no task group to cancel
+            tg.cancel_scope.cancel()
 
     def complete(self) -> None:
         self.completed = datetime.now(timezone.utc).timestamp()
@@ -309,14 +324,15 @@ class ActiveSample:
     def terminal(self) -> bool:
         """Whether the sample has reached a terminal transition.
 
-        True once the sample completed, an interrupt was stamped, or a limit
-        fired — the point after which an observer (the interim-scoring pass)
-        must stop touching its live state.
+        True once the sample completed, an interrupt was stamped, a limit
+        fired, or a sentinel failure was kept — the point after which an
+        observer (the interim-scoring pass) must stop touching its live state.
         """
         return (
             self.completed is not None
             or self._interrupt_action is not None
             or self._limit_exceeded_error is not None
+            or self._sentinel_failure is not None
         )
 
     async def wait_terminal(self) -> None:
@@ -414,15 +430,21 @@ class ActiveSample:
         ``"cancel"`` records it as cancelled (transcript preserved, no
         scoring, not counted as an error).
 
+        First resolution wins: once an action is set, later calls change
+        nothing. The runner reads :attr:`interrupt_action` when it handles
+        the cancel, so replacing it would change the outcome of an interrupt
+        already delivered.
+
         Before :meth:`start` (the sample is registered but still
         initializing — sandbox provisioning may be in flight) there is no
         task group to cancel, so the call only stamps the intent: the
-        sample reads :attr:`terminal`, and the task runner fires the
-        interrupt (by calling this method again) the moment the sample
-        starts, before any of its plan runs. The ``on_interrupt`` hook fires
+        sample reads :attr:`terminal`, and :meth:`start` fires the interrupt
+        before any of the sample's plan runs. The ``on_interrupt`` hook fires
         at that point too, so a binder sees the same sequence it sees for a
         running sample. See ``design/ctl/initializing-sample-cancel.md``.
         """
+        if self._interrupt_action is not None:
+            return
         self._interrupt_action = action
         self._fire_terminal()
         if self.tg is None:
@@ -439,6 +461,24 @@ class ActiveSample:
             )
         self._fire_on_interrupt("limit")
         self.tg.cancel_scope.cancel()
+
+    def sentinel_failed(self, failure: Exception) -> None:
+        """End this attempt with a sentinel monitor's or protocol's failure.
+
+        The first failure is kept and the attempt's task group cancelled, as
+        for a working limit; the runner records the kept failure as the
+        sample's error once the group has exited. Cancellation reaches every
+        later checkpoint in the attempt, so code that catches the failure as
+        an `Exception` can't carry on. Later failures change nothing, and
+        neither does one raised once the solve has ended (`solve_ended`).
+        `on_interrupt` is not fired: no `InterruptEvent` source describes it.
+        """
+        if self._sentinel_failure is not None or self._solve_ended:
+            return
+        self._sentinel_failure = failure
+        self._fire_terminal()
+        if self.tg is not None:
+            self.tg.cancel_scope.cancel()
 
     def _fire_on_interrupt(
         self, cause: Literal["user_cancel", "limit", "system"]
@@ -471,6 +511,23 @@ class ActiveSample:
     @property
     def limit_exceeded_error(self) -> LimitExceededError | None:
         return self._limit_exceeded_error
+
+    @property
+    def sentinel_failure(self) -> Exception | None:
+        return self._sentinel_failure
+
+    def solve_ended(self) -> None:
+        """Mark the attempt's solve as over, before scoring and cleanup.
+
+        From here a sentinel failure neither ends the attempt nor refuses its
+        steps (`sentinel_failed`): what the sample still runs (scoring and end
+        hooks, task cleanup) behaves as it does for a sample with no failure.
+        """
+        self._solve_ended = True
+
+    @property
+    def solve_has_ended(self) -> bool:
+        return self._solve_ended
 
 
 def init_active_samples() -> None:
@@ -555,40 +612,44 @@ async def active_sample(
         async with acp_session():
             yield active
     finally:
-        # Single "the sample is fully done" hook for whoever bound to
-        # this sample. By the time we get here scoring + logging have
-        # run and the task runner's ``emit_sample_end`` has fired, so
-        # any registered binder (in practice the live ACP session)
-        # can do its deferred teardown safely. Shielded so a
-        # cancellation during teardown doesn't skip it.
-        if active.on_complete is not None:
-            with anyio.CancelScope(shield=True):
-                try:
-                    await active.on_complete()
-                except Exception:
-                    logger.warning(
-                        "ActiveSample on_complete hook raised",
-                        exc_info=True,
-                    )
-        active.checkpointer.close()
-        active.complete()
-        # Roll this attempt's refusal / HTTP-retry counts onto the eval as the
-        # sample leaves the live list, so the control channel's "so far" total
-        # survives it. Adjacent to the `remove` and with no await between them:
-        # the endpoint reports `eval total + sum(in-flight)`, so a suspension
-        # point here would let a poll see the sample in neither term (or, the
-        # other way round, in both). Local import because `_control.eval_state`
-        # is loaded during eval bootstrap, before this package finishes
-        # initializing.
-        from inspect_ai._control.eval_state import record_sample_event_counts
+        try:
+            # Single "the sample is fully done" hook for whoever bound to
+            # this sample. By the time we get here scoring + logging have
+            # run and the task runner's ``emit_sample_end`` has fired, so
+            # any registered binder can do its deferred teardown safely.
+            # Shielded so a cancellation during teardown doesn't skip it.
+            if active.on_complete is not None:
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await active.on_complete()
+                    except Exception:
+                        logger.warning(
+                            "ActiveSample on_complete hook raised",
+                            exc_info=True,
+                        )
+            active.checkpointer.close()
+            active.complete()
+            # Roll this attempt's refusal / HTTP-retry counts onto the eval as the
+            # sample leaves the live list, so the control channel's "so far" total
+            # survives it. Adjacent to the `remove` and with no await between them:
+            # the endpoint reports `eval total + sum(in-flight)`, so a suspension
+            # point here would let a poll see the sample in neither term (or, the
+            # other way round, in both). Local import because `_control.eval_state`
+            # is loaded during eval bootstrap, before this package finishes
+            # initializing.
+            from inspect_ai._control.eval_state import record_sample_event_counts
 
-        record_sample_event_counts(
-            active.eval_id,
-            refusals=active.refusals,
-            http_retries=active.http_retries,
-        )
-        _active_samples.remove(active)
-        _sample_active.set(None)
+            record_sample_event_counts(
+                active.eval_id,
+                refusals=active.refusals,
+                http_retries=active.http_retries,
+            )
+            _active_samples.remove(active)
+            _sample_active.set(None)
+        finally:
+            from inspect_ai.hooks._hooks import _close_sample_event_streams
+
+            _close_sample_event_streams(active)
 
 
 def sample_active() -> ActiveSample | None:
@@ -606,7 +667,8 @@ def awaiting_human(
     in an editor over ACP, in the Textual panel, or at the console, and a
     record that only one of the three kept would report an attended run as
     idle for as long as somebody was looking at the prompt. The wait also
-    counts as sample waiting time, so it is not charged as working time.
+    counts as sample waiting time, so it is not charged as working time
+    unless other known work runs in the sample.
 
     A no-op outside a sample (a scorer, a bare `ask_user` in a script), which
     is why callers can wrap unconditionally.
@@ -738,13 +800,30 @@ _active_model_event: ContextVar[ModelEvent | None] = ContextVar(
     "_active_model_event", default=None
 )
 
+# the calls registered with the active model event, in order
+_active_model_event_calls: ContextVar[list["ModelCall"] | None] = ContextVar(
+    "_active_model_event_calls", default=None
+)
+
 
 @contextlib.contextmanager
-def track_active_model_event(event: ModelEvent) -> Iterator[None]:
+def track_active_model_event(event: ModelEvent) -> Iterator[list["ModelCall"]]:
+    """Make `event` the active model event for the duration of the block.
+
+    Yields the `ModelCall`s that providers register with the event
+    (`set_active_model_event_call()`), for a caller whose provider method does
+    not return its call (`ModelAPI.compact()`). The transcript replaces the
+    event's call with a condensed copy, so a response the provider sets on its
+    call afterwards reaches the event only when the caller completes the event
+    with the call itself.
+    """
+    calls: list["ModelCall"] = []
     token = _active_model_event.set(event)
+    calls_token = _active_model_event_calls.set(calls)
     try:
-        yield
+        yield calls
     finally:
+        _active_model_event_calls.reset(calls_token)
         _active_model_event.reset(token)
 
 
@@ -773,9 +852,18 @@ def set_active_model_event_call(
     model_call = ModelCall.create(request, None, filter)
     event = _active_model_event.get()
     if event is not None:
+        calls = _active_model_event_calls.get()
+        if calls is not None:
+            calls.append(model_call)
         event.call = model_call
         transcript()._event_updated(event)
     return model_call
+
+
+def active_model_event_call() -> "ModelCall | None":
+    """The call most recently registered with the active model event, if any."""
+    calls = _active_model_event_calls.get()
+    return calls[-1] if calls else None
 
 
 def report_active_sample_retry() -> None:

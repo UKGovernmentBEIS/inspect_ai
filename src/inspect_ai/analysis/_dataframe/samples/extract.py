@@ -1,3 +1,4 @@
+import re
 from typing import Callable
 
 from jsonpath_ng import JSONPath  # type: ignore
@@ -52,6 +53,18 @@ def sample_path_requires_full(
                 ]
             ]
         )
+
+
+def sample_path_reads_metadata(path: str | JSONPath | None) -> bool:
+    """Whether `path` reads sample `metadata`.
+
+    Sample summaries keep only scalar metadata values and truncate long
+    strings, so `samples_df(full=True)` reads full samples for these columns.
+    """
+    if path is None:
+        return False
+    # jsonpath-ng < 1.9 renders parsed paths with parentheses, e.g. "(metadata).x"
+    return re.match(r"metadata(?!\w)", str(path).lstrip("(")) is not None
 
 
 def auto_sample_id(eval_id: str, sample: EvalSample | EvalSampleSummary) -> str:

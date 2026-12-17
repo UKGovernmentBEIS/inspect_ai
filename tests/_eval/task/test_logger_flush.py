@@ -8,6 +8,7 @@ only the attributes the methods touch — a fake recorder records ``flush`` call
 import anyio
 
 from inspect_ai._eval.task.log import TaskLogger
+from inspect_ai.log import EvalStats
 
 
 class FakeRecorder:
@@ -27,6 +28,7 @@ def _logger(pending: list[tuple[str | int, int]], flush_buffer: int = 10) -> Tas
     logger._buffer_db = None
     logger._finished = False
     logger._seeded_pending = set()
+    logger.tamper_evident = None
     # sets up _flush_lock, _flush_pending_lock, and the stale-flush timer state
     logger._init_stale_flush_state()
     return logger
@@ -77,7 +79,10 @@ async def test_flush_during_log_finish_is_serialized() -> None:
             self.torn_down = False
             self.flushes = 0
 
-        async def log_finish(self, *args: object) -> str:
+        async def sample_summaries(self, eval: object) -> list[object]:
+            return []
+
+        async def log_finish(self, *args: object, **kwargs: object) -> str:
             finish_entered.set()
             await release_finish.wait()
             self.torn_down = True  # mirrors `del self.data[key]`
@@ -99,7 +104,7 @@ async def test_flush_during_log_finish_is_serialized() -> None:
         flush_result.append(await logger.flush_samples())
 
     async with anyio.create_task_group() as tg:
-        tg.start_soon(logger.log_finish, "success", None)  # type: ignore[arg-type]
+        tg.start_soon(logger.log_finish, "success", EvalStats())
         # wait until log_finish is inside the lock, awaiting teardown
         await finish_entered.wait()
         tg.start_soon(do_flush)

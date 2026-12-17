@@ -3,9 +3,12 @@ import json
 import string
 import types
 import typing
+from collections.abc import Collection
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from copy import copy, deepcopy
-from dataclasses import is_dataclass
-from datetime import date, datetime, time
+from dataclasses import dataclass, is_dataclass, replace
+from datetime import date, datetime, time, timezone
 from enum import EnumMeta
 from logging import getLogger
 from textwrap import dedent
@@ -15,6 +18,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterator,
     List,
     Literal,
     NamedTuple,
@@ -32,16 +36,20 @@ from typing import (
 
 if TYPE_CHECKING:
     from inspect_ai.approval import ApprovalPolicy
+    from inspect_ai.approval._approval import Approval
+    from inspect_ai.event._tool import ToolEvent
     from inspect_ai.review import ReviewPolicy
 
 import anyio
 import yaml
 from anyio.streams.memory import MemoryObjectSendStream
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
+from shortuuid import uuid
 from typing_extensions import is_typeddict
 
 from inspect_ai._sentinel._context import SentinelFailure, checks_tool_calls
-from inspect_ai._sentinel._scope import AgentScope, sentinel_scope
+from inspect_ai._sentinel._scope import sentinel_scope
+from inspect_ai._util._async import raise_unwrapped
 from inspect_ai._util.content import (
     Content,
     ContentAudio,
@@ -53,11 +61,15 @@ from inspect_ai._util.content import (
 from inspect_ai._util.dateutil import datetime_from_iso_format_safe
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai._util.format import format_function_call
-from inspect_ai._util.json import exceeds_max_depth
+from inspect_ai._util.json import exceeds_max_depth, json_equal, to_json_str_safe
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.text import truncate_string_to_bytes
 from inspect_ai._util.trace import trace_action
-from inspect_ai._util.working import sample_clock, sample_working_time_since
+from inspect_ai._util.working import (
+    known_work,
+    sample_clock,
+    sample_working_time_since,
+)
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.tool import Tool, ToolCall, ToolError, ToolInfo
 from inspect_ai.tool._tool import (
@@ -67,15 +79,29 @@ from inspect_ai.tool._tool import (
     ToolSource,
     tool_result_content,
 )
-from inspect_ai.tool._tool_call import ToolCallContent, ToolCallError
+from inspect_ai.tool._tool_call import (
+    ToolCallContent,
+    ToolCallError,
+    viewer_failed_view,
+)
+from inspect_ai.tool._tool_canonical import tool_canonical_arguments
 from inspect_ai.tool._tool_def import ToolDef, tool_def_fields, tool_defs
 from inspect_ai.tool._tool_info import parse_docstring
 from inspect_ai.tool._tool_params import ToolParams
 from inspect_ai.util import OutputLimitExceededError
-from inspect_ai.util._anyio import inner_exception
-from inspect_ai.util._limit import LimitExceededError, apply_limits
-from inspect_ai.util._sandbox.environment import SandboxUnavailableError
-from inspect_ai.util._sandbox.events import SandboxTimeoutError
+from inspect_ai.util._json import dataclass_fields, without_extra_fields
+from inspect_ai.util._limit import (
+    LimitExceededError,
+    apply_limits,
+    combined_limit_error,
+    entered_inside,
+    limit_scope_marker,
+)
+from inspect_ai.util._sandbox.environment import (
+    SandboxTimeoutError,
+    SandboxUnavailableError,
+)
+from inspect_ai.util._sandbox.service import CONTROL_FLOW_EXCEPTIONS
 from inspect_ai.util._span import AGENT_SPAN_TYPE, span
 
 from ._chat_message import (
@@ -86,6 +112,7 @@ from ._chat_message import (
     ChatMessageUser,
 )
 from ._generate_config import active_generate_config
+from ._message_ids import edited_message
 
 logger = getLogger(__name__)
 
@@ -100,6 +127,60 @@ the same tool is not executed and is answered with
 when the model API defines batch semantics for a tool (Anthropic's computer
 toolset); `execute_tools` reads it. Calls to other tools are unaffected.
 """
+
+
+@dataclass
+class HandoffWatch:
+    """What one `execute_tools()` call reports to the `watch_handoffs()` around it."""
+
+    called: bool = False
+    """Whether a tool call in the message resolved to a handoff."""
+
+
+_handoff_watch: ContextVar[HandoffWatch | None] = ContextVar(
+    "_handoff_watch", default=None
+)
+
+
+@contextmanager
+def watch_handoffs() -> Iterator[HandoffWatch]:
+    """Watch the next `execute_tools()` call for calls that resolve to handoffs.
+
+    The call takes the watch and clears it for its own tool resolution and
+    tool bodies, so an `execute_tools()` nested in one of its tools (an
+    `as_tool()` child's loop, say) reports nothing to it.
+    """
+    watch = HandoffWatch()
+    token = _handoff_watch.set(watch)
+    try:
+        yield watch
+    finally:
+        _handoff_watch.reset(token)
+
+
+def repeated_call_ids(calls: Sequence[ToolCall]) -> set[str]:
+    """The ids several of `calls` share.
+
+    A provider records no replay state under such an id, as it can't tell the
+    calls' states apart.
+    """
+    seen: set[str] = set()
+    repeated: set[str] = set()
+    for call in calls:
+        (repeated if call.id in seen else seen).add(call.id)
+    return repeated
+
+
+def _publish_completion(result: "ExecuteToolsResult", event: "ToolEvent") -> None:
+    """Publish the results a native execution's earlier `human()` decisions cover (`sentinel_tool_completed`), once the executor has its outcome and has finalised `event`, the call's logged `ToolEvent`: a call that ran, returned a result whose error `completes()` accepts, and whose review returned, unless an operator cancelled it meanwhile."""
+    from inspect_ai._sentinel._dispatch import sentinel_tool_completed
+    from inspect_ai._sentinel._provenance import completes, tool_event_call
+
+    if event.execution_id is None or not completes(event):
+        return
+    message = result.messages[0] if result.messages else None
+    if isinstance(message, ChatMessageTool):
+        sentinel_tool_completed(event.execution_id, tool_event_call(event), message)
 
 
 def _fail_fast_tools(message: ChatMessageAssistant) -> set[str]:
@@ -125,114 +206,27 @@ class ExecuteToolsResult(NamedTuple):
     """Model output if a generation occurred within the conversation."""
 
 
-class MappedToolCallError(NamedTuple):
-    """A tool call exception the model sees as a `ToolCallError`."""
-
-    error: ToolCallError
-    """The error reported in the tool message."""
-
-    result: ToolResult | None
-    """Output the model still receives alongside the error (e.g. truncated output), or `None` to leave the result as is."""
-
-
-def tool_call_error(ex: Exception, function: str) -> MappedToolCallError | None:
-    """Map an exception raised by a tool call to the error the model sees.
-
-    A fixed set of exception types are the model's problem: the call is reported
-    to it as a `ToolCallError` and the sample continues. For anything else
-    `None` is returned and the exception is the eval's fault (the sample fails).
-    This is the single definition of that set: `execute_tools` applies it to
-    native calls and the sandbox agent bridge classifies host tool exceptions
-    with it.
-
-    Args:
-       ex: The exception, already unwrapped from any `ExceptionGroup`.
-       function: Name of the tool that was called (used in messages).
-    """
-    if isinstance(ex, TimeoutError):
-        return MappedToolCallError(
-            ToolCallError("timeout", "Command timed out before completing."),
-            ex.truncated_output
-            if isinstance(ex, SandboxTimeoutError) and ex.truncated_output
-            else None,
-        )
-    elif isinstance(ex, UnicodeDecodeError):
-        return MappedToolCallError(
-            ToolCallError(
-                "unicode_decode",
-                f"Error decoding bytes to {ex.encoding}: {ex.reason}",
-            ),
-            None,
-        )
-    elif isinstance(ex, ValueError):
-        # CPython's subprocess module raises ValueError("embedded null byte")
-        # when a command or argument string contains '\x00'. Surface it as
-        # a tool error so the model can recover instead of crashing the sample.
-        if "embedded null byte" in str(ex):
-            return MappedToolCallError(
-                ToolCallError(
-                    "parsing",
-                    f"An argument to tool '{function}' contained an embedded null byte.",
-                ),
-                None,
-            )
-        return None
-    elif isinstance(ex, SandboxUnavailableError):
-        # Preserve the tool loop's existing non-terminal behavior while
-        # surfacing sandbox unavailability as a failed tool call. Evals
-        # that need it to be terminal can enforce that policy in their
-        # agent logic.
-        return MappedToolCallError(ToolCallError("sandbox_unavailable", str(ex)), None)
-    elif isinstance(ex, PermissionError):
-        err = f"{ex.strerror or str(ex)}."
-        if isinstance(ex.filename, str):
-            err = f"{err} Filename '{ex.filename}'."
-        return MappedToolCallError(ToolCallError("permission", err), None)
-    elif isinstance(ex, FileNotFoundError):
-        if isinstance(ex.filename, str):
-            err = f"File '{ex.filename}' was not found."
-        else:
-            err = ex.strerror or str(ex)
-        return MappedToolCallError(ToolCallError("file_not_found", err), None)
-    elif isinstance(ex, IsADirectoryError):
-        err = f"{ex.strerror or str(ex)}."
-        if isinstance(ex.filename, str):
-            err = f"{err} Filename '{ex.filename}'."
-        return MappedToolCallError(ToolCallError("is_a_directory", err), None)
-    elif isinstance(ex, OutputLimitExceededError):
-        return MappedToolCallError(
-            ToolCallError(
-                "limit",
-                f"The tool exceeded its output limit of {ex.limit_str}.",
-            ),
-            ex.truncated_output or "",
-        )
-    elif isinstance(ex, LimitExceededError):
-        return MappedToolCallError(
-            ToolCallError(
-                "limit",
-                f"The tool exceeded its {ex.type} limit of {ex.limit_str}.",
-            ),
-            None,
-        )
-    elif isinstance(ex, ToolParsingError):
-        return MappedToolCallError(ToolCallError("parsing", ex.message), None)
-    elif isinstance(ex, ToolApprovalError):
-        return MappedToolCallError(ToolCallError("approval", ex.message), None)
-    elif isinstance(ex, ToolError):
-        return MappedToolCallError(ToolCallError("unknown", ex.message), None)
-    else:
-        return None
-
-
 def _sentinel_exception(ex: SentinelFailure) -> Exception:
     # A limit keeps its meaning. Any other sentinel error must fail the sample
     # rather than become a tool error the model sees, so it stays wrapped through
     # enclosing agents' tool calls until the sample unwraps it.
-    inner = inner_exception(ex.error)
-    if isinstance(inner, (LimitExceededError, TerminateSampleError)):
-        return inner
+    decisive = decisive_sentinel_exception(ex.error)
+    if isinstance(decisive, (LimitExceededError, TerminateSampleError)):
+        return decisive
     return ex
+
+
+def decisive_sentinel_exception(error: Exception) -> Exception:
+    # in a group, a termination decides, then any error that fails the sample,
+    # then a limit
+    leaves = _group_leaves(error)
+    for leaf in leaves:
+        if isinstance(leaf, TerminateSampleError):
+            return leaf
+    for leaf in leaves:
+        if not isinstance(leaf, LimitExceededError):
+            return leaf
+    return leaves[0]
 
 
 async def execute_tools(
@@ -269,22 +263,40 @@ async def execute_tools(
 
     approval_cm = approval_context(approval) if approval else nullcontext()
     review_cm = review_context(review) if review else nullcontext()
-    with approval_cm, review_cm:
-        return await _execute_tools_impl(messages, tools, max_output)
+    if checks_tool_calls():
+        from inspect_ai._sentinel._dispatch import tool_turn
+
+        turn_cm: AbstractContextManager[None] = tool_turn(messages)
+    else:
+        turn_cm = nullcontext()
+    watch = _handoff_watch.get()
+    token = _handoff_watch.set(None)
+    try:
+        with approval_cm, review_cm, turn_cm:
+            return await _execute_tools_impl(messages, tools, max_output, watch)
+    finally:
+        _handoff_watch.reset(token)
 
 
 async def _execute_tools_impl(
     messages: list[ChatMessage],
     tools: Sequence[Tool | ToolDef | ToolSource] | ToolSource,
     max_output: int | None = None,
+    watch: HandoffWatch | None = None,
 ) -> ExecuteToolsResult:
     message = messages[-1]
     if isinstance(message, ChatMessageAssistant) and message.tool_calls:
         from inspect_ai.event._tool import ToolEvent
+        from inspect_ai.log._tamper_evident import store_boundary
         from inspect_ai.log._transcript import transcript
 
         tool_calls = message.tool_calls
         tdefs = await tool_defs(tools)
+        if watch is not None:
+            _report_handoffs(watch, tool_calls, tdefs)
+        # while a sentinel checks the calls, each result names its execution
+        # (`ChatMessageTool.execution_id`)
+        tag_results = checks_tool_calls()
 
         async def call_tool_task(
             call: ToolCall,
@@ -294,6 +306,9 @@ async def _execute_tools_impl(
                 tuple[ExecuteToolsResult, ToolEvent, Exception | None]
             ],
             on_review_cancelled: Callable[[ExecuteToolsResult, ToolEvent], None],
+            on_result_cancelled: Callable[
+                [tuple[ExecuteToolsResult, ToolEvent, Exception | None]], None
+            ],
         ) -> None:
             result: ToolResult = ""
             messages: list[ChatMessage] = []
@@ -327,78 +342,62 @@ async def _execute_tools_impl(
                 else null_execution_observer()
             )
 
-            try:
+            # the limits entered in this call (its body's and its approver's) are
+            # the call's own (`owned_by_call()`)
+            with limit_scope_marker() as call_marker:
                 try:
-                    with _observer.track_tool_call(call.id, event):
-                        called = await call_tool(
-                            tdefs,
-                            message.text,
-                            call,
-                            event,
-                            conversation,
-                            on_execute=note_executed_call,
-                        )
-                        result = called.result
-                        messages = called.messages
-                        output = called.output
-                        agent = called.agent
-                        agent_span_id = called.agent_span_id
-                # unwrap exception group
+                    try:
+                        with _observer.track_tool_call(call.id, event), known_work():
+                            called = await call_tool(
+                                tdefs,
+                                message.text,
+                                message.id,
+                                call,
+                                event,
+                                conversation,
+                                on_execute=note_executed_call,
+                            )
+                            result = called.result
+                            messages = called.messages
+                            output = called.output
+                            agent = called.agent
+                            agent_span_id = called.agent_span_id
+                    # unwrap exception group
+                    except Exception as ex:
+                        raise_unwrapped(ex, decisive_tool_exception(ex))
+
+                except SentinelFailure as ex:
+                    tool_exception = _sentinel_exception(ex)
                 except Exception as ex:
-                    inner_ex = inner_exception(ex)
-                    raise inner_ex.with_traceback(inner_ex.__traceback__)
-
-            except SentinelFailure as ex:
-                tool_exception = _sentinel_exception(ex)
-            except Exception as ex:
-                mapped = tool_call_error(ex, call.function)
-                if mapped is not None:
-                    tool_error = mapped.error
-                    if mapped.result is not None:
-                        result = mapped.result
-                elif isinstance(ex, ValueError):
-                    # pre-existing: a ValueError other than the null-byte case
-                    # escapes the per-call handler rather than being captured
-                    raise
-                else:
-                    tool_exception = ex
-
-            # massage result, leave list[Content] alone, convert all other
-            # types to string as that is what the model APIs accept
-            truncated: tuple[int, int] | None = None
-            content: (
-                str
-                | list[
-                    ContentText
-                    | ContentImage
-                    | ContentAudio
-                    | ContentVideo
-                    | ContentDocument
-                ]
-            )
-            result_content = tool_result_content_list(result)
-            if result_content is not None:
-                content = result_content
-            else:
-                content = str(result)
-
-                # truncate if necessary
-                truncated_output = truncate_tool_output(
-                    call.function,
-                    content,
-                    _tool_max_output(tdefs, call.function, max_output),
-                )
-                if truncated_output:
-                    content = truncated_output.output
-                    truncated = (
-                        truncated_output.raw_bytes,
-                        truncated_output.truncated_bytes,
+                    mapped = (
+                        tool_call_error(ex, call.function)
+                        # a limit the call does not own propagates, as a termination does
+                        if not isinstance(ex, LimitExceededError)
+                        or owned_by_call(ex, call_marker)
+                        else None
                     )
+                    if mapped is not None:
+                        tool_error = mapped.error
+                        if mapped.result is not None:
+                            result = mapped.result
+                    elif isinstance(ex, ValueError):
+                        # pre-existing: a ValueError other than the null-byte case
+                        # escapes the per-call handler rather than being captured
+                        raise
+                    else:
+                        tool_exception = ex
+
+            content, truncated = resolve_tool_content(
+                result,
+                call.function,
+                _tool_max_output(tdefs, call.function, max_output),
+            )
 
             # create event (`call_tool` records an approver's modified arguments
             # on `event`)
             result_event = ToolEvent(
                 id=call.id,
+                execution_id=event.execution_id,
                 function=call.function,
                 arguments=event.arguments,
                 result=content,
@@ -415,6 +414,7 @@ async def _execute_tools_impl(
                 tool_call_id=call.id,
                 function=call.function,
                 error=tool_error,
+                execution_id=event.execution_id if tag_results else None,
             )
             execution_result = ExecuteToolsResult(
                 messages=[tool_message] + messages,
@@ -426,11 +426,13 @@ async def _execute_tools_impl(
                         await _apply_tool_review(
                             tdefs,
                             message.text,
+                            message.id,
                             executed_call,
                             tool_message,
                             result,
                             truncated,
                             conversation,
+                            event.execution_id,
                         )
                 except anyio.get_cancelled_exc_class():
                     on_review_cancelled(execution_result, result_event)
@@ -440,15 +442,19 @@ async def _execute_tools_impl(
                 except Exception as ex:
                     tool_exception = ex
 
-            # yield message and event
+            # yield message and event (`run_one` publishes the execution's
+            # completion once it has the outcome, which a cancellation can't
+            # change from then on)
+            item = (execution_result, result_event, tool_exception)
             async with send_stream:
-                await send_stream.send(
-                    (
-                        execution_result,
-                        result_event,
-                        tool_exception,
-                    )
-                )
+                try:
+                    await send_stream.send(item)
+                except anyio.get_cancelled_exc_class():
+                    # a sentinel failure cancels the sample where it is raised
+                    # (`fail_sample`), before its call's result is handed over
+                    if isinstance(tool_exception, SentinelFailure):
+                        on_result_cancelled(item)
+                    raise
 
         StreamItem = tuple[ExecuteToolsResult, ToolEvent, Exception | None]
 
@@ -498,16 +504,21 @@ async def _execute_tools_impl(
             # time lets us compute working time.)
             stage_events: dict[int, ToolEvent] = {}
             waiting_starts: dict[int, float] = {}
+            # When each call's own unwind from a cancellation ended, and its
+            # working time then.
+            cancel_ends: dict[int, tuple[datetime, float]] = {}
             stage_results: dict[int, StreamItem | None] = {}
             for idx in stage:
                 call = tool_calls[idx]
                 waiting_starts[idx] = sample_clock()
                 stage_events[idx] = ToolEvent(
                     id=call.id,
+                    execution_id=uuid(),
                     function=call.function,
                     arguments=call.arguments,
                     view=call.view,
                     pending=True,
+                    call_message_id=message.id,
                 )
                 stage_results[idx] = None
 
@@ -529,9 +540,11 @@ async def _execute_tools_impl(
                         f"Not executed: an earlier {call.function} action in "
                         "this turn failed.",
                     ),
+                    execution_id=event.execution_id if tag_results else None,
                 )
                 skipped_event = ToolEvent(
                     id=call.id,
+                    execution_id=event.execution_id,
                     function=call.function,
                     arguments=call.arguments,
                     result=tool_result_content(tool_message.content),
@@ -553,7 +566,7 @@ async def _execute_tools_impl(
                     failed=None,
                     message_id=tool_message.id,
                 )
-                transcript()._event(event)
+                _log_tool_event(event)
                 transcript().info(
                     f"Tool call '{call.function}' was not executed because an "
                     "earlier call to it in this turn failed."
@@ -564,6 +577,7 @@ async def _execute_tools_impl(
                 events: dict[int, ToolEvent],
                 results: dict[int, StreamItem | None],
                 waiting_starts: dict[int, float],
+                cancel_ends: dict[int, tuple[datetime, float]],
             ) -> None:
                 call = tool_calls[idx]
                 event = events[idx]
@@ -595,11 +609,40 @@ async def _execute_tools_impl(
                         message_id=result.messages[0].id,
                         agent_span_id=result_event.agent_span_id,
                     )
+                    # replay reads this to publish no sentinel record for the
+                    # execution, as live publishes none
+                    event.review_cancelled = True
                     transcript()._event_updated(event)
                     transcript().info(
                         f"Review of tool call '{call.function}' ({call.id}) was "
                         "cancelled before a decision; its result was preserved."
                     )
+
+                def record_result(item: StreamItem) -> None:
+                    """Finalise this call's event with its result.
+
+                    Done when the call finishes, so its `completed` and
+                    `working_time` reflect when *this* call finished, not when
+                    the whole stage exits. Fast siblings of slow tools would
+                    otherwise look as slow as the slowest call.
+                    """
+                    results[idx] = item
+                    result, result_event, call_exception = item
+                    event._set_result(
+                        result=result_event.result,
+                        truncated=result_event.truncated,
+                        error=result_event.error,
+                        working_time=sample_working_time_since(waiting_start),
+                        agent=result_event.agent,
+                        failed=True if call_exception else None,
+                        message_id=(
+                            result.messages[0].id
+                            if result and result.messages
+                            else None
+                        ),
+                        agent_span_id=result_event.agent_span_id,
+                    )
+                    transcript()._event_updated(event)
 
                 send_stream, receive_stream = anyio.create_memory_object_stream[
                     StreamItem
@@ -617,33 +660,18 @@ async def _execute_tools_impl(
                             messages,
                             send_stream,
                             record_review_cancellation,
+                            record_result,
                         )
                         event._set_cancel_fn(tg.cancel_scope.cancel)
                         async with receive_stream:
                             item = await receive_stream.receive()
-                            results[idx] = item
-                            result, result_event, call_exception = item
-
-                            # Finalise this call's event now so its
-                            # `completed`/`working_time` reflect when *this*
-                            # call actually finished, not when the whole
-                            # stage exits. Fast siblings of slow tools would
-                            # otherwise look as slow as the slowest call.
-                            event._set_result(
-                                result=result_event.result,
-                                truncated=result_event.truncated,
-                                error=result_event.error,
-                                working_time=sample_working_time_since(waiting_start),
-                                agent=result_event.agent,
-                                failed=True if call_exception else None,
-                                message_id=(
-                                    result.messages[0].id
-                                    if result and result.messages
-                                    else None
-                                ),
-                                agent_span_id=result_event.agent_span_id,
-                            )
-                            transcript()._event_updated(event)
+                            record_result(item)
+                            result, _, call_exception = item
+                            # from the logged event, which keeps a cancel an
+                            # operator's transport stamped on it while the
+                            # tool ran (`_set_result`), as replay reads it
+                            if call_exception is None and tag_results:
+                                _publish_completion(result, event)
 
                             # An unhandled exception captured by call_tool_task
                             # needs to be re-raised here so the surrounding
@@ -655,6 +683,14 @@ async def _execute_tools_impl(
                     # leave the post-task-group block below to detect and
                     # finalise the cancellation.
                     pass
+                except anyio.get_cancelled_exc_class():
+                    # Recorded here, after this call's own cleanup, so a
+                    # sibling's slower cleanup is not counted against it.
+                    cancel_ends[idx] = (
+                        datetime.now(timezone.utc),
+                        sample_working_time_since(waiting_start),
+                    )
+                    raise
 
                 if review_cancellation is not None:
                     raise review_cancellation
@@ -681,9 +717,11 @@ async def _execute_tools_impl(
                         error=ToolCallError(
                             "timeout", "Command timed out before completing."
                         ),
+                        execution_id=event.execution_id if tag_results else None,
                     )
                     op_result_event = ToolEvent(
                         id=call.id,
+                        execution_id=event.execution_id,
                         function=call.function,
                         arguments=event.arguments,
                         result=tool_result_content(op_tool_message.content),
@@ -715,12 +753,16 @@ async def _execute_tools_impl(
                     # subscribers via _process_event, so we do one or
                     # the other — never both).
                     if event not in transcript().events:
-                        transcript()._event(event)
+                        _log_tool_event(event)
                     else:
                         transcript()._event_updated(event)
                     transcript().info(
                         f"Tool call '{call.function}' was cancelled by operator."
                     )
+
+            # a tool can compromise the process, so store the response that
+            # requested this stage (and every earlier stage's output) first
+            await store_boundary()
 
             stage_exception: Exception | None = None
             try:
@@ -734,9 +776,42 @@ async def _execute_tools_impl(
                             stage_events,
                             stage_results,
                             waiting_starts,
+                            cancel_ends,
                         )
             except Exception as ex:
-                stage_exception = inner_exception(ex)
+                stage_exception = ex
+            except anyio.get_cancelled_exc_class():
+                # An enclosing scope (an agent channel interrupt, a sample
+                # limit) cancelled the stage. Finalise the calls still in
+                # flight so the log does not keep them pending, as generate
+                # does for a cancelled ModelEvent. Events already finalised
+                # (completed calls, ACP's interrupt snapshot) are left as is.
+                for idx in stage:
+                    event = stage_events[idx]
+                    if not event.pending:
+                        continue
+                    completed, working_time = cancel_ends.get(
+                        idx,
+                        (
+                            datetime.now(timezone.utc),
+                            sample_working_time_since(waiting_starts[idx]),
+                        ),
+                    )
+                    event._set_result(
+                        result="",
+                        truncated=None,
+                        error=ToolCallError("cancelled", "Tool call was cancelled."),
+                        working_time=working_time,
+                        agent=None,
+                        failed=True,
+                        message_id=None,
+                    )
+                    event.completed = completed
+                    # A call cancelled before call_tool recorded it (in approval
+                    # or the sentinel's pre-call check) is not logged.
+                    if event in transcript().events:
+                        transcript()._event_updated(event)
+                raise
 
             # Splice results into `result_messages` in declared order so the
             # message list matches the order of tool_calls (Anthropic and
@@ -767,9 +842,11 @@ async def _execute_tools_impl(
                             "Tool call cancelled because a parallel sibling "
                             "tool call raised an exception.",
                         ),
+                        execution_id=event.execution_id if tag_results else None,
                     )
                     cancellation_event = ToolEvent(
                         id=call.id,
+                        execution_id=event.execution_id,
                         function=call.function,
                         arguments=event.arguments,
                         result=tool_result_content(tool_message.content),
@@ -799,7 +876,7 @@ async def _execute_tools_impl(
                     # notify subscribers via _process_event, so we do
                     # one or the other — never both).
                     if event not in transcript().events:
-                        transcript()._event(event)
+                        _log_tool_event(event)
                     else:
                         transcript()._event_updated(event)
                 else:
@@ -833,7 +910,9 @@ async def _execute_tools_impl(
             # If anything in the stage raised, re-raise after updating the
             # events so the transcript captures partial state cleanly.
             if stage_exception is not None:
-                raise stage_exception
+                raise_unwrapped(
+                    stage_exception, decisive_tool_exception(stage_exception)
+                )
 
         # return tool messages
         return ExecuteToolsResult(result_messages, result_output)
@@ -853,9 +932,39 @@ class CalledTool(NamedTuple):
     agent_span_id: str | None
 
 
+def _report_handoffs(
+    watch: HandoffWatch, tool_calls: list[ToolCall], tdefs: list[ToolDef]
+) -> None:
+    """Set `watch.called` if a call resolves to a handoff as `call_tool()` resolves it."""
+    from inspect_ai.agent._handoff import AgentTool
+
+    for call in tool_calls:
+        tdef = next((t for t in tdefs if t.name == call.function), None)
+        if tdef is not None and isinstance(tdef.tool, AgentTool):
+            watch.called = True
+
+
+def _log_tool_event(event: "ToolEvent") -> None:
+    """Log a native call's `ToolEvent` for the first time.
+
+    While a sentinel checks tool calls, a logged execution is an attempt at its call (`sentinel_tool_attempted`), whatever its outcome, so replay finds every attempt live counted. A call whose approver raised is not logged here, so it is no attempt.
+    """
+    from inspect_ai._sentinel._scope import current_origin
+    from inspect_ai.log._transcript import transcript
+
+    # where the call runs, which decides whether it is checked (replay reads it)
+    event.origin = current_origin()
+    transcript()._event(event)
+    if event.execution_id is not None and checks_tool_calls():
+        from inspect_ai._sentinel._dispatch import sentinel_tool_attempted
+
+        sentinel_tool_attempted(event.execution_id, event.id, event.call_message_id)
+
+
 async def call_tool(
     tools: list[ToolDef],
     message: str,
+    message_id: str | None,
     call: ToolCall,
     event: BaseModel,
     conversation: list[ChatMessage],
@@ -863,7 +972,6 @@ async def call_tool(
 ) -> CalledTool:
     from inspect_ai.agent._handoff import AgentTool
     from inspect_ai.event._tool import ToolEvent
-    from inspect_ai.log._transcript import transcript
 
     # dodge circular import
     assert isinstance(event, ToolEvent)
@@ -871,13 +979,70 @@ async def call_tool(
     # this function is responsible for transcript events so that it can
     # put them in the right enclosure (e.g. handoff/agent/tool). This
     # means that if we throw early we need to do the enclosure when raising.
+    pending_logged = False
+
     async def record_pending_tool_event() -> None:
+        nonlocal pending_logged
         async with span(name=call.function, type="tool"):
-            transcript()._event(event)
+            _log_tool_event(event)
+            pending_logged = True
 
     async def record_tool_parsing_error(error: str) -> Exception:
         await record_pending_tool_event()
         return ToolParsingError(error)
+
+    async def revalidated_tool_call(
+        selected: ToolCall, tool_def: ToolDef
+    ) -> ValidatedToolCall:
+        # a modify runs on canonical arguments, like the model's call
+        canonical_arguments = tool_canonical_arguments(tool_def.tool)
+        if canonical_arguments is not None:
+            selected = replace(
+                selected, arguments=canonical_arguments(selected.arguments)
+            )
+        # the event records the modified call, so a failure is logged with the
+        # arguments that caused it (the model's proposal stays in the
+        # ModelEvent and the ApprovalEvent)
+        event.arguments = selected.arguments
+        event.view = None
+        try:
+            validated = modified_tool_call(selected, tool_def)
+        except ToolParsingError as ex:
+            raise await record_tool_parsing_error(ex.message)
+        except ToolApprovalError:
+            await record_pending_tool_event()
+            raise
+        # the selected call may carry a view of other arguments (a modify built
+        # with `replace()`), so it gets the view rendered for the event
+        event.view = tool_call_view(deepcopy(validated.call), tools)
+        return validated._replace(
+            call=replace(validated.call, view=deepcopy(event.view))
+        )
+
+    def shown_to_callbacks(decided: ToolCall) -> ToolCall:
+        # a copy the next approve decision must match; the event records it,
+        # so a later callback cannot change what the log says ran
+        shown = deepcopy(decided)
+        event.arguments = shown.arguments
+        return shown
+
+    # A sentinel sidecar that ended the sample at a call of this turn ends it
+    # before any of the turn's calls runs, as an in-process sentinel's
+    # terminate at a call does, whatever the call holds.
+    from inspect_ai._sentinel._sidecar._act import take_call_decision
+
+    decided = take_call_decision(call.id)
+    if decided is not None and decided.action == "terminate":
+        await record_pending_tool_event()
+        raise TerminateSampleError(decided.message or "Sentinel requested termination.")
+
+    # A call a sentinel sidecar rejected is answered as an in-process
+    # sentinel's rejection is, whatever it holds: the eval is handed it with
+    # its id and function only, so its arguments are never parsed. No approver
+    # sees it: the sidecar judged the turn before Inspect was handed it.
+    if decided is not None and decided.action == "reject":
+        await record_pending_tool_event()
+        raise ToolApprovalError(decided.message)
 
     # if there was an error parsing the ToolCall, raise that
     if call.parse_error:
@@ -895,14 +1060,43 @@ async def call_tool(
     if tool_def is None:
         raise await record_tool_parsing_error(f"Tool {call.function} not found")
 
+    canonical_arguments = tool_canonical_arguments(tool_def.tool)
+    if canonical_arguments is not None:
+        call = replace(call, arguments=canonical_arguments(call.arguments))
+        # the log records the arguments as checked, which replay reads back
+        event.arguments = call.arguments
+        event.view = tool_call_view(call, tools)
+
+    # approvers and sentinel monitors see the validated call, so an invalid
+    # call is never presented for approval
+    try:
+        validated = validated_tool_call(call, tool_def)
+    except ToolParsingError as ex:
+        raise await record_tool_parsing_error(ex.message)
+    overseen = validated.call is not call
+    if overseen:
+        # under oversight the event and the call show the call as approvers see it
+        event.view = tool_call_view(deepcopy(validated.call), tools)
+        validated.call.view = deepcopy(event.view)
+    call, arguments = validated
+    # without oversight the event records the model's arguments, canonical
+    shown = shown_to_callbacks(call)
+
+    # A call the sidecar changed is the call Inspect is handed, so approvers
+    # and an in-process sentinel see it changed and may change it again.
+    if decided is not None and decided.modified is not None:
+        error = _sidecar_modified_error(shown, decided.modified)
+        if error is not None:
+            await record_pending_tool_event()
+            raise RuntimeError(error)
+        call, arguments = await revalidated_tool_call(decided.modified, tool_def)
+        shown = shown_to_callbacks(call)
+
     # if we have a tool approver, apply it now
-    from inspect_ai.approval._apply import (
-        apply_tool_approval,
-        modified_function_error,
-    )
+    from inspect_ai.approval._apply import apply_tool_approval
 
     approved, approval = await apply_tool_approval(
-        message, call, tool_def.viewer, conversation
+        message, call, tool_def.viewer, conversation, execution_id=event.execution_id
     )
     if not approved:
         await record_pending_tool_event()
@@ -911,16 +1105,19 @@ async def call_tool(
             raise TerminateSampleError(message)
         else:
             raise ToolApprovalError(approval.explanation if approval else None)
-    if approval and approval.modified:
-        error = modified_function_error(call, approval.modified)
-        if error is not None:
-            await record_pending_tool_event()
+    error = approver_result_error(shown, call, approval)
+    if error is not None:
+        await record_pending_tool_event()
+        if approval is not None and approval.decision == "modify":
             raise RuntimeError(error)
-        # record the arguments that run: the model's proposal stays in the
-        # ModelEvent and the ApprovalEvent
-        call = approval.modified
-        event.arguments = call.arguments
-        event.view = tool_call_view(call, tools)
+        raise ToolApprovalError(error)
+    if (
+        approval is not None
+        and approval.decision == "modify"
+        and approval.modified is not None
+    ):
+        call, arguments = await revalidated_tool_call(approval.modified, tool_def)
+        shown = shown_to_callbacks(call)
 
     if checks_tool_calls():
         from inspect_ai._sentinel._dispatch import (
@@ -930,64 +1127,173 @@ async def call_tool(
 
         try:
             decision = await sentinel_before_tool_call(
-                message, call, tool_def.viewer, conversation
+                message,
+                message_id,
+                call,
+                tool_def.viewer,
+                conversation,
+                execution_id=event.execution_id,
             )
             modified = apply_sentinel_decision(decision, call)
-        except (SentinelFailure, ToolApprovalError, TerminateSampleError):
-            await record_pending_tool_event()
+            selected = decision is not None and decision.action == "modify"
+            if not selected and _changed_in_place(call, shown):
+                raise ToolApprovalError(_CHANGED_IN_PLACE)
+        except (SentinelFailure, ToolApprovalError, TerminateSampleError) as ex:
+            if isinstance(ex, SentinelFailure) and ex.refused:
+                # logged without the tool span replay reads as a checked
+                # call's: a check that ran has its own span
+                _log_tool_event(event)
+                raise
+            try:
+                await record_pending_tool_event()
+            except anyio.get_cancelled_exc_class():
+                if not isinstance(ex, SentinelFailure):
+                    raise
+                # the failure cancelled the sample (`fail_sample`), which
+                # interrupted the tool span's id allocation: the failed call
+                # is logged without its span, and its failure still raised
+                if not pending_logged:
+                    _log_tool_event(event)
+                raise ex from None
             raise
-        if modified is not call:
-            call = modified
-            event.arguments = call.arguments
-            event.view = tool_call_view(call, tools)
+        if selected:
+            if modified.function != shown.function:
+                await record_pending_tool_event()
+                raise RuntimeError(
+                    _SENTINEL_MODIFIED_FUNCTION.format(
+                        modified.function, shown.function
+                    )
+                )
+            id_error = _modified_id_error("A sentinel monitor", shown, modified)
+            if id_error is not None:
+                await record_pending_tool_event()
+                raise RuntimeError(id_error)
+            call, arguments = await revalidated_tool_call(modified, tool_def)
+            shown_to_callbacks(call)
 
-    # validate the schema of the passed object
-    validation_errors = validate_tool_input(call.arguments, tool_def.parameters)
-    if validation_errors:
-        raise await record_tool_parsing_error(validation_errors)
-
-    # get arguments (with creation of dataclasses, pydantic objects, etc.)
-    arguments = tool_params(call.arguments, tool_def.tool)
-
-    # call the tool
+    # call the tool (curried handoff values and omitted defaults are the
+    # developer's objects, so only the call's own arguments are traced)
+    traced = arguments
+    if isinstance(tool_def.tool, AgentTool):
+        traced = {
+            k: v
+            for k, v in arguments.items()
+            if k in call.arguments and k not in tool_def.tool.kwargs
+        }
     with trace_action(
-        logger, "Tool Call", format_function_call(tool_def.name, arguments, width=1000)
+        logger, "Tool Call", format_function_call(tool_def.name, traced, width=1000)
     ):
         if isinstance(tool_def.tool, AgentTool):
             async with span(tool_def.tool.name, type="handoff"):
                 async with span(name=call.function, type="tool"):
-                    transcript()._event(event)
+                    _log_tool_event(event)
                     if on_execute is not None:
                         on_execute(call)
-                    handoff_result = await agent_handoff(tool_def, call, conversation)
+                    handoff_result = await agent_handoff(
+                        tool_def, call, arguments, conversation
+                    )
                     return CalledTool(*handoff_result, None)
 
         # normal tool call
         else:
             async with span(name=call.function, type="tool"):
-                transcript()._event(event)
+                _log_tool_event(event)
                 if on_execute is not None:
                     on_execute(call)
-                with sentinel_scope(AgentScope.OFF):
+                with sentinel_scope("tool"):
                     result: ToolResult = await tool_def.tool(**arguments)
                 agent_span_id = getattr(tool_def.tool, "agent_span_id", None)
                 return CalledTool(result, [], None, None, agent_span_id)
 
 
+_CHANGED_IN_PLACE = (
+    "An approver or sentinel monitor changed the tool call in place, so the call "
+    "was not run. To change a call, return a modify decision with a new ToolCall."
+)
+
+
+_SENTINEL_MODIFIED_FUNCTION = (
+    "A sentinel monitor returned a modified call to '{}' for a call to '{}'. A "
+    "'modify' decision may change only the arguments of a tool call, not the "
+    "function called."
+)
+
+
+def _sidecar_modified_error(shown: ToolCall, modified: ToolCall) -> str | None:
+    if modified.function != shown.function:
+        return _SENTINEL_MODIFIED_FUNCTION.format(modified.function, shown.function)
+    return _modified_id_error("A sentinel sidecar", shown, modified)
+
+
+def _modified_id_error(who: str, shown: ToolCall, modified: ToolCall) -> str | None:
+    """Error for a native `modify` decision that changes the call's id, else `None`.
+
+    The tool message and event keep the model's id, so a modified call that ran
+    under another id would not match them.
+    """
+    if modified.id == shown.id:
+        return None
+    return (
+        f"{who} returned a modified call with id '{modified.id}' for the call "
+        f"with id '{shown.id}'. A 'modify' decision may change only the "
+        "arguments of a tool call, not its id."
+    )
+
+
+def _changed_in_place(call: ToolCall, shown: ToolCall) -> bool:
+    """Whether a callback changed `call` in place since it was `shown`.
+
+    Approvers and sentinel monitors change a call only by returning a modify
+    decision, so a call they approve must still be the one they were shown.
+    """
+    return (
+        call.id != shown.id
+        or call.function != shown.function
+        or not json_equal(call.arguments, shown.arguments)
+    )
+
+
+def approver_result_error(
+    shown: ToolCall, reviewed: ToolCall, approval: "Approval | None"
+) -> str | None:
+    """Error for an approver's decision on `reviewed`, judged against `shown`, else `None`.
+
+    `shown` is a snapshot of the call taken before the approver saw it, so a
+    callback that changed `reviewed` in place cannot change what its decision
+    is judged against. A `modify` may change only the arguments: a different
+    function or id is an error in the approver. An `approve` must leave the
+    call as shown (`_changed_in_place`). Callers decide the consequence.
+    """
+    from inspect_ai.approval._apply import modified_function_error
+
+    if approval is None:
+        return None
+    if approval.decision == "modify" and approval.modified is not None:
+        return modified_function_error(shown, approval.modified) or (
+            _modified_id_error("An approver", shown, approval.modified)
+        )
+    if approval.decision == "approve" and _changed_in_place(reviewed, shown):
+        return _CHANGED_IN_PLACE
+    return None
+
+
 async def _apply_tool_review(
     tools: list[ToolDef],
     message: str,
+    message_id: str | None,
     call: ToolCall,
     result: ChatMessageTool,
     output: ToolResult,
     truncated: tuple[int, int] | None,
     conversation: list[ChatMessage],
+    execution_id: str | None,
 ) -> None:
     """Give the active review policies and sentinel the executed call's result.
 
     Only calls that actually ran are reviewed (the caller checks this): a call
     rejected at the call stage or failed by argument parsing produced no result,
-    and the error the model receives is its feedback.
+    and the error the model receives is its feedback. `execution_id` is the
+    call's `ToolEvent.execution_id`, which the sentinel's steps record.
 
     Raises:
         TerminateSampleError: A reviewer or the sentinel requested termination.
@@ -1011,17 +1317,22 @@ async def _apply_tool_review(
 
         await sentinel_after_tool_call(
             message,
+            message_id,
             call,
             result,
             output,
-            truncated,
+            truncated or False,
             tool_def.viewer if tool_def else None,
             conversation,
+            execution_id=execution_id,
         )
 
 
 async def agent_handoff(
-    tool_def: ToolDef, call: ToolCall, conversation: list[ChatMessage]
+    tool_def: ToolDef,
+    call: ToolCall,
+    arguments: dict[str, Any],
+    conversation: list[ChatMessage],
 ) -> tuple[ToolResult, list[ChatMessage], ModelOutput | None, str]:
     from inspect_ai.agent._agent import AgentState, agent_display_name
     from inspect_ai.agent._handoff import AgentTool
@@ -1039,14 +1350,13 @@ async def agent_handoff(
     # tools in parallel and we won't be handling the other calls)
     last_message = agent_conversation[-1]
     if isinstance(last_message, ChatMessageAssistant) and last_message.tool_calls:
-        agent_conversation[-1] = agent_conversation[-1].model_copy(
-            update=dict(
-                tool_calls=[
-                    tool_call
-                    for tool_call in last_message.tool_calls
-                    if tool_call.id == call.id
-                ]
-            )
+        agent_conversation[-1] = edited_message(
+            last_message,
+            tool_calls=[
+                tool_call
+                for tool_call in last_message.tool_calls
+                if tool_call.id == call.id
+            ],
         )
 
     # ammend the conversation with a ChatMessageTool to indicate
@@ -1094,26 +1404,20 @@ async def agent_handoff(
         m for m in agent_conversation if not isinstance(m, ChatMessageSystem)
     ]
 
-    # inject curried args
-    arguments = {**call.arguments, **agent_tool.kwargs}
-
-    # parse arguments (inject a `state` placeholder so tool_params doesn't
-    # treat the agent's required `state` parameter as missing — the handoff
-    # harness injects the real AgentState below)
-    arguments = tool_params({**arguments, "state": None}, agent_tool.agent)
-    del arguments["state"]
-
     # run the agent with limits
     limit_error: LimitExceededError | None = None
     agent_state = AgentState(messages=copy(agent_conversation))
-    try:
-        # The agent_tool's limits will be applied multiple times if the agent is handed
-        # off to multiple times which is not supported, so create a copy of each limit.
-        with apply_limits(deepcopy(agent_tool.limits)):
-            async with span(name=agent_name, type=AGENT_SPAN_TYPE):
-                agent_state = await agent_tool.agent(agent_state, **arguments)
-    except LimitExceededError as ex:
-        limit_error = ex
+    with limit_scope_marker() as call_marker:
+        try:
+            # The agent_tool's limits will be applied multiple times if the agent is handed
+            # off to multiple times which is not supported, so create a copy of each limit.
+            with apply_limits(deepcopy(agent_tool.limits)):
+                async with span(name=agent_name, type=AGENT_SPAN_TYPE):
+                    agent_state = await agent_tool.agent(agent_state, **arguments)
+        except LimitExceededError as ex:
+            if not owned_by_call(ex, call_marker):
+                raise
+            limit_error = ex
 
     # find the demaraction line of 'new' messages
     agent_conversation_boundary_indices = [
@@ -1166,9 +1470,7 @@ def prepend_agent_name(
     message: ChatMessageAssistant, agent_name: str
 ) -> ChatMessageAssistant:
     if isinstance(message.content, str):
-        return message.model_copy(
-            update=dict(content=f"[{agent_name}] {message.content}")
-        )
+        return edited_message(message, content=f"[{agent_name}] {message.content}")
     else:
         content = copy(message.content)
         for i in range(0, len(content)):
@@ -1179,7 +1481,7 @@ def prepend_agent_name(
                         update=dict(text=f"[{agent_name}] {text}")
                     )
                 break
-        return message.model_copy(update=dict(content=content))
+        return edited_message(message, content=content)
 
 
 async def resolve_tools(
@@ -1317,7 +1619,17 @@ def type_hint_includes_none(type_hint: Type[Any] | None) -> bool:
     return False
 
 
-def tool_params(input: dict[str, Any], func: Callable[..., Any]) -> dict[str, Any]:
+def tool_params(
+    input: dict[str, Any], func: Callable[..., Any], skip: Collection[str] = ()
+) -> dict[str, Any]:
+    """Convert a tool call's arguments to the parameters of `func`.
+
+    Args:
+        input: The arguments, as the model supplied them.
+        func: The tool (or agent) function.
+        skip: Parameters the caller supplies itself, which are neither
+            converted nor required.
+    """
     # parse function typeinfo
     signature = inspect.signature(func)
     type_hints = get_type_hints(func)
@@ -1325,7 +1637,7 @@ def tool_params(input: dict[str, Any], func: Callable[..., Any]) -> dict[str, An
 
     # if the function takes **kwargs: Any then just pass the tool arguments through
     if "kwargs" in type_hints and type_hints["kwargs"] == Any:
-        return input
+        return {name: value for name, value in input.items() if name not in skip}
 
     # build params
     params: dict[str, Any] = {}
@@ -1342,6 +1654,8 @@ def tool_params(input: dict[str, Any], func: Callable[..., Any]) -> dict[str, An
             continue
 
         named_params.add(param_name)
+        if param_name in skip:
+            continue
 
         # get type hint (fallback to docstring as required)
         type_hint = param_type_hint(param_name, type_hints, docstring)
@@ -1352,7 +1666,9 @@ def tool_params(input: dict[str, Any], func: Callable[..., Any]) -> dict[str, An
 
         # yield parameter (fail if not passed and there is no default)
         if param_name in input:
-            params[param_name] = tool_param(type_hint, input.get(param_name))
+            params[param_name] = _converted_param(
+                param_name, type_hint, input.get(param_name)
+            )
         elif param.default is not inspect.Parameter.empty:
             params[param_name] = param.default
         elif type_hint_includes_none(type_hint):
@@ -1371,9 +1687,23 @@ def tool_params(input: dict[str, Any], func: Callable[..., Any]) -> dict[str, An
         )
         for name, value in input.items():
             if name not in named_params:
-                params[name] = tool_param(kwargs_type, value)
+                params[name] = _converted_param(name, kwargs_type, value)
 
     return params
+
+
+def _converted_param(name: str, type_hint: Type[Any], value: Any) -> Any:
+    # conversion runs before approval, so a value it cannot convert (a bad
+    # date or enum value, a failing constructor) goes back to the model
+    try:
+        return tool_param(type_hint, value)
+    except ToolParsingError:
+        raise
+    except Exception as ex:
+        detail = str(ex) or type(ex).__name__
+        raise ToolParsingError(
+            f"Unable to convert argument '{name}' for the tool: {detail}"
+        ) from ex
 
 
 def param_type_hint(
@@ -1397,6 +1727,239 @@ def param_type_hint(
         return type_hint
 
     return None
+
+
+class ValidatedToolCall(NamedTuple):
+    """Outcome of `validated_tool_call()`."""
+
+    call: ToolCall
+    """The call approvers, sentinel monitors and viewers see."""
+
+    arguments: dict[str, Any]
+    """The arguments the tool receives."""
+
+
+def validated_tool_call(call: ToolCall, tool_def: ToolDef) -> ValidatedToolCall:
+    """Validate and convert a call's arguments before it is approved.
+
+    The arguments are checked against the tool's schema and converted to the
+    tool's parameter types. While approval or a sentinel is active, the
+    returned call holds the converted arguments serialized as JSON, and the
+    returned arguments are rebuilt from that JSON, which must serialize back
+    to itself and equal the converted arguments. Otherwise the call is
+    returned unchanged. See
+    `design/tool-approval-arguments.md`.
+
+    Raises:
+        ToolParsingError: The arguments fail the schema or cannot be
+            converted, or (while approval or a sentinel is active) cannot be
+            serialized, nest deeper than the arguments the model may send, do
+            not survive the log writing and reading them unchanged, or do not
+            rebuild to the same JSON and value.
+    """
+    validation_errors = validate_tool_input(call.arguments, tool_def.parameters)
+    if validation_errors:
+        raise ToolParsingError(validation_errors)
+
+    if not _tool_calls_overseen():
+        return ValidatedToolCall(call, _rebuilt_arguments(call.arguments, tool_def))
+
+    converted = _rebuilt_arguments(call.arguments, tool_def)
+    shown = replace(
+        call, arguments=_serialized_converted(call.arguments, converted, tool_def)
+    )
+    for name, value in shown.arguments.items():
+        if _exceeds_max_depth({name: value}):
+            raise ToolParsingError(
+                f"Argument '{name}' cannot be shown to approvers or monitors: as "
+                "converted for the tool and serialized, it exceeds the maximum "
+                f"supported nesting depth of {MAX_TOOL_CALL_ARGUMENTS_DEPTH}."
+            )
+    _check_logged_unchanged(shown)
+    try:
+        changed = _changed_on_rebuild(shown.arguments, tool_def)
+        rebuilt = _rebuilt_arguments(shown.arguments, tool_def)
+    except ToolParsingError as ex:
+        raise ToolParsingError(
+            "The arguments cannot be shown to approvers or monitors: as "
+            "converted for the tool and serialized, they do not convert back. "
+            f"{ex.message}"
+        ) from ex
+    if changed is None:
+        # serialization can hide or mask a value (a secret, an excluded field,
+        # private attributes), so the tool must get the value the model's
+        # arguments convert to, not only the same JSON
+        changed = _changed_from(shown.arguments, converted, rebuilt)
+    if changed is not None:
+        raise ToolParsingError(
+            f"Argument '{changed}' cannot be shown to approvers or monitors: as "
+            "converted for the tool and serialized, it does not convert back to "
+            "the same value."
+        )
+    return ValidatedToolCall(shown, rebuilt)
+
+
+def modified_tool_call(selected: ToolCall, tool_def: ToolDef) -> ValidatedToolCall:
+    """Validate an approver's or sentinel's modified call, which runs as selected.
+
+    The selected arguments are the JSON the tool's arguments are rebuilt
+    from, so they must serialize back to exactly that JSON: a modify gives
+    every argument and field in full, as shown.
+
+    Raises:
+        ToolParsingError: The modified arguments are invalid.
+        ToolApprovalError: Rebuilding an argument for the tool changes it.
+    """
+    validation_errors = validate_tool_input(selected.arguments, tool_def.parameters)
+    if validation_errors:
+        raise ToolParsingError(validation_errors)
+
+    changed = _changed_on_rebuild(selected.arguments, tool_def)
+    if changed is not None:
+        raise ToolApprovalError(
+            f"The modified value for '{changed}' changes when it is converted "
+            "for the tool, so the call was not run. A modify decision must give "
+            "the full call as shown, including any defaults it fills in."
+        )
+    return ValidatedToolCall(selected, _rebuilt_arguments(selected.arguments, tool_def))
+
+
+def _tool_calls_overseen() -> bool:
+    """Whether an approval policy or a sentinel will see tool calls."""
+    from inspect_ai.approval._apply import have_tool_approval
+
+    return have_tool_approval() or checks_tool_calls()
+
+
+def _rebuilt_arguments(arguments: dict[str, Any], tool_def: ToolDef) -> dict[str, Any]:
+    """The tool's arguments converted from a call's, with curried handoff values.
+
+    Conversion gets a copy of the call's arguments, since a constructor (a
+    validator, `__post_init__`) can change its input in place.
+    """
+    from inspect_ai.agent._handoff import AgentTool
+
+    arguments = deepcopy(arguments)
+    if isinstance(tool_def.tool, AgentTool):
+        # agent_handoff passes the real `state`, and the developer's curried
+        # arguments are Python values that go to the agent as given
+        curried = tool_def.tool.kwargs
+        converted = tool_params(
+            arguments, tool_def.tool.agent, skip={"state", *curried}
+        )
+        return {**converted, **curried}
+    return tool_params(arguments, tool_def.tool)
+
+
+def _serialized_arguments(
+    arguments: dict[str, Any], tool_def: ToolDef
+) -> dict[str, Any]:
+    """A call's arguments as converted for the tool, serialized as JSON."""
+    return _serialized_converted(
+        arguments, _rebuilt_arguments(arguments, tool_def), tool_def
+    )
+
+
+def _serialized_converted(
+    arguments: dict[str, Any], converted: dict[str, Any], tool_def: ToolDef
+) -> dict[str, Any]:
+    """A call's arguments, already converted for the tool, serialized as JSON.
+
+    Only the arguments the call gives are serialized: parameters it leaves
+    out get their Python defaults when the arguments are rebuilt, and curried
+    handoff values are not part of the call.
+    """
+    from inspect_ai.agent._handoff import AgentTool
+
+    curried = tool_def.tool.kwargs if isinstance(tool_def.tool, AgentTool) else {}
+    return {
+        name: _serialized(name, converted[name])
+        for name in arguments
+        if name in converted and name not in curried
+    }
+
+
+def _check_logged_unchanged(call: ToolCall) -> None:
+    """Check that the event writer stores each argument unchanged.
+
+    Each argument is written in the call as events write it and read back, so
+    a value the log cannot hold (a non-finite number becomes null, an
+    unpaired surrogate escaped text) reloads as something else, and one it
+    cannot read back (an integer over Python's digit limit) fails.
+
+    Raises:
+        ToolParsingError: An argument reloads changed, or writing or reading
+            it failed.
+    """
+    for name, value in call.arguments.items():
+        try:
+            logged = json.loads(
+                to_json_str_safe(replace(call, arguments={name: value}))
+            )["arguments"]
+            unchanged = name in logged and json_equal(logged[name], value)
+            detail = ""
+        except Exception as ex:
+            unchanged = False
+            detail = f" Writing it and reading it back failed ({ex})."
+        if not unchanged:
+            raise ToolParsingError(
+                f"Argument '{name}' cannot be shown to approvers or monitors: as "
+                "converted for the tool and serialized, it holds a value the log "
+                "cannot store unchanged (such as inf, NaN or an unpaired "
+                f"surrogate).{detail}"
+            )
+
+
+def _changed_on_rebuild(arguments: dict[str, Any], tool_def: ToolDef) -> str | None:
+    """The first argument that does not serialize back to itself when rebuilt."""
+    rebuilt = _serialized_arguments(arguments, tool_def)
+    for name in [*arguments, *(name for name in rebuilt if name not in arguments)]:
+        if name not in rebuilt or not json_equal(rebuilt[name], arguments.get(name)):
+            return name
+    return None
+
+
+def _changed_from(
+    shown: dict[str, Any], converted: dict[str, Any], rebuilt: dict[str, Any]
+) -> str | None:
+    """The first shown argument whose rebuilt value does not equal its converted one.
+
+    Only shown arguments are compared: omitted parameters and curried handoff
+    values are not part of the shown call and reach the tool as they are.
+
+    Raises:
+        ToolParsingError: Comparing an argument's values raised.
+    """
+    for name in shown:
+        try:
+            equal = name in rebuilt and bool(rebuilt[name] == converted[name])
+        except Exception as ex:
+            raise ToolParsingError(
+                f"Argument '{name}' cannot be shown to approvers or monitors: "
+                f"comparing it with its value as rebuilt failed ({ex!r})."
+            ) from ex
+        if not equal:
+            return name
+    return None
+
+
+_JSON_VALUE = TypeAdapter[Any](Any)
+
+
+def _serialized(name: str, value: Any) -> Any:
+    """An argument value as JSON, with models dumped by alias and without computed fields."""
+    try:
+        return _JSON_VALUE.dump_python(
+            value,
+            mode="json",
+            by_alias=True,
+            exclude_computed_fields=True,
+        )
+    except Exception as ex:
+        raise ToolParsingError(
+            f"Argument '{name}' cannot be shown to approvers or monitors: "
+            f"serializing it failed ({ex})."
+        ) from ex
 
 
 def tool_param(type_hint: Type[Any], input: Any) -> Any:
@@ -1430,9 +1993,20 @@ def tool_param(type_hint: Type[Any], input: Any) -> Any:
             return typeddict_data
         elif is_dataclass(type_hint):
             dataclass_data: dict[str, Any] = {}
-            fields = type_hint.__dataclass_fields__  # type: ignore
-            for name, field in fields.items():
-                dataclass_data[name] = tool_param(field.type, input.get(name))  # type: ignore
+            fields = dataclass_fields(type_hint)
+            non_init_fields = [
+                name
+                for name, (field, _) in fields.items()
+                if not field.init and name in input
+            ]
+            if non_init_fields:
+                raise ToolParsingError(
+                    f"Unexpected non-init dataclass fields: {', '.join(non_init_fields)}"
+                )
+            for name, (field, field_type) in fields.items():
+                if not field.init:
+                    continue
+                dataclass_data[name] = tool_param(field_type, input.get(name))
             return type_hint(**dataclass_data)
         elif issubclass(type_hint, BaseModel):
             return type_hint(**input)
@@ -1469,6 +2043,283 @@ def tool_param(type_hint: Type[Any], input: Any) -> Any:
         return input
 
 
+class MappedToolCallError(NamedTuple):
+    """A tool-execution exception mapped to the error the model/human sees.
+
+    Returned from tool_call_error(); None means the exception is
+    unexpected. Native tool calls (`execute_tools`) and the sandbox agent
+    bridge's host tools (`call_tool`) both classify with it and fail the
+    sample on an unexpected exception. `classify_tool_exception()` adapts
+    it for the human agent tool path (`human_cli(tools=...)`, #3053), whose
+    caller is not part of this module.
+    """
+
+    error: ToolCallError
+    result: ToolResult | None = None
+
+
+def tool_call_error(ex: Exception, function: str) -> MappedToolCallError | None:
+    """Map a tool-execution exception to the error the caller reports.
+
+    Callers must reduce exception groups (decisive_tool_exception()) first.
+    Control-flow exceptions are classified where they have a tool-error
+    rendering (limits) — callers with propagation semantics re-raise after
+    recording. Unexpected exceptions (including non-embedded-null-byte
+    ValueErrors) return None: this function is policy-free, and each
+    caller applies its own disposition.
+
+    Args:
+        ex: The (normalized) exception raised by tool execution.
+        function: Tool function name (used in messages).
+
+    Returns:
+        MappedToolCallError with the error (and any partial result, e.g.
+        truncated output from a sandbox timeout, or None if there is no
+        partial result), or None if the exception is unexpected.
+    """
+    if isinstance(ex, TimeoutError):
+        return MappedToolCallError(
+            error=ToolCallError("timeout", "Command timed out before completing."),
+            result=ex.truncated_output
+            if isinstance(ex, SandboxTimeoutError) and ex.truncated_output
+            else None,
+        )
+    elif isinstance(ex, UnicodeDecodeError):
+        return MappedToolCallError(
+            error=ToolCallError(
+                "unicode_decode",
+                f"Error decoding bytes to {ex.encoding}: {ex.reason}",
+            )
+        )
+    elif isinstance(ex, ValueError) and "embedded null byte" in str(ex):
+        # CPython's subprocess module raises ValueError("embedded null byte")
+        # when a command or argument string contains '\x00'. Surface it as
+        # a tool error so the model can recover instead of crashing the sample.
+        # (Other ValueErrors are unexpected — callers apply their own policy.)
+        return MappedToolCallError(
+            error=ToolCallError(
+                "parsing",
+                f"An argument to tool '{function}' contained an embedded null byte.",
+            )
+        )
+    elif isinstance(ex, SandboxUnavailableError):
+        # Preserve the tool loop's existing non-terminal behavior while
+        # surfacing sandbox unavailability as a failed tool call. Evals
+        # that need it to be terminal can enforce that policy in their
+        # agent logic.
+        return MappedToolCallError(error=ToolCallError("sandbox_unavailable", str(ex)))
+    elif isinstance(ex, PermissionError):
+        err = f"{ex.strerror or str(ex)}."
+        if isinstance(ex.filename, str):
+            err = f"{err} Filename '{ex.filename}'."
+        return MappedToolCallError(error=ToolCallError("permission", err))
+    elif isinstance(ex, FileNotFoundError):
+        if isinstance(ex.filename, str):
+            err = f"File '{ex.filename}' was not found."
+        else:
+            err = ex.strerror or str(ex)
+        return MappedToolCallError(error=ToolCallError("file_not_found", err))
+    elif isinstance(ex, IsADirectoryError):
+        err = f"{ex.strerror or str(ex)}."
+        if isinstance(ex.filename, str):
+            err = f"{err} Filename '{ex.filename}'."
+        return MappedToolCallError(error=ToolCallError("is_a_directory", err))
+    elif isinstance(ex, OutputLimitExceededError):
+        return MappedToolCallError(
+            error=ToolCallError(
+                "limit",
+                f"The tool exceeded its output limit of {ex.limit_str}.",
+            ),
+            # Note the sentinel here is "" (not None): a limit-truncated
+            # result of zero bytes is still a known ("no output") partial
+            # result, distinct from "no partial result available" (None).
+            result=ex.truncated_output or "",
+        )
+    elif isinstance(ex, LimitExceededError):
+        return MappedToolCallError(
+            error=ToolCallError(
+                "limit",
+                f"The tool exceeded its {ex.type} limit of {ex.limit_str}.",
+            )
+        )
+    elif isinstance(ex, ToolParsingError):
+        return MappedToolCallError(error=ToolCallError("parsing", ex.message))
+    elif isinstance(ex, ToolApprovalError):
+        return MappedToolCallError(error=ToolCallError("approval", ex.message))
+    elif isinstance(ex, ToolError):
+        return MappedToolCallError(error=ToolCallError("unknown", ex.message))
+    else:
+        return None
+
+
+def decisive_tool_exception(ex: Exception) -> Exception:
+    """The exception that decides a tool failure's disposition.
+
+    A tool can raise an `ExceptionGroup` (concurrent children failing together,
+    or a child raising during cancellation cleanup). Reducing it to whichever
+    leaf comes first can hide a termination, an unexpected exception or a limit
+    behind an expected tool error, so every leaf is considered, in group order
+    (the group structure only, not causes or context): the first sample
+    termination wins, then the first unexpected exception (one
+    `tool_call_error()` does not map), then the group's limits: its only
+    `LimitExceededError`, or the combined error of all of them (see
+    `LimitExceededError.limits`), so that the caller's ownership test
+    (`owned_by_call()`) sees every limit (an output limit is the tool's own,
+    an expected error); otherwise the first leaf, as every leaf is an
+    expected tool error. A non-group exception is returned as is.
+
+    Callers classify the result and apply the disposition the exception would
+    get if raised bare.
+
+    Args:
+        ex: The exception raised by tool execution.
+
+    Returns:
+        The decisive leaf, or the combined error of the group's limits (`ex`
+        itself if it is not a group).
+    """
+    leaves = _group_leaves(ex)
+    for leaf in leaves:
+        if isinstance(leaf, CONTROL_FLOW_EXCEPTIONS):
+            return leaf
+    for leaf in leaves:
+        # the function name only shapes messages, not the classification
+        if tool_call_error(leaf, "") is None:
+            return leaf
+    limits = [leaf for leaf in leaves if isinstance(leaf, LimitExceededError)]
+    if len(limits) == 1:
+        return limits[0]
+    if limits:
+        combined = combined_limit_error(ex)
+        assert combined is not None
+        return combined
+    return leaves[0]
+
+
+def owned_by_call(error: LimitExceededError, marker: object) -> bool:
+    """Whether a tool call, handoff or bridged host tool owns every limit in `error`.
+
+    The call turns an error it owns into a tool error (or a handoff's limit
+    message), and lets any other propagate whole to an owner of all of it.
+    A limit is the call's own when it was entered inside the call (its node
+    carries the call's scope `marker`, see `limit_scope_marker()`), when it
+    is a message limit, which measured the call's own conversation, or when
+    it has no source (it has no node, so it keeps the mapping a tool gives
+    any limit error).
+
+    Args:
+        error: A limit error, bare or combined.
+        marker: The call's scope marker.
+    """
+    return all(
+        member.source is None
+        or member.type == "message"
+        or entered_inside(member.source, marker)
+        for member in error.limits
+    )
+
+
+def _group_leaves(ex: Exception) -> list[Exception]:
+    """The leaves of an exception group in group order (`[ex]` otherwise)."""
+    if isinstance(ex, ExceptionGroup):
+        return [leaf for child in ex.exceptions for leaf in _group_leaves(child)]
+    return [ex]
+
+
+class ClassifiedToolException(NamedTuple):
+    """A tool-execution exception classified as an expected tool failure.
+
+    Compatibility adapter for #3053's human agent tool path, which passes
+    `result` straight into `resolve_tool_content()` and needs the "no
+    partial result" sentinel to be `""`, not `None`. `tool_call_error()`
+    is the single classification implementation; this wraps it and
+    translates only that sentinel — it does not re-derive classification.
+    """
+
+    error: ToolCallError
+    result: ToolResult = ""
+
+
+def classify_tool_exception(
+    ex: Exception, function: str
+) -> ClassifiedToolException | None:
+    """Classify a tool-execution exception as an expected tool failure.
+
+    Thin adapter over tool_call_error() for #3053: translates its `None`
+    "no partial result" sentinel to `""`. See ClassifiedToolException.
+
+    Args:
+        ex: The (normalized) exception raised by tool execution.
+        function: Tool function name (used in messages).
+
+    Returns:
+        ClassifiedToolException with the error (and any partial result,
+        e.g. truncated output from a sandbox timeout), or None if the
+        exception is unexpected.
+    """
+    mapped = tool_call_error(ex, function)
+    if mapped is None:
+        return None
+    return ClassifiedToolException(
+        error=mapped.error, result=mapped.result if mapped.result is not None else ""
+    )
+
+
+ToolResultContent = (
+    str
+    | list[ContentText | ContentImage | ContentAudio | ContentVideo | ContentDocument]
+)
+"""Content forms a tool result may take after massaging."""
+
+
+class ResolvedToolContent(NamedTuple):
+    """A tool result massaged for recording."""
+
+    content: ToolResultContent
+    """The recorded content."""
+
+    truncated: tuple[int, int] | None
+    """(raw_bytes, truncated_bytes) when truncation occurred, otherwise `None`."""
+
+
+def resolve_tool_content(
+    result: ToolResult, function: str, max_output: int | None
+) -> ResolvedToolContent:
+    """Massage a tool result for recording, truncating oversize text.
+
+    Shared by the model tool path and the human agent tool path: valid
+    Content values (single or list) pass through structurally untouched;
+    everything else is stringified and truncated to the active output cap.
+
+    Args:
+        result: Raw ToolResult from tool execution.
+        function: Tool function name (used in the truncation marker).
+        max_output: Maximum output bytes (None uses the active generate
+            config, falling back to the 16 KiB default).
+
+    Returns:
+        The recorded content, with (raw_bytes, truncated_bytes) when
+        truncation occurred.
+    """
+    truncated: tuple[int, int] | None = None
+    content: ToolResultContent
+    result_content = tool_result_content_list(result)
+    if result_content is not None:
+        content = result_content
+    else:
+        content = str(result)
+
+        # truncate if necessary
+        truncated_output = truncate_tool_output(function, content, max_output)
+        if truncated_output:
+            content = truncated_output.output
+            truncated = (
+                truncated_output.raw_bytes,
+                truncated_output.truncated_bytes,
+            )
+    return ResolvedToolContent(content=content, truncated=truncated)
+
+
 def tool_call_view(call: ToolCall, tdefs: list[ToolDef]) -> ToolCallContent | None:
     tool_def = next((tool for tool in tdefs if tool.name == call.function), None)
     if tool_def and tool_def.viewer:
@@ -1480,7 +2331,7 @@ def tool_call_view(call: ToolCall, tdefs: list[ToolDef]) -> ToolCallContent | No
                 f"Error in viewer for tool '{call.function}': {ex}. "
                 "Falling back to default rendering.",
             )
-            return None
+            return viewer_failed_view(call).call
     else:
         return None
 
@@ -1488,7 +2339,7 @@ def tool_call_view(call: ToolCall, tdefs: list[ToolDef]) -> ToolCallContent | No
 def validate_tool_input(input: dict[str, Any], parameters: ToolParams) -> str | None:
     from jsonschema import Draft7Validator
 
-    schema = parameters.model_dump(exclude_none=True)
+    schema = without_extra_fields(parameters).model_dump(exclude_none=True)
     validator = Draft7Validator(schema)
     errors = list(validator.iter_errors(input))
     if errors:
@@ -1609,7 +2460,9 @@ unbounded depth would crash sample logging rather than the sample itself.
 Enforced in `parse_tool_call` for providers that deliver arguments as a
 string (recorded as `ToolCall.parse_error`) and again in `call_tool` for
 every provider, including those that construct `ToolCall` from an
-already-parsed dict and so never reach `parse_tool_call`.
+already-parsed dict and so never reach `parse_tool_call`. Under approval or a
+sentinel, `validated_tool_call` also enforces it on the converted arguments
+that are shown and logged, since conversion can add nesting.
 """
 
 

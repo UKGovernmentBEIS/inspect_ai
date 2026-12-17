@@ -10,6 +10,7 @@ description: Transcript events.
 ### BranchEvent
 ### CompactionEvent
 ### ApprovalEvent
+### SentinelEvent
 ### SandboxEvent
 ### InfoEvent
 ### ScoreEvent
@@ -17,6 +18,11 @@ description: Transcript events.
 ### ErrorEvent
 ### SpanBeginEvent
 ### SpanEndEvent
+
+## Multi-Agent Events
+
+### CommunicationEvent
+### SwarmEvent
 
 ## Event Tree
 
@@ -54,4 +60,10 @@ description: Transcript events.
 
 ### LoggingLevel
 ### LoggingMessage
+### CommunicationKind
+### CommunicationRecord
+### CommunicationRejection
+### CommunicationSend
+### CommunicationDelivery
+### CommunicationWait
 

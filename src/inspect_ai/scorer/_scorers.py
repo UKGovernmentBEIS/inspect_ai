@@ -9,9 +9,9 @@ if TYPE_CHECKING:
 
 
 Scorers: TypeAlias = (
-    "Scorer" | "Scanner[Transcript]" | Sequence["Scorer" | "Scanner[Transcript]"]
+    "Scorer | Scanner[Transcript] | Sequence[Scorer | Scanner[Transcript]]"
 )
 """Set of scorers."""
 
-NamedScorers: TypeAlias = Scorers | Mapping[str, "Scorer" | "Scanner[Transcript]"]
+NamedScorers: TypeAlias = "Scorers | Mapping[str, Scorer | Scanner[Transcript]]"
 """Either a set of scorers or a dict of scorers keyed by score name."""
