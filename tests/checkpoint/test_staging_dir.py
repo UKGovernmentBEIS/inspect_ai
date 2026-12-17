@@ -43,9 +43,10 @@ from inspect_ai.util._checkpoint.sandbox_paths import (
 def _patch_cache_dir(tmp_path: Path) -> Iterator[None]:
     """Redirect ``inspect_cache_dir`` to a tmp directory."""
 
-    def fake_cache_dir(subdir: str | None) -> Path:
+    def fake_cache_dir(subdir: str | None, create: bool = True) -> Path:
         d = tmp_path / (subdir or "")
-        d.mkdir(parents=True, exist_ok=True)
+        if create:
+            d.mkdir(parents=True, exist_ok=True)
         return d
 
     with patch(
@@ -355,7 +356,10 @@ async def test_s3_resume_refuses_link_at_eval_staging_dir(
 async def test_s3_hydrate_refuses_staging_cache_dir_holding_double_colon(
     tmp_path: Path, mock_s3: None, resume: bool
 ) -> None:
-    """An S3 eval refuses a staging path holding ``::`` before any checkpoint I/O."""
+    """An S3 eval refuses a staging path holding ``::`` before any checkpoint I/O.
+
+    The absent cache dir is not created either.
+    """
     if os.name == "nt":
         pytest.skip("':' is not allowed in Windows file names")
     cache = tmp_path / "a::b"
@@ -374,7 +378,23 @@ async def test_s3_hydrate_refuses_staging_cache_dir_holding_double_colon(
             resume_checkpoint=ResumeCheckpoint(attempt="resume") if resume else None,
         )
     ensure_dir.assert_not_called()
-    assert not [p for p in cache.rglob("*") if p.name == "s1__0"]
+    assert not cache.exists()
+
+
+@pytest.mark.parametrize("name", ["...eval", ".eval"])
+async def test_staging_refuses_log_name_that_is_not_one_component(
+    cache_dir: Path, name: str
+) -> None:
+    """A log name that would not name its own staging dir is refused.
+
+    Provisioning and clearing both refuse it, and nothing is created.
+    """
+    log_location = f"s3://test-bucket/logs/{name}"
+    with pytest.raises(ValueError, match="single local path component"):
+        await ensure_sample_staging_dir(log_location, "s1", 0)
+    with pytest.raises(ValueError, match="single local path component"):
+        await clear_sample_staging_dir(log_location, "s1", 0)
+    assert list(cache_dir.iterdir()) == []
 
 
 @pytest.mark.parametrize(

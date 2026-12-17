@@ -367,7 +367,9 @@ class EvalSampleSource(NamedTuple):
     during admission, before that local lookup.
     `prior_checkpoints_dir` is the prior attempt's eval checkpoints dir
     (None when checkpointing was off or vetoed) — the source the startup
-    copy replicates into this attempt's dir.
+    copy replicates into this attempt's dir. `prior_checkpoints_error` is
+    the refusal when that dir could not be resolved; the startup copy
+    raises it, failing only this task.
     `prior_created` is the prior log's `eval.created` (None with no prior
     log): the attempt's own `created` is made later than it, which keeps
     generated sample ids from repeating (see `dynamic_id_token`).
@@ -378,6 +380,7 @@ class EvalSampleSource(NamedTuple):
     lookup: SampleLookup
     seed: SeedSource | None = None
     prior_checkpoints_dir: str | None = None
+    prior_checkpoints_error: ValueError | None = None
     prior_created: str | None = None
     prior_eval_id: str | None = None
 
@@ -1360,6 +1363,14 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
 
     # before `log_start` (see `_resume_copy`), and before the dataset is
     # paged to disk so a failed copy has no temp file to leak
+    if (
+        sample_source is not None
+        and sample_source.prior_checkpoints_error is not None
+        and eval_checkpoints_dir is not None
+    ):
+        raise RuntimeError(
+            f"checkpoint startup copy failed: {sample_source.prior_checkpoints_error}"
+        ) from sample_source.prior_checkpoints_error
     if (
         sample_source is not None
         and sample_source.prior_checkpoints_dir
@@ -4496,8 +4507,18 @@ def eval_log_sample_source(
     eval_log: EvalLog | None,
     eval_log_info: EvalLogInfo | None,
     dataset: Dataset,
-    eval_checkpoints_dir: str | None = None,
+    eval_checkpoints_dir: str | ValueError | None = None,
 ) -> EvalSampleSource:
+    """The prior attempt's samples, for a retry of ``eval_log``.
+
+    ``eval_checkpoints_dir`` is the prior attempt's eval checkpoints dir,
+    or the refusal :func:`prior_eval_checkpoints_dir` returned for it.
+    """
+    prior_dir = eval_checkpoints_dir if isinstance(eval_checkpoints_dir, str) else None
+    prior_error = (
+        eval_checkpoints_dir if isinstance(eval_checkpoints_dir, ValueError) else None
+    )
+
     # return dummy function for no sample source
     async def no_sample_source(id: int | str, epoch: int) -> None:
         return None
@@ -4615,7 +4636,8 @@ def eval_log_sample_source(
                 classify=classify,
                 epochs=eval_log.eval.config.epochs or 1,
             ),
-            prior_checkpoints_dir=eval_checkpoints_dir,
+            prior_checkpoints_dir=prior_dir,
+            prior_checkpoints_error=prior_error,
             prior_created=eval_log.eval.created,
             prior_eval_id=eval_log.eval.eval_id,
         )
@@ -4639,7 +4661,8 @@ def eval_log_sample_source(
                 classify=classify,
                 epochs=eval_log.eval.config.epochs or 1,
             ),
-            prior_checkpoints_dir=eval_checkpoints_dir,
+            prior_checkpoints_dir=prior_dir,
+            prior_checkpoints_error=prior_error,
             prior_created=eval_log.eval.created,
             prior_eval_id=eval_log.eval.eval_id,
         )

@@ -8,10 +8,14 @@ derivations use, and of the ``{created}_{task}_{id}`` log name itself, so
 that both the log recorders and the checkpoint package can use them.
 
 Pure path computation — no filesystem side effects. A local checkpoints
-dir is made absolute against the current directory.
+dir is made absolute against the directory the eval was launched from
+(see :func:`checkpoint_launch_dir`).
 """
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from types import ModuleType
 from urllib.parse import urlparse
 
@@ -29,6 +33,28 @@ from inspect_ai._util.task import task_display_name
 _LOG_SUFFIX = ".eval"
 _RECOVERED_SUFFIX = "-recovered"
 _SHARDS_SUFFIX = ".shards"
+
+_launch_dir: ContextVar[str | None] = ContextVar("checkpoint_launch_dir", default=None)
+
+
+@contextmanager
+def checkpoint_launch_dir() -> Iterator[None]:
+    """Resolve relative checkpoint locations against the current directory.
+
+    Entered by ``eval()``, ``eval_retry()`` and ``eval_set()``; the outermost
+    entry wins. Until it exits, a relative local checkpoints location (and
+    the prior attempt's, on a retry) resolves against the directory it was
+    entered in, so a solver that changes directory, a task added while the
+    eval runs and every pass of an eval set all use the same location.
+    """
+    if _launch_dir.get() is not None:
+        yield
+        return
+    token = _launch_dir.set(os.getcwd())
+    try:
+        yield
+    finally:
+        _launch_dir.reset(token)
 
 
 def eval_log_name(*, task: str, task_id: str, created: str, model: str) -> str:
@@ -138,7 +164,7 @@ def eval_checkpoints_dir(log_location: str, override_root: str | None) -> str:
     The log's file name is used literally. When the log or the checkpoints
     dir is local, a name holding ``%``, ``#``, ``?`` or a backslash is refused:
     the readers, listings and helpers do not agree on what such a name
-    means. Inspect's own log names never hold them.
+    means. The default log name holds them only when the task name does.
 
     Raises:
         ValueError: The log name holds one of those characters; a local
@@ -147,19 +173,19 @@ def eval_checkpoints_dir(log_location: str, override_root: str | None) -> str:
             names a host; or a remote log's name is not a single local path
             component.
     """
-    log_is_local = _is_local(log_location)
+    log_is_local = is_local_location(log_location)
     if log_is_local:
         default_parent = os.path.dirname(_plain_local_path(log_location))
     else:
-        default_parent = dirname(log_location)
+        default_parent = log_location.rstrip("/").rsplit("/", 1)[0]
     parent = override_root or default_parent
-    if not log_is_local and not _is_local(parent):
-        return f"{parent.rstrip('/')}/{log_basename(log_location)}.checkpoints"
+    if not log_is_local and not is_local_location(parent):
+        return f"{parent.rstrip('/')}/{log_file_stem(log_location)}.checkpoints"
     log_name = _literal_log_name(log_location)
     name = f"{_strip_log_suffixes(log_name)}.checkpoints"
-    if not _is_local(parent):
+    if not is_local_location(parent):
         return f"{parent.rstrip('/')}/{name}"
-    if not _is_single_component(name):
+    if not is_single_component(name):
         raise ValueError(
             f"Log name {name!r} is not a single local path component, so its "
             f"checkpoints dir cannot go under {parent}."
@@ -183,15 +209,22 @@ def resolve_checkpoints_location(location: str) -> str:
         ValueError: A local URI that is not a supported ``file://`` or
             ``local://`` URI.
     """
-    return _plain_local_path(location) if _is_local(location) else location
+    return _plain_local_path(location) if is_local_location(location) else location
 
 
-def _is_local(location: str) -> bool:
+def is_local_location(location: str) -> bool:
+    """Whether ``location`` is a local path or a ``file://`` or ``local://`` URI.
+
+    Decided from the spelling alone; no filesystem is created.
+    """
     return url_protocol(location) in (None, "file", "local")
 
 
-def _is_single_component(name: str, pathmod: ModuleType = os.path) -> bool:
-    """Whether ``name`` joins onto a directory as one entry (``pathmod`` rules)."""
+def is_single_component(name: str, pathmod: ModuleType = os.path) -> bool:
+    """Whether ``name`` joins onto a directory as one entry (``pathmod`` rules).
+
+    Not empty, ``.`` or ``..``, with no separator and no drive.
+    """
     separators = [sep for sep in (pathmod.sep, pathmod.altsep) if sep]
     return (
         not pathmod.splitdrive(name)[0]
@@ -203,19 +236,28 @@ def _is_single_component(name: str, pathmod: ModuleType = os.path) -> bool:
 _UNSUPPORTED_LOG_NAME_CHARS = ("%", "#", "?", "\\")
 
 
-def _literal_log_name(location: str) -> str:
-    """The log's file name as written in ``location``, refused if ambiguous.
+def log_file_stem(location: str) -> str:
+    """The log's file name as written in ``location``, log suffixes stripped.
 
     A plain local path's name is its native basename; a URI's is its last
-    ``/`` segment, undecoded.
+    ``/`` segment, undecoded. Distinct stored names give distinct stems.
+    """
+    return _strip_log_suffixes(_log_file_name(location))
+
+
+def _log_file_name(location: str) -> str:
+    if url_protocol(location) is None:
+        return os.path.basename(location.rstrip(os.sep))
+    return location.rstrip("/").rsplit("/", 1)[-1]
+
+
+def _literal_log_name(location: str) -> str:
+    """The log's file name as written in ``location``, refused if ambiguous.
 
     Raises:
         ValueError: The name holds ``%``, ``#``, ``?`` or a backslash.
     """
-    if url_protocol(location) is None:
-        name = os.path.basename(location.rstrip(os.sep))
-    else:
-        name = location.rstrip("/").rsplit("/", 1)[-1]
+    name = _log_file_name(location)
     bad = [c for c in _UNSUPPORTED_LOG_NAME_CHARS if c in name]
     if bad:
         raise ValueError(
@@ -231,17 +273,17 @@ def _plain_local_path(location: str) -> str:
 
     A ``file://`` URI is decoded, a ``local://`` prefix is removed, and a
     leading ``~`` is expanded. A relative path is made absolute against the
-    current directory. A ``file://`` URI naming a host other than
-    ``localhost`` (other than a Windows drive) and any other ``file:`` or
+    launch directory (see :func:`checkpoint_launch_dir`), or the current
+    directory outside an eval. A ``file://`` URI naming a host other than
+    ``localhost`` (or, on Windows, a drive) and any other ``file:`` or
     ``local:`` spelling raise ``ValueError``.
     """
     if location.startswith("local://"):
         location = location.removeprefix("local://")
     elif location.startswith("file://"):
         host = urlparse(location).netloc
-        if host not in ("", "localhost") and not _WINDOWS_DRIVE_AUTHORITY.fullmatch(
-            host
-        ):
+        drive = os.name == "nt" and _WINDOWS_DRIVE_AUTHORITY.fullmatch(host)
+        if host not in ("", "localhost") and not drive:
             raise ValueError(
                 f"Unsupported file URI {location}: a host ({host}) is not "
                 "supported; use a local path."
@@ -251,7 +293,8 @@ def _plain_local_path(location: str) -> str:
         raise ValueError(
             f"Unsupported local URI {location}: use a file:// URI or a plain path."
         )
-    return os.path.abspath(os.path.expanduser(location))
+    base = _launch_dir.get() or os.getcwd()
+    return os.path.abspath(os.path.join(base, os.path.expanduser(location)))
 
 
 def eval_shards_dir(log_location: str) -> str:

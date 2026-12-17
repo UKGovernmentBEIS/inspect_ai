@@ -1328,9 +1328,10 @@ def _patch_sample_active(value: object) -> Iterator[None]:
 
 @contextmanager
 def _patch_cache_dir(tmp_path: Path) -> Iterator[None]:
-    def fake_cache_dir(subdir: str | None) -> Path:
+    def fake_cache_dir(subdir: str | None, create: bool = True) -> Path:
         d = tmp_path / "cache" / (subdir or "")
-        d.mkdir(parents=True, exist_ok=True)
+        if create:
+            d.mkdir(parents=True, exist_ok=True)
         return d
 
     with patch(

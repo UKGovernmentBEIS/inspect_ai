@@ -16,6 +16,7 @@ import pytest
 import inspect_ai._eval.task.run as task_run_module
 from inspect_ai import (
     Task,
+    enqueue_task,
     eval,
     eval_async,
     eval_retry,
@@ -191,9 +192,11 @@ def test_log_name_with_uri_character_or_backslash_is_refused(
 ) -> None:
     """A log name holding ``%``, ``#``, ``?`` or a backslash cannot be checkpointed.
 
-    Refused for a local log, and for a remote log whose checkpoints dir is
-    local. The name is never decoded.
+    Refused for a local log (with a remote checkpoints dir too), and for a
+    remote log whose checkpoints dir is local. The name is never decoded.
     """
+    if char == "\\" and where == "path" and os.name == "nt":
+        pytest.skip("a backslash separates path components on Windows")
     name = f"x{char}41.eval"
     with pytest.raises(ValueError, match="checkpointing does not support"):
         if where == "path":
@@ -220,13 +223,34 @@ def test_file_uri_with_localhost_or_drive_authority_is_accepted() -> None:
     root = Path(os.path.abspath(os.sep))
     log = root / "logs" / "x.eval"
     expected = os.path.join(root / "logs", "x.checkpoints")
-    assert eval_checkpoints_dir(f"file://localhost{log.as_posix()}", None) == expected
+    localhost_uri = "file://localhost" + log.as_uri().removeprefix("file://")
+    assert eval_checkpoints_dir(localhost_uri, None) == expected
     assert eval_checkpoints_dir(log.as_uri(), None) == expected
     if os.name == "nt":
         assert (
             eval_checkpoints_dir("file://C:/logs/x.eval", None)
             == "C:\\logs\\x.checkpoints"
         )
+
+
+def test_file_uri_with_drive_authority_is_refused_on_posix() -> None:
+    """Outside Windows a drive-like host is a host, so the URI is refused."""
+    if os.name == "nt":
+        pytest.skip("a drive is a valid file URI host on Windows")
+    with pytest.raises(ValueError, match="a host"):
+        eval_checkpoints_dir("file://C:/logs/x.eval", None)
+
+
+def test_remote_log_names_keep_distinct_companions() -> None:
+    """Two stored remote names give two checkpoints dirs and two staging dirs."""
+    from inspect_ai.util._checkpoint._layout.staging_dir import _eval_staging_dir
+
+    if os.name == "nt":
+        pytest.skip("a backslash separates path components on Windows")
+    first, second = "s3://bucket/logs/a\\b.eval", "s3://bucket/logs/a/b.eval"
+    assert eval_checkpoints_dir(first, None) == "s3://bucket/logs/a\\b.checkpoints"
+    assert eval_checkpoints_dir(second, None) == "s3://bucket/logs/a/b.checkpoints"
+    assert _eval_staging_dir(first) != _eval_staging_dir(second)
 
 
 def test_lexical_parent_segment_is_normalized() -> None:
@@ -244,12 +268,12 @@ def test_remote_log_name_must_be_one_local_component() -> None:
     import ntpath
     import posixpath
 
-    from inspect_ai._util.log_layout import _is_single_component
+    from inspect_ai._util.log_layout import is_single_component
 
-    assert not _is_single_component("C:x.checkpoints", ntpath)
-    assert not _is_single_component("a\\b.checkpoints", ntpath)
-    assert _is_single_component("x.checkpoints", ntpath)
-    assert _is_single_component("C:x.checkpoints", posixpath)
+    assert not is_single_component("C:x.checkpoints", ntpath)
+    assert not is_single_component("a\\b.checkpoints", ntpath)
+    assert is_single_component("x.checkpoints", ntpath)
+    assert is_single_component("C:x.checkpoints", posixpath)
     if os.name == "nt":
         with pytest.raises(ValueError, match="single local path component"):
             eval_checkpoints_dir("s3://bucket/C:x.eval", "C:\\ckpts")
@@ -752,13 +776,15 @@ def _chdir_task(attempts_file: str, cwd: str) -> Task:
     )
 
 
+@pytest.mark.parametrize("immediate", [True, False], ids=["immediate", "batch"])
 def test_relative_location_is_kept_for_an_automatic_task_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, immediate: bool
 ) -> None:
-    """An eval-set task retry uses the location resolved when the eval started.
+    """An eval-set task retry uses the location resolved when the set started.
 
-    The first attempt's solver changed the working directory; the retry
-    still resumes from the checkpoint under the original one.
+    The first attempt's solver changed the working directory; the retry, in
+    the same eval or in the eval set's next pass, still resumes from the
+    checkpoint under the original one.
     """
     monkeypatch.chdir(tmp_path)
     elsewhere = tmp_path / "elsewhere"
@@ -768,11 +794,60 @@ def test_relative_location_is_kept_for_an_automatic_task_retry(
         _chdir_task(str(attempts_file), str(elsewhere)),
         log_dir=str(tmp_path / "logs"),
         model="mockllm/model",
-        retry_attempts=1,
+        # with batch retries, the first pass counts as an attempt
+        retry_attempts=1 if immediate else 2,
+        retry_immediate=immediate,
+        retry_wait=0.01,
     )
     assert success
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
     assert list((tmp_path / "ckpts").glob("*.checkpoints/s__1/ckpt-00001.json"))
+    assert not (elsewhere / "ckpts").exists()
+
+
+@task
+def _enqueued_child(attempts_file: str) -> Task:
+    return Task(
+        dataset=[Sample(id="c", input="x", target="x")],
+        solver=_checkpoint_store_then_fail(attempts_file, []),
+        checkpoint=CheckpointConfig(checkpoints_location="ckpts", retention="retain"),
+    )
+
+
+@solver
+def _chdir_then_enqueue(attempts_file: str, cwd: str) -> Solver:
+    """Change the working directory, then add ``_enqueued_child`` to the eval."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        os.chdir(cwd)
+        enqueue_task(_enqueued_child(attempts_file))
+        return state
+
+    return solve
+
+
+async def test_relative_location_of_a_task_added_later_uses_the_launch_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task added while the eval runs resolves its relative location at launch.
+
+    It is added after a solver changed directory, and still checkpoints
+    under the directory the eval started in.
+    """
+    monkeypatch.chdir(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    attempts_file = tmp_path / "attempts.txt"
+    await eval_async(
+        Task(
+            dataset=[Sample(id="p", input="x", target="x")],
+            solver=_chdir_then_enqueue(str(attempts_file), str(elsewhere)),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )
+    assert _attempt_lines(attempts_file, "c") == ["c initial None"]
+    assert list((tmp_path / "ckpts").glob("*.checkpoints/c__1/ckpt-00001.json"))
     assert not (elsewhere / "ckpts").exists()
 
 
@@ -836,6 +911,52 @@ async def test_requeue_resumes_from_checkpoint(
     assert not (tmp_path / "~").exists()
 
 
+@pytest.mark.parametrize("dry_run", [True, False], ids=["preview", "submit"])
+async def test_requeue_of_a_sample_with_an_unusable_name_is_rejected(
+    tmp_path: Path, dry_run: bool
+) -> None:
+    """A live requeue of a ``::`` sample is rejected and schedules nothing."""
+    from inspect_ai._control.eval_state import get_eval_states
+    from inspect_ai._control.requeue import requeue_sample
+
+    if os.name == "nt":
+        pytest.skip("':' is not allowed in Windows file names")
+    global _RELEASE
+    _RELEASE = anyio.Event()
+    attempts_file = tmp_path / "attempts.txt"
+    logs = []
+    async with anyio.create_task_group() as tg:
+
+        async def run_eval() -> None:
+            logs.extend(
+                await eval_async(
+                    _checkpoint_store_task(str(attempts_file), ["a::b", "waiter"], []),
+                    model="mockllm/model",
+                    log_dir=str(tmp_path / "logs"),
+                    fail_on_error=False,
+                    ctl_server=False,
+                    max_samples=2,
+                )
+            )
+
+        tg.start_soon(run_eval)
+        with anyio.fail_after(60):
+            while not ((states := get_eval_states()) and states[0].errored == 1):
+                await anyio.sleep(0.01)
+        result = await requeue_sample(states[0].eval_id, "a::b", 1, dry_run=dry_run)
+        assert result is not None and result["ok"] is False, result
+        assert "cannot be requeued" in result["error"]
+        assert "holds '::'" in result["error"]
+        _RELEASE.set()
+
+    (log,) = logs
+    assert log.samples is not None
+    sample = next(s for s in log.samples if s.id == "a::b")
+    assert sample.error is not None and "holds '::'" in sample.error.message
+    assert not sample.error_retries
+    assert not attempts_file.exists() or not _attempt_lines(attempts_file, "a::b")
+
+
 @solver
 def _fail_before_first_checkpoint(attempts_file: str) -> Solver:
     """Fail sample "s" on its first run, before any checkpoint.
@@ -876,7 +997,7 @@ async def test_requeue_before_first_checkpoint_starts_fresh(
     cache = tmp_path / "cache"
     monkeypatch.setattr(
         "inspect_ai.util._checkpoint._layout.staging_dir.inspect_cache_dir",
-        lambda subdir: cache / (subdir or ""),
+        lambda subdir, create=True: cache / (subdir or ""),
     )
     outside = tmp_path / "outside"
     (outside / "s__1").mkdir(parents=True)
@@ -1152,6 +1273,119 @@ def test_listed_file_uri_log_resumes(
         "2 initial None",
         "2 resume stored-2",
     ]
+
+
+@pytest.mark.parametrize("caller", ["eval_retry", "eval_set"])
+def test_listed_json_log_resumes_from_a_dir_whose_name_looks_escaped(
+    tmp_path: Path, caller: str
+) -> None:
+    """A JSON log in a directory named like an escape (``%41``) resumes.
+
+    The listing and the JSON reader take that directory name literally, so
+    the prior attempt's checkpoints are found beside the log, not under a
+    decoded ``A``.
+    """
+    log_dir = str(tmp_path / "logs %41")
+    attempts_file = tmp_path / "attempts.txt"
+
+    def checkpoint_task() -> Task:
+        return _checkpoint_store_task(str(attempts_file), ["s"], ["s"])
+
+    if caller == "eval_set":
+
+        def run() -> bool:
+            success, _ = eval_set(
+                checkpoint_task(),
+                log_dir=log_dir,
+                model="mockllm/model",
+                retry_attempts=0,
+                log_format="json",
+            )
+            return success
+
+        assert not run()
+        assert run()
+    else:
+        (log,) = eval(
+            checkpoint_task(), model="mockllm/model", log_dir=log_dir, log_format="json"
+        )
+        assert log.status == "error"
+        (info,) = list_eval_logs(log_dir)
+        assert "logs %41" in info.name
+        (retried,) = eval_retry(info, log_dir=log_dir, log_format="json")
+        assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+    assert not (tmp_path / "logs A").exists()
+
+
+def _only_sample_id(log: EvalLog) -> str:
+    ids = log.eval.dataset.sample_ids
+    assert ids is not None and len(ids) == 1
+    return str(ids[0])
+
+
+async def test_retry_of_a_log_with_an_unsupported_name_fails_only_that_task(
+    tmp_path: Path,
+) -> None:
+    """A retried log whose name checkpointing refuses fails only its own task.
+
+    The other log in the same retry still resumes from its checkpoint.
+    """
+    attempts_file = tmp_path / "attempts.txt"
+    log_dir = str(tmp_path / "logs")
+    logs = await eval_async(
+        [
+            _checkpoint_store_task(str(attempts_file), ["s"], ["s"]),
+            _checkpoint_store_task(str(attempts_file), ["t"], ["t"]),
+        ],
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert [log.status for log in logs] == ["error", "error"]
+    by_sample = {_only_sample_id(log): Path(log.location) for log in logs}
+    renamed = by_sample["t"].with_name(f"{by_sample['t'].stem}%41.eval")
+    by_sample["t"].rename(renamed)
+
+    retried = await eval_retry_async(
+        [str(by_sample["s"]), str(renamed)], log_dir=log_dir
+    )
+    statuses = {_only_sample_id(log): log for log in retried}
+    assert statuses["s"].status == "success"
+    refused = statuses["t"]
+    assert refused.status == "error" and refused.error is not None
+    assert "checkpointing does not support" in refused.error.message
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+    assert _attempt_lines(attempts_file, "t") == ["t initial None"]
+
+
+async def test_file_uri_log_dir_keeps_a_uri_like_sample_id_literal(
+    tmp_path: Path,
+) -> None:
+    """Through retry, a ``file://`` log dir keeps a sample id like ``%41`` literal.
+
+    The sample commits and resumes at ``%41__1`` under the log dir, the
+    retry's own dir is deleted after it succeeds, and nothing is written
+    under a decoded ``A__1``.
+    """
+    plain = tmp_path / "logs"
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["%41"], ["%41"]),
+        model="mockllm/model",
+        log_dir=plain.as_uri(),
+    )
+    assert log.status == "error"
+    (first,) = plain.glob("*.checkpoints")
+    assert list(first.glob("%41__1/ckpt-00001.json"))
+
+    (retried,) = await eval_retry_async(log, log_dir=plain.as_uri())
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "%41") == [
+        "%41 initial None",
+        "%41 resume stored-%41",
+    ]
+    assert sorted(p.name for p in plain.glob("*.checkpoints")) == [first.name]
+    assert not list(tmp_path.rglob("A__1"))
 
 
 @pytest.mark.parametrize("log_format", ["eval", "json"])

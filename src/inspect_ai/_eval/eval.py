@@ -70,6 +70,7 @@ from inspect_ai._util.constants import (
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import absolute_file_path, filesystem
 from inspect_ai._util.log_context import set_run_shape
+from inspect_ai._util.log_layout import checkpoint_launch_dir
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.platform import platform_init
 from inspect_ai._util.redact import fill_redacted, redacted_names
@@ -741,8 +742,9 @@ async def eval_async(
             tg.cancel_scope.cancel()
 
     try:
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(run, tg)
+        with checkpoint_launch_dir():
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run, tg)
     except Exception as ex:
         raise_unwrapped(ex, inner_exception(ex))
     except anyio.get_cancelled_exc_class():

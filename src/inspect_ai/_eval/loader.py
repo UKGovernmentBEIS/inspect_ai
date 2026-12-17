@@ -15,6 +15,7 @@ from inspect_ai._eval.task.resolved import ResolvedTask
 from inspect_ai._eval.task.util import split_spec, task_file, task_run_dir
 from inspect_ai._util.decorator import parse_decorators
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.file import filesystem, url_protocol
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.module import load_module
 from inspect_ai._util.path import chdir_python, cwd_relative_path
@@ -30,6 +31,7 @@ from inspect_ai._util.rich import escape_control_characters
 from inspect_ai.agent._agent import Agent
 from inspect_ai.agent._as_solver import as_solver
 from inspect_ai.log import EvalLog
+from inspect_ai.log._recorders.json import JSONRecorder
 from inspect_ai.model import Model
 from inspect_ai.scorer._metric import Metric, MetricSpec, metric_create
 from inspect_ai.scorer._scorer import Scorer, ScorerSpec, scorer_create
@@ -37,7 +39,7 @@ from inspect_ai.solver._constants import SOLVER_ALL_PARAMS_ATTR
 from inspect_ai.solver._solver import Solver, SolverSpec
 from inspect_ai.util import SandboxEnvironmentSpec, SandboxEnvironmentType
 from inspect_ai.util._checkpoint._layout import (
-    eval_checkpoints_dir_from_config,
+    prior_eval_checkpoints_dir,
 )
 from inspect_ai.util._checkpoint.config import CheckpointConfig
 from inspect_ai.util._sandbox.compose import (
@@ -447,7 +449,7 @@ def resolve_previous_task(
 
     # a log read from a byte stream has no location: there is no companion
     # dir to resume from, and an empty path would resolve to the current dir
-    prior_location = (
+    prior_location = _prior_log_path(
         previous_task.log_info.name
         if previous_task.log_info is not None
         else previous_task.log.location
@@ -470,7 +472,7 @@ def resolve_previous_task(
             previous_task.log,
             previous_task.log_info,
             loaded_task.dataset,
-            eval_checkpoints_dir_from_config(
+            prior_eval_checkpoints_dir(
                 prior_location, loaded_task.checkpoint, eval_checkpoint
             )
             if prior_location
@@ -480,6 +482,20 @@ def resolve_previous_task(
         initial_role_usage=initial_role_usage,
         input_media_policy="trusted_pre_run",
     )
+
+
+def _prior_log_path(location: str) -> str:
+    """The file a prior log's reader opened, for finding its checkpoints.
+
+    The JSON reader opens a ``file://`` location literally, as listings name
+    local logs (path unescaped), so its path is taken as written. Other
+    locations are returned as given: ``eval_checkpoints_dir`` decodes a
+    ``file://`` URI, as the ``.eval`` reader does.
+    """
+    if url_protocol(location) != "file" or not JSONRecorder.handles_location(location):
+        return location
+    path: str = filesystem(location).fs._strip_protocol(location)
+    return path
 
 
 def _retain_untrusted_content(task: Task, previous_log: EvalLog) -> None:

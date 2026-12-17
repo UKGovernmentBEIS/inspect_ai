@@ -29,8 +29,9 @@ def with_resolved_checkpoints_location(
 
     Called once per task when its run options are built, so every attempt
     of the task, automatic task retries included, uses the location
-    resolved against the working directory the eval started in, not one a
-    solver changed to. A location that cannot be resolved is left as is:
+    resolved against the launch directory (see ``checkpoint_launch_dir``),
+    not one a solver changed to. A location that cannot be resolved is left
+    as is:
     the attempt then fails on it with the same error (see
     ``eval_checkpoints_dir``).
     """
@@ -65,3 +66,20 @@ def eval_checkpoints_dir_from_config(
         if layer is not None and layer.checkpoints_location is not None:
             override = layer.checkpoints_location
     return eval_checkpoints_dir(log_location, override)
+
+
+def prior_eval_checkpoints_dir(
+    log_location: str,
+    task: CheckpointConfig | None,
+    eval_: CheckpointConfig | None,
+) -> str | ValueError | None:
+    """:func:`eval_checkpoints_dir_from_config` for a prior attempt's log.
+
+    A refused location is returned rather than raised. Retries resolve every
+    prior log before any task runs, so the refusal is carried to the task's
+    startup copy and fails only that task.
+    """
+    try:
+        return eval_checkpoints_dir_from_config(log_location, task, eval_)
+    except ValueError as ex:
+        return ex

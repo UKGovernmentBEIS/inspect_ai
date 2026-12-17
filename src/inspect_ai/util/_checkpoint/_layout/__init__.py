@@ -14,6 +14,7 @@ submodule that owns them rather than widening this facade.
 from .eval_checkpoints_dir import (
     eval_checkpoints_dir,
     eval_checkpoints_dir_from_config,
+    prior_eval_checkpoints_dir,
 )
 from .sample_checkpoints_dir import (
     delete_eval_checkpoints_dir,
@@ -36,6 +37,7 @@ __all__ = [
     "delete_sample_checkpoints_dir",
     "eval_checkpoints_dir",
     "eval_checkpoints_dir_from_config",
+    "prior_eval_checkpoints_dir",
     "sample_checkpoints_dir",
     "scan_latest_committed_checkpoint",
 ]

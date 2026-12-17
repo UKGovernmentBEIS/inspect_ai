@@ -27,7 +27,7 @@ import anyio.to_thread
 from inspect_ai._util.appdirs import inspect_cache_dir
 from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import local_path
-from inspect_ai._util.log_layout import log_basename
+from inspect_ai._util.log_layout import is_single_component, log_file_stem
 from inspect_ai._util.nofollow import UnsafePathError, ensure_dir, is_link
 
 from .._async_fs import check_adoptable_dir
@@ -64,10 +64,14 @@ def check_sample_staging_dir(
 ) -> str:
     """Return the sample staging dir path, refusing one fsspec would misread.
 
+    Nothing is created, the user cache dir included.
+
     Raises:
         ValueError: The path holds ``::`` (from the cache dir or the log
             name), which fsspec reads as a chained URL, so the native checks
-            and the checkpoint metadata would use different paths.
+            and the checkpoint metadata would use different paths; or the
+            log's name is not one local path component (see
+            :func:`_eval_staging_dir`).
     """
     sample_dir = sample_staging_dir(log_location, sample_id, epoch)
     if "::" in sample_dir:
@@ -177,7 +181,21 @@ def context_dir(sample_root: str) -> str:
 
 
 def _eval_staging_dir(log_location: str) -> str:
-    return str(inspect_cache_dir("checkpoints") / log_basename(log_location))
+    """The eval staging dir: the log's name as written, under the user cache.
+
+    The cache dir is not created here; ``ensure_dir`` creates it.
+
+    Raises:
+        ValueError: The log's name is not one local path component, so it
+            would not name its own dir under the cache.
+    """
+    stem = log_file_stem(log_location)
+    if not is_single_component(stem):
+        raise ValueError(
+            f"Log name {stem!r} is not a single local path component, so it "
+            "cannot name a checkpoint staging dir."
+        )
+    return str(inspect_cache_dir("checkpoints", create=False) / stem)
 
 
 async def ensure_context_dir(sample_root: str, *, private: bool) -> str:

@@ -89,7 +89,7 @@ from inspect_ai.solver._solver import Solver, SolverSpec
 from inspect_ai.util._anyio import inner_exception
 from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._checkpoint._layout import (
-    eval_checkpoints_dir_from_config,
+    prior_eval_checkpoints_dir,
 )
 from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
     with_resolved_checkpoints_location,
@@ -1199,7 +1199,7 @@ async def dispatch_tasks(
                                     result,
                                     failed_log_info,
                                     options.task.dataset,
-                                    eval_checkpoints_dir_from_config(
+                                    prior_eval_checkpoints_dir(
                                         failed_location,
                                         options.checkpoint,
                                         options.eval_checkpoint,

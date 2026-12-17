@@ -85,7 +85,7 @@ from inspect_ai._util.file import (
     filesystem,
 )
 from inspect_ai._util.json import to_json_safe
-from inspect_ai._util.log_layout import _SHARDS_SUFFIX
+from inspect_ai._util.log_layout import _SHARDS_SUFFIX, checkpoint_launch_dir
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
 from inspect_ai._util.registry import redact_model_dicts
 from inspect_ai.agent._agent import Agent, is_agent
@@ -1387,6 +1387,7 @@ def eval_set(
         with (
             _embed_viewer(log_dir) if embed_viewer else contextlib.nullcontext(),
             scan_context(scanner, scan_id=eval_set_id, log_dir=log_dir),
+            checkpoint_launch_dir(),
         ):
             # emit start event
             run_coroutine(emit_eval_set_start(eval_set_id, log_dir))

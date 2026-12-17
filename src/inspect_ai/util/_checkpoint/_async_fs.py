@@ -16,6 +16,7 @@ import anyio.to_thread
 
 from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import filesystem, url_protocol
+from inspect_ai._util.log_layout import is_local_location
 from inspect_ai._util.nofollow import Directory, UnsafePathError, iter_files
 
 
@@ -38,8 +39,11 @@ def _mkdir_sync(path: str, exist_ok: bool) -> None:
 
 
 def is_local_path(path: str) -> bool:
-    """Whether ``path`` is on the local filesystem (a plain path or ``file://`` URI)."""
-    return not is_s3_filename(path) and filesystem(path).is_local()
+    """Whether ``path`` is on the local filesystem (a plain path or ``file://`` URI).
+
+    Decided from the spelling, so no remote client is created.
+    """
+    return is_local_location(path)
 
 
 def require_plain_local(action: str, *paths: str) -> None:

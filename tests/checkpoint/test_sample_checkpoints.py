@@ -49,9 +49,10 @@ def _staging_cache(
     """Keep the staging dirs that sample deletion clears in a test-owned cache."""
     root = tmp_path_factory.mktemp("staging-cache")
 
-    def cache_dir(subdir: str | None) -> Path:
+    def cache_dir(subdir: str | None, create: bool = True) -> Path:
         d = root / (subdir or "")
-        d.mkdir(parents=True, exist_ok=True)
+        if create:
+            d.mkdir(parents=True, exist_ok=True)
         return d
 
     monkeypatch.setattr(staging_dir_module, "inspect_cache_dir", cache_dir)
@@ -1312,3 +1313,18 @@ async def test_checkpoints_under_a_linked_log_dir_are_used(tmp_path: Path) -> No
     await delete_eval_checkpoints_dir(str(new_eval))
     assert not (real / "new.checkpoints").exists()
     assert logs.is_symlink()
+
+
+def test_remote_checks_create_no_filesystem(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deciding that a path is not local, and so not checked, creates no client."""
+    from inspect_ai.util._checkpoint import _async_fs
+
+    def no_filesystem(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a filesystem was created")
+
+    monkeypatch.setattr(_async_fs, "filesystem", no_filesystem)
+    for remote in ("s3://bucket/a.checkpoints/s__0", "gs://bucket/a.checkpoints"):
+        assert not _async_fs.is_local_path(remote)
+        _async_fs.check_adoptable_dir(remote)
+        _async_fs.check_checkpoint_tree(remote)
+    assert _async_fs.is_local_path("/logs/a.checkpoints")
