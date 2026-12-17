@@ -1,4 +1,8 @@
-from inspect_ai._sentinel._config import SentinelConfig, SentinelEntry
+from inspect_ai._sentinel._config import (
+    SentinelConfig,
+    SentinelEndpointConfig,
+    SentinelEntry,
+)
 from inspect_ai._util.deprecation import relocated_module_attribute
 from inspect_ai._util.error import EvalError, WriteConflictError
 
@@ -16,6 +20,11 @@ from ._config_update import (
     effective_generate_config,
 )
 from ._convert import convert_eval_logs
+from ._disposition import (
+    SampleSelector,
+    exclude_samples,
+    zero_samples,
+)
 from ._edit import (
     LogEdit,
     LogUpdate,
@@ -45,6 +54,8 @@ from ._file import (
     write_eval_log_async,
     write_log_dir_manifest,
 )
+from ._formats.atif import write_atif
+from ._formats.eee import EEEFiles, EEEOptions, write_eee
 from ._headline import ResolvedHeadlineMetric, headline_metric
 from ._log import (
     ConnectionLimitChange,
@@ -83,6 +94,13 @@ from ._recover import (
 from ._resolve import resolve_sample_events_data
 from ._retry import retryable_eval_logs
 from ._score import edit_score
+from ._sentinel_stats import (
+    SentinelEvalStats,
+    SentinelHumanReviewCounts,
+    SentinelRemoteStats,
+    SentinelStats,
+    SentinelStepCounts,
+)
 from ._shards._api import (
     ShardMergeResult,
     merge_eval_log_shards,
@@ -105,6 +123,7 @@ __all__ = [
     "EvalConfig",
     "SentinelConfig",
     "SentinelEntry",
+    "SentinelEndpointConfig",
     "EvalError",
     "EvalDataset",
     "EvalLog",
@@ -131,6 +150,11 @@ __all__ = [
     "EvalSpec",
     "EvalStats",
     "EvalStatus",
+    "SentinelEvalStats",
+    "SentinelHumanReviewCounts",
+    "SentinelRemoteStats",
+    "SentinelStats",
+    "SentinelStepCounts",
     "EvalLogInfo",
     "WriteEvalLogResult",
     "HeadlineMetric",
@@ -141,6 +165,10 @@ __all__ = [
     "TranscriptHistoryUnavailableError",
     "transcript",
     "convert_eval_logs",
+    "EEEFiles",
+    "EEEOptions",
+    "write_eee",
+    "write_atif",
     "list_eval_logs",
     "list_eval_logs_async",
     "read_eval_log",
@@ -174,6 +202,9 @@ __all__ = [
     "edit_eval_log",
     "invalidate_samples",
     "uninvalidate_samples",
+    "exclude_samples",
+    "zero_samples",
+    "SampleSelector",
     "recover_eval_log",
     "recoverable_eval_logs",
     "IncompleteAction",

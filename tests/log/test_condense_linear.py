@@ -21,7 +21,7 @@ buffer-to-transcript-store export (hash parity, insertion-order storage
 round-trips), and prefix matching never merges python-equal but
 JSON-distinct wire values (0 vs 0.0, True vs 1).
 
-Transcript-level call walk-cache linearity: counts mm3_hash invocations (the
+Transcript-level call walk-cache linearity: counts content_key invocations (the
 attachment-walk path bound in log/_condense) while driving a single growing
 request lineage, several interleaved or forked lineages, and the realistic
 pending/registration/completion/stamping notification shape through
@@ -110,15 +110,15 @@ def attachment_hash_counter(
 ) -> Iterator[AttachmentHashCounter]:
     """Count content hashes in the attachment-walk path (log/_condense binding)."""
     import inspect_ai.log._condense as condense
-    from inspect_ai._util.hash import mm3_hash
+    from inspect_ai._util.hash import content_key
 
     counter = AttachmentHashCounter()
 
     def counting(text: str) -> str:
         counter.hashes += 1
-        return mm3_hash(text)
+        return content_key(text)
 
-    monkeypatch.setattr(condense, "mm3_hash", counting)
+    monkeypatch.setattr(condense, "content_key", counting)
     yield counter
 
 
@@ -769,7 +769,7 @@ def test_transcript_call_condense_is_linear(
 ) -> None:
     """_process_event's call walk must hash only new content per turn.
 
-    Counts mm3_hash as bound by log/_condense (attachment_fn hashes every
+    Counts content_key as bound by log/_condense (attachment_fn hashes every
     >100-char string it attaches); a full re-walk per notification is
     O(history) hashes per turn = quadratic.
     """
@@ -930,7 +930,11 @@ def test_buffer_condense_linear_across_slot_cap(
 
     db.start_sample(EvalSampleSummary(id="s1", epoch=1, input="in", target="t"))
     tr = Transcript(bounded=True, resident_tail=100, log_model_api=True)
-    tr._subscribe(lambda e: db.log_events([SampleEvent(id="s1", epoch=1, event=e)]))
+    tr._subscribe_store(
+        lambda e, attachments: db.log_events(
+            [SampleEvent(id="s1", epoch=1, event=e)], attachments
+        )
+    )
     n_streams = _CALL_WALK_SLOTS // 2 + cap_offset  # 2 lineages/stream
     rounds = 25
     _drive_streams(tr, n_streams, rounds)
@@ -952,14 +956,16 @@ def test_buffer_condense_linear_across_notification_shape(
 ) -> None:
     """The realistic per-turn shape: pending, registration, completion, stamping.
 
-    The buffer sees raw and transcript-condensed call forms alternately;
-    prefix reuse must hold for both lineages. This guard fails on a
-    single-slot CallPoolIndex (the 2026-08-11 timeout-storm mechanism)
-    even though per-event condensing is individually linear.
+    The buffer sees each call as the transcript condensed it, so its
+    notifications share one lineage, and prefix reuse must hold across them.
     """
     db.start_sample(EvalSampleSummary(id="s1", epoch=1, input="in", target="t"))
     tr = Transcript(bounded=True, resident_tail=100, log_model_api=True)
-    tr._subscribe(lambda e: db.log_events([SampleEvent(id="s1", epoch=1, event=e)]))
+    tr._subscribe_store(
+        lambda e, attachments: db.log_events(
+            [SampleEvent(id="s1", epoch=1, event=e)], attachments
+        )
+    )
 
     history: list[ChatMessage] = []
     wire: list[dict[str, JsonValue]] = []

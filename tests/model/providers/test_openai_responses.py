@@ -1,17 +1,18 @@
 import json
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal, cast
 
 import pytest
 from test_helpers.utils import skip_if_no_openai
 
 from inspect_ai import Task, eval
 from inspect_ai._util.constants import NO_CONTENT
-from inspect_ai._util.content import ContentReasoning, ContentText
+from inspect_ai._util.content import ContentData, ContentReasoning, ContentText
 from inspect_ai.dataset import Sample
 from inspect_ai.model import GenerateConfig, ModelOutput, get_model
-from inspect_ai.model._chat_message import ChatMessageAssistant
+from inspect_ai.model._chat_message import ChatMessageAssistant, ChatMessageTool
 from inspect_ai.model._openai_responses import (
     MESSAGE_ID,
     MESSAGE_PHASE,
@@ -68,10 +69,11 @@ def test_openai_responses_assistant_messages():
 
 
 @skip_if_no_openai
-def test_openai_responses_o3_pro():
+def test_openai_responses_pro_mode():
     log = eval(
         Task(dataset=[Sample(input="Please tell me your favorite color")]),
-        model="openai/o3-pro",
+        model="openai/gpt-6.1-sol",
+        reasoning_mode="pro",
     )[0]
     assert log.status == "success"
 
@@ -79,7 +81,7 @@ def test_openai_responses_o3_pro():
 @skip_if_no_openai
 def test_openai_responses_no_store():
     log = eval(
-        Task(), model="openai/gpt-5-mini", model_args=dict(responses_store=False)
+        Task(), model="openai/gpt-6-luna", model_args=dict(responses_store=False)
     )[0]
     assert log.status == "success"
 
@@ -209,6 +211,55 @@ def test_tool_call_arguments_within_limit_cached_verbatim():
     _process_response_output_items(outputs, [])
 
     assert assistant_internal().tool_calls["call_1"]["arguments"] == raw_arguments
+
+
+def test_each_message_replays_a_call_id_with_its_own_arguments():
+    from openai.types.responses import ResponseFunctionToolCall
+
+    from inspect_ai.model._assistant_internal import init_sample_assistant_internal
+    from inspect_ai.model._openai_responses import (
+        _process_response_output_items,
+        _tool_call_items_from_assistant_message,
+    )
+
+    init_sample_assistant_internal()
+    _, [generated], _, _ = _process_response_output_items(
+        [
+            ResponseFunctionToolCall(
+                type="function_call",
+                id="fc_1",
+                call_id="call_1",
+                name="bash",
+                arguments='{"command": "ls old"}',
+            )
+        ],
+        [],
+    )
+    # an earlier message's call under the id, which approval changed
+    changed = replace(generated, arguments={"command": "ls safe"})
+
+    replayed = [
+        _tool_call_items_from_assistant_message(
+            ChatMessageAssistant(content="", tool_calls=[call])
+        )[0]
+        for call in (changed, generated)
+    ]
+
+    assert replayed == [
+        {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "bash",
+            "arguments": '{"command": "ls safe"}',
+        },
+        {
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": "bash",
+            "arguments": '{"command": "ls old"}',
+        },
+    ]
 
 
 def test_oversized_tool_call_arguments_truncated_on_cache_miss():
@@ -377,13 +428,82 @@ async def test_responses_api_null_model_falls_back_to_requested_model():
     assert output.model == "gpt-4o"
 
 
+async def test_responses_api_incomplete_content_filter_with_tool_calls():
+    """An incomplete response with content_filter preserves stop_reason and stop_details with tool calls."""
+    from openai.types.responses import Response, ResponseFunctionToolCall
+    from openai.types.responses.response import IncompleteDetails
+
+    tool_call = ResponseFunctionToolCall(
+        id="call_1",
+        call_id="call_1",
+        type="function_call",
+        name="test_tool",
+        arguments='{"arg": "value"}',
+    )
+    mock_response = Response.model_construct(
+        id="resp_content_filter_tool_calls",
+        created_at=0.0,
+        model="gpt-4o",
+        object="response",
+        output=[tool_call],
+        tools=[],
+        status="incomplete",
+        incomplete_details=IncompleteDetails(reason="content_filter"),
+    )
+
+    output, _ = await _generate_responses_with_mock(mock_response)
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output.choices[0].stop_reason == "content_filter"
+    assert output.choices[0].stop_details is not None
+    assert output.choices[0].stop_details.type == "content_filter"
+    assert (
+        output.choices[0].stop_details.explanation
+        == "Response incomplete: content_filter"
+    )
+    assert output.message.tool_calls is not None
+    assert len(output.message.tool_calls) == 1
+
+
+async def test_responses_api_incomplete_max_output_tokens_with_tool_calls():
+    """An incomplete response with max_output_tokens preserves stop_reason with tool calls."""
+    from openai.types.responses import Response, ResponseFunctionToolCall
+    from openai.types.responses.response import IncompleteDetails
+
+    tool_call = ResponseFunctionToolCall(
+        id="call_1",
+        call_id="call_1",
+        type="function_call",
+        name="test_tool",
+        arguments='{"arg": "value"}',
+    )
+    mock_response = Response.model_construct(
+        id="resp_max_tokens_tool_calls",
+        created_at=0.0,
+        model="gpt-4o",
+        object="response",
+        output=[tool_call],
+        tools=[],
+        status="incomplete",
+        incomplete_details=IncompleteDetails(reason="max_output_tokens"),
+    )
+
+    output, _ = await _generate_responses_with_mock(mock_response)
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "max_tokens"
+    assert output.choices[0].stop_reason == "max_tokens"
+    assert output.message.tool_calls is not None
+    assert len(output.message.tool_calls) == 1
+
+
 async def _generate_responses_with_mock(
     mock_response,
     config: GenerateConfig = GenerateConfig(),
     background: bool | None = None,
     capture_request: dict | None = None,
+    create_error: Exception | None = None,
 ):
-    """Run generate_responses() against a mocked client returning mock_response."""
+    """Run generate_responses() against a mocked client returning mock_response (or raising create_error)."""
     from unittest.mock import AsyncMock, MagicMock
 
     from openai._types import NOT_GIVEN
@@ -393,7 +513,9 @@ async def _generate_responses_with_mock(
 
     client = MagicMock()
     client.responses = MagicMock()
-    client.responses.create = AsyncMock(return_value=mock_response)
+    client.responses.create = AsyncMock(
+        return_value=mock_response, side_effect=create_error
+    )
 
     http_hooks = MagicMock(spec=HttpxHooks)
     http_hooks.request = MagicMock(return_value=nullcontext("req_1"))
@@ -501,6 +623,102 @@ async def test_responses_api_terminal_bio_policy_converts() -> None:
     assert model_call.error is True
 
 
+@pytest.mark.parametrize(
+    "has_output,has_usage,background",
+    [
+        pytest.param(False, False, False, id="nothing"),
+        pytest.param(False, False, True, id="nothing-background"),
+        pytest.param(True, False, False, id="output"),
+        pytest.param(False, True, False, id="usage"),
+        pytest.param(True, True, True, id="output-and-usage-background"),
+    ],
+)
+async def test_responses_api_terminal_error_rejection_and_usage(
+    has_output: bool, has_usage: bool, background: bool
+) -> None:
+    """A terminal response error carries the response's usage, and is a rejection only without output or usage."""
+    from openai.types.responses import (
+        Response,
+        ResponseError,
+        ResponseOutputMessage,
+        ResponseOutputText,
+        ResponseUsage,
+    )
+
+    blocked_response = Response.model_construct(
+        id="resp_test",
+        created_at=0.0,
+        # the served model differs from the requested one
+        model="gpt-4o-2024-08-06",
+        object="response",
+        output=[
+            ResponseOutputMessage(
+                id="msg_1",
+                content=[
+                    ResponseOutputText(annotations=[], text="par", type="output_text")
+                ],
+                role="assistant",
+                status="incomplete",
+                type="message",
+            )
+        ]
+        if has_output
+        else [],
+        tools=[],
+        usage=ResponseUsage.model_validate(
+            dict(
+                input_tokens=10,
+                input_tokens_details=dict(cache_write_tokens=0, cached_tokens=0),
+                output_tokens=3,
+                output_tokens_details=dict(reasoning_tokens=0),
+                total_tokens=13,
+            )
+        )
+        if has_usage
+        else None,
+        error=ResponseError.model_construct(
+            code="content_policy_violation",
+            message="Your prompt was blocked by our content policy.",
+        ),
+        status="failed",
+    )
+    output, _ = await _generate_responses_with_mock(
+        blocked_response, background=background
+    )
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is (not has_output and not has_usage)
+    if has_usage:
+        assert output.usage is not None
+        assert output.usage.output_tokens == 3
+        # recovered usage names the model that served it
+        assert output.model == "gpt-4o-2024-08-06"
+    else:
+        assert output.usage is None
+        assert output.model == "gpt-4o"
+
+
+async def test_responses_api_bad_request_is_rejection() -> None:
+    """A converted status error is a rejection."""
+    import httpx2
+    from openai import BadRequestError
+
+    error = BadRequestError(
+        message="blocked",
+        response=httpx2.Response(
+            status_code=400, request=httpx2.Request("POST", "https://example.com")
+        ),
+        body=dict(
+            message="Your prompt was blocked by our content policy.",
+            code="content_policy_violation",
+        ),
+    )
+    output, _ = await _generate_responses_with_mock(None, create_error=error)
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is True
+
+
 async def test_responses_api_metadata_surfaced():
     """Response-level metadata is surfaced as ModelOutput.metadata."""
     from openai.types.responses import Response
@@ -536,6 +754,55 @@ async def test_responses_api_no_metadata():
     output, _ = await _generate_responses_with_mock(mock_response)
     assert isinstance(output, ModelOutput)
     assert output.metadata is None
+
+
+def _response_with_input_transformations(reasons: list[str]) -> Any:
+    from openai.types.responses import Response
+    from openai.types.responses.response import InputTransformation
+
+    return Response.model_construct(
+        id="resp_test",
+        created_at=0.0,
+        model="gpt-6.2-sol",
+        object="response",
+        output=[],
+        tools=[],
+        status="completed",
+        input_transformations=[
+            InputTransformation.model_validate(
+                {"id": f"rs_{i}", "action": "removed", "reason": r, "type": "reasoning"}
+            )
+            for i, r in enumerate(reasons)
+        ],
+    )
+
+
+async def test_responses_api_warns_when_reasoning_removed() -> None:
+    """Reasoning the API removed from the input warns once per reason."""
+    from unittest.mock import patch
+
+    response = _response_with_input_transformations(
+        ["prefix_mismatch", "prefix_mismatch", "end_user_mismatch"]
+    )
+    with patch("inspect_ai.model._providers.openai_responses.warn_once") as mock_warn:
+        await _generate_responses_with_mock(response)
+    messages = [call.args[1] for call in mock_warn.call_args_list]
+    removed = [m for m in messages if "removed replayed reasoning" in m]
+    assert len(removed) == 2
+    assert all("gpt-6.2-sol" in m for m in removed)
+    assert any("(reason: prefix_mismatch)" in m for m in removed)
+    assert any("(reason: end_user_mismatch)" in m for m in removed)
+
+
+async def test_responses_api_no_warning_for_turn_boundary() -> None:
+    """turn_boundary removal is the model's normal behavior, so it doesn't warn."""
+    from unittest.mock import patch
+
+    response = _response_with_input_transformations(["turn_boundary"])
+    with patch("inspect_ai.model._providers.openai_responses.warn_once") as mock_warn:
+        await _generate_responses_with_mock(response)
+    messages = [call.args[1] for call in mock_warn.call_args_list]
+    assert not any("removed replayed reasoning" in m for m in messages)
 
 
 def _completed_mock_response():
@@ -769,6 +1036,119 @@ def test_chat_messages_from_compact_response():
     assert metadata["compaction_metadata"]["type"] == "openai_compact"
     assert metadata["compaction_metadata"]["id"] == "comp_123"
     assert metadata["compaction_metadata"]["encrypted_content"] == "encrypted_data_here"
+
+
+_COMPACTION_ITEMS = [
+    pytest.param(
+        {"type": "compaction", "id": "cmp_123", "encrypted_content": "encrypted"},
+        id="with an id",
+    ),
+    pytest.param(
+        {"type": "compaction", "id": None, "encrypted_content": "encrypted"},
+        id="with a null id",
+    ),
+    pytest.param(
+        {"type": "compaction", "encrypted_content": "encrypted"}, id="without an id"
+    ),
+]
+
+
+@pytest.mark.parametrize("compaction", _COMPACTION_ITEMS)
+async def test_a_compaction_item_in_input_is_read_as_the_provider_reads_one(
+    compaction: dict[str, Any],
+) -> None:
+    from openai.types.responses import CompactedResponse, ResponseCompactionItem
+
+    from inspect_ai.model import (
+        messages_from_openai_responses,
+        messages_to_openai_responses,
+    )
+    from inspect_ai.model._openai_responses import chat_messages_from_compact_response
+
+    # assistant items as clients write them, which wait to be grouped
+    items: list[Any] = [
+        {"role": "user", "content": "Earlier"},
+        {"role": "assistant", "content": "Before."},
+        compaction,
+        {"role": "assistant", "content": "After."},
+        {"role": "user", "content": "Go on"},
+    ]
+
+    messages = await messages_from_openai_responses(items, "gpt-5.4-mini")
+
+    assert [m.role for m in messages] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+    ]
+    # held as the provider holds the compaction endpoint's item, which always
+    # has an id
+    given = {"id": None, **compaction}
+    [held] = chat_messages_from_compact_response(
+        CompactedResponse.model_construct(
+            output=[ResponseCompactionItem.model_construct(**given)]
+        )
+    )
+    if "id" in compaction:
+        assert messages[2].content == held.content
+    else:
+        assert messages[2].content == [
+            ContentData(
+                data={
+                    "compaction_metadata": {
+                        "type": "openai_compact",
+                        "encrypted_content": "encrypted",
+                    }
+                }
+            )
+        ]
+    # written back as the item it was read from, in its place
+    written = await messages_to_openai_responses(messages)
+    assert [(item.get("type"), item.get("role")) for item in written] == [
+        ("message", "user"),
+        ("message", "assistant"),
+        ("compaction", None),
+        ("message", "assistant"),
+        ("message", "user"),
+    ]
+    assert dict(written[2]) == compaction
+
+
+@pytest.mark.parametrize(
+    ("compaction", "says"),
+    [
+        ({"type": "compaction", "id": "cmp_123"}, "encrypted_content must be a string"),
+        (
+            {"type": "compaction", "id": 7, "encrypted_content": "encrypted"},
+            "id must be a non-empty string or null",
+        ),
+        (
+            {"type": "compaction", "id": "", "encrypted_content": "encrypted"},
+            "id must be a non-empty string or null",
+        ),
+    ],
+    ids=["no encrypted_content", "an id that isn't a string", "an empty id"],
+)
+async def test_a_compaction_item_that_cannot_be_read_is_refused(
+    compaction: dict[str, Any], says: str
+) -> None:
+    from inspect_ai.model import messages_from_openai_responses
+
+    with pytest.raises(ValueError, match=says):
+        await messages_from_openai_responses([cast(Any, compaction)], "gpt-5.4-mini")
+
+
+def test_the_agent_bridge_still_refuses_a_compaction_item() -> None:
+    # A bridged agent's compaction item could reach a provider that can't
+    # take it, and would bypass the bridge's own compaction.
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+
+    compaction: Any = {"type": "compaction", "encrypted_content": "encrypted"}
+
+    with pytest.raises(RuntimeError, match="not supported by the agent bridge"):
+        messages_from_responses_input([compaction], tools=[])
 
 
 def test_chat_messages_from_compact_response_no_compaction_item():
@@ -1103,6 +1483,118 @@ def test_chat_messages_from_compact_response_developer_and_user_messages():
     assert isinstance(result[2].content, list)
     assert isinstance(result[2].content[0], ContentData)
     assert result[2].content[0].data["compaction_metadata"]["id"] == "comp_123"
+
+
+def _compact_response_with_user_items(items: list[Any]) -> Any:
+    from openai.types.responses import (
+        CompactedResponse,
+        ResponseCompactionItem,
+        ResponseOutputMessage,
+    )
+    from openai.types.responses.response_usage import (
+        InputTokensDetails,
+        OutputTokensDetails,
+        ResponseUsage,
+    )
+
+    # model_construct because the SDK types restrict role to "assistant" and
+    # content to output text/refusal, while the real compact endpoint echoes
+    # user messages with their input_* items
+    user_msg = ResponseOutputMessage.model_construct(
+        id="msg_user", type="message", role="user", status="completed", content=items
+    )
+    return CompactedResponse(
+        id="resp_abc",
+        created_at=1234567890,
+        object="response.compaction",
+        output=[
+            user_msg,
+            ResponseCompactionItem(
+                id="comp_123", encrypted_content="encrypted", type="compaction"
+            ),
+        ],
+        usage=ResponseUsage(
+            input_tokens=100,
+            output_tokens=50,
+            total_tokens=150,
+            input_tokens_details=InputTokensDetails(
+                cached_tokens=0, cache_write_tokens=0
+            ),
+            output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
+        ),
+    )
+
+
+def test_chat_messages_from_compact_response_user_content_edge_cases() -> None:
+    """Echoed user media with optional fields absent, a non-default detail, and a refusal."""
+    from openai.types.responses import ResponseOutputRefusal, ResponseOutputText
+
+    from inspect_ai._util.content import ContentDocument, ContentImage
+    from inspect_ai.model._chat_message import ChatMessageUser
+    from inspect_ai.model._openai_responses import chat_messages_from_compact_response
+
+    # the SDK parses input_image/input_file items as ResponseOutputText with the
+    # real `type` and the other fields as extra attributes
+    image_url = "data:image/png;base64,AAAA"
+    file_data = "data:application/pdf;base64,BBBB"
+    response = _compact_response_with_user_items(
+        [
+            ResponseOutputText.model_construct(
+                type="input_image", image_url=image_url, detail="high"
+            ),
+            ResponseOutputText.model_construct(type="input_image", image_url=image_url),
+            ResponseOutputText.model_construct(type="input_file", file_data=file_data),
+            ResponseOutputRefusal(type="refusal", refusal="no"),
+        ]
+    )
+
+    result = chat_messages_from_compact_response(response)
+
+    message = result[0]
+    assert isinstance(message, ChatMessageUser)
+    assert message.content == [
+        ContentImage(image=image_url, detail="high"),
+        ContentImage(image=image_url),
+        ContentDocument(document=file_data),
+        ContentText(text="no", refusal=True),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        pytest.param(
+            {"type": "input_audio", "data": "AAAA"}, "input_audio", id="audio"
+        ),
+        pytest.param(
+            {"type": "input_image", "file_id": "file-1"},
+            "image_url",
+            id="image-file-id",
+        ),
+        pytest.param(
+            {"type": "input_file", "file_id": "file-1"}, "file_data", id="file-id"
+        ),
+        pytest.param(
+            {"type": "input_file", "file_url": "https://x/y.pdf"},
+            "file_data",
+            id="file-url",
+        ),
+    ],
+)
+def test_chat_messages_from_compact_response_user_unsupported_content(
+    fields: dict[str, Any], message: str
+) -> None:
+    """Echoed user content Inspect cannot represent raises a clear error."""
+    from openai.types.responses import ResponseOutputText
+
+    from inspect_ai.model._openai_responses import chat_messages_from_compact_response
+
+    response = _compact_response_with_user_items(
+        [ResponseOutputText.model_construct(**fields)]
+    )
+
+    with pytest.raises(ValueError, match=message):
+        chat_messages_from_compact_response(response)
 
 
 def test_chat_messages_from_compact_response_mixed_roles():
@@ -2740,13 +3232,18 @@ async def test_responses_streaming_converts_mid_stream_safeguard_block() -> None
     assert model_call.error is True
 
 
-async def test_responses_streaming_converts_error_event_safeguard_block() -> None:
+@pytest.mark.parametrize("before_error", [None, "text_delta", "reasoning_item"])
+async def test_responses_streaming_converts_error_event_safeguard_block(
+    before_error: str | None,
+) -> None:
     """A safeguard block delivered as a ResponseErrorEvent becomes content_filter.
 
     Error events with the documented responses shape are yielded by the SDK as
     `ResponseErrorEvent` (rather than raised as `APIError`) and re-raised by
     inspect as `OpenAIResponseError`; recognized block codes must convert the
-    same way as the non-streaming 400 path.
+    same way as the non-streaming 400 path. The output is a rejection only
+    when no output (a delta, or an announced item even without text) came
+    before the error.
     """
     from unittest.mock import MagicMock
 
@@ -2755,12 +3252,16 @@ async def test_responses_streaming_converts_error_event_safeguard_block() -> Non
         Response,
         ResponseCreatedEvent,
         ResponseErrorEvent,
+        ResponseInProgressEvent,
+        ResponseOutputItemAddedEvent,
+        ResponseReasoningItem,
+        ResponseTextDeltaEvent,
     )
 
     from inspect_ai.model._providers.openai_responses import generate_responses
     from inspect_ai.model._providers.util.hooks import HttpxHooks
 
-    events = [
+    events: list[Any] = [
         ResponseCreatedEvent(
             type="response.created",
             response=Response.model_construct(
@@ -2782,6 +3283,35 @@ async def test_responses_streaming_converts_error_event_safeguard_block() -> Non
             sequence_number=1,
         ),
     ]
+    in_progress = ResponseInProgressEvent.model_construct(
+        type="response.in_progress",
+        response=events[0].response,
+        sequence_number=0,
+    )
+    if before_error == "text_delta":
+        events.insert(
+            1,
+            ResponseTextDeltaEvent(
+                content_index=0,
+                delta="par",
+                item_id="msg_1",
+                logprobs=[],
+                output_index=0,
+                sequence_number=0,
+                type="response.output_text.delta",
+            ),
+        )
+    elif before_error == "reasoning_item":
+        events.insert(
+            1,
+            ResponseOutputItemAddedEvent(
+                item=ResponseReasoningItem(id="rs_1", summary=[], type="reasoning"),
+                output_index=0,
+                sequence_number=0,
+                type="response.output_item.added",
+            ),
+        )
+    events.insert(1, in_progress)
 
     class _FakeStream:
         async def __aenter__(self) -> "_FakeStream":
@@ -2838,6 +3368,162 @@ async def test_responses_streaming_converts_error_event_safeguard_block() -> Non
     assert "blocked" in output.completion
     assert output.response_id == "resp_stream_blocked"
     assert model_call.error is True
+    assert output._rejection is (before_error is None)
+
+
+async def _generate_responses_from_events(events: list[Any]) -> Any:
+    """Run a streamed generate_responses() whose stream yields `events`."""
+    from unittest.mock import MagicMock
+
+    from openai._types import NOT_GIVEN
+
+    from inspect_ai.model._providers.openai_responses import generate_responses
+    from inspect_ai.model._providers.util.hooks import HttpxHooks
+
+    class _FakeStream:
+        async def __aenter__(self) -> "_FakeStream":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        def __aiter__(self) -> Any:
+            async def gen() -> Any:
+                for event in events:
+                    yield event
+
+            return gen()
+
+    class _FakeResponses:
+        async def create(self, **kwargs: Any) -> Any:
+            return _FakeStream()
+
+    http_hooks = MagicMock(spec=HttpxHooks)
+    http_hooks.request = MagicMock(return_value=nullcontext("req_1"))
+    http_hooks.end_request = MagicMock(return_value=None)
+    model_info = MagicMock()
+    model_info.is_o_series.return_value = False
+    model_info.is_gpt.return_value = True
+    model_info.is_gpt_5.return_value = False
+
+    client: Any = SimpleNamespace(responses=_FakeResponses())
+    return await generate_responses(
+        client=client,
+        http_hooks=http_hooks,
+        model_name="gpt-5",
+        input=[],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        background=None,
+        service_tier=None,
+        prompt_cache_key=NOT_GIVEN,
+        prompt_cache_retention=NOT_GIVEN,
+        safety_identifier=NOT_GIVEN,
+        responses_store=None,
+        synthesize_phase=False,
+        model_info=model_info,
+        batcher=None,
+        streaming=True,
+    )
+
+
+@pytest.mark.parametrize("before_failed", ["bookkeeping", "text_delta", "usage"])
+async def test_responses_streaming_failed_response_rejection_and_usage(
+    before_failed: str,
+) -> None:
+    """A stream ending in `response.failed` keeps the output seen before it, and carries the failed response's usage and serving model."""
+    from openai.types.responses import (
+        Response,
+        ResponseCreatedEvent,
+        ResponseError,
+        ResponseFailedEvent,
+        ResponseInProgressEvent,
+        ResponseQueuedEvent,
+        ResponseTextDeltaEvent,
+        ResponseUsage,
+    )
+
+    def response(status: str, **fields: Any) -> Response:
+        values: dict[str, Any] = dict(
+            id="resp_failed",
+            created_at=0.0,
+            model="gpt-5",
+            object="response",
+            output=[],
+            tools=[],
+            status=status,
+        )
+        return Response.model_construct(**(values | fields))
+
+    events: list[Any] = [
+        ResponseCreatedEvent.model_construct(
+            type="response.created", response=response("queued"), sequence_number=0
+        ),
+        ResponseQueuedEvent.model_construct(
+            type="response.queued", response=response("queued"), sequence_number=1
+        ),
+        ResponseInProgressEvent.model_construct(
+            type="response.in_progress",
+            response=response("in_progress"),
+            sequence_number=2,
+        ),
+    ]
+    if before_failed == "text_delta":
+        events.append(
+            ResponseTextDeltaEvent(
+                content_index=0,
+                delta="par",
+                item_id="msg_1",
+                logprobs=[],
+                output_index=0,
+                sequence_number=3,
+                type="response.output_text.delta",
+            )
+        )
+    usage = (
+        ResponseUsage.model_validate(
+            dict(
+                input_tokens=10,
+                input_tokens_details=dict(cache_write_tokens=0, cached_tokens=0),
+                output_tokens=3,
+                output_tokens_details=dict(reasoning_tokens=0),
+                total_tokens=13,
+            )
+        )
+        if before_failed == "usage"
+        else None
+    )
+    # the failed response has no output items, and usage only in one case
+    events.append(
+        ResponseFailedEvent.model_construct(
+            type="response.failed",
+            response=response(
+                "failed",
+                usage=usage,
+                error=ResponseError.model_construct(
+                    code="content_policy_violation",
+                    message="Your prompt was blocked by our content policy.",
+                ),
+                **({"model": "gpt-5-2025-08-07"} if usage is not None else {}),
+            ),
+            sequence_number=4,
+        )
+    )
+
+    result = await _generate_responses_from_events(events)
+    assert isinstance(result, tuple)
+    output = result[0]
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is (before_failed == "bookkeeping")
+    if usage is None:
+        assert output.usage is None
+        assert output.model == "gpt-5"
+    else:
+        assert output.usage is not None
+        assert output.usage.output_tokens == 3
+        assert output.model == "gpt-5-2025-08-07"
 
 
 @pytest.mark.parametrize(
@@ -2851,6 +3537,8 @@ async def test_responses_streaming_converts_error_event_safeguard_block() -> Non
         ("gpt-6-luna", True),
         ("gpt-6.1-sol", True),
         ("gpt-6.1-terra", True),
+        ("gpt-6.2-astra", True),
+        ("gpt-6.2-sol", True),
         ("my-gpt-6-deployment", True),
         ("gpt-35-turbo", False),
         ("gpt-4", False),
@@ -2865,6 +3553,171 @@ def test_maybe_code_interpreter_tool_model_gating(model_name, expected):
         options={"providers": {"openai": True}},
     )
     assert (maybe_code_interpreter_tool(model_name, tool) is not None) is expected
+
+
+@pytest.mark.parametrize("shape", ["string", "input_text", "output_text"])
+def test_responses_bridge_preserves_multiple_internal_blocks(shape: str) -> None:
+    from typing import cast
+
+    from openai.types.responses import ResponseInputItemParam
+
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+    from inspect_ai.model._internal import content_internal_tag
+
+    text = (
+        '<think signature="sig">reasoning</think>first'
+        + content_internal_tag({"a": 1})
+        + content_internal_tag({"b": 2})
+        + "last"
+    )
+    item = cast(
+        ResponseInputItemParam,
+        (
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            }
+            if shape == "output_text"
+            else {
+                "role": "assistant",
+                "content": [{"type": "input_text", "text": text}]
+                if shape == "input_text"
+                else text,
+            }
+        ),
+    )
+    [message] = messages_from_responses_input([item], tools=[])
+    assert isinstance(message.content, list)
+    assert message.content == [
+        ContentReasoning(reasoning="reasoning", signature="sig"),
+        ContentText(text="first", internal={"a": 1}),
+        ContentText(text="", internal={"b": 2}),
+        ContentText(text="last"),
+    ]
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("serialized", [False, True])
+@pytest.mark.parametrize(
+    "texts", [["first", "second"], ["first", "middle", "first"], ["first", "", "last"]]
+)
+def test_responses_bridge_replays_distinct_blocks_with_shared_state(
+    duplicate: bool,
+    serialized: bool,
+    texts: list[str],
+) -> None:
+    from typing import Any, cast
+
+    from openai.types.responses import ResponseInputItemParam
+    from pydantic import JsonValue
+
+    from inspect_ai.agent._bridge.responses_impl import (
+        messages_from_responses_input,
+        responses_output_items_from_assistant_message,
+    )
+    from inspect_ai.model._internal import content_internal_tag
+    from inspect_ai.model._openai_responses import MESSAGE_ID
+
+    internal: dict[str, JsonValue] = {MESSAGE_ID: "msg_shared"}
+    text = "".join(text + content_internal_tag(internal) for text in texts)
+    item = cast(ResponseInputItemParam, {"role": "assistant", "content": text})
+    items = (
+        [
+            cast(ResponseInputItemParam, output.model_dump())
+            for output in responses_output_items_from_assistant_message(
+                ChatMessageAssistant(
+                    content=[
+                        ContentText(text=text, internal=internal) for text in texts
+                    ]
+                )
+            )
+        ]
+        if serialized
+        else [item]
+    )
+    [message] = messages_from_responses_input(
+        items * 2 if duplicate else items, tools=[]
+    )
+    assert message.content == [
+        ContentText(text=text, internal=internal) for text in texts
+    ]
+    assert isinstance(message, ChatMessageAssistant)
+    [replayed_item] = _openai_input_items_from_chat_message_assistant(message)
+    replayed = cast(dict[str, Any], replayed_item)
+    assert replayed["type"] == "message"
+    assert replayed["id"] == "msg_shared"
+    assert [part["text"] for part in replayed["content"]] == texts
+
+
+@pytest.mark.parametrize("text", ["first", ""])
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("with_ids", [False, True])
+def test_responses_bridge_replay_preserves_text_separated_by_reasoning(
+    text: str, duplicate: bool, with_ids: bool
+) -> None:
+    from typing import cast
+
+    from openai.types.responses import ResponseInputItemParam
+
+    from inspect_ai.agent._bridge.responses_impl import (
+        messages_from_responses_input,
+        responses_output_items_from_assistant_message,
+    )
+
+    original = ChatMessageAssistant(
+        content=[
+            ContentText(text=text, internal={MESSAGE_ID: "msg_shared"}),
+            ContentReasoning(reasoning="middle"),
+            ContentText(text=text, internal={MESSAGE_ID: "msg_shared"}),
+        ]
+    )
+    items = [
+        cast(ResponseInputItemParam, output.model_dump())
+        for output in responses_output_items_from_assistant_message(original)
+    ]
+    assert len(items) == 3
+    if not with_ids:
+        items = [
+            cast(
+                ResponseInputItemParam,
+                {key: value for key, value in item.items() if key != "id"},
+            )
+            for item in items
+        ]
+    [restored] = messages_from_responses_input(
+        items * 2 if duplicate else items, tools=[]
+    )
+    assert restored.content == original.content
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_responses_bridge_replay_preserves_trailing_plain_text(duplicate: bool) -> None:
+    from typing import cast
+
+    from openai.types.responses import ResponseInputItemParam
+    from pydantic import JsonValue
+
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+    from inspect_ai.model._internal import content_internal_tag
+
+    internal: dict[str, JsonValue] = {MESSAGE_ID: "msg_shared"}
+    item = cast(
+        ResponseInputItemParam,
+        {
+            "role": "assistant",
+            "content": "first" + content_internal_tag(internal) + "last",
+        },
+    )
+    [message] = messages_from_responses_input(
+        [item, item] if duplicate else [item], tools=[]
+    )
+    assert message.content == [
+        ContentText(text="first", internal=internal),
+        ContentText(text="last"),
+    ]
 
 
 def test_responses_api_provider_ids_logged_without_raw_calls(tmp_path) -> None:
@@ -2941,4 +3794,447 @@ def test_responses_api_provider_ids_logged_without_raw_calls(tmp_path) -> None:
     assert event.request_ids == [
         ModelRequestId(id="req_rate_limited", header="x-request-id", status=429),
         ModelRequestId(id="req_ok", header="x-request-id", status=200),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("execution", "provider_call_id"), [("server", None), ("client", "call_search")]
+)
+async def test_tool_search_followup_preserves_execution(
+    execution: Literal["server", "client"], provider_call_id: str | None
+) -> None:
+    import httpx2
+    from openai import DefaultAsyncHttpxClient
+    from openai.types.responses import FunctionToolParam
+
+    from inspect_ai.agent._bridge.responses_impl import tool_from_responses_tool
+    from inspect_ai.model import messages_from_openai_responses
+    from inspect_ai.model._openai_responses import init_sample_openai_assistant_internal
+
+    init_sample_openai_assistant_internal()
+    item_id = "tsc_catalog"
+    tool = tool_from_responses_tool(
+        {"type": "tool_search", "execution": execution},
+        web_search_providers={},
+        code_execution_providers={},
+        allow_remote_mcp=False,
+    )
+    assert tool is not None
+    requests: list[dict[str, Any]] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/v1/responses"
+        requests.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_catalog",
+                "object": "response",
+                "created_at": 0,
+                "model": "gpt-5.4",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "tool_search_call",
+                        "id": item_id,
+                        "call_id": provider_call_id,
+                        "execution": execution,
+                        "arguments": {"paths": ["catalog"]},
+                        "status": "completed",
+                    }
+                ],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+            request=request,
+        )
+
+    discovered_tool = FunctionToolParam(
+        type="function",
+        name="read_catalog",
+        parameters={"type": "object", "properties": {}},
+        strict=False,
+    )
+    async with get_model(
+        "openai/gpt-5.4",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        first = await model.generate("Find catalog tools", tools=[tool])
+        assert first.message.tool_calls is not None
+        [search] = first.message.tool_calls
+        assert search.id == (provider_call_id or item_id)
+
+        messages = await messages_from_openai_responses(
+            [
+                {
+                    "type": "tool_search_call",
+                    "id": "tsc_bridge",
+                    "call_id": search.id,
+                    "execution": "client",
+                    "arguments": {"paths": ["catalog", "inventory"]},
+                    "status": "completed",
+                },
+                {
+                    "type": "tool_search_output",
+                    "call_id": search.id,
+                    "execution": "client",
+                    "tools": [discovered_tool],
+                    "status": "completed",
+                },
+            ]
+        )
+        await model.generate(messages, tools=[tool])
+
+    call, output = requests[-1]["input"]
+    assert call["type"] == "tool_search_call"
+    assert call["execution"] == execution
+    assert call.get("call_id") == provider_call_id
+    assert "id" not in call
+    assert call["arguments"] == {"paths": ["catalog", "inventory"]}
+    assert output["type"] == "tool_search_output"
+    assert (output["execution"], output["call_id"]) == (execution, provider_call_id)
+    assert output["tools"] == [discovered_tool]
+
+
+def test_tool_call_id_repeated_in_a_response_caches_no_item():
+    from openai.types.responses import ResponseFunctionToolCall
+
+    from inspect_ai.model._assistant_internal import init_sample_assistant_internal
+    from inspect_ai.model._openai_responses import (
+        _process_response_output_items,
+        assistant_internal,
+    )
+
+    init_sample_assistant_internal()
+    outputs = [
+        ResponseFunctionToolCall(
+            type="function_call",
+            id=f"fc_{n}",
+            call_id="call_shared",
+            name="bash",
+            arguments=f'{{"command": "ls {n}"}}',
+        )
+        for n in range(2)
+    ]
+    _process_response_output_items(outputs, [])
+
+    assert "call_shared" not in assistant_internal().tool_calls
+
+
+def test_an_unchanged_computer_call_replays_its_item_without_safety_checks():
+    from inspect_ai.model._openai_responses import _replayed_item
+    from inspect_ai.tool._tool_call import ToolCall
+
+    # as a live response dumps it: no `pending_safety_checks` or `status`
+    item: Any = {
+        "type": "computer_call",
+        "id": "cu_1",
+        "call_id": "call_computer",
+        "actions": [{"type": "screenshot"}],
+    }
+    call = ToolCall(
+        id="call_computer",
+        function="computer",
+        arguments={"actions": [{"action": "screenshot"}]},
+    )
+
+    assert _replayed_item(dict(item), call) == item
+
+
+@pytest.mark.parametrize(
+    "lacks",
+    [("pending_safety_checks",), ("pending_safety_checks", "status")],
+    ids=["as the API writes it", "as it replays, without a status too"],
+)
+async def test_a_computer_call_without_safety_checks_is_read(
+    lacks: tuple[str, ...],
+) -> None:
+    from inspect_ai.model import messages_from_openai_responses
+
+    item: Any = {
+        "type": "computer_call",
+        "id": "cu_1",
+        "call_id": "call_computer",
+        "status": "completed",
+        "actions": [{"type": "screenshot"}],
+        "pending_safety_checks": [],
+    }
+    for field in lacks:
+        del item[field]
+    sent: Any = dict(item)
+
+    messages = await messages_from_openai_responses(
+        [{"role": "user", "content": "hi"}, sent], "gpt-5.4-mini"
+    )
+
+    assistant = messages[-1]
+    assert isinstance(assistant, ChatMessageAssistant)
+    [call] = assistant.tool_calls or []
+    assert (call.id, call.function) == ("call_computer", "computer")
+    assert call.arguments == {"actions": [{"action": "screenshot"}]}
+    # the item isn't given what it lacks
+    assert sent == item
+
+
+@pytest.mark.parametrize(
+    "raw", ['{"command":   "ls"}', '{"command": "ls"', "ls -la", "2024-01-01"]
+)
+def test_an_unchanged_function_call_replays_its_item(raw: str) -> None:
+    from inspect_ai.model._call_tools import parse_tool_call
+    from inspect_ai.model._openai_responses import _replayed_item
+    from inspect_ai.tool._tool_params import ToolParam, ToolParams
+
+    item: Any = {
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "bash",
+        "arguments": raw,
+    }
+
+    # as the Responses parse makes the call, with its tools
+    bash = ToolInfo(
+        name="bash",
+        description="Run a command.",
+        parameters=ToolParams(properties={"command": ToolParam(type="string")}),
+    )
+    call = parse_tool_call("call_1", "bash", raw, [bash])
+
+    assert _replayed_item(dict(item), call) == item
+
+
+def test_a_changed_call_whose_arguments_json_cant_encode_replays_no_item() -> None:
+    import datetime
+
+    from inspect_ai.model._openai_responses import _replayed_item
+    from inspect_ai.tool._tool_call import ToolCall
+
+    item: Any = {
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "bash",
+        "arguments": "2024-01-01",
+    }
+    call = ToolCall(
+        id="call_1", function="bash", arguments={"day": datetime.date(2024, 1, 2)}
+    )
+
+    # the call replays from itself
+    assert _replayed_item(item, call) is None
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        # int() rejects the coordinate
+        {"actions": [{"action": "left_click", "coordinate": ["10px", "20"]}]},
+        # no `actions` list
+        {"action": "left_click", "coordinate": [1, 2]},
+    ],
+    ids=["coordinate", "no_actions"],
+)
+async def test_a_computer_call_that_cant_replay_natively_replays_with_its_result_as_a_function(
+    arguments: dict[str, Any],
+) -> None:
+    from openai.types.responses import ResponseComputerToolCall
+
+    from inspect_ai.model._assistant_internal import init_sample_assistant_internal
+    from inspect_ai.model._openai_responses import (
+        assistant_internal,
+        openai_responses_inputs,
+    )
+    from inspect_ai.model._providers._openai_computer_use import (
+        tool_call_from_openai_computer_tool_call,
+    )
+    from inspect_ai.tool._tool_call import ToolCall
+
+    init_sample_assistant_internal()
+    item: Any = {
+        "type": "computer_call",
+        "id": "cu_1",
+        "call_id": "call_c",
+        "actions": [{"type": "click", "button": "left", "x": 1, "y": 2}],
+        "pending_safety_checks": [],
+        "status": "completed",
+    }
+    assistant_internal().tool_calls["call_c"] = cast(Any, dict(item))
+    generated = tool_call_from_openai_computer_tool_call(
+        ResponseComputerToolCall.model_validate(item)
+    )
+    # arguments approval or a filter gave the call, then the call proposed again
+    changed = ToolCall(id="call_c", function="computer", arguments=arguments)
+    result = ChatMessageTool(content="ok", tool_call_id="call_c", function="computer")
+
+    items: list[Any] = await openai_responses_inputs(
+        [
+            ChatMessageAssistant(content="", tool_calls=[changed]),
+            result,
+            ChatMessageAssistant(content="", tool_calls=[generated]),
+            result,
+        ]
+    )
+
+    assert [item["type"] for item in items] == [
+        "function_call",
+        "function_call_output",
+        "computer_call",
+        "computer_call_output",
+    ]
+    # serializing leaves the sample's replay state as it was
+    assert assistant_internal().tool_calls["call_c"] == item
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("reasoning_id", [None, "bridge_reasoning"])
+def test_responses_bridge_preserves_idless_text_around_reasoning(
+    duplicate: bool,
+    reasoning_id: str | None,
+) -> None:
+    from typing import cast
+
+    from openai.types.responses import ResponseInputItemParam
+    from pydantic import JsonValue
+
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+    from inspect_ai.model._internal import content_internal_tag
+
+    state: dict[str, JsonValue] = {MESSAGE_ID: "msg_shared"}
+    items = cast(
+        list[ResponseInputItemParam],
+        [
+            {"role": "assistant", "content": "first" + content_internal_tag(state)},
+            {
+                "type": "message",
+                "id": reasoning_id,
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "<think>middle</think>",
+                        "annotations": [],
+                    }
+                ],
+            }
+            if reasoning_id is not None
+            else {"role": "assistant", "content": "<think>middle</think>"},
+            {"role": "assistant", "content": "first" + content_internal_tag(state)},
+        ],
+    )
+    [restored] = messages_from_responses_input(
+        items * 2 if duplicate else items, tools=[]
+    )
+    assert restored.content == [
+        ContentText(text="first", internal=state),
+        ContentReasoning(reasoning="middle"),
+        ContentText(text="first", internal=state),
+    ]
+
+
+def test_responses_bridge_preserves_idless_text_around_distinct_tool_calls() -> None:
+    from typing import cast
+
+    from openai.types.responses import ResponseInputItemParam
+    from pydantic import JsonValue
+
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+    from inspect_ai.model._internal import content_internal_tag
+
+    state: dict[str, JsonValue] = {MESSAGE_ID: "msg_shared"}
+    items = cast(
+        list[ResponseInputItemParam],
+        [
+            {"role": "assistant", "content": "first" + content_internal_tag(state)},
+            {
+                "type": "function_call",
+                "call_id": "call1",
+                "name": "one",
+                "arguments": "{}",
+            },
+            {"role": "assistant", "content": "first" + content_internal_tag(state)},
+            {
+                "type": "function_call",
+                "call_id": "call2",
+                "name": "two",
+                "arguments": "{}",
+            },
+        ],
+    )
+    [restored] = messages_from_responses_input(items, tools=[])
+    assert restored.content == [ContentText(text="first", internal=state)] * 2
+    assert isinstance(restored, ChatMessageAssistant)
+    assert restored.tool_calls is not None
+    assert [call.id for call in restored.tool_calls] == ["call1", "call2"]
+
+
+@pytest.mark.parametrize("refusal", [False, True])
+def test_responses_bridge_output_part_preserves_multiple_internal_blocks(
+    refusal: bool,
+) -> None:
+    from typing import cast
+
+    from openai.types.responses import ResponseInputItemParam
+
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+    from inspect_ai.model._internal import content_internal_tag
+
+    text = (
+        "first"
+        + content_internal_tag({"a": 1})
+        + "second"
+        + content_internal_tag({"b": 2})
+    )
+    item = cast(
+        ResponseInputItemParam,
+        {
+            "type": "message",
+            "id": "bridge1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+                {"type": "refusal", "refusal": text}
+                if refusal
+                else {"type": "output_text", "text": text, "annotations": []}
+            ],
+        },
+    )
+    [restored] = messages_from_responses_input([item], tools=[])
+    assert restored.content == [
+        ContentText(text="first", internal={"a": 1}, refusal=True if refusal else None),
+        ContentText(
+            text="second", internal={"b": 2}, refusal=True if refusal else None
+        ),
+    ]
+
+
+@pytest.mark.parametrize("with_ids", [False, True])
+def test_responses_bridge_replays_surrogate_internal_state(with_ids: bool) -> None:
+    from typing import cast
+
+    from openai.types.responses import ResponseInputItemParam
+
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+    from inspect_ai.model._internal import content_internal_tag
+
+    values = ["msg \ud800", "msg \\ud800"]
+    items = [
+        cast(
+            ResponseInputItemParam,
+            {
+                "role": "assistant",
+                "content": "same" + content_internal_tag({"id": value}),
+                **({"id": f"item_{index}"} if with_ids else {}),
+            },
+        )
+        for index, value in enumerate(values)
+    ]
+    [message] = messages_from_responses_input(items * 2, tools=[])
+    assert message.content == [
+        ContentText(text="same", internal={"id": value}) for value in values
     ]

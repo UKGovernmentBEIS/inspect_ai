@@ -66,7 +66,7 @@
 				var wb = 1 << 10 + (dat[5] >> 3);
 				ws = wb + (wb >> 3) * (dat[5] & 7);
 			}
-			if (ws > 2145386496) err$1(1);
+			if (ws > 0x7fe00000) err$1(1);
 			var buf = new u8$1((w == 1 ? fss || ws : w ? 0 : ws) + 12);
 			buf[0] = 1, buf[4] = 4, buf[8] = 8;
 			return {
@@ -313,8 +313,8 @@
 		0,
 		16843009,
 		50528770,
-		134678020,
-		202050057,
+		0x8070604,
+		0xc0b0a09,
 		269422093
 	])).buffer, 0, 36);
 	var llbl = /*#__PURE__ */ b2bl(llb, 0);
@@ -329,9 +329,9 @@
 		0,
 		16843009,
 		50528770,
-		117769220,
-		185207048,
-		252579084,
+		0x7050404,
+		0xb0a0908,
+		0xf0e0d0c,
 		16
 	])).buffer, 0, 53);
 	var mlbl = /*#__PURE__ */ b2bl(mlb, 3);
@@ -606,7 +606,7 @@
 		};
 		return Decompress;
 	}();
-	// ../../node_modules/.pnpm/fflate@0.8.3/node_modules/fflate/esm/browser.js
+	// ../../node_modules/.pnpm/fflate@0.8.4/node_modules/fflate/esm/browser.js
 	var u8 = Uint8Array;
 	var u16 = Uint16Array;
 	var i32 = Int32Array;
@@ -786,11 +786,12 @@
 		,
 		"no callback",
 		"invalid UTF-8 data",
-		"extra field too long",
+		"invalid extra field",
 		"date not in range 1980-2099",
 		"filename too long",
 		"stream finishing",
-		"invalid zip data"
+		"invalid zip data",
+		"comment too long"
 	];
 	var err = function(ind, msg, nt) {
 		var e = new Error(msg || ec[ind]);
@@ -800,11 +801,11 @@
 		return e;
 	};
 	var inflt = function(dat, st, buf, dict) {
-		var sl = dat.length, dl = dict ? dict.length : 0;
-		if (!sl || st.f && !st.l) return buf || new u8(0);
-		var noBuf = !buf;
-		var resize = noBuf || st.i != 2;
-		var noSt = st.i;
+		var sl = dat.length, dl = dict ? dict.length : 0, tbts = sl * 8;
+		var noBuf = !buf, fst = st.i;
+		var resize = noBuf || fst != 2;
+		var final = st.f || 0, pos = st.p || 0, bt = st.b || 0, lm = st.l, dm = st.d, lbt = st.m, dbt = st.n;
+		if (!sl || final && !lm) return noBuf ? new u8(0) : buf.subarray(0, st.b || 0);
 		if (noBuf) buf = new u8(sl * 3);
 		var cbuf = function(l) {
 			var bl = buf.length;
@@ -814,8 +815,6 @@
 				buf = nbuf;
 			}
 		};
-		var final = st.f || 0, pos = st.p || 0, bt = st.b || 0, lm = st.l, dm = st.d, lbt = st.m, dbt = st.n;
-		var tbts = sl * 8;
 		do {
 			if (!lm) {
 				final = bits(dat, pos, 1);
@@ -824,11 +823,11 @@
 				if (!type) {
 					var s = shft(pos) + 4, l = dat[s - 4] | dat[s - 3] << 8, t = s + l;
 					if (t > sl) {
-						if (noSt) err(0);
+						if (fst) err(0);
 						break;
 					}
 					if (resize) cbuf(bt + l);
-					buf.set(dat.subarray(s, t), bt);
+					buf.set(dat.subarray(s, Math.min(t, s + buf.length - bt)), bt);
 					st.b = bt += l, st.p = pos = t * 8, st.f = final;
 					continue;
 				} else if (type == 1) lm = flrm, dm = fdrm, lbt = 9, dbt = 5;
@@ -862,7 +861,7 @@
 					dm = hMap(dt, dbt, 1);
 				} else err(1);
 				if (pos > tbts) {
-					if (noSt) err(0);
+					if (fst) err(0);
 					break;
 				}
 			}
@@ -873,7 +872,7 @@
 				var c = lm[bits16(dat, pos) & lms], sym = c >> 4;
 				pos += c & 15;
 				if (pos > tbts) {
-					if (noSt) err(0);
+					if (fst) err(0);
 					break;
 				}
 				if (!c) err(2);
@@ -897,7 +896,7 @@
 						dt += bits16(dat, pos) & (1 << b) - 1, pos += b;
 					}
 					if (pos > tbts) {
-						if (noSt) err(0);
+						if (fst) err(0);
 						break;
 					}
 					if (resize) cbuf(bt + 131072);
@@ -912,7 +911,7 @@
 			}
 			st.l = lm, st.p = lpos, st.b = bt, st.f = final;
 			if (lm) final = 1, st.m = lbt, st.d = dm, st.n = dbt;
-		} while (!final);
+		} while (!final && (resize || bt < buf.length));
 		return bt != buf.length && noBuf ? slc(buf, 0, bt) : buf.subarray(0, bt);
 	};
 	var et = /*#__PURE__*/ new u8(0);
@@ -946,7 +945,12 @@
 			var bts = this.s.b;
 			var dt = inflt(this.p, this.s, this.o);
 			this.ondata(slc(dt, bts, this.s.b), this.d);
-			this.o = slc(dt, this.s.b - 32768), this.s.b = this.o.length;
+			this.o = new u8(dt.buffer, dt.byteOffset);
+			if (this.s.b > 262144) {
+				var w = this.o.subarray(this.s.b - 32768, this.s.b);
+				if (this.o.length > 0xfffff) this.o = new u8(524288);
+				this.o.set(w), this.s.b = 32768;
+			}
 			this.p = slc(this.p, this.s.p / 8 | 0), this.s.p &= 7;
 		};
 		/**
@@ -1002,7 +1006,7 @@
 		* Maximum history allocation allowed by the viewer (2^25 = 32 MiB).
 		*/
 		const MAX_WINDOW_LOG = 25;
-		const MAX_HISTORY_WORK = 34359738368;
+		const MAX_HISTORY_WORK = 0x800000000;
 		const MAX_FRAME_BLOCK_COUNT = 1e6;
 		/**
 		* Error thrown when zstd data uses a window size too large for fzstd.
@@ -1039,7 +1043,7 @@
 				requireBytes(4);
 				const magic = view.getUint32(offset, true);
 				offset += 4;
-				if ((magic & 4294967280) === 407710288) {
+				if ((magic & 0xfffffff0) === 407710288) {
 					requireBytes(4);
 					const size = view.getUint32(offset, true);
 					offset += 4;
@@ -1047,7 +1051,7 @@
 					offset += size;
 					continue;
 				}
-				if (magic !== 4247762216) throw new Error("Invalid zstd frame");
+				if (magic !== 0xfd2fb528) throw new Error("Invalid zstd frame");
 				requireBytes(1);
 				const descriptor = view.getUint8(offset++);
 				const singleSegment = (descriptor & 32) !== 0;

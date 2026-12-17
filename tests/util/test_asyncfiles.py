@@ -46,10 +46,12 @@ from inspect_ai._util.asyncfiles import (
     _s3_upload_fileobj_async,
     get_async_filesystem,
     s3_bucket_and_key,
+    s3_read_file_suffix,
     s3_write_file_streaming,
 )
 from inspect_ai._util.error import WriteConflictError
 from inspect_ai._util.file import filesystem, to_uri
+from inspect_ai._util.nofollow import is_temp_name
 
 S3_BUCKET = "s3://test-bucket"
 
@@ -877,6 +879,28 @@ async def test_list_dir_s3_returns_files_and_prefixes_from_one_listing(
     assert listing.files[0].size == 2 and listing.files[0].etag
     assert listing.dirs == [f"{S3_BUCKET}/list_dir/sub"]
     assert empty.files == [] and empty.dirs == []
+
+
+async def test_list_s3_keys_lists_every_object_with_directory_markers(
+    mock_s3: None,
+) -> None:
+    import boto3
+
+    s3 = boto3.client("s3")
+    for key in ("keys/", "keys/a.eval", "keys/sub/", "keys/sub/b", "keys-x/c"):
+        s3.put_object(Bucket="test-bucket", Key=key, Body=b"")
+
+    async with AsyncFilesystem() as fs:
+        keys = await fs.list_s3_keys(f"{S3_BUCKET}/keys")
+        with pytest.raises(ValueError, match="Not an S3 URL"):
+            await fs.list_s3_keys("/tmp/keys")
+
+    assert sorted(keys) == [
+        f"{S3_BUCKET}/keys/",
+        f"{S3_BUCKET}/keys/a.eval",
+        f"{S3_BUCKET}/keys/sub/",
+        f"{S3_BUCKET}/keys/sub/b",
+    ]
 
 
 # =============================================================================
@@ -2095,6 +2119,167 @@ async def test_get_file_local() -> None:
         assert dst.read_bytes() == test_data
 
 
+def _link_to_outside(tmp_path: Path, link: Path) -> Path:
+    target = tmp_path / "outside"
+    target.write_bytes(b"outside")
+    try:
+        link.symlink_to(target)
+    except OSError as ex:
+        pytest.skip(f"cannot create symbolic links here: {ex}")
+    return target
+
+
+@pytest.mark.parametrize("source", ["local", "memory"])
+async def test_get_file_replaces_link_at_destination(
+    tmp_path: Path, source: str
+) -> None:
+    """A link at the destination is replaced, not written through."""
+    if source == "local":
+        src = str(tmp_path / "src.bin")
+        Path(src).write_bytes(b"payload")
+    else:
+        from inspect_ai._util.file import file
+
+        src = "memory://get_file_link/src.bin"
+        with file(src, "wb") as f:
+            f.write(b"payload")
+    dst = tmp_path / "dst.bin"
+    target = _link_to_outside(tmp_path, dst)
+
+    async with AsyncFilesystem() as fs:
+        await fs.get_file(src, str(dst))
+
+    assert target.read_bytes() == b"outside"
+    assert not dst.is_symlink()
+    assert dst.read_bytes() == b"payload"
+    assert not [p for p in tmp_path.iterdir() if is_temp_name(p.name)]
+
+
+async def test_get_file_failure_leaves_destination(tmp_path: Path) -> None:
+    dst = tmp_path / "dst.bin"
+    dst.write_bytes(b"existing")
+
+    async with AsyncFilesystem() as fs:
+        with pytest.raises(FileNotFoundError):
+            await fs.get_file(str(tmp_path / "missing.bin"), str(dst))
+
+    assert dst.read_bytes() == b"existing"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["dst.bin"]
+
+
+async def test_get_file_to_file_uri(tmp_path: Path) -> None:
+    from inspect_ai._util.file import file
+
+    src = "memory://get_file_uri/src.bin"
+    with file(src, "wb") as f:
+        f.write(b"payload")
+    dst = tmp_path / "dst.bin"
+
+    async with AsyncFilesystem() as fs:
+        await fs.get_file(src, dst.as_uri())
+        assert dst.read_bytes() == b"payload"
+
+        dst.write_bytes(b"existing")
+        with pytest.raises(FileNotFoundError):
+            await fs.get_file("memory://get_file_uri/missing.bin", dst.as_uri())
+
+    assert dst.read_bytes() == b"existing"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["dst.bin"]
+
+
+async def test_get_file_expands_home_in_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    # Windows expands ~ from USERPROFILE, POSIX from HOME
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert os.path.expanduser("~") == str(home)
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"payload")
+
+    async with AsyncFilesystem() as fs:
+        await fs.get_file(str(src), "~/dst.bin")
+        assert (home / "dst.bin").read_bytes() == b"payload"
+
+        with pytest.raises(FileNotFoundError):
+            await fs.get_file(str(tmp_path / "missing.bin"), "~/dst.bin")
+
+    assert (home / "dst.bin").read_bytes() == b"payload"
+    assert os.listdir(home) == ["dst.bin"]
+
+
+async def test_get_and_copy_file_accept_long_destination_names(
+    tmp_path: Path,
+) -> None:
+    """The temp file's name does not extend the destination's."""
+    from inspect_ai._util.file import file
+
+    name = "d" * 225
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"local")
+    remote = "memory://get_file_long/src.bin"
+    with file(remote, "wb") as f:
+        f.write(b"remote")
+
+    async with AsyncFilesystem() as fs:
+        await fs.copy_file(str(src), str(tmp_path / name))
+        assert (tmp_path / name).read_bytes() == b"local"
+        await fs.get_file(remote, str(tmp_path / name))
+        assert (tmp_path / name).read_bytes() == b"remote"
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([name, "src.bin"])
+
+
+async def test_copy_file_local_replaces_link_at_destination(tmp_path: Path) -> None:
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"payload")
+    dst = tmp_path / "dst.bin"
+    target = _link_to_outside(tmp_path, dst)
+
+    async with AsyncFilesystem() as fs:
+        await fs.copy_file(str(src), str(dst))
+
+    assert target.read_bytes() == b"outside"
+    assert not dst.is_symlink()
+    assert dst.read_bytes() == b"payload"
+    assert not [p for p in tmp_path.iterdir() if is_temp_name(p.name)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+@pytest.mark.parametrize(
+    "method,source",
+    [("get_file", "local"), ("get_file", "memory"), ("copy_file", "local")],
+)
+async def test_replacing_destination_keeps_its_mode(
+    tmp_path: Path, method: str, source: str
+) -> None:
+    """A 0600 destination stays 0600 under umask 022."""
+    from inspect_ai._util.file import file
+
+    if source == "local":
+        src = str(tmp_path / "src.bin")
+        Path(src).write_bytes(b"payload")
+    else:
+        src = f"memory://keeps_mode_{method}/src.bin"
+        with file(src, "wb") as f:
+            f.write(b"payload")
+    dst = tmp_path / "dst.bin"
+    dst.write_bytes(b"existing")
+    dst.chmod(0o600)
+
+    old_umask = os.umask(0o022)
+    try:
+        async with AsyncFilesystem() as fs:
+            await getattr(fs, method)(src, str(dst))
+    finally:
+        os.umask(old_umask)
+
+    assert dst.read_bytes() == b"payload"
+    assert dst.stat().st_mode & 0o777 == 0o600
+
+
 def test_get_file_s3(mock_s3: None) -> None:
     """get_file downloads an S3 source to a local destination."""
     test_data = b"\xcd" * (10 * 1024 * 1024)  # 10MB, spans two 8MB ranged GETs
@@ -2250,6 +2435,45 @@ def test_non_missing_s3_client_error_still_raises(monkeypatch) -> None:
                 await fs.read_file("s3://bucket/denied.eval")
 
     asyncio.run(run())
+
+
+# =============================================================================
+# Tests for reading a zero-byte S3 object
+# =============================================================================
+
+
+async def test_empty_s3_object_suffix_read_reports_size_zero(mock_s3: None) -> None:
+    """A suffix read of a zero-byte S3 object returns empty data and size 0.
+
+    S3 and moto answer the suffix range with a 200 without Content-Range.
+    The sync boto3 helper is otherwise only reached by the trio variant.
+    """
+    s3_path = f"{S3_BUCKET}/empty_test/empty.eval"
+
+    async with AsyncFilesystem() as fs:
+        await fs.write_file(s3_path, b"")
+
+        suffix = await fs.read_file_suffix(s3_path, 100)
+        assert (suffix.data, suffix.file_size) == (b"", 0)
+        assert suffix.etag is not None
+
+        bucket, key = s3_bucket_and_key(s3_path)
+        sync_suffix = s3_read_file_suffix(fs.s3_client(), bucket, key, 100)
+        assert (sync_suffix.data, sync_suffix.file_size) == (b"", 0)
+        assert sync_suffix.etag == suffix.etag
+
+
+async def test_empty_s3_object_zip_read_raises_eocd_not_found(mock_s3: None) -> None:
+    """AsyncZipReader over a zero-byte S3 object raises the missing-EOCD error."""
+    from inspect_ai._util.async_zip import AsyncZipReader
+
+    s3_path = f"{S3_BUCKET}/empty_test/empty-zip.eval"
+
+    async with AsyncFilesystem() as fs:
+        await fs.write_file(s3_path, b"")
+        reader = AsyncZipReader(fs, s3_path)
+        with pytest.raises(ValueError, match="EOCD not found"):
+            await reader.entries()
 
 
 # =============================================================================
@@ -2949,7 +3173,7 @@ async def test_get_file_replaces_read_only_local_file(
         await fs.get_file("s3://test-bucket/get/config", str(target))
 
     assert target.read_bytes() == b"new"
-    assert not list(tmp_path.glob("*.part"))
+    assert os.listdir(tmp_path) == ["config"]
 
 
 async def test_copy_file_s3_to_s3(mock_s3: None) -> None:
@@ -3797,6 +4021,7 @@ class _GeneratedObject:
         self.etag = '"generated"'
         self.in_flight = 0
         self.max_in_flight = 0
+        self.after_range: Callable[[], None] = lambda: None
 
     def head(self, IfMatch: str, **kwargs: Any) -> dict[str, Any]:
         assert IfMatch == self.etag
@@ -3805,7 +4030,9 @@ class _GeneratedObject:
     def range(self, Range: str, IfMatch: str) -> bytes:
         assert IfMatch == self.etag
         start, end = (int(v) for v in Range.removeprefix("bytes=").split("-"))
-        return b"\x01" * (end + 1 - start)
+        data = b"\x01" * (end + 1 - start)
+        self.after_range()
+        return data
 
 
 class _GeneratedSyncClient:
@@ -3851,9 +4078,27 @@ class _GeneratedAsyncBody:
         pass
 
 
+def _traced_bytes_under(filename: str) -> int:
+    """Bytes tracemalloc holds for allocations with `filename` on their stack."""
+    snapshot = tracemalloc.take_snapshot().filter_traces(
+        [tracemalloc.Filter(True, filename, all_frames=True)]
+    )
+    return sum(trace.size for trace in snapshot.traces)
+
+
+@pytest.mark.parametrize("interference", [False, True])
 async def test_get_file_if_match_memory_is_bounded_by_ranges(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, interference: bool
 ) -> None:
+    """Memory held by the download stays bounded by its concurrent ranges.
+
+    tracemalloc's peak counts every thread in the process, including threads
+    that earlier tests left running, so the download's memory is sampled
+    after each range is generated, from snapshots filtered to allocations
+    made under `asyncfiles`. `interference` holds an allocation as large as
+    the object on another thread, and on asyncio delays each AnyIO worker
+    after it reports its result, as a busy machine can.
+    """
     import inspect_ai._util.asyncfiles as asyncfiles
 
     chunk = 256 * 1024
@@ -3862,24 +4107,54 @@ async def test_get_file_if_match_memory_is_bounded_by_ranges(
     monkeypatch.setattr(asyncfiles, "_s3_transfer_config", lambda: config)
     obj = _GeneratedObject(64 * chunk + 100)
     local = tmp_path / "out.bin"
+    peak = 0
+
+    def sample() -> None:
+        nonlocal peak
+        peak = max(peak, _traced_bytes_under(asyncfiles.__file__))
+
+    obj.after_range = sample
+
+    allocated = threading.Event()
+    release = threading.Event()
+
+    def hold_allocation() -> None:
+        held = bytearray(obj.size)
+        allocated.set()
+        release.wait(timeout=60)
+        del held
+
+    holder = threading.Thread(target=hold_allocation)
+    if interference and current_async_backend() == "asyncio":
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.current_thread()
+        call_soon_threadsafe = loop.call_soon_threadsafe
+
+        def delayed_call_soon_threadsafe(*args: Any, **kwargs: Any) -> Any:
+            handle = call_soon_threadsafe(*args, **kwargs)
+            if threading.current_thread() is not loop_thread:
+                time.sleep(0.1)
+            return handle
+
+        monkeypatch.setattr(loop, "call_soon_threadsafe", delayed_call_soon_threadsafe)
 
     async with AsyncFilesystem() as fs:
         monkeypatch.setattr(
             fs, "s3_client_async", AsyncMock(return_value=_GeneratedAsyncClient(obj))
         )
         monkeypatch.setattr(fs, "s3_client", lambda: _GeneratedSyncClient(obj))
-        # tracemalloc counts every thread: let the module's moto server finish
-        # requests that earlier tests left in flight
-        for thread in threading.enumerate():
-            if thread.name.endswith("(process_request_thread)"):
-                thread.join(timeout=10)
-        tracemalloc.start()
+        tracemalloc.start(10)
         try:
+            if interference:
+                holder.start()
+                assert allocated.wait(timeout=10)
             await fs.get_file_if_match(
                 f"{S3_BUCKET}/generated", str(local), "generated"
             )
-            _, peak = tracemalloc.get_traced_memory()
         finally:
+            release.set()
+            if holder.is_alive():
+                holder.join(timeout=10)
             tracemalloc.stop()
 
     assert local.stat().st_size == obj.size
@@ -4271,8 +4546,9 @@ async def test_repeated_native_cancel_still_waits_for_the_backend(
         gated_fs.release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-    assert gated_fs.children_pending == 0
-    assert local.read_bytes() == _PAYLOAD
+    assert (gated_fs.children_pending, gated_fs.late_writes) == (0, 0)
+    # the download finished into a temp file, which the cancellation discards
+    assert list(tmp_path.iterdir()) == []
 
 
 async def test_async_fsspec_reads_overlap(gated_fs: _GatedFS) -> None:
@@ -4297,7 +4573,8 @@ async def test_cancelled_get_file_waits_for_backend_child_tasks(
     assert scope.cancelled_caught
     assert not gated_fs.backend_cancelled
     assert (gated_fs.children_pending, gated_fs.late_writes) == (0, 0)
-    assert local.read_bytes() == _PAYLOAD
+    # the download finished into a temp file, which the cancellation discards
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.timeout(30, method="thread")

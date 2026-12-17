@@ -1,44 +1,60 @@
 import contextlib
 import functools
 import pathlib
-from typing import Any, Iterator
+import zipfile
+from typing import Any, AsyncIterator, Iterator
 
+import anyio
 import pydantic
 import pytest
 from test_helpers.utils import skip_if_no_openai
 
-from inspect_ai import score
+from inspect_ai import Task, eval_async, score
 from inspect_ai._eval.score import (
     ScoreAction,
     _get_updated_events,
     _get_updated_scores,
+    _score_name,
+    named_scorers_from_log_header,
     resolve_scorers,
     score_async,
+    score_names_from_log_header,
 )
+from inspect_ai._sentinel._sidecar._task import MONITOR_STATE_COPY
 from inspect_ai.dataset import Sample
 from inspect_ai.event._event import Event
+from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._input import InputEvent
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._sample_init import SampleInitEvent
+from inspect_ai.event._sandbox import SandboxEvent
 from inspect_ai.event._score import ScoreEvent
+from inspect_ai.event._span import SpanBeginEvent, SpanEndEvent
+from inspect_ai.event._tool import ToolEvent
+from inspect_ai.event._tree import EventTreeSpan, event_sequence, event_tree
 from inspect_ai.log import (
     EvalLog,
     EvalSample,
     Transcript,
+    recompute_metrics,
+    write_eval_log_async,
 )
+from inspect_ai.log._edit import ProvenanceData
 from inspect_ai.log._file import read_eval_log, read_eval_log_async
+from inspect_ai.log._score import edit_score
 from inspect_ai.log._transcript import init_transcript
 from inspect_ai.model import ChatCompletionChoice, GenerateConfig, ModelOutput
 from inspect_ai.model._chat_message import (
     ChatMessageAssistant,
     ChatMessageUser,
 )
-from inspect_ai.scorer import accuracy
-from inspect_ai.scorer._metric import SampleScore, Score
+from inspect_ai.scorer import accuracy, exact, includes, match
+from inspect_ai.scorer._metric import SampleScore, Score, ScoreEdit
 from inspect_ai.scorer._scorer import Scorer, scorer
 from inspect_ai.scorer._target import Target
 from inspect_ai.solver._task_state import TaskState
 from inspect_ai.util._span import span
+from inspect_ai.util._store import store_from_events
 
 
 class UpdatedScoresTestCase(pydantic.BaseModel):
@@ -280,6 +296,580 @@ async def test_get_updated_events(test_case: UpdatedEventsTestCase):
     assert (
         existing_scorers_span == updated_scorers_span
     ) is not test_case.expected_new_scorer_span
+
+
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+def test_get_updated_events_preserves_interleaved_order(action: ScoreAction) -> None:
+    """Rescoring must not reorder unrelated events whose recorded order differs from span-tree flattening."""
+    react_begin = SpanBeginEvent(
+        id="react-span",
+        parent_id=None,
+        type="agent",
+        name="react",
+        span_id="react-span",
+    )
+    tool_begin = SpanBeginEvent(
+        id="tool-span",
+        parent_id="react-span",
+        type="tool",
+        name="python",
+        span_id="tool-span",
+    )
+    # Recorded inside tool-span's boundaries, but belonging to parent react-span
+    tool_ev = ToolEvent(
+        id="call-1", function="python", arguments={}, span_id="react-span"
+    )
+    sandbox_ev = SandboxEvent(action="exec", cmd="python3.13", span_id="tool-span")
+    tool_end = SpanEndEvent(id="tool-span", span_id="tool-span")
+    react_end = SpanEndEvent(id="react-span", span_id="react-span")
+
+    old_scorers_begin = SpanBeginEvent(
+        id="old-scorers",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="old-scorers",
+    )
+    old_scorer_begin = SpanBeginEvent(
+        id="old-scorer",
+        parent_id="old-scorers",
+        type="scorer",
+        name="old",
+        span_id="old-scorer",
+    )
+    old_score = ScoreEvent(score=Score(value=0.1), target="t", span_id="old-scorer")
+    old_scorer_end = SpanEndEvent(id="old-scorer", span_id="old-scorer")
+    old_scorers_end = SpanEndEvent(id="old-scorers", span_id="old-scorers")
+    trailing = InfoEvent(source="after", data="keep", span_id=None)
+
+    prefix: list[Event] = [
+        react_begin,
+        tool_begin,
+        tool_ev,
+        sandbox_ev,
+        tool_end,
+        react_end,
+    ]
+    old_scorer_block: list[Event] = [
+        old_scorers_begin,
+        old_scorer_begin,
+        old_score,
+        old_scorer_end,
+        old_scorers_end,
+    ]
+    existing_events: list[Event] = [*prefix, *old_scorer_block, trailing]
+
+    # Confirm the tree/flatten round-trip would have reordered this transcript.
+    assert list(event_sequence(event_tree(existing_events))) != existing_events
+
+    new_scorers_begin = SpanBeginEvent(
+        id="new-scorers",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="new-scorers",
+    )
+    new_scorer_begin = SpanBeginEvent(
+        id="new-scorer",
+        parent_id="new-scorers",
+        type="scorer",
+        name="new",
+        span_id="new-scorer",
+    )
+    new_score = ScoreEvent(score=Score(value=0.9), target="t", span_id="new-scorer")
+    new_scorer_end = SpanEndEvent(id="new-scorer", span_id="new-scorer")
+    new_scorers_end = SpanEndEvent(id="new-scorers", span_id="new-scorers")
+    new_events: list[Event] = [
+        new_scorers_begin,
+        new_scorer_begin,
+        new_score,
+        new_scorer_end,
+        new_scorers_end,
+    ]
+
+    sample = EvalSample(id="1", epoch=1, input="in", target="t", events=existing_events)
+    updated = _get_updated_events(sample, new_events, action=action)
+
+    if action == "append":
+        assert updated == [
+            *prefix,
+            old_scorers_begin,
+            old_scorer_begin,
+            old_score,
+            old_scorer_end,
+            new_scorer_begin.model_copy(update={"parent_id": "old-scorers"}),
+            new_score,
+            new_scorer_end,
+            old_scorers_end,
+            trailing,
+        ]
+    else:
+        assert updated == [*prefix, *new_events, trailing]
+    # the appended events are copies; new_events is left as it was
+    assert new_scorer_begin.parent_id == "new-scorers"
+
+
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+def test_get_updated_events_preserves_interleaved_in_scorers_and_new_events(
+    action: ScoreAction,
+) -> None:
+    """Unrelated events interleaved with old scorers and interleaved events inside new_events keep their order."""
+    old_scorers_begin = SpanBeginEvent(
+        id="old-scorers",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="old-scorers",
+    )
+    old_score = ScoreEvent(score=Score(value=0.1), target="t", span_id="old-scorers")
+    unrelated_mid = InfoEvent(source="mid", data="unrelated", span_id=None)
+    old_scorers_end = SpanEndEvent(id="old-scorers", span_id="old-scorers")
+    existing_events: list[Event] = [
+        old_scorers_begin,
+        old_score,
+        unrelated_mid,
+        old_scorers_end,
+    ]
+
+    new_scorers_begin = SpanBeginEvent(
+        id="new-scorers",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="new-scorers",
+    )
+    new_scorer_begin = SpanBeginEvent(
+        id="new-scorer",
+        parent_id="new-scorers",
+        type="scorer",
+        name="tool-scorer",
+        span_id="new-scorer",
+    )
+    scorer_tool_begin = SpanBeginEvent(
+        id="scorer-tool",
+        parent_id="new-scorer",
+        type="tool",
+        name="check",
+        span_id="scorer-tool",
+    )
+    scorer_tool_ev = ToolEvent(
+        id="call-2", function="check", arguments={}, span_id="new-scorer"
+    )
+    scorer_sandbox_ev = SandboxEvent(
+        action="exec", cmd="echo ok", span_id="scorer-tool"
+    )
+    scorer_tool_end = SpanEndEvent(id="scorer-tool", span_id="scorer-tool")
+    new_score = ScoreEvent(score=Score(value=1.0), target="t", span_id="new-scorer")
+    new_scorer_end = SpanEndEvent(id="new-scorer", span_id="new-scorer")
+    new_scorers_end = SpanEndEvent(id="new-scorers", span_id="new-scorers")
+    new_inner: list[Event] = [
+        new_scorer_begin,
+        scorer_tool_begin,
+        scorer_tool_ev,
+        scorer_sandbox_ev,
+        scorer_tool_end,
+        new_score,
+        new_scorer_end,
+    ]
+    new_events: list[Event] = [new_scorers_begin, *new_inner, new_scorers_end]
+
+    assert list(event_sequence(event_tree(existing_events))) != existing_events
+    assert list(event_sequence(event_tree(new_events))) != new_events
+
+    sample = EvalSample(id="1", epoch=1, input="in", target="t", events=existing_events)
+    updated = _get_updated_events(sample, new_events, action=action)
+
+    if action == "append":
+        assert updated == [
+            old_scorers_begin,
+            old_score,
+            unrelated_mid,
+            # only the direct child of the dropped wrapper is reparented
+            new_scorer_begin.model_copy(update={"parent_id": "old-scorers"}),
+            *new_inner[1:],
+            old_scorers_end,
+        ]
+    else:
+        assert updated == [*new_events, unrelated_mid]
+
+
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+@pytest.mark.parametrize("children_kind", ["empty", "nested"])
+def test_get_updated_events_unclosed_scorers_span(
+    action: ScoreAction, children_kind: str
+) -> None:
+    """An unclosed scorers span (empty or with nested child span) updates in place before trailing events."""
+    old_scorers_begin = SpanBeginEvent(
+        id="old-scorers",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="old-scorers",
+    )
+    old_children: list[Event]
+    if children_kind == "empty":
+        old_children = []
+    else:
+        old_child_begin = SpanBeginEvent(
+            id="old-scorer",
+            parent_id="old-scorers",
+            type="scorer",
+            name="old",
+            span_id="old-scorer",
+        )
+        old_score = ScoreEvent(score=Score(value=0.1), target="t", span_id="old-scorer")
+        old_child_end = SpanEndEvent(id="old-scorer", span_id="old-scorer")
+        old_children = [old_child_begin, old_score, old_child_end]
+    trailing = InfoEvent(source="after", data="keep", span_id=None)
+    existing_events: list[Event] = [old_scorers_begin, *old_children, trailing]
+
+    new_scorers_begin = SpanBeginEvent(
+        id="new-scorers",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="new-scorers",
+    )
+    new_score = ScoreEvent(score=Score(value=0.8), target="t", span_id="new-scorers")
+    new_scorers_end = SpanEndEvent(id="new-scorers", span_id="new-scorers")
+    new_events: list[Event] = [new_scorers_begin, new_score, new_scorers_end]
+
+    sample = EvalSample(id="1", epoch=1, input="in", target="t", events=existing_events)
+    updated = _get_updated_events(sample, new_events, action=action)
+
+    if action == "append":
+        assert updated == [
+            old_scorers_begin,
+            *old_children,
+            new_score.model_copy(update={"span_id": "old-scorers"}),
+            trailing,
+        ]
+        # the appended event is a copy; new_events is left as it was
+        assert new_score.span_id == "new-scorers"
+    else:
+        assert updated == [*new_events, trailing]
+
+
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+def test_get_updated_events_nested_and_multiple_scorers_spans(
+    action: ScoreAction,
+) -> None:
+    """Only the final scorers span is modified, including when nested inside an outer span."""
+    outer_begin = SpanBeginEvent(
+        id="outer", parent_id=None, type="wrapper", name="outer", span_id="outer"
+    )
+    first_scorers_begin = SpanBeginEvent(
+        id="scorers-1",
+        parent_id="outer",
+        type="scorers",
+        name="scorers",
+        span_id="scorers-1",
+    )
+    first_score = ScoreEvent(score=Score(value=0.2), target="t", span_id="scorers-1")
+    first_scorers_end = SpanEndEvent(id="scorers-1", span_id="scorers-1")
+    middle = InfoEvent(source="mid", data="between", span_id="outer")
+    final_scorers_begin = SpanBeginEvent(
+        id="scorers-2",
+        parent_id="outer",
+        type="scorers",
+        name="scorers",
+        span_id="scorers-2",
+    )
+    final_score = ScoreEvent(score=Score(value=0.4), target="t", span_id="scorers-2")
+    final_scorers_end = SpanEndEvent(id="scorers-2", span_id="scorers-2")
+    outer_end = SpanEndEvent(id="outer", span_id="outer")
+
+    prefix: list[Event] = [
+        outer_begin,
+        first_scorers_begin,
+        first_score,
+        first_scorers_end,
+        middle,
+    ]
+    existing_events: list[Event] = [
+        *prefix,
+        final_scorers_begin,
+        final_score,
+        final_scorers_end,
+        outer_end,
+    ]
+
+    new_scorers_begin = SpanBeginEvent(
+        id="scorers-new",
+        parent_id=None,
+        type="scorers",
+        name="scorers",
+        span_id="scorers-new",
+    )
+    new_score = ScoreEvent(score=Score(value=0.9), target="t", span_id="scorers-new")
+    new_scorers_end = SpanEndEvent(id="scorers-new", span_id="scorers-new")
+    new_events: list[Event] = [new_scorers_begin, new_score, new_scorers_end]
+
+    sample = EvalSample(id="1", epoch=1, input="in", target="t", events=existing_events)
+    updated = _get_updated_events(sample, new_events, action=action)
+
+    final_children: list[Event]
+    if action == "append":
+        final_children = [
+            final_score,
+            new_score.model_copy(update={"span_id": "scorers-2"}),
+        ]
+        assert updated == [
+            *prefix,
+            final_scorers_begin,
+            *final_children,
+            final_scorers_end,
+            outer_end,
+        ]
+    else:
+        final_children = [new_score]
+        assert updated == [
+            *prefix,
+            new_scorers_begin.model_copy(update={"parent_id": "outer"}),
+            *final_children,
+            new_scorers_end,
+            outer_end,
+        ]
+        # the replacement begin is a copy; new_events is left as it was
+        assert new_scorers_begin.parent_id is None
+
+    # both scorers spans stay inside `outer`, with nothing left at the root
+    (outer,) = event_tree(updated)
+    assert isinstance(outer, EventTreeSpan)
+    scorers_spans = [c for c in outer.children if isinstance(c, EventTreeSpan)]
+    assert [s.id for s in scorers_spans] == [
+        "scorers-1",
+        "scorers-2" if action == "append" else "scorers-new",
+    ]
+    assert scorers_spans[-1].children == final_children
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_get_updated_events_consecutive_appends_preserve_chronological_order(
+    closed: bool,
+) -> None:
+    """Two consecutive append rescores stay in chronological order inside the original scorers span, closed or not."""
+    old_begin = SpanBeginEvent(
+        id="s0", parent_id=None, type="scorers", name="scorers", span_id="s0"
+    )
+    old_score = ScoreEvent(score=Score(value=0.1), target="t", span_id="s0")
+    old_end = SpanEndEvent(id="s0", span_id="s0")
+
+    a1_begin = SpanBeginEvent(
+        id="s1", parent_id=None, type="scorers", name="scorers", span_id="s1"
+    )
+    a1_score = ScoreEvent(score=Score(value=0.5), target="t", span_id="s1")
+    a1_end = SpanEndEvent(id="s1", span_id="s1")
+
+    a2_begin = SpanBeginEvent(
+        id="s2", parent_id=None, type="scorers", name="scorers", span_id="s2"
+    )
+    a2_score = ScoreEvent(score=Score(value=0.9), target="t", span_id="s2")
+    a2_end = SpanEndEvent(id="s2", span_id="s2")
+    trailing = InfoEvent(source="after", data="keep", span_id=None)
+
+    old_end_events: list[Event] = [old_end] if closed else []
+    sample = EvalSample(
+        id="1",
+        epoch=1,
+        input="in",
+        target="t",
+        events=[old_begin, old_score, *old_end_events, trailing],
+    )
+    after_first = _get_updated_events(
+        sample, [a1_begin, a1_score, a1_end], action="append"
+    )
+    sample_after_first = sample.model_copy(update={"events": after_first})
+    after_second = _get_updated_events(
+        sample_after_first, [a2_begin, a2_score, a2_end], action="append"
+    )
+    assert after_second == [
+        old_begin,
+        old_score,
+        a1_score.model_copy(update={"span_id": "s0"}),
+        a2_score.model_copy(update={"span_id": "s0"}),
+        *old_end_events,
+        trailing,
+    ]
+
+
+def test_get_updated_events_append_empty_and_missing_wrapper() -> None:
+    """Appending empty new_events is a no-op; missing scorers wrapper raises ValueError."""
+    old_begin = SpanBeginEvent(
+        id="s0", parent_id=None, type="scorers", name="scorers", span_id="s0"
+    )
+    old_end = SpanEndEvent(id="s0", span_id="s0")
+    sample = EvalSample(
+        id="1", epoch=1, input="in", target="t", events=[old_begin, old_end]
+    )
+    assert _get_updated_events(sample, [], action="append") == [old_begin, old_end]
+    with pytest.raises(ValueError, match="scorers"):
+        _get_updated_events(
+            sample,
+            [InfoEvent(source="bad", data="no-span", span_id=None)],
+            action="append",
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+async def test_score_preserves_interleaved_event_order(
+    action: ScoreAction, tmp_path: pathlib.Path
+) -> None:
+    """End-to-end eval_async with a real tool call followed by score_async preserves pre-scorer order."""
+    from inspect_ai.model import get_model
+    from inspect_ai.solver import generate, use_tools
+    from inspect_ai.tool import tool
+
+    @tool
+    def ping() -> Any:
+        async def execute(label: str) -> str:
+            """Return pong with a nested event inside the tool span.
+
+            Args:
+                label: Label to echo.
+            """
+            from inspect_ai.log._transcript import transcript
+
+            transcript().info(f"inside-{label}")
+            return f"pong:{label}"
+
+        return execute
+
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[
+            ModelOutput.for_tool_call(
+                model="mockllm/model",
+                tool_name="ping",
+                tool_arguments={"label": "ok"},
+            ),
+            ModelOutput.from_content(model="mockllm/model", content="a"),
+        ],
+    )
+    task = Task(
+        dataset=[Sample(id="1", input="q", target="a")],
+        solver=[use_tools(ping()), generate()],
+        scorer=exact(),
+    )
+    (log,) = await eval_async(
+        task, model=model, log_samples=True, log_dir=str(tmp_path)
+    )
+    assert log.samples is not None
+    orig_events = list(log.samples[0].events)
+
+    # Confirm the real tool execution produced an event order that span-tree flattening would alter.
+    assert list(event_sequence(event_tree(orig_events))) != orig_events
+
+    orig_scorers_idx = next(
+        i
+        for i, ev in enumerate(orig_events)
+        if isinstance(ev, SpanBeginEvent)
+        and ev.type == "scorers"
+        and ev.name == "scorers"
+    )
+    orig_scorers_span = orig_events[orig_scorers_idx]
+    assert isinstance(orig_scorers_span, SpanBeginEvent)
+    pre_scorer_events = orig_events[:orig_scorers_idx]
+
+    scored = await score_async(
+        log=log, scorers=[match()], action=action, model="mockllm/model"
+    )
+    assert scored.samples is not None
+    scored_events = scored.samples[0].events
+
+    # Every pre-scorer event must remain untouched in exact recorded order.
+    assert [e.uuid for e in scored_events[:orig_scorers_idx]] == [
+        e.uuid for e in pre_scorer_events
+    ]
+
+    tail = scored_events[orig_scorers_idx:]
+    tail_scores = [e for e in tail if isinstance(e, ScoreEvent)]
+    if action == "append":
+        assert isinstance(tail[0], SpanBeginEvent)
+        assert tail[0].id == orig_scorers_span.id
+        assert isinstance(tail[-1], SpanEndEvent)
+        assert tail[-1].id == orig_scorers_span.id
+        assert [s.scorer for s in tail_scores] == ["exact", "match"]
+    else:
+        assert isinstance(tail[0], SpanBeginEvent)
+        assert tail[0].type == "scorers" and tail[0].name == "scorers"
+        assert tail[0].id != orig_scorers_span.id
+        assert isinstance(tail[-1], SpanEndEvent)
+        assert tail[-1].id == tail[0].id
+        assert [s.scorer for s in tail_scores] == ["match"]
+
+
+async def _exact_scored_log(log_dir: pathlib.Path) -> EvalLog:
+    """A one-sample log scored by `exact()`."""
+    from inspect_ai.model import get_model
+    from inspect_ai.solver import generate
+
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[ModelOutput.from_content(model="mockllm/model", content="a")],
+    )
+    task = Task(
+        dataset=[Sample(id="1", input="q", target="a")],
+        solver=[generate()],
+        scorer=exact(),
+    )
+    (log,) = await eval_async(task, model=model, log_samples=True, log_dir=str(log_dir))
+    return log
+
+
+@pytest.mark.anyio
+async def test_score_append_twice_keeps_store_written_by_rescoring_scorers(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Store keys written by rescoring scorers are rebuilt from the events after two appends."""
+
+    @scorer(metrics=[accuracy()])
+    def writes_first() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            state.store.set("first", 1)
+            return Score(value=1)
+
+        return score
+
+    @scorer(metrics=[accuracy()])
+    def writes_second() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            state.store.set("second", 2)
+            return Score(value=1)
+
+        return score
+
+    log = await _exact_scored_log(tmp_path)
+    once = await score_async(
+        log=log, scorers=[writes_first()], action="append", model="mockllm/model"
+    )
+    assert once.samples is not None
+    assert store_from_events(once.samples[0].events).get("first") == 1
+
+    twice = await score_async(
+        log=once, scorers=[writes_second()], action="append", model="mockllm/model"
+    )
+    assert twice.samples is not None
+    rebuilt = store_from_events(twice.samples[0].events)
+    assert (rebuilt.get("first"), rebuilt.get("second")) == (1, 2)
+
+
+@pytest.mark.anyio
+async def test_score_overwrite_after_append_removes_the_appended_scores(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An overwrite after an append replaces the appended scores with the rest of the scorers span."""
+    log = await _exact_scored_log(tmp_path)
+    appended = await score_async(
+        log=log, scorers=[match()], action="append", model="mockllm/model"
+    )
+    overwritten = await score_async(
+        log=appended, scorers=[includes()], action="overwrite", model="mockllm/model"
+    )
+    assert overwritten.samples is not None
+    events = overwritten.samples[0].events
+    assert [e.scorer for e in events if isinstance(e, ScoreEvent)] == ["includes"]
 
 
 LOGS_DIR = pathlib.Path(__file__).parents[1] / "scorer/logs"
@@ -1305,6 +1895,19 @@ def test_score_logs_log_model_base_url(
     assert f"base URL {LOG_BASE_URL}" in caplog.text
 
 
+def test_log_model_record_redacts_url_credentials(scorer_file: pathlib.Path) -> None:
+    from inspect_ai._eval.score import log_model_record
+
+    # a log written before base URL credentials were redacted
+    log = _scorer_log("name", task_file=scorer_file)
+    log.eval.model_base_url = "https://user:SECRET@scoring.invalid/v1?api-key=SECRET"
+
+    assert log_model_record(log) == (
+        "Scoring model mockllm/model from the log, "
+        "base URL https://<redacted>@scoring.invalid/v1?api-key=<redacted>."
+    )
+
+
 def test_records_escape_control_characters_from_the_log(
     scorer_file: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1336,3 +1939,1120 @@ def test_score_command_help_says_trusted_logs_only() -> None:
     help_text = " ".join(result.output.split())
     assert "Only run it on logs you trust." in help_text
     assert "the log's metrics are rebuilt without importing its task file" in help_text
+
+
+def _named_scorers() -> dict[str, Scorer]:
+    """Two `match` scorers under caller-chosen names."""
+    return {
+        "accuracy_strict": match(location="end"),
+        "accuracy_loose": match(location="begin"),
+    }
+
+
+def _score_with_named_scorers() -> EvalLog:
+    """`LOG_SCORED` rescored by `_named_scorers()`."""
+    # match never calls a model, so name mockllm to keep this running without an
+    # API key (score() otherwise resolves the header model and would raise).
+    return score(
+        log=read_eval_log(LOG_SCORED),
+        scorers=_named_scorers(),
+        model="mockllm/model",
+    )
+
+
+async def _score_async_with_named_scorers() -> EvalLog:
+    """`LOG_SCORED` rescored by `_named_scorers()` through `score_async()`."""
+    return await score_async(
+        await read_eval_log_async(LOG_SCORED),
+        _named_scorers(),
+        model="mockllm/model",
+    )
+
+
+def _score_entries(log: EvalLog) -> list[dict[str, Any]]:
+    """Name, scorer, params, reducer, metrics and metadata of each result entry."""
+    assert log.results is not None
+    return [
+        entry.model_dump(
+            include={"name", "scorer", "params", "reducer", "metrics", "metadata"}
+        )
+        for entry in log.results.scores
+    ]
+
+
+def _reductions(log: EvalLog) -> list[dict[str, Any]]:
+    """Each sample reduction, with its score name and reduced values."""
+    assert log.reductions is not None
+    return [reduction.model_dump() for reduction in log.reductions]
+
+
+def _sample_score_keys(log: EvalLog) -> list[list[str]]:
+    """Score names on each sample."""
+    assert log.samples is not None
+    keys: list[list[str]] = []
+    for sample in log.samples:
+        assert sample.scores is not None
+        keys.append(list(sample.scores))
+    return keys
+
+
+def test_score_dict_uses_keys_as_score_names() -> None:
+    """Dict keys name the scores, next to existing scores of the same scorer."""
+    expected = ["match", "accuracy_strict", "accuracy_loose"]
+
+    log = read_eval_log(LOG_SCORED)
+    scorers = {
+        "accuracy_strict": match(location="end"),
+        "accuracy_loose": match(location="begin"),
+    }
+
+    # match never calls a model, so name mockllm to keep this running without an
+    # API key (score() otherwise resolves the header model and would raise).
+    scored_log = score(log=log, scorers=scorers, model="mockllm/model")
+
+    assert scored_log.samples is not None
+    for sample in scored_log.samples:
+        assert sample.scores is not None
+        assert list(sample.scores) == expected
+
+    assert scored_log.results is not None
+    assert [(s.name, s.scorer) for s in scored_log.results.scores] == [
+        (name, name) for name in expected
+    ]
+
+    assert scored_log.eval.scorers is not None
+    header = scored_log.eval.scorers
+    assert [s.name for s in header] == ["match"] * len(expected)
+    assert [s.score_name for s in header] == [None, *expected[1:]]
+    assert not any(s.metadata for s in header)
+
+
+async def test_score_dict_names_survive_recompute_metrics() -> None:
+    """Recomputing metrics keeps the score names a dict of scorers gave."""
+    scored = await _score_async_with_named_scorers()
+    entries = _score_entries(scored)
+    reductions = _reductions(scored)
+    keys = _sample_score_keys(scored)
+
+    recompute_metrics(scored)
+
+    assert _score_entries(scored) == entries
+    assert _reductions(scored) == reductions
+    assert _sample_score_keys(scored) == keys
+
+
+async def test_score_dict_names_survive_rescoring_from_log() -> None:
+    """Rescoring a log with scorers rebuilt from its header keeps the score names."""
+    scored = await _score_async_with_named_scorers()
+    rebuilt = named_scorers_from_log_header(scored, resolve_scorers(scored))
+    rescored = await score_async(
+        scored, rebuilt, action="overwrite", model="mockllm/model"
+    )
+    assert [entry["name"] for entry in _score_entries(rescored)] == [
+        "match",
+        "accuracy_strict",
+        "accuracy_loose",
+    ]
+
+
+async def test_score_dict_name_already_in_log_is_error() -> None:
+    """A dict key naming a score already in the log is an error when appending."""
+    with pytest.raises(ValueError, match="already in the log: match"):
+        await score_async(
+            log=await read_eval_log_async(LOG_SCORED),
+            scorers={"match": match(location="begin")},
+            model="mockllm/model",
+            action="append",
+        )
+
+
+async def test_score_dict_empty_name_is_error() -> None:
+    """An empty dict key is an error."""
+    with pytest.raises(ValueError, match="must be non-empty strings: ''"):
+        await score_async(
+            log=await read_eval_log_async(LOG_SCORED),
+            scorers={"": match(location="begin")},
+            model="mockllm/model",
+        )
+
+
+@pytest.mark.parametrize("extension", ["eval", "json"])
+async def test_score_dict_names_round_trip_through_log_file(
+    tmp_path: pathlib.Path, extension: str
+) -> None:
+    """Score names are written to and read from the header's `score_name`."""
+    scored = await _score_async_with_named_scorers()
+    location = tmp_path / f"scored.{extension}"
+    await write_eval_log_async(scored, location)
+
+    header = await read_eval_log_async(location, header_only=True)
+    reloaded = await read_eval_log_async(location)
+    recompute_metrics(reloaded)
+
+    assert header.eval.scorers is not None
+    assert [s.score_name for s in header.eval.scorers] == [
+        None,
+        "accuracy_strict",
+        "accuracy_loose",
+    ]
+    assert _score_entries(reloaded) == _score_entries(scored)
+    assert _reductions(reloaded) == _reductions(scored)
+
+
+def _log_file_text(location: pathlib.Path) -> str:
+    """Text of a `.json` log, or of every member of an `.eval` log."""
+    if location.suffix == ".json":
+        return location.read_text()
+    with zipfile.ZipFile(location) as log_zip:
+        return "".join(log_zip.read(name).decode() for name in log_zip.namelist())
+
+
+@pytest.mark.parametrize("extension", ["eval", "json"])
+async def test_score_list_writes_no_score_name(
+    tmp_path: pathlib.Path, extension: str
+) -> None:
+    """A log scored without a dict is written without `score_name`, as before."""
+    scored = await score_async(
+        await read_eval_log_async(LOG_SCORED),
+        [match(location="begin")],
+        model="mockllm/model",
+    )
+    location = tmp_path / f"scored.{extension}"
+    await write_eval_log_async(scored, location)
+
+    assert "score_name" not in _log_file_text(location)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "error"),
+    [
+        ("accuracy_strict", "duplicate score names: accuracy_strict"),
+        ("", "Invalid score name recorded for scorer 'match': ''"),
+    ],
+)
+def test_score_dict_invalid_recorded_name_is_error(recorded: str, error: str) -> None:
+    """An invalid name recorded in the log header is an error on recompute."""
+    scored = _score_with_named_scorers()
+    assert scored.eval.scorers is not None
+    scored.eval.scorers[2].score_name = recorded
+
+    with pytest.raises(ValueError, match=error):
+        recompute_metrics(scored)
+
+
+async def test_score_dict_name_of_existing_scorer_is_error() -> None:
+    """A dict key naming an existing scorer whose scores have other names is an error."""
+
+    @scorer(metrics={"helpful": [accuracy()], "harmless": [accuracy()]})
+    def rubric() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            return Score(value={"helpful": 1, "harmless": 0})
+
+        return score
+
+    log = await score_async(
+        await read_eval_log_async(LOG_SCORED), [rubric()], model="mockllm/model"
+    )
+    assert log.results is not None
+    assert {"helpful", "harmless"} <= {s.name for s in log.results.scores}
+
+    with pytest.raises(ValueError, match="already in the log: rubric"):
+        await score_async(
+            log,
+            {"rubric": match(location="begin")},
+            model="mockllm/model",
+            action="append",
+        )
+
+
+async def test_score_list_appended_to_named_log_records_its_names() -> None:
+    """Scorers appended as a list to a log that records names record theirs too."""
+    scored = await _score_async_with_named_scorers()
+    assert scored.samples is not None
+    for sample in scored.samples:
+        assert sample.scores is not None
+        # a score a solver set without a scorer takes the next generated name
+        sample.scores["match1"] = Score(value="C")
+
+    appended = await score_async(scored, [match()], model="mockllm/model")
+
+    assert score_names_from_log_header(appended) == [
+        "match",
+        "accuracy_strict",
+        "accuracy_loose",
+        "match2",
+    ]
+
+
+@scorer(metrics=[accuracy()])
+def _first_sample_only() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score | None:
+        return Score(value=1) if state.sample_id == 1 else None
+
+    return score
+
+
+async def test_score_list_appended_to_named_log_uses_one_name_per_scorer(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A scorer appended to a log that records names gets one name on every sample."""
+    task = Task(
+        dataset=[
+            Sample(input="a", target="a", id=1),
+            Sample(input="b", target="b", id=2),
+        ],
+        scorer=exact(),
+    )
+    logs = await eval_async(task, model="mockllm/model", log_dir=str(tmp_path))
+    named = await score_async(logs[0], {"match": _first_sample_only()})
+
+    appended = await score_async(named, [match()])
+
+    assert appended.samples is not None
+    assert [sorted(sample.scores or {}) for sample in appended.samples] == [
+        ["exact", "match", "match1"],
+        ["exact", "match1"],
+    ]
+
+
+async def test_score_dict_name_with_no_scores_in_log_is_error() -> None:
+    """A dict key naming a recorded scorer that produced no scores is an error."""
+
+    @scorer(metrics=[])
+    def never_scores() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score | None:
+            return None
+
+        return score
+
+    log = await score_async(
+        await read_eval_log_async(LOG_SCORED),
+        {"silent": never_scores()},
+        model="mockllm/model",
+    )
+    assert log.results is not None
+    assert "silent" not in {eval_score.name for eval_score in log.results.scores}
+
+    with pytest.raises(ValueError, match="already in the log: silent"):
+        await score_async(
+            log, {"silent": match()}, model="mockllm/model", action="append"
+        )
+
+
+async def _unscored_log(tmp_path: pathlib.Path) -> EvalLog:
+    """A two-sample log of a `match()` task evaluated without scoring."""
+    task = Task(
+        dataset=[
+            Sample(input="a", target="a", id=1),
+            Sample(input="b", target="b", id=2),
+        ],
+        scorer=match(),
+    )
+    (unscored,) = await eval_async(
+        task, model="mockllm/model", log_dir=str(tmp_path), score=False
+    )
+    return unscored
+
+
+async def test_score_dict_name_of_unscored_header_scorer_is_allowed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A dict key naming a header scorer that produced no scores is free when appending."""
+    scored = await score_async(await _unscored_log(tmp_path), {"match": match()})
+
+    assert _sample_score_keys(scored) == [["match"], ["match"]]
+    assert [(entry["name"], entry["scorer"]) for entry in _score_entries(scored)] == [
+        ("match", "match")
+    ]
+
+
+@pytest.mark.parametrize("score_name", ["match", "strict"])
+async def test_score_dict_on_unscored_log_survives_recompute_metrics(
+    tmp_path: pathlib.Path, score_name: str
+) -> None:
+    """Recomputing a log a dict scored after `--no-score` keeps its results and headline."""
+    scored = await score_async(await _unscored_log(tmp_path), {score_name: match()})
+    assert scored.results is not None
+    entries = _score_entries(scored)
+    reductions = _reductions(scored)
+    headline = scored.results.headline
+
+    recompute_metrics(scored)
+
+    assert _score_entries(scored) == entries
+    assert _reductions(scored) == reductions
+    assert scored.results.headline == headline
+    assert score_names_from_log_header(scored) == [score_name]
+
+
+@pytest.mark.parametrize("score_name", ["match", "strict"])
+async def test_score_dict_streamed_onto_unscored_log_survives_reload_and_recompute(
+    tmp_path: pathlib.Path, score_name: str
+) -> None:
+    """A dict streamed onto a log with no scores, reloaded and recomputed, matches the loaded case."""
+    unscored = await _unscored_log(tmp_path)
+    loaded = await score_async(unscored, {score_name: match()})
+    samples = unscored.samples
+    assert samples is not None
+
+    @contextlib.asynccontextmanager
+    async def read_sample(index: int) -> AsyncIterator[EvalSample]:
+        yield samples[index]
+
+    streamed = await score_async(
+        unscored.model_copy(update={"samples": None}),
+        {score_name: match()},
+        samples=read_sample,
+    )
+    streamed.samples = samples
+    location = tmp_path / "streamed.eval"
+    await write_eval_log_async(streamed, location)
+    reloaded = await read_eval_log_async(location)
+    recompute_metrics(reloaded)
+
+    assert loaded.results is not None
+    assert reloaded.results is not None
+    assert _score_entries(reloaded) == _score_entries(loaded)
+    assert _reductions(reloaded) == _reductions(loaded)
+    assert reloaded.results.headline == loaded.results.headline
+    assert score_names_from_log_header(reloaded) == [score_name]
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_score_empty_dict_on_unscored_log_keeps_header(
+    tmp_path: pathlib.Path, streamed: bool
+) -> None:
+    """An empty dict appended to a log with no scores keeps its header, as an empty list does."""
+    unscored = await _unscored_log(tmp_path)
+    samples = unscored.samples
+    assert samples is not None
+
+    @contextlib.asynccontextmanager
+    async def read_sample(index: int) -> AsyncIterator[EvalSample]:
+        yield samples[index]
+
+    async def append(scorers: dict[str, Scorer] | list[Scorer]) -> EvalLog:
+        if streamed:
+            return await score_async(
+                unscored.model_copy(update={"samples": None}),
+                scorers,
+                samples=read_sample,
+            )
+        return await score_async(unscored, scorers)
+
+    from_dict = await append({})
+    from_list = await append([])
+
+    assert unscored.eval.scorers is not None
+    assert from_dict.eval.scorers == unscored.eval.scorers
+    assert from_list.eval.scorers == unscored.eval.scorers
+
+
+@scorer(metrics=[])
+def _unaggregated_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value="C")
+
+    return score
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_score_dict_keeps_header_scorer_with_sample_scores_only(
+    tmp_path: pathlib.Path, streamed: bool
+) -> None:
+    """A scorer without metrics keeps its header entry when a dict is appended.
+
+    Such a scorer scores only samples. Recomputing metrics afterwards leaves the
+    results, reductions and headline as scoring left them.
+    """
+    task = Task(
+        dataset=[
+            Sample(input="a", target="a", id=1),
+            Sample(input="b", target="b", id=2),
+        ],
+        scorer=_unaggregated_scorer(),
+    )
+    (log,) = await eval_async(task, model="mockllm/model", log_dir=str(tmp_path))
+    assert log.results is not None
+    assert log.results.scores == []
+    samples = log.samples
+    assert samples is not None
+
+    @contextlib.asynccontextmanager
+    async def read_sample(index: int) -> AsyncIterator[EvalSample]:
+        yield samples[index]
+
+    scored = (
+        await score_async(
+            log.model_copy(update={"samples": None}),
+            {"strict": match()},
+            samples=read_sample,
+        )
+        if streamed
+        else await score_async(log, {"strict": match()})
+    )
+
+    assert scored.eval.scorers is not None
+    assert [(s.name, _score_name(s)) for s in scored.eval.scorers] == [
+        ("_unaggregated_scorer", None),
+        ("match", "strict"),
+    ]
+
+    if streamed:
+        scored.samples = samples
+    assert scored.results is not None
+    entries = _score_entries(scored)
+    reductions = _reductions(scored)
+    headline = scored.results.headline
+
+    recompute_metrics(scored)
+
+    assert _score_entries(scored) == entries
+    assert _reductions(scored) == reductions
+    assert scored.results.headline == headline
+
+
+@scorer(metrics=[accuracy()])
+def _counting_scorer(scored_samples: list[int | str]) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        scored_samples.append(state.sample_id)
+        return Score(value=1)
+
+    return score
+
+
+@pytest.mark.parametrize(
+    "factory_annotation",
+    [" -> Scorer", ""],
+    ids=["annotated_factory", "unannotated_factory"],
+)
+@pytest.mark.parametrize(
+    "load_mode", ["recorded_task_file", "file_at_name", "bare_file"]
+)
+async def test_scorer_without_inner_return_annotation_loads_from_file(
+    tmp_path: pathlib.Path,
+    factory_annotation: str,
+    load_mode: str,
+) -> None:
+    from inspect_ai._util.registry import _registry, registry_info, registry_key
+    from inspect_ai.model import ModelName
+
+    suffix = f"{'ann' if factory_annotation else 'plain'}_{load_mode}"
+    scorer_name = f"unannotated_inner_scorer_{suffix}"
+    scorer_path = tmp_path / f"{scorer_name}.py"
+    scorer_path.write_text(
+        f"""
+from inspect_ai.scorer import CORRECT, INCORRECT, Score, Scorer, Target, accuracy, scorer
+from inspect_ai.solver import TaskState
+
+
+@scorer(metrics=[accuracy()])
+def {scorer_name}(){factory_annotation}:
+    async def score(state: TaskState, target: Target):
+        found = target.text.lower() in state.output.completion.lower()
+        return Score(value=CORRECT if found else INCORRECT)
+
+    return score
+"""
+    )
+
+    try:
+        if load_mode == "recorded_task_file":
+            log = _scorer_log(scorer_name, task_file=scorer_path)
+            scorer_arg = None
+        elif load_mode == "file_at_name":
+            log = _scorer_log("match")
+            scorer_arg = f"{scorer_path}@{scorer_name}"
+        else:
+            log = _scorer_log("match")
+            scorer_arg = str(scorer_path)
+
+        scorers = resolve_scorers(log, scorer_arg)
+        assert len(scorers) == 1
+        assert registry_info(scorers[0]).name == scorer_name
+
+        sample = EvalSample(
+            id=1,
+            epoch=1,
+            input="Say hello",
+            target="mockllm",
+            output=ModelOutput.from_content(
+                "mockllm/model", "Default output from mockllm/model"
+            ),
+        )
+        score_result = await scorers[0](
+            TaskState(
+                model=ModelName("mockllm/model"),
+                sample_id=sample.id,
+                epoch=sample.epoch,
+                input=sample.input,
+                messages=[],
+                output=sample.output,
+            ),
+            Target("mockllm"),
+        )
+        assert score_result is not None
+        assert score_result.value == "C"
+    finally:
+        _registry.pop(registry_key("scorer", scorer_name), None)
+
+
+def test_score_command_accepts_scorer_without_inner_return_annotation(
+    tmp_path: pathlib.Path,
+    fresh_display: None,
+) -> None:
+    from click.testing import CliRunner
+
+    from inspect_ai import eval as inspect_eval
+    from inspect_ai._cli.score import score_command
+    from inspect_ai._util.registry import _registry, registry_key
+
+    scorer_name = "mentions_target_unannotated"
+    task_file = tmp_path / "repro_unannotated_scorer.py"
+    task_file.write_text(
+        f"""
+from inspect_ai import Task, task
+from inspect_ai.dataset import Sample
+from inspect_ai.scorer import CORRECT, INCORRECT, Score, Scorer, Target, accuracy, scorer
+from inspect_ai.solver import TaskState, generate
+
+
+@scorer(metrics=[accuracy()])
+def {scorer_name}() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        found = target.text.lower() in state.output.completion.lower()
+        return Score(value=CORRECT if found else INCORRECT)
+
+    return score
+
+
+@task
+def repro():
+    return Task(
+        dataset=[Sample(input="Say hello", target="mockllm")],
+        solver=generate(),
+        scorer={scorer_name}(),
+    )
+"""
+    )
+
+    try:
+        logs = inspect_eval(
+            str(task_file),
+            model="mockllm/model",
+            score=False,
+            log_dir=str(tmp_path / "logs"),
+        )
+        assert len(logs) == 1
+        log_path = logs[0].location
+        assert log_path is not None
+
+        # Simulate a fresh `inspect score` process where the task module is not yet imported.
+        _registry.pop(registry_key("scorer", scorer_name), None)
+
+        result = CliRunner().invoke(
+            score_command,
+            [log_path, "--action", "append", "--overwrite"],
+        )
+        assert result.exit_code == 0, result.output
+
+        rescored = read_eval_log(log_path)
+        assert rescored.samples is not None
+        assert rescored.samples[0].scores is not None
+        assert rescored.samples[0].scores[scorer_name].value == "C"
+    finally:
+        _registry.pop(registry_key("scorer", scorer_name), None)
+
+
+@pytest.mark.parametrize("as_dict", [True, False])
+async def test_score_invalid_recorded_name_fails_before_scoring(as_dict: bool) -> None:
+    """An invalid name recorded in the header fails an append before any scoring."""
+    scored = await _score_async_with_named_scorers()
+    assert scored.eval.scorers is not None
+    scored.eval.scorers[2].score_name = ""
+    scored_samples: list[int | str] = []
+    counting = _counting_scorer(scored_samples)
+
+    with pytest.raises(ValueError, match="Invalid score name recorded"):
+        await score_async(
+            scored,
+            {"counted": counting} if as_dict else [counting],
+            model="mockllm/model",
+        )
+    assert scored_samples == []
+
+
+async def test_score_dict_names_with_no_samples() -> None:
+    """With no samples to score, results still use the dict keys as score names."""
+    log = await read_eval_log_async(LOG_SCORED)
+    log.samples = []
+
+    scored = await score_async(log, _named_scorers(), model="mockllm/model")
+
+    assert scored.results is not None
+    assert [eval_score.name for eval_score in scored.results.scores][-2:] == [
+        "accuracy_strict",
+        "accuracy_loose",
+    ]
+
+
+async def test_score_dict_names_when_sentinel_monitor_state_is_missing() -> None:
+    """Samples left unscored for missing sentinel monitor state keep the dict keys as names."""
+    log = await read_eval_log_async(LOG_SCORED)
+    assert log.samples is not None
+    for sample in log.samples:
+        sample.store[MONITOR_STATE_COPY] = {
+            "copied": False,
+            "reason": "the sentinel sidecar holds nothing for the sample",
+            "withheld": False,
+        }
+    keys = _sample_score_keys(log)
+
+    scored = await score_async(log, _named_scorers(), model="mockllm/model")
+
+    assert scored.results is not None
+    assert [eval_score.name for eval_score in scored.results.scores][-2:] == [
+        "accuracy_strict",
+        "accuracy_loose",
+    ]
+    assert _sample_score_keys(scored) == keys
+
+
+async def test_score_dict_append_keeps_named_header_scorer_without_scores(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A header scorer recorded under a name stays when it left no scores and another dict is appended."""
+    unscored = await _unscored_log(tmp_path)
+    assert unscored.samples is not None
+    for sample in unscored.samples:
+        sample.store[MONITOR_STATE_COPY] = {
+            "copied": False,
+            "reason": "the sentinel sidecar holds nothing for the sample",
+            "withheld": False,
+        }
+    tagged = await score_async(unscored, {"tag": _unaggregated_scorer()})
+    assert tagged.samples is not None
+    assert tagged.results is not None and tagged.results.scores == []
+    assert not any(sample.scores for sample in tagged.samples)
+    for sample in tagged.samples:
+        del sample.store[MONITOR_STATE_COPY]
+
+    scored = await score_async(tagged, {"strict": match()})
+
+    assert scored.eval.scorers is not None
+    assert [(s.name, s.score_name) for s in scored.eval.scorers] == [
+        ("_unaggregated_scorer", "tag"),
+        ("match", "strict"),
+    ]
+    assert scored.results is not None
+    entries = _score_entries(scored)
+    headline = scored.results.headline
+
+    recompute_metrics(scored)
+
+    assert [entry["name"] for entry in entries] == ["strict"]
+    assert _score_entries(scored) == entries
+    assert scored.results.headline == headline
+
+
+async def test_score_dict_overwrite_replaces_header_with_invalid_recorded_name(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An overwrite replaces a header whose recorded name is invalid, without failing part way."""
+    unscored = await _unscored_log(tmp_path)
+    assert unscored.eval.scorers is not None
+    unscored.eval.scorers[0].score_name = ""
+
+    scored = await score_async(
+        unscored, {"strict": match()}, action="overwrite", copy=False
+    )
+
+    assert scored.eval.scorers is not None
+    assert [(s.name, s.score_name) for s in scored.eval.scorers] == [
+        ("match", "strict")
+    ]
+    assert _sample_score_keys(scored) == [["strict"], ["strict"]]
+
+
+@pytest.mark.parametrize("recorded", ["", "accuracy_strict"])
+async def test_edit_score_invalid_recorded_name_leaves_log_unchanged(
+    recorded: str,
+) -> None:
+    """An invalid recorded score name fails `edit_score()` before it edits anything."""
+    scored = await _score_async_with_named_scorers()
+    assert scored.eval.scorers is not None and scored.samples is not None
+    scored.eval.scorers[2].score_name = recorded
+    before = scored.model_dump_json()
+
+    with pytest.raises(ValueError, match="score name"):
+        edit_score(
+            scored,
+            scored.samples[0].id,
+            "accuracy_strict",
+            ScoreEdit(value="I", provenance=ProvenanceData(author="test")),
+        )
+
+    assert scored.model_dump_json() == before
+
+
+async def test_score_streamed_sample_name_conflict_fails_before_its_scorers() -> None:
+    """A chosen name already on a streamed sample is an error before its scorers run."""
+    scored = await _score_async_with_named_scorers()
+    samples = scored.samples
+    assert samples is not None
+    for sample in samples:
+        assert sample.scores is not None
+        # on the samples only: not in the header or the results
+        sample.scores["_counting_scorer"] = Score(value="C")
+    header = scored.model_copy(update={"samples": None})
+
+    @contextlib.asynccontextmanager
+    async def read_sample(index: int) -> AsyncIterator[EvalSample]:
+        yield samples[index]
+
+    scored_samples: list[int | str] = []
+    with pytest.raises(ValueError, match="already on sample"):
+        await score_async(
+            header,
+            [_counting_scorer(scored_samples)],
+            model="mockllm/model",
+            samples=read_sample,
+        )
+    assert scored_samples == []
+
+
+@scorer(metrics=[accuracy()])
+def _blocking_scorer(started: anyio.Event, cancelled: list[int | str]) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        started.set()
+        try:
+            await anyio.sleep_forever()
+        except anyio.get_cancelled_exc_class():
+            cancelled.append(state.sample_id)
+            raise
+        return Score(value=1)
+
+    return score
+
+
+async def test_score_streamed_name_conflict_cancels_running_scorers() -> None:
+    """A streamed name conflict cancels scorers running on other samples; readers close."""
+    scored = await _score_async_with_named_scorers()
+    samples = scored.samples
+    assert samples is not None and samples[1].scores is not None
+    # on the second sample only, so other samples' scorers are already running
+    samples[1].scores["_blocking_scorer"] = Score(value="C")
+    header = scored.model_copy(update={"samples": None})
+
+    started = anyio.Event()
+    opened: list[int] = []
+    closed: list[int] = []
+
+    @contextlib.asynccontextmanager
+    async def read_sample(index: int) -> AsyncIterator[EvalSample]:
+        if index == 1:
+            await started.wait()
+        opened.append(index)
+        try:
+            yield samples[index]
+        finally:
+            closed.append(index)
+
+    cancelled: list[int | str] = []
+    with anyio.fail_after(30), pytest.raises(ValueError, match="already on sample"):
+        await score_async(
+            header,
+            [_blocking_scorer(started, cancelled)],
+            model="mockllm/model",
+            samples=read_sample,
+        )
+    assert cancelled
+    assert samples[1].id not in cancelled
+    assert 1 in opened
+    assert sorted(closed) == sorted(opened)
+
+
+@scorer(metrics=[accuracy()])
+def _model_calling_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        from inspect_ai.model import get_model
+
+        return Score(value=(await get_model().generate("Grade")).completion)
+
+    return score
+
+
+def test_score_log_with_redacted_credentials(tmp_path: pathlib.Path) -> None:
+    from inspect_ai import Task, eval
+    from inspect_ai._util.error import PrerequisiteError
+    from inspect_ai.model import get_model
+    from inspect_ai.scorer import match
+    from inspect_ai.tool._tool_info import REDACTED
+
+    log = eval(
+        Task(dataset=[Sample(input="Say hello", target="hello")], scorer=match()),
+        model=get_model(
+            "mockllm/model",
+            config=GenerateConfig(extra_headers={"Authorization": "Bearer secret"}),
+            default_headers={"X-Api-Key": "secret"},
+        ),
+        log_dir=str(tmp_path),
+    )[0]
+    log = read_eval_log(log.location)
+    assert log.eval.model_args == {"default_headers": {"X-Api-Key": REDACTED}}
+
+    # a scorer that does not call the model does not need its credentials
+    scored = score(log, match(), action="append")
+    assert scored.status == "success"
+
+    # one that calls it is refused, until it is given a model that has them
+    with pytest.raises(PrerequisiteError) as ex:
+        score(log, _model_calling_scorer(), action="append")
+    message = str(ex.value.message)
+    assert "extra_headers.Authorization" in message
+    assert "model_args.default_headers.X-Api-Key" in message
+    assert "secret" not in message
+
+    scored = score(
+        log, _model_calling_scorer(), action="append", model=get_model("mockllm/model")
+    )
+    assert scored.status == "success"
+
+
+def test_score_records_grader_model_usage(tmp_path: pathlib.Path) -> None:
+    from inspect_ai import Task, eval
+    from inspect_ai.model import Model, ModelUsage, get_model
+    from inspect_ai.scorer import model_graded_qa
+
+    def make_grader(model_name: str = "mockllm/grader") -> Model:
+        out = ModelOutput.from_content(model_name, "GRADE: C")
+        out.usage = ModelUsage(input_tokens=60, output_tokens=40, total_tokens=100)
+        return get_model(model_name, custom_outputs=[out] * 4)
+
+    dataset = [
+        Sample(input="2+2?", target="4"),
+        Sample(input="3+3?", target="6"),
+    ]
+    plain = eval(
+        Task(dataset=dataset),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+    original_sample_tokens = [
+        s.model_usage["mockllm/model"].total_tokens for s in plain.samples or []
+    ]
+    original_stats_tokens = plain.stats.model_usage["mockllm/model"].total_tokens
+
+    rescored = score(
+        plain,
+        model_graded_qa(model=make_grader("mockllm/grader")),
+        display="none",
+    )
+    assert rescored.samples is not None
+    for i, s in enumerate(rescored.samples):
+        assert s.model_usage["mockllm/model"].total_tokens == original_sample_tokens[i]
+        assert s.model_usage["mockllm/grader"].total_tokens == 100
+        score_events = [e for e in s.events if isinstance(e, ScoreEvent)]
+        assert len(score_events) == 1
+        assert score_events[0].model_usage is not None
+        assert (
+            score_events[0].model_usage["mockllm/model"].total_tokens
+            == original_sample_tokens[i]
+        )
+        assert score_events[0].model_usage["mockllm/grader"].total_tokens == 100
+
+    assert (
+        rescored.stats.model_usage["mockllm/model"].total_tokens
+        == original_stats_tokens
+    )
+    assert rescored.stats.model_usage["mockllm/grader"].total_tokens == 200
+
+    # Rescoring with the same model name accumulates onto existing usage
+    rescored_same = score(
+        plain,
+        model_graded_qa(model=make_grader("mockllm/model")),
+        display="none",
+    )
+    assert rescored_same.samples is not None
+    for i, s in enumerate(rescored_same.samples):
+        assert (
+            s.model_usage["mockllm/model"].total_tokens
+            == original_sample_tokens[i] + 100
+        )
+    assert (
+        rescored_same.stats.model_usage["mockllm/model"].total_tokens
+        == original_stats_tokens + 200
+    )
+
+
+def test_score_records_grader_role_usage(tmp_path: pathlib.Path) -> None:
+    from inspect_ai import Task, eval
+    from inspect_ai.model import ModelUsage, get_model
+
+    @scorer(metrics=[accuracy()])
+    def role_scorer() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            await get_model(role="grader").generate("Grade this")
+            return Score(value=1.0)
+
+        return score
+
+    out = ModelOutput.from_content("mockllm/grader", "ok")
+    out.usage = ModelUsage(input_tokens=30, output_tokens=20, total_tokens=50)
+    grader = get_model("mockllm/grader", custom_outputs=[out] * 2)
+
+    plain = eval(
+        Task(dataset=[Sample(input="2+2?", target="4")]),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+
+    rescored = score(
+        plain,
+        role_scorer(),
+        model_roles={"grader": grader},
+        display="none",
+    )
+    assert rescored.samples is not None
+    sample = rescored.samples[0]
+    assert sample.role_usage["grader"].total_tokens == 50
+    assert sample.model_usage["mockllm/grader"].total_tokens == 50
+    score_events = [e for e in sample.events if isinstance(e, ScoreEvent)]
+    assert len(score_events) == 1
+    assert score_events[0].role_usage is not None
+    assert score_events[0].role_usage["grader"].total_tokens == 50
+    assert rescored.stats.role_usage["grader"].total_tokens == 50
+
+
+async def test_score_accumulates_sample_model_fallbacks(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Rescoring keeps the sample's fallbacks and adds the grader's."""
+    from inspect_ai.model import ModelFallback, get_model
+    from inspect_ai.solver import Generate, Solver, solver
+
+    def with_fallback(primary: str, backup: str, content: str) -> ModelOutput:
+        output = ModelOutput.from_content(backup, content)
+        output.fallback = ModelFallback(model=primary, fallback_model=backup)
+        return output
+
+    solver_model = get_model(
+        "mockllm/solver",
+        memoize=False,
+        custom_outputs=[
+            with_fallback("solver/primary", "solver/backup", "draft"),
+            with_fallback("shared/primary", "shared/backup", "revision"),
+            with_fallback("shared/primary", "shared/backup", "final"),
+        ],
+    )
+    grader_model = get_model(
+        "mockllm/grader",
+        memoize=False,
+        custom_outputs=[with_fallback("shared/primary", "shared/backup", "GRADE: C")],
+    )
+
+    @solver
+    def three_turn_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await get_model().generate("first")
+            await get_model().generate("second")
+            state.output = await get_model().generate("third")
+            return state
+
+        return solve
+
+    @scorer(metrics=[accuracy()])
+    def fallback_grader() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            result = await grader_model.generate("Grade")
+            return Score(value=1.0 if "C" in result.completion else 0.0)
+
+        return score
+
+    plain = (
+        await eval_async(
+            Task(
+                dataset=[Sample(id="s1", input="2+2?", target="4")],
+                solver=three_turn_solver(),
+            ),
+            model=solver_model,
+            log_dir=str(tmp_path),
+        )
+    )[0]
+    assert plain.samples is not None
+    expected_initial = [
+        ModelFallback(model="solver/primary", fallback_model="solver/backup", count=1),
+        ModelFallback(model="shared/primary", fallback_model="shared/backup", count=2),
+    ]
+    assert plain.samples[0].model_fallbacks == expected_initial
+
+    rescored = await score_async(
+        log=plain,
+        scorers=[fallback_grader()],
+        action="overwrite",
+        display="none",
+    )
+
+    assert plain.samples[0].model_fallbacks == expected_initial
+    assert rescored.samples is not None
+    assert rescored.samples[0].model_fallbacks == [
+        ModelFallback(model="solver/primary", fallback_model="solver/backup", count=1),
+        ModelFallback(model="shared/primary", fallback_model="shared/backup", count=3),
+    ]
+
+
+def test_score_preserves_generate_config_precedence(tmp_path: pathlib.Path) -> None:
+    from inspect_ai import Task, eval
+    from inspect_ai.event import ModelEvent
+    from inspect_ai.model import get_model
+
+    @scorer(metrics=[accuracy()])
+    def self_judge() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            await get_model().generate("Grade this answer.")
+            return Score(value=1.0)
+
+        return score
+
+    def scorer_model_configs(log: EvalLog) -> list[GenerateConfig]:
+        assert log.samples is not None
+        events = [e for e in log.samples[0].events if isinstance(e, ModelEvent)]
+        return [e.config for e in events]
+
+    log = eval(
+        Task(
+            dataset=[Sample(input="2+2?", target="4")],
+            scorer=self_judge(),
+            config=GenerateConfig(temperature=0.0),
+        ),
+        model=get_model(
+            "mockllm/model",
+            config=GenerateConfig(temperature=0.9, top_p=0.5),
+        ),
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+
+    eval_configs = scorer_model_configs(log)
+    assert len(eval_configs) == 2
+    assert eval_configs[1].temperature == 0.0
+    assert eval_configs[1].top_p == 0.5
+
+    rescored = score(log, self_judge(), action="overwrite", display="none")
+    rescore_configs = scorer_model_configs(rescored)
+    assert len(rescore_configs) == 2
+    assert rescore_configs[1].temperature == 0.0
+    assert rescore_configs[1].top_p == 0.5
+
+    override = score(
+        log,
+        self_judge(),
+        action="overwrite",
+        model=get_model("mockllm/model", config=GenerateConfig(temperature=0.4)),
+        display="none",
+    )
+    override_configs = scorer_model_configs(override)
+    assert len(override_configs) == 2
+    assert override_configs[1].temperature == 0.4

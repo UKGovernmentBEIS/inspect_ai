@@ -1,0 +1,118 @@
+{
+  "wire": "xai-grpc",
+  "case": "ok",
+  "mode": "streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-07",
+    "model": "grok-4.3",
+    "sdk_version": "xai-sdk 1.21.0"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "x-ratelimit-limit-tokens": "10000000",
+      "x-ratelimit-remaining-tokens": "9998519",
+      "x-ratelimit-limit-requests": "1800",
+      "x-ratelimit-remaining-requests": "1794",
+      "x-request-id": "e1d90aaa-bdab-95a5-b771-e7804f1d2b16"
+    },
+    "grpc": {
+      "chunks": [
+        {
+          "id": "e1d90aaa-bdab-95a5-b771-e7804f1d2b16",
+          "outputs": [
+            {
+              "delta": {
+                "role": "ROLE_ASSISTANT",
+                "reasoningContent": "Preparing a short greeting."
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:31.087651019Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "promptTokens": 198,
+            "promptTextTokens": 198,
+            "reasoningTokens": 52,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "2431000"
+          }
+        },
+        {
+          "id": "e1d90aaa-bdab-95a5-b771-e7804f1d2b16",
+          "outputs": [
+            {
+              "delta": {
+                "content": "Hello",
+                "role": "ROLE_ASSISTANT",
+                "encryptedContent": "JdC4cCIepTqQDHLeZDnrg8vMnVsiK9tYJ9/c9vvrbSF2i2GRm1sgXRQIx6ypwMUklKmRT6O8DRsy/+1SKIxekNaGECBtthClcJrTUbQPEzAjdDvW6kXRnldmeD30mPZX5mp6vFfIKdpvwHD9f9I0AbRZNzOKeMMgrYavMb/sacM4QfjUPBU4LRv+JrVRWYCFdiArT3rhRQVBB3ofhAwhuoYTj3RKUSrspsqgyuxTTcwozy+1bT2wALeN58kjbyYmf4oWbrreeDMfeqzprDvp6+VWllc6hMh4SGqqoDicuqCI/0BCGwNBb7un+67R1UPyB+UcChsVZm/SZYY/2U2OXWVpYeJyHa8GnFkleGxvRyaYD/I3mTpKgTgEC5RP7D2VqGK/8Y8XbOQE8WD0rAQiPAUscMj1UjnvJFfZ6Pm9OQbPrli4uJFO9TA65Yd2BoIdWnPvkF5wI9ERuBbtgMbgGSw0QvbZgzZ57Xz3qaSlbgKfHHa5T8ZZUkQYUXeK16saIjqUrqtPnry+Y8U2klHTmbhwtTxHjxhXvTwy1b5E9UUpExxrP8CgW27+y06rAyCNkZWo9K5EK8Oww881rTsW+AXi7rY/iO0O7UpWmsYH5nthpp4KycoZ"
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:31.087651019Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 1,
+            "promptTokens": 198,
+            "promptTextTokens": 198,
+            "reasoningTokens": 172,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "5456000"
+          }
+        },
+        {
+          "id": "e1d90aaa-bdab-95a5-b771-e7804f1d2b16",
+          "outputs": [
+            {
+              "delta": {
+                "content": "!",
+                "role": "ROLE_ASSISTANT"
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:31.087651019Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 2,
+            "promptTokens": 198,
+            "promptTextTokens": 198,
+            "reasoningTokens": 172,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "5481000"
+          }
+        },
+        {
+          "id": "e1d90aaa-bdab-95a5-b771-e7804f1d2b16",
+          "outputs": [
+            {
+              "delta": {
+                "role": "ROLE_ASSISTANT"
+              },
+              "finishReason": "REASON_STOP"
+            }
+          ],
+          "created": "2026-12-07T17:23:31.087651019Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 2,
+            "promptTokens": 198,
+            "totalTokens": 372,
+            "promptTextTokens": 198,
+            "reasoningTokens": 172,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "5481000"
+          }
+        }
+      ],
+      "trailers": {
+        "x-ratelimit-limit-tokens": "10000000",
+        "x-ratelimit-remaining-tokens": "9998519"
+      }
+    }
+  }
+}

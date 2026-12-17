@@ -62,6 +62,9 @@ class Turn:
     delay: float = 0.0
     """How long the call is held before it is answered, in seconds, as a proxy holds it while its sidecar judges."""
 
+    then: Callable[[], None] | None = None
+    """Run as the turn answers its call, for what happens at the sidecar before the client's next request."""
+
 
 @dataclass
 class StandInSidecar:
@@ -93,6 +96,12 @@ class StandInSidecar:
     tokens: dict[str, str] = field(default_factory=dict)
     """The token kept for each eval, by its id, from its first registration. Clearing it is a restart that lost them."""
 
+    answer_after: anyio.Event | None = None
+    """Set by a method as it answers, to hold that answer until the event is set: the stand-in has taken the call, and its answer is slow to arrive."""
+
+    answer_lost: bool = False
+    """Set with `answer_after`, to lose the held answer with its connection once the event is set: the stand-in has taken the call, and its answer never arrives."""
+
     now: float | None = None
     """The stand-in's clock, in seconds since the epoch, or None to read the real one."""
 
@@ -106,6 +115,15 @@ class StandInSidecar:
 
     judging: dict[str, dict[str, Any]] = field(default_factory=dict)
     """What judging each of those calls took, by its `x-irid`."""
+
+    attempts: dict[str, str] = field(default_factory=dict)
+    """The attempt at each sample that the stand-in last took a model call of, by the sample's uuid, as `x-inspect-context` names them: the attempt a `sample_result` answer names, as a sidecar's does."""
+
+    _attempt_numbers: dict[str, int] = field(default_factory=dict)
+    """The number of each sample's attempt in `attempts`."""
+
+    names_attempt: bool = True
+    """Whether a `sample_result` answer names the attempt it is of, when the test's own answer doesn't. False answers as a sidecar from before it did."""
 
     @property
     def probes(self) -> list[httpx2.Request]:
@@ -127,6 +145,12 @@ class StandInSidecar:
 
     async def _handle_async(self, request: httpx2.Request) -> httpx2.Response:
         response = self._handle(request)
+        after, self.answer_after = self.answer_after, None
+        lost, self.answer_lost = self.answer_lost, False
+        if after is not None:
+            await after.wait()
+            if lost:
+                raise httpx2.ReadError("The connection was lost.", request=request)
         # held as a proxy holds a call while its sidecar judges
         hold = self._holds.pop(id(request), 0.0)
         if hold:
@@ -161,6 +185,14 @@ class StandInSidecar:
                 answer = self._default("request_result")(params)
             else:
                 answer = self.methods.get(method, self._default(method))(params)
+            if (
+                method == "sample_result"
+                and self.names_attempt
+                and "error" not in answer
+                and "attempt" not in answer
+                and params.get("sample_uuid") in self.attempts
+            ):
+                answer = answer | {"attempt": self.attempts[params["sample_uuid"]]}
             if method == "register_task" and "error" not in answer:
                 # kept only once the registration succeeds
                 token = params.get("token")
@@ -183,7 +215,10 @@ class StandInSidecar:
                     return httpx2.Response(
                         400, json={"error": {"type": "error", "message": unread}}
                     )
+                self._took(context)
             turn = self.turns.pop(0) if self.turns else Turn()
+            if turn.then is not None:
+                turn.then()
             irid = request.headers.get("x-irid")
             if irid is not None and turn.judgment is not None:
                 self.judgments[irid] = turn.judgment
@@ -249,6 +284,17 @@ class StandInSidecar:
             params["mac"],
         )
         return self._refuse(UNAUTHORIZED, why) if why is not None else None
+
+    def _took(self, header: str) -> None:
+        # a model call whose accepted `x-inspect-context` makes its attempt the
+        # sample's latest, as a sidecar's taking a request of it does; a late
+        # call of an earlier attempt doesn't, as the sidecar never goes back
+        context = json.loads(header)
+        sample_uuid, number = context["sample_uuid"], context["attempt_number"]
+        # a later attempt replaces it; another of the same number is refused
+        if number > self._attempt_numbers.get(sample_uuid, 0):
+            self._attempt_numbers[sample_uuid] = number
+            self.attempts[sample_uuid] = context["attempt"]
 
     def _refuse(self, code: int, message: str) -> dict[str, Any]:
         self.refused.append(message)

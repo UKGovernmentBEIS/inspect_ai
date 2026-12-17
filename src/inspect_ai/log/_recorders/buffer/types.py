@@ -3,7 +3,7 @@ import json
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 
@@ -105,6 +105,51 @@ class CallPoolData(BaseModel):
     data: str
 
 
+class BufferRowMarks(NamedTuple):
+    """Highest row id already read, per table, for one sample."""
+
+    events: int = 0
+    attachments: int = 0
+    message_pool: int = 0
+    call_pool: int = 0
+
+
+class BufferEventRow(BaseModel):
+    event_id: str
+    data: str
+
+
+class BufferAttachmentRow(BaseModel):
+    hash: str
+    content: str
+
+
+class BufferPoolRow(BaseModel):
+    key: str
+    """``msg_id`` for the message pool, ``hash`` for the call pool."""
+
+    data: str
+
+
+class BufferRows(BaseModel):
+    """One sample's buffer rows, in insertion order, in the buffer's own format."""
+
+    events: list[BufferEventRow] = []
+    attachments: list[BufferAttachmentRow] = []
+    message_pool: list[BufferPoolRow] = []
+    call_pool: list[BufferPoolRow] = []
+
+    def empty(self) -> bool:
+        return not (
+            self.events or self.attachments or self.message_pool or self.call_pool
+        )
+
+
+class SampleRowsAfter(NamedTuple):
+    rows: BufferRows
+    marks: BufferRowMarks
+
+
 class SampleData(BaseModel):
     model_config = ConfigDict(ser_json_inf_nan="constants")
 
@@ -180,6 +225,25 @@ class SampleBuffer(abc.ABC):
           - None if the database no longer exists
         """
         ...
+
+    async def get_sample_data_async(
+        self,
+        id: str | int,
+        epoch: int,
+        after_event_id: int | None = None,
+        after_attachment_id: int | None = None,
+        after_message_pool_id: int | None = None,
+        after_call_pool_id: int | None = None,
+    ) -> SampleData | None:
+        """Get sample data after the given cursors, using async I/O when available."""
+        return self.get_sample_data(
+            id=id,
+            epoch=epoch,
+            after_event_id=after_event_id,
+            after_attachment_id=after_attachment_id,
+            after_message_pool_id=after_message_pool_id,
+            after_call_pool_id=after_call_pool_id,
+        )
 
     @abc.abstractmethod
     def get_sample_metadata(self, id: str | int, epoch: int) -> dict[str, Any] | None:

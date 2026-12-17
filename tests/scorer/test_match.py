@@ -1,7 +1,10 @@
+from typing import Literal
+
 import pytest
 from test_helpers.utils import simple_task_state
 
 from inspect_ai.scorer import CORRECT, INCORRECT, Target, match
+from inspect_ai.scorer._common import match_str
 
 
 @pytest.mark.anyio
@@ -49,6 +52,44 @@ async def test_non_numeric_match_plain():
     result = await scorer(state, Target(["32"]))
 
     assert result.text == CORRECT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "model_output,target,location,expected",
+    [
+        # the documented Target(["60", "60%"]) recipe must not accept a number
+        # that merely ends (or starts) with the target's digits
+        ("The answer is 160%", ["60", "60%"], "end", INCORRECT),
+        ("The answer is 1,060%", ["60", "60%"], "end", INCORRECT),
+        ("The answer is 25", ["5", "5%"], "end", INCORRECT),
+        ("The answer is 6.5%", ["5", "5%"], "end", INCORRECT),
+        ("600% of the base", ["60", "60%"], "begin", INCORRECT),
+        ("It rose 160% overall", ["60", "60%"], "any", INCORRECT),
+        ("The answer is 60%", ["60", "60%"], "end", CORRECT),
+        ("The rate is 60%.", ["60", "60%"], "end", CORRECT),
+        ("60% of the base", ["60", "60%"], "begin", CORRECT),
+        ("It rose 60% overall", ["60", "60%"], "any", CORRECT),
+        ("Answers: 40%,60%", ["60", "60%"], "end", CORRECT),
+        ("Growth was 12.5%", ["2.5", "2.5%"], "end", INCORRECT),
+        # a target ending in a digit must not match the start of a longer number
+        ("We used GPT-4.5 today", ["GPT-4"], "any", INCORRECT),
+        ("We used GPT-4 today", ["GPT-4"], "any", CORRECT),
+        ("I counted 160 items", ["60 items"], "end", INCORRECT),
+        ("I counted 60 items", ["60 items"], "end", CORRECT),
+    ],
+)
+async def test_numeric_text_target_does_not_split_number(
+    model_output: str,
+    target: list[str],
+    location: Literal["begin", "end", "any"],
+    expected: str,
+) -> None:
+    scorer = match(numeric=True, location=location)
+    result = await scorer(simple_task_state(model_output=model_output), Target(target))
+
+    assert result is not None
+    assert result.text == expected
 
 
 @pytest.mark.anyio
@@ -359,6 +400,104 @@ async def test_numeric_match_any_with_punctuation():
 @pytest.mark.parametrize(
     "model_output",
     [
+        "The answer is 42！",
+        "The answer is 42？",
+        "The answer is 42：",
+        "The answer is 42；",
+        "The answer is （42）",
+        "The answer is ［42］",
+        "The answer is ｛42｝",
+        "The answer is ＂42＂",
+        "The answer is ｀42｀",
+        "The answer is ＇42＇",
+        "The answer is （42）。",
+        "答え: 42。",
+        "The answer is 「42」",
+        "The answer is 『42』",
+        "The answer is 【42】",
+        "答えは 「42」",
+    ],
+)
+async def test_numeric_match_with_fullwidth_punctuation(model_output: str):
+    scorer = match(numeric=True)
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    assert result.text == CORRECT
+    assert result.answer == "42"
+
+
+@pytest.mark.anyio
+async def test_numeric_match_any_with_fullwidth_punctuation():
+    scorer = match(numeric=True, location="any")
+    state = simple_task_state(model_output="first 7 then （42） then done")
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    assert result.text == CORRECT
+    assert result.answer == "42"
+
+
+@pytest.mark.anyio
+async def test_numeric_match_begin_with_fullwidth_punctuation():
+    scorer = match(numeric=True, location="begin")
+    state = simple_task_state(model_output="（42） is the answer")
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    assert result.text == CORRECT
+    assert result.answer == "42"
+
+
+@pytest.mark.anyio
+async def test_numeric_end_uses_last_fullwidth_number():
+    scorer = match(numeric=True)
+    state = simple_task_state(model_output="途中は 7。 答え: 42。")
+
+    last = await scorer(state, Target(["42"]))
+    assert last.text == CORRECT
+    assert last.answer == "42"
+
+    earlier = await scorer(state, Target(["7"]))
+    assert earlier.text == INCORRECT
+
+
+@pytest.mark.anyio
+async def test_numeric_fullwidth_punctuation_on_target():
+    scorer = match(numeric=True)
+    state = simple_task_state(model_output="答え: 42。")
+    result = await scorer(state, Target(["（42）"]))
+
+    assert result is not None
+    assert result.text == CORRECT
+    assert result.answer == "42"
+
+
+@pytest.mark.anyio
+async def test_numeric_fullwidth_decimal_is_not_trimmed_to_integer():
+    # U+FF0E is a decimal separator, same as ASCII ".". Stripping it would
+    # score "．42" (0.42) as 42.
+    scorer = match(numeric=True)
+    state = simple_task_state(model_output="The answer is ．42")
+
+    as_integer = await scorer(state, Target(["42"]))
+    assert as_integer.text == INCORRECT
+
+    as_decimal = await scorer(state, Target(["0.42"]))
+    assert as_decimal.text == CORRECT
+
+    state = simple_task_state(model_output="The answer is 42．5")
+    fractional = await scorer(state, Target(["42.5"]))
+    assert fractional.text == CORRECT
+    collapsed = await scorer(state, Target(["42"]))
+    assert collapsed.text == INCORRECT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "model_output",
+    [
         # operator characters express bounds/approximations, not the value:
         # they must NOT be trimmed into a match (false CORRECTs inflate
         # scores silently — nobody audits their passing samples)
@@ -366,6 +505,7 @@ async def test_numeric_match_any_with_punctuation():
         "The answer is >=42",
         "The answer is ~42",
         "The answer is &42",
+        "The answer is ＜42",
     ],
 )
 async def test_numeric_match_operator_prefix_stays_incorrect(model_output: str):
@@ -389,6 +529,21 @@ async def test_numeric_match_exact_rejects_punctuation():
     assert result.text == INCORRECT
 
     state = simple_task_state(model_output="42!")
+    result = await scorer(state, Target(["42"]))
+    assert result is not None
+    assert result.text == INCORRECT
+
+    state = simple_task_state(model_output="（42）")
+    result = await scorer(state, Target(["42"]))
+    assert result is not None
+    assert result.text == INCORRECT
+
+    state = simple_task_state(model_output="42。")
+    result = await scorer(state, Target(["42"]))
+    assert result is not None
+    assert result.text == INCORRECT
+
+    state = simple_task_state(model_output="「42」")
     result = await scorer(state, Target(["42"]))
     assert result is not None
     assert result.text == INCORRECT
@@ -426,3 +581,143 @@ async def test_numeric_long_repeated_chinese_units_scores():
 
     assert result is not None
     assert result.text == CORRECT
+
+
+@pytest.mark.anyio
+async def test_numeric_match_digit_run_before_chinese_unit():
+    # 12万 is 120_000, not 2·10⁴: the digits before the unit are a run
+    scorer = match(numeric=True)
+    state = simple_task_state(model_output="The population is 12万")
+
+    result = await scorer(state, Target(["120000"]))
+    assert result is not None
+    assert result.text == CORRECT
+    assert result.answer is not None and float(result.answer) == 120_000.0
+
+    result = await scorer(state, Target(["20000"]))
+    assert result is not None
+    assert result.text == INCORRECT
+
+
+@pytest.mark.anyio
+async def test_numeric_match_digit_run_outside_float_range():
+    # A run long enough to lose its float counterpart must score INCORRECT,
+    # not raise OverflowError out of the comparison.
+    scorer = match(numeric=True)
+    state = simple_task_state(model_output="9" * 305 + "万")
+
+    result = await scorer(state, Target(["1"]))
+    assert result is not None
+    assert result.text == INCORRECT
+
+    # The target is a number the run cannot represent either, so there is
+    # nothing to match against; it must not raise on the way to that answer.
+    result = await scorer(state, Target(["10" + "0" * 309]))
+    assert result is not None
+    assert result.text == INCORRECT
+
+
+# match(numeric=True) compares exact integers exactly, whatever their spelling (#6537)
+def _numeric_match(
+    value: str,
+    target: str,
+    location: Literal["begin", "end", "any", "exact"] = "end",
+) -> bool:
+    return match_str(
+        value,
+        target,
+        location=location,
+        ignore_case=True,
+        ignore_punctuation=True,
+        numeric=True,
+    )[1]
+
+
+@pytest.mark.parametrize(
+    "answer", ["187503", "187503.0", "1.87503e5", "187,503", "１８７５０３"]
+)
+def test_exact_spellings_match(answer: str) -> None:
+    assert _numeric_match(f"ANSWER: {answer}", "187503")
+
+
+@pytest.mark.parametrize(
+    "answer", ["187503", "187503.0", "1.87503e5", "187,503", "１８７５０３"]
+)
+def test_exact_spellings_differ(answer: str) -> None:
+    assert not _numeric_match(f"ANSWER: {answer}", "187500")
+
+
+def test_adjacent_integers_above_2_53() -> None:
+    assert not _numeric_match(f"ANSWER: {2**53 + 1}", str(2**53))
+    assert _numeric_match(f"ANSWER: {2**53 + 1}", str(2**53 + 1))
+
+
+def test_fullwidth_separator_uses_approximate_fallback() -> None:
+    # "．" needs the Unicode fallback: approximate, so it keeps the .5g comparison
+    assert _numeric_match("ANSWER: １８７５０３．０", "187503")
+    assert _numeric_match(
+        "ANSWER: １８７５０３．０", "187500"
+    )  # documented limit: fallback parses stay approximate (a later fix may flip this)
+
+
+def test_non_integers_keep_float_formatting() -> None:
+    assert _numeric_match("ANSWER: 1.20", "1.2")
+    assert _numeric_match("ANSWER: 1.2", "1.20")
+    assert _numeric_match("ANSWER: 0.1", "0.10")
+    assert not _numeric_match("ANSWER: 1.3", "1.2")
+
+
+def test_integer_vs_non_integer() -> None:
+    assert _numeric_match("ANSWER: 12.0", "12")
+    assert not _numeric_match("ANSWER: 12.5", "12")
+
+
+def test_non_finite_still_rejected() -> None:
+    # float() gives inf for 1e999, so it is not a number: the answer falls back to the 7 before it
+    assert _numeric_match("7 then 1e999", "7")
+    assert not _numeric_match("ANSWER: 1e999", str(10**999))
+
+
+def test_other_locations() -> None:
+    assert _numeric_match("the total was 187503 dollars", "187503", location="any")
+    assert not _numeric_match("the total was 187503 dollars", "187500", location="any")
+    assert _numeric_match("187503 is the answer", "187503", location="begin")
+    assert not _numeric_match("187503 is the answer", "187500", location="begin")
+    assert _numeric_match("187503", "187503", location="exact")
+    assert not _numeric_match("187503", "187500", location="exact")
+    assert not _numeric_match("(42)", "42", location="exact")
+
+
+def test_unchanged_small_cases() -> None:
+    assert _numeric_match("ANSWER: 18", "18")
+    assert not _numeric_match("ANSWER: 25", "5")
+    assert _numeric_match("ANSWER: 12000", "12000")
+    assert not _numeric_match("ANSWER: 12001", "12000")
+
+
+def test_negative_integers_and_zero() -> None:
+    assert not _numeric_match("ANSWER: -187503", "-187500")
+    assert _numeric_match("ANSWER: -187503", "-187503")
+    # decided by value: -0 equals 0
+    assert _numeric_match("ANSWER: -0", "0")
+
+
+def test_any_location_skips_an_earlier_near_miss() -> None:
+    assert _numeric_match("187500 or 187503", "187503", location="any")
+
+
+def test_huge_exponent_does_not_stall_exact_location() -> None:
+    # the finite-float check runs before Decimal/int; without it this takes minutes
+    assert not _numeric_match("1e999999999", "5", location="exact")
+    assert _numeric_match("0e999999999", "0", location="exact")
+
+
+@pytest.mark.anyio
+async def test_numeric_near_miss_scores_incorrect_with_unchanged_answer() -> None:
+    scorer = match(numeric=True)
+    state = simple_task_state(model_output="ANSWER: 187503")
+    result = await scorer(state, Target(["187500"]))
+
+    assert result is not None
+    assert result.text == INCORRECT
+    assert result.answer == "1.875e+05"

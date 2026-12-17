@@ -68,20 +68,47 @@ def test_moonshot_kimi_k3_no_warning_when_params_unset(
     assert not any("fixed sampling" in m for m in _warn_once_messages)
 
 
-def test_moonshot_kimi_k3_coerces_reasoning_effort(mock_moonshot_env):
-    """K3 thinking effort only accepts "max" — other values are coerced silently."""
+@pytest.mark.parametrize(
+    "effort,expected",
+    [
+        ("none", "low"),
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "max"),
+        ("max", "max"),
+    ],
+)
+def test_moonshot_kimi_k3_maps_reasoning_effort(
+    mock_moonshot_env, _warn_once_messages, effort, expected
+):
+    """K3 accepts low/high/max — supported values pass through, others map silently.
+
+    `none` maps to `low` because omitting the field would select K3's default, `max`.
+    """
     from inspect_ai.model._providers.moonshot import MoonshotAPI
 
     api = MoonshotAPI(model_name="kimi-k3")
     params = api.completion_params(
-        config=GenerateConfig(reasoning_effort="high"), tools=False
+        config=GenerateConfig(reasoning_effort=effort), tools=False
     )
-    assert params["reasoning_effort"] == "max"
+    assert params["reasoning_effort"] == expected
+    assert not any("reasoning_effort" in m for m in _warn_once_messages)
 
+
+def test_moonshot_kimi_k2_6_preserves_reasoning_effort(
+    mock_moonshot_env, _warn_once_messages
+):
+    """The K3 effort mapping doesn't apply to other Kimi models."""
+    from inspect_ai.model._providers.moonshot import MoonshotAPI
+
+    api = MoonshotAPI(model_name="kimi-k2.6")
     params = api.completion_params(
-        config=GenerateConfig(reasoning_effort="max"), tools=False
+        config=GenerateConfig(reasoning_effort="medium"), tools=False
     )
-    assert params["reasoning_effort"] == "max"
+    assert params["reasoning_effort"] == "medium"
+    assert not _warn_once_messages
 
 
 def test_moonshot_kimi_k3_coerces_forced_tool_choice(
@@ -349,6 +376,73 @@ async def test_moonshot_fills_empty_assistant_content(mock_moonshot_env):
     )
     assert messages[1]["content"] == NO_CONTENT
     assert messages[2]["content"] == "Hello!"
+
+
+def _tool_call_completion(arguments: str):
+    from openai.types.chat import ChatCompletion
+
+    return ChatCompletion.model_validate(
+        {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "kimi-k3",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "camera_0",
+                                "type": "function",
+                                "function": {"name": "camera", "arguments": arguments},
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    )
+
+
+def test_moonshot_reads_doubled_empty_tool_arguments(mock_moonshot_env) -> None:
+    """Moonshot returns `{}{}` for a call to a tool with no parameters."""
+    from inspect_ai.model._providers.moonshot import MoonshotAPI
+    from inspect_ai.tool import ToolInfo
+
+    api = MoonshotAPI(model_name="kimi-k3")
+    tools = [ToolInfo(name="camera", description="Take a picture.")]
+    completion = _tool_call_completion("{}{}")
+
+    choices = api.chat_choices_from_completion(completion, tools)
+
+    tool_calls = choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert tool_calls[0].function == "camera"
+    assert tool_calls[0].arguments == {}
+    assert tool_calls[0].parse_error is None
+    # the completion recorded in the log keeps what the API returned
+    assert completion.choices[0].message.tool_calls[0].function.arguments == "{}{}"
+
+
+@pytest.mark.parametrize("arguments", ['{"a": 1}{"a": 2}', '{}{"a": 1}', "{}{}{}"])
+def test_moonshot_other_malformed_tool_arguments_still_fail(
+    mock_moonshot_env, arguments: str
+) -> None:
+    from inspect_ai.model._providers.moonshot import MoonshotAPI
+    from inspect_ai.tool import ToolInfo
+
+    api = MoonshotAPI(model_name="kimi-k3")
+    tools = [ToolInfo(name="camera", description="Take a picture.")]
+
+    choices = api.chat_choices_from_completion(_tool_call_completion(arguments), tools)
+
+    tool_calls = choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert tool_calls[0].parse_error is not None
 
 
 @skip_if_no_moonshot

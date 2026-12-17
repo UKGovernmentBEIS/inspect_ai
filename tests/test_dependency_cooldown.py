@@ -1,11 +1,12 @@
 """Tests for the dependency cooldown in pyproject.toml and the CI jobs around it.
 
 pyproject.toml holds back releases younger than seven days, or six hours for a
-list of model provider SDKs and Inspect packages. Dependabot applies the seven
-days to its uv.lock bumps and leaves that list to uv, and every CI job installs
-from a lockfile. The model-data sync script runs without pyproject.toml, so its
-own metadata repeats the policy. Testing against the newest releases happens in
-meridianlabs-ai/canaries, outside this repository.
+list of model provider SDKs. Inspect's own packages have no cooldown (`false`).
+Dependabot applies the seven days to its uv.lock bumps and leaves both lists to
+uv, and every CI job installs from a lockfile. The model-data sync script runs
+without pyproject.toml, so its own metadata repeats the policy. Testing against
+the newest releases happens in meridianlabs-ai/canaries, outside this
+repository.
 """
 
 import ast
@@ -42,6 +43,7 @@ INSTALL_CALLS = {
         {"versions": "locked", "also-install-without-deps": "./tests/test_package"}
     ],
     ("build.yml", "slow-tests"): [{"versions": "locked"}],
+    ("build.yml", "litellm-proxy-tests"): [{"versions": "locked"}],
     ("build.yml", "slow-tool-tests-dev"): [{"versions": "locked"}],
     ("build.yml", "slow-tool-tests-release"): [{"versions": "locked"}],
     ("build.yml", "docs"): [
@@ -62,13 +64,22 @@ INSTALL_CALLS = {
             "project-install": "skip",
         },
     ],
+    ("build.yml", "log-formats"): [
+        {"versions": "locked"},
+        {
+            "versions": "hashed-requirements",
+            "requirements-file": "scripts/log-formats/requirements.txt",
+            "environment-dir": "${{ runner.temp }}/validators",
+            "package-format": "wheels-only",
+            "project-uv-settings": "ignore",
+        },
+    ],
     ("log_viewer.yml", "check-schema-and-types"): [{"versions": "locked"}],
     ("sandbox-tools-build.yml", "validate"): [{"versions": "locked"}],
     ("sync_model_data.yml", "generate"): [
         {
             "versions": "locked",
             "script": "src/inspect_ai/model/_model_data/sync_models.py",
-            "project-uv-settings": "ignore",
         }
     ],
 }
@@ -84,6 +95,8 @@ PROVIDER_INFRASTRUCTURE = {"aiobotocore"}
 # The cooldown for packages in exclude-newer-package, and how uv.lock records it.
 EXEMPT_COOLDOWN = "6 hours"
 EXEMPT_COOLDOWN_SPAN = "PT6H"
+# The exclude-newer-package value for Inspect's own packages: no cooldown.
+IN_HOUSE_COOLDOWN = False
 
 
 def uv_config() -> dict[str, Any]:
@@ -104,6 +117,11 @@ def direct_dependencies() -> set[str]:
         normalize(re.split(r"[^A-Za-z0-9._-]", requirement, maxsplit=1)[0])
         for requirement in requirements
     }
+
+
+def is_in_house(package: str) -> bool:
+    name = normalize(package)
+    return name.startswith("inspect-") or name.startswith("petri")
 
 
 def cooldown_days(exclude_newer: str) -> int:
@@ -230,11 +248,21 @@ def test_provider_packages_are_exempt() -> None:
 def verify_exclude_newer_package(
     config: dict[str, Any], direct: set[str], now: datetime
 ) -> None:
-    # Each entry is "6 hours" or a dated entry younger than the cooldown.
+    # Inspect packages are false. Each other entry is "6 hours" or a dated
+    # entry younger than the cooldown.
     max_age = timedelta(days=cooldown_days(config["exclude-newer"]))
     for package, cooldown in config["exclude-newer-package"].items():
         assert normalize(package) in direct, f"{package} is not a direct dependency"
-        if cooldown != EXEMPT_COOLDOWN:
+        if is_in_house(package):
+            assert cooldown is IN_HOUSE_COOLDOWN, (
+                f"in-house package {package} must be false, not {cooldown!r}"
+            )
+        else:
+            assert cooldown is not IN_HOUSE_COOLDOWN, (
+                f"{package} = false is only for in-house packages"
+            )
+            if cooldown == EXEMPT_COOLDOWN:
+                continue
             age = now - datetime.fromisoformat(cooldown)
             assert timedelta(0) <= age < max_age, (
                 f'dated entry {package} = "{cooldown}" is in the future or stale'
@@ -283,17 +311,31 @@ def test_other_cooldown_value_is_caught() -> None:
         verify_exclude_newer_package(config, direct_dependencies(), datetime.now(UTC))
 
 
+def test_in_house_six_hour_entry_is_caught() -> None:
+    config = uv_config()
+    config["exclude-newer-package"]["inspect-scout"] = EXEMPT_COOLDOWN
+    with pytest.raises(AssertionError, match="must be false"):
+        verify_exclude_newer_package(config, direct_dependencies(), datetime.now(UTC))
+
+
+def test_non_in_house_false_entry_is_caught() -> None:
+    config = uv_config()
+    config["exclude-newer-package"]["boto3"] = IN_HOUSE_COOLDOWN
+    with pytest.raises(AssertionError, match="only for in-house packages"):
+        verify_exclude_newer_package(config, direct_dependencies(), datetime.now(UTC))
+
+
 def verify_dependabot_cooldown(
     config: dict[str, Any], dependabot: dict[str, Any]
 ) -> None:
     cooldown = dependabot["cooldown"]
     assert cooldown["default-days"] == cooldown_days(config["exclude-newer"])
-    # Dependabot's cooldown counts whole days, so it leaves the "6 hours"
-    # entries to uv. Dated entries are locked by hand.
+    # Dependabot's cooldown counts whole days, so it leaves the "6 hours" and
+    # false entries to uv. Dated entries are locked by hand.
     exempt = sorted(
         package
         for package, cooldown in config["exclude-newer-package"].items()
-        if cooldown == EXEMPT_COOLDOWN
+        if cooldown == EXEMPT_COOLDOWN or cooldown is IN_HOUSE_COOLDOWN
     )
     assert sorted(cooldown["exclude"]) == exempt
     # The exempt packages have their own group, listed before the catch-all.
@@ -411,8 +453,7 @@ def test_pinned_uv_versions_meet_required_version() -> None:
     # Removing the local pins keeps one source of truth for the uv version per
     # install path. So, before a required-version increase, the shared
     # setup-uv action must release a uv that meets it. This test does not
-    # check that. The sync_model_data generate job also does not catch a miss:
-    # it runs uv with --no-config, so uv does not read required-version there.
+    # check that.
     pin = yaml.safe_load((WORKFLOWS / "build.yml").read_text())["env"]["UV_VERSION"]
     assert version(pin) >= version(required[1]), f"build.yml: uv {pin}"
     for workflow in [

@@ -43,6 +43,25 @@ def test_resolve_non_recursive_refs() -> None:
     assert "city" in addr["properties"]
 
 
+def test_resolve_property_named_ref() -> None:
+    """A property named `$ref` is a schema, not a reference."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "$ref": {"type": "string"},
+            "target": {"$ref": "#/$defs/Target"},
+        },
+        "$defs": {"Target": {"type": "integer"}},
+    }
+
+    resolved = resolve_schema_references(schema)
+
+    assert resolved["properties"] == {
+        "$ref": {"type": "string"},
+        "target": {"type": "integer"},
+    }
+
+
 def test_resolve_self_referential_refs() -> None:
     """Self-referential $defs must not cause infinite recursion.
 

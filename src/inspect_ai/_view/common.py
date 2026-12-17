@@ -16,14 +16,20 @@ from fsspec.asyn import AsyncFileSystem  # type: ignore
 from fsspec.core import split_protocol  # type: ignore
 from pydantic import BaseModel
 from s3fs import S3FileSystem  # type: ignore
-from s3fs.core import _error_wrapper, version_id_kw  # type: ignore
+from s3fs.core import _error_wrapper, version_id_kw  # type: ignore  # noqa: PLC2701  # dec-17-2026 baseline
 
 from inspect_ai._eval.evalset import EvalSet
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import _READ_FULLY_CHUNK_SIZE, AsyncFilesystem
 from inspect_ai._util.azure import is_azure_auth_error
 from inspect_ai._util.constants import PKG_NAME
-from inspect_ai._util.file import default_fs_options, dirname, filesystem, size_in_mb
+from inspect_ai._util.file import (
+    default_fs_options,
+    dirname,
+    filesystem,
+    http_redirects_refused,
+    size_in_mb,
+)
 from inspect_ai._view.azure import normalize_azure_listing_name
 from inspect_ai.log._edit import LogUpdate, edit_eval_log
 from inspect_ai.log._file import (
@@ -427,7 +433,7 @@ async def get_direct_url(path: str) -> str | None:
     try:
         connection = async_connection(path)
         # _url is the async variant of url() (fsspec convention)
-        url: str = await connection._url(path, expires=3600)
+        url: str = await connection._url(path, expires=3600)  # noqa: SLF001  # s3fs's public url() is a sync wrapper that blocks on fsspec's event loop; _url is its async form (fsspec convention)
         return url
     except Exception:
         logger.warning(
@@ -630,7 +636,7 @@ async def stream_log_bytes(
         head = {}
 
     async def _call_and_read() -> AsyncIterable[bytes]:
-        resp = await connection._call_s3(
+        resp = await connection._call_s3(  # noqa: SLF001  # dec-17-2026 baseline
             "get_object",
             Bucket=bucket,
             Key=key,
@@ -718,9 +724,13 @@ def async_connection(log_file: str) -> AsyncFileSystem:
     protocol, _ = split_protocol(log_file)
     protocol = protocol or "file"
 
-    # create connection if required
-    if protocol not in _async_connections.keys():
-        _async_connections[protocol] = fsspec.filesystem(
+    # create connection if required (refusing redirects changes the options
+    # of an HTTP connection, so it gets its own entry)
+    key = protocol
+    if protocol in ("http", "https") and http_redirects_refused():
+        key = f"{protocol}:no-redirects"
+    if key not in _async_connections.keys():
+        _async_connections[key] = fsspec.filesystem(
             protocol,
             asynchronous=True,
             loop=asyncio.get_event_loop(),
@@ -728,7 +738,7 @@ def async_connection(log_file: str) -> AsyncFileSystem:
         )
 
     # return async file-system
-    return _async_connections.get(protocol)
+    return _async_connections[key]
 
 
 def resolve_header_only(path: str, header_only: int | None) -> bool:

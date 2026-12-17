@@ -1,15 +1,25 @@
-"""Tests for the OpenRouter provider's Anthropic prompt-caching support."""
+"""Tests for the OpenRouter provider.
+
+Covers Anthropic prompt caching, reasoning replay, sticky session routing, and
+errors returned in a 200 response.
+"""
 
 import json
-from typing import Any
+from typing import Any, Callable, Coroutine
 
+import httpx2
 import pytest
+from openai import DefaultAsyncHttpxClient
 
+from inspect_ai.model import Model, get_model
 from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelOutput, ModelUsage
+from inspect_ai.model._openai import OpenAIResponseError
 from inspect_ai.model._providers.openrouter import (
     OpenRouterAPI,
+    OpenRouterError,
     _add_anthropic_cache_markers,
     _apply_cache_creation_usage,
 )
@@ -43,8 +53,21 @@ def _make_output(
     )
 
 
-def test_add_cache_markers_system_tool_and_penultimate_block() -> None:
-    """System + tools + multi-block last user message: 3 markers placed."""
+def _count_markers(request: dict[str, Any]) -> int:
+    """Total cache_control markers on messages, blocks and tools."""
+    count = 0
+    for msg in request.get("messages", []):
+        if _has_cache_control(msg):
+            count += 1
+        content = msg.get("content")
+        if isinstance(content, list):
+            count += sum(1 for block in content if _has_cache_control(block))
+    count += sum(1 for tool in request.get("tools", []) if _has_cache_control(tool))
+    return count
+
+
+def test_add_cache_markers_system_tool_and_last_two_blocks() -> None:
+    """System + tools + multi-block last user message: 4 markers placed."""
     request: dict[str, Any] = {
         "messages": [
             {
@@ -74,18 +97,22 @@ def test_add_cache_markers_system_tool_and_penultimate_block() -> None:
     # last system block marked
     assert _has_cache_control(request["messages"][0]["content"][-1])
     assert "cache_control" not in request["messages"][0]["content"][0]
-    # penultimate block of last (user) message marked
+    # last two blocks of the last (user) message marked: this provider does
+    # not send Anthropic's top-level (automatic) cache_control, so the last
+    # block needs an explicit marker
     user_blocks = request["messages"][1]["content"]
-    assert _has_cache_control(user_blocks[-2])  # block 1 (penultimate)
-    assert "cache_control" not in user_blocks[-1]  # auto-cache covers the last
+    assert _has_cache_control(user_blocks[-1])
+    assert _has_cache_control(user_blocks[-2])
     assert "cache_control" not in user_blocks[0]
     # last tool marked at top level (alongside "type": "function")
     assert request["tools"][1]["cache_control"] == EPHEMERAL
     assert "cache_control" not in request["tools"][0]
+    # never more than Anthropic's limit of 4 breakpoints
+    assert _count_markers(request) == 4
 
 
-def test_add_cache_markers_fallback_to_previous_message() -> None:
-    """Single-block last message → mark the last block of the previous message."""
+def test_add_cache_markers_lookback_spans_previous_message() -> None:
+    """Single-block last message → second marker on the previous message's last block."""
     request: dict[str, Any] = {
         "messages": [
             {"role": "user", "content": "earlier context"},
@@ -102,10 +129,17 @@ def test_add_cache_markers_fallback_to_previous_message() -> None:
 
     _add_anthropic_cache_markers(request)
 
+    # the string-content last message is converted so it can carry the marker
+    assert request["messages"][2]["content"] == [
+        {"type": "text", "text": "follow-up", "cache_control": EPHEMERAL}
+    ]
     # last block of the previous (assistant) message marked
     assistant_blocks = request["messages"][1]["content"]
     assert _has_cache_control(assistant_blocks[-1])
     assert "cache_control" not in assistant_blocks[0]
+    # nothing earlier is touched (and not converted)
+    assert request["messages"][0]["content"] == "earlier context"
+    assert _count_markers(request) == 2
 
 
 def test_add_cache_markers_string_content_converted_to_list() -> None:
@@ -132,45 +166,211 @@ def test_add_cache_markers_string_content_converted_to_list() -> None:
     assert sys_content[0]["cache_control"] == EPHEMERAL
 
 
-def test_add_cache_markers_fallback_does_not_convert_string_content() -> None:
-    """Fallback branch must NOT convert string content on the previous message.
+def test_add_cache_markers_tool_result_string_content_marked() -> None:
+    """The agent-loop shape: string tool result last, string assistant before it.
 
-    Mirrors `anthropic.py:1208-1211`: when the last message has fewer than 2
-    blocks and we fall back to marking the previous message, the previous
-    message's string content must stay a string (it may be a `role:"tool"`
-    message whose content shape matters for upstream tool_result translation).
+    Inspect emits bare strings for text-only tool/assistant messages. The
+    history breakpoint must still land there, otherwise only the system
+    prompt and tools are ever cached and every turn re-sends the whole
+    conversation at full input price.
     """
     request: dict[str, Any] = {
         "messages": [
+            {"role": "system", "content": "sys"},
             {"role": "user", "content": "do the thing"},
             {
                 "role": "assistant",
-                "content": [{"type": "text", "text": "calling tool"}],
+                "content": "calling tool",
                 "tool_calls": [{"id": "call_1"}],
             },
             {"role": "tool", "tool_call_id": "call_1", "content": "tool result"},
-            {"role": "user", "content": "thanks"},
+        ],
+        "tools": [{"type": "function", "function": {"name": "a"}}],
+    }
+
+    _add_anthropic_cache_markers(request)
+
+    tool_msg = request["messages"][3]
+    assert tool_msg["content"] == [
+        {"type": "text", "text": "tool result", "cache_control": EPHEMERAL}
+    ]
+    assert tool_msg["tool_call_id"] == "call_1"
+    assistant_msg = request["messages"][2]
+    assert assistant_msg["content"] == [
+        {"type": "text", "text": "calling tool", "cache_control": EPHEMERAL}
+    ]
+    assert assistant_msg["tool_calls"] == [{"id": "call_1"}]
+    assert request["messages"][1]["content"] == "do the thing"
+    assert _count_markers(request) == 4
+
+
+def test_add_cache_markers_skips_empty_content() -> None:
+    """Empty assistant content (tool calls only) cannot carry a marker; walk past it."""
+    request: dict[str, Any] = {
+        "messages": [
+            {"role": "user", "content": "do the thing"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1"}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "tool result"},
         ]
     }
 
     _add_anthropic_cache_markers(request)
 
-    # the previous (tool) message's string content must remain a string
-    assert request["messages"][2]["content"] == "tool result"
-    # and no marker is placed on it (fallback only marks list content)
-    assert "cache_control" not in request["messages"][2]
+    assert _has_cache_control(request["messages"][2]["content"][0])
+    assert request["messages"][1]["content"] == ""
+    assert "cache_control" not in request["messages"][1]
+    assert _has_cache_control(request["messages"][0]["content"][0])
+    assert _count_markers(request) == 2
 
 
-def test_add_cache_markers_single_message_no_marker() -> None:
-    """Single message with single block (no previous message) → no marker placed."""
+def test_add_cache_markers_history_skips_system_messages() -> None:
+    """The system marker is placed once; the history walk does not re-tag it."""
+    request: dict[str, Any] = {
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "only turn"},
+        ]
+    }
+
+    _add_anthropic_cache_markers(request)
+
+    assert _has_cache_control(request["messages"][0]["content"][0])
+    assert _has_cache_control(request["messages"][1]["content"][0])
+    assert _count_markers(request) == 2
+
+
+def test_add_cache_markers_single_message_marked() -> None:
+    """A lone user message is the whole history; it still gets a marker."""
     request: dict[str, Any] = {
         "messages": [{"role": "user", "content": "lone message"}]
     }
 
     _add_anthropic_cache_markers(request)
 
-    # content stays as a string (no list conversion since nothing to mark)
-    assert request["messages"][0]["content"] == "lone message"
+    assert request["messages"][0]["content"] == [
+        {"type": "text", "text": "lone message", "cache_control": EPHEMERAL}
+    ]
+
+
+def test_add_cache_markers_skips_blank_assistant_text_with_reasoning() -> None:
+    """Reasoning tool-call turns replay as whitespace text; never tag that."""
+    request: dict[str, Any] = {
+        "messages": [
+            {"role": "user", "content": "do the thing"},
+            {
+                "role": "assistant",
+                "content": "\n",
+                "tool_calls": [{"id": "call_1"}],
+                "reasoning_details": [{"type": "reasoning.text", "text": "hmm"}],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "tool result"},
+        ]
+    }
+
+    _add_anthropic_cache_markers(request)
+
+    assistant_msg = request["messages"][1]
+    assert assistant_msg["content"] == "\n"
+    assert "cache_control" not in assistant_msg
+    assert assistant_msg["reasoning_details"] == [
+        {"type": "reasoning.text", "text": "hmm"}
+    ]
+    assert _has_cache_control(request["messages"][2]["content"][0])
+    assert _has_cache_control(request["messages"][0]["content"][0])
+    assert _count_markers(request) == 2
+
+
+def test_add_cache_markers_skips_non_text_parts() -> None:
+    """Only text parts are tagged; images and blank text are walked past."""
+    request: dict[str, Any] = {
+        "messages": [
+            {"role": "user", "content": "earlier"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "look at this"},
+                    {"type": "text", "text": "   "},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,AA=="},
+                    },
+                ],
+            },
+        ]
+    }
+
+    _add_anthropic_cache_markers(request)
+
+    blocks = request["messages"][1]["content"]
+    assert "cache_control" not in blocks[2]
+    assert "cache_control" not in blocks[1]
+    assert _has_cache_control(blocks[0])
+    assert _has_cache_control(request["messages"][0]["content"][0])
+    assert _count_markers(request) == 2
+
+
+def test_add_cache_markers_parallel_tool_results() -> None:
+    """Several tool results at the end: both markers land on the newest two."""
+    request: dict[str, Any] = {
+        "messages": [
+            {"role": "user", "content": "do two things"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "call_1"}, {"id": "call_2"}],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "result 1"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "result 2"},
+        ]
+    }
+
+    _add_anthropic_cache_markers(request)
+
+    assert _has_cache_control(request["messages"][3]["content"][0])
+    assert _has_cache_control(request["messages"][2]["content"][0])
+    assert request["messages"][0]["content"] == "do two things"
+    assert _count_markers(request) == 2
+
+
+def test_add_cache_markers_mid_conversation_system_message() -> None:
+    """A trailing system message takes the system marker; the history walk skips it."""
+    request: dict[str, Any] = {
+        "messages": [
+            {"role": "system", "content": "sys 1"},
+            {"role": "user", "content": "turn 1"},
+            {"role": "assistant", "content": "reply 1"},
+            {"role": "system", "content": "sys 2"},
+        ],
+        "tools": [{"type": "function", "function": {"name": "a"}}],
+    }
+
+    _add_anthropic_cache_markers(request)
+
+    assert request["messages"][0]["content"] == "sys 1"
+    assert _has_cache_control(request["messages"][3]["content"][0])
+    assert _has_cache_control(request["messages"][2]["content"][0])
+    assert _has_cache_control(request["messages"][1]["content"][0])
+    assert _count_markers(request) == 4
+
+
+def test_add_cache_markers_idempotent() -> None:
+    """Applying the markers twice yields the same request."""
+    request: dict[str, Any] = {
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "turn 1"},
+            {"role": "assistant", "content": "reply 1"},
+            {"role": "user", "content": "turn 2"},
+        ],
+        "tools": [{"type": "function", "function": {"name": "a"}}],
+    }
+
+    _add_anthropic_cache_markers(request)
+    once = json.loads(json.dumps(request))
+    _add_anthropic_cache_markers(request)
+
+    assert request == once
+    assert _count_markers(request) == 4
 
 
 def test_add_cache_markers_no_tools_no_messages() -> None:
@@ -772,3 +972,362 @@ async def test_openrouter_responses_api_does_not_send_explicit_cache_fields(
         if isinstance(content, list):
             for block in content:
                 assert "prompt_cache_breakpoint" not in block
+
+
+async def test_converted_stream_error_usage_attributed_to_served_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Usage a router stream reported before a converted error is priced at the model that served it."""
+    import httpx2
+    from openai import APIError
+    from openai.types.chat import ChatCompletionChunk
+
+    from inspect_ai.model import ChatMessageUser
+
+    chunk = ChatCompletionChunk.model_validate(
+        dict(
+            id="c",
+            object="chat.completion.chunk",
+            created=0,
+            model="anthropic/claude-sonnet-4.5",
+            choices=[dict(index=0, delta=dict(content="par"))],
+            usage=dict(prompt_tokens=10, completion_tokens=3, total_tokens=13),
+        )
+    )
+    error = APIError(
+        message="blocked",
+        request=httpx2.Request("POST", "https://openrouter.ai/api/v1"),
+        body=dict(
+            message="Your prompt was blocked by our content policy.",
+            code="content_policy_violation",
+        ),
+    )
+
+    class _Stream:
+        async def __aenter__(self) -> "_Stream":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        def __aiter__(self) -> Any:
+            async def gen() -> Any:
+                yield chunk
+                raise error
+
+            return gen()
+
+    api = _make_api("openrouter/openrouter/auto", stream=True)
+
+    async def create(**kwargs: Any) -> _Stream:
+        return _Stream()
+
+    monkeypatch.setattr(api.client.chat.completions, "create", create)
+    try:
+        result = await api.generate(
+            [ChatMessageUser(content="Hi")], [], "none", GenerateConfig()
+        )
+        assert isinstance(result, tuple)
+        output = result[0]
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "content_filter"
+        assert output.model == "anthropic/claude-sonnet-4.5"
+        served = api.served_model_usage(output)
+        assert served is not None
+        assert served[0].model == "anthropic/claude-sonnet-4.5"
+        assert served[0].usage == output.usage
+    finally:
+        await api.aclose()
+
+
+# -- Errors in a 200 response ---------------------------------------------------
+
+
+def _completion(
+    content: str = "ok",
+    finish_reason: str = "stop",
+    error: Any = None,
+) -> dict[str, Any]:
+    choice: dict[str, Any] = {
+        "index": 0,
+        "finish_reason": finish_reason,
+        "message": {"role": "assistant", "content": content},
+    }
+    if error is not None:
+        choice["error"] = error
+    return {
+        "id": "gen-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "openai/gpt-4o",
+        "choices": [choice],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }
+
+
+def _response_with_choice_error(code: int) -> dict[str, Any]:
+    """A mid-generation failure: the error sits on the choice, beside partial text."""
+    return _completion(
+        content="partial",
+        finish_reason="error",
+        error={
+            "code": code,
+            "message": "openai/gpt-4o is temporarily rate-limited upstream",
+            "metadata": {"provider_name": "OpenAI"},
+        },
+    )
+
+
+def _raised(api: OpenRouterAPI, response: dict[str, Any]) -> BaseException:
+    with pytest.raises(Exception) as excinfo:
+        api.on_response(response)
+    return excinfo.value
+
+
+def test_on_response_choice_error_429_retries_as_rate_limit() -> None:
+    api = _make_api("openai/gpt-4o")
+    ex = _raised(api, _response_with_choice_error(429))
+    assert isinstance(ex, OpenAIResponseError)
+    assert api.should_retry(ex) == RetryDecision.rate_limit()
+
+
+@pytest.mark.parametrize("code", [408, 500, 502, 504])
+def test_on_response_choice_error_server_codes_retry_as_transient(code: int) -> None:
+    api = _make_api("openai/gpt-4o")
+    ex = _raised(api, _response_with_choice_error(code))
+    assert isinstance(ex, OpenAIResponseError)
+    assert api.should_retry(ex) == RetryDecision.transient()
+
+
+def test_on_response_choice_error_400_raises_without_retry() -> None:
+    api = _make_api("openai/gpt-4o")
+    ex = _raised(api, _response_with_choice_error(400))
+    assert isinstance(ex, OpenRouterError)
+    assert api.should_retry(ex) == RetryDecision.no()
+
+
+def test_openrouter_error_str_includes_message() -> None:
+    assert str(OpenRouterError({"code": 400, "message": "bad"})) == "Error 400 - bad"
+    with_metadata = OpenRouterError(
+        {"code": 400, "message": "bad", "metadata": {"raw": "x"}}
+    )
+    assert str(with_metadata) == 'Error 400 - bad\n{\n  "raw": "x"\n}'
+
+
+def test_on_response_top_level_error_wins_over_choice_error() -> None:
+    api = _make_api("openai/gpt-4o")
+    response = _response_with_choice_error(429) | {
+        "error": {"code": 400, "message": "bad"}
+    }
+    assert isinstance(_raised(api, response), OpenRouterError)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "upstream exploded",
+        {"message": "boom"},
+        {"code": 502},
+        {"code": True, "message": "boom"},
+        None,
+        {},
+    ],
+    ids=["string", "no-code", "no-message", "bool-code", "none", "empty"],
+)
+def test_on_response_ignores_malformed_choice_error(error: Any) -> None:
+    response = _completion(content="partial", finish_reason="stop")
+    response["choices"][0]["error"] = error
+    _make_api("openai/gpt-4o").on_response(response)
+
+
+@pytest.mark.parametrize(
+    "error",
+    ["upstream exploded", {"code": True, "message": "boom"}, None],
+    ids=["string", "bool-code", "none"],
+)
+def test_on_response_finish_reason_error_without_usable_error_retries_as_transient(
+    error: Any,
+) -> None:
+    api = _make_api("openai/gpt-4o")
+    response = _completion(content="partial", finish_reason="error", error=error)
+    ex = _raised(api, response)
+    assert isinstance(ex, OpenAIResponseError)
+    assert api.should_retry(ex) == RetryDecision.transient()
+
+
+def test_on_response_accepts_normal_completion() -> None:
+    _make_api("openai/gpt-4o").on_response(_completion())
+
+
+async def test_generate_retries_choice_error_and_returns_next_completion() -> None:
+    responses = [_response_with_choice_error(429), _completion("ok")]
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=responses[len(requests) - 1])
+
+    model = get_model(
+        "openrouter/openai/gpt-4o",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+        memoize=False,
+    )
+    output = await model.generate("hello", config=GenerateConfig(max_retries=1))
+
+    assert len(requests) == 2
+    assert output.completion == "ok"
+
+
+def _chunk(response: dict[str, Any], choice: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": response["id"],
+        "object": "chat.completion.chunk",
+        "created": response["created"],
+        "model": response["model"],
+        "choices": [choice],
+    }
+
+
+def _sse(chunks: list[dict[str, Any]]) -> httpx2.Response:
+    body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+    body += "data: [DONE]\n\n"
+    return httpx2.Response(
+        200, headers={"content-type": "text/event-stream"}, content=body.encode()
+    )
+
+
+def _streamed(response: dict[str, Any]) -> httpx2.Response:
+    """Stream a completion's choice, including any error, in a single chunk."""
+    choice = response["choices"][0]
+    return _sse(
+        [
+            _chunk(
+                response,
+                {k: v for k, v in choice.items() if k != "message"}
+                | {"delta": choice["message"]},
+            )
+        ]
+    )
+
+
+def _streamed_error_on_last_chunk(response: dict[str, Any]) -> httpx2.Response:
+    """Stream the partial text first, then the finish reason alone."""
+    choice = response["choices"][0]
+    return _sse(
+        [
+            _chunk(
+                response,
+                {"index": 0, "finish_reason": None, "delta": choice["message"]},
+            ),
+            _chunk(
+                response,
+                {k: v for k, v in choice.items() if k != "message"}
+                | {"delta": {"content": ""}},
+            ),
+        ]
+    )
+
+
+def _streaming_model(
+    handler: Callable[[httpx2.Request], Coroutine[None, None, httpx2.Response]],
+) -> Model:
+    return get_model(
+        "openrouter/openai/gpt-4o",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+        stream=True,
+        memoize=False,
+    )
+
+
+async def test_generate_streamed_retries_choice_error_and_returns_next_completion() -> (
+    None
+):
+    responses = [_response_with_choice_error(429), _completion("ok")]
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return _streamed(responses[len(requests) - 1])
+
+    output = await _streaming_model(handler).generate(
+        "hello", config=GenerateConfig(max_retries=1)
+    )
+
+    assert len(requests) == 2
+    assert output.completion == "ok"
+
+
+async def test_generate_streamed_choice_error_400_raises_without_retry() -> None:
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return _streamed(_response_with_choice_error(400))
+
+    with pytest.raises(OpenRouterError):
+        await _streaming_model(handler).generate(
+            "hello", config=GenerateConfig(max_retries=1)
+        )
+
+    assert len(requests) == 1
+
+
+async def test_generate_streamed_finish_reason_error_without_error_retries() -> None:
+    responses = [
+        _streamed_error_on_last_chunk(
+            _completion(content="partial", finish_reason="error")
+        ),
+        _streamed(_completion("ok")),
+    ]
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return responses[len(requests) - 1]
+
+    output = await _streaming_model(handler).generate(
+        "hello", config=GenerateConfig(max_retries=1)
+    )
+
+    assert len(requests) == 2
+    assert output.completion == "ok"
+
+
+async def test_generate_streamed_top_level_error_chunk_retries() -> None:
+    """OpenRouter's documented mid-stream error: a top-level `error` on the last chunk."""
+    response = _completion(content="partial")
+    error_chunk = _chunk(
+        response, {"index": 0, "finish_reason": "error", "delta": {"content": ""}}
+    ) | {"error": {"code": 429, "message": "Rate limit exceeded"}}
+    responses = [
+        _sse(
+            [
+                _chunk(
+                    response,
+                    {
+                        "index": 0,
+                        "finish_reason": None,
+                        "delta": response["choices"][0]["message"],
+                    },
+                ),
+                error_chunk,
+            ]
+        ),
+        _streamed(_completion("ok")),
+    ]
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return responses[len(requests) - 1]
+
+    output = await _streaming_model(handler).generate(
+        "hello", config=GenerateConfig(max_retries=1)
+    )
+
+    assert len(requests) == 2
+    assert output.completion == "ok"

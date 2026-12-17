@@ -8,6 +8,7 @@ should stay sub-second.
 from __future__ import annotations
 
 import io
+import re
 from typing import Any
 
 import pytest
@@ -572,8 +573,10 @@ async def test_tool_call_renders_spinner_and_title_and_duration() -> None:
         # bold, args dim, duration as `· Ns` dim suffix.
         rendered = header.render_str(str(header.content)).plain
         assert "read /etc/hosts" in rendered
-        # Trailing duration suffix (dim, dot-separated).
-        assert "· 0" in rendered
+        # Trailing duration suffix (dim, dot-separated). The timer starts
+        # when the state is built, before the app boots, so on a loaded
+        # worker it can already read 1s or more: match any duration.
+        assert re.search(r"· \d", rendered), rendered
         # And the raw markup distinguishes name from args.
         raw = str(header.content)
         assert "[bold]read[/bold]" in raw
@@ -597,8 +600,9 @@ async def test_tool_call_header_omits_dim_args_when_no_args() -> None:
         raw = str(w.query_one(".header", Static).content)
         assert "[bold]update_plan[/bold]" in raw
         # The dim duration suffix still mounts — no args, but the
-        # ``· Ns`` timer is always present on in-flight chips.
-        assert "[dim]· 0" in raw
+        # ``· Ns`` timer is always present on in-flight chips (any value:
+        # the timer starts before the app boots).
+        assert re.search(r"\[dim\]· \d", raw), raw
 
 
 @skip_if_trio
@@ -1750,6 +1754,35 @@ async def test_approval_content_renders_diff_content_variant() -> None:
         assert any("alpha" in line for line in old_lines)
         assert any("gamma" in line for line in new_lines)
         assert any("/tmp/a.txt" in h for h in headers)
+
+
+@skip_if_trio
+@pytest.mark.anyio
+async def test_approval_content_shows_a_long_argument_whole() -> None:
+    """An approval card does not clip a long argument without a note."""
+    from inspect_ai.agent._acp.tui.widgets.tool_call import _ApprovalContent
+    from inspect_ai.approval._human.acp import _build_request
+    from inspect_ai.tool._tool_call import ToolCall, ToolCallContent, ToolCallView
+
+    # a tool's own view, so the card ends with the call's arguments
+    value = "x" * 11_000 + "TAIL"
+    call = ToolCall(id="tc-1", function="note", arguments={"text": value})
+    view = ToolCallView(call=ToolCallContent(format="markdown", content="A note."))
+    req = _build_request(
+        session_id="sid", call=call, view=view, choices=["approve", "reject"]
+    )
+    state = ToolCallState(tool_call_id="tc-1", title="note", status="pending")
+    state.pending_approval = _pending_approval(req)
+
+    app = _harness(lambda: ToolCallWidget(state))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        section = app.query_one(_ApprovalContent)
+        shown = " ".join(
+            str(getattr(s.content, "markup", s.content))
+            for s in section.query(".body-content")
+        )
+        assert f"{value}'" in shown
 
 
 @skip_if_trio

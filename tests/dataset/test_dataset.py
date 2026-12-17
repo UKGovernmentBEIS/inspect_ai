@@ -1,8 +1,11 @@
 import csv as csv_module
+import functools
+import http.server
 import inspect
 import json as json_module
 import os
 import random
+import threading
 from pathlib import Path
 from typing import Any, Callable, Type, TypeVar
 from unittest.mock import Mock
@@ -14,7 +17,7 @@ from test_helpers.utils import skip_if_github_action
 
 from inspect_ai._eval.task.hf import HFFieldSpec
 from inspect_ai._util.content import ContentImage
-from inspect_ai._util.file import exists
+from inspect_ai._util.file import exists, file
 from inspect_ai.dataset import (
     Dataset,
     FieldSpec,
@@ -24,6 +27,7 @@ from inspect_ai.dataset import (
     file_dataset,
     json_dataset,
 )
+from inspect_ai.dataset._sources.util import default_dataset_name
 from inspect_ai.dataset._util import read_choices
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.util import (
@@ -157,6 +161,13 @@ limit_dataset_params = [
         ),
     ),
 ]
+
+
+def test_csv_dataset_name_is_not_last_column(tmp_path: Path) -> None:
+    path = tmp_path / "arithmetic.csv"
+    path.write_text("input,target,category\n1+1?,2,easy\n2+2?,4,easy\n")
+    assert csv_dataset(str(path), name="x").name == "x"
+    assert csv_dataset(str(path)).name == "arithmetic"
 
 
 @pytest.mark.parametrize(
@@ -548,6 +559,99 @@ def test_dataset_image_paths_file_uri() -> None:
     assert exists(content.image)
 
 
+@pytest.mark.parametrize(
+    ("url_tail", "content_suffix"),
+    [
+        ("data.jsonl?download=1", ".jsonl"),
+        ("data.JSONL?download=1", ".jsonl"),
+        ("data.jsonl#samples", ".jsonl"),
+        ("data.json?download=data.jsonl", ".json"),
+    ],
+)
+def test_dataset_reader_selected_from_url_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    url_tail: str,
+    content_suffix: str,
+) -> None:
+    # a query string or fragment must not pick the reader: JSONL then failed
+    # with "Extra data", JSON with "line does not match requested type"
+    records = [{"input": "q1", "target": "a1"}, {"input": "q2", "target": "a2"}]
+    dataset_file = tmp_path / f"data{content_suffix}"
+    if content_suffix == ".jsonl":
+        dataset_file.write_text(
+            "\n".join(json_module.dumps(record) for record in records)
+        )
+    else:
+        dataset_file.write_text(json_module.dumps(records))
+
+    opened: dict[str, Any] = {}
+
+    # the URL has no host to reach, so serve the local file for it
+
+    def open_local(url: str, *args: Any, **kwargs: Any) -> Any:
+        opened["url"] = url
+        return file(str(dataset_file), *args, **kwargs)
+
+    monkeypatch.setattr("inspect_ai.dataset._sources.json.file", open_local)
+
+    url = f"http://localhost:8000/{url_tail}"
+    dataset = json_dataset(url)
+
+    assert len(dataset) == 2
+    assert dataset[0].input == "q1"
+    assert dataset[1].input == "q2"
+    # the URL reaches the filesystem untouched, so a signed query survives it
+    assert opened["url"] == url
+
+
+def test_dataset_reader_selected_for_local_path_with_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a drive letter reads as a URL scheme, so deriving the extension from
+    # urlparse().path alone would cut the path at "#" and pick the JSON reader
+    # for a local JSONL file that main reads correctly
+    records = [{"input": "q1", "target": "a1"}, {"input": "q2", "target": "a2"}]
+    dataset_file = tmp_path / "data.jsonl"
+    dataset_file.write_text("\n".join(json_module.dumps(r) for r in records))
+
+    monkeypatch.setattr(
+        "inspect_ai.dataset._sources.json.file",
+        lambda url, *args, **kwargs: file(str(dataset_file), *args, **kwargs),
+    )
+
+    dataset = json_dataset(r"C:\data\run#3\data.jsonl")
+
+    assert len(dataset) == 2
+    assert dataset[0].input == "q1"
+
+
+def test_dataset_reader_selected_for_file_uri_with_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # fsspec strips the scheme from a file:// URI and keeps "#" and "?" in the
+    # path, so they are path characters here, not URL delimiters: parsing them
+    # off cut the path to "/tmp/run" and picked the JSON reader for a JSONL file
+    records = [{"input": "q1", "target": "a1"}, {"input": "q2", "target": "a2"}]
+    dataset_file = tmp_path / "data.jsonl"
+    dataset_file.write_text("\n".join(json_module.dumps(r) for r in records))
+
+    opened: dict[str, Any] = {}
+
+    def open_local(url: str, *args: Any, **kwargs: Any) -> Any:
+        opened["url"] = url
+        return file(str(dataset_file), *args, **kwargs)
+
+    monkeypatch.setattr("inspect_ai.dataset._sources.json.file", open_local)
+
+    url = "file:///tmp/run#3/data.jsonl"
+    dataset = json_dataset(url)
+
+    assert len(dataset) == 2
+    assert dataset[0].input == "q1"
+    assert opened["url"] == url
+
+
 def test_dataset_empty_string_files_not_resolved(tmp_path: Path) -> None:
     # empty-string files/setup values are literal contents, and must not be
     # resolved against the dataset's parent directory (which exists, so would
@@ -566,7 +670,10 @@ def test_dataset_empty_string_files_not_resolved(tmp_path: Path) -> None:
         )
         + "\n"
     )
-    sample = json_dataset(dataset_file.as_posix())[0]
+    sample = json_dataset(
+        dataset_file.as_posix(),
+        FieldSpec(sandbox="sandbox", files="files", setup="setup"),
+    )[0]
     assert sample.files == {"submission/report.md": ""}
     assert sample.setup == ""
     assert sample.sandbox is not None and sample.sandbox.config == ""
@@ -607,7 +714,9 @@ def test_dataset_nan_target_treated_as_missing() -> None:
 def test_dataset_nan_fields_treated_as_missing() -> None:
     from inspect_ai.dataset._util import record_to_sample_fn
 
-    rec2sample = record_to_sample_fn(FieldSpec())
+    rec2sample = record_to_sample_fn(
+        FieldSpec(sandbox="sandbox", files="files", setup="setup")
+    )
 
     # NaN input should raise ValueError("No input in dataset")
     with pytest.raises(ValueError, match="No input in dataset"):
@@ -1286,7 +1395,9 @@ def test_csv_well_formed_blank_row_is_still_skipped(tmp_path: Path) -> None:
     assert [sample.input for sample in dataset] == ["2+2", "3+3"]
 
 
-sample_field_spec = FieldSpec(input="input", target="label", metadata=["extra"])
+sample_field_spec = FieldSpec(
+    input="input", target="label", metadata=["extra"], sandbox="sandbox"
+)
 
 
 def data_to_sample(data: dict) -> Sample:
@@ -1653,3 +1764,44 @@ def test_csv_dataset_rejects_duplicate_column_names(tmp_path: Path) -> None:
     assert len(ds) == 1
     assert ds[0].input == "Question"
     assert ds[0].target == "correct"
+
+
+@pytest.mark.parametrize(
+    ("file", "name"),
+    [
+        ("data/d.jsonl", "d"),
+        ("https://h.example/data/d.jsonl", "d"),
+        # an HTTP URL's query and fragment are not part of its filename
+        ("https://h.example/data/d.jsonl?token=a.b.c&v=1.0", "d"),
+        ("HTTPS://h.example/data/d.csv#key=a.b", "d"),
+        # with no filename, the host names it
+        ("http://localhost:8123", "localhost:8123"),
+        ("https://api.example.com/", "api.example.com"),
+        ("http://user:pass@localhost:8123/?token=a.b", "localhost:8123"),
+        # elsewhere `?` and `#` are ordinary characters
+        ("s3://bucket/data/d#1?.jsonl", "d#1?"),
+        ("/data/d#1?.csv", "d#1?"),
+    ],
+)
+def test_default_dataset_name(file: str, name: str) -> None:
+    assert default_dataset_name(file) == name
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+def test_json_dataset_name_from_an_http_url_omits_its_query(tmp_path: Path) -> None:
+    (tmp_path / "d.jsonl").write_text('{"input": "hi", "target": "there"}\n')
+    handler = functools.partial(_QuietHandler, directory=str(tmp_path))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            dataset = json_dataset(
+                f"http://127.0.0.1:{server.server_port}/d.jsonl?token=a.b.c&v=1.0"
+            )
+        finally:
+            server.shutdown()
+    assert dataset.name == "d"
+    assert len(dataset) == 1

@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from logging import getLogger
 from typing import Any, Literal, cast, get_args
 
 from pydantic import JsonValue, TypeAdapter
 from shortuuid import uuid as _shortuuid
 
+from inspect_ai._sentinel._scope import adds_no_turn
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.error import EvalError
 from inspect_ai.dataset._dataset import Sample
-from inspect_ai.event._compaction import CompactionEvent
+from inspect_ai.event._compaction import CompactionEvent, compaction_failed
 from inspect_ai.event._event import Event
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._pool import (
@@ -26,8 +27,8 @@ from inspect_ai.event._score import ScoreEvent
 from inspect_ai.event._validate import validate_events
 from inspect_ai.log._condense import (
     WalkContext,
+    escape_literal_input_refs,
     resolve_attachment_fn,
-    resolve_events_attachments,
     walk_json_value,
     walk_model_output,
 )
@@ -184,20 +185,33 @@ def _limit_from_summary(summary: EvalSampleSummary) -> EvalSampleLimit | None:
 def dataset_sample_or_summary(
     summary: EvalSampleSummary,
     sample_init: SampleInitEvent | None,
-    attachments: Mapping[str, str],
+    attachments: MutableMapping[str, str],
 ) -> Sample | EvalSampleSummary:
     """Where a recovered sample's input, target and choices come from.
 
-    Shared by both recovery paths. The buffered summary is thinned
-    (`EvalSampleSummary.thin_data` truncates long text and drops images), so
-    prefer the dataset sample its `SampleInitEvent` recorded. The buffer stores
-    that event condensed; its `attachment://` refs are resolved here so the
-    write path condenses the input as a normal run does.
+    Shared by both recovery paths. The write path condenses a message-list
+    input again as a sample that holds references, and leaves a string input
+    as it is; the input returned is in the state each expects.
+
+    The buffered summary is thinned (`EvalSampleSummary.thin_data` truncates
+    long text and drops images), so prefer the dataset sample its
+    `SampleInitEvent` recorded. The buffer stores that event condensed: a
+    message-list input stays condensed, like the recovered messages, and a
+    string input's reference is resolved here. A sample interrupted before
+    it recorded the event (while its input media load) has only the summary,
+    which the buffer gives resolved: its literal reference text is stored as
+    attachments here.
     """
     if sample_init is None:
-        return summary
-    [resolved] = resolve_events_attachments([sample_init], attachments)
-    return cast(SampleInitEvent, resolved).sample
+        return summary.model_copy(
+            update={"input": escape_literal_input_refs(summary.input, attachments)}
+        )
+    sample = sample_init.sample
+    if isinstance(sample.input, str):
+        return sample.model_copy(
+            update={"input": resolve_attachment_fn(attachments)(sample.input)}
+        )
+    return sample
 
 
 def recovered_sample_scores(
@@ -353,6 +367,7 @@ def reconstruct_eval_sample(
         model_usage=summary.model_usage,
         role_usage=summary.role_usage,
         model_fallbacks=summary.model_fallbacks,
+        sentinel_stats=summary.sentinel_stats,
         turn_count=summary.turn_count,
         token_limit=summary.token_limit,
         token_limit_type=summary.token_limit_type,
@@ -473,6 +488,11 @@ class MessageAccumulator:
     CompactionEvent carries its own role since it was added; a compaction
     from an older log without the field falls back to the most recent
     ModelEvent's role.
+
+    A call that is not an agent turn and returned no message, such as a
+    native compaction request, is not part of the conversation, so the last
+    turn before it stays the conversation and the output (see
+    `adds_no_turn`); a failed compaction is no boundary.
     """
 
     def __init__(self) -> None:
@@ -488,6 +508,8 @@ class MessageAccumulator:
         """Feed a batch of deserialized events (typically one segment)."""
         for event in events:
             if isinstance(event, ModelEvent):
+                if adds_no_turn(event):
+                    continue
                 if not self._primary_role_set:
                     self._primary_role = event.role
                     self._primary_role_set = True
@@ -506,6 +528,8 @@ class MessageAccumulator:
                 self._output = event.output
 
             elif isinstance(event, CompactionEvent):
+                if compaction_failed(event):
+                    continue
                 # older logs predate CompactionEvent.role; fall back to the
                 # most recent ModelEvent's role for those.
                 event_role = (

@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import shutil
+import stat
 import time
 import uuid
 from contextlib import AbstractAsyncContextManager, contextmanager, suppress
@@ -66,6 +67,7 @@ from inspect_ai._util.file import (
     local_path,
     to_uri,
 )
+from inspect_ai._util.nofollow import temp_name
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,43 @@ _REMOTE_RANGE_SIZE = 8 * 1024 * 1024  # 8 MiB
 
 # reads [start, end) of one version of a file (see `_pin_read`)
 _RangeReader = Callable[[int, int], Awaitable[bytes]]
+
+
+@contextmanager
+def _partial_beside(local: str) -> Iterator[str]:
+    """Yield a sibling temp path for writing `local`, then rename it into place.
+
+    The rename replaces whatever entry `local` names, a link included,
+    rather than writing through it. The temp file is removed if the body
+    raises or is cancelled. Its name does not extend `local`'s, so any
+    name the filesystem accepts for `local` works. A regular file at `local`
+    passes on its permission bits: the temp file is created with them (plus
+    owner write, so the writer can reopen it) and set to them before the
+    rename.
+    """
+    keep: int | None = None
+    with suppress(FileNotFoundError):
+        entry = os.lstat(local)
+        if stat.S_ISREG(entry.st_mode):
+            keep = stat.S_IMODE(entry.st_mode) & 0o777
+    create_mode = 0o666 if keep is None else keep | stat.S_IWUSR
+    partial_path = os.path.join(os.path.dirname(local), temp_name())
+    try:
+        os.close(
+            os.open(partial_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, create_mode)
+        )
+        yield partial_path
+        if keep is not None:
+            os.chmod(partial_path, keep)
+        os.replace(partial_path, local)
+    finally:
+        with suppress(FileNotFoundError):
+            os.remove(partial_path)
+
+
+def _copy_local_file(source: str, destination: str) -> None:
+    with _partial_beside(destination) as partial_path:
+        shutil.copyfile(source, partial_path)
 
 
 @contextmanager
@@ -651,6 +690,17 @@ async def _s3_compose_async(
     return composed_etag
 
 
+def _write_and_release(f: BinaryIO, chunks: list[bytes]) -> None:
+    """Write the one chunk in `chunks` to `f`, removing it from the list.
+
+    AnyIO's asyncio worker thread drops its call's arguments only after it
+    reports the result, and on a busy machine it may not run again until the
+    event loop has fetched the next range. Emptying the list frees the chunk
+    before that.
+    """
+    f.write(chunks.pop())
+
+
 async def _s3_download_file_async(
     client: Any,
     bucket: str,
@@ -692,7 +742,7 @@ async def _s3_download_file_async(
             body.close()
 
         f.seek(start)
-        await anyio.to_thread.run_sync(f.write, data)
+        await anyio.to_thread.run_sync(_write_and_release, f, [data])
 
     async def download_parts() -> None:
         with open(local, "r+b") as f:
@@ -980,7 +1030,9 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
             fsw = filesystem(filename)
             if _is_async_remote(fsw):
                 path = fsw.fs._strip_protocol(filename)
-                return await _run_on_fsspec_loop(fsw.fs, fsw.fs._cat_file(path))
+                return cast(
+                    bytes, await _run_on_fsspec_loop(fsw.fs, fsw.fs._cat_file(path))
+                )
             with file(filename, "rb") as f:
                 return f.read()
 
@@ -1128,8 +1180,11 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
             # a negative or empty range keeps `read_file_bytes`'s checks
             if _is_async_remote(fsw) and start >= 0 and (end is None or end > start):
                 path = fsw.fs._strip_protocol(filename)
-                return await _run_on_fsspec_loop(
-                    fsw.fs, fsw.fs._cat_file(path, start=start, end=end)
+                return cast(
+                    bytes,
+                    await _run_on_fsspec_loop(
+                        fsw.fs, fsw.fs._cat_file(path, start=start, end=end)
+                    ),
                 )
         stream = await self.read_file_bytes(filename, start, end, if_match=if_match)
         chunks: list[bytes] = []
@@ -1243,8 +1298,7 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
                     response = await (await self.s3_client_async()).get_object(
                         Bucket=bucket, Key=key, Range=f"bytes=-{suffix_length}"
                     )
-                    content_range: str = response["ContentRange"]
-                    total_size = int(content_range.split("/")[-1])
+                    total_size = _s3_suffix_total_size(response)
                     etag_raw = response.get("ETag")
                     etag = cast(str, etag_raw).strip('"') if etag_raw else None
                     body = response["Body"]
@@ -1519,34 +1573,35 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         existing read-only target (restic writes repo files ``0400``) is
         replaced rather than opened for writing. boto3's ``download_file``
         does this itself; the asyncio path streams into the temp file. The
-        non-S3 branch copies in place; an async fsspec filesystem (``gs://``,
-        ``az://``, ...) downloads on fsspec's own event loop without blocking
-        the caller's.
+        non-S3 branch also downloads into a sibling temp file, so a link at
+        `local` is replaced rather than written through; an async fsspec
+        filesystem (``gs://``, ``az://``, ...) downloads on fsspec's own
+        event loop without blocking the caller's. `local` may be a plain
+        path (``~`` is expanded) or a ``file://`` URI.
         """
+        local = os.path.expanduser(local_path(local))
         if is_s3_filename(remote):
             bucket, key = s3_bucket_and_key(remote)
             with _map_missing_s3_object(remote):
                 if current_async_backend() == "asyncio":
                     client = await self.s3_client_async()
-                    partial_path = f"{local}.{uuid.uuid4().hex}.part"
-                    try:
+                    with _partial_beside(local) as partial_path:
                         await _s3_download_file_async(
                             client, bucket, key, partial_path, _s3_transfer_config()
                         )
-                        os.replace(partial_path, local)
-                    finally:
-                        with suppress(FileNotFoundError):
-                            os.remove(partial_path)
                 else:
                     await anyio.to_thread.run_sync(
                         s3_get_file, self.s3_client(), bucket, key, local
                     )
         else:
             fsw = filesystem(remote)
-            if _is_async_remote(fsw):
-                await _run_on_fsspec_loop(fsw.fs, fsw.fs._get_file(remote, local))
-            else:
-                fsw.get_file(remote, local)
+            with _partial_beside(local) as partial_path:
+                if _is_async_remote(fsw):
+                    await _run_on_fsspec_loop(
+                        fsw.fs, fsw.fs._get_file(remote, partial_path)
+                    )
+                else:
+                    fsw.get_file(remote, partial_path)
 
     async def get_file_if_match(self, remote: str, local: str, etag: str) -> None:
         """Download the S3 object `remote` to `local` only if its ETag is `etag`.
@@ -1615,7 +1670,9 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         An s3 → s3 pair copies server-side (single `CopyObject` — capped
         at 5GB per object by S3, well above any file this codebase
         copies; restic pack files top out at 128MiB). A local
-        destination's parent directory must already exist. Pairs
+        destination's parent directory must already exist; it is written
+        through a sibling temp file and renamed into place, so a link at
+        the destination is replaced rather than written through. Pairs
         involving a non-s3 remote (gs://, az://, ...) buffer the file
         through memory — never `to_thread` over fsspec's own event-loop
         thread (deadlock hazard; see AGENTS.md), and fine for the file
@@ -1650,7 +1707,7 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
             await _s3_put_with_retry(do_copy, location=destination)
         elif src_local and dst_local:
             await anyio.to_thread.run_sync(
-                shutil.copyfile, local_path(source), local_path(destination)
+                _copy_local_file, local_path(source), local_path(destination)
             )
         elif dst_local:
             await self.get_file(source, local_path(destination))
@@ -1960,6 +2017,37 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
                 info = fsw._file_info(entry)
                 files.append(info.model_copy(update={"name": f"{prefix_path}/{name}"}))
         return DirListing(files=files, dirs=dirs)
+
+    async def list_s3_keys(self, base: str) -> list[str]:
+        """Every object under the S3 prefix ``base/``, as ``s3://`` URLs.
+
+        One recursive ``list_objects_v2`` sweep. Unlike ``iter_files``, it
+        keeps directory markers (keys ending in ``/``, including ``base/``
+        itself). Only keys under ``base`` followed by ``/`` are listed, so
+        ``base-x/`` is not.
+
+        Raises:
+            ValueError: `base` is not an ``s3://`` URL.
+        """
+        if not is_s3_filename(base):
+            raise ValueError(f"Not an S3 URL: {base}")
+        bucket, prefix = s3_bucket_and_key(base)
+        prefix = prefix.rstrip("/") + "/" if prefix else ""
+        if current_async_backend() == "asyncio":
+            client = await self.s3_client_async()
+            paginator = client.get_paginator("list_objects_v2")
+            pages = [
+                page async for page in paginator.paginate(Bucket=bucket, Prefix=prefix)
+            ]
+        else:
+            pages = await anyio.to_thread.run_sync(
+                _s3_list_all_pages, self.s3_client(), bucket, prefix
+            )
+        return [
+            f"s3://{bucket}/{obj['Key']}"
+            for page in pages
+            for obj in page.get("Contents", [])
+        ]
 
     @override
     async def __aenter__(self) -> "AsyncFilesystem":
@@ -2278,12 +2366,23 @@ def s3_read_file_into(
         body.close()
 
 
+def _s3_suffix_total_size(response: dict[str, Any]) -> int:
+    """Object size from the response to a suffix range (``bytes=-N``) read.
+
+    S3 answers a suffix range on a zero-byte object with a 200 without
+    ``Content-Range``; the size is then the body length.
+    """
+    content_range: str | None = response.get("ContentRange")
+    if content_range is None:
+        return int(response["ContentLength"])
+    return int(content_range.split("/")[-1])
+
+
 def s3_read_file_suffix(
     s3: Any, bucket: str, key: str, suffix_length: int
 ) -> SuffixResult:
     response = s3.get_object(Bucket=bucket, Key=key, Range=f"bytes=-{suffix_length}")
-    content_range: str = response["ContentRange"]
-    total_size = int(content_range.split("/")[-1])
+    total_size = _s3_suffix_total_size(response)
     etag_raw = response.get("ETag")
     etag = cast(str, etag_raw).strip('"') if etag_raw else None
     data = cast(bytes, response["Body"].read())
@@ -2450,6 +2549,11 @@ def s3_iter_files(
 def _s3_list_pages(s3: Any, bucket: str, prefix: str) -> list[dict[str, Any]]:
     paginator = s3.get_paginator("list_objects_v2")
     return list(paginator.paginate(Bucket=bucket, Prefix=prefix, Delimiter="/"))
+
+
+def _s3_list_all_pages(s3: Any, bucket: str, prefix: str) -> list[dict[str, Any]]:
+    paginator = s3.get_paginator("list_objects_v2")
+    return list(paginator.paginate(Bucket=bucket, Prefix=prefix))
 
 
 def _scandir_listing(directory: str, prefix_path: str, as_uri: bool) -> DirListing:

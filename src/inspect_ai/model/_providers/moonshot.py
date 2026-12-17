@@ -2,7 +2,7 @@ from logging import getLogger
 from typing import Any
 
 from openai import APIStatusError
-from openai.types.chat import ChatCompletionMessageParam
+from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 from typing_extensions import override
 
 from inspect_ai._util.http import parse_retry_after_from_exception, status_code_of
@@ -12,7 +12,7 @@ from inspect_ai.tool import ToolChoice, ToolFunction, ToolInfo
 from .._chat_message import ChatMessage
 from .._generate_config import GenerateConfig
 from .._model import RetryDecision
-from .._model_output import ModelOutput
+from .._model_output import ChatCompletionChoice, ModelOutput
 from .._openai import fill_empty_assistant_content
 from .openai_compatible import OpenAICompatibleAPI
 
@@ -36,6 +36,13 @@ KIMI_FIXED_SAMPLING_WARNING = (
     "fixed sampling) and will be ignored."
 )
 
+KIMI_K3_REASONING_EFFORT = {
+    "none": "low",
+    "minimal": "low",
+    "medium": "high",
+    "xhigh": "max",
+}
+
 KIMI_TOOL_CHOICE_WARNING = (
     "Forcing use of the {name!r} tool is not supported by {model} (a named "
     "tool_choice is incompatible with thinking, which is enabled by default) "
@@ -55,6 +62,13 @@ KIMI_ANY_TOOL_CHOICE_WARNING = (
     'The request will be submitted as "auto" and the model may choose not to '
     "call a tool at all."
 )
+
+# As first seen on 2026-12-14, the Moonshot API returns the arguments of a call to a tool
+# with no parameters as two concatenated empty objects on non-streaming
+# requests (streaming requests return "{}"). That isn't valid JSON, so the
+# call fails to parse and the tool never runs. Remove this once Moonshot
+# returns "{}" again.
+KIMI_DOUBLED_EMPTY_ARGUMENTS = "{}{}"
 
 
 class MoonshotAPI(OpenAICompatibleAPI):
@@ -166,6 +180,14 @@ class MoonshotAPI(OpenAICompatibleAPI):
         return fill_empty_assistant_content(await super().messages_to_openai(input))
 
     @override
+    def chat_choices_from_completion(
+        self, completion: ChatCompletion, tools: list[ToolInfo]
+    ) -> list[ChatCompletionChoice]:
+        return super().chat_choices_from_completion(
+            undouble_empty_tool_arguments(completion), tools
+        )
+
+    @override
     def handle_bad_request(self, ex: APIStatusError) -> ModelOutput | Exception:
         # Moonshot signals context window overflow with a plain
         # invalid_request_error (no code field), e.g. "Invalid request: Your
@@ -189,8 +211,43 @@ class MoonshotAPI(OpenAICompatibleAPI):
                             parameter=param, model=self.service_model_name()
                         ),
                     )
-        if self.is_kimi_k3():
-            effort = params.get("reasoning_effort")
-            if effort is not None and effort != "max":
-                params["reasoning_effort"] = "max"
+        if self.is_kimi_k3() and "reasoning_effort" in params:
+            params = self.k3_reasoning_effort_params(params)
         return params
+
+    def k3_reasoning_effort_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Map `reasoning_effort` onto the levels Kimi K3 accepts.
+
+        K3 accepts `low`, `high`, and `max`, and defaults to `max` when the
+        field is omitted. Other efforts map silently to a supported level, as
+        other providers do. K3 always reasons, so `none` maps to `low` rather
+        than being omitted (which would give the most reasoning).
+        """
+        effort = params["reasoning_effort"]
+        params["reasoning_effort"] = KIMI_K3_REASONING_EFFORT.get(effort, effort)
+        return params
+
+
+def undouble_empty_tool_arguments(completion: ChatCompletion) -> ChatCompletion:
+    """Read tool call arguments of `{}{}` as `{}`.
+
+    Returns the completion unchanged when no tool call is affected, and a copy
+    otherwise (the original is what gets recorded in the log).
+    """
+
+    def doubled(arguments: str | None) -> bool:
+        return (arguments or "").strip() == KIMI_DOUBLED_EMPTY_ARGUMENTS
+
+    if not any(
+        tool_call.type == "function" and doubled(tool_call.function.arguments)
+        for choice in completion.choices
+        for tool_call in choice.message.tool_calls or []
+    ):
+        return completion
+
+    completion = completion.model_copy(deep=True)
+    for choice in completion.choices:
+        for tool_call in choice.message.tool_calls or []:
+            if tool_call.type == "function" and doubled(tool_call.function.arguments):
+                tool_call.function.arguments = "{}"
+    return completion
