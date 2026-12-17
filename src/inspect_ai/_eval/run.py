@@ -530,7 +530,7 @@ async def eval_run(
                         startup_added_sandboxes=startup_added_sandboxes,
                         apply_sandbox_bindings=functools.partial(
                             sandbox_manager.bindings.apply,
-                            task_dir=task_sandbox_dir(resolved_task.task, eval_wd),
+                            task_dir=task_run_dir(resolved_task.task, eval_wd),
                         ),
                         input_media_policy=resolved_task.input_media_policy,
                     )

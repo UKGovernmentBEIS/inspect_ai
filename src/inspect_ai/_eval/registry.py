@@ -31,6 +31,7 @@ from .task.constants import (
     TASK_FILE_ATTR,
     TASK_MODULE_DIR_ATTR,
     TASK_RUN_DIR_ATTR,
+    TASK_SANDBOX_FROM_CALLER_ATTR,
 )
 from .task.task_source import TaskSource
 
@@ -224,6 +225,11 @@ def task(*args: Any, name: str | None = None, **attribs: Any) -> Any:
                 *w_args,
                 **w_kwargs,
             )
+
+            # a sandbox set with task_with() inside the @task body is the
+            # task's own declaration, not a caller override
+            if hasattr(task_instance, TASK_SANDBOX_FROM_CALLER_ATTR):
+                delattr(task_instance, TASK_SANDBOX_FROM_CALLER_ATTR)
 
             # if its not from an installed package then it is a "local"
             # module import, so set its task file and run dir
