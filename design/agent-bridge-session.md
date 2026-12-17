@@ -223,14 +223,21 @@ The proxy is part of the separately built sandbox-tools binary
 (`src/inspect_sandbox_tools`, Python 3.10, standard library only) and
 cannot import `inspect_ai`, which is why `PROVIDER_ERROR_KEY` is mirrored
 as a literal in `ai/agent/_bridge/_errors.py`. The inspect_ai wheel
-contains only `inspect_ai*` packages. The binary's builder
-(`build_executable.py` in `ai/tool/_sandbox_tools_utils/`) copies the
-package source with `shutil.copytree`, which copies a symlink's target
-content. Any change to the package source is a build input: it needs a
-`sandbox_tools_version.txt` bump and published binaries
-(`injectable_paths.txt`), and CI refuses symlinks inside the build inputs,
-because its build-input comparison cannot see changes to a symlink's
-target.
+contains only `inspect_ai*` packages, and the sandbox-tools package is a
+separate, unpublished project with its own dependencies (aiohttp, httpx,
+jsonrpcserver, pydantic). The binary's builder (`build_executable.py` in
+`ai/tool/_sandbox_tools_utils/`, run inside a container with the whole
+repository mounted) copies `src/inspect_sandbox_tools` to `/tmp` and
+installs and bundles that copy. `injectable_paths.txt` lists every build
+input; CI's version-bump check reads it, so a change to any listed path
+needs a `sandbox_tools_version.txt` bump and published binaries, and CI
+refuses symlinks inside the build inputs, because its build-input
+comparison cannot see changes to a symlink's target. The proxy's own
+tests (`src/inspect_sandbox_tools/tests/agent_bridge/`) run from source,
+with no build: CI's `sandbox-tools-unit` job checks out the repository,
+installs the package with `uv pip install --no-deps
+./src/inspect_sandbox_tools` into its own environment, without inspect_ai,
+and runs them.
 
 ### Processing needs no sandbox
 
@@ -299,8 +306,11 @@ class AgentBridgeSession:
 
 @dataclass(frozen=True)
 class AgentBridgeResponse:
+    ok: bool
+    """True for a successful result, False for every error body."""
+
     status: int
-    """HTTP status to relay: 200, or the error's status."""
+    """HTTP status to relay: 200 on success, else the error's status."""
 
     body: dict[str, JsonValue]
     """Response body in the API's own format, an error body included."""
@@ -324,8 +334,11 @@ meaning. `AgentBridgeSession` instances are made only by
 `headers` are the client's request headers, one string value per name,
 as any `Mapping[str, str]` (a `dict`, or a web framework's header mapping
 such as `httpx.Headers`); every such mapping gets the same allowlist
-filtering and forwarding as a `dict`, so the session forwards only what
-`forward_client_headers` allows, as the sandbox bridge does. (The reused
+filtering and forwarding as a `dict`, so the session forwards what the
+sandbox bridge forwards: the headers and values `forward_client_headers`
+allows, and the `Accept-Encoding` codings the host can decode (gzip, for
+example), which `filter_sandbox_client_headers()` forwards even with an
+empty allowlist and which `forward_client_headers` may not list. (The reused
 `filter_sandbox_client_headers()` drops any input that is not a `dict`
 today, so the session normalizes the mapping first.) The Google
 handler's `model` argument is the model name the client put in the URL
@@ -351,8 +364,13 @@ cannot open a session at process or listener startup. Any phase of a
 running sample is allowed.
 
 The guarantees this design states (a termination ends the sample, limits
-are kept and raised, every call is recorded in the sample's transcript)
-are for the solver phase. Outside the solver, a session's errors, limits
+are kept and raised, requests are recorded as the sandbox bridge records
+them) are for the solver phase. Recording is the existing bridge's
+contract, not an event per handler call: a generation records a
+`ModelEvent` in the sample's transcript, or through `model_event_sink`
+when one is given, while a request refused before generation, or one a
+request filter answers with a substitute output without generating,
+records none. Outside the solver, a session's errors, limits
 and recording follow that phase's existing handling, as for
 `sandbox_agent_bridge()` today (decision: Ransom, 2026-12-10). Under the
 tamper-evident store entry raises the store's `PrerequisiteError` (see
@@ -461,7 +479,9 @@ async def _dispatch(session: AgentBridgeSession, raw: str) -> AgentBridgeRespons
 
 def _refuse(message: str) -> AgentBridgeResponse:
     return AgentBridgeResponse(
-        400, {"error": {"message": message, "type": "invalid_request_error"}}
+        ok=False,
+        status=400,
+        body={"error": {"message": message, "type": "invalid_request_error"}},
     )
 ```
 
@@ -481,11 +501,12 @@ def my_agent() -> Agent:
 ### Responses
 
 Each handler returns one `AgentBridgeResponse` for every request it
-handles, so the transport only relays it. Success is 200 with the API's
+handles, so the transport only relays it. `ok` says whether it is a
+success or an error body. Success is 200 with the API's
 response body, as the host returns it to the proxy today (events for a
 streaming client come from [the stream helper](#streaming)). Every
 error is the error body the proxy builds today for that API from the same
-status, message and provider body, with the provider's status or 400 when
+status, message and provider body, with the provider's status (2xx possible, hence `ok`) or 400 when
 none was recovered: a provider error, a policy refusal
 (`BridgePolicyError`), a kept limit, a requested failure and a termination
 (see [Sample-ending errors](#sample-ending-errors)), and a request
@@ -517,12 +538,21 @@ does: a body with `stream: true` for Chat Completions, Responses and
 Anthropic, and the `:streamGenerateContent` path for Google. It passes the
 body to the handler unchanged (the host ignores `stream`), and then:
 
-- for a 200, sends status 200 with `Content-Type: text/event-stream;
-  charset=utf-8` and `Cache-Control: no-cache`, and the bytes the helper
-  yields, given the API, the request body it passed to the handler and the
-  response;
-- for any other status, relays the JSON error response as for a
-  non-streaming request. The helper raises `ValueError` if given one.
+- when `response.ok` is true, sends status 200 with `Content-Type:
+  text/event-stream; charset=utf-8` and `Cache-Control: no-cache`, and the
+  bytes the helper yields, given the API, the request body it passed to
+  the handler and the response;
+- otherwise relays the JSON error response with its status, as for a
+  non-streaming request. The helper raises `ValueError` if given an error
+  response, so an error is never synthesized into a success stream.
+
+`ok`, not the status, is the success signal, for all four APIs. A
+provider error can carry a 2xx status (a native OpenAI
+`APIResponseValidationError` keeps the 200 of the response it could not
+parse), and the forwarding the session reuses keeps that status under the
+provider-error marker. The proxy checks the marker before it decides to
+stream; the session sets `ok` from the same marker, so every error,
+whatever its status, has `ok` false.
 
 The helper reads two things from the request body, as the proxy does:
 Chat Completions' `stream_options.include_usage`, and Anthropic's `model`
@@ -535,26 +565,38 @@ through the helper, an Anthropic error is answered with its status and
 JSON body before any event is sent.
 
 **One copy, shared with the proxy.** The per-API error bodies and event
-synthesis move out of `proxy.py` into a module of their own in the
-sandbox-tools package, `inspect_sandbox_tools/_agent_bridge/wire.py`. It
-imports only the standard library and runs on Python 3.10, so it is valid
-in both packages. The proxy imports it and keeps everything else
-(validation, the Codex workaround, its Anthropic early start and pings,
-the HTTP server); its behaviour does not change. inspect_ai reaches the
-same file through a git symlink, `ai/agent/_bridge/_wire.py`, pointing at
-it: the symlink is outside the sandbox-tools build inputs, so CI's
-no-symlink rule there is kept, and the inspect_ai wheel stores the
-target's content as a regular file (spike below). The real file is a
-build input, so a later change to the shared code goes through the
-sandbox-tools release process, as any proxy change does today. A
-published binary carries the module as of its release and inspect_ai as
+synthesis move out of `proxy.py` into one regular file in inspect_ai,
+`ai/agent/_bridge/_wire.py` (decision: Ransom, 2026-12-17). It imports
+only the standard library and runs on Python 3.10, so it is valid in both
+packages; the session imports it as an ordinary inspect_ai module. The
+proxy imports it as `inspect_sandbox_tools._agent_bridge.wire` and keeps
+everything else (validation, the Codex workaround, its Anthropic early
+start and pings, the HTTP server); its behaviour does not change. The
+module reaches the proxy in two ways, and neither leaves a second copy in
+the repository:
+
+- **The binary.** The sandbox-tools build, which already copies the
+  package source to `/tmp` before installing and bundling it, also copies
+  `_wire.py` into that copy as `inspect_sandbox_tools/_agent_bridge/wire.py`.
+  `injectable_paths.txt` lists the inspect_ai file, so CI's existing
+  version-bump check makes any change to it a sandbox-tools release, as
+  any proxy change is today.
+- **Source-level tests.** The sandbox-tools tests' `conftest.py` copies
+  `_wire.py` from the checkout into the installed package's
+  `_agent_bridge/` directory as `wire.py` when it is missing or differs,
+  before any test imports the proxy. A file on disk, rather than a
+  `sys.modules` entry, is needed because some tests start the package's
+  CLI as a subprocess, and the CLI imports the proxy at startup. This
+  needs only the checkout, which the `sandbox-tools-unit` job has, not an
+  inspect_ai install, and no CI change. With an in-tree install that
+  directory is the source tree, where the `wire.py` path is gitignored, so
+  a copy is never committed. Running the package from source outside its
+  tests is not supported: the proxy runs in a sandbox only as the built
+  binary.
+
+A published binary carries the module as of its release and inspect_ai as
 of its own; the two never exchange these bodies or events, so a
 difference between them changes nothing at runtime.
-
-A throwaway spike (in the scratch directory, not committed) built a wheel
-with setuptools 84 from a package whose module was a relative symlink to a
-file outside the package: the wheel held the file's content as a regular
-file, and `shutil.copytree` over the same tree copied the content too.
 
 **The Codex workaround stays out of the session and the helper.** The
 helper runs after the generation, so it cannot set
@@ -568,16 +610,22 @@ beside the helper.
 
 A handler raises only:
 
-- `RuntimeError` for misuse, before doing any work: a handler awaited after
-  the session closed, on an event loop other than the one the session was
-  entered on (another thread's, say), from a task whose active sample is
-  not the one the session was entered in (another sample's, or none), or
-  with active limits other than those active when the session was
-  entered (see [Limits](#limits)). Each of these has its own message.
+- `RuntimeError` for misuse, before doing any work: a handler awaited on
+  an event loop other than the one the session was entered on (another
+  thread's, say), from a task whose active sample is not the one the
+  session was entered in (another sample's, or none), or, on an open
+  session, with active limits other than those active when the session
+  was entered (see [Limits](#limits)). Each of these has its own message.
 - Cancellation, when the caller's scope is cancelled.
 
-A call that the session itself cancels when its block exits returns a 503
-error response instead (see [Where handlers run](#where-handlers-run)).
+A closed session answers instead of raising: a call that the session
+cancels when its block exits, and a call made after the session closed,
+both return the same 503 error response (see
+[Where handlers run](#where-handlers-run)). The checks run in this order:
+event loop and sample, then closed, then limits. So a stale session used
+from another sample still raises, and a straggler from the session's own
+sample gets the 503 rather than a limit error about scopes that closed
+with the session.
 So a transport needs no knowledge of Inspect's exception types: it relays
 every response and lets the two raises propagate.
 
@@ -585,8 +633,9 @@ every response and lets the two raises propagate.
 
 A handler runs in the task that awaits it. It must be awaited while the
 session is open, on the session's event loop, in the sample the session
-was entered in; a call that breaks this is refused with a `RuntimeError`
-naming the rule. A transport that serves several samples from one
+was entered in; a call on the wrong loop or from the wrong sample is
+refused with a `RuntimeError` naming the rule, and a call after the
+session closed gets the 503 response described below. A transport that serves several samples from one
 listener routes each request to a task in the right sample.
 
 The transport owns the tasks that await handlers; the session owns the
@@ -597,7 +646,7 @@ ability to cancel the call are as described here. On every path out of
 the session block (normal exit, an error, the cancellation the session
 uses to end the sample, an enclosing cancellation) the session, in order:
 
-1. marks itself closed, so a later call is refused with `RuntimeError`;
+1. marks itself closed, so a later call gets the 503 response below;
 2. cancels the calls still in flight;
 3. waits, shielded from cancellation, until every one of them has
    finished, cleanup included;
@@ -605,11 +654,17 @@ uses to end the sample, an enclosing cancellation) the session, in order:
    [Sample-ending errors](#sample-ending-errors).
 
 A call cut off this way returns, rather than raises, an
-`AgentBridgeResponse` with status 503 and the API's error body saying the
-agent bridge session closed before the request completed; the transport
-relays it if its own task is still running. A termination or requested
-failure the call recorded before or during its cancellation is in the
-session's state by step 4, so it is raised. The termination and
+`AgentBridgeResponse` with `ok` false, status 503 and the API's error body
+saying the agent bridge session closed before the request completed; the
+transport relays it if its own task is still running. A termination or
+requested failure the call recorded before or during its cancellation is
+in the session's state by step 4, so it is raised. That includes a
+termination that never reached the forwarder's own catch: before a call
+absorbs the session's cancellation, the session searches the exception
+leaving the call's scope with `find_control_flow()` and records a
+termination it finds there in its slot (a request filter that raised
+`TerminateSampleError` and was cancelled while awaiting cleanup leaves the
+termination in the `CancelledError`'s context, say). The termination and
 requested-failure guarantees therefore hold for any transport, including
 one whose handler tasks run on a server's own task group opened before
 the session; they do not depend on how the transport cancels or joins its
@@ -621,9 +676,11 @@ any async component does; a leftover task's next call is refused.
 Handlers may be awaited concurrently, as the sandbox service dispatches
 each queued request as its own task today.
 
-Approval policies are those of the awaiting task's context, replaced during
-each approval by `approval=` when given, as for the sandbox bridge, whose
-service task holds the context taken when the bridge was entered.
+Approval policies are those of the awaiting task's context, replaced
+during each approval by `approval=` when it is a non-empty list, as for
+the sandbox bridge (`bridge_approval_scope()`), whose service task holds
+the context taken when the bridge was entered. `None` or an empty list
+leaves the awaiting task's policies, or their absence, in force.
 
 Working-time tracking during a handler call follows the awaiting task's
 context, as approval policies, limit suspension and spans do. The session
@@ -821,7 +878,7 @@ flowchart TB
 |---|---|
 | Model routing, header and media rules, withheld capabilities, translation, filters, approval, limits, recording, tracked state, checkpointing; provider-error forwarding, the four generate closures, the failure monitor and the exit rules | Existing code, shared: the bridge state classes, the bridge's `util` and per-API modules, and the standalone functions in `ai/agent/_bridge/sandbox/` (`_forward_provider_errors`, `generate_completions` and the other three, `_monitor_failure`, `_error_after_unwind`) |
 | The session block, the four handlers, tracking and cancelling in-flight calls at exit, the termination route through the failure monitor and its precedence at exit, the misuse checks on each call, the entry refusals, `agent_bridge_sse()` | Session (new module `ai/agent/_bridge/session.py`) |
-| Per-API error bodies and event synthesis, one copy | Shared module `inspect_sandbox_tools/_agent_bridge/wire.py`, imported by the proxy and, through the symlink `ai/agent/_bridge/_wire.py`, by the session |
+| Per-API error bodies and event synthesis, one copy | Shared module `ai/agent/_bridge/_wire.py`, imported by the session, and copied into the sandbox-tools binary by its build as `inspect_sandbox_tools/_agent_bridge/wire.py` for the proxy |
 | Receiving requests, request format checks, authentication, size, rate, concurrency and timeout limits, deciding that a request streams and sending the events, the Codex workaround where it serves Codex, owning its tasks, process supervision, cleanup | Transport |
 
 The host side of `sandbox_agent_bridge()` is not changed, and no file under
@@ -853,15 +910,22 @@ this design).
   calling task on a task group opened before the session and an
   enclosing cancellation pending at exit: the call returned the cut-off
   response, a termination recorded in the call's shielded cleanup was in
-  the slot when the wait ended, and a later call was refused.
+  the slot when the wait ended, and a later call was refused (the spike
+  predates the closed-session 503, which only changes what that later
+  call gets). Retaining a termination from a cut-off call's escaping
+  exception is one `find_control_flow()` call on that exception.
 - Error bodies and streaming: no new synthesis. The proxy's existing code
-  moves into the shared module, the session and the helper call it, and
-  the host reaches it through one symlink (spiked, see
+  moves into the shared module and the session and the helper call it.
+  The build gains one file copy, `injectable_paths.txt` one entry, and the
+  sandbox-tools tests' `conftest.py` one copy step (see
   [Streaming](#streaming)). The cost is a sandbox-tools release for a
   change that does not alter the proxy's behaviour.
-- Misuse checks: compare the running event loop, `sample_active()` and
-  the innermost limit of each kind with those recorded at entry, and a
-  closed flag, all from existing state.
+- `ok` on responses: set from the provider-error marker the forwarding
+  already returns, so no new classification.
+- Misuse checks: compare the running event loop and `sample_active()`
+  with those recorded at entry, check a closed flag (answered with the
+  503), then compare the innermost limit of each kind, all from existing
+  state.
 - Entry refusals: a `sample_active()` check, and for the tamper-evident
   store one `check_supported` call at session entry, with
   a requirement of its own that names `agent_bridge_session()` in the
@@ -960,12 +1024,26 @@ two copies of the same per-API code that drift apart; Ransom chose one
 copy shared by both packages (decision: Ransom, 2026-12-17). A copy kept
 identical by a CI check is still two files to edit.
 
-**The shared module in inspect_ai, copied into the binary at build
-time.** It avoids the symlink, but the sandbox-tools package's own source
-tree, which its unit tests and local installs use, would lack the module
-the proxy imports, and the build scripts and `injectable_paths.txt` would
-need to name a file outside the package. A symlink the other way, inside
-the sandbox-tools package, is refused by CI's build-input check.
+Other ways to share the one module were weighed (decision: Ransom,
+2026-12-17, choosing the copy into the binary at build time):
+
+- **A git symlink in inspect_ai to a file in the sandbox-tools package.**
+  The wheel stores the target's content, but a checkout made without
+  symlink support (Git for Windows' default) gets a text file instead of
+  the module, so the session would need a lazy import and contributors a
+  setup step. A symlink the other way, inside the sandbox-tools package,
+  is refused by CI's build-input check.
+- **A byte-identical copy in each package, with a test that they are
+  equal.** Simpler mechanics, but two files to edit for every change.
+- **A setuptools `package-dir` mapping of the sandbox-tools file into the
+  inspect_ai wheel.** Works in built wheels only, not in source runs
+  (`PYTHONPATH=src`, uv's editable install).
+- **Loading the file by its path at runtime.** Works in source checkouts
+  only, not in an installed wheel.
+- **inspect_ai importing `inspect_sandbox_tools` directly.** It is an
+  unpublished separate project, the inspect_ai wheel ships only
+  `inspect_ai*`, and it would bring aiohttp, httpx, jsonrpcserver and
+  pydantic for a standard-library module.
 
 **The Codex workaround in the helper or the session.** The helper runs
 after the generation, so it cannot change the request. In the session it
@@ -983,14 +1061,9 @@ No migration required.
   and its RPC format does not change. This needs a sandbox-tools version
   bump and release; an inspect_ai that uses an older published binary
   behaves as today.
-- Source checkouts: the host reaches the shared module through a git
-  symlink, so a checkout made without symlink support (Git for Windows
-  with `core.symlinks` off, its default) gets a small text file in its
-  place, and the session and `agent_bridge_sse()` fail to import there.
-  Installed wheels hold the content and are unaffected. The module is
-  imported only by the session's module, not when `inspect_ai` or
-  `inspect_ai.agent` is imported, so everything else keeps working in such
-  a checkout. The contributing guide says to enable symlinks.
+- `AgentBridgeResponse.ok` is the success signal; a transport that
+  looked only at `status` would stream an error that carried a 2xx
+  status. New API, so no existing caller is affected.
 - New public names in `inspect_ai.agent`: `agent_bridge_session`,
   `AgentBridgeSession`, `AgentBridgeResponse`, `agent_bridge_sse`.
   Additive.
@@ -1078,10 +1151,11 @@ locally with `pytest --runslow --runapi tests/agent/`, as AGENTS.md's
 gated-test table says: Docker
 running for the slow tests, and an OpenAI or Anthropic key for the
 live-provider cases (without `--runapi` those are skipped even with
-`--runslow`). These include the existing sandbox bridge Docker tests
+`--runslow`). These include the existing sandbox bridge tests
 (`test_bridge_tool_grants.py`, `test_bridge_provider_errors.py`,
 `test_bridge_refusals.py`, `test_bridge_headers.py`,
-`test_bridge_peer_check.py`, and others), which CI does not run. The
+`test_bridge_peer_check.py`, and others), whose Docker cases CI does not
+run. The
 session's own tests and the affected bridge tests run a second time with
 `--runtrio` as well, as the repository's slow-tests guidance asks for
 async plumbing; the Trio run has the same Docker and key prerequisites.
@@ -1091,12 +1165,18 @@ build inputs, so that step follows the sandbox-tools release process
 ([RELEASING.md](../src/inspect_sandbox_tools/design/RELEASING.md)): build
 the `-dev` binaries (glibc and musl) and run
 `pytest --runslow -m slow tests/tools/ -x` with Docker, as AGENTS.md's
-table says, and run the sandbox bridge Docker tests above against those
-binaries, since they exercise the proxy's streaming and error bodies. CI
-runs its existing jobs for such a change: the sandbox-tools unit tests
-(the proxy's tests in `src/inspect_sandbox_tools/tests/agent_bridge/`),
-the version-bump check, the slow tool tests on CI-built `-dev` binaries,
-and the release check against the published binaries.
+table says. None of the existing bridge tests streams through a built
+proxy (their Docker cases send non-streaming requests, and the provider
+error, refusal and header cases use host-side or mocked paths), so the
+validation of the rebuilt proxy also runs a `sandbox_agent_bridge()` in
+Docker on those binaries with a streaming request for each of the four
+APIs and a forwarded provider error, locally, like the other bridge
+Docker tests. CI runs its existing jobs for such a change: the
+sandbox-tools unit tests (the proxy's source-level tests in
+`src/inspect_sandbox_tools/tests/agent_bridge/`, which cover the event
+synthesis without a build, through the `conftest.py` copy), the
+version-bump check, the slow tool tests on CI-built `-dev` binaries, and
+the release check against the published binaries.
 
 No new CI job or secret. The CI `log` slow-test area, which runs a
 `sandbox_agent_bridge()` in Docker, is triggered by changes under
@@ -1108,14 +1188,17 @@ requirement touches; the shared functions stay under
 
 1. **Shared wire module (sandbox-tools release).** Move the per-API error
    bodies and the event synthesis out of `proxy.py` into
-   `inspect_sandbox_tools/_agent_bridge/wire.py` (standard library only,
-   Python 3.10), as functions of the complete response and the request
-   body, with the pieces the proxy needs for its Anthropic early start and
-   pings. The proxy imports them; its behaviour does not change. Bump
+   `ai/agent/_bridge/_wire.py` (standard library only, Python 3.10), as
+   functions of the complete response and the request body, with the
+   pieces the proxy needs for its Anthropic early start and pings. The
+   proxy imports them as `inspect_sandbox_tools._agent_bridge.wire`; its
+   behaviour does not change. `build_executable.py` copies the file into
+   its build copy under that name, `injectable_paths.txt` lists it, the
+   sandbox-tools tests' `conftest.py` copies it into the installed
+   package, and `.gitignore` covers the in-tree copy's path. Bump
    `sandbox_tools_version.txt`, add the package's changelog fragment, and
    land it with the release-sandbox-tools process.
-2. **Session, handlers and stream helper.** Add the symlink
-   `ai/agent/_bridge/_wire.py` to the shared module, and
+2. **Session, handlers and stream helper.** Add
    `ai/agent/_bridge/session.py` with `agent_bridge_session()`,
    `AgentBridgeSession`, `AgentBridgeResponse` and `agent_bridge_sse()`,
    built from the existing functions (`_monitor_failure`,
@@ -1124,8 +1207,8 @@ requirement touches; the shared functions stay under
    its exit order, the active-sample entry requirement, the refusal under
    a tamper-evident store, header mapping normalization, the termination
    route through the failure monitor with its precedence, and the error
-   bodies and events from the shared module, imported by the session
-   module only. Add the store requirement naming `agent_bridge_session()`
+   bodies, `ok` and events from the shared module. Add the store
+   requirement naming `agent_bridge_session()`
    beside the existing ones in `ai/log/_tamper_evident/_supported.py`.
    Export the four names from `inspect_ai/agent/__init__.py`. Nothing under
    `ai/agent/_bridge/sandbox/` changes. This step needs step 1's module,
@@ -1135,8 +1218,7 @@ requirement touches; the shared functions stay under
    exit, the limit rule, preserving the session's error and shielding
    cleanup, streaming with `agent_bridge_sse()` and the Codex workaround,
    and the short usage snippet from [Public API](#public-api), not the
-   example transport sketch), the reference pages, enabling git symlinks
-   for a source checkout in `CONTRIBUTING.md`, the refused
+   example transport sketch), the reference pages, the refused
    `agent_bridge_session()` in the Supported Setups table and prose of
    `docs/tamper-evident-logs.qmd`, the session as a second host-side entry
    point in `design/agent-bridge-trust-model.md`, and every authored working-time
