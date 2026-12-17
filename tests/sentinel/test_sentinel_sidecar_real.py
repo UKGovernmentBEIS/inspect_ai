@@ -151,6 +151,21 @@ def test_the_sidecar_refuses_a_call_changed_after_inspect_signed_it(
     assert found["seen"] == []
 
 
+def test_a_request_handed_on_once_the_sample_was_scored_isnt_counted(
+    ran: dict[str, Any],
+) -> None:
+    [case] = [case for case in CASES if case.late]
+    found = _came_of(ran, case)
+    assert found["status"] == "success", _why(ran, found)
+
+    # The sidecar closed the attempt at the copy, and refuses the request.
+    # So the counts the log calls complete are still the sidecar's.
+    assert found["late"]["status"] == 400
+    [stats] = found["sentinel_stats"]
+    assert stats["complete"], stats["incomplete_reason"]
+    assert stats["steps"] == found["late"]["steps"]
+
+
 def test_a_fetch_in_the_sidecar_is_recorded_on_the_evals_event(
     ran: dict[str, Any],
 ) -> None:
