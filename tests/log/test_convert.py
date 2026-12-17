@@ -620,11 +620,8 @@ def test_stream_convert_remote_in_place_is_refused(
     [
         "s3://test-bucket//{root}",
         "s3://test-bucket///{root}/",
-        "s3://test-bucket/{root}/log.eval#",
-        "s3://test-bucket/{root}/log.eval?",
-        "s3://test-bucket/{root}/log.eval?x=1",
     ],
-    ids=["double-slash", "triple-slash", "fragment", "empty-query", "query"],
+    ids=["double-slash", "triple-slash"],
 )
 def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
     mock_s3: None, output_dir: str
@@ -632,8 +629,8 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
     import boto3
     import shortuuid
 
-    # inspect's S3 reads and writes drop the slashes at the start of a key and
-    # any query or fragment, so each output here replaces the input object
+    # inspect's S3 reads and writes drop the slashes at the start of a key,
+    # so each output here replaces the input object
     root = f"convert-{shortuuid.uuid()}"
     source_file = f"s3://test-bucket/{root}/log.eval"
     _write_four_sample_log(source_file)
@@ -2319,3 +2316,35 @@ def test_chunked_sample_keeps_existing_attachment_keys() -> None:
     chunked = chunked_sample(log.samples[0], CORPUS_SMALL_CHUNK_SIZE)
     assert len(chunked.attachments) == 4
     assert len(chunked.messages) == 4
+
+
+@pytest.mark.parametrize("suffix", ["#", "?", "?x=1"])
+def test_stream_convert_s3_to_a_key_with_a_fragment_or_query_keeps_the_input(
+    mock_s3: None, suffix: str
+) -> None:
+    import boto3
+    import shortuuid
+
+    root = f"convert-{shortuuid.uuid()}"
+    source_file = f"s3://test-bucket/{root}/log.eval"
+    _write_four_sample_log(source_file)
+    s3 = boto3.client("s3")
+    original = s3.get_object(Bucket="test-bucket", Key=f"{root}/log.eval")[
+        "Body"
+    ].read()
+
+    convert_eval_logs(
+        source_file,
+        "eval",
+        f"s3://test-bucket/{root}/log.eval{suffix}",
+        overwrite=True,
+        stream=1,
+    )
+
+    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=f"{root}/")["Contents"]
+    assert sorted(item["Key"] for item in listed) == [
+        f"{root}/log.eval",
+        f"{root}/log.eval{suffix}/log.eval",
+    ]
+    source = s3.get_object(Bucket="test-bucket", Key=f"{root}/log.eval")
+    assert source["Body"].read() == original

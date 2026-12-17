@@ -1018,8 +1018,8 @@ def test_cli_a_shard_name_s3_would_read_as_another_key_is_a_storage_error(
     _upload(finished_log.location, f"{prefix}/run.shards/1#tag/worker.eval")
     root = f"s3://test-bucket/{prefix}"
     message = (
-        f"{root}/run.shards/1#tag cannot be used: S3 would read it as "
-        f"{root}/run.shards/1."
+        f"{root}/run.shards/1#tag cannot be used: an S3 key with a '#', '?', "
+        "tab or line break, or a leading '/', is not supported."
     )
     listed = _ctl(root, "task", "list", "--json")
     assert listed.exit_code == 1

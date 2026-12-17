@@ -22,10 +22,7 @@ from typing_extensions import NotRequired, TypedDict, override
 
 from inspect_ai._display.core.display import TaskDisplayMetric
 from inspect_ai._util._async import tg_collect, unwrap_exception_group
-from inspect_ai._util.asyncfiles import (
-    AsyncFilesystem,
-    read_s3_file_misparsed_by_url,
-)
+from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import DEFAULT_LOG_SHARED, EVAL_LOG_FORMAT
 from inspect_ai._util.file import FileSystem, basename, dirname, filesystem, open_file
 from inspect_ai._util.json import to_json_safe, to_json_str_safe
@@ -768,8 +765,6 @@ class SampleBufferFilestore(SampleBuffer):
         )
 
     async def _read_file(self, path: str, fs: AsyncFilesystem | None) -> bytes:
-        if (data := await read_s3_file_misparsed_by_url(self._fs, path)) is not None:
-            return data
         if fs is not None:
             return await fs.read_file(path)
         async with AsyncFilesystem() as afs:

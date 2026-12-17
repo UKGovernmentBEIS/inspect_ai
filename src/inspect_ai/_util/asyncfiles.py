@@ -6,6 +6,7 @@ import functools
 import io
 import logging
 import os
+import re
 import shutil
 import stat
 import time
@@ -30,7 +31,6 @@ from typing import (
     cast,
     overload,
 )
-from urllib.parse import urlparse
 
 import anyio
 import anyio.to_thread
@@ -2622,32 +2622,28 @@ def s3_exists(s3: Any, bucket: str, key: str) -> bool:
         raise
 
 
+# s3fs's pattern for an access point ARN, which contains "/" but is the bucket
+_S3_ACCESS_POINT_ARN = re.compile(
+    r"arn:aws[a-z-]*:s3:[a-z0-9-]*:[0-9]{12}:accesspoint[:/][^/]+"
+)
+
+
 def s3_bucket_and_key(filename: str) -> tuple[str, str]:
-    parsed = urlparse(filename)
-    bucket = parsed.netloc
-    key = parsed.path.lstrip("/")
-    return bucket, key
+    """The bucket and key of an ``s3://`` URL, as s3fs reads them.
+
+    The key keeps every character, ``#`` and ``?`` included, and an access
+    point ARN is the bucket. Slashes at the start of the key are dropped.
+    """
+    path = filename.removeprefix("s3://")
+    if arn := _S3_ACCESS_POINT_ARN.match(path):
+        bucket, key = arn.group(), path[arn.end() :]
+    else:
+        bucket, _, key = path.partition("/")
+    return bucket, key.lstrip("/")
 
 
 def is_s3_filename(filename: str) -> bool:
     return filename.startswith("s3://")
-
-
-async def read_s3_file_misparsed_by_url(fsw: FileSystem, filename: str) -> bytes | None:
-    """Read an S3 file through s3fs if URL parsing would change its bucket or key.
-
-    s3fs keeps an access point ARN as the bucket and literal ``#`` or ``?`` in
-    the key, which :func:`s3_bucket_and_key` (and so :class:`AsyncFilesystem`)
-    would truncate. ``fsw`` is the filesystem of ``filename``. Returns ``None``
-    when the two agree, or for a non-S3 ``filename``, so the caller reads the
-    file its usual way.
-    """
-    if not is_s3_filename(filename):
-        return None
-    s3 = fsw.fs
-    if s3.split_path(filename)[:2] == s3_bucket_and_key(filename):
-        return None
-    return cast(bytes, await _run_on_fsspec_loop(s3, s3._cat_file(filename)))
 
 
 _current_async_fs: ContextVar[AsyncFilesystem | None] = ContextVar(

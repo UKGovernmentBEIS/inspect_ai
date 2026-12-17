@@ -4821,3 +4821,22 @@ async def test_dir_over_a_sync_filesystem_keeps_the_synchronous_path(
     monkeypatch.setitem(fsspec.config.conf, "dir", dir_options)
     async with AsyncFilesystem() as afs:
         assert await afs.read_file("dir://a.bin") == _PAYLOAD
+
+
+_ACCESS_POINT = "arn:aws:s3:us-west-1:123456789012:accesspoint/logs"
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("s3://bucket/logs/run.eval", ("bucket", "logs/run.eval")),
+        ("s3://bucket/logs/run#1.eval", ("bucket", "logs/run#1.eval")),
+        ("s3://bucket/logs/run?1.eval", ("bucket", "logs/run?1.eval")),
+        ("s3://bucket//logs/run.eval", ("bucket", "logs/run.eval")),
+        ("s3://bucket", ("bucket", "")),
+        (f"s3://{_ACCESS_POINT}/logs/run.eval", (_ACCESS_POINT, "logs/run.eval")),
+    ],
+    ids=["plain", "fragment", "query", "leading-slash", "bucket", "access-point"],
+)
+def test_s3_bucket_and_key(url: str, expected: tuple[str, str]) -> None:
+    assert s3_bucket_and_key(url) == expected

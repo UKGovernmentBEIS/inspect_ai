@@ -8,7 +8,6 @@ from typing import Any, Literal
 import anyio
 
 from inspect_ai._util._async import run_coroutine
-from inspect_ai._util.asyncfiles import is_s3_filename, s3_bucket_and_key
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import (
     chained_url_target,
@@ -230,9 +229,7 @@ def _is_same_log_file(input_file: str, output_file: str) -> bool:
     covers protocol aliases such as `s3://` and `s3a://`), the backend
     normalizes them to the same path (so `memory://logs/x` and
     `memory:///logs/x` match) up to repeated, leading and trailing slashes,
-    and they reach the same store (see `_same_remote_store()`). An S3 URL
-    also matches on the bucket and key inspect's own S3 I/O reads and writes
-    (see `_remote_paths()`). A chained URL such as `simplecache::s3://b/x`
+    and they reach the same store (see `_same_remote_store()`). A chained URL such as `simplecache::s3://b/x`
     is compared by the filesystem and path fsspec resolves it to (see
     `chained_url_target()`).
     """
@@ -255,26 +252,14 @@ def _is_same_log_file(input_file: str, output_file: str) -> bool:
         )
     if type(input_fs.fs) is not type(output_fs.fs):
         return False
-    if not _remote_paths(input_file, input_fs.fs) & _remote_paths(
-        output_file, output_fs.fs
-    ):
+    if _remote_path(input_file, input_fs.fs) != _remote_path(output_file, output_fs.fs):
         return False
     return _same_remote_store(input_file, input_fs.fs, output_file, output_fs.fs)
 
 
-def _remote_paths(url: str, fs: Any) -> set[str]:
-    """The paths a remote URL may name, compared with `_comparable_path()`.
-
-    One is the path fsspec reads and writes. For S3 there is also the bucket
-    and key from `s3_bucket_and_key()`, which inspect's own S3 I/O uses and
-    which leaves out a query or fragment that fsspec keeps (so
-    `s3://bucket/x#` and `s3://bucket/x` are one object to that I/O). URLs
-    that share any path count as the same file.
-    """
-    paths = {_comparable_path(fs._strip_protocol(url))}
-    if is_s3_filename(url):
-        paths.add(_comparable_path("/".join(s3_bucket_and_key(url))))
-    return paths
+def _remote_path(url: str, fs: Any) -> str:
+    """The path fsspec reads and writes for a remote URL, for comparison."""
+    return _comparable_path(fs._strip_protocol(url))
 
 
 def _comparable_path(path: str) -> str:

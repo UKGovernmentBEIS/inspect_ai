@@ -3856,7 +3856,7 @@ def test_s3_locations_s3_would_read_as_another_key_are_refused(
     )
     roots = [f"{s3_root}/", f"/{s3_root}/"]
     before = [_s3_objects(root) for root in roots]
-    with pytest.raises(ValueError, match="S3 would read it as"):
+    with pytest.raises(ValueError, match="cannot be used"):
         merge_eval_log_shards(
             f"s3://test-bucket/{location}", _task(), delete_shards=delete
         )
@@ -3900,7 +3900,7 @@ async def test_s3_shard_paths_s3_would_read_as_another_key_are_refused(
             Bucket="test-bucket", Key=f"{shards}/0/worker", CopySource=source
         )
     before = _s3_objects(f"{s3_root}/")
-    with pytest.raises(ShardSetError, match="S3 would read it as"):
+    with pytest.raises(ShardSetError, match="cannot be used"):
         await merge_eval_log_shards_async(merged, _task())
     assert _s3_objects(f"{s3_root}/") == before
 
@@ -3912,8 +3912,8 @@ _NOT_DIRECTLY = "is not a file or directory directly in it"
 @pytest.mark.parametrize(
     "hidden,match",
     [
-        ("1#tag/worker.eval", "S3 would read it as"),
-        ("1?tag/worker.eval", "S3 would read it as"),
+        ("1#tag/worker.eval", "cannot be used"),
+        ("1?tag/worker.eval", "cannot be used"),
         ("/worker.eval", _NOT_DIRECTLY),
         ("//worker.eval", _NOT_DIRECTLY),
         ("0//worker.eval", _NOT_DIRECTLY),
@@ -4035,7 +4035,7 @@ def test_a_literal_percent_sign_in_an_s3_attempt_name_merges(
     "name,match",
     [
         ("a", "not named with digits only"),
-        ("1#tag", "S3 would read it as"),
+        ("1#tag", "cannot be used"),
         ("prefix\\0", "not named with digits only"),
     ],
 )
@@ -6176,7 +6176,7 @@ def test_delete_shards_refuses_unsafe_s3_name(
     # deeper than the merge lists, so only deletion's listing sees it
     _put(f"{shards}/0/scans/rows#1.parquet")
     before = _s3_objects(f"{s3_root}/")
-    with pytest.raises(ShardSetError, match="S3 would read it as.*Rename it"):
+    with pytest.raises(ShardSetError, match="cannot be used.*Rename it"):
         merge_eval_log_shards(merged, _task(), delete_shards=True)
     assert _s3_objects(f"{s3_root}/") == before
 

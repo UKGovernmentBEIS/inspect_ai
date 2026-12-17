@@ -40,12 +40,12 @@ _JSON_LOG = "json log in a shard directory; shards must be eval logs"
 
 
 def check_s3_location(location: str, error: type[Exception] = ValueError) -> None:
-    """Refuse an S3 URL that the S3 helpers would read as another key.
+    """Refuse an S3 URL whose name shard sets and log conversion don't support.
 
-    They take the bucket and key with `urlparse`, which drops a `#` or `?`
-    and the text after it, removes tab, CR and LF characters, and strips
-    leading slashes from the key: `s3://bucket/logs/run#tag.eval` would
-    read, write and delete `logs/run`. Other locations are not checked.
+    The key may not contain a `#`, `?`, tab, CR or LF, or start with a `/`
+    (which the S3 helpers drop): the listings and path comparisons that shard
+    sets and conversion rely on are not checked with these names. Other
+    locations are not checked.
 
     Raises:
         Exception: `error`, when `location` is such an S3 URL.
@@ -53,11 +53,10 @@ def check_s3_location(location: str, error: type[Exception] = ValueError) -> Non
     if not is_s3_filename(location):
         return
     bucket, key = s3_bucket_and_key(location)
-    if f"s3://{bucket}/{key}" != location:
+    if f"s3://{bucket}/{key}" != location or any(c in key for c in "#?\t\r\n"):
         raise error(
-            f"{location} cannot be used: S3 would read it as s3://{bucket}/{key}. "
-            "A '#' or '?' (and the text after it), a tab or line break, or a "
-            "leading '/' in the key is lost. Rename it."
+            f"{location} cannot be used: an S3 key with a '#', '?', tab or line "
+            "break, or a leading '/', is not supported. Rename it."
         )
 
 

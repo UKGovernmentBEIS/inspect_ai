@@ -498,12 +498,7 @@ async def test_async_sample_data_empty_segments(tmp_path: Path) -> None:
 async def test_async_manifest_preserves_s3_access_point() -> None:
     bucket = "arn:aws:s3:us-west-1:123456789012:accesspoint/logs"
     store = SampleBufferFilestore(f"s3://{bucket}/run.eval", create=False)
-    with (
-        patch.object(store._fs.fs, "_cat_file", return_value=b"{}") as read,
-        patch.object(
-            AsyncFilesystem, "read_file", side_effect=AssertionError("truncated ARN")
-        ),
-    ):
+    with patch.object(AsyncFilesystem, "read_file", return_value=b"{}") as read:
         assert await store.read_manifest_async() == Manifest()
     read.assert_awaited_once_with(f"s3://{bucket}/.buffer/run/manifest.json")
 
