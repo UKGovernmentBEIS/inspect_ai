@@ -43,6 +43,7 @@ from test_helpers.litellm_proxy.proxy import (
     machine_slot,
     proxy_slot,
     run_litellm_proxy,
+    shared_label,
     skip_if_no_litellm_proxy,
     skip_if_no_litellm_proxy_database,
     start_reaper,
@@ -5010,6 +5011,18 @@ with machine_slot(Path(sys.argv[1]), 1):
     sys.stdin.read()
 """
 
+# Says which proxy it uses, then uses it until stdin closes.
+_SHARED_PROXY_SCRIPT = """\
+import sys
+from pathlib import Path
+
+from test_helpers.litellm_proxy.proxy import shared_litellm_proxy
+
+with shared_litellm_proxy(Path(sys.argv[1]), {"model_list": []}) as proxy:
+    print(proxy.base_url, flush=True)
+    sys.stdin.read()
+"""
+
 
 def _helper_process(script: str, *args: str) -> subprocess.Popen[str]:
     return subprocess.Popen(
@@ -5110,3 +5123,46 @@ def test_machine_slot_is_held_by_one_process_until_it_dies(tmp_path: Path) -> No
                 pass
         finally:
             holder.kill()
+
+
+@skip_if_no_litellm_proxy
+@pytest.mark.skipif(sys.platform == "win32", reason="shared through POSIX file locks")
+def test_shared_proxy_runs_once_until_its_last_user_is_gone(tmp_path: Path) -> None:
+    label = shared_label(tmp_path)
+
+    def base_url(user: subprocess.Popen[str]) -> str:
+        assert user.stdout is not None
+        assert select.select([user.stdout], [], [], 180)[0], "no proxy"
+        return user.stdout.readline().strip()
+
+    with (
+        _helper_process(_SHARED_PROXY_SCRIPT, str(tmp_path)) as first,
+        _helper_process(_SHARED_PROXY_SCRIPT, str(tmp_path)) as second,
+    ):
+        try:
+            assert base_url(first) == base_url(second) != ""
+            containers = _owned(["ps", "-aq"], label)
+            assert len(containers) == 1
+            # the process that started the proxy can be either, so both take a turn
+            first.kill()
+            first.wait()
+            with _helper_process(_SHARED_PROXY_SCRIPT, str(tmp_path)) as third:
+                try:
+                    base_url(third)
+                    assert _owned(["ps", "-aq"], label) == containers
+                    second.kill()
+                    second.wait()
+                    # a reaper that took the proxy with its starter has done so by now
+                    time.sleep(2)
+                    assert _owned(["ps", "-q"], label) == containers
+                finally:
+                    third.kill()
+            deadline = time.monotonic() + 30
+            while _owned(["ps", "-aq"], label):
+                assert time.monotonic() < deadline, "the proxy stayed"
+                time.sleep(0.5)
+        finally:
+            first.kill()
+            second.kill()
+            if ids := _owned(["ps", "-aq"], label):
+                subprocess.run(["docker", "rm", "-f", "-v", *ids], capture_output=True)

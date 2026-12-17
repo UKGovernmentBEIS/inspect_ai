@@ -29,6 +29,7 @@ from test_helpers.litellm_proxy.proxy import (
     UpstreamExchange,
     isolate_model_info,
     run_litellm_proxy,
+    shared_litellm_proxy,
     skip_if_no_litellm_proxy,
     upstream_exchange,
 )
@@ -1055,11 +1056,12 @@ def live_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiteLLMProx
         ]
     }
     env_vars = sorted({name for p in available for name in p.env})
-    with run_litellm_proxy(
-        tmp_path_factory.mktemp("litellm-live"),
-        config,
-        capture=True,
-        env_vars=env_vars,
+    # an xdist worker's temp directory is inside the run's, which the workers share
+    run_dir = tmp_path_factory.getbasetemp()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        run_dir = run_dir.parent
+    with shared_litellm_proxy(
+        run_dir / "litellm-live", config, env_vars=env_vars
     ) as proxy:
         yield proxy
 
