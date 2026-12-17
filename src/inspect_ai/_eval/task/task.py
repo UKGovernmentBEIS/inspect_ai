@@ -28,12 +28,15 @@ from pydantic import BaseModel
 from typing_extensions import TypedDict, Unpack
 
 from inspect_ai._sentinel._config import SentinelSpec, resolve_sentinel_spec
+from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.json import jsonable_python
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
 from inspect_ai._util.registry import (
     RegistryInfo,
     is_registry_object,
     registry_info,
+    registry_params,
     registry_unqualified_name,
     set_registry_info,
 )
@@ -46,6 +49,7 @@ from inspect_ai.approval._policy import (
 )
 from inspect_ai.dataset import Dataset, MemoryDataset, Sample
 from inspect_ai.log import EvalLog, EvalLogInfo, HeadlineMetric
+from inspect_ai.log._log import EvalScorer
 from inspect_ai.model import GenerateConfig
 from inspect_ai.model._model import Model, ModelRoles
 from inspect_ai.model._util import resolve_model, resolve_model_roles
@@ -56,6 +60,7 @@ from inspect_ai.review._policy import (
 )
 from inspect_ai.scorer import Metric, Scorer
 from inspect_ai.scorer._reducer import ScoreReducers, create_reducers
+from inspect_ai.scorer._scorer import unique_scorer_name
 from inspect_ai.solver import Plan, Solver, generate
 from inspect_ai.solver._chain import chain
 from inspect_ai.solver._task_state import TaskState
@@ -258,6 +263,7 @@ class Task:
             named_scorers.scorers, metrics
         )
         self._score_names: list[str] | None = named_scorers.score_names
+        self._score_names_scorers = _named_scorers(self._scorer, self._score_names)
         self.metrics = metrics
         self.model = resolve_model(model)
         self.config = config
@@ -307,6 +313,7 @@ class Task:
         named_scorers = resolve_named_scorers(scorer)
         self._scorer = named_scorers.scorers
         self._score_names = named_scorers.score_names
+        self._score_names_scorers = _named_scorers(self._scorer, self._score_names)
 
     @property
     def name(self) -> str:
@@ -744,6 +751,13 @@ def resolve_named_scorers(scorer: "NamedScorers" | None) -> NamedScorerList:
     )
 
 
+def _named_scorers(
+    scorers: list[Scorer] | None, score_names: list[str] | None
+) -> list[Scorer] | None:
+    """The scorers that `score_names` were given to, in order (`None` without names)."""
+    return list(scorers or []) if score_names is not None else None
+
+
 def task_score_names(task: Task) -> list[str] | None:
     """Score name of each of the task's scorers, if they were passed as a dict.
 
@@ -751,20 +765,45 @@ def task_score_names(task: Task) -> list[str] | None:
     scorer or list (or there are none), so their score names are generated.
 
     Raises `ValueError` if `task.scorer` was changed in place and no longer has
-    one scorer per name, rather than pairing the names with the wrong scorers.
+    each named scorer in its position, rather than pairing the names with the
+    wrong scorers.
     """
     score_names = task._score_names
     if score_names is None:
         return None
     scorers = task.scorer or []
-    if len(scorers) != len(score_names):
-        raise ValueError(
-            f"Task '{task.name}' has {len(scorers)} scorers but {len(score_names)} "
-            f"score names ({', '.join(score_names)}): task.scorer was changed "
-            "in place after a dict of scorers was passed. Assign the new "
-            "scorers to task.scorer instead."
-        )
+    named = task._score_names_scorers or []
+    if len(scorers) != len(named):
+        problem = f"has {len(scorers)} scorers but {len(score_names)} score names"
+    elif any(a is not b for a, b in zip(scorers, named, strict=True)):
+        problem = "no longer has each named scorer in its position for its score names"
+    else:
+        return score_names
+    raise ValueError(
+        f"Task '{task.name}' {problem} ({', '.join(score_names)}): task.scorer "
+        "was changed in place after a dict of scorers was passed. Assign the "
+        "new scorers to task.scorer instead."
+    )
+
+
+def _generated_names(scorers: list[Scorer]) -> list[str]:
+    score_names: list[str] = []
+    for scorer in scorers:
+        score_names.append(unique_scorer_name(scorer, score_names))
     return score_names
+
+
+def _is_recorded_scorer(scorer: Scorer, eval_scorer: EvalScorer) -> bool:
+    """Whether `scorer` is the scorer a log header entry records: same scorer and options."""
+    if not is_registry_object(scorer):
+        return False
+    if registry_unqualified_name(scorer) != eval_scorer.name:
+        return False
+    # options reach the header through JSON, so compare them in that form
+    return bool(
+        jsonable_python(registry_params(scorer))
+        == jsonable_python(eval_scorer.options or {})
+    )
 
 
 def with_previous_score_names(task: Task, previous_log: EvalLog) -> Task:
@@ -778,8 +817,13 @@ def with_previous_score_names(task: Task, previous_log: EvalLog) -> Task:
     names (generated ones, if the log records none) therefore replace them.
 
     Names are positional, so they are kept only when the task has the scorers
-    the previous log's header records. Otherwise the task's own names are used,
-    as they are when scorers change between a run and its retry.
+    the previous log's header records: the same scorers with the same options,
+    in order. Otherwise the task's own names are used, as they are when scorers
+    change between a run and its retry.
+
+    Raises `PrerequisiteError` when the task then names a score as the previous
+    log does but for another scorer: the scores of the two would be aggregated
+    as one.
 
     Returns a copy when the names change. The task object can be shared with
     other evals (another model in an eval set, a later `eval()`), which keep
@@ -789,30 +833,61 @@ def with_previous_score_names(task: Task, previous_log: EvalLog) -> Task:
     if not header_scorers or not task.scorer:
         return task
 
-    # score.py imports this module, so the header name helper is imported here
-    from inspect_ai._eval.score import score_names_from_log_header
+    # score.py imports this module, so the header name helpers are imported here
+    from inspect_ai._eval.score import (
+        _header_score_names,
+        score_names_from_log_header,
+    )
 
-    previous_names = score_names_from_log_header(previous_log)
-    if previous_names == task._score_names:
-        return task
+    recorded_names = score_names_from_log_header(previous_log)
+    previous_names = _header_score_names(header_scorers)
+    own_names = task_score_names(task) or _generated_names(task.scorer)
 
-    previous_scorers = [eval_scorer.name for eval_scorer in header_scorers]
-    scorers = [
-        registry_unqualified_name(scorer) if is_registry_object(scorer) else None
-        for scorer in task.scorer
-    ]
-    if scorers != previous_scorers:
-        if previous_names is not None:
+    same_scorers = len(task.scorer) == len(header_scorers) and all(
+        _is_recorded_scorer(scorer, eval_scorer)
+        for scorer, eval_scorer in zip(task.scorer, header_scorers, strict=True)
+    )
+    if not same_scorers:
+        # explicit names can put two different scorers under one name; generated
+        # names follow the scorer, as they did before scores could be named
+        if recorded_names is not None or task._score_names is not None:
+            previous_scorers = dict(zip(previous_names, header_scorers, strict=True))
+            reused = [
+                name
+                for name, scorer in zip(own_names, task.scorer, strict=True)
+                if name in previous_scorers
+                and not _is_recorded_scorer(scorer, previous_scorers[name])
+            ]
+            if reused:
+                raise PrerequisiteError(
+                    f"Task '{task.name}' can't be retried: the previous log records "
+                    f"the score names {', '.join(reused)} for other scorers (or "
+                    "the same scorers with other options), so the scores of this "
+                    "retry would be combined with theirs. Use other score names, "
+                    "or run the task again with eval()."
+                )
+        dropped = [name for name in recorded_names or [] if name not in own_names]
+        if dropped:
             logger.warning(
                 f"Task '{task.name}' is retried with scorers that differ from "
                 "those in the previous log, so its score names "
-                f"({', '.join(previous_names)}) are not kept. Scores recorded "
+                f"({', '.join(dropped)}) are not kept. Scores recorded "
                 "under those names are not included in the results of this retry."
             )
         return task
 
+    if previous_names == own_names:
+        return task
+
     task = copy(task)
-    task._score_names = previous_names
+    task._score_names = recorded_names
+    task._score_names_scorers = _named_scorers(task._scorer, recorded_names)
+    # the headline metric addresses a scorer by the name this run gives it
+    headline = task.headline_metric
+    if headline is not None and headline.scorer in own_names:
+        task.headline_metric = headline.model_copy(
+            update={"scorer": previous_names[own_names.index(headline.scorer)]}
+        )
     return task
 
 

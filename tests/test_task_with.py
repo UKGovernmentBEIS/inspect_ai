@@ -207,6 +207,22 @@ def test_task_scorer_changed_in_place_is_error() -> None:
         task_score_names(task)
 
 
+def test_task_scorer_reordered_in_place_is_error() -> None:
+    task = Task(scorer={"strict": match(), "loose": match(location="any")})
+    assert task.scorer is not None
+    task.scorer.reverse()
+    with pytest.raises(ValueError, match="no longer has each named scorer"):
+        task_score_names(task)
+
+
+def test_task_scorer_replaced_in_place_is_error() -> None:
+    task = Task(scorer={"strict": match()})
+    assert task.scorer is not None
+    task.scorer[0] = match(location="any")
+    with pytest.raises(ValueError, match="no longer has each named scorer"):
+        task_score_names(task)
+
+
 def test_task_scorer_dict_survives_copy() -> None:
     task = Task(scorer={"accuracy_strict": match()})
     for copied in (copy.copy(task), copy.deepcopy(task)):

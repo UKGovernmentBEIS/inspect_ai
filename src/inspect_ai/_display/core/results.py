@@ -164,7 +164,8 @@ def task_scores(scores: list[EvalScore], pad_edge: bool = False) -> list[Table]:
             table.add_column()
 
             # Add score name and metrics
-            table.add_row(f"[bold]{score.name}[/bold]")
+            # (score names are arbitrary text, never markup)
+            table.add_row(Text(score.name, style="bold"))
             for name, metric in score.metrics.items():
                 table.add_row(f"{name}", f"{metric.value:.3f}")
 
