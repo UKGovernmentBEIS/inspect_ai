@@ -33,9 +33,7 @@ error when its block exits. The session is built from the same functions
 `sandbox_agent_bridge()` uses today, imported from where they are. The
 host side of `sandbox_agent_bridge()` is not changed; its proxy takes its
 error bodies and event synthesis from a module it now shares with the
-session, which needs a sandbox-tools release. Its behaviour is unchanged
-except that the shared event synthesis corrects streams that today do
-not match the response they stand for.
+session, unchanged in behaviour, which needs a sandbox-tools release.
 
 ## Why
 
@@ -72,8 +70,7 @@ Goals:
   server-sent events for all four APIs, so a transport can serve clients
   that stream by default (Claude Code, Codex, the Gemini CLI) with no
   proxy in the sandbox.
-- `sandbox_agent_bridge()` unchanged in behaviour apart from the stream
-  corrections in [Streaming](#streaming); the session reuses the
+- `sandbox_agent_bridge()` unchanged in behaviour; the session reuses the
   functions it is built from rather than copying them, and the proxy and
   the host share one copy of the per-API error bodies and event synthesis.
 
@@ -329,7 +326,7 @@ def agent_bridge_sse(
     request: dict[str, JsonValue],
     response: AgentBridgeResponse,
 ) -> Iterator[bytes]:
-    """Server-sent events for a successful response; ValueError if it can't stream."""
+    """Server-sent events for a successful response to a streaming request."""
 ```
 
 The parameters are `sandbox_agent_bridge()`'s minus `sandbox`, `port`,
@@ -408,8 +405,7 @@ docstrings say what a real transport must guarantee.
 - The transport does its own format checks (one API, no streaming, a
   non-empty model, header shape). A transport that serves streaming
   clients would pass a response whose `ok` is true through
-  `agent_bridge_sse()` instead, and relay any other, or one the helper
-  refuses, as JSON
+  `agent_bridge_sse()` instead, and relay any other as JSON
   (see [Streaming](#streaming)).
 - Handler calls are not wrapped in `try`/`except`: a handler raises only
   `RuntimeError` for misuse and cancellation, and both should propagate
@@ -547,17 +543,18 @@ limit, a requested failure and a termination (see
 [Sample-ending errors](#sample-ending-errors)), a request conversion
 error, and the closed session's 503.
 
-The OpenAI and Anthropic SDKs retry a 5xx answer by default (two retries,
-so up to three requests), and each retry is a fresh bridged generation
-with its own usage, approval and recording, as when the proxy relays a
-provider's 5xx today. The session's answers differ from the proxy's in
+The OpenAI and Anthropic SDKs retry a 408, 409, 429 or 5xx answer by
+default (two retries, so up to three requests), and each retry is a fresh
+bridged generation with its own usage, approval and recording, as when
+the proxy relays such a provider status today. The session's answers differ from the proxy's in
 two cases. A provider error whose recovered status is outside 400–599 is
 sent by the proxy as is when it is 2xx (not retried) and as 400 when it
 is 0, where the session sends 502, which is retried; the error body's
 type follows the status, so it can differ too. And an Anthropic error for
 a streaming request is sent by the proxy as an SSE `error` event after a
 200, which the SDK does not retry, where the session answers with the
-error's own status, retried when it is 5xx (an overloaded 529, say). A
+error's own status, retried when it is one of those (a rate-limit 429 or
+an overloaded 529, say). A
 transport that does not want those retries sends
 `x-should-retry: false` with its error responses; a 503 from a closed
 session generates nothing when retried.
@@ -585,24 +582,20 @@ either transport.
 ### Streaming
 
 `agent_bridge_sse()` turns a complete successful response into the
-server-sent events the proxy sends for the same response, for all four
-APIs. The transport decides that a request streams, as the proxy
+server-sent events the proxy sends today for the same response, for all
+four APIs, no more: it inherits the proxy's known stream defects, whose
+correction is separate work (see [Not this design](#not-this-design)). The transport decides that a request streams, as the proxy
 does: a body with `stream: true` for Chat Completions, Responses and
 Anthropic, and the `:streamGenerateContent` path for Google. It passes the
 body to the handler unchanged (the host ignores `stream`), and then:
 
-- when `response.ok` is true, calls the helper with the API, the request
-  body it passed to the handler and the response, then sends status 200
-  with `Content-Type: text/event-stream; charset=utf-8` and
-  `Cache-Control: no-cache`, and the bytes the helper yields;
+- when `response.ok` is true, sends status 200 with `Content-Type:
+  text/event-stream; charset=utf-8` and `Cache-Control: no-cache`, and the
+  bytes the helper yields, given the API, the request body it passed to
+  the handler and the response;
 - otherwise relays the JSON error response with its status, as for a
-  non-streaming request.
-
-The helper raises `ValueError` when it is called, before it returns
-anything to iterate, if given an error response or a response it cannot
-stream faithfully (see [Stream fidelity](#stream-fidelity)); a transport
-that calls it before sending headers relays the JSON response instead.
-So an error is never synthesized into a success stream.
+  non-streaming request. The helper raises `ValueError` if given an error
+  response, so an error is never synthesized into a success stream.
 
 The helper reads two things from the request body, as the proxy does:
 Chat Completions' `stream_options.include_usage`, and Anthropic's `model`
@@ -614,34 +607,6 @@ proxy, which starts the stream and pings while it waits on the file queue:
 through the helper, an Anthropic error is answered with its status and
 JSON body before any event is sent.
 
-<a id="stream-fidelity"></a>**Stream fidelity.** What a client SDK
-assembles from the stream equals the complete response: every content
-block, output item and tool call appears once, with its own identity and
-content, at a valid index (consecutive from zero where the API numbers
-them); text and arguments are delivered exactly once, so intermediate
-snapshots never repeat content; and the outcome is the response's own
-(a Responses result that is incomplete ends as incomplete, with its
-`incomplete_details`, and each output item keeps its status). A response
-the helper cannot stream this way is refused with `ValueError` when the
-helper is called, so the transport relays the JSON instead, never a
-stream that disagrees with the response. The proxy's synthesis departs
-from this today in four ways, which the shared module corrects for both
-packages:
-
-- Anthropic: a block the proxy does not stream (a `redacted_thinking`
-  block before text, say) is skipped while later blocks keep their
-  original indices, so the Anthropic SDK fails on the first delta.
-- Chat Completions: every argument delta repeats the tool call's `id`, so
-  the OpenAI SDK assembles the ID several times over and the client's
-  tool result names a call Inspect never recorded.
-- Responses: `response.output_item.added` already carries the item's full
-  text or arguments, which the deltas then repeat, so the SDK's
-  intermediate snapshots double them.
-- Responses: every response ends with `response.completed` and status
-  `completed`, and every item's done event is marked `completed`, so a
-  truncated (`max_tokens`, `content_filter`) response or a failed item is
-  reported as complete.
-
 **One copy, shared with the proxy.** The per-API error bodies and event
 synthesis move out of `proxy.py` into one regular file in inspect_ai,
 `ai/agent/_bridge/_wire.py` (decision: Ransom, 2026-12-17). It imports
@@ -649,8 +614,7 @@ only the standard library and runs on Python 3.10, so it is valid in both
 packages; the session imports it as an ordinary inspect_ai module. The
 proxy imports it as `inspect_sandbox_tools._agent_bridge.wire` and keeps
 everything else (validation, the Codex workaround, its Anthropic early
-start and pings, the HTTP server); its behaviour changes only by the
-stream corrections above. The
+start and pings, the HTTP server); its behaviour does not change. The
 module reaches the proxy in two ways, and neither leaves a second copy in
 the repository:
 
@@ -1054,8 +1018,8 @@ this design).
   moves into the shared module and the session and the helper call it.
   The build gains one file copy, the build-input lists and filters one
   entry each, and the sandbox-tools tests' `conftest.py` one copy step
-  (see [Streaming](#streaming)). The four stream corrections are edits to
-  the moved code. The cost is a sandbox-tools release.
+  (see [Streaming](#streaming)). The cost is a sandbox-tools release for a
+  change that does not alter the proxy's behaviour.
 - Response status: one mapping of the recovered error status into
   400–599, applied where the session builds the error body.
 - Misuse checks: compare the running event loop and `sample_active()`
@@ -1198,12 +1162,8 @@ No migration required.
 
 - `sandbox_agent_bridge()`: the host side is not changed; no file under
   `ai/agent/_bridge/sandbox/` changes. The proxy's error bodies and event
-  synthesis move into the shared module, and its RPC format does not
-  change. Its streams change only by the corrections in
-  [Stream fidelity](#stream-fidelity): a scaffold that streams sees a
-  stream that matches the response where today it can see a failed
-  Anthropic delta, a repeated Chat Completions tool-call ID, doubled
-  Responses snapshots, or a truncated response reported as complete. This needs a sandbox-tools version
+  synthesis move into the shared module without a change in behaviour,
+  and its RPC format does not change. This needs a sandbox-tools version
   bump and release; an inspect_ai that uses an older published binary
   behaves as today.
   Its header diagnostics name the `forward_client_headers` option without
@@ -1212,8 +1172,8 @@ No migration required.
   400–599, where the proxy relays a provider's recovered status as is;
   a provider error whose status was outside that range reaches a session
   client as 502, and an Anthropic streaming error as its HTTP status
-  rather than an SSE event after 200, both of which SDKs retry when 5xx
-  (see [Responses](#responses)). New API, so no existing
+  rather than an SSE event after 200, both of which SDKs retry when the
+  status is 408, 409, 429 or 5xx (see [Responses](#responses)). New API, so no existing
   caller is affected.
 - New public names in `inspect_ai.agent`: `agent_bridge_session`,
   `AgentBridgeSession`, `AgentBridgeResponse`, `agent_bridge_sse`.
@@ -1354,8 +1314,7 @@ slow-test job uses for each step is settled in the implementing PRs.
    functions of the complete response and the request body, with the
    pieces the proxy needs for its Anthropic early start and pings. The
    proxy imports them as `inspect_sandbox_tools._agent_bridge.wire`; its
-   behaviour changes only by the corrections in
-   [Stream fidelity](#stream-fidelity). The sandbox-tools build copies the file
+   behaviour does not change. The sandbox-tools build copies the file
    into its staged copy under that name; every list and filter that
    identifies sandbox-tools build inputs includes it; the sandbox-tools
    tests' `conftest.py` copies it into the installed package; and
@@ -1442,7 +1401,22 @@ None.
   Chat Completions and Responses error branches send that status, so a
   streaming OpenAI client reads the error as an empty stream. Sending
   such errors as 502, as the session does (see [Responses](#responses)),
-  would change the proxy's error relay, which this design keeps.
+  would change the proxy's behaviour, which this design keeps.
+- Correcting the shared event synthesis's known stream defects, for the
+  proxy and `agent_bridge_sse()` together (one copy fixes both), in a
+  separate change with its own SDK tests. Until then a custom transport
+  streams exactly what sandbox-bridge users receive today. The known
+  defects: Anthropic block indices keep their original positions after a
+  skipped block (a `redacted_thinking` block, say), so the SDK fails on
+  the next delta; Chat Completions repeats a tool call's `id` in every
+  argument delta, so the SDK assembles it several times over; Responses
+  `output_item.added` carries the content its deltas repeat, doubling the
+  SDK's intermediate snapshots; Responses reports incomplete responses and
+  failed items as completed (the correction must keep the `completed`
+  marker on successful tool calls whose status is null, which clients
+  such as opencode depend on); citations and logprobs are dropped; and
+  stream metadata (Anthropic's early `message_start` model and ID, Chat
+  usage when not requested) differs from the complete response.
 - Keeping cutoff prompt when a transport's cleanup inside the session
   block waits for its own requests (see
   [Where handlers run](#where-handlers-run)).
