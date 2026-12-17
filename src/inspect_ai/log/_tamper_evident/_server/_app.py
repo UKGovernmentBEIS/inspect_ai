@@ -23,7 +23,7 @@ from fastapi import (
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
+from pydantic import AfterValidator, AwareDatetime, BaseModel, Field
 
 from .._http import STORE_NAME
 from ._backend import Backend
@@ -37,9 +37,16 @@ _KEY_SEGMENT = r"(?!\.\.?(/|$))[A-Za-z0-9_.~%-]{1,255}"
 KEY_PATTERN = re.compile(f"^{_KEY_SEGMENT}(/{_KEY_SEGMENT}){{0,3}}$")
 """One to four segments: Inspect's deepest keys are ``<eval>/<sample>.<epoch>/<attempt>/<n>`` and ``rescores/<eval>/<rescore>/<sample>.<epoch>``.
 
-A deeper key would only make folders on the server. A compiled pattern, so
-pydantic checks it with ``re``, which has the lookahead.
+A deeper key would only make folders on the server.
 """
+
+
+def _check_key(key: str) -> str:
+    """``fullmatch``: pydantic's ``pattern`` is a search, where ``$`` also matches before a final newline."""
+    if not KEY_PATTERN.fullmatch(key):
+        raise ValueError("The key does not match its pattern.")
+    return key
+
 
 Store = Annotated[
     str,
@@ -52,8 +59,9 @@ Store = Annotated[
 
 Key = Annotated[
     str,
-    StringConstraints(pattern=KEY_PATTERN),
+    AfterValidator(_check_key),
     Query(
+        json_schema_extra={"pattern": KEY_PATTERN.pattern},
         description="The record's key, URL-encoded once: one to four segments "
         "joined by `/`, each 1 to 255 characters from `A-Za-z0-9_.~%-` and "
         "not `.` or `..`. Accept every key that matches the pattern. Inspect "
@@ -190,7 +198,10 @@ def create_app(
             **_BAD_KEY,
             409: {
                 "description": "A record exists at the key. The server keeps "
-                "it and never replaces it, even with the same bytes."
+                "it and never replaces it, even with the same bytes. The folder "
+                "server (`inspect log tamper-store serve`) also answers `409` "
+                "for a key that another record's key uses as a folder, or that "
+                "passes through another record's key."
             },
             413: {"description": "The record is over the server's size limit."},
             **_RESPONSES,

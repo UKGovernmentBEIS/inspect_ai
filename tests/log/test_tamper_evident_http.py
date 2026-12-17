@@ -110,7 +110,8 @@ async def test_sample_id_round_trips(endpoint: str, sample_id: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "key", ["", "e/./x", "e/../x", "../x", "..", "e//x", "e/x/", "e/a b", "e/a\\b"]
+    "key",
+    ["", "e/./x", "e/../x", "../x", "..", "e//x", "e/x/", "e/a b", "e/a\\b", "e/x\n"],
 )
 def test_bad_key_refused(endpoint: str, root: Path, key: str) -> None:
     for method, token in [("PUT", APPEND_TOKEN), ("GET", READ_TOKEN)]:
@@ -508,8 +509,10 @@ def _spec_operations() -> dict[tuple[str, str], dict[str, Any]]:
 
 def test_published_spec_is_the_apps() -> None:
     """A route change must regenerate the published file, with the command in the message."""
-    generated = json.dumps(create_app(_FailingBackend(), TOKENS).openapi(), indent=2)
-    published = json.dumps(SPEC, indent=2)
+    generated = (
+        json.dumps(create_app(_FailingBackend(), TOKENS).openapi(), indent=2) + "\n"
+    )
+    published = SPEC_PATH.read_text()
     if generated != published:
         diff = difflib.unified_diff(
             published.splitlines(),
@@ -595,6 +598,24 @@ def test_409_keeps_the_record(tmp_path: Path) -> None:
         assert r.status_code == status
     r = client.get(url, params={"key": "e/x"}, headers=_auth(BOTH_TOKEN))
     assert r.content == b"first"
+
+
+@pytest.mark.parametrize(
+    "first,second", [("e/dir/record", "e/dir"), ("e/record", "e/record/x")]
+)
+def test_folder_server_409_for_overlapping_key(
+    tmp_path: Path, first: str, second: str
+) -> None:
+    """As the spec's ``409`` says: each key segment is a file or a folder."""
+    client = TestClient(create_app(prepare_root(tmp_path, TOKENS), TOKENS))
+    url = f"/v1/stores/{STORE}/records"
+    for key, status in [(first, 201), (second, 409)]:
+        r = client.put(
+            url, params={"key": key}, content=b"x", headers=_auth(BOTH_TOKEN)
+        )
+        assert r.status_code == status
+    r = client.get(url, params={"key": second}, headers=_auth(BOTH_TOKEN))
+    assert r.status_code == 404
 
 
 @pytest.mark.parametrize("method", ["DELETE", "POST", "PATCH"])

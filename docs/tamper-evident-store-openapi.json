@@ -37,8 +37,8 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?!\\.\\.?(/|$))[A-Za-z0-9_.~%-]{1,255}(/(?!\\.\\.?(/|$))[A-Za-z0-9_.~%-]{1,255}){0,3}$",
               "description": "The record's key, URL-encoded once: one to four segments joined by `/`, each 1 to 255 characters from `A-Za-z0-9_.~%-` and not `.` or `..`. Accept every key that matches the pattern. Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded.",
+              "pattern": "^(?!\\.\\.?(/|$))[A-Za-z0-9_.~%-]{1,255}(/(?!\\.\\.?(/|$))[A-Za-z0-9_.~%-]{1,255}){0,3}$",
               "title": "Key"
             },
             "description": "The record's key, URL-encoded once: one to four segments joined by `/`, each 1 to 255 characters from `A-Za-z0-9_.~%-` and not `.` or `..`. Accept every key that matches the pattern. Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded."
@@ -52,7 +52,7 @@
             "description": "The key is missing or does not match its pattern."
           },
           "409": {
-            "description": "A record exists at the key. The server keeps it and never replaces it, even with the same bytes."
+            "description": "A record exists at the key. The server keeps it and never replaces it, even with the same bytes. The folder server (`inspect log tamper-store serve`) also answers `409` for a key that another record's key uses as a folder, or that passes through another record's key."
           },
           "413": {
             "description": "The record is over the server's size limit."
@@ -107,8 +107,8 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?!\\.\\.?(/|$))[A-Za-z0-9_.~%-]{1,255}(/(?!\\.\\.?(/|$))[A-Za-z0-9_.~%-]{1,255}){0,3}$",
               "description": "The record's key, URL-encoded once: one to four segments joined by `/`, each 1 to 255 characters from `A-Za-z0-9_.~%-` and not `.` or `..`. Accept every key that matches the pattern. Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded.",
+              "pattern": "^(?!\\.\\.?(/|$))[A-Za-z0-9_.~%-]{1,255}(/(?!\\.\\.?(/|$))[A-Za-z0-9_.~%-]{1,255}){0,3}$",
               "title": "Key"
             },
             "description": "The record's key, URL-encoded once: one to four segments joined by `/`, each 1 to 255 characters from `A-Za-z0-9_.~%-` and not `.` or `..`. Accept every key that matches the pattern. Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded."
