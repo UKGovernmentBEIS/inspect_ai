@@ -18,7 +18,7 @@ from openai.types.chat import ChatCompletion
 from pydantic import JsonValue
 
 from .._model_output import ModelOutput, StopDetails
-from .._openai import CONTEXT_LENGTH_EXCEEDED_MESSAGE
+from .._openai import CONTEXT_LENGTH_EXCEEDED_MESSAGE, openai_refusal_model_output
 
 CONTEXT_WINDOW_MARKERS = (
     "litellm.contextwindowexceedederror",
@@ -52,8 +52,20 @@ _PROVIDER_PREFIX = re.compile(r"^\w+(?:Exception|Error)\b[^-{]*-\s*")
 _BYTES_REPR = re.compile(r"^b(['\"])(.*)\1$", re.DOTALL)
 
 
+def primary_error_message(message: str) -> str:
+    """Keep the primary error's class for matching, excluding any fallback errors."""
+    # A trailer inside a JSON-wrapped error has escaped newlines. Only
+    # normalize them for matching; upstream_message needs the original JSON.
+    return _TRAILER.split(message.replace(r"\n", "\n"), maxsplit=1)[0]
+
+
 def litellm_error_model_output(
-    model_name: str, message: str, xai: bool = False
+    model_name: str,
+    message: str,
+    xai: bool = False,
+    *,
+    code: str | None = None,
+    error_type: str | None = None,
 ) -> ModelOutput | None:
     """Model output for a context window or content policy error, else None.
 
@@ -62,8 +74,11 @@ def litellm_error_model_output(
         message: The proxy's error message.
         xai: The model is an xAI model, whose refusals are recognized by
             `XAI_REFUSAL_MARKERS`.
+        code: The SDK error code, if supplied.
+        error_type: The SDK error type, if supplied.
     """
-    lowered = message.lower()
+    primary = primary_error_message(message)
+    lowered = primary.lower()
     if any(marker in lowered for marker in CONTEXT_WINDOW_MARKERS):
         content = upstream_message(message, fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE)
         return ModelOutput.from_content(
@@ -81,7 +96,20 @@ def litellm_error_model_output(
             stop_reason="content_filter",
             stop_details=StopDetails(type="refusal", explanation=content),
         )
-    return None
+    # Use the shared OpenAI classifier directly. The inherited HTTP and
+    # stream handlers would re-scan str(ex) or ex.message including fallbacks.
+    return openai_refusal_model_output(
+        model_name,
+        code,
+        error_type,
+        primary,
+        upstream_message(
+            message,
+            fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE
+            if code == "context_length_exceeded"
+            else None,
+        ),
+    )
 
 
 def with_upstream_refusals(completion: ChatCompletion) -> ChatCompletion:
@@ -127,49 +155,6 @@ def upstream_message(message: str, *, fallback: str | None = None) -> str:
     if fallback is not None:
         return fallback
     return without_trailer
-
-
-def sanitize_litellm_model_output(output: ModelOutput, raw_message: str) -> ModelOutput:
-    """Strip LiteLLM routing details from a converted error `ModelOutput`."""
-    if output.stop_reason == "model_length":
-        sanitized = upstream_message(
-            raw_message, fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE
-        )
-        choices = list(output.choices)
-        if choices:
-            first = choices[0]
-            choices[0] = first.model_copy(
-                update={
-                    "message": first.message.model_copy(update={"content": sanitized})
-                }
-            )
-        return output.model_copy(
-            update={
-                "choices": choices,
-                "completion": sanitized,
-                "error": sanitized if output.error is not None else None,
-            }
-        )
-    if output.stop_reason == "content_filter" and (
-        _TRAILER.search(output.completion) or _ERROR_CLASSES.match(output.completion)
-    ):
-        sanitized = upstream_message(raw_message)
-        choices = list(output.choices)
-        if choices:
-            first = choices[0]
-            stop_details = (
-                first.stop_details.model_copy(update={"explanation": sanitized})
-                if first.stop_details is not None
-                else None
-            )
-            choices[0] = first.model_copy(
-                update={
-                    "message": first.message.model_copy(update={"content": sanitized}),
-                    "stop_details": stop_details,
-                }
-            )
-        return output.model_copy(update={"choices": choices, "completion": sanitized})
-    return output
 
 
 def sanitize_litellm_error_response(
