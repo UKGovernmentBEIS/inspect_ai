@@ -2633,6 +2633,23 @@ def is_s3_filename(filename: str) -> bool:
     return filename.startswith("s3://")
 
 
+async def read_s3_file_misparsed_by_url(fsw: FileSystem, filename: str) -> bytes | None:
+    """Read an S3 file through s3fs if URL parsing would change its bucket or key.
+
+    s3fs keeps an access point ARN as the bucket and literal ``#`` or ``?`` in
+    the key, which :func:`s3_bucket_and_key` (and so :class:`AsyncFilesystem`)
+    would truncate. ``fsw`` is the filesystem of ``filename``. Returns ``None``
+    when the two agree, or for a non-S3 ``filename``, so the caller reads the
+    file its usual way.
+    """
+    if not is_s3_filename(filename):
+        return None
+    s3 = fsw.fs
+    if s3.split_path(filename)[:2] == s3_bucket_and_key(filename):
+        return None
+    return cast(bytes, await _run_on_fsspec_loop(s3, s3._cat_file(filename)))
+
+
 _current_async_fs: ContextVar[AsyncFilesystem | None] = ContextVar(
     "_current_async_fs", default=None
 )

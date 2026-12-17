@@ -12,7 +12,7 @@ from functools import partial
 from io import BytesIO
 from logging import getLogger
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, cast
+from typing import IO, TYPE_CHECKING, Annotated, Any, Literal, TypeAlias
 from urllib.parse import urlparse
 from zipfile import ZipFile
 
@@ -24,9 +24,7 @@ from inspect_ai._display.core.display import TaskDisplayMetric
 from inspect_ai._util._async import tg_collect, unwrap_exception_group
 from inspect_ai._util.asyncfiles import (
     AsyncFilesystem,
-    _run_on_fsspec_loop,
-    is_s3_filename,
-    s3_bucket_and_key,
+    read_s3_file_misparsed_by_url,
 )
 from inspect_ai._util.constants import DEFAULT_LOG_SHARED, EVAL_LOG_FORMAT
 from inspect_ai._util.file import FileSystem, basename, dirname, filesystem, open_file
@@ -770,12 +768,8 @@ class SampleBufferFilestore(SampleBuffer):
         )
 
     async def _read_file(self, path: str, fs: AsyncFilesystem | None) -> bytes:
-        if is_s3_filename(path):
-            # Preserve s3fs's bucket and key for access point ARNs and
-            # literal '#' or '?' characters that URL parsing would drop.
-            s3 = self._fs.fs
-            if s3.split_path(path)[:2] != s3_bucket_and_key(path):
-                return cast(bytes, await _run_on_fsspec_loop(s3, s3._cat_file(path)))
+        if (data := await read_s3_file_misparsed_by_url(self._fs, path)) is not None:
+            return data
         if fs is not None:
             return await fs.read_file(path)
         async with AsyncFilesystem() as afs:
