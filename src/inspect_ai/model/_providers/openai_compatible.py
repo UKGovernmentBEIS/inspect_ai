@@ -34,7 +34,10 @@ from inspect_ai.model._providers._openai_timeout import (
     openai_client_timeout,
     openai_http_timeout,
 )
-from inspect_ai.model._providers.openai_responses import generate_responses
+from inspect_ai.model._providers.openai_responses import (
+    generate_responses,
+    responses_config_extra_body,
+)
 from inspect_ai.model._providers.util.chatapi import (
     ChatAPIHandler,
     ChatAPIMessage,
@@ -273,7 +276,7 @@ class OpenAICompatibleAPI(ModelAPI):
                 handle_bad_request=self.handle_bad_request,
                 handle_stream_error=self.handle_stream_error,
                 streaming=self.resolve_stream(config),
-                extra_body=config.extra_body,
+                extra_body=responses_config_extra_body(config),
             )
 
         else:

@@ -239,6 +239,66 @@ async def test_remote_mcp_sent_unchanged_without_approval_policy(
         assert server["url"] == "https://mcp.deepwiki.com/mcp"
 
 
+def raw_mcp_extra_body() -> dict[str, Any]:
+    return {
+        "custom_field": 1,
+        "tools": [
+            {
+                "type": "mcp",
+                "server_label": "deepwiki",
+                "server_url": "https://mcp.deepwiki.com/mcp",
+                "headers": {"Authorization": f"Bearer {MCP_TOKEN}"},
+                "require_approval": "never",
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("model_name", ["openai/gpt-5", "openai-api/example/gpt-5"])
+@pytest.mark.parametrize("policy", [True, False], ids=["approval", "no-approval"])
+async def test_raw_remote_mcp_in_extra_body_refused(
+    model_name: str, policy: bool
+) -> None:
+    """A remote MCP server in `extra_body` would skip the approval and redaction."""
+    requests: list[dict[str, Any]] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(200, json=OPENAI_RESPONSE, request=request)
+
+    async with get_model(
+        model_name,
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        with approval([ApprovalPolicy(auto_approver(), "*")] if policy else []):
+            with pytest.raises(ValueError, match="remote MCP server") as ex:
+                await model.generate(
+                    "Search the MCP spec.",
+                    config=GenerateConfig(extra_body=raw_mcp_extra_body()),
+                )
+
+    assert mcp_requests(requests) == []
+    assert_no_credentials(str(ex.value))
+
+
+async def test_other_extra_body_tools_sent_on_responses() -> None:
+    requests: list[dict[str, Any]] = []
+    tool = {"type": "web_search"}
+    async with remote_mcp_model("openai", requests) as model:
+        await model.generate(
+            "Search the MCP spec.",
+            config=GenerateConfig(extra_body={"custom_field": 1, "tools": [tool]}),
+        )
+
+    assert requests
+    assert requests[-1]["tools"] == [tool]
+    assert requests[-1]["custom_field"] == 1
+
+
 def test_remote_mcp_refused_under_react_approval_policy() -> None:
     """A `react()` agent's own policies apply to the model calls it makes."""
     requests: list[dict[str, Any]] = []

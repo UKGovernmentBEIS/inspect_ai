@@ -604,6 +604,29 @@ def _raw_extra_body(
     return {k: v for k, v in extra_body.items() if k not in read and k not in built}
 
 
+def responses_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None:
+    """`config.extra_body` for a Responses request.
+
+    A remote MCP server in `extra_body["tools"]` would bypass the approval
+    policy check and the redaction of its headers from the logged model call,
+    which Inspect applies only to servers passed as tools.
+
+    Raises:
+        ValueError: If `extra_body["tools"]` has a remote MCP server.
+    """
+    extra_body = config.extra_body
+    tools = (extra_body or {}).get("tools")
+    if isinstance(tools, list) and any(
+        isinstance(tool, dict) and tool.get("type") == "mcp" for tool in tools
+    ):
+        raise ValueError(
+            "extra_body['tools'] has a remote MCP server. Pass it to generate as "
+            'mcp_server_http(..., execution="remote") instead, so that approval '
+            "policies apply to it and its headers are left out of the eval log."
+        )
+    return extra_body
+
+
 def completion_params_responses(
     model_name: str,
     *,
