@@ -934,12 +934,14 @@ def test_dict_metric_literal_key_missing_from_all_samples_raises():
         )
 
 
-def test_dict_metric_literal_key_missing_from_later_sample_raises():
+def test_dict_metric_literal_key_missing_from_first_sample_raises():
+    # Keys are resolved against the first dict-valued score only, so a key
+    # missing from it but present later was also dropped.
     from inspect_ai._eval.task.results import scorers_from_metric_dict
 
     sample_scores = [
-        SampleScore(score=Score(value={"one": 1, "two": 2}), sample_id=1),
-        SampleScore(score=Score(value={"one": 3}), sample_id=2),
+        SampleScore(score=Score(value={"one": 1}), sample_id=1),
+        SampleScore(score=Score(value={"one": 3, "two": 2}), sample_id=2),
     ]
 
     with pytest.raises(TypeError, match="key 'two' isn't present"):
