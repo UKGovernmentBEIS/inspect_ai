@@ -384,55 +384,61 @@ saves from its shielded cleanup); an attempt that ends without a record (a
 content never reaches the log.
 
 **A record with artifacts is written into the temp zip when it is logged.** A
-record whose listing is non-empty, or whose key already has artifact members in
-the zip being written (an earlier record's listed members, or members a record
-carried raw keeps without listing them; a requeue, a seeded sample run again),
-is never held in the recorder's in-memory queue: `log_sample()` for it takes the
-write-at-once path that streaming and retry seeding already use, and live
-streamed completion (`complete_sample_streaming()`) appends the members in the
-same step as the streamed body, whose transcript streaming is unchanged; either
-way the recorder appends one member for each distinct digest in the listing (two
-names with equal content share it), then the record and its summary journal
-entry, as one append that supersedes any earlier record of the same key. Other
-records are queued as today. This writes only into the local temp zip and adds
-no flush: the record is published by the next existing flush that includes it,
-routinely the batch or the 60-second timer, and sooner when another existing
-flush (a config update, for example) runs first (decision: Ransom, 2026-12-16).
-Members reach the zip only with the record that lists them, so a flush never
-copies a record without the members its write carried: an attempt's sealed
-members, or for a parsed copy the listed members its source held. A record
-written at once stays readable through the recorder's buffered-sample read until
-it is flushed, as a queued record is today. Compressing and copying the members
-runs off the event loop in bounded chunks; what holds the zip writer meanwhile
-(other record writes, flushes, and the recorder-served reads) waits for it, as
-it waits for a large flush today. A failure in that step (a full disk while
-appending, a compression error) is a failure to persist the log, as a failure
-writing the record is today, not an artifact error the sample can record: by
-then the sample has finished (decision: Ransom, 2026-12-15).
+record is written at once when its listing is non-empty, when it replaces an
+earlier record of its key whose listing is non-empty (even one whose members are
+missing), or when its key already has artifact members in the zip being written
+(an earlier record's listed members, or members a record carried raw keeps
+without listing them); a requeue or a seeded sample run again can meet the last
+two with no artifacts of its own. Such a record is never held in the recorder's
+in-memory queue: `log_sample()` for it takes the write-at-once path that
+streaming and retry seeding already use, and live streamed completion
+(`complete_sample_streaming()`) appends the members in the same step as the
+streamed body, whose transcript streaming is unchanged. Either way the recorder
+appends, as one append that supersedes any earlier record of the same key, the
+members the record carries, then the record and its summary journal entry. For
+an attempt's record those members are one per distinct digest of its sealed set
+(two names with equal content share it); for a parsed copy they are the members
+the copy rules below supply or retain, which can be fewer than its listing
+names. Other records are queued as today. This writes only into the local temp
+zip and adds no flush: the record is published by the next existing flush that
+includes it, routinely the batch or the 60-second timer, and sooner when another
+existing flush (a config update, for example) runs first (decision: Ransom,
+2026-12-16). Members reach the zip only with the record that lists them, so a
+flush never copies a record without the members its write carried: an attempt's
+sealed members, or for a parsed copy the listed members its source held. A
+record written at once stays readable through the recorder's buffered-sample
+read until it is flushed, as a queued record is today. Compressing and copying
+the members runs off the event loop in bounded chunks; what holds the zip writer
+meanwhile (other record writes, flushes, and the recorder-served reads) waits
+for it, as it waits for a large flush today. A failure in that step (a full disk
+while appending, a compression error) is a failure to persist the log, as a
+failure writing the record is today, not an artifact error the sample can
+record: by then the sample has finished (decision: Ransom, 2026-12-15).
 
-**Appending a record that adds, replaces or removes artifacts is all or
-nothing.** Removing covers the artifact entries already under the record's key
-that its listing does not name. The append either commits the record, its
-members and its summary journal entry, which a successful flush that includes
-the record then publishes (below), or, when it fails or is interrupted before it
-commits, leaves the log, the summary journal, the summaries the recorder serves
-during the run and writes at finish, and the recorder's buffered reads as they
-were before it started: an earlier record of the same sample, flushed or not,
-keeps its body, its members and its summary; bytes it wrote into the temp file
-are dead until compaction, as after a failed sample write today (decision:
-Ransom, 2026-12-17). An append that has committed stays committed, even when its
-caller observes a cancellation afterwards, and the task logger treats it as
-complete: live reads, seed resolution and the ordinary flush schedule (the batch
-count and the stale-flush timer) count it as they count any logged record. How
-the recorder and the logger achieve this is the implementation's; the cases the
-guarantee covers, which the implementation tests, include:
+**Appending a record written at once is all or nothing.** That is every record
+the rule above selects, including one that only replaces an earlier record's
+listing or removes the artifact entries already under its key that its own
+listing does not name. The append either commits the record, its members and its
+summary journal entry, which a successful flush that includes the record then
+publishes (below), or, when it fails or is interrupted before it commits, leaves
+the log, the summary journal, the summaries the recorder serves during the run
+and writes at finish, and the recorder's buffered reads as they were before it
+started: an earlier record of the same sample, flushed or not, keeps its body,
+its members and its summary; bytes it wrote into the temp file are dead until
+compaction, as after a failed sample write today (decision: Ransom, 2026-12-17).
+An append that has committed stays committed, even when its caller observes a
+cancellation afterwards, and the task logger treats it as complete: live reads,
+seed resolution and the ordinary flush schedule (the batch count and the
+stale-flush timer) count it as they count any logged record. How the recorder
+and the logger achieve this is the implementation's; the cases the guarantee
+covers, which the implementation tests, include:
 
 - a cancellation during the streamed write;
 - zip work still running after its task is cancelled;
 - a failed summary journal entry;
 - a failed replacement of an earlier record of the same sample, flushed or
-  not, including by a record that has no artifacts and so removes the
-  members under its key.
+  not, including by a record that has no artifacts, whether the earlier record
+  has members under its key or only a listing whose members are missing.
 
 The read surface is async only, like the sandbox and log APIs used from
 running code; inspect_swarm's `swarm_diff()` becomes async in the companion
@@ -456,12 +462,12 @@ swarm edit (decision: Ransom, 2026-12-14).
 
 ### When the record is written
 
-A sample's record is logged for a successful sample or an errored one, with
-artifacts at once into the temp zip (above) and otherwise as today, and its
-listing is the attempt's sealed set, so a sample that fails still keeps what it
-saved (the swarm saves "whichever way the swarm ends"). Sample members and
-summaries are written as they are today, after the artifact members, and for a
-record written at once within the one append unit above.
+A sample's record is logged for a successful sample or an errored one, at once
+into the temp zip when the rule above selects it and otherwise queued as today,
+and its listing is the attempt's sealed set, so a sample that fails still keeps
+what it saved (the swarm saves "whichever way the swarm ends"). Sample members
+and summaries are written as they are today, after the artifact members, and for
+a record written at once within the one append unit above.
 
 **Flush cadence is unchanged.** Writing into the temp zip at log time adds no
 flush: a completed sample with artifacts is published by the next existing flush
@@ -596,8 +602,10 @@ wrong, can still be retried, recovered and re-scored (decisions: Ransom,
 
 **Remote header edits and conditional S3 writes buffer the whole log.** They
 hold the whole log in memory, including its artifacts, as they do today; a
-streaming rewrite is not this design. All other paths copy artifact members in
-bounded memory, including compaction and a restricted seed's rebuild.
+streaming rewrite is not this design. Elsewhere Inspect's own member copies use
+bounded buffers, compaction and a restricted seed's rebuild included; a
+filesystem that materializes the archive to serve a range still holds it in
+memory ("Reading after the run").
 
 - **The eval's own writes.** Each logged record of an attempt that ran names
   the members that attempt wrote, appended with it. A re-run of a sample
