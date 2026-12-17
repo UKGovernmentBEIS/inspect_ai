@@ -11,7 +11,10 @@ opens the Inspect side alone and yields a session whose methods each take
 one parsed model request body (an OpenAI Chat Completions, OpenAI
 Responses, Anthropic Messages or Google `generateContent` body) and return
 the response to send back, success or error, in that API's own format. A caller-supplied transport receives requests however it
-likes, passes them to the session, and relays the answers.
+likes, passes them to the session, and relays the answers. For clients
+that ask for a streamed reply, a public helper turns a complete successful
+response into that API's server-sent events, as the sandbox proxy does
+today.
 
 The session keeps every restriction and guarantee the sandbox bridge has
 today: the same withheld capabilities, model selection, header filtering
@@ -21,15 +24,16 @@ solver runs; in other phases of a sample the session behaves as the
 sandbox bridge does there today. (As
 anywhere in Inspect, a generation cancelled mid-call is not counted in
 reported usage and cost; see [Cancellation](#cancellation).) That holds
-for any transport that keeps the one duty the session gives it, cancelling
-and joining its handler tasks before the session closes, and for code
-around the session that lets the error it raises propagate. Handlers never
-raise a sample-ending error: the session answers the request with an error
-response and ends the sample itself by raising the error when its block
-exits. The session is built from the same functions
-`sandbox_agent_bridge()` uses today, imported from where they are;
-`sandbox_agent_bridge()` and the rest of the sandbox bridge's code are not
-changed.
+for any transport, provided code around the session lets the error it
+raises propagate: the session tracks the handler calls in flight, and when
+its block exits it cancels them and waits for them before deciding what to
+raise. Handlers never raise a sample-ending error: the session answers the
+request with an error response and ends the sample itself by raising the
+error when its block exits. The session is built from the same functions
+`sandbox_agent_bridge()` uses today, imported from where they are. The
+host side of `sandbox_agent_bridge()` is not changed; its proxy takes its
+error bodies and event synthesis from a module it now shares with the
+session, unchanged in behaviour, which needs a sandbox-tools release.
 
 ## Why
 
@@ -62,8 +66,13 @@ Goals:
   included.
 - The same restrictions, recording and sample-ending behaviour for every
   transport, owned by the session rather than by each transport.
-- `sandbox_agent_bridge()` unchanged; the session reuses the functions it
-  is built from rather than copying them.
+- A public helper that turns a complete response into its API's
+  server-sent events for all four APIs, so a transport can serve clients
+  that stream by default (Claude Code, Codex, the Gemini CLI) with no
+  proxy in the sandbox.
+- `sandbox_agent_bridge()` unchanged in behaviour; the session reuses the
+  functions it is built from rather than copying them, and the proxy and
+  the host share one copy of the per-API error bodies and event synthesis.
 
 Non-goals:
 
@@ -72,9 +81,8 @@ Non-goals:
 - A `transport=` parameter on `sandbox_agent_bridge()` or a public
   transport interface. The issue leaves this for later; a transport wraps
   the session in its own context manager (see Not this design).
-- Server-sent events. The session returns complete responses; a transport
-  whose clients stream converts them, as the proxy does, or refuses
-  streaming requests.
+- Token-by-token streaming. Handlers return complete responses, and the
+  stream helper builds its events from them, as the proxy does today.
 - Authentication, request size limits, timeouts and concurrency limits:
   these are the transport's job (see Security).
 - A file-based or any other new transport.
@@ -188,14 +196,41 @@ never meets this case.
 The proxy (`inspect_sandbox_tools/_agent_bridge/proxy.py`, shipped in the
 sandbox tools binary) does the HTTP side: it refuses with a 400 a body without
 `model`, or without `messages` (Chat Completions, Anthropic) or `input`
-(Responses), and a Google path without a model, sets `parallel_tool_calls=False` on chat
-completions (a Codex CLI streaming workaround), turns a
+(Responses), and a Google path without a model, sets `parallel_tool_calls=False` on every chat
+completions request, streaming or not (a workaround for the Codex CLI,
+which concatenates the arguments of parallel tool calls it receives as a
+stream), turns a
 `PROVIDER_ERROR_KEY` result into each API's error body
 (`_openai_error_body`, `_anthropic_error_body`, `_google_error_body`, with
-400 when the host recovered no status), synthesizes SSE for `stream: true`,
-takes the Google model name from the URL path, and implements MCP's
-JSON-RPC envelope around `list_tools` and `call_tool`. The host ignores the
-`stream` field.
+400 when the host recovered no status), takes the Google model name from
+the URL path, and implements MCP's JSON-RPC envelope around `list_tools`
+and `call_tool`. The host ignores the `stream` field.
+
+Streaming is synthesized in the proxy from the complete host response
+(`model_proxy_server()`, one nested event generator per API), for a body
+with `stream: true` and for Google's `:streamGenerateContent` path:
+Chat Completions chunks ending in `[DONE]`, with a usage chunk when the
+request's `stream_options.include_usage` asks for one; the Responses
+event sequence through `response.completed`; one Google chunk; and the
+Anthropic event sequence. For Chat Completions, Responses and Google an
+error is answered as the JSON error body with its status, not as events.
+Anthropic alone starts the stream before the host answers: it sends
+`message_start` (with the request's `model`) at once and a `ping` every
+five seconds while it waits, so an error arrives as an SSE `error` event
+after a 200.
+
+The proxy is part of the separately built sandbox-tools binary
+(`src/inspect_sandbox_tools`, Python 3.10, standard library only) and
+cannot import `inspect_ai`, which is why `PROVIDER_ERROR_KEY` is mirrored
+as a literal in `ai/agent/_bridge/_errors.py`. The inspect_ai wheel
+contains only `inspect_ai*` packages. The binary's builder
+(`build_executable.py` in `ai/tool/_sandbox_tools_utils/`) copies the
+package source with `shutil.copytree`, which copies a symlink's target
+content. Any change to the package source is a build input: it needs a
+`sandbox_tools_version.txt` bump and published binaries
+(`injectable_paths.txt`), and CI refuses symlinks inside the build inputs,
+because its build-input comparison cannot see changes to a symlink's
+target.
 
 ### Processing needs no sandbox
 
@@ -269,6 +304,16 @@ class AgentBridgeResponse:
 
     body: dict[str, JsonValue]
     """Response body in the API's own format, an error body included."""
+
+
+def agent_bridge_sse(
+    api: Literal[
+        "chat_completions", "responses", "anthropic_messages", "google_generate_content"
+    ],
+    request: dict[str, JsonValue],
+    response: AgentBridgeResponse,
+) -> Iterator[bytes]:
+    """Server-sent events for a successful response to a streaming request."""
 ```
 
 The parameters are `sandbox_agent_bridge()`'s minus `sandbox`, `port`,
@@ -324,12 +369,15 @@ uses as its base URL and that passes each request, as
 as two placeholders, `receive_requests()` and `send_response()`, whose
 docstrings say what a real transport must guarantee.
 
-- The task group is opened inside the session block, so every handler
-  task is cancelled and joined before the session closes (see
+- The task group is opened inside the session block, so the transport's
+  tasks end with the block. The session's guarantees do not depend on
+  this: it cancels and waits for its own in-flight calls at exit (see
   [Where handlers run](#where-handlers-run)).
 - Each request is its own task, so requests run concurrently.
 - The transport does its own format checks (one API, no streaming, a
-  non-empty model, header shape).
+  non-empty model, header shape). A transport that serves streaming
+  clients would pass a 200 response through `agent_bridge_sse()` instead
+  (see [Streaming](#streaming)).
 - Handler calls are not wrapped in `try`/`except`: a handler raises only
   `RuntimeError` for misuse and cancellation, and both should propagate
   (see [Raised to the transport](#raised-to-the-transport)).
@@ -368,8 +416,7 @@ async def file_agent_bridge(
 ) -> AsyncIterator[AgentBridgeSession]:
     """The transport's own context manager, shaped like sandbox_agent_bridge()."""
     async with agent_bridge_session(state, **session_options) as session:
-        # The task group is opened inside the session block, so every
-        # handler task is cancelled and joined before the session closes.
+        # Opened inside the session block, so the transport's tasks end with it.
         async with anyio.create_task_group() as tg:
             tg.start_soon(_poll, session, tg)
             try:
@@ -435,7 +482,8 @@ def my_agent() -> Agent:
 
 Each handler returns one `AgentBridgeResponse` for every request it
 handles, so the transport only relays it. Success is 200 with the API's
-response body, as the host returns it to the proxy today (no SSE). Every
+response body, as the host returns it to the proxy today (events for a
+streaming client come from [the stream helper](#streaming)). Every
 error is the error body the proxy builds today for that API from the same
 status, message and provider body, with the provider's status or 400 when
 none was recovered: a provider error, a policy refusal
@@ -456,10 +504,65 @@ and generates with whatever model the routing rules resolve that name to,
 where the proxy refuses such a body with a 400. The session does not copy
 the proxy's checks.
 
-The error bodies live host-side in `ai/agent/_bridge/_errors.py` beside
-`provider_error_payload`, mirrored from the proxy's (`_openai_error_body`,
-`_anthropic_error_body`, `_google_error_body`) as `PROVIDER_ERROR_KEY`
-already is, so a scaffold sees the same error from either transport.
+The error bodies come from the module the session shares with the proxy
+(see [Streaming](#streaming)), so a scaffold sees the same error from
+either transport.
+
+### Streaming
+
+`agent_bridge_sse()` turns a complete successful response into the
+server-sent events the proxy sends today for the same response, for all
+four APIs. The transport decides that a request streams, as the proxy
+does: a body with `stream: true` for Chat Completions, Responses and
+Anthropic, and the `:streamGenerateContent` path for Google. It passes the
+body to the handler unchanged (the host ignores `stream`), and then:
+
+- for a 200, sends status 200 with `Content-Type: text/event-stream;
+  charset=utf-8` and `Cache-Control: no-cache`, and the bytes the helper
+  yields, given the API, the request body it passed to the handler and the
+  response;
+- for any other status, relays the JSON error response as for a
+  non-streaming request. The helper raises `ValueError` if given one.
+
+The helper reads two things from the request body, as the proxy does:
+Chat Completions' `stream_options.include_usage`, and Anthropic's `model`
+for `message_start`. It does no I/O and calls no model; the events are
+built only when the response is complete, so a client receives nothing
+until the generation finishes (no keepalive events; see
+[Not this design](#not-this-design)). For Anthropic this differs from the
+proxy, which starts the stream and pings while it waits on the file queue:
+through the helper, an Anthropic error is answered with its status and
+JSON body before any event is sent.
+
+**One copy, shared with the proxy.** The per-API error bodies and event
+synthesis move out of `proxy.py` into a module of their own in the
+sandbox-tools package, `inspect_sandbox_tools/_agent_bridge/wire.py`. It
+imports only the standard library and runs on Python 3.10, so it is valid
+in both packages. The proxy imports it and keeps everything else
+(validation, the Codex workaround, its Anthropic early start and pings,
+the HTTP server); its behaviour does not change. inspect_ai reaches the
+same file through a git symlink, `ai/agent/_bridge/_wire.py`, pointing at
+it: the symlink is outside the sandbox-tools build inputs, so CI's
+no-symlink rule there is kept, and the inspect_ai wheel stores the
+target's content as a regular file (spike below). The real file is a
+build input, so a later change to the shared code goes through the
+sandbox-tools release process, as any proxy change does today. A
+published binary carries the module as of its release and inspect_ai as
+of its own; the two never exchange these bodies or events, so a
+difference between them changes nothing at runtime.
+
+A throwaway spike (in the scratch directory, not committed) built a wheel
+with setuptools 84 from a package whose module was a relative symlink to a
+file outside the package: the wheel held the file's content as a regular
+file, and `shutil.copytree` over the same tree copied the content too.
+
+**The Codex workaround stays out of the session and the helper.** The
+helper runs after the generation, so it cannot set
+`parallel_tool_calls=False` on the request, and setting it in the session
+would change the generation for every client of every transport. A
+transport that serves the Codex CLI over Chat Completions sets it on the
+body before calling the handler, as the proxy does; the user docs say so
+beside the helper.
 
 ### Raised to the transport
 
@@ -473,6 +576,8 @@ A handler raises only:
   entered (see [Limits](#limits)). Each of these has its own message.
 - Cancellation, when the caller's scope is cancelled.
 
+A call that the session itself cancels when its block exits returns a 503
+error response instead (see [Where handlers run](#where-handlers-run)).
 So a transport needs no knowledge of Inspect's exception types: it relays
 every response and lets the two raises propagate.
 
@@ -484,16 +589,34 @@ was entered in; a call that breaks this is refused with a `RuntimeError`
 naming the rule. A transport that serves several samples from one
 listener routes each request to a task in the right sample.
 
-The transport owns the tasks that await handlers. It cancels and joins all
-of them before the session closes, on every path out of its block: normal
-exit, an error, and the cancellation the session uses to end the sample.
-Starting a task inside the block does not give this by itself (a task
-started with `asyncio.create_task()`, or on a task group opened before the
-session, outlives the block's cancellation), so a transport starts its
-handler tasks on a task group it opens inside the session block, as the
-sandbox service does with its own. A handler task that outlives the
-session is refused on its next call, but a call already running is not
-stopped by the session.
+The transport owns the tasks that await handlers; the session owns the
+calls. Each call runs its work inside a cancel scope that the session
+records while the call is in flight, nested in the awaiting task's own
+context, so approval policies, limit checks, spans and the transport's
+ability to cancel the call are as described here. On every path out of
+the session block (normal exit, an error, the cancellation the session
+uses to end the sample, an enclosing cancellation) the session, in order:
+
+1. marks itself closed, so a later call is refused with `RuntimeError`;
+2. cancels the calls still in flight;
+3. waits, shielded from cancellation, until every one of them has
+   finished, cleanup included;
+4. only then checks its termination slot and applies the exit rules of
+   [Sample-ending errors](#sample-ending-errors).
+
+A call cut off this way returns, rather than raises, an
+`AgentBridgeResponse` with status 503 and the API's error body saying the
+agent bridge session closed before the request completed; the transport
+relays it if its own task is still running. A termination or requested
+failure the call recorded before or during its cancellation is in the
+session's state by step 4, so it is raised. The termination and
+requested-failure guarantees therefore hold for any transport, including
+one whose handler tasks run on a server's own task group opened before
+the session; they do not depend on how the transport cancels or joins its
+tasks. A call whose cancelled work runs shielded cleanup (an approver's,
+say) delays the session's exit until that cleanup finishes, as joining a
+task group would. A transport still ends its own tasks when it closes, as
+any async component does; a leftover task's next call is refused.
 
 Handlers may be awaited concurrently, as the sandbox service dispatches
 each queued request as its own task today.
@@ -556,8 +679,9 @@ rules hold for every transport:
   termination in the escaping exception wins today. Mechanism: a handler
   catches the termination `_forward_provider_errors` re-raises, records it
   in the session's own slot and passes it to the existing `request_fail`
-  to wake the monitor; the session's exit checks that slot first, so
-  `request_fail` keeping the first error it is given changes nothing.
+  to wake the monitor; the session's exit, once its in-flight calls have
+  finished, checks that slot first, so `request_fail` keeping the first
+  error it is given changes nothing.
 - **A termination wins over an enclosing cancellation.** Once a
   termination is recorded, the session raises it on every way out of the
   block, including an exit by cancellation from an enclosing scope (an
@@ -568,8 +692,9 @@ rules hold for every transport:
   delivering a pending enclosing cancellation before the error the
   session raises (`_deliver_enclosing_cancellation` in
   `_error_after_unwind`) applies to requested failures and kept limits
-  only. Mechanism: the session's exit checks its termination slot before
-  anything else, on the cancellation path too; no timer.
+  only. Mechanism: once its in-flight calls have finished, the session's
+  exit checks its termination slot before anything else, on the
+  cancellation path too; no timer.
 - **A termination from the block wins too.** When no handler recorded a
   termination, an exception leaving the block in which Inspect's
   control-flow search (`find_control_flow()`) finds one (raised by native
@@ -640,20 +765,21 @@ block has its own bridge state, failure monitor and exit; both call the
 same existing code, which the session imports rather than copies, each
 with its own state, so a requested failure reaches the monitor of the
 block whose state recorded it.
-Handlers run in the transport's tasks; the transport owns those tasks and
-they end before the session closes.
+Handlers run in the transport's tasks, wherever the transport started
+them; the session tracks the calls in flight and cancels and waits for
+them at exit.
 
 ```mermaid
 flowchart TB
     subgraph s1["agent_bridge_session() block"]
         BODY1["agent's task: the block body<br/>under untracked_sandbox_execs()"]
-        HANDLERS["handlers: chat_completions, responses,<br/>anthropic_messages, google_generate_content<br/>misuse checks, returns AgentBridgeResponse"]
+        HANDLERS["handlers: chat_completions, responses,<br/>anthropic_messages, google_generate_content<br/>misuse checks, in-flight call tracking,<br/>returns AgentBridgeResponse"]
         STATE1["this session's bridge state"]
         MONF1["_monitor_failure task<br/>(session task group)"]
         EXIT1["session exit: termination, then<br/>_error_after_unwind"]
         subgraph custom["custom transport, opened inside the block"]
-            RECV["receiver: request format, authentication,<br/>size, rate, timeouts, SSE"]
-            TTG["transport task group: one task per request,<br/>awaits a handler; cancelled and joined<br/>before the session closes"]
+            RECV["receiver: request format, authentication,<br/>size, rate, timeouts, SSE through agent_bridge_sse()"]
+            TTG["transport tasks: one per request,<br/>awaits a handler"]
         end
     end
     subgraph shared["existing functions, shared"]
@@ -694,10 +820,11 @@ flowchart TB
 | Work | Owner |
 |---|---|
 | Model routing, header and media rules, withheld capabilities, translation, filters, approval, limits, recording, tracked state, checkpointing; provider-error forwarding, the four generate closures, the failure monitor and the exit rules | Existing code, shared: the bridge state classes, the bridge's `util` and per-API modules, and the standalone functions in `ai/agent/_bridge/sandbox/` (`_forward_provider_errors`, `generate_completions` and the other three, `_monitor_failure`, `_error_after_unwind`) |
-| The session block, the four handlers, error bodies per API, the termination route through the failure monitor and its precedence at exit, the misuse checks on each call, the entry refusals | Session (new module `ai/agent/_bridge/session.py`, error bodies in `ai/agent/_bridge/_errors.py`) |
-| Receiving requests, request format checks, authentication, size, rate, concurrency and timeout limits, SSE, owning and joining its handler tasks, process supervision, cleanup | Transport |
+| The session block, the four handlers, tracking and cancelling in-flight calls at exit, the termination route through the failure monitor and its precedence at exit, the misuse checks on each call, the entry refusals, `agent_bridge_sse()` | Session (new module `ai/agent/_bridge/session.py`) |
+| Per-API error bodies and event synthesis, one copy | Shared module `inspect_sandbox_tools/_agent_bridge/wire.py`, imported by the proxy and, through the symlink `ai/agent/_bridge/_wire.py`, by the session |
+| Receiving requests, request format checks, authentication, size, rate, concurrency and timeout limits, deciding that a request streams and sending the events, the Codex workaround where it serves Codex, owning its tasks, process supervision, cleanup | Transport |
 
-`sandbox_agent_bridge()` is not changed, and no file under
+The host side of `sandbox_agent_bridge()` is not changed, and no file under
 `ai/agent/_bridge/sandbox/` changes: it keeps its proxy wire format,
 bridged tools, termination route and every entry context it has today. The
 session imports the shared functions from where they are and uses a
@@ -720,7 +847,18 @@ this design).
 - The session block itself: about the size of the supervision part of
   `sandbox_agent_bridge()`'s body (a task group, the monitor task, the
   exit handling), without the sandbox, proxy and bridged-tool parts.
-- Error bodies: three small functions mirrored from the proxy.
+- In-flight call tracking: a cancel scope per call in a set the session
+  holds, and a shielded wait at exit. A throwaway spike (scratch
+  directory, not committed) ran it under asyncio and Trio with the
+  calling task on a task group opened before the session and an
+  enclosing cancellation pending at exit: the call returned the cut-off
+  response, a termination recorded in the call's shielded cleanup was in
+  the slot when the wait ended, and a later call was refused.
+- Error bodies and streaming: no new synthesis. The proxy's existing code
+  moves into the shared module, the session and the helper call it, and
+  the host reaches it through one symlink (spiked, see
+  [Streaming](#streaming)). The cost is a sandbox-tools release for a
+  change that does not alter the proxy's behaviour.
 - Misuse checks: compare the running event loop, `sample_active()` and
   the innermost limit of each kind with those recorded at entry, and a
   closed flag, all from existing state.
@@ -736,9 +874,9 @@ this design).
 work to a dispatcher task the session starts at entry and wait for its
 result, so every request runs with the session's entry context: its
 sample, limits and approval policies, as the sandbox service's requests do
-today. That would remove the per-call limit check and the
-transport's duty to cancel and join its handler tasks, since the session
-would cancel and join its own work at exit. It costs a dispatcher and a
+today. That would remove the per-call limit check. (Cancelling and
+waiting for calls at exit does not need it: the chosen design does that
+for calls running in the transport's tasks.) It costs a dispatcher and a
 result channel per call, with edge cases of their own (a caller cancelled
 as its answer arrives, the session closing with calls waiting); a limit or
 `approval()` block a transport opens around a call would be silently not
@@ -811,15 +949,51 @@ the part they get wrong.
 transport protocol, and `sandbox`, `port` and `poll_timeout_recovery` do
 not apply to every transport. It can be added later on top of the session.
 
+**Leave stream handling to each transport.** Each transport whose clients
+stream would rewrite the proxy's per-API event synthesis (most of
+`model_proxy_server()`) or refuse those clients, and the HTTP transport
+outside the sandbox that prompted the helper needs it from the outset.
+Declined (decision: Ransom, 2026-12-17).
+
+**A host-side copy of the event synthesis.** No sandbox-tools release, but
+two copies of the same per-API code that drift apart; Ransom chose one
+copy shared by both packages (decision: Ransom, 2026-12-17). A copy kept
+identical by a CI check is still two files to edit.
+
+**The shared module in inspect_ai, copied into the binary at build
+time.** It avoids the symlink, but the sandbox-tools package's own source
+tree, which its unit tests and local installs use, would lack the module
+the proxy imports, and the build scripts and `injectable_paths.txt` would
+need to name a file outside the package. A symlink the other way, inside
+the sandbox-tools package, is refused by CI's build-input check.
+
+**The Codex workaround in the helper or the session.** The helper runs
+after the generation, so it cannot change the request. In the session it
+would silently change the generation of every client, including clients
+that handle parallel tool calls correctly; only the transport knows it
+serves Codex.
+
 ## Compatibility and migration
 
 No migration required.
 
-- `sandbox_agent_bridge()`: not changed; no file under
-  `ai/agent/_bridge/sandbox/` changes. The proxy and its RPC format do not
-  change.
+- `sandbox_agent_bridge()`: the host side is not changed; no file under
+  `ai/agent/_bridge/sandbox/` changes. The proxy's error bodies and event
+  synthesis move into the shared module without a change in behaviour,
+  and its RPC format does not change. This needs a sandbox-tools version
+  bump and release; an inspect_ai that uses an older published binary
+  behaves as today.
+- Source checkouts: the host reaches the shared module through a git
+  symlink, so a checkout made without symlink support (Git for Windows
+  with `core.symlinks` off, its default) gets a small text file in its
+  place, and the session and `agent_bridge_sse()` fail to import there.
+  Installed wheels hold the content and are unaffected. The module is
+  imported only by the session's module, not when `inspect_ai` or
+  `inspect_ai.agent` is imported, so everything else keeps working in such
+  a checkout. The contributing guide says to enable symlinks.
 - New public names in `inspect_ai.agent`: `agent_bridge_session`,
-  `AgentBridgeSession`, `AgentBridgeResponse`. Additive.
+  `AgentBridgeSession`, `AgentBridgeResponse`, `agent_bridge_sse`.
+  Additive.
 - `agent_bridge()` (in-process) is unchanged.
 - Working time: a sandbox command that a request or response filter runs
   in a handler task is untracked, where the sandbox bridge counts it as
@@ -882,6 +1056,11 @@ What the session does not do, and a transport must:
 - **Reply content.** Error bodies carry provider and Inspect messages, as
   the proxy's do; tracebacks stay in the host log, as today.
 
+`agent_bridge_sse()` reads only the host's response and two fields of the
+client's own request (`stream_options.include_usage` and Anthropic's
+`model`, echoed back to that client in `message_start`, as the proxy does),
+does no I/O and reaches no host processing.
+
 A transport may refuse more than the session does (text-only requests, one
 API), which narrows the surface further.
 
@@ -907,33 +1086,57 @@ session's own tests and the affected bridge tests run a second time with
 `--runtrio` as well, as the repository's slow-tests guidance asks for
 async plumbing; the Trio run has the same Docker and key prerequisites.
 
-CI coverage is unchanged. The CI `log` slow-test area, which runs a
+Moving the proxy's code into the shared module changes sandbox-tools
+build inputs, so that step follows the sandbox-tools release process
+([RELEASING.md](../src/inspect_sandbox_tools/design/RELEASING.md)): build
+the `-dev` binaries (glibc and musl) and run
+`pytest --runslow -m slow tests/tools/ -x` with Docker, as AGENTS.md's
+table says, and run the sandbox bridge Docker tests above against those
+binaries, since they exercise the proxy's streaming and error bodies. CI
+runs its existing jobs for such a change: the sandbox-tools unit tests
+(the proxy's tests in `src/inspect_sandbox_tools/tests/agent_bridge/`),
+the version-bump check, the slow tool tests on CI-built `-dev` binaries,
+and the release check against the published binaries.
+
+No new CI job or secret. The CI `log` slow-test area, which runs a
 `sandbox_agent_bridge()` in Docker, is triggered by changes under
 `src/inspect_ai/log/_tamper_evident/`, which this change's store
 requirement touches; the shared functions stay under
 `src/inspect_ai/agent/_bridge/sandbox/`, so its path filter needs no edit.
-No new job or secret.
 
 ## Implementation plan
 
-1. **Session and handlers.** Add `ai/agent/_bridge/session.py` with
-   `agent_bridge_session()`, `AgentBridgeSession` and
-   `AgentBridgeResponse`, built from the existing functions
-   (`_monitor_failure`, `_error_after_unwind` and its helpers,
-   `_forward_provider_errors`, the four generate closures): the misuse
-   checks, the active-sample entry requirement, the refusal under a
-   tamper-evident store, header mapping normalization, the termination
-   route through the failure monitor with its precedence, and the per-API
-   error bodies (`ai/agent/_bridge/_errors.py`). Add the store requirement
-   naming `agent_bridge_session()` beside the existing ones in
-   `ai/log/_tamper_evident/_supported.py`. Export the three names from
-   `inspect_ai/agent/__init__.py`. Nothing under `ai/agent/_bridge/sandbox/`
-   changes.
-2. **Docs.** A "Custom transports" section in `docs/agent-bridge.qmd`
-   (handler contract, what the transport owns, task ownership, the limit
-   rule, preserving the session's error and shielding cleanup, and the
-   short usage snippet from [Public API](#public-api), not the example
-   transport sketch), the reference pages, the refused
+1. **Shared wire module (sandbox-tools release).** Move the per-API error
+   bodies and the event synthesis out of `proxy.py` into
+   `inspect_sandbox_tools/_agent_bridge/wire.py` (standard library only,
+   Python 3.10), as functions of the complete response and the request
+   body, with the pieces the proxy needs for its Anthropic early start and
+   pings. The proxy imports them; its behaviour does not change. Bump
+   `sandbox_tools_version.txt`, add the package's changelog fragment, and
+   land it with the release-sandbox-tools process.
+2. **Session, handlers and stream helper.** Add the symlink
+   `ai/agent/_bridge/_wire.py` to the shared module, and
+   `ai/agent/_bridge/session.py` with `agent_bridge_session()`,
+   `AgentBridgeSession`, `AgentBridgeResponse` and `agent_bridge_sse()`,
+   built from the existing functions (`_monitor_failure`,
+   `_error_after_unwind` and its helpers, `_forward_provider_errors`, the
+   four generate closures): the misuse checks, in-flight call tracking and
+   its exit order, the active-sample entry requirement, the refusal under
+   a tamper-evident store, header mapping normalization, the termination
+   route through the failure monitor with its precedence, and the error
+   bodies and events from the shared module, imported by the session
+   module only. Add the store requirement naming `agent_bridge_session()`
+   beside the existing ones in `ai/log/_tamper_evident/_supported.py`.
+   Export the four names from `inspect_ai/agent/__init__.py`. Nothing under
+   `ai/agent/_bridge/sandbox/` changes. This step needs step 1's module,
+   not its published binaries.
+3. **Docs.** A "Custom transports" section in `docs/agent-bridge.qmd`
+   (handler contract, what the transport owns, in-flight calls cut off at
+   exit, the limit rule, preserving the session's error and shielding
+   cleanup, streaming with `agent_bridge_sse()` and the Codex workaround,
+   and the short usage snippet from [Public API](#public-api), not the
+   example transport sketch), the reference pages, enabling git symlinks
+   for a source checkout in `CONTRIBUTING.md`, the refused
    `agent_bridge_session()` in the Supported Setups table and prose of
    `docs/tamper-evident-logs.qmd`, the session as a second host-side entry
    point in `design/agent-bridge-trust-model.md`, and every authored working-time
@@ -962,13 +1165,11 @@ None.
   those across two layers can swallow a late termination.
 - A `transport=` parameter on `sandbox_agent_bridge()` and a public
   transport protocol.
-- Stream handling: a public helper that turns a complete
-  `AgentBridgeResponse` into its API's server-sent events, taken from the
-  proxy's conversion, including Google's `:streamGenerateContent` path. It
-  matters because the agent clients a generic transport would serve (Claude
-  Code, Codex, the Gemini CLI) stream by default, so without it each such
-  transport rewrites the proxy's per-API event synthesis or refuses those
-  clients.
+- Keepalive events while a streaming request waits: the proxy's
+  Anthropic early `message_start` and pings, for a transport whose
+  clients time out before a long generation finishes. The helper takes a
+  complete response; a variant that takes the pending handler call is
+  additive.
 - An optional path-routing helper: a public function that maps a client's
   HTTP request path to the session method that serves it
   (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and Google's
@@ -982,7 +1183,8 @@ None.
   strings) into a session that takes parsed bodies. As an optional helper
   beside the four methods it is additive.
 - Moving the proxy's `parallel_tool_calls=False` Codex workaround into the
-  session; it stays with the proxy because it is about streaming.
+  session or the stream helper. The proxy keeps it, and a transport that
+  serves the Codex CLI applies it (see [Streaming](#streaming)).
 - A restricted file-based transport, as the issue's author plans to build.
 - Public `list_tools` and `call_tool` handlers and a `bridged_tools`
   parameter on the session, so a custom transport can serve bridged host
