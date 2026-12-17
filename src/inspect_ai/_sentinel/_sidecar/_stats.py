@@ -147,6 +147,12 @@ class AttemptTally:
         # why the latest copy to begin failed, where it did
         self._failed: str | None = None
         self._withheld = False
+        # how many copies had begun when the sidecar first answered one: a
+        # later copy began once the sidecar held the sample
+        self._held_at: int | None = None
+        # whether the sidecar said it holds nothing for the sample once it
+        # had held it
+        self._lost = False
 
     def sent(self, request_id: str) -> None:
         """Count a send of a request of the attempt through the sidecar."""
@@ -186,6 +192,8 @@ class AttemptTally:
             final: Whether the sidecar said the totals are the attempt's last, or None where it didn't say.
         """
         self._closing = self._closing or closing
+        if self._held_at is None:
+            self._held_at = self._copies
         # An answer the sidecar called final stands whatever is copied after
         # it: every later answer about the attempt is the same.
         latest = self._answered
@@ -196,8 +204,23 @@ class AttemptTally:
         if number == self._copies:
             self._failed = None
 
-    def copy_failed(self, number: int, reason: str, withheld: bool = False) -> None:
-        """Settle a copy that failed, or that the sidecar refused because it withholds its results."""
+    def copy_failed(
+        self, number: int, reason: str, withheld: bool = False, lost: bool = False
+    ) -> None:
+        """Settle a copy that failed, or that the sidecar refused because it withholds its results.
+
+        Args:
+            number: The copy's number.
+            reason: Why it failed.
+            withheld: Whether the sidecar withholds its results.
+            lost: Whether the sidecar said it holds nothing for the sample.
+        """
+        # A copy that began once the sidecar held the sample finds it gone,
+        # and with it the attempt's close. One that began before the sidecar
+        # first answered may have reached it before the attempt's first
+        # request did.
+        if lost and self._held_at is not None and number > self._held_at:
+            self._lost = True
         if number == self._copies:
             self._failed = reason
             self._withheld = withheld
@@ -248,6 +271,8 @@ class AttemptTally:
                 reason = "the sidecar was still judging a model call, or waiting for its reply, when its counts were copied"
         elif restarted:
             reason = "the sidecar restarted after its counts were copied, so a model call may have reached it since"
+        elif self._lost:
+            reason = "the sidecar no longer holds the sample its counts were copied from, so a model call may have reached it since"
         elif resumed:
             reason = "the sample was resumed from a checkpoint, and what the sidecar did before it isn't counted"
         else:

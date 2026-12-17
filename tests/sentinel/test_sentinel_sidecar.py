@@ -26,7 +26,11 @@ from inspect_ai import Task, eval_async
 from inspect_ai import eval as inspect_eval
 from inspect_ai import score as score_log
 from inspect_ai._sentinel._sidecar import _events as events_module
-from inspect_ai._sentinel._sidecar._call import INSPECT_HEADERS, SidecarCall
+from inspect_ai._sentinel._sidecar._call import (
+    INSPECT_HEADERS,
+    SidecarCall,
+    without_sidecar_context,
+)
 from inspect_ai._sentinel._sidecar._endpoint import (
     REDACTED,
     EvalAccess,
@@ -1072,6 +1076,9 @@ def _unsigned(params: dict[str, Any]) -> dict[str, Any]:
     unsigned = dict(params)
     assert isinstance(unsigned.pop("timestamp"), int)
     assert isinstance(unsigned.pop("mac"), str)
+    if "close_attempt" in unsigned:
+        # which the stand-in checked too, where it closes attempts
+        assert isinstance(unsigned.pop("close_mac"), str)
     return unsigned
 
 
@@ -6539,6 +6546,45 @@ def test_a_scorers_call_with_an_agent_calls_config_isnt_taken_for_the_agents() -
     assert stand_in.refused == []
 
 
+def test_a_call_keeps_the_context_header_its_config_gives_where_the_task_has_no_sidecar() -> (
+    None
+):
+    # every model call of a task with no sidecar comes this way
+    config = GenerateConfig(extra_headers={"X-Inspect-Context": "the-callers"})
+
+    assert without_sidecar_context(config) is config
+
+
+@solver
+def _calls_under_its_own_request_id() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        return await generate(state, extra_headers={"X-IRID": "the-callers"})
+
+    return solve
+
+
+def test_an_agent_call_is_sent_under_inspects_request_id_whatever_its_config_gives() -> (
+    None
+):
+    # the OpenAI-compatible provider sends a config's headers over its own
+    stand_in = StandInSidecar(info=_NAMED, methods={"sample_result": _counts(_COUNTED)})
+    task = Task(dataset=[Sample(input="Hi.")], solver=_calls_under_its_own_request_id())
+
+    model = _model(stand_in, "openai-api", "http://proxy.test/v1")
+
+    [log] = eval(task, model=model, display="none")
+
+    # The id the sidecar files the request under is the one Inspect registers
+    # the sample for, records and asks about.
+    assert log.status == "success", log.error
+    [call] = stand_in.model_calls
+    assert call.headers["x-irid"] != "the-callers"
+    assert log.samples is not None
+    stats = _stats_of(log.samples[0])
+    assert stats.complete
+    assert stats.remote is not None and stats.remote.model_calls == 1
+
+
 def test_a_scorer_reads_the_monitor_state_the_sidecar_keeps() -> None:
     stand_in = StandInSidecar(methods={"sample_result": _kept({"Tally:lookups": 3})})
     task = Task(
@@ -7469,6 +7515,70 @@ def test_counts_from_a_sidecar_that_restarted_since_arent_complete() -> None:
     # a restarted sidecar no longer holds the attempt closed
     assert stats.steps is not None and not stats.complete
     assert "restarted" in (stats.incomplete_reason or "")
+
+
+async def test_counts_arent_complete_once_the_sidecar_says_it_no_longer_holds_the_sample() -> (
+    None
+):
+    stand_in = StandInSidecar(methods={"sample_result": _counts(_COUNTED, None)})
+    sidecars = TaskSidecars("required", _FACTS)
+    sidecar = await sidecars.sidecar(_model(stand_in).api)
+    assert sidecar is not None
+    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1, taken_by=stand_in)
+    await sidecars.copy_monitor_state("sample_a", 1, Store(), final=True)
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.complete
+
+    # scored from outside while its last scoring runs, once the sidecar lost
+    # the sample, as on a restart: it no longer holds the attempt closed
+    with pytest.raises(SentinelProxyError):
+        await sidecars.copy_monitor_state("sample_a", 1, Store())
+
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.steps is not None and not stats.complete
+    assert "no longer holds the sample" in (stats.incomplete_reason or "")
+
+
+@pytest.mark.parametrize("settles", ["before", "after", "after another's answer"])
+def test_a_copy_that_reached_the_sidecar_before_the_sample_did_leaves_its_counts_complete(
+    settles: str,
+) -> None:
+    # a copy made during the sample can reach the sidecar before the attempt's
+    # first request does, and be answered at any time
+    tally = _judged_tally()
+    first = tally.copy_began()
+    early = first
+    if settles == "before":
+        tally.copy_failed(early, "holds nothing for the sample", lost=True)
+    if settles == "after another's answer":
+        # which began before it, and reached the sidecar after the request
+        early = tally.copy_began()
+        tally.copy_answered(first, parse_sample_totals(_COUNTED))
+        tally.copy_failed(early, "holds nothing for the sample", lost=True)
+
+    stats = _copied(tally)
+    if settles == "after":
+        tally.copy_failed(early, "holds nothing for the sample", lost=True)
+        stats = tally.stats(_STATS_SIDECAR, cancelled=False)
+
+    assert stats.complete
+
+
+def test_a_copy_that_began_once_the_sidecar_held_the_sample_and_found_nothing_is_a_loss() -> (
+    None
+):
+    # however late it settles: it began after the sidecar answered a copy, and
+    # is answered after the last one, as when the sidecar restarts in between
+    tally = _judged_tally()
+    _copied(tally, closing=False, final=False)
+    stalled = tally.copy_began()
+    assert _copied(tally).complete
+
+    tally.copy_failed(stalled, "holds nothing for the sample", lost=True)
+
+    stats = tally.stats(_STATS_SIDECAR, cancelled=False)
+    assert stats.steps is not None and not stats.complete
+    assert "no longer holds the sample" in (stats.incomplete_reason or "")
 
 
 def test_a_sample_resumed_from_a_checkpoint_isnt_complete() -> None:

@@ -317,6 +317,23 @@ class StandInSidecar:
             params["timestamp"],
             params["mac"],
         )
+        closing = params.get("close_attempt")
+        if why is None and method == "sample_result" and closing is not None:
+            # a call's mac covers none of its params, so one that closes an
+            # attempt proves which with a second
+            if self.closes_attempts:
+                why = self._signed(
+                    held,
+                    [
+                        method,
+                        eval_id,
+                        params["timestamp"],
+                        params.get("sample_uuid"),
+                        closing,
+                    ],
+                    params["timestamp"],
+                    params.get("close_mac"),
+                )
         return self._refuse(UNAUTHORIZED, why) if why is not None else None
 
     def _took(self, header: str) -> None:

@@ -307,6 +307,7 @@ class TaskSidecars:
                             began[id(registration)],
                             failed,
                             withheld=ex.code == METHOD_NOT_FOUND,
+                            lost=ex.code == UNKNOWN_SAMPLE,
                         )
                         continue
 
