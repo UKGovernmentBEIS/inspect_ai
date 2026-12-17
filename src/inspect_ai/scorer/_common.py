@@ -124,7 +124,13 @@ def match_str(
             t = strip_punctuation(t)
 
     if numeric and t:
-        return answer, _match_text_at_number_boundary(v, t, location)
+        matched = _match_text_at_number_boundary(v, t, location)
+        # Historically these three symbols were optional under punctuation
+        # stripping. Only retry on a bare amount, never another currency.
+        if not matched and ignore_punctuation and re.match(r"-?[$€£]\.?\d", t):
+            bare = re.sub(r"[$€£]", "", t, count=1)
+            matched = _match_text_at_number_boundary(v, bare, location, bare_only=True)
+        return answer, matched
 
     # comparisons
     if location == "begin":
@@ -149,7 +155,11 @@ _NUMERIC_PUNCTUATION_TRIM = "!?:;()[]{}'\"`！？：；（）［］｛｝＇＂�
 
 
 def _match_text_at_number_boundary(
-    value: str, target: str, location: Literal["begin", "end", "any", "exact"]
+    value: str,
+    target: str,
+    location: Literal["begin", "end", "any", "exact"],
+    *,
+    bare_only: bool = False,
 ) -> bool:
     """Match a non-numeric target under `numeric=True` without splitting a number.
 
@@ -169,16 +179,47 @@ def _match_text_at_number_boundary(
     elif _starts_with_amount(target):
         # any other minus right before the digits makes the number negative
         before = r"(?<!\d)(?<!\d,)(?<!\.)(?<!^-)(?<![^A-Za-z\d%°]-)"
-        if target.startswith("$"):
+        if re.match(r"[A-Za-z]{0,3}\$", target):
             before += r"(?<![A-Za-z])"
     after = r"(?![.,]?\d)" if target[-1].isdigit() else ""
     pattern = before + re.escape(target) + after
     if location == "begin":
         return re.match(pattern, value) is not None
-    elif location == "end":
-        return re.search(pattern + r"\Z", value) is not None
-    else:
+    if location == "end":
+        pattern += r"\Z"
+    if not bare_only and not re.match(r"\.?\d", target):
         return re.search(pattern, value) is not None
+    # An invalid prefix must not hide a later valid match at "any".
+    return any(
+        _allows_amount_prefix(value, m.start(), bare_only)
+        for m in re.finditer(pattern, value)
+    )
+
+
+# Keep the code list explicit. Treating any three letters as currency
+# would reject ordinary answers such as "it was 5 million".
+_CURRENCY_CODE = r"(?:USD|EUR|GBP|JPY|CNY|INR|KRW|CAD|AUD|NZD|SGD|HKD)"
+_CURRENCY_PREFIX = re.compile(
+    r"(?P<minus>(?<![A-Za-z\d%°])-)?"
+    rf"(?:\b{_CURRENCY_CODE}|[A-Za-z]{{0,3}}\$|(?P<symbol>[^\w\s]))\Z",
+    re.I,
+)
+
+
+def _allows_amount_prefix(value: str, start: int, bare_only: bool) -> bool:
+    """Check for currency left behind by a line break, code or emphasis."""
+    while start and value[start - 1] in "*_":
+        start -= 1
+    while start and value[start - 1].isspace():
+        start -= 1
+    # A sign, up to three region letters and a dollar sign. Limit each search
+    # to this window even in a long completion with repeated amounts.
+    prefix = _CURRENCY_PREFIX.search(value, max(0, start - 5), start)
+    if not prefix or (
+        prefix["symbol"] and unicodedata.category(prefix["symbol"]) != "Sc"
+    ):
+        return True
+    return not bare_only and prefix["minus"] is None
 
 
 _MINUS_TO_ASCII = str.maketrans(dict.fromkeys(_MINUS_CHARS - {"-"}, "-"))
@@ -189,6 +230,7 @@ def _starts_with_amount(text: str) -> bool:
         re.match(r"\.?\d", text) is not None
         or unicodedata.category(text[0]) == "Sc"
         or re.match(r"[A-Za-z]{1,3}\$", text) is not None
+        or re.match(rf"{_CURRENCY_CODE}\s*[*_]*\.?\d", text, re.I) is not None
     )
 
 
@@ -214,10 +256,10 @@ def _strip_punctuation_keep_sign(s: str, keep_currency: bool) -> str:
     )
     s = re.sub(r"(?<=-)(?:\*\*?|__?)(?=\.?\d)", "", s)
     s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
-    trim = string.whitespace + string.punctuation
-    if keep_currency:
-        trim = trim.replace("$", "")
-    stripped = s.strip(trim)
+    # Preserve a leading $ across line breaks for the prefix check, but
+    # still trim a closing math delimiter for a currency-free target.
+    trim = string.whitespace + string.punctuation.replace("$", "")
+    stripped = s.lstrip(trim).rstrip(trim if keep_currency else trim + "$")
     if _starts_with_amount(stripped):
         leading = s[: len(s) - len(s.lstrip(trim))]
         prefix = re.search(r"-?\.\Z|-\Z", leading)
