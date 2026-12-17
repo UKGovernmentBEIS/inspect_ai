@@ -193,7 +193,7 @@ def _install_multiframe_patches() -> None:
         return
 
     original_compressor = zipfile._get_compressor  # type: ignore[attr-defined]  # noqa: SLF001  # zipfile has no public hook for its compressors; the patch writes zstd entries as multiple frames that the viewer can read
-    original_decompressor = zipfile._get_decompressor  # type: ignore[attr-defined]  # noqa: SLF001  # zipfile has no public hook for its compressors; the patch writes zstd entries as multiple frames that the viewer can read
+    original_decompressor = zipfile._get_decompressor  # type: ignore[attr-defined]  # noqa: SLF001  # zipfile has no public hook for its decompressors; the patch reads every frame of Inspect's multi-frame zstd entries (CPython 3.14's stops after the first) and delegates other compression types
 
     def patched_compressor(compress_type: int, compresslevel: int | None = None) -> Any:
         if compress_type == _ZIP_ZSTANDARD:
@@ -217,7 +217,7 @@ def _install_multiframe_patches() -> None:
         return original_decompressor(compress_type)
 
     zipfile._get_compressor = patched_compressor  # type: ignore[attr-defined]  # noqa: SLF001  # zipfile has no public hook for its compressors; the patch writes zstd entries as multiple frames that the viewer can read
-    zipfile._get_decompressor = patched_decompressor  # type: ignore[attr-defined]  # noqa: SLF001  # zipfile has no public hook for its compressors; the patch writes zstd entries as multiple frames that the viewer can read
+    zipfile._get_decompressor = patched_decompressor  # type: ignore[attr-defined]  # noqa: SLF001  # zipfile has no public hook for its decompressors; the patch reads every frame of Inspect's multi-frame zstd entries (CPython 3.14's stops after the first) and delegates other compression types
     zipfile._inspect_ai_multiframe_installed = True  # type: ignore[attr-defined]  # noqa: SLF001  # a marker this module sets on zipfile so the patch is installed once; zipfile does not use it
 
 

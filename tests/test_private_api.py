@@ -1,14 +1,23 @@
 import ast
+import importlib.util
+import io
 import json
-import re
 import subprocess
 import sys
+import tokenize
 from collections.abc import Iterator
 from functools import cache
 from importlib.machinery import PathFinder
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).parents[1]
+
+_spec = importlib.util.spec_from_file_location(
+    "check_suppressions", REPO_ROOT / ".github" / "scripts" / "check_suppressions.py"
+)
+assert _spec is not None and _spec.loader is not None
+check_suppressions = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(check_suppressions)
 
 # Packages whose private names src/ may use, besides src/ itself (inspect_ai and
 # inspect_sandbox_tools). Only packages installed in the environment count: the
@@ -38,8 +47,6 @@ FSSPEC_ASYNC_METHODS = {
     "_walk",
 }
 
-PRIVATE_IMPORT_NOQA = re.compile(r"#\s*noqa:[^#]*\bPLC2701\b")
-
 
 def _is_private(name: str) -> bool:
     return name.startswith("_") and not name.endswith("__")
@@ -59,7 +66,7 @@ def _scope_names(node: ast.AST) -> Iterator[str]:
 
 
 def _declared_names(tree: ast.Module) -> Iterator[str]:
-    """Names a module declares: functions, classes, module and class-body names, and `self.`/`cls.` attributes."""
+    """Names a module declares: functions, classes, module and class-body names, and `self.`/`cls.` attributes set in methods."""
     yield from _scope_names(tree)
     for node in ast.walk(tree):
         match node:
@@ -68,12 +75,28 @@ def _declared_names(tree: ast.Module) -> Iterator[str]:
             case ast.ClassDef():
                 yield node.name
                 yield from _scope_names(node)
-            case ast.Attribute(value=ast.Name(id="self" | "cls"), ctx=ast.Store()):
-                yield node.attr
+                methods = [
+                    stmt
+                    for stmt in node.body
+                    if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef)
+                ]
+                yield from (
+                    attr.attr
+                    for method in methods
+                    for attr in ast.walk(method)
+                    if isinstance(attr, ast.Attribute)
+                    and isinstance(attr.ctx, ast.Store)
+                    and isinstance(attr.value, ast.Name)
+                    and attr.value.id in ("self", "cls")
+                )
 
 
-def _private_imports(tree: ast.Module, own: set[str]) -> Iterator[tuple[int, str]]:
-    """`(line, name)` for each import of another package's private module or name."""
+def _private_imports(tree: ast.Module, own: set[str]) -> Iterator[tuple[set[int], str]]:
+    """`(lines, name)` for each import of another package's private module or name.
+
+    `lines` holds the statement's first line and the imported name's line: ruff
+    honors a `noqa` on either.
+    """
     for node in ast.walk(tree):
         match node:
             case ast.Import(names=aliases):
@@ -85,12 +108,32 @@ def _private_imports(tree: ast.Module, own: set[str]) -> Iterator[tuple[int, str
         for alias, dotted in imports:
             parts = dotted.split(".")
             if parts[0] not in own and any(map(_is_private, parts)):
-                yield alias.lineno, dotted
+                yield {node.lineno, alias.lineno}, dotted
 
 
 def _script_modules(file: Path) -> set[str]:
     """Private modules beside `file`, which build scripts import by bare name."""
     return {path.stem for path in file.parent.glob("_*.py")}
+
+
+@cache
+def _parse(file: Path) -> tuple[str, ast.Module]:
+    source = file.read_text()
+    return source, ast.parse(source)
+
+
+def _noqa_lines(source: str, code: str) -> set[int]:
+    """Lines whose comment suppresses `code`, read as ruff and the suppression ledger read them."""
+    return {
+        token.start[0]
+        for token in tokenize.generate_tokens(io.StringIO(source).readline)
+        if token.type == tokenize.COMMENT
+        and {f"noqa:{code}", "noqa"}
+        & {
+            record.rule
+            for record in check_suppressions.scan_comment(token.string, own_line=False)
+        }
+    }
 
 
 @cache
@@ -104,7 +147,7 @@ def _own_names() -> set[str]:
     ]
     files = [file for root in roots for file in root.rglob("*.py")]
     return {file.stem for file in files} | {
-        name for file in files for name in _declared_names(ast.parse(file.read_bytes()))
+        name for file in files for name in _declared_names(_parse(file)[1])
     }
 
 
@@ -163,11 +206,10 @@ def test_no_new_third_party_private_import() -> None:
     offenders = [
         f"{file.relative_to(REPO_ROOT)}:{line}: {name}"
         for file in (REPO_ROOT / "src").rglob("*.py")
-        for source in [file.read_text()]
-        for line, name in _private_imports(
-            ast.parse(source), own | _script_modules(file)
-        )
-        if not PRIVATE_IMPORT_NOQA.search(source.splitlines()[line - 1])
+        for source, tree in [_parse(file)]
+        for lines, name in _private_imports(tree, own | _script_modules(file))
+        if not lines & _noqa_lines(source, "PLC2701")
+        for line in [min(lines)]
     ]
     assert not offenders, (
         "src/ imports another package's private API. Use its public API instead. "
@@ -185,9 +227,11 @@ def test_write_to_foreign_object_does_not_declare_name() -> None:
         "        self._y = 2\n"
         "        _local = 3\n"
         "        console._z = 4\n"
+        "def patched(self, lock):\n"
+        "    self._v = lock\n"
         "_w = 5\n"
     )
-    assert set(_declared_names(tree)) == {"A", "_x", "__init__", "_y", "_w"}
+    assert set(_declared_names(tree)) == {"A", "_x", "__init__", "_y", "patched", "_w"}
 
 
 def test_private_imports() -> None:
@@ -198,8 +242,22 @@ def test_private_imports() -> None:
         "from . import _local\n"
         "from __future__ import annotations\n"
         "import typing\n"
+        "from openai._types import (\n"
+        "    NOT_GIVEN,\n"
+        ")\n"
     )
     assert list(_private_imports(tree, {"inspect_ai"})) == [
-        (1, "openai._base_client"),
-        (2, "rich.console._is_jupyter"),
+        ({1}, "openai._base_client"),
+        ({2}, "rich.console._is_jupyter"),
+        ({7, 8}, "openai._types.NOT_GIVEN"),
     ]
+
+
+def test_noqa_lines_read_codes_not_prose() -> None:
+    source = (
+        "import a._b  # noqa: PLC2701  # reason\n"
+        "import a._c  # noqa: F401 - keep this visible to the PLC2701 test\n"
+        "import a._d  # noqa: F401, PLC2701  # reason\n"
+        "import a._e  # PLC2701\n"
+    )
+    assert _noqa_lines(source, "PLC2701") == {1, 3}
