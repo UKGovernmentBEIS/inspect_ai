@@ -87,6 +87,7 @@ from inspect_ai.approval._policy import (
 )
 from inspect_ai.log import EvalConfig, EvalLog, EvalLogInfo, IncompleteAction
 from inspect_ai.log._file import read_eval_log_async
+from inspect_ai.log._formats.eee import EEEOptions
 from inspect_ai.log._recorders import create_recorder_for_format
 from inspect_ai.log._recorders.buffer import cleanup_sample_buffers
 from inspect_ai.log._tamper_evident._supported import check_supported
@@ -128,6 +129,7 @@ from inspect_ai.util._notify import build_apprise, init_apprise
 from .context import init_eval_context
 from .eval_set_pruning import is_placeholder
 from .loader import resolve_task_file_sandbox, resolve_task_source, resolve_tasks
+from .log_convert import resolve_log_convert
 from .run import eval_run
 from .task import Epochs, PreviousTask, Task, TaskSource
 from .task.enqueue import (
@@ -212,6 +214,9 @@ def eval(
     sentinel_proxy: SentinelProxy | None = None,
     tamper_evident_store: str | None = None,
     sentinel_endpoints: SentinelEndpoints | None = None,
+    *,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model.
@@ -366,6 +371,12 @@ def eval(
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
         sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
             A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. Merged over the task's endpoints by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
         **kwargs: Model generation options.
 
     Returns:
@@ -435,6 +446,8 @@ def eval(
                 log_refusals=log_refusals,
                 log_buffer=log_buffer,
                 log_shared=log_shared,
+                log_convert=log_convert,
+                log_convert_dir=log_convert_dir,
                 log_header_only=log_header_only,
                 run_samples=run_samples,
                 score=score,
@@ -533,6 +546,9 @@ async def eval_async(
     sentinel_proxy: SentinelProxy | None = None,
     tamper_evident_store: str | None = None,
     sentinel_endpoints: SentinelEndpoints | None = None,
+    *,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     r"""Evaluate tasks using a Model (async).
@@ -654,6 +670,12 @@ async def eval_async(
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
         sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
             A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. Merged over the task's endpoints by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
         **kwargs: Model generation options.
 
     Returns:
@@ -736,6 +758,8 @@ async def eval_async(
                 log_refusals=log_refusals,
                 log_buffer=log_buffer,
                 log_shared=log_shared,
+                log_convert=log_convert,
+                log_convert_dir=log_convert_dir,
                 log_header_only=log_header_only,
                 run_samples=run_samples,
                 score=score,
@@ -823,6 +847,8 @@ async def _eval_async_inner(
     log_refusals: bool | None = None,
     log_buffer: int | None = None,
     log_shared: bool | int | None = None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
     log_header_only: bool | None = None,
     run_samples: bool = True,
     score: bool = True,
@@ -990,6 +1016,9 @@ async def _eval_async_inner(
             raise PrerequisiteError(
                 f"ERROR: You do not have write permission for the log_dir '{log_dir}'"
             )
+        resolved_log_convert = resolve_log_convert(
+            log_convert, log_convert_dir, log_dir, log_samples
+        )
 
         # resolve log_shared
         log_shared = DEFAULT_LOG_SHARED if log_shared is True else log_shared
@@ -1217,6 +1246,7 @@ async def _eval_async_inner(
                         eval_checkpoint=checkpoint,
                         recorder=recorder,
                         header_only=log_header_only,
+                        log_convert=resolved_log_convert,
                         epochs_reducer=epochs_reducer,
                         approval=approval,
                         review=review,
@@ -1426,6 +1456,9 @@ def eval_retry(
     model_roles: ModelRoles | None = None,
     tamper_evident_store: str | None = None,
     sentinel_endpoints: SentinelEndpoints | None = None,
+    *,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1559,6 +1592,12 @@ def eval_retry(
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
         sentinel_endpoints: Sentinel endpoints, as `eval()` takes them, whose headers give the values the log has redacted (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
             An endpoint replaces the logged one of the same name whole, and one the log lacks is added. A logged endpoint with headers must be given again. Otherwise the logged endpoints are used, with each `${NAME}` read from the retry's environment.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
 
     Returns:
         List of EvalLog (one for each task)
@@ -1594,6 +1633,8 @@ def eval_retry(
             log_refusals=log_refusals,
             log_buffer=log_buffer,
             log_shared=log_shared,
+            log_convert=log_convert,
+            log_convert_dir=log_convert_dir,
             score=score,
             score_display=score_display,
             acp_server=acp_server,
@@ -1810,6 +1851,9 @@ async def eval_retry_async(
     model_roles: ModelRoles | None = None,
     tamper_evident_store: str | None = None,
     sentinel_endpoints: SentinelEndpoints | None = None,
+    *,
+    log_convert: list[Literal["atif"] | EEEOptions] | None = None,
+    log_convert_dir: str | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1916,6 +1960,12 @@ async def eval_retry_async(
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
         sentinel_endpoints: Sentinel endpoints, as `eval()` takes them, whose headers give the values the log has redacted (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
             An endpoint replaces the logged one of the same name whole, and one the log lacks is added. A logged endpoint with headers must be given again. Otherwise the logged endpoints are used, with each `${NAME}` read from the retry's environment.
+        log_convert: Convert each task's log when the task ends with a `success`
+            log, to each target: `"atif"` (Agent Trajectory Interchange Format)
+            or `EEEOptions` (Every Eval Ever), as `convert_eval_logs()` does.
+            Other logs, and conversion errors, give a warning.
+        log_convert_dir: Directory to write `log_convert` output to (required
+            with `log_convert`).
 
     Returns:
         List of EvalLog (one for each task)
@@ -2280,6 +2330,8 @@ async def eval_retry_async(
                 log_refusals=log_refusals,
                 log_buffer=log_buffer,
                 log_shared=log_shared,
+                log_convert=log_convert,
+                log_convert_dir=log_convert_dir,
                 score=score,
                 score_display=score_display,
                 checkpoint=checkpoint,

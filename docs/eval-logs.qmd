@@ -854,6 +854,38 @@ Logs that are already in the target format are still read and rewritten rather t
 
 Note that the output directory is always required to enforce the practice of not doing conversions that result in side-by-side log files that are identical save for their format.
 
+#### Every Eval Ever and ATIF
+
+`inspect log convert` can also write logs in two formats other tools read:
+
+- `--to eee` writes [Every Eval Ever](https://github.com/evaleval/every_eval_ever) (schema 0.3.0) files: an aggregate file with the log's metrics. EEE writes a file with one row per sample, epoch and score when there are rows to export and you haven't passed `--eee-no-instances`. The output directory is the root of an EEE datastore, and each log goes to `data/<task>/<developer>/<model>/`. Only a `success` log that has results and is not invalidated is converted. Every metric except `perplexity_per_token` and `perplexity_per_seq` is recorded with `lower_is_better: false`, so check the direction of an error rate or a loss before you publish it. EEE records who ran the evaluation, so `--eee-organization` and `--eee-relationship` (`first_party`, `third_party`, `collaborative` or `other`) are required. Pass `--eee-model-developer` for a model name that does not include its developer (for example `ollama/llama3`).
+- `--to atif` writes [ATIF](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md) (v1.8) agent trajectories. ATIF writes one trajectory per sample and epoch with at least one exported step. It warns when it skips a sample with no steps. Each file is named by the sample's uuid, in a directory named after the log file. Images held in the log are written once to an `images/` directory beside them. Each agent step records the first choice its model call generated, so a choice that an agent bridge's `response_filter` selected or edited instead is not reflected.
+
+``` bash
+$ inspect log convert logs --to eee --output-dir eee-out \
+    --eee-organization "Acme Labs" --eee-relationship third_party
+$ inspect log convert logs --to atif --output-dir atif-out
+```
+
+From Python, use `write_eee()` or `write_atif()` for one log, or `convert_eval_logs()` with `to="atif"` or `to=EEEOptions(...)`.
+
+An export reads its log more than once, so convert a log that is not being rewritten: replacing the log while it converts (for example by rescoring it in place) can give an export that mixes the two versions. The last export to write wins, so do not run exports of the same eval at once: they can leave an EEE aggregate and samples file from different exports, which EEE rejects.
+
+To convert each task's log when the task ends, pass `log_convert` and `log_convert_dir` to `eval()`, `eval_set()` or `eval_retry()` (or `--log-convert` and `--log-convert-dir` with the same `--eee-*` options on the command line):
+
+``` python
+eval(
+    "swe.py",
+    log_convert=[
+        "atif",
+        EEEOptions(organization_name="Acme Labs", evaluator_relationship="third_party"),
+    ],
+    log_convert_dir="converted",
+)
+```
+
+Only a task's final `success` log is converted: other logs get a warning, and you can convert them later with `inspect log convert`. A conversion error, or an output file that already exists, gives a warning and does not change the log or the run. Logs that a run reuses without running their task (for example in `eval_set()`) are not converted.
+
 ### Exporting Run Config {#exporting-run-config}
 
 The `inspect log export-config` command reads a log file and writes a YAML (or JSON) file that captures the complete configuration used for that run — task, model, model roles, generation parameters, solver, and eval settings. The output can be passed directly to `inspect eval --run-config` to reproduce the run:

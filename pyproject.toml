@@ -45,6 +45,7 @@ inspect_ai = [
     "**/*.yml",
     "_view/dist/**/*",
     "**/*.jsonl",
+    "log/_formats/LICENSE-harbor",
     "py.typed",
 ]
 

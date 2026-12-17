@@ -465,6 +465,8 @@ NOT_OVERRIDABLE: dict[str, str] = {
     "sentinel_proxy": "experimental, and not yet part of the runner protocol",
     "sentinel_endpoints": "experimental, and not yet part of the runner protocol",
     "tamper_evident_store": "experimental, and not yet part of the runner protocol",
+    "log_convert": "log conversion output, not yet part of the runner protocol",
+    "log_convert_dir": "log conversion output, not yet part of the runner protocol",
 }
 """Every `eval_set()` parameter that is deliberately not overridable, and why.
 
