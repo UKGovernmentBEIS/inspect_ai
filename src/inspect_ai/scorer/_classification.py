@@ -190,15 +190,18 @@ def _normalize_number(text: str) -> str:
 
 def _tokenize(text: str) -> List[str]:
     # split on whitespace and hyphens, except a minus sign that opens a number
-    # ("-5", "(-5)", "((-5))"); a minus after a word and any run of opening
-    # brackets ("f(-1)", "f([-1])") still splits, as before. Any whitespace
-    # character separates tokens, so stop words after a newline or tab are
-    # removed like the ones after a space.
+    # ("-5", "(-5)", "((-5))") and the sign of a negative exponent ("1e-5");
+    # a minus after a word and any run of opening brackets ("f(-1)",
+    # "f([-1])") still splits, as before. Any whitespace character separates
+    # tokens, so stop words after a newline or tab are removed like the ones
+    # after a space.
     tokens = []
     start = 0
     for match in re.finditer(r"\s|-", text):
         index = match.start()
-        if text[index] == "-" and _is_minus_sign(text, index):
+        if text[index] == "-" and (
+            _is_minus_sign(text, index) or _is_exponent_sign(text, start, index)
+        ):
             continue
         tokens.append(text[start:index])
         start = index + 1
@@ -213,6 +216,25 @@ def _is_minus_sign(text: str, index: int) -> bool:
     while before > 0 and text[before - 1] in "([{":
         before -= 1
     return before == 0 or text[before - 1].isspace()
+
+
+_EXPONENT_MANTISSA = re.compile(r"[(\[{]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE]")
+_EXPONENT_DIGITS = re.compile(r"-\d+(?![\w]|\.\d)")
+
+
+def _is_exponent_sign(text: str, start: int, index: int) -> bool:
+    """Is the hyphen at `index` the sign of an exponent, as in "1e-5"?
+
+    `start` is where the current token began. The token so far must be a
+    number's mantissa and `e`, and the exponent digits must end the number
+    (not run on into a unit or a decimal, as in "5e-3m" or "1e-3.5", which
+    are not numbers). In "1e-3-2e-3" the first hyphen is an exponent sign and
+    the second separates two numbers.
+    """
+    return bool(
+        _EXPONENT_DIGITS.match(text, index)
+        and _EXPONENT_MANTISSA.fullmatch(text, start, index)
+    )
 
 
 def _normalize(text: str, stop_words: list[str] | None = None) -> str:
