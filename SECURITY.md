@@ -63,6 +63,6 @@ When you evaluate an adversarial model, the sandbox is the security boundary. Wi
 
 We fix most reports with an ordinary pull request and release, usually within days. The pull request and release notes describe the corrected behavior, not how to exploit it. When a vulnerability is serious enough that users need to upgrade urgently, we also publish a GitHub security advisory on this repository and request a CVE where one applies.
 
-If you would like credit, tell us the name or handle to use and we will credit you in the pull request that fixes the issue.
+If you would like credit, tell us the name or handle to use and we will credit you in the pull request that fixes the issue. When the fix has no public pull request, we will credit you in the advisory or in a public follow-up.
 
-Please keep the details private until the fix is released.
+Please keep the details private until a version with the fix is available on PyPI.
