@@ -2,7 +2,6 @@ from decimal import Decimal
 from functools import partial
 from logging import getLogger
 from typing import IO, Any, get_args
-from urllib.parse import parse_qs, urlsplit
 
 import ijson  # type: ignore
 from ijson import IncompleteJSONError
@@ -511,11 +510,9 @@ async def _s3_read_with_etag(
         (content, etag) - etag is guaranteed to match content
     """
     bucket, key = s3_bucket_and_key(location)
-    # the header read streams through s3fs, which reads the version a
-    # `?versionId=` names when the URL's query parses to one
-    version_id = location.partition("?versionId=")[2]
-    versioned = "versionId" in parse_qs(urlsplit(location).query)
-    version = {"VersionId": version_id} if versioned and version_id else {}
+    # the header read streams through s3fs, so read the version it reads
+    version_id = filesystem(location).fs.split_path(location)[2]
+    version = {"VersionId": version_id} if version_id else {}
 
     async with AsyncFilesystem() as async_fs:
         s3_client = await async_fs.s3_client_async()

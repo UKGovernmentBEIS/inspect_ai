@@ -668,6 +668,21 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
         ("s3://bucket/logs/log.eval", "s3://bucket//logs/log.eval", True),
         ("s3://bucket/logs/log.eval", "s3://bucket/logs//log.eval", True),
         ("memory://bucket/logs/log.eval", "s3://bucket/logs/log.eval", False),
+        (
+            "s3://arn:aws:s3:us-west-1:123456789012:accesspoint/ap/log.eval",
+            "s3://arn:aws:s3:us-west-1:123456789012:accesspoint:ap/log.eval",
+            True,
+        ),
+        (
+            "s3://arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint/ap/log.eval",
+            "s3://arn:aws:s3-outposts:us-west-2:123456789012:outpost:op-01:accesspoint:ap/log.eval",
+            True,
+        ),
+        (
+            "s3://arn:aws:s3:us-west-1:123456789012:accesspoint/ap/log.eval",
+            "s3://arn:aws:s3:us-west-1:123456789012:accesspoint/other/log.eval",
+            False,
+        ),
     ],
     ids=[
         "protocol-alias",
@@ -677,6 +692,9 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
         "leading-key-slash",
         "inner-key-slash",
         "different-store",
+        "access-point-separator",
+        "outpost-separator",
+        "different-access-point",
     ],
 )
 def test_is_same_log_file_remote(input_file: str, output_file: str, same: bool) -> None:

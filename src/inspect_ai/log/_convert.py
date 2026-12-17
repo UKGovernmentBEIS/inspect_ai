@@ -267,12 +267,18 @@ def _remote_paths(url: str, fs: Any) -> set[str]:
 
     One is the path fsspec reads and writes. For S3 there is also the bucket
     and key from `s3_bucket_and_key()`, which inspect's own S3 I/O uses and
-    which leaves out a `?versionId=` suffix that fsspec's path keeps. URLs
-    that share any path count as the same file.
+    which leaves out a `?versionId=` suffix that fsspec's path keeps. In it,
+    an ARN bucket's resource is written with `/`, since S3 reads
+    `accesspoint:name` and `accesspoint/name` as one access point. URLs that
+    share any path count as the same file.
     """
     paths = {_comparable_path(fs._strip_protocol(url))}
     if is_s3_filename(url):
-        paths.add(_comparable_path("/".join(s3_bucket_and_key(url))))
+        bucket, key = s3_bucket_and_key(url)
+        if bucket.startswith("arn:"):
+            *arn, resource = bucket.split(":", 5)
+            bucket = ":".join([*arn, resource.replace(":", "/")])
+        paths.add(_comparable_path(f"{bucket}/{key}"))
     return paths
 
 

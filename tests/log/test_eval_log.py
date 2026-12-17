@@ -7,6 +7,7 @@ import operator
 import os
 import pickle
 import re
+import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Iterator
@@ -3948,17 +3949,32 @@ def s3_two_json_log_versions(
     s3.delete_bucket(Bucket=bucket)
 
 
-# s3fs reads the named version only when the URL's query parses to a
-# `versionId`, which a '#' or '?' earlier in the key prevents
+# s3fs reads the named version when it is configured version aware, or when
+# the URL's query parses to a `versionId`, which a '#' or '?' earlier in the
+# key prevents
 @pytest.mark.parametrize(
-    "s3_two_json_log_versions,task",
-    [("logs/run.json", "old"), ("logs/run#1.json", "new"), ("logs/run?1.json", "new")],
+    "s3_two_json_log_versions,version_aware,task",
+    [
+        ("logs/run.json", False, "old"),
+        ("logs/run#1.json", False, "new"),
+        ("logs/run?1.json", False, "new"),
+        ("logs/run#1.json", True, "old"),
+        ("logs/run?1.json", True, "old"),
+    ],
     indirect=["s3_two_json_log_versions"],
 )
 @pytest.mark.parametrize("header_only", [False, True])
 def test_json_log_reads_the_s3_version_a_url_names(
-    s3_two_json_log_versions: tuple[str, list[str]], task: str, header_only: bool
+    s3_two_json_log_versions: tuple[str, list[str]],
+    version_aware: bool,
+    task: str,
+    header_only: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if version_aware:
+        # fsspec ships no type stubs; its config applies to new filesystems
+        conf = sys.modules["fsspec.config"].conf
+        monkeypatch.setitem(conf, "s3", {"version_aware": True})
     location, (old, _) = s3_two_json_log_versions
     log = read_eval_log(
         f"{location}?versionId={old}", header_only=header_only, format="json"
