@@ -5,6 +5,7 @@ import re
 import secrets
 import sys
 import traceback
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import count
 from logging import getLogger
@@ -13,7 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 import anyio
 
-from ._sign import answer_message, eval_call_message, now, sign
+from ._sign import answer_message, close_message, eval_call_message, now, sign
 
 if TYPE_CHECKING:
     import httpx2
@@ -78,14 +79,30 @@ class EvalAccess:
         async with self.lock:
             pass
 
-    def credentials(self, method: str) -> dict[str, Any]:
-        """The eval's id, and a signature of a call to a method made now, for the call's params."""
+    def credentials(
+        self, method: str, params: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """The eval's id, and a signature of a call to a method made now, for the call's params.
+
+        Params that close an attempt (`close_attempt`) get a second signature, of the sample and the attempt, made at the same time.
+        """
         timestamp = now()
-        return {
+        signed: dict[str, Any] = {
             "eval_id": self.eval_id,
             "timestamp": timestamp,
             "mac": sign(self.token, eval_call_message(method, self.eval_id, timestamp)),
         }
+        if params is not None and params.get("close_attempt") is not None:
+            signed["close_mac"] = sign(
+                self.token,
+                close_message(
+                    self.eval_id,
+                    timestamp,
+                    params["sample_uuid"],
+                    params["close_attempt"],
+                ),
+            )
+        return signed
 
     def answer_params(
         self, id: str, decision: str, reason: str | None
@@ -154,7 +171,7 @@ class Sidecar:
             _raise_unchained(
                 SidecarCallError(method, "the eval hasn't registered with the sidecar")
             )
-        return await self.call(method, {**params, **access.credentials(method)})
+        return await self.call(method, {**params, **access.credentials(method, params)})
 
     async def answer_question(
         self, id: str, decision: str, reason: str | None

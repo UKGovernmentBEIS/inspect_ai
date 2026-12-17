@@ -51,9 +51,20 @@ class SidecarCall(NamedTuple):
     """The attempt's registration of the call's sample at the sidecar, which each request of the call makes sure of as it is sent."""
 
     def config(self, config: GenerateConfig) -> GenerateConfig:
-        """The call's config, with its `x-inspect-context` header."""
-        headers = {**(config.extra_headers or {}), INSPECT_CONTEXT: self.header}
-        return config.model_copy(update={"extra_headers": headers})
+        """The call's config, with its `x-inspect-context` header, and without an `x-irid` of its own.
+
+        A provider may send a config's headers over the `x-irid` Inspect gives the request. The sidecar would then keep what it decides under an id Inspect neither registers the sample for, records nor asks about.
+        """
+        from inspect_ai.model._providers.util.hooks import HttpHooks
+
+        headers = {
+            name: value
+            for name, value in (config.extra_headers or {}).items()
+            if name.lower() != HttpHooks.REQUEST_ID_HEADER
+        }
+        return config.model_copy(
+            update={"extra_headers": {**headers, INSPECT_CONTEXT: self.header}}
+        )
 
 
 def without_sidecar_context(config: GenerateConfig) -> GenerateConfig:
