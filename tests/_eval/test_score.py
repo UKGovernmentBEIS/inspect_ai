@@ -48,7 +48,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageAssistant,
     ChatMessageUser,
 )
-from inspect_ai.scorer import accuracy, exact, includes, match
+from inspect_ai.scorer import accuracy, exact, includes, match, std
 from inspect_ai.scorer._metric import SampleScore, Score, ScoreEdit
 from inspect_ai.scorer._scorer import Scorer, scorer
 from inspect_ai.scorer._target import Target
@@ -2283,6 +2283,88 @@ async def test_score_dict_on_unscored_log_survives_recompute_metrics(
     assert _reductions(scored) == reductions
     assert scored.results.headline == headline
     assert score_names_from_log_header(scored) == [score_name]
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("task_scorer", [match(), {"strict": match()}])
+async def test_score_dict_appended_to_unscored_log_replaces_its_planned_scorers(
+    tmp_path: pathlib.Path, task_scorer: Any, streamed: bool
+) -> None:
+    """A distinct name appended after `--no-score` is the headline, named task or not."""
+    task = Task(
+        dataset=[Sample(input="a", target="a", id=1)],
+        scorer=task_scorer,
+    )
+    (unscored,) = await eval_async(
+        task, model="mockllm/model", log_dir=str(tmp_path), score=False
+    )
+    samples = unscored.samples
+    assert samples is not None
+
+    @contextlib.asynccontextmanager
+    async def read_sample(index: int) -> AsyncIterator[EvalSample]:
+        yield samples[index]
+
+    if streamed:
+        scored = await score_async(
+            unscored.model_copy(update={"samples": None}),
+            {"loose": match(location="any")},
+            samples=read_sample,
+        )
+        scored.samples = samples
+    else:
+        scored = await score_async(unscored, {"loose": match(location="any")})
+    recompute_metrics(scored)
+
+    assert scored.results is not None
+    assert [entry["name"] for entry in _score_entries(scored)] == ["loose"]
+    assert scored.results.headline is not None
+    assert scored.results.headline.score == "loose"
+    assert score_names_from_log_header(scored) == ["loose"]
+
+
+@scorer(metrics=[std()])
+def _point_seven() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=0.7)
+
+    return score
+
+
+@scorer(metrics=[accuracy()])
+def _raises() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        raise RuntimeError("scorer failed")
+
+    return score
+
+
+async def test_score_appended_after_partial_failure_keeps_named_score_definition(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A named score left on a sample by a failed run keeps its scorer and metrics."""
+    task = Task(
+        dataset=[Sample(input="a", target="a", id=1)],
+        scorer={"kept": _point_seven(), "boom": _raises()},
+    )
+    (failed,) = await eval_async(
+        task, model="mockllm/model", log_dir=str(tmp_path), fail_on_error=True
+    )
+    assert failed.results is None
+    assert _sample_score_keys(failed) == [["kept"]]
+
+    scored = await score_async(failed, {"extra": match()})
+    assert [(s.name, s.score_name) for s in scored.eval.scorers or []] == [
+        ("_point_seven", "kept"),
+        ("match", "extra"),
+    ]
+
+    recompute_metrics(scored)
+
+    metrics = {
+        entry["name"]: list(entry["metrics"]) for entry in _score_entries(scored)
+    }
+    assert metrics == {"kept": ["std"], "extra": ["accuracy", "stderr"]}
 
 
 @pytest.mark.parametrize("score_name", ["match", "strict"])

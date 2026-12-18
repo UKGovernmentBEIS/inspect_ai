@@ -1472,6 +1472,17 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             for s in scorers:
                 scorer_names.append(unique_scorer_name(s, scorer_names))
 
+    # registry name of the scorer behind each score name the task chose: a
+    # reused sample's score is attributed to it, as a fresh sample's is (a
+    # generated name is kept as the attribution, as before)
+    score_scorers: dict[str, str] = {}
+    if scorers and task_score_names(task) is not None:
+        score_scorers = {
+            score_name: registry_unqualified_name(scorer)
+            for score_name, scorer in zip(scorer_names or [], scorers, strict=True)
+            if is_registry_object(scorer)
+        }
+
     scorer_profiles = (
         [registry_log_name(scorer) for scorer in scorers if is_registry_object(scorer)]
         if scorers is not None
@@ -1895,7 +1906,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                                     score=score,
                                     sample_id=previous_sample.id,
                                     sample_metadata=previous_sample.metadata,
-                                    scorer=key,
+                                    scorer=score_scorers.get(key, key),
                                 )
                                 for key, score in previous_sample.scores.items()
                             }

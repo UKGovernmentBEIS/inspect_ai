@@ -530,6 +530,7 @@ async def score_async(
         # completed_samples exactly rather than falling back to len(scores)
         sample_completed: list[bool] = [False] * total_samples
         sample_held_scores: list[bool] = [False] * total_samples
+        held_score_names: set[str] = set()
 
         async def _score_sample(idx_sample: int) -> None:
             nonlocal scorer_names
@@ -537,6 +538,7 @@ async def score_async(
 
             async with samples(idx_sample) as sample:
                 sample_held_scores[idx_sample] = bool(sample.scores)
+                held_score_names.update(sample.scores or {})
                 # run the task, capturing the resulting sample scores
                 # and sample names for later use. The sample scores
                 # returned here are only the _newly created_ scores
@@ -617,18 +619,36 @@ async def score_async(
         # Since the metrics calculation above is only be done using the scorers
         # and scores that were generated during this scoring run, we need to process
         # the results carefully, depending upon whether the action was "append" or "overwrite"
-        # A header that records names was written by score(): its scorers may
-        # have run without leaving a score, so an append never replaces it.
+        # Named scores replace the header of a log that held no scores: its
+        # scorers were only planned (an eval run without scoring). A header
+        # that records names may instead be score()'s, whose scorers ran
+        # without leaving a score, and that one is kept. The two differ in
+        # that a scoring pass always records reductions (possibly empty) and
+        # an eval run without scoring records none.
         replace_header = (
             bool(score_names)
-            and not records_names
+            and (not records_names or log.reductions is None)
             and _held_no_scores(log, sample_held_scores)
         )
-        if action == "overwrite" or log.results is None or replace_header:
+        if action == "overwrite" or replace_header:
             # Completely replace the results (and reductions) with the new ones
             log.reductions = reductions
             log.results = results
             log.eval.scorers = applied_eval_scorers
+        elif log.results is None:
+            # No results to add to (a run that failed part way). Samples may
+            # still hold scores under names the task chose: keep the header
+            # entries behind those, since a chosen name (unlike a generated
+            # one) can't be traced back to its scorer and metrics without them.
+            kept_eval_scorers = [
+                eval_scorer
+                for eval_scorer in log.eval.scorers or []
+                if eval_scorer.score_name is not None
+                and eval_scorer.score_name in held_score_names
+            ]
+            log.reductions = reductions
+            log.results = results
+            log.eval.scorers = kept_eval_scorers + applied_eval_scorers
         else:
             # Only update the results with the new scores, leaving the rest
             # of the results as they were. The reductions computed here cover

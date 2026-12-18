@@ -226,6 +226,46 @@ def test_eval_set_retry_keeps_dict_score_names(
 
 
 @pytest.mark.parametrize("retry_immediate", [False, True])
+def test_eval_set_retry_attributes_reused_named_scores_to_their_scorer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_immediate: bool
+) -> None:
+    """A reused score under a chosen name names its scorer, as a rerun sample's does."""
+    import inspect_ai._eval.task.run as run_mod
+
+    captured: list[list[dict[str, Any]]] = []
+    orig = getattr(run_mod, "eval_results")
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        scores = kwargs.get("scores", args[1] if len(args) > 1 else None)
+        captured.append(list(scores or []))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(run_mod, "eval_results", spy)
+
+    success, _ = eval_set(
+        tasks=named_scorers_failing_once_task(str(tmp_path / "failed")),
+        log_dir=str(tmp_path / "logs"),
+        retry_attempts=2,
+        retry_wait=0.1,
+        retry_immediate=retry_immediate,
+        model="mockllm/model",
+    )
+    assert success
+
+    attributed = {
+        (ss.sample_id, name): ss.scorer
+        for sample_scores in captured[-1]
+        for name, ss in sample_scores.items()
+    }
+    assert attributed == {
+        (1, "strict"): "match",
+        (1, "loose"): "includes",
+        (2, "strict"): "match",
+        (2, "loose"): "includes",
+    }
+
+
+@pytest.mark.parametrize("retry_immediate", [False, True])
 def test_eval_set_retry_keeps_task_with_score_names(
     tmp_path: Path, retry_immediate: bool
 ) -> None:
