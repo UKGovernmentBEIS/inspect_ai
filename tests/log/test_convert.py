@@ -625,13 +625,14 @@ def test_stream_convert_remote_in_place_is_refused(
     ],
     ids=["double-slash", "triple-slash"],
 )
-def test_stream_convert_s3_onto_a_key_with_a_leading_slash_is_refused(
+def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
     mock_s3: None, output_dir: str
 ) -> None:
     import boto3
     import shortuuid
 
-    # an output key that starts with '/' is refused before anything is written
+    # inspect's S3 reads and writes drop the slashes at the start of a key,
+    # so each output here replaces the input object
     root = f"convert-{shortuuid.uuid()}"
     source_file = f"s3://test-bucket/{root}/log.eval"
     _write_four_sample_log(source_file)
@@ -643,7 +644,7 @@ def test_stream_convert_s3_onto_a_key_with_a_leading_slash_is_refused(
 
     original = source_bytes()
 
-    with pytest.raises(ValueError, match="cannot be used"):
+    with pytest.raises(PrerequisiteError, match="in place"):
         convert_eval_logs(
             source_file,
             "eval",

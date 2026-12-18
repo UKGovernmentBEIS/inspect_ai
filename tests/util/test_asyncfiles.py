@@ -4834,6 +4834,7 @@ _OUTPOST = "arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint
         ("s3://bucket/logs/run.eval", ("bucket", "logs/run.eval")),
         ("s3://bucket/logs/run#1.eval", ("bucket", "logs/run#1.eval")),
         ("s3://bucket/logs/run?1.eval", ("bucket", "logs/run?1.eval")),
+        ("s3://bucket//logs/run.eval", ("bucket", "logs/run.eval")),
         ("s3://bucket", ("bucket", "")),
         ("s3://bucket/logs/", ("bucket", "logs/")),
         ("s3:///bucket/logs/run.eval", ("bucket", "logs/run.eval")),
@@ -4850,6 +4851,7 @@ _OUTPOST = "arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint
         "plain",
         "fragment",
         "query",
+        "leading-slash",
         "bucket",
         "directory",
         "bucket-slash",
@@ -4870,11 +4872,10 @@ def test_s3_bucket_and_key(url: str, expected: tuple[str, str]) -> None:
 @pytest.mark.parametrize(
     "url",
     [
-        "s3://bucket//logs/run.eval",
         "s3://bucket/run.eval?versionId=1",
         "s3://bucket/logs/?versionId=1",
     ],
-    ids=["leading-slash", "version-id", "version-id-directory"],
+    ids=["version-id", "version-id-directory"],
 )
 def test_s3_bucket_and_key_refuses_unsupported_urls(url: str) -> None:
     with pytest.raises(ValueError, match="cannot be used"):

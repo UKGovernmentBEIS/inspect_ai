@@ -43,7 +43,7 @@ def check_s3_location(location: str, error: type[Exception] = ValueError) -> Non
     """Refuse an S3 URL whose name shard sets and log conversion don't support.
 
     The key may not contain a `#`, `?`, tab, CR or LF, or start with a `/`
-    (which the S3 helpers refuse): the listings and path comparisons that shard
+    (which the S3 helpers drop): the listings and path comparisons that shard
     sets and conversion rely on are not checked with these names. Other
     locations are not checked.
 

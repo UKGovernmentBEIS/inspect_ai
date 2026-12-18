@@ -388,6 +388,11 @@ class JSONRecorder(FileRecorder):
         """
         from inspect_ai.log._file import eval_log_json
 
+        if filesystem(location).is_s3():
+            # look up, merge and upload the key the S3 write goes to: s3fs
+            # keeps slashes at the start of a key that it drops
+            location = "s3://{}/{}".format(*s3_bucket_and_key(location))
+
         if header_only:
             # header_only contract: do not let sample-level state from the
             # in-memory log reach disk. JSON has no in-place header swap, so

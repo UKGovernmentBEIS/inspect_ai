@@ -4004,32 +4004,39 @@ def _s3_object_versions(location: str) -> list[tuple[str, str]]:
 
 # the JSON recorder reads S3 with the asyncio-only aiobotocore client, on main too
 @skip_if_trio
-@pytest.mark.parametrize(
-    "s3_two_json_log_versions,target",
-    [
-        ("logs/run.json", "{location}?versionId={old}"),
-        ("/logs/run.json", "{location}"),
-        ("/logs/run.json", "s3a{location_after_scheme}"),
-    ],
-    indirect=["s3_two_json_log_versions"],
-    ids=["version-id", "leading-slash", "s3a-leading-slash"],
-)
-async def test_json_header_only_write_to_an_unsupported_s3_url_is_refused(
-    s3_two_json_log_versions: tuple[str, list[str]], target: str
+async def test_json_header_only_write_to_an_s3_version_is_refused(
+    s3_two_json_log_versions: tuple[str, list[str]],
 ) -> None:
     location, (old, _) = s3_two_json_log_versions
-    url = target.format(
-        location=location, old=old, location_after_scheme=location.removeprefix("s3")
-    )
     log = read_eval_log("tests/log/test_eval_log/log_formats.json")
     before = _s3_object_versions(location)
     with pytest.raises(ValueError, match="cannot be used"):
-        await write_eval_log_async(log, url, format="json", header_only=True)
+        await write_eval_log_async(
+            log, f"{location}?versionId={old}", format="json", header_only=True
+        )
     assert _s3_object_versions(location) == before
 
 
+# a key with slashes at its start names the key without them, as on main
+@skip_if_trio
+@pytest.mark.parametrize("scheme", ["s3", "s3a"])
+async def test_json_header_only_write_with_a_leading_slash_keeps_the_samples(
+    s3_two_json_log_versions: tuple[str, list[str]], scheme: str
+) -> None:
+    location, _ = s3_two_json_log_versions
+    bucket, key = location.removeprefix("s3://").split("/", 1)
+    log = await read_eval_log_async(location, format="json")
+    log.samples = None
+    await write_eval_log_async(
+        log, f"{scheme}://{bucket}//{key}", format="json", header_only=True
+    )
+    current = await read_eval_log_async(location, format="json")
+    assert [sample.id for sample in current.samples or []] == ["new"]
+    assert all(k != f"/{key}" for k, _ in _s3_object_versions(location))
+
+
 @pytest.mark.parametrize("log_format", ["eval", "json"])
-def test_eval_refuses_an_s3_log_dir_key_with_a_leading_slash(
+def test_eval_with_a_leading_slash_s3_log_dir_writes_and_reads_back(
     mock_s3: None, log_format: Literal["eval", "json"]
 ) -> None:
     import boto3
@@ -4042,7 +4049,9 @@ def test_eval_refuses_an_s3_log_dir_key_with_a_leading_slash(
         log_format=log_format,
         display="none",
     )[0]
-    assert log.status == "error"
-    assert log.error and "cannot be used" in log.error.message
-    listed = boto3.client("s3").list_objects_v2(Bucket="test-bucket")
-    assert not [o["Key"] for o in listed.get("Contents", []) if prefix in o["Key"]]
+    assert log.status == "success"
+    listed = boto3.client("s3").list_objects_v2(Bucket="test-bucket", Prefix=prefix)
+    assert [o["Key"] for o in listed.get("Contents", [])] == [
+        f"{prefix}/{log.location.rsplit('/', 1)[1]}"
+    ]
+    assert read_eval_log(log.location).samples == log.samples

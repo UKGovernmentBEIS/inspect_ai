@@ -22,7 +22,11 @@ from typing_extensions import NotRequired, TypedDict, override
 
 from inspect_ai._display.core.display import TaskDisplayMetric
 from inspect_ai._util._async import tg_collect, unwrap_exception_group
-from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.asyncfiles import (
+    AsyncFilesystem,
+    is_s3_filename,
+    s3_bucket_and_key,
+)
 from inspect_ai._util.constants import DEFAULT_LOG_SHARED, EVAL_LOG_FORMAT
 from inspect_ai._util.file import FileSystem, basename, dirname, filesystem, open_file
 from inspect_ai._util.json import to_json_safe, to_json_str_safe
@@ -883,6 +887,10 @@ def sample_buffer_dir(log_dir: str, fs: FileSystem | None = None) -> str:
     fs = fs or filesystem(log_dir)
     if uses_pinned_buffer_directory(fs):
         return str(Path(fs.fs._strip_protocol(log_dir)) / ".buffer")
+    if is_s3_filename(log_dir):
+        # s3fs writes the buffer and AsyncFilesystem reads it, so give them
+        # one key: s3fs keeps slashes at the start of a key that it drops
+        log_dir = "s3://{}/{}".format(*s3_bucket_and_key(log_dir))
     log_dir = log_dir.rstrip("/\\")
     return f"{log_dir}{fs.sep}.buffer"
 

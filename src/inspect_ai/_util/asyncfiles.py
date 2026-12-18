@@ -2627,11 +2627,12 @@ def s3_bucket_and_key(filename: str) -> tuple[str, str]:
 
     Takes them from s3fs ``split_path``, so the key keeps ``#`` and ``?``,
     and an access point, Outposts or Object Lambda ARN is the bucket. The
-    key keeps its trailing slashes, which s3fs before 2026.2.0 drops.
+    key keeps its trailing slashes, which s3fs before 2026.2.0 drops. Unlike
+    s3fs, slashes at the start of the key are dropped.
 
     Raises:
-        ValueError: The URL has a ``?versionId=``, or its key starts with
-            ``/``. Inspect's S3 I/O does not support these.
+        ValueError: The URL has a ``?versionId=``, which Inspect's S3 I/O does
+            not support.
     """
     if "?versionId=" in filename:
         raise ValueError(
@@ -2639,12 +2640,7 @@ def s3_bucket_and_key(filename: str) -> tuple[str, str]:
             "supported only for reading a JSON log."
         )
     bucket, key, _ = s3_path_parser().split_path(filename)
-    key = key.rstrip("/")
-    if key.startswith("/"):
-        raise ValueError(
-            f"{filename} cannot be used: an S3 key that starts with '/' is "
-            "not supported."
-        )
+    key = key.strip("/")
     return bucket, key and key + filename[len(filename.rstrip("/")) :]
 
 
