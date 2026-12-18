@@ -48,7 +48,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageAssistant,
     ChatMessageUser,
 )
-from inspect_ai.scorer import accuracy, exact, includes, match
+from inspect_ai.scorer import accuracy, exact, includes, match, std
 from inspect_ai.scorer._metric import SampleScore, Score, ScoreEdit
 from inspect_ai.scorer._scorer import Scorer, scorer
 from inspect_ai.scorer._target import Target
@@ -2285,6 +2285,146 @@ async def test_score_dict_on_unscored_log_survives_recompute_metrics(
     assert score_names_from_log_header(scored) == [score_name]
 
 
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("task_scorer", [match(), {"strict": match()}])
+async def test_score_dict_appended_to_unscored_log_replaces_its_planned_scorers(
+    tmp_path: pathlib.Path, task_scorer: Any, streamed: bool
+) -> None:
+    """A distinct name appended after `--no-score` is the headline, named task or not."""
+    task = Task(
+        dataset=[Sample(input="a", target="a", id=1)],
+        scorer=task_scorer,
+    )
+    (unscored,) = await eval_async(
+        task, model="mockllm/model", log_dir=str(tmp_path), score=False
+    )
+    samples = unscored.samples
+    assert samples is not None
+
+    @contextlib.asynccontextmanager
+    async def read_sample(index: int) -> AsyncIterator[EvalSample]:
+        yield samples[index]
+
+    if streamed:
+        scored = await score_async(
+            unscored.model_copy(update={"samples": None}),
+            {"loose": match(location="any")},
+            samples=read_sample,
+        )
+        scored.samples = samples
+    else:
+        scored = await score_async(unscored, {"loose": match(location="any")})
+    recompute_metrics(scored)
+
+    assert scored.results is not None
+    assert [entry["name"] for entry in _score_entries(scored)] == ["loose"]
+    assert scored.results.headline is not None
+    assert scored.results.headline.score == "loose"
+    assert score_names_from_log_header(scored) == ["loose"]
+
+
+@scorer(metrics=[])
+def _scores_nothing() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score | None:
+        return None
+
+    return score
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("written_by", ["score", "eval"])
+async def test_score_dict_appended_to_json_log_keeps_named_scorer_that_left_nothing(
+    tmp_path: pathlib.Path, written_by: str, streamed: bool
+) -> None:
+    """A named scorer that ran and left no scores keeps its header entry in a JSON log.
+
+    A JSON log drops empty reductions, so it looks like a log from a run without
+    scoring except in its samples' events.
+    """
+    samples_in = [Sample(input="a", target="a", id=1)]
+    if written_by == "eval":
+        (tagged,) = await eval_async(
+            Task(dataset=samples_in, scorer={"tag": _scores_nothing()}),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+            log_format="json",
+        )
+    else:
+        (unscored,) = await eval_async(
+            Task(dataset=samples_in, scorer=match()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+            log_format="json",
+            score=False,
+        )
+        tagged = await score_async(unscored, {"tag": _scores_nothing()})
+    path = str(tmp_path / "tagged.json")
+    await write_eval_log_async(tagged, path)
+    samples = (await read_eval_log_async(path)).samples
+    assert samples is not None
+    assert not any(sample.scores for sample in samples)
+
+    @contextlib.asynccontextmanager
+    async def read_sample(index: int) -> AsyncIterator[EvalSample]:
+        yield samples[index]
+
+    if streamed:
+        header = await read_eval_log_async(path, header_only=True)
+        scored = await score_async(header, {"extra": match()}, samples=read_sample)
+    else:
+        scored = await score_async(await read_eval_log_async(path), {"extra": match()})
+
+    assert scored.eval.scorers is not None
+    assert [(s.name, s.score_name) for s in scored.eval.scorers] == [
+        ("_scores_nothing", "tag"),
+        ("match", "extra"),
+    ]
+
+
+@scorer(metrics=[std()])
+def _point_seven() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=0.7)
+
+    return score
+
+
+@scorer(metrics=[accuracy()])
+def _raises() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        raise RuntimeError("scorer failed")
+
+    return score
+
+
+async def test_score_appended_after_partial_failure_keeps_named_score_definition(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A named score left on a sample by a failed run keeps its scorer and metrics."""
+    task = Task(
+        dataset=[Sample(input="a", target="a", id=1)],
+        scorer={"kept": _point_seven(), "boom": _raises()},
+    )
+    (failed,) = await eval_async(
+        task, model="mockllm/model", log_dir=str(tmp_path), fail_on_error=True
+    )
+    assert failed.results is None
+    assert _sample_score_keys(failed) == [["kept"]]
+
+    scored = await score_async(failed, {"extra": match()})
+    assert [(s.name, s.score_name) for s in scored.eval.scorers or []] == [
+        ("_point_seven", "kept"),
+        ("match", "extra"),
+    ]
+
+    recompute_metrics(scored)
+
+    metrics = {
+        entry["name"]: list(entry["metrics"]) for entry in _score_entries(scored)
+    }
+    assert metrics == {"kept": ["std"], "extra": ["accuracy", "stderr"]}
+
+
 @pytest.mark.parametrize("score_name", ["match", "strict"])
 async def test_score_dict_streamed_onto_unscored_log_survives_reload_and_recompute(
     tmp_path: pathlib.Path, score_name: str
@@ -3056,3 +3196,66 @@ def test_score_preserves_generate_config_precedence(tmp_path: pathlib.Path) -> N
     override_configs = scorer_model_configs(override)
     assert len(override_configs) == 2
     assert override_configs[1].temperature == 0.4
+
+
+async def _dict_scored_log(tmp_path: pathlib.Path, *, score: bool = True) -> EvalLog:
+    """A two-sample log of a task whose scorers were passed as a dict."""
+    task = Task(
+        dataset=[
+            Sample(input="a", target="a", id=1),
+            Sample(input="b", target="b", id=2),
+        ],
+        scorer={"strict": match(location="end"), "loose": match(location="any")},
+    )
+    (log,) = await eval_async(
+        task, model="mockllm/model", log_dir=str(tmp_path), score=score
+    )
+    return log
+
+
+def _header_score_name_pairs(log: EvalLog) -> list[tuple[str, str | None]]:
+    """Scorer name and recorded score name of each header scorer."""
+    return [(s.name, s.score_name) for s in log.eval.scorers or []]
+
+
+@pytest.mark.parametrize("scored", [True, False], ids=["scored", "unscored"])
+async def test_score_keeps_score_names_of_dict_scored_eval(
+    tmp_path: pathlib.Path, scored: bool
+) -> None:
+    """Scorers rebuilt from a dict-scored eval's header are rescored under its names."""
+    log = await _dict_scored_log(tmp_path, score=scored)
+    assert _header_score_name_pairs(log) == [("match", "strict"), ("match", "loose")]
+
+    rebuilt = named_scorers_from_log_header(log, resolve_scorers(log))
+    assert isinstance(rebuilt, dict)
+    assert list(rebuilt) == ["strict", "loose"]
+
+    rescored = await score_async(log, rebuilt, action="overwrite")
+    assert _sample_score_keys(rescored) == [["strict", "loose"]] * 2
+    assert [entry["name"] for entry in _score_entries(rescored)] == ["strict", "loose"]
+    assert [r["scorer"] for r in _reductions(rescored)] == ["strict", "loose"]
+    assert _header_score_name_pairs(rescored) == [
+        ("match", "strict"),
+        ("match", "loose"),
+    ]
+
+
+async def test_score_appends_to_dict_scored_eval(tmp_path: pathlib.Path) -> None:
+    """Appended scorers can't take a dict-scored eval's names; a list gets its own."""
+    log = await _dict_scored_log(tmp_path)
+
+    with pytest.raises(ValueError, match="already in the log: strict"):
+        await score_async(log, {"strict": match()}, action="append")
+
+    appended = await score_async(log, [match()], action="append")
+    assert _sample_score_keys(appended) == [["strict", "loose", "match"]] * 2
+    assert [entry["name"] for entry in _score_entries(appended)] == [
+        "strict",
+        "loose",
+        "match",
+    ]
+    assert _header_score_name_pairs(appended) == [
+        ("match", "strict"),
+        ("match", "loose"),
+        ("match", "match"),
+    ]
