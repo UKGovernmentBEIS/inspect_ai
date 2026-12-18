@@ -1,5 +1,6 @@
 from typing import Any
 
+import pytest
 from test_helpers.message_ids import edited_id
 
 from inspect_ai._util.content import (
@@ -9,7 +10,12 @@ from inspect_ai._util.content import (
     ContentText,
 )
 from inspect_ai._util.registry import RegistryInfo, set_registry_info
-from inspect_ai.model import ChatMessage, ChatMessageTool, ChatMessageUser
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageTool,
+    ChatMessageUser,
+)
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model import (
     Model,
@@ -61,6 +67,121 @@ def test_multiple_tool_responses_remain_adjacent_when_not_at_end_of_list():
             ),
             user,
         ],
+    )
+
+
+@pytest.mark.parametrize("image_index", [0, 1, 2])
+def test_image_follows_all_parallel_tool_results(image_index: int):
+    image = ContentImage(image="drawing.png")
+    caption = ContentText(text="Saved:")
+    text_results: list[ChatMessage] = [
+        ChatMessageTool(tool_call_id="a", content="Posted."),
+        ChatMessageTool(tool_call_id="b", content=[ContentText(text="Done.")]),
+    ]
+    messages = text_results.copy()
+    messages.insert(
+        image_index, ChatMessageTool(tool_call_id="draw", content=[caption, image])
+    )
+    expected = text_results.copy()
+    expected.insert(
+        image_index,
+        ChatMessageTool(
+            tool_call_id="draw",
+            content=[caption, ContentText(text="Image content is included below.")],
+        ),
+    )
+    user = ChatMessageUser(content="What did the tools return?")
+
+    transformed = tool_result_media_as_user_message([*messages, user], (ContentImage,))
+
+    assert_messages_equal(
+        transformed,
+        [*expected, ChatMessageUser(content=[image], tool_call_id=["draw"]), user],
+    )
+
+
+def test_image_follows_trailing_text_tool_result_at_end_of_list():
+    image = ContentImage(image="drawing.png")
+    draw = ChatMessageTool(tool_call_id="draw", content=[image])
+    note = ChatMessageTool(tool_call_id="note", content="Posted.")
+
+    transformed = tool_result_media_as_user_message([draw, note], (ContentImage,))
+
+    assert_messages_equal(
+        transformed,
+        [
+            ChatMessageTool(
+                tool_call_id="draw",
+                content=[ContentText(text="Image content is included below.")],
+            ),
+            note,
+            ChatMessageUser(content=[image], tool_call_id=["draw"]),
+        ],
+    )
+
+
+def test_image_and_document_grouped_across_parallel_tool_results():
+    image = ContentImage(image="drawing.png")
+    document = ContentDocument(document="/path/to/report.pdf")
+    draw = ChatMessageTool(tool_call_id="draw", content=[image])
+    note = ChatMessageTool(tool_call_id="note", content="Posted.")
+    read = ChatMessageTool(tool_call_id="read", content=[document])
+
+    transformed = tool_result_media_as_user_message(
+        [draw, note, read], (ContentImage, ContentDocument)
+    )
+
+    assert_messages_equal(
+        transformed,
+        [
+            ChatMessageTool(
+                tool_call_id="draw",
+                content=[ContentText(text="Image content is included below.")],
+            ),
+            note,
+            ChatMessageTool(
+                tool_call_id="read",
+                content=[ContentText(text="Document content is included below.")],
+            ),
+            ChatMessageUser(content=[image, document], tool_call_id=["draw", "read"]),
+        ],
+    )
+
+
+def test_images_grouped_by_tool_batch():
+    first = ContentImage(image="first.png")
+    second = ContentImage(image="second.png")
+    third = ContentImage(image="third.png")
+    a = ChatMessageTool(tool_call_id="a", content=[first])
+    b = ChatMessageTool(tool_call_id="b", content="Done.")
+    c = ChatMessageTool(tool_call_id="c", content=[second])
+    assistant = ChatMessageAssistant(content="One more.")
+    d = ChatMessageTool(tool_call_id="d", content=[third])
+    placeholder = ContentText(text="Image content is included below.")
+
+    transformed = tool_result_media_as_user_message(
+        [a, b, c, assistant, d], (ContentImage,)
+    )
+
+    assert_messages_equal(
+        transformed,
+        [
+            ChatMessageTool(tool_call_id="a", content=[placeholder]),
+            b,
+            ChatMessageTool(tool_call_id="c", content=[placeholder]),
+            ChatMessageUser(content=[first, second], tool_call_id=["a", "c"]),
+            assistant,
+            ChatMessageTool(tool_call_id="d", content=[placeholder]),
+            ChatMessageUser(content=[third], tool_call_id=["d"]),
+        ],
+    )
+    [grouped] = [
+        m
+        for m in transformed
+        if isinstance(m, ChatMessageUser) and m.tool_call_id == ["a", "c"]
+    ]
+    assert (
+        grouped.id == tool_result_media_as_user_message([a, c], (ContentImage,))[-1].id
     )
 
 
