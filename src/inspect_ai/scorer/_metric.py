@@ -22,6 +22,7 @@ from pydantic import (
     SerializationInfo,
     SerializerFunctionWrapHandler,
     ValidationInfo,
+    field_validator,
     model_serializer,
     model_validator,
 )
@@ -252,6 +253,17 @@ class Score(BaseModel):
 
     history: list[ScoreEdit] = Field(default_factory=list)
     """Edit history - users can access intermediate states."""
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def _tuple_value_as_list(cls, value: Any) -> Any:
+        """Store a tuple value as a list.
+
+        `Value` accepts any sequence, but the reducers and `Score.as_list()`
+        recognise only lists (a mapping is already stored as a dict), and a
+        score read back from a log is always a list.
+        """
+        return list(value) if isinstance(value, tuple) else value
 
     @model_validator(mode="before")
     @classmethod
