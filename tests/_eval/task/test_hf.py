@@ -1263,6 +1263,11 @@ def test_hf_task_refuses_args_that_are_not_a_mapping(
             "generate",
             "stop_seqs",
         ),
+        (
+            '{name: prompt_template, args: {template: "{a.\\ud800}"}}',
+            "prompt_template",
+            "template",
+        ),
     ],
 )
 def test_hf_task_refuses_strings_that_are_not_valid_unicode(
@@ -1398,14 +1403,21 @@ _TEMPLATE_STEPS = [
 
 _TEMPLATE_ARGS = [
     ("solver", "prompt_template", "template"),
+    ("solver", "system_message", "template"),
+    ("solver", "user_message", "template"),
+    ("solver", "chain_of_thought", "template"),
+    ("solver", "multiple_choice", "template"),
     ("solver", "self_critique", "critique_template"),
     ("solver", "self_critique", "completion_template"),
     ("scorer", "model_graded_qa", "template"),
+    ("scorer", "model_graded_fact", "template"),
 ]
-"""Template arguments of a solver, `self_critique` and a model-graded scorer."""
+"""Every template argument an `eval.yaml` can pass."""
 
 
 def _template_entry(name, arg, template):
+    if name == "multiple_choice":
+        template = "{question} {choices} " + template
     args = {arg: template}
     if name == "self_critique":
         other = (
@@ -1499,12 +1511,73 @@ def test_hf_task_formats_templates_with_plain_fields(monkeypatch, tmp_path):
     assert sample.scores["model_graded_qa"].value == "C"
 
 
-def test_hf_task_loads_a_plain_field_in_a_format_spec():
+@pytest.mark.parametrize("template", ["{prompt:>{width}}", "{prompt:{width:>3}}"])
+def test_hf_task_loads_a_plain_field_in_a_format_spec(template):
     from inspect_ai._eval.task.hf import _hf_create
 
-    _hf_create(
-        "hf/org/repo", "solver", "prompt_template", {"template": "{prompt:>{width}}"}
+    _hf_create("hf/org/repo", "solver", "prompt_template", {"template": template})
+
+
+@pytest.mark.parametrize(
+    "template,field",
+    [
+        ("{prompt:{width:{fill}}}", "{fill}"),
+        ("{prompt:" + "{x:" * 10000 + "}" * 10001, "{x}"),
+    ],
+)
+def test_hf_task_refuses_fields_nested_more_than_one_level(template, field):
+    from inspect_ai._eval.task.hf import _hf_create
+    from inspect_ai._util.error import PrerequisiteError
+
+    with pytest.raises(
+        PrerequisiteError,
+        match=re.escape(
+            "solver 'prompt_template' argument 'template' is not a valid value: "
+            f"replacement field '{field}' is nested in format specs more than "
+            "one level deep"
+        ),
+    ):
+        _hf_create("hf/org/repo", "solver", "prompt_template", {"template": template})
+
+
+def test_hf_task_retry_refuses_template_fields_with_steps(monkeypatch, tmp_path):
+    from inspect_ai import eval, eval_retry
+    from inspect_ai._eval.task import hf
+    from inspect_ai._util.error import PrerequisiteError
+
+    _hf_spec(
+        monkeypatch,
+        tmp_path,
+        [{"name": "prompt_template", "args": {"template": "{prompt}"}}],
+        [{"name": "match"}],
     )
+    log = eval(
+        "hf/org/repo",
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+
+    # the spec now has a template with a step; the dataset is never loaded
+    _hf_spec(
+        monkeypatch,
+        tmp_path,
+        [{"name": "prompt_template", "args": {"template": "{prompt[0]}"}}],
+        [{"name": "match"}],
+    )
+
+    def no_dataset(**kwargs):
+        raise AssertionError("dataset loaded")
+
+    monkeypatch.setattr(hf, "hf_dataset", no_dataset)
+    with pytest.raises(
+        PrerequisiteError,
+        match=re.escape(
+            "solver 'prompt_template' argument 'template' is not a valid value: "
+            "replacement field '{prompt[0]}' has an attribute or index step"
+        ),
+    ):
+        eval_retry(log, display="none", log_dir=str(tmp_path / "logs"))
 
 
 @pytest.mark.parametrize("template,field", _TEMPLATE_STEPS)

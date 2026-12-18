@@ -83,14 +83,22 @@ class HFScorer(BaseModel):
 def _plain_fields(template: str) -> str:
     """Check that every replacement field in `template` is a plain name.
 
-    Fields nested in format specs (`{x:{width}}`) are checked too.
-    Conversions (`!r`) and format specs are allowed; attribute and index
-    steps (`{x.y}`, `{x[0]}`) are not.
+    Fields nested in a format spec (`{x:{width}}`) are checked too; a format
+    spec nested in such a field can be static text but cannot hold another
+    field. Conversions (`!r`) and format specs are allowed; attribute and
+    index steps (`{x.y}`, `{x[0]}`) are not. Only the template's syntax is
+    checked: field lookup and conversion still happen during formatting.
 
     Raises:
-        PydanticCustomError: `template` is not a valid format string, or
-            a replacement field in it has an attribute or index step.
+        PydanticCustomError: `template` cannot be parsed, a replacement
+            field in it has an attribute or index step, or fields are nested
+            more than one level deep.
     """
+    _check_fields(template, depth=0)
+    return template
+
+
+def _check_fields(template: str, depth: int) -> None:
     try:
         fields = list(Formatter().parse(template))
     except ValueError as ex:
@@ -98,16 +106,25 @@ def _plain_fields(template: str) -> str:
             "template_syntax", "it is not a valid template: {error}", {"error": ex}
         ) from None
     for _, name, spec, _ in fields:
-        if name is not None and ("." in name or "[" in name):
+        if name is None:
+            continue
+        field = "{" + name + "}"
+        if depth > 1:
+            raise PydanticCustomError(
+                "template_nesting",
+                "replacement field '{field}' is nested in format specs more "
+                "than one level deep",
+                {"field": field},
+            )
+        if "." in name or "[" in name:
             raise PydanticCustomError(
                 "template_field",
                 "replacement field '{field}' has an attribute or index step "
                 "(eval.yaml templates can only use plain field names)",
-                {"field": "{" + name + "}"},
+                {"field": field},
             )
         if spec:
-            _plain_fields(spec)
-    return template
+            _check_fields(spec, depth + 1)
 
 
 HFTemplate = Annotated[str, AfterValidator(_plain_fields)]
@@ -288,17 +305,17 @@ def _hf_spec_args(
                 f"{context} is not supported in eval.yaml "
                 f"(supported arguments: {supported})."
             )
+        for text in value if isinstance(value, list) else [value]:
+            if isinstance(text, str) and not _valid_unicode(text):
+                raise _spec_error(
+                    f"{context} is not a valid value: it is not valid Unicode."
+                )
         try:
             TypeAdapter(schema[arg]).validate_python(value, strict=True)
         except ValidationError as ex:
             raise _spec_error(
                 f"{context} is not a valid value: {ex.errors()[0]['msg']}."
             ) from None
-        for text in value if isinstance(value, list) else [value]:
-            if isinstance(text, str) and not _valid_unicode(text):
-                raise _spec_error(
-                    f"{context} is not a valid value: it is not valid Unicode."
-                )
 
 
 _REQUIRED_GRADER = {"name": "grader", "required": True}
