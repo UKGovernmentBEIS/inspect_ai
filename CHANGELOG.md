@@ -3,7 +3,7 @@
 ## [0.3.299](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.298...0.3.299) (2026-12-18)
 
 
-### ⚠ BREAKING CHANGES
+### Breaking Changes
 
 * `web_search("google")` and the implicit Google CSE fallback are removed. Anyone using the external `"google"` provider should switch to `"tavily"` (`TAVILY_API_KEY`) or `"exa"` (`EXA_API_KEY`). On Gemini models, the internal `"gemini"` provider (grounding) remains available. The `GOOGLE_CSE_ID` and `GOOGLE_CSE_API_KEY` environment variables are no longer read. No other provider, tool option, or log format changes.
 
