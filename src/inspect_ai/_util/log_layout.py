@@ -131,70 +131,59 @@ def eval_checkpoints_dir(
 
     A local result is then made a plain path once: a ``file://`` URI is
     converted with ``local_path`` (as the startup copy and deletion always
-    did), a ``local://`` prefix is removed, a leading ``~`` is expanded,
-    and a relative path is joined onto ``base_dir`` (or the current
-    directory). The path is then normalized (see
-    :func:`resolve_parent_segments`). Checkpoint files, restic, the startup
-    copy and deletion all use that one path.
+    did; with ``override_root``, only the override is converted, so the log's
+    own name is kept as written) and a relative path is joined onto
+    ``base_dir`` (or the current directory). ``~`` and ``local://`` are left
+    as written. Checkpoint files, restic, the startup copy and deletion all
+    use that one path.
 
     Raises:
-        ValueError: A local checkpoints dir path holds ``::``, which fsspec
-            reads as a chained URL; a ``file://`` URI holds a raw ``#`` or
-            ``?`` that would cut the checkpoints dir's own name from its
-            path; or a ``..`` follows a link or a missing directory.
+        ValueError: A ``file://`` URI holds a raw ``#`` or ``?`` that would
+            cut the path; or the local checkpoints dir path cannot be named
+            (see :func:`check_checkpoint_path`).
     """
     parent = (override_root if override_root else dirname(log_location)).rstrip("/")
-    path = f"{parent}/{log_basename(log_location)}.checkpoints"
+    name = f"{log_basename(log_location)}.checkpoints"
+    path = f"{parent}/{name}"
     if not is_local_location(path):
         return path
-    if path.startswith("file://"):
-        uri = urlparse(path)
-        if uri.query or uri.fragment:
-            raise ValueError(
-                f"Checkpoints dir {path} holds a raw '#' or '?', which ends "
-                "a file:// URI's path. Escape it, or give a plain path."
-            )
-    path = local_path(path).removeprefix("local://")
-    path = resolve_parent_segments(
-        os.path.join(base_dir or os.getcwd(), os.path.expanduser(path))
-    )
-    if "::" in path:
-        raise ValueError(
-            f"Checkpoints dir {path} holds '::', which fsspec reads as a chained "
-            "URL. Use a log dir or checkpoints_location without '::'."
-        )
+    path = f"{_local(parent)}/{name}" if override_root else _local(path)
+    if url_protocol(path) is None:
+        path = os.path.join(base_dir or os.getcwd(), path)
+    check_checkpoint_path(path, "Checkpoints dir")
     return path
 
 
-def resolve_parent_segments(path: str) -> str:
-    """The local ``path``, normalized, with ``..`` segments removed by name.
+def _local(location: str) -> str:
+    """``location`` converted with ``local_path``, refusing a raw ``#`` or ``?``."""
+    if location.startswith("file://"):
+        uri = urlparse(location)
+        if uri.query or uri.fragment:
+            raise ValueError(
+                f"Checkpoints location {location} holds a raw '#' or '?', which "
+                "ends a file:// URI's path. Escape it, or give a plain path."
+            )
+    return local_path(location)
 
-    Restic removes ``..`` by name, while the OS follows a link before it,
-    so the two can name different directories. A ``..`` is accepted only
-    where both name the same existing directory.
+
+def check_checkpoint_path(path: str, what: str) -> None:
+    """Refuse a local checkpoint path that cannot be named as one directory.
+
+    A ``..`` segment is read by name by restic and after links by the OS, and
+    fsspec reads ``::`` as a chained URL.
 
     Raises:
-        ValueError: A ``..`` follows a link to another place or a missing
-            directory.
+        ValueError: ``path`` has a ``..`` segment or holds ``::``.
     """
-    normal = os.path.normpath(path)
-    parts = Path(path).parts
-    if os.pardir not in parts:
-        return normal
-    last = len(parts) - 1 - parts[::-1].index(os.pardir)
-    prefix = os.path.join(*parts[: last + 1])
-    try:
-        same = os.path.realpath(prefix, strict=True) == os.path.realpath(
-            os.path.normpath(prefix)
-        )
-    except OSError:
-        same = False
-    if not same:
+    if os.pardir in Path(path).parts:
         raise ValueError(
-            f"Checkpoint path {path} has '..' after a link or a missing "
-            "directory, so it can name two directories. Give it without '..'."
+            f"{what} {path} has a '..' segment. Give the location without '..'."
         )
-    return normal
+    if "::" in path:
+        raise ValueError(
+            f"{what} {path} holds '::', which fsspec reads as a chained URL. "
+            "Give the location without '::'."
+        )
 
 
 def is_local_location(location: str) -> bool:

@@ -122,10 +122,12 @@ def test_eval_checkpoints_dir_strips_trailing_slash_on_override() -> None:
 def test_local_checkpoints_location_resolves_to_one_plain_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str, via: str
 ) -> None:
-    """Each spelling of a local location gives the same plain path.
+    """Plain, relative and ``file://`` spellings give the same plain path.
 
     A ``file://`` URI is decoded with ``local_path``; the sample dir name is
-    used literally.
+    used literally. ``~`` and ``local://`` are left as written, as main's
+    ``local_path`` left them: ``~`` names a directory in the working
+    directory and a ``local://`` URI stays a URI.
     """
     home = tmp_path / "home"
     home.mkdir()
@@ -150,7 +152,11 @@ def test_local_checkpoints_location_resolves_to_one_plain_path(
         return eval_checkpoints_dir(str(tmp_path / "logs" / log_name), spelled(plain))
 
     eval_dir = checkpoints_dir("xA.eval")
-    assert eval_dir == os.path.join(plain, "xA.checkpoints")
+    expected = {
+        "home": os.path.join(home, "~", "a b%41", "xA.checkpoints"),
+        "local_uri": f"local://{plain.as_posix()}/xA.checkpoints",
+    }.get(spelling, os.path.join(plain, "xA.checkpoints"))
+    assert eval_dir == expected
     assert sample_checkpoints_dir(eval_dir, "%2e%2e%2fv", 1) == (
         f"{eval_dir}/%2e%2e%2fv__1"
     )
@@ -207,24 +213,26 @@ def test_file_uri_location_is_decoded_with_local_path() -> None:
 
 
 @pytest.mark.parametrize(
-    "override", ["/ckpts", "s3://bucket/ckpts"], ids=["local", "s3"]
+    "override",
+    ["/ckpts", "file:///ckpts", "s3://bucket/ckpts"],
+    ids=["local", "file_uri", "s3"],
 )
 def test_file_uri_log_name_is_kept_as_written_under_another_parent(
     override: str,
 ) -> None:
-    """Under a plain or S3 override, a ``file://`` log's name is not decoded.
+    """Under an override, a ``file://`` log's name is not decoded.
 
-    The joined location is not a ``file://`` URI, so the name is used as
-    written, as before.
+    Only a ``file://`` override itself is decoded, so two logs whose names
+    decode alike (``a%41`` and ``aA``) keep separate checkpoints dirs.
     """
     log = (Path(os.path.abspath(os.sep)) / "logs" / "a b.eval").as_uri()
 
     def expected(name: str) -> str:
-        if override.startswith("/"):
-            return _local(override, f"{name}.checkpoints")
-        return f"{override}/{name}.checkpoints"
+        if override.startswith("s3://"):
+            return f"{override}/{name}.checkpoints"
+        return _local("/ckpts", f"{name}.checkpoints")
 
-    for name in ["a%2Fb", "a%2Fc", "x%3Fy%23z", "a%20b"]:
+    for name in ["a%2Fb", "a%2Fc", "x%3Fy%23z", "a%20b", "a%41", "aA"]:
         location = log.replace("a%20b.eval", f"{name}.eval")
         assert eval_checkpoints_dir(location, override) == expected(name)
 
@@ -292,33 +300,26 @@ def test_backslash_log_name_maps_as_on_main() -> None:
     )
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX link traversal")
-def test_parent_segment_is_taken_by_name_only_where_the_os_agrees(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "log, override, base",
+    [
+        ("/logs/sub/../x.eval", None, None),
+        ("/logs/x.eval", "/ckpts/../other", None),
+        ("../logs/x.eval", None, "/work"),
+        ("/logs/x.eval", "file:///ckpts/../other", None),
+    ],
+    ids=["log_dir", "override", "relative", "file_uri"],
+)
+def test_parent_segment_in_a_local_checkpoints_dir_is_refused(
+    log: str, override: str | None, base: str | None
 ) -> None:
-    """A ``..`` is removed by name only where the OS reads the same directory.
+    """A local checkpoints dir with a ``..`` segment is refused.
 
-    Restic removes ``..`` by name, so a ``..`` after a link to another place
-    or after a missing directory is refused rather than naming two
-    directories. After a real directory it is removed. A link whose target
-    holds ``::`` is used by its own name.
+    Restic reads ``..`` by name and the OS after following links, so the two
+    could name different directories.
     """
-    (tmp_path / "real" / "sub").mkdir(parents=True)
-    (tmp_path / "logs").mkdir()
-    _link_or_skip(tmp_path / "link", tmp_path / "real" / "sub")
-    assert eval_checkpoints_dir(
-        os.path.join(tmp_path, "real", "sub", os.pardir, "x.eval"), None
-    ) == os.path.join(tmp_path, "real", "x.checkpoints")
-    for parent in ("link", "missing"):
-        with pytest.raises(ValueError, match="'..' after a link"):
-            eval_checkpoints_dir(
-                os.path.join(tmp_path, parent, os.pardir, "logs", "x.eval"), None
-            )
-    (tmp_path / "a::b").mkdir()
-    _link_or_skip(tmp_path / "alias", tmp_path / "a::b")
-    assert eval_checkpoints_dir("/logs/x.eval", str(tmp_path / "alias")) == (
-        os.path.join(tmp_path, "alias", "x.checkpoints")
-    )
+    with pytest.raises(ValueError, match="has a '..' segment"):
+        eval_checkpoints_dir(log, override, base)
 
 
 def test_is_single_component_follows_the_given_path_rules() -> None:
@@ -610,11 +611,12 @@ def test_eval_set_rerun_resumes_from_checkpoint(
 
     The re-run writes a new log, copies the prior checkpoints into a new
     checkpoints dir, and the sample resumes there with its stored state.
-    A ``~`` location resolves under the home dir for all of it, deletion
-    included.
+    A ``~`` location is not expanded: it names a ``~`` dir in the working
+    directory for all of it, deletion included.
     """
     monkeypatch.chdir(tmp_path)
-    checkpoints_location = _move_home(tmp_path, monkeypatch) / "checkpoints"
+    home = _move_home(tmp_path, monkeypatch)
+    checkpoints_location = tmp_path / "~" / "checkpoints"
     override = "~/checkpoints"
     attempts_file = tmp_path / "attempts.txt"
     log_dir = str(tmp_path / "logs")
@@ -640,7 +642,7 @@ def test_eval_set_rerun_resumes_from_checkpoint(
     ]
     # the re-run's own checkpoints dir was deleted after it succeeded
     assert sorted(checkpoints_location.glob("*.checkpoints")) == first_dirs
-    assert not (tmp_path / "~").exists()
+    assert not (home / "checkpoints").exists()
 
 
 _RELEASE: anyio.Event | None = None
@@ -847,13 +849,14 @@ async def test_requeue_resumes_from_checkpoint(
     """A sample requeued in a live eval resumes from its checkpoint in the same log.
 
     With a ``~`` location the requeue's lookup, the resume and the deletion
-    after success all use the dir under the home dir.
+    after success all use the ``~`` dir in the working directory.
     """
     from inspect_ai._control.eval_state import get_eval_states
     from inspect_ai._control.requeue import requeue_sample
 
     monkeypatch.chdir(tmp_path)
-    root = _move_home(tmp_path, monkeypatch) / "checkpoints"
+    home = _move_home(tmp_path, monkeypatch)
+    root = tmp_path / "~" / "checkpoints"
     override = "~/checkpoints"
     global _RELEASE
     _RELEASE = anyio.Event()
@@ -893,7 +896,7 @@ async def test_requeue_resumes_from_checkpoint(
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
     # deleted after the success (retention "delete")
     assert root.is_dir() and not list(root.iterdir())
-    assert not (tmp_path / "~").exists()
+    assert not (home / "checkpoints").exists()
 
 
 @solver
@@ -1297,32 +1300,25 @@ async def test_file_uri_location_cut_by_a_raw_delimiter_leaves_its_parent_alone(
     assert sorted(p.name for p in parent.iterdir()) == ["keep"]
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX link traversal")
-async def test_log_dir_with_a_parent_segment_after_a_link_fails_before_the_solver(
+async def test_log_dir_with_a_parent_segment_fails_before_the_solver(
     tmp_path: Path,
 ) -> None:
-    """A log dir holding ``..`` after a link fails the task loudly.
-
-    The OS and restic would read it as two directories, so nothing is
-    written beside either.
-    """
-    real = tmp_path / "real"
-    (real / "sub").mkdir(parents=True)
-    _link_or_skip(tmp_path / "link", real / "sub")
+    """A log dir holding ``..`` fails the task loudly, before anything is written."""
+    (tmp_path / "sub").mkdir()
     attempts_file = tmp_path / "attempts.txt"
     (log,) = await eval_async(
         _checkpoint_store_task(str(attempts_file), ["s"], ["s"]),
         model="mockllm/model",
-        log_dir=os.path.join(tmp_path, "link", os.pardir),
+        log_dir=os.path.join(tmp_path, "sub", os.pardir, "logs"),
     )
     assert log.status == "error"
-    assert log.error is not None and "'..' after a link" in log.error.message
+    assert log.error is not None and "has a '..' segment" in log.error.message
     assert not attempts_file.exists()
     assert not list(tmp_path.rglob("*.checkpoints"))
 
 
 async def test_listed_json_log_whose_checkpoints_cannot_be_named_runs_fresh(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A prior log whose checkpoints dir cannot be named safely runs fresh.
 
@@ -1346,7 +1342,10 @@ async def test_listed_json_log_whose_checkpoints_cannot_be_named_runs_fresh(
     (info,) = list_eval_logs(log_dir)
     assert info.name.startswith("file://") and "logs#1" in info.name
 
-    (retried,) = await eval_retry_async(info, log_dir=log_dir)
+    with caplog.at_level(logging.WARNING):
+        (retried,) = await eval_retry_async(info, log_dir=log_dir)
+    assert "Not resuming from checkpoints of" in caplog.text
+    assert "raw '#' or '?'" in caplog.text
     # fresh, so the sample takes its failing first-run path again
     assert retried.status == "error"
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s initial None"]

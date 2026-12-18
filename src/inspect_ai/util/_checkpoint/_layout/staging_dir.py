@@ -28,9 +28,9 @@ from inspect_ai._util.appdirs import inspect_cache_dir
 from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import local_path
 from inspect_ai._util.log_layout import (
+    check_checkpoint_path,
     is_single_component,
     log_basename,
-    resolve_parent_segments,
 )
 from inspect_ai._util.nofollow import UnsafePathError, ensure_dir, is_link
 
@@ -167,8 +167,7 @@ def _eval_staging_dir(log_location: str) -> str:
             would not name its own dir under the cache; or the staging dir
             holds ``::``, which fsspec reads as a chained URL, so staging
             metadata would be read from outside the dir the link checks scan;
-            or it has a ``..`` that restic and the OS would read differently
-            (see ``resolve_parent_segments``).
+            or it has a ``..`` segment (see ``check_checkpoint_path``).
     """
     stem = log_basename(log_location)
     if not is_single_component(stem):
@@ -176,14 +175,8 @@ def _eval_staging_dir(log_location: str) -> str:
             f"Log name {stem!r} is not a single local path component, so it "
             "cannot name a checkpoint staging dir."
         )
-    path = resolve_parent_segments(
-        str(inspect_cache_dir("checkpoints", create=False) / stem)
-    )
-    if "::" in path:
-        raise ValueError(
-            f"Checkpoint staging dir {path} holds '::', which fsspec reads as a "
-            "chained URL. Use a log name and cache dir without '::'."
-        )
+    path = str(inspect_cache_dir("checkpoints", create=False) / stem)
+    check_checkpoint_path(path, "Checkpoint staging dir")
     return path
 
 
