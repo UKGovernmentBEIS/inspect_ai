@@ -532,3 +532,18 @@ def test_start_failure_masks_a_key_given_as_one_flag_shaped_argument(
     assert "--api-key=***" in caplog.text and "--api-key=***" in str(excinfo.value)
     assert SECRET not in caplog.text
     assert SECRET not in str(excinfo.value)
+
+
+def test_model_info_lookup_placeholder_is_never_a_launch_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai._util.local_server import resolve_launch_api_key
+    from inspect_ai.model._model_info import MODEL_INFO_LOOKUP_API_KEY
+
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    assert not resolve_launch_api_key("VLLM_API_KEY", MODEL_INFO_LOOKUP_API_KEY)
+
+    monkeypatch.setenv("VLLM_API_KEY", "from-env")
+    assert resolve_launch_api_key("VLLM_API_KEY", MODEL_INFO_LOOKUP_API_KEY) == (
+        "from-env"
+    )

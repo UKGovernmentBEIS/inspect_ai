@@ -202,7 +202,11 @@ def resolve_launch_api_key(env_var: str, configured: str | None) -> str | None:
         server-args key or generate one.
     """
     from inspect_ai.hooks._hooks import override_api_key
+    from inspect_ai.model._model_info import MODEL_INFO_LOOKUP_API_KEY
 
+    # the model info lookup's placeholder is public, so it is never a key
+    if configured == MODEL_INFO_LOOKUP_API_KEY:
+        configured = None
     key = configured if configured is not None else os.environ.get(env_var)
     override = override_api_key(env_var, key or "")
     return key if override is None else override

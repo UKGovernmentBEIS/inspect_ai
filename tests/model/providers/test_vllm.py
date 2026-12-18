@@ -1236,3 +1236,42 @@ async def test_unreachable_models_request_log_omits_the_error_text(
 
     assert "Could not reach vLLM /v1/models: RuntimeError" in caplog.text
     assert "sk-very-secret" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "model", ["vllm/org/model", "vllm-completions/org/model", "vllm/org/model:adapter"]
+)
+async def test_model_info_lookup_instance_never_uses_a_server(
+    vllm_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    from inspect_ai.model._model_info import MODEL_INFO_LOOKUP_API_KEY
+
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.vllm.get_adapter_rank", lambda adapter: 8
+    )
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.vllm.ensure_adapter_loaded", lambda *a: None
+    )
+    # what get_model_info() builds to canonicalize a name it does not know
+    lookup = get_model(model, api_key=MODEL_INFO_LOOKUP_API_KEY, memoize=False).api
+    assert isinstance(lookup, VLLMAPI)
+
+    assert lookup.canonical_name() == ("adapter" if ":" in model else "org/model")
+    with pytest.raises(RuntimeError, match="only to look up model info"):
+        await lookup._resolve_server_off_loop()
+    assert vllm_launcher.launches == []
+
+    # an ordinary instance on the same base model starts the server, and the
+    # lookup instance can neither take its key nor stop it
+    api = get_model(model, memoize=False).api
+    assert isinstance(api, VLLMAPI)
+    await api._resolve_server_off_loop()
+    assert len(vllm_launcher.launches) == 1
+    key = vllm_launcher.key(0)
+    assert key != MODEL_INFO_LOOKUP_API_KEY
+
+    with pytest.raises(RuntimeError, match="only to look up model info"):
+        await lookup._resolve_server_off_loop()
+    lookup.close()
+    assert api._server.process is not None
+    assert api._server.api_key == key

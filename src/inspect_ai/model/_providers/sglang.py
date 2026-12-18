@@ -33,6 +33,7 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import (
+    MODEL_INFO_LOOKUP_API_KEY,
     _get_custom_model_info,
     _get_model_info_direct,
     set_model_info,
@@ -145,6 +146,16 @@ class SGLangAPI(OpenAICompatibleAPI):
             )
         except PrerequisiteError:
             self.server_found = False
+
+        # An instance built only to canonicalize a model name (see
+        # MODEL_INFO_LOOKUP_API_KEY) never starts a server: the placeholder is
+        # public, and a second server would be loaded just to answer a name.
+        self._lookup_only = (
+            not self.server_found and api_key == MODEL_INFO_LOOKUP_API_KEY
+        )
+        if self._lookup_only:
+            self.api_key = None
+            return
 
         if not self.server_found:
             logger.warning(
@@ -333,8 +344,9 @@ class SGLangAPI(OpenAICompatibleAPI):
 
     async def aclose(self) -> None:
         """Close the client and terminate the server if we started it."""
-        # Close the OpenAI client
-        await super().aclose()
+        # Close the OpenAI client (a lookup-only instance has none)
+        if not self._lookup_only:
+            await super().aclose()
 
         self.close()
 
@@ -474,6 +486,11 @@ class SGLangAPI(OpenAICompatibleAPI):
         tool_choice: ToolChoice,
         config: GenerateConfig,
     ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
+        if self._lookup_only:
+            raise RuntimeError(
+                "This SGLang model was created only to look up model info "
+                "and cannot generate."
+            )
         await self._register_context_window()
 
         # check if last message is an assistant message, in this case we want to

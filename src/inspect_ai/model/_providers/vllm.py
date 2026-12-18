@@ -40,6 +40,7 @@ from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import (
+    MODEL_INFO_LOOKUP_API_KEY,
     _get_custom_model_info,
     _get_model_info_direct,
     set_model_info,
@@ -262,6 +263,13 @@ class VLLMAPI(OpenAICompatibleAPI):
     def _resolve_server_locked(self) -> None:
         if self._resolved_epoch == self._server._epoch:
             return
+        # An instance built only to canonicalize a model name never starts,
+        # adopts or connects to a server: its key is a public placeholder.
+        if self._configured_api_key == MODEL_INFO_LOOKUP_API_KEY:
+            raise RuntimeError(
+                "This vLLM model was created only to look up model info "
+                "and cannot use a server."
+            )
 
         server = self._server
         # start from the configured key: one adopted from a server that close()
@@ -630,6 +638,9 @@ class VLLMAPI(OpenAICompatibleAPI):
 
         Does not close the OpenAI client (use ``aclose`` for that).
         """
+        # an instance built only to look up model info owns no server
+        if self._configured_api_key == MODEL_INFO_LOOKUP_API_KEY:
+            return
         if self._server.process is not None and self._server.process.poll() is None:
             logger.info("Cleaning up vLLM server")
             terminate_process(self._server.process)

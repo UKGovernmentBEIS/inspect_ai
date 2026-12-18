@@ -1054,3 +1054,29 @@ def test_sglang_config_parse_error_does_not_quote_the_file(
     assert str(user_config) in str(error) and "line 2" in str(error)
     assert error.__cause__ is None and error.__context__ is None
     assert "sk-very-secret" not in "".join(traceback.format_exception(error))
+
+
+async def test_sglang_model_info_lookup_instance_starts_no_server(
+    sglang_launcher: _LaunchRecorder, isolated_model_registry: None
+) -> None:
+    from inspect_ai.model import GenerateConfig
+    from inspect_ai.model._model_info import MODEL_INFO_LOOKUP_API_KEY
+
+    # what get_model_info() builds to canonicalize a name it does not know
+    lookup = SGLangAPI(model_name="my/model", api_key=MODEL_INFO_LOOKUP_API_KEY)
+
+    assert sglang_launcher.launches == []
+    assert lookup.canonical_name() == "my/model"
+    assert lookup.api_key is None
+    with pytest.raises(RuntimeError, match="only to look up model info"):
+        await lookup.generate([], [], "none", GenerateConfig())
+    await lookup.aclose()
+
+    assert get_model_info("sglang/my/model") is None
+    assert sglang_launcher.launches == []
+
+    # an ordinary instance still starts its server, with a generated key
+    api = SGLangAPI(model_name="my/model")
+    assert len(sglang_launcher.launches) == 1
+    assert sglang_launcher.key() != MODEL_INFO_LOOKUP_API_KEY
+    assert api.client.api_key == sglang_launcher.key()
