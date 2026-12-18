@@ -1253,14 +1253,15 @@ The `vllm` provider streams only when the caller passes an `on_stream` callback 
 
 A vLLM server that Inspect starts accepts connections only from the machine it runs on, and its `/v1` routes require an API key. Unless you set a key yourself, Inspect generates one for the server and uses it for its own requests, so you don't need to configure anything. Inspect passes the key to the server in its environment rather than on its command line, and sends its own requests straight to the server, ignoring any `HTTP_PROXY` or similar proxy settings.
 
-If you want other machines to reach the server (e.g. to share it across a cluster), set the `host` to bind to and an API key of your own:
+If you want other machines to reach the server (e.g. to share it across a cluster), give it an API key of your own and set the `host` to bind to. Set `VLLM_API_KEY` or `SGLANG_API_KEY` in the environment before running Inspect. To listen on all interfaces, pass `-M host=0.0.0.0`. For SGLang, use version 0.5.3 or later to keep the key out of the server's arguments.
 
 ``` bash
+export VLLM_API_KEY=<your-server-api-key>
 inspect eval arc.py --model vllm/meta-llama/Meta-Llama-3-8B-Instruct \
-    -M host=0.0.0.0 -M api_key=<your-server-api-key>
+    -M host=0.0.0.0
 ```
 
-Clients on other machines then send that key, as described in [vLLM Server](#vllm-server) below. You can also set the key with the `VLLM_API_KEY` environment variable. Give the key to Inspect in one of these two ways, not in a vLLM config file (the `config` server arg): vLLM would use the file's key in place of the one Inspect passes it, so Inspect stops before starting a server whose config file sets an API key. Use `0.0.0.0` to listen on every interface, or the address of one interface. Inspect connects to `127.0.0.1` by default. It uses the name `localhost` only if you set `host` to `localhost`. For any other `host`, Inspect sends its own requests to that address, and to loopback of the same family for `0.0.0.0` or `::`. An API key that cannot be sent in an HTTP header (for example one that ends in a newline read from a file) stops Inspect before it starts the server.
+Clients on other machines then send that key, as described in [vLLM Server](#vllm-server) below. The environment variable keeps the key out of the arguments of the `inspect` process, which other users of the machine can read; the `api_key` model arg also works, but puts the key there. Do not put the key in a vLLM config file (the `config` server arg): vLLM would use the file's key in place of the one Inspect passes it, so Inspect stops before starting a server whose config file sets an API key. Use `0.0.0.0` to listen on every interface, or the address of one interface. Inspect connects to `127.0.0.1` by default. It uses the name `localhost` only if you set `host` to `localhost`. For any other `host`, Inspect sends its own requests to that address, and to loopback of the same family for `0.0.0.0` or `::`. An API key that cannot be sent in an HTTP header (for example one that ends in a newline read from a file) stops Inspect before it starts the server.
 
 The key does not protect the whole server. vLLM checks the key on `/v1` routes. Coverage of other routes varies by version. Some inference routes remain accessible without a key, as vLLM's [security guide](https://docs.vllm.ai/en/latest/usage/security/) describes. When you share a server, also restrict which machines can reach it (e.g. with a firewall or a private network), or put it behind an authenticating proxy that exposes only the routes you intend.
 
@@ -1536,7 +1537,7 @@ or
 $ inspect eval arc.py --model sglang/meta-llama/Meta-Llama-3-8B-Instruct --model-base-url http://localhost:8080/v1 -M api_key=<your-server-api-key>
 ```
 
-As with vLLM, a server that Inspect starts accepts connections only from the machine it runs on, and its API requires a key (one that Inspect generates, unless you set your own). To let other machines reach it, set `host` and an API key of your own (e.g. `-M host=0.0.0.0 -M api_key=<your-server-api-key>`). The key is not a substitute for network controls: when you share a server, also restrict which machines can reach it. See [Server Access](#vllm-server-access) for details.
+As with vLLM, a server that Inspect starts accepts connections only from the machine it runs on, and its API requires a key (one that Inspect generates, unless you set your own). To let other machines reach it, set `SGLANG_API_KEY` in the environment before running Inspect and pass `-M host=0.0.0.0` to listen on all interfaces. Use SGLang 0.5.3 or later to keep the key out of the server's arguments. The key is not a substitute for network controls: when you share a server, also restrict which machines can reach it. See [Server Access](#vllm-server-access) for details.
 
 Inspect passes the key to a server it starts in a temporary SGLang config file that only you can read (`--config`), rather than on the server's command line. SGLang before 0.5.3 has no config file option, so there Inspect passes the key on the command line, where other users of the machine can read it, and logs a warning.
 

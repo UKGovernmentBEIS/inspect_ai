@@ -409,6 +409,7 @@ def test_started_server_is_checked_and_called_where_it_listens(
         pytest.param(f"{SECRET[:4]}\n{SECRET[4:]}", id="inner-newline"),
         pytest.param(f"{SECRET}\x00", id="nul"),
         pytest.param(f"{SECRET}\u2603", id="non-latin-1"),
+        pytest.param(f"{SECRET}\u00e9", id="latin-1"),
     ],
 )
 def test_key_that_cannot_be_a_header_value_stops_before_launch(

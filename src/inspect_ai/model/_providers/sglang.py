@@ -79,7 +79,7 @@ class SGLangAPI(OpenAICompatibleAPI):
 
     Additional server_args:
         timeout (int): Timeout for the server (default: 10 minutes)
-        host (str): Host to bind the server to (default: "127.0.0.1", so only this machine can connect). Set it (e.g. "0.0.0.0") together with api_key to expose the server to other machines.
+        host (str): Host to bind the server to (default: "127.0.0.1", so only this machine can connect). Set it (e.g. "0.0.0.0") together with SGLANG_API_KEY to expose the server to other machines.
         device (str): Devices to run the server on. Can be a single device or a list of devices as used in CUDA_VISIBLE_DEVICES. If tp is not provided, the server will use the number of devices as the tensor parallel size.
 
     Environment variables:

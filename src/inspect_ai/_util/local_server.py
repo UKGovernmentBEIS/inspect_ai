@@ -284,13 +284,13 @@ def check_api_key_header_value(api_key: str | None, server_type: str) -> None:
     """
     if api_key and (
         api_key != api_key.strip()
-        or any(ord(c) < 0x20 or ord(c) == 0x7F or ord(c) > 0xFF for c in api_key)
+        or any(ord(c) < 0x20 or ord(c) >= 0x7F for c in api_key)
     ):
         raise PrerequisiteError(
             f"The API key for the {server_type} server cannot be sent in an HTTP "
             "header: it has leading or trailing whitespace (for example a "
-            "newline read from a file), a control character or a character "
-            "outside Latin-1. Remove those characters from the key."
+            "newline read from a file), a control character or a non-ASCII "
+            "character. Remove those characters from the key."
         )
 
 
