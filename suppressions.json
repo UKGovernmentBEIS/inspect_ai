@@ -532,12 +532,6 @@
       "undescribed": 1
     }
   },
-  "src/inspect_ai/analysis/_dataframe/samples/extract.py": {
-    "type: ignore": {
-      "count": 1,
-      "undescribed": 1
-    }
-  },
   "src/inspect_ai/analysis/_dataframe/samples/table.py": {
     "noqa:SLF001": {
       "count": 1
