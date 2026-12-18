@@ -12,6 +12,8 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
 
+from inspect_ai._util.error import PrerequisiteError
+
 # Set up logger for this module
 logger = logging.getLogger(__name__)
 
@@ -185,18 +187,42 @@ def split_api_key_server_arg(
     return remaining, None
 
 
-_WILDCARD_OR_LOOPBACK_HOSTS = {"", "0.0.0.0", "::", "localhost", "127.0.0.1", "::1"}
+def load_server_config_file(path: str, server_type: str) -> Any:
+    """Load a server's YAML config file, without quoting it in errors.
+
+    A config file can hold an API key, and a YAML parse error quotes the text
+    it failed on. The error raised here names the file and the position only,
+    and does not chain the parser's error.
+    """
+    import yaml
+
+    position = ""
+    try:
+        with open(path, "r") as f:
+            return yaml.safe_load(f)
+    except yaml.YAMLError as ex:
+        mark = getattr(ex, "problem_mark", None)
+        if mark is not None:
+            position = f" (line {mark.line + 1}, column {mark.column + 1})"
+    raise PrerequisiteError(
+        f"The {server_type} config file {path} is not valid YAML{position}."
+    )
 
 
 def local_server_url_host(host: str) -> str:
     """The host Inspect connects to for a server bound to `host`.
 
-    A server bound to every interface or to loopback is reached at
-    `localhost`. One bound to a single other address listens only there.
+    A server bound to one address is reached at that address, as it was
+    given: `localhost` can resolve to another address family than the one the
+    server listens on, where a different program may hold the same port. A
+    server bound to every interface is reached at the loopback address of the
+    same family.
     """
-    if host in _WILDCARD_OR_LOOPBACK_HOSTS:
-        return "localhost"
-    return f"[{host}]" if ":" in host else host
+    if host in ("", "0.0.0.0"):
+        return "127.0.0.1"
+    if host == "::":
+        return "[::1]"
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
 
 def reserve_port(

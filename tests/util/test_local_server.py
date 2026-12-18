@@ -357,10 +357,13 @@ def test_split_api_key_server_arg(
 @pytest.mark.parametrize(
     "host,url_host",
     [
-        ("127.0.0.1", "localhost"),
+        # one address: used as given (localhost may resolve to another family)
+        ("127.0.0.1", "127.0.0.1"),
+        ("::1", "[::1]"),
         ("localhost", "localhost"),
-        ("0.0.0.0", "localhost"),
-        ("::", "localhost"),
+        # every interface: loopback of the same family
+        ("0.0.0.0", "127.0.0.1"),
+        ("::", "[::1]"),
         ("10.1.2.3", "10.1.2.3"),
         ("fd00::5", "[fd00::5]"),
     ],

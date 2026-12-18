@@ -104,6 +104,12 @@ class VLLMServer:
     # The same, across threads: eager construction resolves the server
     # without the async lock above
     _start_lock: threading.Lock = field(default_factory=threading.Lock)
+    # Lock for the connection fields above. A started server's key and
+    # process are published together under it, and a credential refresh
+    # reads and writes the key under it, so a refresh never sees (or
+    # overwrites) half of a new server's record. Held only for the
+    # assignments, never across a server start or a hook.
+    _record_lock: threading.Lock = field(default_factory=threading.Lock)
     # Lock for adapter loading (protects loaded check → HTTP load → add)
     _load_lock: threading.Lock = field(default_factory=threading.Lock)
 

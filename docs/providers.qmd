@@ -1260,9 +1260,9 @@ inspect eval arc.py --model vllm/meta-llama/Meta-Llama-3-8B-Instruct \
     -M host=0.0.0.0 -M api_key=<your-server-api-key>
 ```
 
-Clients on other machines then send that key, as described in [vLLM Server](#vllm-server) below. You can also set the key with the `VLLM_API_KEY` environment variable. Use `0.0.0.0` to listen on every interface, or the address of one interface, which Inspect then uses for its own requests too.
+Clients on other machines then send that key, as described in [vLLM Server](#vllm-server) below. You can also set the key with the `VLLM_API_KEY` environment variable. Give the key to Inspect in one of these two ways, not in a vLLM config file (the `config` server arg): vLLM would use the file's key in place of the one Inspect passes it, so Inspect stops before starting a server whose config file sets an API key. Use `0.0.0.0` to listen on every interface, or the address of one interface. Inspect sends its own requests to the address the server is bound to (`127.0.0.1` by default, and for `0.0.0.0`), never to the name `localhost`.
 
-The key does not protect the whole server. vLLM checks the key on `/v1` routes. Coverage of other routes varies by version. Some inference routes remain accessible without a key, as vLLM's [security guide](https://docs.vllm.ai/en/latest/usage/security/) describes. If you name a vLLM config file (the `config` server arg) that sets an API key, that key is the server's, and Inspect stops before starting the server if it differs from a key you configured for Inspect. When you share a server, also restrict which machines can reach it (e.g. with a firewall or a private network), or put it behind an authenticating proxy that exposes only the routes you intend.
+The key does not protect the whole server. vLLM checks the key on `/v1` routes. Coverage of other routes varies by version. Some inference routes remain accessible without a key, as vLLM's [security guide](https://docs.vllm.ai/en/latest/usage/security/) describes. When you share a server, also restrict which machines can reach it (e.g. with a firewall or a private network), or put it behind an authenticating proxy that exposes only the routes you intend.
 
 ### Multiple Servers
 

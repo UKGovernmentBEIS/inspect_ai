@@ -20,6 +20,7 @@ from inspect_ai._util.local_server import (
     DEFAULT_RETRY_DELAY,
     configure_devices,
     generate_api_key,
+    load_server_config_file,
     merge_env_server_args,
     split_api_key_server_arg,
     start_local_server,
@@ -186,14 +187,11 @@ class SGLangAPI(OpenAICompatibleAPI):
         from inspect_ai.hooks._hooks import override_api_key
 
         self.server_args, server_arg_key = split_api_key_server_arg(self.server_args)
-        configured = api_key or os.environ.get("SGLANG_API_KEY")
-        if configured:
-            return override_api_key("SGLANG_API_KEY", configured) or configured
-        # with no key configured, a hook or the INSPECT_API_KEY_OVERRIDE
-        # callback can still supply one
-        if os.environ.get("SGLANG_API_KEY") is None:
-            return override_api_key("SGLANG_API_KEY", "") or server_arg_key
-        return server_arg_key
+        # with no key configured (an empty SGLANG_API_KEY counts as none), a
+        # hook or the INSPECT_API_KEY_OVERRIDE callback can still supply one
+        configured = api_key or os.environ.get("SGLANG_API_KEY") or ""
+        resolved = override_api_key("SGLANG_API_KEY", configured) or configured
+        return resolved or server_arg_key
 
     @override
     def _apply_api_key_overrides(self) -> None:
@@ -596,8 +594,7 @@ def _write_api_key_config(api_key: str, user_config: str | None) -> str:
 
     options: dict[str, Any] = {}
     if user_config:
-        with open(user_config, "r") as f:
-            loaded = yaml.safe_load(f)
+        loaded = load_server_config_file(user_config, "SGLang")
         # an empty file loads as None; anything else that is not a mapping
         # (false, 0, a list) is an error, as it is for SGLang itself
         if loaded is None:

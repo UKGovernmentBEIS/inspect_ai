@@ -551,7 +551,7 @@ class _LaunchRecorder:
         process = Mock(spec=Popen)
         process.poll.return_value = None
         found_port = 31000 + len(self.launches)
-        return f"http://localhost:{found_port}/v1", process, found_port
+        return f"http://127.0.0.1:{found_port}/v1", process, found_port
 
     def flag(self, launch: int, name: str) -> str:
         cmd = self.launches[launch]["cmd"]
@@ -783,7 +783,7 @@ async def test_overlapping_eager_starts_share_one_server(
     for api in apis:
         await api.refresh_credentials()
         assert api.client.api_key == key
-        assert str(api.client.base_url).startswith("http://localhost:31001/")
+        assert str(api.client.base_url).startswith("http://127.0.0.1:31001/")
 
 
 @pytest.mark.parametrize(
@@ -863,6 +863,95 @@ async def test_refresh_begun_before_a_restart_keeps_the_new_server_key(
     assert api2.client.api_key == key
 
 
+async def test_refresh_during_a_start_never_sees_half_of_the_new_record(
+    vllm_launcher: _LaunchRecorder,
+) -> None:
+    import threading
+
+    api1 = VLLMAPI("org/model")
+    api2 = VLLMAPI("org/model")
+    await api1._resolve_server_off_loop()
+    old_key = vllm_launcher.key(0)
+    api1.close()
+    server = api1._server
+
+    # api2 starts the replacement. While it holds the record lock to publish
+    # the new server, api1 refreshes on another thread, with no hook.
+    refreshed = threading.Event()
+
+    def refresh_api1() -> None:
+        api1._apply_api_key_overrides()
+        refreshed.set()
+
+    refresh = Thread(target=refresh_api1)
+    seen_mid_publish: list[bool] = []
+
+    class _PublishSpy:
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+            self.armed = True
+
+        def __enter__(self) -> None:
+            self.lock.acquire()
+            if self.armed and threading.current_thread() is starter:
+                self.armed = False
+                refresh.start()
+                # the refresh waits for the lock: it does not run while the
+                # new key and process are being written
+                seen_mid_publish.append(refreshed.wait(0.3))
+
+        def __exit__(self, *args: Any) -> None:
+            self.lock.release()
+
+    server._record_lock = _PublishSpy()  # type: ignore[assignment]
+    starter = Thread(target=api2._resolve_server)
+    starter.start()
+    starter.join()
+    refresh.join()
+
+    assert seen_mid_publish == [False]
+    key = vllm_launcher.key(1)
+    assert key != old_key
+    assert server.api_key == key
+    assert api1.api_key == key
+    assert api2.client.api_key == key
+    # an instance created later adopts the replacement's key too
+    api3 = VLLMAPI("org/model")
+    await api3._resolve_server_off_loop()
+    assert api3.client.api_key == key
+
+
+async def test_refresh_before_a_start_is_published_is_overwritten_by_it(
+    vllm_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api1 = VLLMAPI("org/model")
+    api2 = VLLMAPI("org/model")
+    await api1._resolve_server_off_loop()
+    api1.close()
+
+    # api1 refreshes, with no hook, while the replacement is still starting
+    launch = vllm_launcher.__call__
+
+    def launch_then_refresh(*args: Any, **kwargs: Any) -> Any:
+        result = launch(*args, **kwargs)
+        api1._apply_api_key_overrides()
+        return result
+
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.vllm.start_local_server", launch_then_refresh
+    )
+    api2._resolve_server()
+
+    key = vllm_launcher.key(1)
+    assert api1._server.api_key == key
+    assert api2.client.api_key == key
+    api3 = VLLMAPI("org/model")
+    await api3._resolve_server_off_loop()
+    assert api3.client.api_key == key
+    await api1._resolve_server_off_loop()
+    assert api1.client.api_key == key
+
+
 @pytest.mark.parametrize("provider", ["chat", "completions"])
 @pytest.mark.parametrize(
     "model_args",
@@ -897,48 +986,78 @@ async def test_legacy_key_override_supplies_a_key_when_none_is_configured(
         assert vllm_launcher.key(0) == "from-callback"
 
 
-@pytest.mark.parametrize("spelling", ["api-key", "api_key"])
-def test_started_server_uses_the_key_in_a_named_config_file(
+@pytest.mark.parametrize("provider", ["chat", "completions", "lora"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param("api-key: from-their-file\n", id="api-key"),
+        pytest.param("api_key: from-their-file\n", id="api_key"),
+        pytest.param("api-key: [from-their-file, other]\n", id="list"),
+    ],
+)
+@pytest.mark.parametrize("configured", [None, "from-their-file"])
+def test_config_file_that_sets_a_key_stops_before_launch(
     vllm_launcher: _LaunchRecorder,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    spelling: str,
+    provider: str,
+    content: str,
+    configured: str | None,
+) -> None:
+    from inspect_ai.model._providers.vllm_completions import VLLMCompletionsAPI
+
+    # vLLM prefers a key in its config file to VLLM_API_KEY, which is how
+    # Inspect passes its key: the key belongs with Inspect, not in the file
+    config = tmp_path / "vllm.yaml"
+    config.write_text(content + "max-model-len: 4096\n")
+    monkeypatch.setenv("VLLM_DEFAULT_SERVER_ARGS", json.dumps({"config": str(config)}))
+    if configured:
+        monkeypatch.setenv("VLLM_API_KEY", configured)
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.vllm.get_adapter_rank", lambda adapter: None
+    )
+    cls = VLLMCompletionsAPI if provider == "completions" else VLLMAPI
+    model = "org/model:org/adapter" if provider == "lora" else "org/model"
+
+    with pytest.raises(PrerequisiteError, match="VLLM_API_KEY") as excinfo:
+        cls(model, lazy_init=False)
+
+    assert vllm_launcher.launches == []
+    assert "from-their-file" not in str(excinfo.value)
+
+
+def test_config_file_without_a_key_is_passed_through(
+    vllm_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     config = tmp_path / "vllm.yaml"
-    config.write_text(f"{spelling}: from-their-file\nmax-model-len: 4096\n")
+    config.write_text("max-model-len: 4096\n")
     monkeypatch.setenv("VLLM_DEFAULT_SERVER_ARGS", json.dumps({"config": str(config)}))
 
     api = VLLMAPI("org/model", lazy_init=False)
 
-    # vLLM prefers the file's key to its environment, so Inspect sends that key
-    assert vllm_launcher.key(0) == "from-their-file"
-    assert vllm_launcher.launches[0]["api_key"] == "from-their-file"
-    assert api.client.api_key == "from-their-file"
+    assert api.client.api_key == vllm_launcher.key(0)
     assert vllm_launcher.launches[0]["server_args"]["config"] == str(config)
 
 
-@pytest.mark.parametrize("source", ["model-arg", "env"])
-def test_config_file_key_that_conflicts_stops_before_launch(
-    vllm_launcher: _LaunchRecorder,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    source: str,
+def test_config_file_parse_error_does_not_quote_the_file(
+    vllm_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    import traceback
+
+    # an unquoted value starting with "!" is a YAML tag, and the parser's
+    # error quotes it
     config = tmp_path / "vllm.yaml"
-    config.write_text("api-key: from-their-file\n")
+    config.write_text("max-model-len: 4096\napi-key: !sk-very-secret\n")
     monkeypatch.setenv("VLLM_DEFAULT_SERVER_ARGS", json.dumps({"config": str(config)}))
-    kwargs: dict[str, Any] = {}
-    if source == "env":
-        monkeypatch.setenv("VLLM_API_KEY", "configured-key")
-    else:
-        kwargs["api_key"] = "configured-key"
 
     with pytest.raises(PrerequisiteError) as excinfo:
-        VLLMAPI("org/model", lazy_init=False, **kwargs)
+        VLLMAPI("org/model", lazy_init=False)
 
+    error = excinfo.value
     assert vllm_launcher.launches == []
-    assert "from-their-file" not in str(excinfo.value)
-    assert "configured-key" not in str(excinfo.value)
+    assert str(config) in str(error) and "line 2" in str(error)
+    assert error.__cause__ is None and error.__context__ is None
+    assert "sk-very-secret" not in "".join(traceback.format_exception(error))
 
 
 @pytest.mark.anyio
@@ -948,7 +1067,10 @@ async def test_unreachable_models_request_log_omits_the_error_text(
     # an error whose text carries the request's Authorization header
     error = RuntimeError("Illegal header value b'Bearer sk-very-secret\\n'")
     api = _vllm_api("org/model", _FakeClient(error))
-    with caplog.at_level("DEBUG"):
+    # the provider's own logger: once an eval has run in this process the
+    # "inspect_ai" logger has a level of its own, and a level set on the root
+    # logger no longer reaches this module
+    with caplog.at_level("DEBUG", logger="inspect_ai.model._providers.vllm"):
         await api._register_context_window()
 
     assert "Could not reach vLLM /v1/models: RuntimeError" in caplog.text

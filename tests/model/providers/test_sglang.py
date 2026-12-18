@@ -620,7 +620,7 @@ class _LaunchRecorder:
         self.launches.append(launch)
         process = Mock(spec=Popen)
         process.poll.return_value = None
-        return "http://localhost:31001/v1", process, 31001
+        return "http://127.0.0.1:31001/v1", process, 31001
 
     def flag(self, name: str) -> str:
         cmd = self.launches[-1]["cmd"]
@@ -961,3 +961,54 @@ def test_sglang_legacy_key_override_supplies_the_started_server_key(
 
     assert sglang_launcher.key() == "from-callback"
     assert api.client.api_key == "from-callback"
+
+
+@pytest.mark.parametrize("source", ["registered-hook", "legacy-callback"])
+def test_sglang_empty_env_key_still_asks_for_a_key(
+    sglang_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    # an empty SGLANG_API_KEY is no key: whatever supplies one is asked, and
+    # the server, its readiness check and the client all use the answer
+    monkeypatch.setenv("SGLANG_API_KEY", "")
+
+    def supply(var: str, value: str) -> str | None:
+        return "supplied-key" if var == "SGLANG_API_KEY" and value == "" else None
+
+    if source == "registered-hook":
+        monkeypatch.setattr(
+            "inspect_ai.hooks._hooks.has_api_key_override", lambda: True
+        )
+        monkeypatch.setattr("inspect_ai.hooks._hooks.override_api_key", supply)
+    else:
+        monkeypatch.setattr("inspect_ai.hooks._legacy._override_api_key", supply)
+
+    api = SGLangAPI(model_name="my/model")
+
+    assert sglang_launcher.key() == "supplied-key"
+    assert sglang_launcher.launches[0]["api_key"] == "supplied-key"
+    assert api.client.api_key == "supplied-key"
+
+
+def test_sglang_config_parse_error_does_not_quote_the_file(
+    sglang_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import traceback
+
+    from inspect_ai._util.error import PrerequisiteError
+
+    # an unquoted value starting with "!" is a YAML tag, and the parser's
+    # error quotes it
+    user_config = tmp_path / "sglang.yaml"
+    user_config.write_text("tp: 2\napi-key: !sk-very-secret\n")
+    monkeypatch.setenv(
+        "SGLANG_DEFAULT_SERVER_ARGS", json.dumps({"config": str(user_config)})
+    )
+
+    with pytest.raises(PrerequisiteError) as excinfo:
+        SGLangAPI(model_name="my/model")
+
+    error = excinfo.value
+    assert sglang_launcher.launches == []
+    assert str(user_config) in str(error) and "line 2" in str(error)
+    assert error.__cause__ is None and error.__context__ is None
+    assert "sk-very-secret" not in "".join(traceback.format_exception(error))
