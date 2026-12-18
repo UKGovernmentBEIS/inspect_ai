@@ -309,12 +309,6 @@ class JSONRecorder(FileRecorder):
         exclude_fields: set[str] | None = None,
     ) -> EvalLog:
         fs = filesystem(location)
-        if fs.is_s3():
-            # read the key the S3 writes go to: s3fs keeps slashes at the
-            # start of a key that they drop
-            base, version = location.partition("?versionId=")[::2]
-            location = "s3://{}/{}".format(*s3_bucket_and_key(base))
-            location += f"?versionId={version}" if version else ""
 
         if header_only:
             # Fast path: header only

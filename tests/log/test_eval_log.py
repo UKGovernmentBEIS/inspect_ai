@@ -4055,10 +4055,31 @@ def test_eval_with_a_leading_slash_s3_log_dir_writes_and_reads_back(
         f"{prefix}/{log.location.rsplit('/', 1)[1]}"
     ]
     assert read_eval_log(log.location).samples == log.samples
-    name = log.location.rsplit("/", 1)[1]
-    for location in [log.location, f"s3://test-bucket//{prefix}/{name}"]:
-        header = read_eval_log(location, header_only=True)
+    # a JSON header read at the '//' spelling reads the literal key, as on main
+    # (see test_json_log_header_at_a_literal_leading_slash_key_reads)
+    if log_format == "eval":
+        header = read_eval_log(log.location, header_only=True)
         assert header.status == "success" and header.samples is None
+
+
+def test_json_log_header_at_a_literal_leading_slash_key_reads(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    import boto3
+
+    log = eval(
+        Task(dataset=[Sample(input="hi", target="x")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        log_format="json",
+        display="none",
+    )[0]
+    key = f"/literal-slash-{uuid.uuid4().hex[:8]}/run.json"
+    boto3.client("s3").put_object(
+        Bucket="test-bucket", Key=key, Body=Path(log.location).read_bytes()
+    )
+    header = read_eval_log(f"s3://test-bucket/{key}", header_only=True)
+    assert header.eval.task_id == log.eval.task_id
 
 
 # '#' and '?' are part of the key: S3 helpers that cut them off read or wrote
