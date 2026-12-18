@@ -202,9 +202,9 @@ def _think_matches(content: str) -> Iterator[re.Match[str]]:
 
     The text may come from a model or a sandboxed agent, so this runs in time
     linear in its length (it is called on the event loop): each region is
-    scanned once, and the openings without a balanced close are recorded the
-    first time a scan reaches the end of the text rather than found again by
-    rescanning from each later opening.
+    scanned a bounded number of times. A failed balance scan records the
+    openings without a balanced close so later searches reuse them rather than
+    rescanning from each one.
     """
     # Every block ends with "</think>", so nothing after the last one matters.
     # Stopping there also keeps `[^>]*` from scanning to the end of the text

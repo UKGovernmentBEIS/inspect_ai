@@ -684,5 +684,6 @@ def test_reasoning_parse_unbalanced_lookups_are_linear(
     monkeypatch.setattr(_reasoning, "array", CountingArray)
     for repetitions in (256, 4096):
         reads = 0
-        split_content_with_reasoning("<think><think>a</think>" * repetitions)
+        segments = split_content_with_reasoning("<think><think>a</think>" * repetitions)
         assert 0 < reads <= 4 * repetitions
+        assert segments == [ReasoningCapsule(reasoning="<think>a")] * repetitions
