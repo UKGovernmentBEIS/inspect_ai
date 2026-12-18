@@ -243,6 +243,19 @@ async def test_assistant_message_reasoning_content_round_trip():
     assert "assistant output" in content
 
 
+async def test_assistant_message_content_internal_round_trip() -> None:
+    text = ContentText(text="hello world", internal={"key": "val"})
+    original = ChatMessageAssistant(content=[text])
+
+    messages = await messages_to_openai([original])
+    content = messages[0]["content"]
+    assert isinstance(content, str)
+    assert content.strip() == f"{text.text}\n{content_internal_tag(text.internal)}"
+
+    [restored] = await messages_from_openai(messages)
+    assert restored.content == original.content
+
+
 @pytest.mark.parametrize("as_parts", [False, True])
 @pytest.mark.parametrize("double_wrapped", [False, True])
 async def test_assistant_message_preserves_multiple_internal_text_blocks(
