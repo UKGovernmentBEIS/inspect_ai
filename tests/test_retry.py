@@ -764,17 +764,29 @@ def test_eval_retry_preserves_token_limit_type():
     assert log.eval.config.token_limit_type == "output"
 
 
+@pytest.mark.parametrize(
+    ("logged_transient", "max_retries", "max_transient_retries"),
+    [(1, 0, None), (1, None, 0), (0, None, None)],
+)
 def test_eval_retry_honors_zero_max_retries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    logged_transient: int,
+    max_retries: int | None,
+    max_transient_retries: int | None,
 ) -> None:
+    """A zero override stops the retry, and so does a logged zero transient limit."""
     original = eval(
         tasks=hello_world(),
         model="mockllm/model",
         max_retries=2,
+        max_transient_retries=logged_transient,
         log_dir=str(tmp_path),
         display="none",
     )[0]
+    original = read_eval_log(original.location)
     assert original.plan.config.max_retries == 2
+    assert original.plan.config.max_transient_retries == logged_transient
     original = invalidate_samples(
         original,
         sample_uuids="all",
@@ -793,14 +805,118 @@ def test_eval_retry_honors_zero_max_retries(
 
     retried = eval_retry(
         original,
-        max_retries=0,
+        max_retries=max_retries,
+        max_transient_retries=max_transient_retries,
         log_dir=str(tmp_path),
         display="none",
     )[0]
 
     assert retried.status == "error"
-    assert retried.plan.config.max_retries == 0
+    assert retried.plan.config.max_retries == (
+        max_retries if max_retries is not None else 2
+    )
+    assert retried.plan.config.max_transient_retries == (
+        max_transient_retries if max_transient_retries is not None else logged_transient
+    )
     assert attempts == 1
+
+
+def test_eval_transient_retry_limit_reaches_a_role_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A role model generates with the eval's transient limit."""
+    from inspect_ai.model import ModelOutput
+
+    grader = get_model("mockllm/model", memoize=False)
+    attempts = 0
+
+    async def fails_once(*args: object, **kwargs: object) -> ModelOutput:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient failure")
+        return ModelOutput.from_content("mockllm/model", "ok")
+
+    monkeypatch.setattr(grader.api, "generate", fails_once)
+    monkeypatch.setattr(grader.api, "should_retry", lambda ex: True)
+
+    @solver
+    def ask_grader() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await get_model(role="grader").generate("hi")
+            return state
+
+        return solve
+
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")], solver=ask_grader()),
+        model="mockllm/model",
+        model_roles={"grader": grader},
+        max_transient_retries=0,
+        log_dir=str(tmp_path),
+        display="none",
+    )
+    assert log.status == "error"
+    assert attempts == 1
+
+
+def test_transient_retry_limit_round_trips_in_the_log(tmp_path: Path) -> None:
+    import json
+
+    from inspect_ai.event._model import ModelEvent
+
+    log = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model=get_model(
+            "mockllm/model",
+            config=GenerateConfig(max_transient_retries=0),
+            memoize=False,
+        ),
+        model_roles={
+            "grader": get_model(
+                "mockllm/model",
+                config=GenerateConfig(max_transient_retries=1),
+                memoize=False,
+            )
+        },
+        max_transient_retries=0,
+        log_dir=str(tmp_path),
+        log_format="json",
+        display="none",
+    )[0]
+
+    def limits(log: EvalLog) -> list[int | None]:
+        assert log.samples is not None and log.eval.model_roles is not None
+        [event] = [e for e in log.samples[0].events if isinstance(e, ModelEvent)]
+        grader = log.eval.model_roles["grader"]
+        assert not isinstance(grader, list)
+        return [
+            log.plan.config.max_transient_retries,
+            log.eval.model_generate_config.max_transient_retries,
+            grader.config.max_transient_retries,
+            event.config.max_transient_retries,
+        ]
+
+    assert limits(read_eval_log(log.location)) == [0, 0, 1, 0]
+
+    # a log written before the field existed reads it as unset
+    def without_field(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: without_field(member)
+                for key, member in value.items()
+                if key != "max_transient_retries"
+            }
+        if isinstance(value, list):
+            return [without_field(member) for member in value]
+        return value
+
+    older = tmp_path / "older.json"
+    older.write_text(
+        json.dumps(without_field(json.loads(Path(log.location).read_text())))
+    )
+    assert "max_transient_retries" not in older.read_text()
+    assert limits(read_eval_log(older.as_posix())) == [None, None, None, None]
 
 
 @solver
