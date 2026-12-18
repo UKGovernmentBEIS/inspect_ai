@@ -1002,3 +1002,267 @@ async def test_model_answer_zero_scores_incorrect() -> None:
     scorer = choice()
     result = await scorer(new_state, Target("A"))
     assert result is not None and result.value == INCORRECT
+
+
+CAPITALS = ["Berlin", "Madrid", "Paris", "Rome"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        # decorated label (#6535)
+        ("**ANSWER:** C", {"Paris"}),
+        ("**Answer:** C", {"Paris"}),
+        ("*Answer*: C", {"Paris"}),
+        ("__ANSWER:__ C", {"Paris"}),
+        ("**Final Answer:** C", {"Paris"}),
+        ("**ANSWER:** **C**", {"Paris"}),
+        # decorated letter (#6535)
+        ("ANSWER: (C) Paris", {"Paris"}),
+        ("ANSWER: **C) Paris**", {"Paris"}),
+        ("ANSWER: `C`", {"Paris"}),
+        ("ANSWER: [C]", {"Paris"}),
+        ('ANSWER: "C"', {"Paris"}),
+        ("ANSWER: $C", {"Paris"}),
+        # letter followed by its own option text
+        ("ANSWER: C Paris", {"Paris"}),
+        ("ANSWER: `C` Paris", {"Paris"}),
+        # controls
+        ("ANSWER: C", {"Paris"}),
+        ("**ANSWER: C**", {"Paris"}),
+        # still not an answer
+        ("ANSWER: C Berlin", set()),
+        ("ANSWER: A lot depends on the context", set()),
+        ("ANSWER: A B", set()),
+        ("ANSWER: (A, B)", set()),
+        ("ANSWER: (see above) C", set()),
+        ("ANSWER: **C", set()),
+        ("ANSWER: (C Berlin", set()),
+        ("ANSWER: C13H12O2", set()),
+        ("The **answer** is C", set()),
+        # text after the letter must be that option's text, in full
+        ("ANSWER: C paris, the capital of France", set()),
+        ("ANSWER: C Paris or B Madrid", set()),
+        ("ANSWER: C Paris is wrong", set()),
+        ("ANSWER: c Paris", set()),  # a lowercase letter before text stays prose
+        # several wrapped letters read like the undecorated "A or B": no answer
+        ("ANSWER: (A) or (B)", set()),
+        ("ANSWER: (A) (B)", set()),
+        ("ANSWER: [C] or [B]", set()),
+        ('ANSWER: "A" or "B"', set()),
+        ("ANSWER: 'C' or 'B'", set()),
+        ("ANSWER: `A` or `B`", set()),
+        ("ANSWER: *A* or *B*", set()),
+        ("ANSWER: 'a' or 'b' are both wrong", set()),
+        # a wrapped letter reads like the bare letter, never better
+        ("ANSWER: (C) Berlin", set()),
+        ("ANSWER: (A) or B", set()),
+        ("ANSWER: [A] is wrong", set()),
+        ("ANSWER: **A** *B*", set()),
+        ("ANSWER: $A *B*", set()),
+        ("ANSWER: (C]", set()),
+        # a decorated hedge is a hedge, as undecorated "ANSWER: A/B" is
+        ("**ANSWER:** A/B", set()),
+        ("ANSWER: (A)/(B)", set()),
+        ("ANSWER: `A` / `B`", set()),
+        # a wrapped letter later in the line is left alone, as on main
+        ("ANSWER: B (I)", {"Madrid"}),
+        # "_answer_" inside an identifier is not a decorated label
+        ("set my_answer_: B", set()),
+    ],
+)
+@pytest.mark.anyio
+async def test_decorated_label_letter_and_option_text(
+    answer: str, expected: set[str]
+) -> None:
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=CAPITALS,
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    assert choices_marked_correct(new_state.choices) == expected
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "**" + " " * 50_000 + "!\nANSWER: C",
+        "ANSWER: **" + " " * 50_000 + "!\nANSWER: C",
+        "* " * 50_000 + "\nANSWER: C",
+        "ANSWER: `" + "a" * 50_000 + "\nANSWER: C",
+        "**answer" + " " * 50_000 + "!\nANSWER: C",
+    ],
+)
+@pytest.mark.anyio
+async def test_answer_decoration_parsing_is_linear(answer: str) -> None:
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=CAPITALS,
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    start = time.perf_counter()
+    new_state = await solver(state=state, generate=generate)
+    assert time.perf_counter() - start < 1.0
+    assert choices_marked_correct(new_state.choices) == {"Paris"}
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("ANSWER: *B*, *C*", {"Madrid", "Paris"}),
+        ("ANSWER: [B], [C]", {"Madrid", "Paris"}),
+        ("ANSWER: (B) and (C)", {"Madrid", "Paris"}),
+        ("ANSWER: `B` `C`", {"Madrid", "Paris"}),
+        ("ANSWER: 'B' and 'C'", {"Madrid", "Paris"}),
+        ("ANSWER: (B) C D", {"Madrid", "Paris", "Rome"}),
+        ("ANSWER: **B** *C*", {"Madrid", "Paris"}),
+        ("ANSWER: $B, *C*", {"Madrid", "Paris"}),
+        ("**ANSWER:** B/C", {"Madrid", "Paris"}),
+        ("ANSWER: (B)/(C)", {"Madrid", "Paris"}),
+    ],
+)
+@pytest.mark.anyio
+async def test_multiple_correct_reads_every_wrapped_letter(
+    answer: str, expected: set[str]
+) -> None:
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice(multiple_correct=True)
+    state = simple_task_state(
+        choices=CAPITALS,
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    assert choices_marked_correct(new_state.choices) == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "choices"),
+    [
+        # the regex capture stops at "-" or ".", so the line is compared in full
+        ("ANSWER: A non-linear", ["non-competitive inhibition", "x", "non-linear"]),
+        ("ANSWER: A 3.14", ["3.5", "3.14"]),
+        ("ANSWER: B self-reported", ["x", "self-selected", "self-reported"]),
+    ],
+)
+@pytest.mark.anyio
+async def test_option_text_must_match_in_full(answer: str, choices: list[str]) -> None:
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice()
+    state = simple_task_state(
+        choices=choices,
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    assert choices_marked_correct(new_state.choices) == set()
+
+
+@pytest.mark.parametrize(
+    ("answer", "multiple_correct", "expected"),
+    [
+        # a wrapped label after a separator is read, so the list is read in full
+        ("**ANSWER:** A / (B)", False, set()),
+        ("**ANSWER:** A / (B)", True, {"Berlin", "Madrid"}),
+        ("ANSWER: A/(B)", False, set()),
+        ("ANSWER: A/(B)", True, {"Berlin", "Madrid"}),
+        ("**ANSWER:** A/B, [C]", False, set()),
+        ("**ANSWER:** A/B, [C]", True, {"Berlin", "Madrid", "Paris"}),
+        ("ANSWER: A/B and *C*", True, {"Berlin", "Madrid", "Paris"}),
+        # or rejected when it cannot be read in full
+        ("**ANSWER:** A/B, [C] is wrong", True, set()),
+        ("ANSWER: A/B/(E)", True, set()),
+        # an explanation after the answer is not a list
+        ("ANSWER: B (I)", False, {"Madrid"}),
+        ("ANSWER: B (I)", True, {"Madrid"}),
+        ("**ANSWER:** B (I)", False, {"Madrid"}),
+        ("**ANSWER:** B (I)", True, {"Madrid"}),
+    ],
+)
+@pytest.mark.anyio
+async def test_wrapped_labels_in_a_list_are_read_in_full(
+    answer: str, multiple_correct: bool, expected: set[str]
+) -> None:
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice(multiple_correct=multiple_correct)
+    state = simple_task_state(
+        choices=CAPITALS,
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    assert choices_marked_correct(new_state.choices) == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        # a line that only reads as an answer once decoration is removed does
+        # not outrank a later answer, as on main
+        ("ANSWER: $A\nOn reflection...\nFinal ANSWER: C", {"Paris"}),
+        ("ANSWER: `A`\nOn reflection...\nFinal ANSWER: C", {"Paris"}),
+        ("**ANSWER:** A\nOn reflection...\nFinal ANSWER: C", {"Paris"}),
+        # the last answer still wins when it is the decorated one
+        ("ANSWER: A\nOn reflection...\n**ANSWER:** C", {"Paris"}),
+        ("ANSWER: A\nOn reflection...\nANSWER: $C", {"Paris"}),
+        # unchanged from main: a strict answer line outranks a later lenient one
+        ("ANSWER: A\nOn reflection...\nFinal ANSWER: C", {"Berlin"}),
+    ],
+)
+@pytest.mark.parametrize("multiple_correct", [False, True])
+@pytest.mark.anyio
+async def test_decoration_does_not_change_which_answer_is_final(
+    answer: str, expected: set[str], multiple_correct: bool
+) -> None:
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice(multiple_correct=multiple_correct)
+    state = simple_task_state(
+        choices=CAPITALS,
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    assert choices_marked_correct(new_state.choices) == expected
+
+
+X_CHOICES = ["x < 1", "x = 1", "x > 1"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "choices", "single", "multiple"),
+    [
+        # another option's text after a decorated letter gets no credit
+        ("ANSWER: **C) Berlin**", CAPITALS, set(), set()),
+        ("ANSWER: **C. Berlin**", CAPITALS, set(), set()),
+        ("ANSWER: `C`: Berlin", CAPITALS, set(), set()),
+        ("**ANSWER:** C - Berlin", CAPITALS, set(), set()),
+        ("ANSWER: **C) Paris**", CAPITALS, {"Paris"}, {"Paris"}),
+        ("**ANSWER:** C) Paris", CAPITALS, {"Paris"}, {"Paris"}),
+        # symbols are part of the option text
+        ("ANSWER: A x > 1", X_CHOICES, set(), set()),
+        ("ANSWER: C x > 1", X_CHOICES, {"x > 1"}, set()),
+        ("ANSWER: **A) x > 1**", X_CHOICES, set(), set()),
+        ("ANSWER: **C) x > 1**", X_CHOICES, {"x > 1"}, {"x > 1"}),
+        ("ANSWER: A x + 1", ["x - 1", "x + 1"], set(), set()),
+        ("ANSWER: B x + 1", ["x - 1", "x + 1"], {"x + 1"}, set()),
+        # unchanged from main: the undecorated form is read as before
+        ("ANSWER: C) Berlin", CAPITALS, {"Paris"}, {"Paris"}),
+    ],
+)
+@pytest.mark.parametrize("multiple_correct", [False, True])
+@pytest.mark.anyio
+async def test_conflicting_option_text_gets_no_credit(
+    answer: str,
+    choices: list[str],
+    single: set[str],
+    multiple: set[str],
+    multiple_correct: bool,
+) -> None:
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice(multiple_correct=multiple_correct)
+    state = simple_task_state(
+        choices=choices,
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    expected = multiple if multiple_correct else single
+    assert choices_marked_correct(new_state.choices) == expected
