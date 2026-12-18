@@ -80,6 +80,16 @@ killed.
 daemon is up. With Docker installed but stopped the tests fail instead of
 skipping. Start Docker first.
 
+Some live tests have a real model's tool calls run in a sandbox. They use
+Docker unless `INSPECT_TEST_LIVE_SANDBOX` is set, which takes the same form
+as `--sandbox` (for example `k8s` or `k8s:values.yaml`, with the path
+relative to where you run pytest) and needs that sandbox provider installed.
+Use it if you can't run model-generated commands in a local Docker
+container. Don't set it to `local`: the commands would run on your machine.
+`grep -rn "@skip_if_no_live_sandbox" tests` lists the tests. The live
+checkpoint test in `tests/checkpoint/test_checkpoint_e2e.py` always uses
+Docker.
+
 Local runs set no `--timeout` (CI uses 900s); conftest wraps each async
 test attempt in a 5-minute timeout, sync tests get none. If a test hangs,
 rerun with `--timeout=<seconds>`; the conftest watchdog then dumps every
