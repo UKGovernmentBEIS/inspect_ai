@@ -619,6 +619,7 @@ def finish_approval_card(
     """
     with acp_guard("ACP approval card completion raised; the card stays pending"):
         from inspect_ai.agent._acp._schema_builders import session_notification
+        from inspect_ai.agent._acp.inspect_ext import APPROVAL_CARD_FINISHED_META_KEY
         from inspect_ai.agent._acp.server import acp_server_accepting_clients
         from inspect_ai.log._samples import sample_active
 
@@ -639,6 +640,7 @@ def finish_approval_card(
                     status=card.status,
                     raw_input=card.raw_input,
                     content=card.content,
+                    field_meta={APPROVAL_CARD_FINISHED_META_KEY: True},
                 ),
             )
         )
