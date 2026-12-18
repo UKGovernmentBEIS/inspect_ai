@@ -1465,6 +1465,172 @@ async def test_anthropic_pause_turn_chain_sums_usage() -> None:
     assert output.input_context_tokens == 10 + 100 + 1000
 
 
+async def test_anthropic_pause_turn_shifts_client_tool_call_positions() -> None:
+    """Client tool calls in a pause_turn continuation stay after head content."""
+    from anthropic.types import (
+        Message,
+        ServerToolUseBlock,
+        TextBlock,
+        ToolUseBlock,
+        Usage,
+        WebSearchResultBlock,
+        WebSearchToolResultBlock,
+    )
+
+    from inspect_ai.model._providers.anthropic import (
+        assistant_internal,
+        assistant_message_block_params,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    arg = ToolParams(properties={"x": ToolParam(type="string")}, required=["x"])
+    tools = [ToolInfo(name="my_tool", description="Test tool.", parameters=arg)]
+
+    head = Message(
+        id="msg_head",
+        type="message",
+        role="assistant",
+        model="claude-sonnet-4-6",
+        stop_reason=cast(Any, "pause_turn"),
+        content=[
+            TextBlock(type="text", text="Searching..."),
+            ServerToolUseBlock(
+                type="server_tool_use",
+                id="srvtoolu_1",
+                name="web_search",
+                input={"query": "inspect ai"},
+            ),
+            WebSearchToolResultBlock(
+                type="web_search_tool_result",
+                tool_use_id="srvtoolu_1",
+                content=[
+                    WebSearchResultBlock(
+                        type="web_search_result",
+                        url="https://example.com",
+                        title="Example",
+                        encrypted_content="enc",
+                    )
+                ],
+            ),
+        ],
+        usage=Usage(input_tokens=10, output_tokens=5),
+    )
+    tail = Message(
+        id="msg_tail",
+        type="message",
+        role="assistant",
+        model="claude-sonnet-4-6",
+        stop_reason="tool_use",
+        content=[
+            TextBlock(type="text", text="Calling client tool."),
+            ToolUseBlock(
+                type="tool_use", id="toolu_1", name="my_tool", input={"x": "1"}
+            ),
+        ],
+        usage=Usage(input_tokens=20, output_tokens=5),
+    )
+
+    api, create = _pause_turn_chain_api([head, tail])
+    _, output = await api._perform_request_and_continuations(
+        request={"messages": []},
+        streaming=False,
+        tools=tools,
+        config=GenerateConfig(),
+    )
+
+    assert create.await_count == 2
+    assert assistant_internal().client_tool_call_positions["toolu_1"] == 3
+    order = [p["type"] for p in await assistant_message_block_params(output.message)]
+    assert order == [
+        "text",
+        "server_tool_use",
+        "web_search_tool_result",
+        "text",
+        "tool_use",
+    ], order
+
+
+async def test_anthropic_multi_pause_turn_shifts_interleaved_tool_call_positions() -> (
+    None
+):
+    """Multiple pause_turn continuations accumulate offsets and keep interleaving."""
+    from anthropic.types import Message, TextBlock, ThinkingBlock, ToolUseBlock, Usage
+
+    from inspect_ai.model._providers.anthropic import (
+        assistant_internal,
+        assistant_message_block_params,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    arg = ToolParams(properties={"x": ToolParam(type="string")}, required=["x"])
+    tools = [ToolInfo(name="my_tool", description="Test tool.", parameters=arg)]
+
+    pause_1 = Message(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        model="claude-sonnet-4-6",
+        stop_reason=cast(Any, "pause_turn"),
+        content=[
+            TextBlock(type="text", text="p1a"),
+            TextBlock(type="text", text="p1b"),
+        ],
+        usage=Usage(input_tokens=10, output_tokens=5),
+    )
+    pause_2 = Message(
+        id="msg_2",
+        type="message",
+        role="assistant",
+        model="claude-sonnet-4-6",
+        stop_reason=cast(Any, "pause_turn"),
+        content=[TextBlock(type="text", text="p2a")],
+        usage=Usage(input_tokens=20, output_tokens=5),
+    )
+    final = Message(
+        id="msg_3",
+        type="message",
+        role="assistant",
+        model="claude-sonnet-4-6",
+        stop_reason="tool_use",
+        content=[
+            ThinkingBlock(type="thinking", thinking="t1", signature="sig1"),
+            ToolUseBlock(
+                type="tool_use", id="toolu_a", name="my_tool", input={"x": "1"}
+            ),
+            ThinkingBlock(type="thinking", thinking="t2", signature="sig2"),
+            ToolUseBlock(
+                type="tool_use", id="toolu_b", name="my_tool", input={"x": "2"}
+            ),
+        ],
+        usage=Usage(input_tokens=30, output_tokens=10),
+    )
+
+    api, create = _pause_turn_chain_api([pause_1, pause_2, final])
+    _, output = await api._perform_request_and_continuations(
+        request={"messages": []},
+        streaming=False,
+        tools=tools,
+        config=GenerateConfig(),
+    )
+
+    assert create.await_count == 3
+    positions = assistant_internal().client_tool_call_positions
+    assert positions["toolu_a"] == 4
+    assert positions["toolu_b"] == 5
+    order = [p["type"] for p in await assistant_message_block_params(output.message)]
+    assert order == [
+        "text",
+        "text",
+        "text",
+        "thinking",
+        "tool_use",
+        "thinking",
+        "tool_use",
+    ], order
+
+
 def _handled_continuation_error(kind: str) -> Exception:
     """An API error that generate() converts into a ModelOutput."""
     import httpx2
