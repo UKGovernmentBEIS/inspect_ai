@@ -1,5 +1,5 @@
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from logging import getLogger
 from typing import Any
@@ -616,13 +616,17 @@ def responses_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None
     """
     extra_body = config.extra_body
     tools = (extra_body or {}).get("tools")
-    if isinstance(tools, list) and any(
-        isinstance(tool, dict) and tool.get("type") == "mcp" for tool in tools
+    # the SDK sends a list or a tuple as a JSON array (and rejects other iterables)
+    if isinstance(tools, list | tuple) and any(
+        isinstance(tool, Mapping) and tool.get("type") == "mcp" for tool in tools
     ):
         raise ValueError(
-            "extra_body['tools'] has a remote MCP server. Pass it to generate as "
-            'mcp_server_http(..., execution="remote") instead, so that approval '
-            "policies apply to it and its headers are left out of the eval log."
+            "extra_body['tools'] has a remote MCP server, which Inspect does not "
+            "send. Pass the server to generate with mcp_server_http() instead. "
+            "By default its tool calls run in Inspect, under any approval policy. "
+            'execution="remote" has the provider run them, which works only on '
+            "providers that support remote MCP and while no approval policy is "
+            "active."
         )
     return extra_body
 
