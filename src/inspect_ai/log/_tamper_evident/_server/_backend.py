@@ -76,7 +76,8 @@ class FolderBackend(Backend):
                 os.fsync(f.fileno())
             path.parent.mkdir(parents=True, exist_ok=True)
             os.link(temp_path, path)
-        except FileExistsError:
+        except (FileExistsError, NotADirectoryError):
+            # NotADirectoryError: a record above the key's parent
             return False
         finally:
             temp_path.unlink(missing_ok=True)
