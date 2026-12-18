@@ -398,16 +398,13 @@ async def score_async(
     # Resolve scorers and their score names once, before any sample is scored.
     # When appending, the header is validated and the names it records count as
     # taken, and a header that records names keeps recording them, so a list
-    # appended to it gets generated names chosen once for the whole run. The
-    # names of a log that was never scored are only planned: its scorers left
-    # no scores, so the names are free.
+    # appended to it gets generated names chosen once for the whole run.
     appending = (action or "append") == "append"
     header = log.eval.scorers or []
     existing: set[str] = set()
-    planned = appending and _never_scored(log)
     if appending:
         _header_score_names(header)
-        existing = _existing_score_names(log, [] if planned else header)
+        existing = _existing_score_names(log, header)
     records_names = appending and any(_score_name(s) is not None for s in header)
     if isinstance(scorers, Mapping):
         score_names: list[str] | None = list(scorers.keys())
@@ -620,12 +617,11 @@ async def score_async(
         # Since the metrics calculation above is only be done using the scorers
         # and scores that were generated during this scoring run, we need to process
         # the results carefully, depending upon whether the action was "append" or "overwrite"
-        # A header that records names for a scored log was written by score():
-        # its scorers may have run without leaving a score, so an append never
-        # replaces it.
+        # A header that records names was written by score(): its scorers may
+        # have run without leaving a score, so an append never replaces it.
         replace_header = (
             bool(score_names)
-            and (planned or not records_names)
+            and not records_names
             and _held_no_scores(log, sample_held_scores)
         )
         if action == "overwrite" or log.results is None or replace_header:
@@ -642,13 +638,7 @@ async def score_async(
             if reductions is not None:
                 log.reductions = (log.reductions or []) + reductions
             log.results.scores.extend(results.scores)
-            # a planned scorer gives up its name to a scorer applied under it
-            kept_eval_scorers = [
-                eval_scorer
-                for eval_scorer in log.eval.scorers or []
-                if not (planned and eval_scorer.score_name in (score_names or []))
-            ]
-            log.eval.scorers = kept_eval_scorers + applied_eval_scorers
+            log.eval.scorers = (log.eval.scorers or []) + applied_eval_scorers
 
         resolved_headline = resolve_headline_metric(
             log.results, log.eval.headline_metric
@@ -1333,17 +1323,6 @@ def _header_score_names(eval_scorers: list[EvalScorer]) -> list[str]:
             f"Log header records duplicate score names: {', '.join(duplicates)}."
         )
     return score_names
-
-
-def _never_scored(log: EvalLog) -> bool:
-    """Whether no scoring pass has written `log`, as after an eval run without scoring.
-
-    Such a log has no results and no reductions (a scoring pass records its
-    reductions even when its scorers leave no scores). Its header lists the
-    scorers the task planned, under the task's score names if it has them, and
-    none of them has run.
-    """
-    return log.reductions is None and not (log.results and log.results.scores)
 
 
 def _held_no_scores(log: EvalLog, sample_held_scores: list[bool]) -> bool:

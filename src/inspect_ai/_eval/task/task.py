@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from copy import copy
 from dataclasses import dataclass
 from logging import getLogger
 from typing import (
@@ -33,15 +32,12 @@ from inspect_ai._sentinel._config import (
     resolve_sentinel_endpoints,
     resolve_sentinel_spec,
 )
-from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.json import json_equal, jsonable_python
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
 from inspect_ai._util.registry import (
     RegistryInfo,
     is_registry_object,
     registry_info,
-    registry_params,
     registry_unqualified_name,
     set_registry_info,
 )
@@ -54,7 +50,6 @@ from inspect_ai.approval._policy import (
 )
 from inspect_ai.dataset import Dataset, MemoryDataset, Sample
 from inspect_ai.log import EvalLog, EvalLogInfo, HeadlineMetric
-from inspect_ai.log._log import EvalScorer
 from inspect_ai.model import GenerateConfig
 from inspect_ai.model._model import Model, ModelRoles
 from inspect_ai.model._util import resolve_model, resolve_model_roles
@@ -65,7 +60,6 @@ from inspect_ai.review._policy import (
 )
 from inspect_ai.scorer import Metric, Scorer
 from inspect_ai.scorer._reducer import ScoreReducers, create_reducers
-from inspect_ai.scorer._scorer import unique_scorer_name
 from inspect_ai.solver import Plan, Solver, generate
 from inspect_ai.solver._chain import chain, is_solver_sequence
 from inspect_ai.solver._task_state import TaskState
@@ -849,122 +843,6 @@ def task_score_names(task: Task) -> list[str] | None:
         "was changed in place after a dict of scorers was passed. Assign the "
         "new scorers to task.scorer instead."
     )
-
-
-def _generated_names(scorers: list[Scorer]) -> list[str]:
-    score_names: list[str] = []
-    for scorer in scorers:
-        score_names.append(unique_scorer_name(scorer, score_names))
-    return score_names
-
-
-def _is_recorded_scorer(scorer: Scorer, eval_scorer: EvalScorer) -> bool:
-    """Whether `scorer` is the scorer a log header entry records: same scorer and options."""
-    if not is_registry_object(scorer):
-        return False
-    if registry_unqualified_name(scorer) != eval_scorer.name:
-        return False
-    # options reach the header through JSON, so compare them in that form
-    # (where True and 1 differ)
-    return json_equal(
-        jsonable_python(registry_params(scorer)),
-        jsonable_python(eval_scorer.options or {}),
-    )
-
-
-def with_previous_score_names(task: Task, previous_log: EvalLog) -> Task:
-    """`task` with the score names of the run recorded in `previous_log`.
-
-    A retried log carries the previous run's samples, and their scores keep the
-    names they were recorded under. Scores of the remaining samples are reduced
-    and aggregated with them only under the same names. The task's own names
-    can differ: a retry reloads the task from its definition, which loses names
-    applied with `task_with()`, and the definition may have changed. The previous
-    names (generated ones, if the log records none) therefore replace them.
-
-    Names are positional, so they are kept only when the task has the scorers
-    the previous log's header records: the same scorers with the same options,
-    in order. Otherwise the task's own names are used, as they are when scorers
-    change between a run and its retry.
-
-    Raises `PrerequisiteError` when the task then names a score as the previous
-    log does but for another scorer: the scores of the two would be aggregated
-    as one.
-
-    Returns a copy when the names change. The task object can be shared with
-    other evals (another model in an eval set, a later `eval()`), which keep
-    the task's own names.
-    """
-    header_scorers = previous_log.eval.scorers
-    if not header_scorers or not task.scorer:
-        return task
-
-    # score.py imports this module, so the header name helpers are imported here
-    from inspect_ai._eval.score import (
-        _header_score_names,
-        score_names_from_log_header,
-    )
-
-    recorded_names = score_names_from_log_header(previous_log)
-    previous_names = _header_score_names(header_scorers)
-    own_names = task_score_names(task) or _generated_names(task.scorer)
-
-    same_scorers = len(task.scorer) == len(header_scorers) and all(
-        _is_recorded_scorer(scorer, eval_scorer)
-        for scorer, eval_scorer in zip(task.scorer, header_scorers, strict=True)
-    )
-    if not same_scorers:
-        # explicit names can put two different scorers under one name; generated
-        # names follow the scorer, as they did before scores could be named
-        if recorded_names is not None or task._score_names is not None:
-            previous_scorers = dict(zip(previous_names, header_scorers, strict=True))
-            reused = [
-                name
-                for name, scorer in zip(own_names, task.scorer, strict=True)
-                if name in previous_scorers
-                and not _is_recorded_scorer(scorer, previous_scorers[name])
-            ]
-            if reused:
-                raise PrerequisiteError(
-                    f"Task '{task.name}' can't be retried: the previous log records "
-                    f"the score names {', '.join(reused)} for other scorers (or "
-                    "the same scorers with other options), so the scores of this "
-                    "retry would be combined with theirs. Use other score names, "
-                    "or run the task again with eval()."
-                )
-        dropped = [name for name in recorded_names or [] if name not in own_names]
-        if dropped:
-            logger.warning(
-                f"Task '{task.name}' is retried with scorers that differ from "
-                "those in the previous log, so its score names "
-                f"({', '.join(dropped)}) are not kept. Scores recorded "
-                "under those names are not included in the results of this retry."
-            )
-        return task
-
-    # a recorded name stays recorded when the task generates the same name
-    if previous_names == own_names and (
-        recorded_names is None or task._score_names is not None
-    ):
-        return task
-
-    task = copy(task)
-    task._score_names = recorded_names
-    task._score_names_scorers = _named_scorers(task._scorer, recorded_names)
-    # the headline metric addresses a score by the name this run gives it: as
-    # its scorer, or as the score of that scorer (another `score` is a value
-    # key of a scorer that returns a dict, which a score name doesn't change)
-    headline = task.headline_metric
-    if headline is not None:
-        renamed = dict(zip(own_names, previous_names, strict=True))
-        update: dict[str, str] = {}
-        if headline.scorer in renamed:
-            update["scorer"] = renamed[headline.scorer]
-        if headline.score in renamed and headline.scorer in (None, headline.score):
-            update["score"] = renamed[headline.score]
-        if update:
-            task.headline_metric = headline.model_copy(update=update)
-    return task
 
 
 def to_scorer(s: Any) -> Scorer:

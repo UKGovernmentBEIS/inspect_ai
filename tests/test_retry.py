@@ -28,7 +28,6 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset import Sample
 from inspect_ai.log import (
     EvalLog,
-    HeadlineMetric,
     ProvenanceData,
     invalidate_samples,
     list_eval_logs,
@@ -37,7 +36,6 @@ from inspect_ai.log import (
     retryable_eval_logs,
     write_eval_log,
 )
-from inspect_ai.log._headline import resolve_headline_metric
 from inspect_ai.model import GenerateConfig, Model, ModelConfig, get_model
 from inspect_ai.model._model_info import clear_model_info_cache
 from inspect_ai.model._providers.mockllm import MockLLM
@@ -48,7 +46,6 @@ from inspect_ai.scorer import (
     accuracy,
     exact,
     grouped,
-    includes,
     match,
     scorer,
     stderr,
@@ -1057,44 +1054,6 @@ def test_eval_retry_preserves_scorer_attribution(monkeypatch) -> None:
     assert by_id[1] == "match", f"restored sample scorer={by_id[1]!r}"
 
 
-def test_eval_retry_attributes_named_scores_to_their_scorer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Reused and rerun samples both attribute a named score to its scorer's registry name."""
-    import inspect_ai._eval.task.run as run_mod
-
-    captured: list[dict[str, Any]] = []
-    orig = getattr(run_mod, "eval_results")
-
-    def spy(*args: Any, **kwargs: Any) -> Any:
-        captured.extend(kwargs["scores"])
-        return orig(*args, **kwargs)
-
-    monkeypatch.setattr(run_mod, "eval_results", spy)
-
-    log1 = eval(
-        named_scorers_failing_once_task(str(tmp_path / "failed")),
-        model="mockllm/model",
-        log_dir=str(tmp_path / "logs"),
-    )[0]
-    assert log1.status == "error"
-    captured.clear()
-
-    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
-    assert log2.status == "success"
-    attributed = {
-        (sample_score.sample_id, name): sample_score.scorer
-        for sample_scores in captured
-        for name, sample_score in sample_scores.items()
-    }
-    assert attributed == {
-        (1, "strict"): "match",
-        (1, "loose"): "includes",
-        (2, "strict"): "match",
-        (2, "loose"): "includes",
-    }
-
-
 def test_eval_retry_keeps_dict_score_names(tmp_path: Path) -> None:
     """A retry names reused and rerun samples' scores for the task's dict keys."""
     log1 = eval(
@@ -1128,81 +1087,13 @@ def test_eval_retry_keeps_dict_score_names(tmp_path: Path) -> None:
     ]
 
 
-def _retried_score_names(log: EvalLog) -> dict[str, object]:
-    assert log.samples is not None and log.results is not None
-    assert log.eval.scorers is not None and log.reductions is not None
-    return {
-        "samples": [(s.id, list(s.scores or {})) for s in log.samples],
-        "results": [(s.name, s.metrics["accuracy"].value) for s in log.results.scores],
-        "reductions": [(r.scorer, len(r.samples)) for r in log.reductions],
-        "header": [(s.name, s.score_name) for s in log.eval.scorers],
-    }
+def test_eval_retry_scores_under_the_tasks_current_names(tmp_path: Path) -> None:
+    """A retry reloads the task and scores the remaining samples under its names.
 
-
-def test_eval_retry_keeps_task_with_score_names(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A retry keeps names applied with `task_with()` outside the task function.
-
-    The retry reloads the task, whose own names are `strict` and `loose`. Sample
-    1 is reused (correct) and sample 2 is rerun (incorrect), so each accuracy is
-    0.5 only if both are aggregated under one name.
+    Names applied with `task_with()` are not part of the task's definition, so
+    a retry doesn't see them, as it doesn't see other `task_with()` changes.
+    Reused samples keep the scores they have.
     """
-    monkeypatch.setattr(MockLLM, "default_output", "hello")
-    log1 = eval(
-        task_with(
-            named_scorers_failing_once_task(str(tmp_path / "failed")),
-            scorer={"override1": match(), "override2": includes()},
-        ),
-        model="mockllm/model",
-        log_dir=str(tmp_path / "logs"),
-    )[0]
-    assert log1.status == "error"
-
-    monkeypatch.setattr(MockLLM, "default_output", "wrong")
-    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
-    assert log2.status == "success"
-    assert _retried_score_names(log2) == {
-        "samples": [
-            (1, ["override1", "override2"]),
-            (2, ["override1", "override2"]),
-        ],
-        "results": [("override1", 0.5), ("override2", 0.5)],
-        "reductions": [("override1", 2), ("override2", 2)],
-        "header": [("match", "override1"), ("includes", "override2")],
-    }
-
-
-def test_eval_retry_keeps_generated_score_names(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A retry of a log without recorded names keeps its generated names."""
-    monkeypatch.setattr(MockLLM, "default_output", "hello")
-    log1 = eval(
-        task_with(
-            named_scorers_failing_once_task(str(tmp_path / "failed")),
-            scorer=[match(), includes()],
-        ),
-        model="mockllm/model",
-        log_dir=str(tmp_path / "logs"),
-    )[0]
-    assert log1.status == "error"
-
-    monkeypatch.setattr(MockLLM, "default_output", "wrong")
-    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
-    assert log2.status == "success"
-    assert _retried_score_names(log2) == {
-        "samples": [(1, ["match", "includes"]), (2, ["match", "includes"])],
-        "results": [("match", 0.5), ("includes", 0.5)],
-        "reductions": [("match", 2), ("includes", 2)],
-        "header": [("match", None), ("includes", None)],
-    }
-
-
-def test_eval_retry_with_other_scorers_uses_task_score_names(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Recorded names aren't applied to scorers other than those they were recorded for."""
     log1 = eval(
         task_with(
             named_scorers_failing_once_task(str(tmp_path / "failed")),
@@ -1213,8 +1104,7 @@ def test_eval_retry_with_other_scorers_uses_task_score_names(
     )[0]
     assert log1.status == "error"
 
-    with caplog.at_level(logging.WARNING, logger="inspect_ai"):
-        log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
+    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
     assert log2.status == "success"
     assert log2.samples is not None and log2.eval.scorers is not None
     assert [(s.id, list(s.scores or {})) for s in log2.samples] == [
@@ -1225,8 +1115,6 @@ def test_eval_retry_with_other_scorers_uses_task_score_names(
         ("match", "strict"),
         ("includes", "loose"),
     ]
-    warnings = [r.message for r in caplog.records if "score names (only)" in r.message]
-    assert len(warnings) == 1
 
 
 @task
@@ -1287,153 +1175,6 @@ def test_eval_retry_names_follow_scorers_when_dict_is_reordered(
         ("loose", {"location": "any"}),
         ("strict", {}),
     ]
-
-
-def test_eval_retry_does_not_restore_names_onto_reordered_scorers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Recorded names are positional, so they need the same options as well as the same scorer."""
-    log2 = _run_then_retry(
-        tmp_path,
-        monkeypatch,
-        first={"scorer": {"strict": match(), "loose": match(location="any")}},
-        retry={"scorer": [match(location="any"), match()]},
-    )
-    assert log2.status == "success"
-    assert log2.eval.scorers is not None
-    assert [(s.score_name, s.options) for s in log2.eval.scorers] == [
-        (None, {"location": "any"}),
-        (None, {}),
-    ]
-
-
-@pytest.mark.parametrize(
-    ("first", "retry"),
-    [
-        # the same key for another scorer
-        ({"loose": exact()}, {"loose": match(location="any")}),
-        # the same key for the same scorer with other options
-        ({"loose": match()}, {"loose": match(location="any")}),
-        # the same keys, each for the other's scorer
-        (
-            {"strict": match(), "loose": match(location="any")},
-            {"strict": match(location="any"), "loose": match()},
-        ),
-        # one key of several
-        ({"loose": exact(), "other": includes()}, {"loose": includes()}),
-        # a generated name that the previous run gave to another scorer
-        ({"match": exact()}, [match()]),
-        # a name the previous run generated for another scorer
-        ([match()], {"match": exact()}),
-        # the same scorer with an option changed between a boolean and a number
-        ({"loose": match(numeric=False)}, {"loose": match(numeric=cast(bool, 0))}),
-    ],
-)
-def test_eval_retry_rejects_score_name_reused_for_another_scorer(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    first: Any,
-    retry: Any,
-) -> None:
-    """A retry never combines the scores of two different scorers under one name."""
-    with pytest.raises(PrerequisiteError, match="can't be retried"):
-        _run_then_retry(
-            tmp_path, monkeypatch, first={"scorer": first}, retry={"scorer": retry}
-        )
-
-
-def test_eval_retry_headline_metric_follows_restored_score_names(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A headline metric addressing a score by the task's name selects it under the restored name."""
-    log2 = _run_then_retry(
-        tmp_path,
-        monkeypatch,
-        first={"scorer": [match(), match(location="any")]},
-        retry={
-            "scorer": {"strict": match(), "loose": match(location="any")},
-            "headline_metric": "loose",
-        },
-    )
-    assert log2.status == "success"
-    assert log2.results is not None and log2.results.headline is not None
-    assert [s.name for s in log2.results.scores] == ["match", "match1"]
-    assert log2.results.headline.scorer == "match1"
-    assert log2.eval.headline_metric == HeadlineMetric(scorer="match1")
-    headline = resolve_headline_metric(log2.results, log2.eval.headline_metric)
-    assert headline is not None and headline.metric.value == 1.0
-
-
-def test_eval_retry_keeps_explicit_name_that_matches_the_generated_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A recorded name stays recorded when the retried task generates the same name."""
-    log2 = _run_then_retry(
-        tmp_path,
-        monkeypatch,
-        first={"scorer": {"match": match()}},
-        retry={"scorer": [match()]},
-    )
-    assert log2.status == "success"
-    assert log2.eval.scorers is not None
-    assert [(s.name, s.score_name) for s in log2.eval.scorers] == [("match", "match")]
-
-
-@pytest.mark.parametrize(
-    ("first", "retry", "headline", "restored"),
-    [
-        # a generated name the restored names don't include
-        (
-            {"strict": match(), "loose": match(location="any")},
-            [match(), match(location="any")],
-            HeadlineMetric(score="match1"),
-            HeadlineMetric(score="loose"),
-        ),
-        # names exchanged between the two scorers
-        (
-            {"a": match(), "b": match(location="any")},
-            {"b": match(), "a": match(location="any")},
-            HeadlineMetric(score="a"),
-            HeadlineMetric(score="b"),
-        ),
-        # scorer and score both name the whole score
-        (
-            {"strict": match(), "loose": match(location="any")},
-            [match(), match(location="any")],
-            HeadlineMetric(scorer="match1", score="match1"),
-            HeadlineMetric(scorer="loose", score="loose"),
-        ),
-        # a value key of a scorer is not a score name
-        (
-            {"strict": match(), "loose": match(location="any")},
-            [match(), match(location="any")],
-            HeadlineMetric(scorer="match1", score="match"),
-            HeadlineMetric(scorer="loose", score="match"),
-        ),
-    ],
-)
-def test_eval_retry_headline_score_follows_restored_score_names(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    first: Any,
-    retry: Any,
-    headline: HeadlineMetric,
-    restored: HeadlineMetric,
-) -> None:
-    """A headline metric selecting a score by name selects it under the restored name."""
-    log2 = _run_then_retry(
-        tmp_path,
-        monkeypatch,
-        first={"scorer": first},
-        retry={"scorer": retry, "headline_metric": headline},
-    )
-    assert log2.status == "success"
-    assert log2.eval.headline_metric == restored
-    if restored.score != "match":
-        resolved = resolve_headline_metric(log2.results, log2.eval.headline_metric)
-        assert resolved is not None
-        assert resolved.score.name == restored.score
-        assert resolved.metric.value == 1.0
 
 
 def test_eval_retry_preserves_token_usage():
