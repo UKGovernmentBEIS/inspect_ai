@@ -830,16 +830,15 @@ def _google_error_body(status: int, message: str) -> dict[str, Any]:
 
 
 # What a Responses output item's later events stream into it, and the empty
-# value it starts from. Message parts arrive via `content_part.added` and
-# reasoning summary parts via `reasoning_summary_part.added`; the strings
-# arrive as `*.delta` events.
+# value it starts from. Message parts arrive via `content_part.added`; the
+# strings arrive as `*.delta` events. Reasoning reaches the proxy as `<think>`
+# text inside a message, so it streams on the message path.
 _RESPONSES_STREAMED_FIELDS: dict[str, tuple[str, Any]] = {
     "message": ("content", []),
     "function_call": ("arguments", ""),
     "custom_tool_call": ("input", ""),
     "mcp_call": ("arguments", ""),
     "code_interpreter_call": ("code", ""),
-    "reasoning": ("summary", []),
 }
 
 
@@ -857,13 +856,6 @@ def _responses_added_item(item: dict[str, Any]) -> dict[str, Any]:
     field, empty = _RESPONSES_STREAMED_FIELDS.get(added.get("type", ""), (None, None))
     if field is not None and added.get(field):
         added[field] = empty
-    if added.get("type") == "reasoning" and added.get("content"):
-        # No part event precedes `reasoning_text.delta`, so keep each part
-        # for the deltas to fill, with its text cleared.
-        added["content"] = [
-            {**part, "text": ""} if "text" in part else part
-            for part in added["content"]
-        ]
     return added
 
 
@@ -1247,7 +1239,7 @@ async def model_proxy_server(
                                 for summary_index, summary_part in enumerate(
                                     output_item.get("summary", [])
                                 ):
-                                    # Add summary part, its text cleared for streaming
+                                    # Add summary part
                                     seq_num += 1
                                     yield _sse_event(
                                         "response.reasoning_summary_part.added",
@@ -1255,9 +1247,7 @@ async def model_proxy_server(
                                             "item_id": item_id,
                                             "output_index": output_index,
                                             "summary_index": summary_index,
-                                            "part": {**summary_part, "text": ""}
-                                            if "text" in summary_part
-                                            else summary_part,
+                                            "part": summary_part,
                                             "sequence_number": seq_num,
                                             "type": "response.reasoning_summary_part.added",
                                         },
