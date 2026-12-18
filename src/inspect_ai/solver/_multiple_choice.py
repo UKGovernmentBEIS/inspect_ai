@@ -186,7 +186,7 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
 
 
 # Possessive `[ \t]*+` so a long run of spaces is scanned once.
-_ANSWER_END = r"[.!?,)`]?[*_]*[.!?,)`]?[ \t]*(?:\r?\n|$)"
+_ANSWER_END = r"[.!?,)`]?[*_$]*[.!?,)`]?[ \t]*(?:\r?\n|$)"
 _STRONG_SEPARATOR = r"[/&;+|]"
 # Atomic, so `, and` / `, or` is one separator: in `A/B, and C is also
 # possible`, `_LIST_END` must not fall back to `,` and read `and C ...` as words.
@@ -218,7 +218,7 @@ def _separated_choice_labels(
     caller treat the answer as naming several choices instead of only the first.
 
     A label counts only when it is followed by another separator or the end of
-    the answer (optional `.!?,)` or a backtick and closing `**` or `__`, then
+    the answer (optional `.!?,)` or a backtick and closing `**`, `__` or `$`, then
     end of line), so explanations such as `B; a reasonable guess` or
     `B; A is a distractor` are not read as labels, and in `B / 42` or `C / x`
     (with four choices) the first letter stands. Once a list has started,

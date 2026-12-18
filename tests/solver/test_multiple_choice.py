@@ -539,9 +539,11 @@ async def test_final_answer_preserves_order_and_validation(
 
 
 @pytest.mark.parametrize("multiple_correct", [False, True])
+@pytest.mark.parametrize("final_answer", ["**ANSWER: A/C**", "$ANSWER: A/C$"])
 @pytest.mark.anyio
 async def test_revised_final_answer_validates_separated_choices(
     multiple_correct: bool,
+    final_answer: str,
 ) -> None:
     state = simple_task_state(
         choices=["Berlin", "Madrid", "Paris"],
@@ -549,7 +551,7 @@ async def test_revised_final_answer_validates_separated_choices(
     )
     new_state = await multiple_choice(cot=True, multiple_correct=multiple_correct)(
         state=state,
-        generate=generate_for_multiple_correct("ANSWER: B\n**ANSWER: A/C**"),
+        generate=generate_for_multiple_correct(f"ANSWER: B\n{final_answer}"),
     )
 
     assert choices_marked_correct(new_state.choices) == (
