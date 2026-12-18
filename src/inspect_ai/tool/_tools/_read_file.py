@@ -1,3 +1,5 @@
+import re
+
 from inspect_ai.util import sandbox as sandbox_env
 from inspect_ai.util._sandbox.identity import (
     sandbox_identity_cwd,
@@ -6,6 +8,40 @@ from inspect_ai.util._sandbox.identity import (
 )
 
 from .._tool import Tool, ToolError, tool
+
+# awk reads an operand as a variable assignment when `=` follows an identifier, or a
+# namespaced `identifier::identifier` (gawk 5). A keyword name such as `BEGIN=1` is
+# refused instead, with a fatal error rather than a read, so the rule covers that too.
+_AWK_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)?=")
+
+
+def _awk_path_operand(file_path: str) -> str:
+    r"""Return a path that awk reads as a file operand rather than as an assignment.
+
+    awk reads an operand shaped like `name=value` as a variable assignment and then
+    reads no file, so a file named `report=2026.txt` came back empty and a missing one
+    looked like a successful empty read. The value may contain a slash
+    (`year=2026/report.txt` is still an assignment), and gawk 5 also accepts a
+    namespaced name. So the rule is the assignment shapes awk recognises: `=` after an
+    identifier, or after `identifier::identifier`. It also covers the keyword names:
+    awk reads no file for `BEGIN=1` either, it exits with a fatal error, so those names
+    could not be read at all before.
+
+    A Windows path is left alone. A share (`\\server\share\year=2026\a.txt`), a rooted
+    (`\year=2026\a.txt`) and a device (`\\?\C:\year=2026\a.txt`) path start with a
+    separator, so the rule does not apply at the first character. A drive path
+    (`C:\year=2026\a.txt`) and a drive-relative one (`C:year=2026\a.txt`) start with a
+    letter but the next character is a colon, not an equals sign. Prefixing any of them
+    would resolve it against the working directory instead of keeping it absolute, which
+    is why the test pins the decision rather than the effect; a POSIX box cannot show
+    the effect.
+
+    A leading `-` keeps the prefix this tool has always applied. A lone `-` is the case
+    that needs it: awk reads it as standard input, which is empty in a sandbox.
+    """
+    if file_path.startswith("-") or _AWK_ASSIGNMENT.match(file_path):
+        return f"./{file_path}"
+    return file_path
 
 
 @tool(parallel=True)
@@ -53,8 +89,7 @@ def read_file(
             awk_prog = f'NR >= {start} {{ printf "%d\\t%s\\n", NR, $0 }}'
 
         # Pure argv — no shell interpolation of file_path.
-        # Prefix with ./ if path starts with - to prevent awk option parsing.
-        safe_path = f"./{file_path}" if file_path.startswith("-") else file_path
+        safe_path = _awk_path_operand(file_path)
         sbox = sandbox_env(sandbox)
         result = await sbox.exec(
             cmd=["awk", awk_prog, safe_path],
