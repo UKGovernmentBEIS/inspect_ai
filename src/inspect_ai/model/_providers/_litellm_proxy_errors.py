@@ -15,8 +15,10 @@ import re
 from typing import Any
 
 from openai.types.chat import ChatCompletion
+from pydantic import JsonValue
 
 from .._model_output import ModelOutput, StopDetails
+from .._openai import CONTEXT_LENGTH_EXCEEDED_MESSAGE, openai_refusal_model_output
 
 CONTEXT_WINDOW_MARKERS = (
     "litellm.contextwindowexceedederror",
@@ -28,6 +30,7 @@ CONTEXT_WINDOW_MARKERS = (
     "exceeds the maximum number of tokens allowed",  # gemini
     "exceeded model token limit",  # moonshot
     "input_too_large",  # xai
+    "input length",  # deepinfra, bedrock
 )
 
 CONTENT_POLICY_MARKERS = ("litellm.contentpolicyviolationerror",)
@@ -41,7 +44,7 @@ XAI_REFUSAL_MARKERS = (
 )
 
 # the proxy appends routing details after the upstream message
-_TRAILER = re.compile(r"\n(model=|\nLiteLLM: model group )")
+_TRAILER = re.compile(r"\n+(?:model=|LiteLLM: model group )")
 # `litellm.BadRequestError: ContextWindowExceededError: ` ...
 _ERROR_CLASSES = re.compile(r"^(?:(?:litellm\.)?\w+Error:\s*)+")
 # `AnthropicError - `, `BedrockException: Context Window Error - `
@@ -49,8 +52,20 @@ _PROVIDER_PREFIX = re.compile(r"^\w+(?:Exception|Error)\b[^-{]*-\s*")
 _BYTES_REPR = re.compile(r"^b(['\"])(.*)\1$", re.DOTALL)
 
 
+def primary_error_message(message: str) -> str:
+    """Keep the primary error's class for matching, excluding any fallback errors."""
+    # A trailer inside a JSON-wrapped error has escaped newlines. Only
+    # normalize them for matching; upstream_message needs the original JSON.
+    return _TRAILER.split(message.replace(r"\n", "\n"), maxsplit=1)[0]
+
+
 def litellm_error_model_output(
-    model_name: str, message: str, xai: bool = False
+    model_name: str,
+    message: str,
+    xai: bool = False,
+    *,
+    code: str | None = None,
+    error_type: str | None = None,
 ) -> ModelOutput | None:
     """Model output for a context window or content policy error, else None.
 
@@ -59,13 +74,18 @@ def litellm_error_model_output(
         message: The proxy's error message.
         xai: The model is an xAI model, whose refusals are recognized by
             `XAI_REFUSAL_MARKERS`.
+        code: The SDK error code, if supplied.
+        error_type: The SDK error type, if supplied.
     """
-    lowered = message.lower()
+    primary = primary_error_message(message)
+    lowered = primary.lower()
     if any(marker in lowered for marker in CONTEXT_WINDOW_MARKERS):
+        content = upstream_message(message, fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE)
         return ModelOutput.from_content(
             model=model_name,
-            content=upstream_message(message),
+            content=content,
             stop_reason="model_length",
+            error=content,
         )
     policy_markers = CONTENT_POLICY_MARKERS + (XAI_REFUSAL_MARKERS if xai else ())
     if any(marker in lowered for marker in policy_markers):
@@ -76,7 +96,20 @@ def litellm_error_model_output(
             stop_reason="content_filter",
             stop_details=StopDetails(type="refusal", explanation=content),
         )
-    return None
+    # Use the shared OpenAI classifier directly. The inherited HTTP and
+    # stream handlers would re-scan str(ex) or ex.message including fallbacks.
+    return openai_refusal_model_output(
+        model_name,
+        code,
+        error_type,
+        primary,
+        upstream_message(
+            message,
+            fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE
+            if code == "context_length_exceeded"
+            else None,
+        ),
+    )
 
 
 def with_upstream_refusals(completion: ChatCompletion) -> ChatCompletion:
@@ -99,20 +132,52 @@ def with_upstream_refusals(completion: ChatCompletion) -> ChatCompletion:
     return completion.model_copy(update={"choices": choices})
 
 
-def upstream_message(message: str) -> str:
+def upstream_message(message: str, *, fallback: str | None = None) -> str:
     """The upstream provider's message within a LiteLLM error message.
 
     Removes the routing trailer, LiteLLM's error class and provider prefixes,
-    and the JSON (or bytes) wrapper of an upstream error body. Returns the
-    message unchanged if nothing is left.
+    and the JSON (or bytes) wrapper of an upstream error body. Returns
+    `fallback` when provided and nothing is left; otherwise returns the
+    trailer-stripped message so routing details are never preserved.
     """
-    text = _TRAILER.split(message, maxsplit=1)[0].strip()
+    without_trailer = _TRAILER.split(message, maxsplit=1)[0]
+    text = without_trailer.strip()
     text = _ERROR_CLASSES.sub("", text)
     text = _PROVIDER_PREFIX.sub("", text).strip()
     bytes_repr = _BYTES_REPR.match(text)
     if bytes_repr:
         text = bytes_repr.group(2)
-    return _json_error_message(text) or text or message
+    extracted = _json_error_message(text) or text
+    if extracted:
+        extracted = _TRAILER.split(extracted, maxsplit=1)[0].strip()
+    if extracted:
+        return extracted
+    if fallback is not None:
+        return fallback
+    return without_trailer
+
+
+def sanitize_litellm_error_response(
+    response: dict[str, JsonValue], fallback: str | None = None
+) -> dict[str, JsonValue]:
+    """Strip LiteLLM routing details from a recorded `ModelCall` error response."""
+
+    def _sanitize(key: str | None, value: JsonValue) -> JsonValue:
+        if isinstance(value, str):
+            if (
+                key in ("message", "body")
+                or _TRAILER.search(value)
+                or _ERROR_CLASSES.match(value)
+            ):
+                return upstream_message(value, fallback=fallback)
+            return value
+        if isinstance(value, list):
+            return [_sanitize(None, item) for item in value]
+        if isinstance(value, dict):
+            return {k: _sanitize(k, v) for k, v in value.items()}
+        return value
+
+    return {k: _sanitize(k, v) for k, v in response.items()}
 
 
 def _json_error_message(text: str) -> str | None:

@@ -2329,3 +2329,63 @@ def test_capture_refuses_a_bad_request_on_a_wire_without_a_trigger(
 ) -> None:
     with pytest.raises(ValueError, match="not captured on request"):
         capture("openai-chat", "bad_request", "non_streamed", directory=tmp_path)
+
+
+@skip_if_trio
+async def test_model_length_grpc_ok_partial_answer_has_no_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An in-band gRPC status=OK REASON_MAX_CONTEXT response must assert output.error is None."""
+    from .adapters import ADAPTERS
+    from .runner import _model_length
+    from .scenarios import SCENARIOS, SuiteTest
+
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    grok_adapter = next(a for a in ADAPTERS.values() if a.wire == "xai-grpc")
+    fixture = Fixture.model_validate(
+        {
+            "wire": "xai-grpc",
+            "case": "model_length",
+            "mode": "non_streamed",
+            "source": {
+                "kind": "recorded",
+                "date": "2026-12-07",
+                "model": "grok-4.3",
+                "sdk_version": "xai-sdk 1.21.0",
+            },
+            "response": {
+                "status": 200,
+                "headers": {},
+                "grpc": {
+                    "status": "OK",
+                    "message": {
+                        "id": "resp-max-context",
+                        "outputs": [
+                            {
+                                "finishReason": "REASON_MAX_CONTEXT",
+                                "message": {
+                                    "content": "Partial answer before context cap",
+                                    "role": "ROLE_ASSISTANT",
+                                },
+                            }
+                        ],
+                        "model": "grok-4.3",
+                        "usage": {
+                            "completionTokens": 5,
+                            "promptTokens": 100,
+                            "totalTokens": 105,
+                        },
+                    },
+                },
+            },
+        }
+    )
+    suite_test = SuiteTest(
+        adapter=grok_adapter,
+        scenario=SCENARIOS["model_length"],
+        mode="non_streamed",
+        fixture=fixture,
+        ok=None,
+        variant=None,
+    )
+    await _model_length(suite_test, monkeypatch)

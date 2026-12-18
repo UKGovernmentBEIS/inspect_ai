@@ -15,12 +15,22 @@ from pydantic import JsonValue
 from typing_extensions import NotRequired, TypedDict
 
 from inspect_ai._util.http import status_code_of
+from inspect_ai.model._model import ModelGenerateError
 
 PROVIDER_ERROR_KEY = "__inspect_provider_error__"
 """Reserved result key marking an RPC result as a forwardable provider error.
 
 Mirrored as a literal in the sandbox proxy; keep both in sync.
 """
+
+CONTEXT_LENGTH_EXCEEDED_CODE = "context_length_exceeded"
+"""Structured error code marking a provider-rejected oversized prompt.
+
+Mirrored as a literal in the sandbox proxy; keep both in sync.
+"""
+
+CONTEXT_LENGTH_EXCEEDED_MESSAGE = "Context length exceeded."
+"""Generic fallback message when a response filter clears a rejected overflow reply."""
 
 
 class BridgePolicyError(Exception):
@@ -32,6 +42,27 @@ class BridgePolicyError(Exception):
     """
 
     status_code = 400
+
+
+class BridgeContextLengthError(ModelGenerateError):
+    """A bridged request was rejected by the provider for exceeding its context window.
+
+    Providers convert context-window rejections into a `ModelOutput` with
+    `stop_reason="model_length"` and `error` set so Inspect's native agents can
+    observe them without catching provider-specific exceptions. Bridged
+    scaffolds speak a provider HTTP dialect where `model_length` renders as an
+    output-token limit (`max_tokens` / `length` / `MAX_TOKENS`), preventing
+    scaffolds such as Claude Code from triggering context compaction.
+
+    Raising this error lets the bridge forward a 400 overflow error in the
+    agent's own API dialect (Anthropic `prompt is too long`, OpenAI
+    `context_length_exceeded`, Google `INVALID_ARGUMENT`).
+    """
+
+    error_code = CONTEXT_LENGTH_EXCEEDED_CODE
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=400, provider_message=message)
 
 
 class ResponseFilterError(Exception):
@@ -47,6 +78,7 @@ class ProviderErrorPayload(TypedDict):
 
     status: int | None
     message: str
+    code: NotRequired[str]
     body: NotRequired[JsonValue]
 
 
@@ -69,6 +101,9 @@ def provider_error_payload(ex: Exception) -> ProviderErrorPayload:
 
     message = getattr(ex, "provider_message", None) or str(ex)
     payload = ProviderErrorPayload(status=status_code_of(ex), message=message)
+    error_code = getattr(ex, "error_code", None)
+    if isinstance(error_code, str) and error_code:
+        payload["code"] = error_code
 
     try:
         from openai import APIStatusError

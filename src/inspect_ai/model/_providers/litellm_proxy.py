@@ -20,6 +20,7 @@ from openai.types.chat import (
     ChatCompletionMessageParam,
     ChatCompletionToolParam,
 )
+from pydantic import JsonValue
 from typing_extensions import override
 
 from inspect_ai._util.error import PrerequisiteError
@@ -51,10 +52,10 @@ from .._model_output import (
     usage_input_tokens,
 )
 from .._openai import (
+    CONTEXT_LENGTH_EXCEEDED_MESSAGE,
     OpenAIResponseError,
     chat_choices_from_openai,
     openai_chat_completion_stream_final,
-    openai_refusal_model_output,
     record_chat_completion_chunks,
 )
 from .._openai_models import is_gpt_5_model, is_o_series_model
@@ -88,6 +89,8 @@ from ._litellm_proxy_caching import (
 )
 from ._litellm_proxy_errors import (
     litellm_error_model_output,
+    primary_error_message,
+    sanitize_litellm_error_response,
     upstream_message,
     with_upstream_refusals,
 )
@@ -962,7 +965,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                     result = (result, failed_call)
             output = result[0] if isinstance(result, tuple) else result
             message, param = (
-                (_error_message(output), output.param)
+                (primary_error_message(_error_message(output)), output.param)
                 if isinstance(output, BadRequestError)
                 else (None, None)
             )
@@ -1255,24 +1258,32 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     @override
     def handle_bad_request(self, ex: APIStatusError) -> ModelOutput | Exception:
         message = _error_message(ex)
-        if _ADAPTIVE_THINKING_REQUIRED.search(message):
+        primary = primary_error_message(message)
+        if _ADAPTIVE_THINKING_REQUIRED.search(primary):
             return self._adaptive_thinking_error(message)
-        if _PREFILL_REJECTED.search(message):
+        if _PREFILL_REJECTED.search(primary):
             return PrefillNotSupportedError(self.service_model_name(), message)
         output = litellm_error_model_output(
-            self.service_model_name(), message, xai=self._vendor == "grok"
+            self.service_model_name(),
+            message,
+            xai=self._vendor == "grok",
+            code=ex.code,
+            error_type=ex.type,
         )
-        if output is None:
-            # the base class's message heuristics, recording the upstream
-            # message rather than LiteLLM's wrapping of it
-            output = openai_refusal_model_output(
-                self.service_model_name(),
-                ex.code,
-                ex.type,
-                message,
-                upstream_message(message),
+        return output if output is not None else ex
+
+    @override
+    def sanitize_error_response(
+        self, response: dict[str, JsonValue], handled: ModelOutput | Exception
+    ) -> dict[str, JsonValue]:
+        if isinstance(handled, ModelOutput):
+            fallback = (
+                CONTEXT_LENGTH_EXCEEDED_MESSAGE
+                if handled.stop_reason == "model_length"
+                else None
             )
-        return output if output is not None else super().handle_bad_request(ex)
+            return sanitize_litellm_error_response(response, fallback=fallback)
+        return response
 
     def _adaptive_thinking_error(self, message: str) -> PrerequisiteError:
         """The upstream Claude model rejected the extended thinking LiteLLM sent.
@@ -1302,23 +1313,26 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     def handle_stream_error(
         self, ex: APIError | OpenAIResponseError
     ) -> ModelOutput | None:
-        # status, validation and connection errors keep their retry handling;
-        # a 403 is never retried, and the Responses path sends it here rather
-        # than to handle_bad_request (e.g. an xAI refusal)
-        if isinstance(ex, PermissionDeniedError) or not isinstance(
+        if isinstance(ex, OpenAIResponseError):
+            message, code, error_type = ex.message, ex.code, None
+        elif isinstance(ex, PermissionDeniedError):
+            # Responses sends HTTP 403 here. Only match LiteLLM/xAI markers:
+            # a blocked API key, for example, is not a refusal.
+            message, code, error_type = _error_message(ex), None, None
+        elif isinstance(
             ex, APIStatusError | APIResponseValidationError | APIConnectionError
         ):
-            message = (
-                ex.message
-                if isinstance(ex, OpenAIResponseError)
-                else _error_message(ex)
-            )
-            output = litellm_error_model_output(
-                self.service_model_name(), message, xai=self._vendor == "grok"
-            )
-            if output is not None:
-                return output
-        return super().handle_stream_error(ex)
+            # Keep the SDK's retry handling for these errors.
+            return None
+        else:
+            message, code, error_type = _error_message(ex), ex.code, ex.type
+        return litellm_error_model_output(
+            self.service_model_name(),
+            message,
+            xai=self._vendor == "grok",
+            code=code,
+            error_type=error_type,
+        )
 
 
 class PrefillNotSupportedError(RuntimeError):

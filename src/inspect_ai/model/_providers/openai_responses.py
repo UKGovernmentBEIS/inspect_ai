@@ -13,6 +13,7 @@ from openai import (
     AsyncOpenAI,
     BadRequestError,
     NotGiven,
+    UnprocessableEntityError,
 )
 from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.responses import (
@@ -33,6 +34,7 @@ from openai.types.responses import (
     ResponseTextDeltaEvent,
     ToolParam,
 )
+from pydantic import JsonValue
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -159,6 +161,10 @@ async def generate_responses(
     handle_bad_request: Callable[[APIStatusError], ModelOutput | Exception]
     | None = None,
     handle_stream_error: Callable[[APIError | OpenAIResponseError], ModelOutput | None]
+    | None = None,
+    sanitize_error_response: Callable[
+        [dict[str, JsonValue], ModelOutput | Exception], dict[str, JsonValue]
+    ]
     | None = None,
     model_family: str | None = None,
     streaming: bool = False,
@@ -353,18 +359,33 @@ async def generate_responses(
                 metadata=dict(response_metadata) if response_metadata else None,
                 response_id=model_response.id,
             ), model_call
-        except BadRequestError as e:
-            model_call.set_error(
-                as_error_response(e.body), http_hooks.end_request(request_id)
-            )
+        except (BadRequestError, UnprocessableEntityError) as e:
+            duration = http_hooks.end_request(request_id)
             handled = (
                 handle_bad_request(e)
                 if handle_bad_request
                 else openai_handle_bad_request(model_name, e)
             )
+            error_response = as_error_response(e.body)
+            if sanitize_error_response is not None:
+                error_response = sanitize_error_response(error_response, handled)
+            model_call.set_error(error_response, duration)
             stream_state.settle(handled)
             return handled, model_call
         except (APIError, OpenAIResponseError) as e:
+            if isinstance(e, APIStatusError) and e.status_code == 413:
+                duration = http_hooks.end_request(request_id)
+                handled = (
+                    handle_bad_request(e)
+                    if handle_bad_request
+                    else openai_handle_bad_request(model_name, e)
+                )
+                error_response = as_error_response(e.body)
+                if sanitize_error_response is not None:
+                    error_response = sanitize_error_response(error_response, handled)
+                model_call.set_error(error_response, duration)
+                stream_state.settle(handled)
+                return handled, model_call
             # intentionally also catches the terminal `model_response.error` raise
             # above, so recognized block codes convert on every path (streaming,
             # non-streaming, background, batch); unrecognized codes return None
@@ -386,9 +407,10 @@ async def generate_responses(
                 if isinstance(e, APIError)
                 else dict(code=e.code, message=e.message)
             )
-            model_call.set_error(
-                as_error_response(error_body), http_hooks.end_request(request_id)
-            )
+            error_response = as_error_response(error_body)
+            if sanitize_error_response is not None:
+                error_response = sanitize_error_response(error_response, output)
+            model_call.set_error(error_response, http_hooks.end_request(request_id))
             stream_state.settle(output)
             return output, model_call
 

@@ -39,7 +39,10 @@ from inspect_ai.agent._agent import AgentState
 from inspect_ai.agent._bridge import bridge as bridge_module
 from inspect_ai.agent._bridge import util as bridge_util
 from inspect_ai.agent._bridge._errors import (
+    CONTEXT_LENGTH_EXCEEDED_CODE,
+    CONTEXT_LENGTH_EXCEEDED_MESSAGE,
     PROVIDER_ERROR_KEY,
+    BridgeContextLengthError,
     ResponseFilterError,
     provider_error_payload,
 )
@@ -52,6 +55,7 @@ from inspect_ai.agent._bridge.sandbox.service import (
     _forward_provider_errors,
 )
 from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
+from inspect_ai.agent._bridge.types import AgentBridge
 from inspect_ai.dataset import Sample
 from inspect_ai.event import Event, ModelEvent, SampleLimitEvent
 from inspect_ai.event._tool import ToolEvent
@@ -3447,3 +3451,745 @@ def test_enclosing_time_limit_during_bridge_shutdown_wins(
     [error] = outcome.outer_errors
     assert error is not None and error.type == "time"
     _assert_error_replies(outcome.replies)
+
+
+# ---------- Rejected oversized prompts (context length overflow) ----------
+
+
+def test_provider_error_payload_preserves_context_length_code() -> None:
+    ex = BridgeContextLengthError("prompt is too long: 528239 tokens > 200000 maximum")
+    payload = provider_error_payload(ex)
+    assert payload == {
+        "status": 400,
+        "message": "prompt is too long: 528239 tokens > 200000 maximum",
+        "code": CONTEXT_LENGTH_EXCEEDED_CODE,
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("dialect", "json_data"),
+    [
+        (
+            "anthropic",
+            {
+                "model": "inspect",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+        (
+            "completions",
+            {
+                "model": "inspect",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+        (
+            "responses",
+            {
+                "model": "inspect",
+                "input": "hi",
+            },
+        ),
+        (
+            "google",
+            {
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            },
+        ),
+    ],
+)
+async def test_bridge_forwards_rejected_model_length_as_context_overflow_error(
+    dialect: str, json_data: dict[str, JsonValue]
+) -> None:
+    """A provider-rejected prompt (model_length + error) becomes a 400 overflow error."""
+    from inspect_ai.agent._bridge.anthropic_api import inspect_anthropic_api_request
+    from inspect_ai.agent._bridge.completions import inspect_completions_api_request
+    from inspect_ai.agent._bridge.google_api import inspect_google_api_request
+    from inspect_ai.agent._bridge.responses import inspect_responses_api_request
+    from inspect_ai.model._providers._litellm_proxy_errors import (
+        litellm_error_model_output,
+    )
+
+    overflow_msg = "prompt is too long: 528239 tokens > 200000 maximum"
+    overflow_output = litellm_error_model_output(
+        "mockllm/model",
+        f"litellm.ContextWindowExceededError: AnthropicError - {overflow_msg}"
+        "\nmodel=primary. context_window_fallbacks=['backup']."
+        "\n\nLiteLLM: model group 'primary' failed. litellm.ContentPolicyViolationError: blocked",
+    )
+    assert overflow_output is not None
+    assert overflow_output.error == overflow_msg
+    model = get_model("mockllm/model", custom_outputs=[overflow_output])
+    bridge = SandboxAgentBridge(
+        state=AgentState(messages=[]),
+        filter=None,
+        retry_refusals=None,
+        compaction=None,
+        port=13131,
+        model=None,
+        model_aliases={"inspect": model},
+    )
+
+    async def call_dialect(
+        json_data: dict[str, JsonValue], headers: dict[str, str] | None = None
+    ) -> dict[str, JsonValue]:
+        if dialect == "anthropic":
+            res_a = await inspect_anthropic_api_request(
+                json_data, headers, {}, {}, bridge
+            )
+            return cast(dict[str, JsonValue], res_a.model_dump(mode="json"))
+        if dialect == "completions":
+            res_c = await inspect_completions_api_request(json_data, headers, bridge)
+            return cast(dict[str, JsonValue], res_c.model_dump(mode="json"))
+        if dialect == "responses":
+            res_r = await inspect_responses_api_request(
+                json_data, headers, {}, {}, bridge
+            )
+            return cast(dict[str, JsonValue], res_r.model_dump(mode="json"))
+        res_g = await inspect_google_api_request(
+            json_data, {}, {}, bridge, requested_model="inspect"
+        )
+        return cast(dict[str, JsonValue], res_g)
+
+    wrapped = _forward_provider_errors(call_dialect, bridge)
+    result = await wrapped(json_data, None)
+
+    assert PROVIDER_ERROR_KEY in result
+    assert result[PROVIDER_ERROR_KEY] == {
+        "status": 400,
+        "message": overflow_msg,
+        "code": CONTEXT_LENGTH_EXCEEDED_CODE,
+    }
+
+
+@pytest.mark.anyio
+async def test_bridge_preserves_in_band_model_length_without_error() -> None:
+    """In-band context-window truncation (error=None, e.g. Bedrock/Grok) stays a normal reply."""
+    from inspect_ai.agent._bridge.anthropic_api import inspect_anthropic_api_request
+
+    truncated_output = ModelOutput.from_content(
+        model="mockllm/model",
+        content="Partial generated answer before hitting window",
+        stop_reason="model_length",
+    )
+    assert truncated_output.error is None
+    model = get_model("mockllm/model", custom_outputs=[truncated_output])
+    bridge = SandboxAgentBridge(
+        state=AgentState(messages=[]),
+        filter=None,
+        retry_refusals=None,
+        compaction=None,
+        port=13131,
+        model=None,
+        model_aliases={"inspect": model},
+    )
+
+    async def call_anthropic(
+        json_data: dict[str, JsonValue], headers: dict[str, str] | None = None
+    ) -> dict[str, JsonValue]:
+        res = await inspect_anthropic_api_request(json_data, headers, {}, {}, bridge)
+        return cast(dict[str, JsonValue], res.model_dump(mode="json"))
+
+    wrapped = _forward_provider_errors(call_anthropic, bridge)
+    result = await wrapped(
+        {
+            "model": "inspect",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        None,
+    )
+
+    assert PROVIDER_ERROR_KEY not in result
+    assert result["stop_reason"] == "max_tokens"
+
+
+def test_rejected_model_length_providers_set_error_field() -> None:
+    """Rejected-request model_length conversions set `error` across providers."""
+    from inspect_ai.model._openai import openai_refusal_model_output
+    from inspect_ai.model._providers._litellm_proxy_errors import (
+        litellm_error_model_output,
+    )
+
+    openai_out = openai_refusal_model_output(
+        "gpt-4o",
+        code="context_length_exceeded",
+        error_type="invalid_request_error",
+        message="This model's maximum context length is 128000 tokens.",
+    )
+    assert openai_out is not None
+    assert openai_out.stop_reason == "model_length"
+    assert openai_out.error is not None
+
+    # Content-policy refusals are not context overflows and keep error=None.
+    refusal_out = openai_refusal_model_output(
+        "gpt-4o",
+        code="content_policy_violation",
+        error_type="invalid_request_error",
+        message="Blocked by policy",
+    )
+    assert refusal_out is not None
+    assert refusal_out.stop_reason == "content_filter"
+    assert refusal_out.error is None
+
+    litellm_out = litellm_error_model_output(
+        "openai/gpt-4o",
+        "litellm.ContextWindowExceededError: litellm.BadRequestError: OpenAIException - "
+        "This model's maximum context length is 128000 tokens.\n"
+        "model=gpt-4o api_base=https://internal.proxy.example",
+    )
+    assert litellm_out is not None
+    assert litellm_out.stop_reason == "model_length"
+    assert litellm_out.error == "This model's maximum context length is 128000 tokens."
+    assert litellm_out.error == litellm_out.message.text
+    assert "api_base=" not in litellm_out.error
+    assert "litellm." not in litellm_out.error
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("dialect", "json_data"),
+    [
+        (
+            "anthropic",
+            {
+                "model": "inspect",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+        (
+            "completions",
+            {
+                "model": "inspect",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+        (
+            "responses",
+            {
+                "model": "inspect",
+                "input": "hi",
+            },
+        ),
+        (
+            "google",
+            {
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            },
+        ),
+    ],
+)
+async def test_in_process_bridge_preserves_model_length_reply(
+    dialect: str, json_data: dict[str, JsonValue]
+) -> None:
+    """In-process bridges preserve existing SDK replies for rejected model_length outputs."""
+    from inspect_ai.agent._bridge.anthropic_api import inspect_anthropic_api_request
+    from inspect_ai.agent._bridge.completions import inspect_completions_api_request
+    from inspect_ai.agent._bridge.google_api import inspect_google_api_request
+    from inspect_ai.agent._bridge.responses import inspect_responses_api_request
+
+    overflow_msg = "prompt is too long: 528239 tokens > 200000 maximum"
+    overflow_output = ModelOutput.from_content(
+        model="mockllm/model",
+        content=overflow_msg,
+        stop_reason="model_length",
+        error=overflow_msg,
+    )
+    model = get_model("mockllm/model", custom_outputs=[overflow_output])
+    bridge = AgentBridge(
+        state=AgentState(messages=[]),
+        model_aliases={"inspect": model},
+    )
+
+    if dialect == "anthropic":
+        res_a = await inspect_anthropic_api_request(json_data, None, {}, {}, bridge)
+        assert res_a.stop_reason == "max_tokens"
+    elif dialect == "completions":
+        res_c = await inspect_completions_api_request(json_data, None, bridge)
+        assert res_c.choices[0].finish_reason == "length"
+    elif dialect == "responses":
+        res_r = await inspect_responses_api_request(json_data, None, {}, {}, bridge)
+        assert res_r.output_text == overflow_msg
+    else:
+        res_g = await inspect_google_api_request(
+            json_data, {}, {}, bridge, requested_model="inspect"
+        )
+        candidates = cast(list[dict[str, Any]], res_g["candidates"])
+        assert candidates[0]["finishReason"] == "MAX_TOKENS"
+
+
+@pytest.mark.anyio
+async def test_sandbox_bridge_empty_response_filter_edit_uses_generic_overflow_message() -> (
+    None
+):
+    """Clearing the reply in a response_filter forwards a generic message, never raw `error`."""
+    from inspect_ai.agent._bridge.anthropic_api import inspect_anthropic_api_request
+
+    overflow_output = ModelOutput.from_content(
+        model="mockllm/model",
+        content="prompt is too long: 528239 tokens > 200000 maximum",
+        stop_reason="model_length",
+        error="internal routing detail that must not leak",
+    )
+    model = get_model("mockllm/model", custom_outputs=[overflow_output])
+
+    async def clear_reply(
+        _model: Model, output: ModelOutput, _generate_input: GenerateInput
+    ) -> ModelOutput:
+        cleared = output.model_copy(deep=True)
+        cleared.choices[0].message.content = ""
+        return cleared
+
+    bridge = SandboxAgentBridge(
+        state=AgentState(messages=[]),
+        filter=None,
+        retry_refusals=None,
+        compaction=None,
+        port=13131,
+        model=None,
+        model_aliases={"inspect": model},
+        response_filter=clear_reply,
+    )
+
+    async def call_anthropic(
+        json_data: dict[str, JsonValue], headers: dict[str, str] | None = None
+    ) -> dict[str, JsonValue]:
+        res = await inspect_anthropic_api_request(json_data, headers, {}, {}, bridge)
+        return cast(dict[str, JsonValue], res.model_dump(mode="json"))
+
+    wrapped = _forward_provider_errors(call_anthropic, bridge)
+    result = await wrapped(
+        {
+            "model": "inspect",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        None,
+    )
+
+    assert result[PROVIDER_ERROR_KEY] == {
+        "status": 400,
+        "message": CONTEXT_LENGTH_EXCEEDED_MESSAGE,
+        "code": CONTEXT_LENGTH_EXCEEDED_CODE,
+    }
+
+
+@pytest.mark.anyio
+async def test_litellm_proxy_sanitizes_logged_model_call_and_fallthrough_overflows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LiteLLM routing details stay out of both ModelOutput and logged ModelCall."""
+    from openai import (
+        APIError,
+        APIStatusError,
+        BadRequestError,
+        UnprocessableEntityError,
+    )
+
+    from inspect_ai.model._openai import OpenAIResponseError
+    from inspect_ai.model._providers._litellm_proxy_errors import (
+        litellm_error_model_output,
+        sanitize_litellm_error_response,
+    )
+    from inspect_ai.model._providers.litellm_proxy import LiteLLMProxyAPI
+
+    secret_trailer = (
+        "\nmodel=internal/claude-secret api_base=https://secret-internal.example/v1"
+        "\n\nLiteLLM: model group secret-group"
+    )
+
+    # 1. Empty-after-stripping, single-newline, and JSON-wrapped trailers are sanitized.
+    empty_stripped = litellm_error_model_output(
+        "claude-test",
+        f"litellm.ContextWindowExceededError: {secret_trailer}",
+    )
+    assert empty_stripped is not None
+    assert empty_stripped.stop_reason == "model_length"
+    assert empty_stripped.error == CONTEXT_LENGTH_EXCEEDED_MESSAGE
+    assert empty_stripped.completion == CONTEXT_LENGTH_EXCEEDED_MESSAGE
+    assert "api_base=" not in empty_stripped.error
+    assert "secret-group" not in empty_stripped.error
+
+    single_nl = litellm_error_model_output(
+        "claude-test",
+        "litellm.ContextWindowExceededError: AnthropicError - prompt is too long\n"
+        "LiteLLM: model group secret-group",
+    )
+    assert single_nl is not None
+    assert single_nl.error == "prompt is too long"
+    assert "secret-group" not in single_nl.error
+
+    json_wrapped_raw = (
+        "litellm.ContextWindowExceededError: AnthropicException - "
+        '{"error": {"message": "prompt is too long\\nmodel=internal/claude-secret '
+        'api_base=https://secret-internal.example/v1\\nLiteLLM: model group secret-group"}}'
+    )
+    json_wrapped = litellm_error_model_output("claude-test", json_wrapped_raw)
+    assert json_wrapped is not None
+    assert json_wrapped.error == "prompt is too long"
+    sanitized_json_resp = sanitize_litellm_error_response(
+        {"message": json_wrapped_raw}, fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE
+    )
+    assert sanitized_json_resp == {"message": "prompt is too long"}
+
+    # 2. Fallthrough heuristic (`input length`) in handle_bad_request strips routing details.
+    api = LiteLLMProxyAPI(
+        model_name="deepinfra/llama",
+        base_url="http://proxy.local/v1",
+        api_key="test-key",
+        model_info=False,
+    )
+    fallthrough_msg = (
+        "litellm.BadRequestError: DeepInfraException - "
+        f"Requested input length 90000 exceeds maximum 32768{secret_trailer}"
+    )
+    req = httpx2.Request("POST", "http://proxy.local/v1/chat/completions")
+    fallthrough_ex = BadRequestError(
+        f"Error code: 400 - {fallthrough_msg}",
+        response=httpx2.Response(400, request=req),
+        body={
+            "message": fallthrough_msg,
+            "type": "invalid_request_error",
+            "code": "400",
+        },
+    )
+    handled = api.handle_bad_request(fallthrough_ex)
+    assert isinstance(handled, ModelOutput)
+    assert handled.stop_reason == "model_length"
+    assert handled.error == "Requested input length 90000 exceeds maximum 32768"
+    assert handled.completion == handled.error
+
+    # Mid-stream DeepInfra `input length` error also converts and strips routing details.
+    deepinfra_stream_ex = APIError(
+        fallthrough_msg,
+        req,
+        body={
+            "message": fallthrough_msg,
+            "type": "invalid_request_error",
+            "code": "400",
+        },
+    )
+    deepinfra_stream_out = api.handle_stream_error(deepinfra_stream_ex)
+    assert deepinfra_stream_out is not None
+    assert deepinfra_stream_out.stop_reason == "model_length"
+    assert (
+        deepinfra_stream_out.error
+        == "Requested input length 90000 exceeds maximum 32768"
+    )
+    assert "api_base=" not in deepinfra_stream_out.error
+
+    # 3. Chat Completions (non-stream 400 & mid-stream APIError) sanitize ModelCall.response.
+    overflow_msg = (
+        "litellm.ContextWindowExceededError: litellm.BadRequestError: AnthropicError - "
+        f"prompt is too long: 250000 tokens > 200000 maximum{secret_trailer}"
+    )
+    bad_req = BadRequestError(
+        f"Error code: 400 - {overflow_msg}",
+        response=httpx2.Response(400, request=req),
+        body={"message": overflow_msg, "type": "invalid_request_error", "code": "400"},
+    )
+
+    async def fail_chat(*_args: Any, **_kwargs: Any) -> Any:
+        raise bad_req
+
+    monkeypatch.setattr(api, "_generate_completion", fail_chat)
+    chat_result = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+    )
+    assert isinstance(chat_result, tuple)
+    chat_out, chat_call = chat_result
+    assert isinstance(chat_out, ModelOutput)
+    assert chat_out.error == "prompt is too long: 250000 tokens > 200000 maximum"
+    serialized_chat_call = chat_call.model_dump_json()
+    for secret in (
+        "api_base=",
+        "claude-secret",
+        "secret-group",
+        "LiteLLM: model group",
+    ):
+        assert secret not in serialized_chat_call
+
+    stream_err = APIError(
+        overflow_msg,
+        req,
+        body={"message": overflow_msg, "type": "invalid_request_error", "code": "400"},
+    )
+
+    async def fail_chat_stream(*_args: Any, **_kwargs: Any) -> Any:
+        raise stream_err
+
+    monkeypatch.setattr(api, "_generate_completion", fail_chat_stream)
+    stream_result = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+    )
+    assert isinstance(stream_result, tuple)
+    _, stream_call = stream_result
+    serialized_stream_call = stream_call.model_dump_json()
+    for secret in (
+        "api_base=",
+        "claude-secret",
+        "secret-group",
+        "LiteLLM: model group",
+    ):
+        assert secret not in serialized_stream_call
+
+    # 4. Responses API (BadRequestError & OpenAIResponseError) sanitize ModelCall.response.
+    responses_api = LiteLLMProxyAPI(
+        model_name="openai/gpt-5",
+        base_url="http://proxy.local/v1",
+        api_key="test-key",
+        responses_api=True,
+        model_info=False,
+    )
+
+    async def fail_responses_bad_req(*_args: Any, **_kwargs: Any) -> Any:
+        raise bad_req
+
+    monkeypatch.setattr(
+        responses_api.client.responses, "create", fail_responses_bad_req
+    )
+    resp_result = await responses_api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+    )
+    assert isinstance(resp_result, tuple)
+    resp_out, resp_call = resp_result
+    assert isinstance(resp_out, ModelOutput)
+    assert resp_out.error == "prompt is too long: 250000 tokens > 200000 maximum"
+    serialized_resp_call = resp_call.model_dump_json()
+    for secret in (
+        "api_base=",
+        "claude-secret",
+        "secret-group",
+        "LiteLLM: model group",
+    ):
+        assert secret not in serialized_resp_call
+
+    async def fail_responses_stream_err(*_args: Any, **_kwargs: Any) -> Any:
+        raise OpenAIResponseError("invalid_request_error", overflow_msg)
+
+    monkeypatch.setattr(
+        responses_api.client.responses, "create", fail_responses_stream_err
+    )
+    resp_stream_result = await responses_api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+    )
+    assert isinstance(resp_stream_result, tuple)
+    _, resp_stream_call = resp_stream_result
+    serialized_resp_stream_call = resp_stream_call.model_dump_json()
+    for secret in (
+        "api_base=",
+        "claude-secret",
+        "secret-group",
+        "LiteLLM: model group",
+    ):
+        assert secret not in serialized_resp_stream_call
+
+    # 5. Responses API HTTP 413 and 422 overflows also convert and sanitize ModelCall.
+    for status_err in (
+        APIStatusError(
+            f"Error code: 413 - {overflow_msg}",
+            response=httpx2.Response(413, request=req),
+            body={
+                "message": overflow_msg,
+                "type": "invalid_request_error",
+                "code": "413",
+            },
+        ),
+        UnprocessableEntityError(
+            f"Error code: 422 - {overflow_msg}",
+            response=httpx2.Response(422, request=req),
+            body={
+                "message": overflow_msg,
+                "type": "invalid_request_error",
+                "code": "422",
+            },
+        ),
+    ):
+
+        async def fail_responses_status(
+            *_args: Any, _err: Exception = status_err, **_kwargs: Any
+        ) -> Any:
+            raise _err
+
+        monkeypatch.setattr(
+            responses_api.client.responses, "create", fail_responses_status
+        )
+        status_result = await responses_api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+        assert isinstance(status_result, tuple)
+        status_out, status_call = status_result
+        assert isinstance(status_out, ModelOutput)
+        assert status_out.stop_reason == "model_length"
+        assert status_out.error == "prompt is too long: 250000 tokens > 200000 maximum"
+        serialized_status_call = status_call.model_dump_json()
+        for secret in (
+            "api_base=",
+            "claude-secret",
+            "secret-group",
+            "LiteLLM: model group",
+        ):
+            assert secret not in serialized_status_call
+
+
+def test_provider_overflow_handlers_extract_structured_message_and_ignore_output_param_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Structured error messages are preferred and output-param errors do not set `error`."""
+    from openai import APIStatusError as OpenAIAPIStatusError
+
+    from inspect_ai.model._providers.cloudflare import CloudFlareAPI
+    from inspect_ai.model._providers.deepseek import DeepSeekAPI
+    from inspect_ai.model._providers.moonshot import MoonshotAPI
+    from inspect_ai.model._providers.together import TogetherAIAPI
+    from inspect_ai.model._providers.vllm import VLLMAPI
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setenv("MOONSHOT_API_KEY", "test-key")
+    monkeypatch.setenv("CLOUDFLARE_API_KEY", "test-key")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-1")
+    monkeypatch.setenv("TOGETHER_API_KEY", "test-key")
+
+    req = httpx2.Request("POST", "https://api.example/v1/chat/completions")
+
+    # DeepSeek prefers structured body message over full SDK exception metadata.
+    ds_msg = "This model's maximum context length is 65536 tokens."
+    ds_ex = OpenAIAPIStatusError(
+        f"Error code: 400 - {ds_msg} (debug_trace=secret)",
+        response=httpx2.Response(400, request=req),
+        body={"error": {"message": ds_msg, "type": "invalid_request_error"}},
+    )
+    ds_out = DeepSeekAPI(model_name="deepseek-v4-flash").handle_bad_request(ds_ex)
+    assert isinstance(ds_out, ModelOutput)
+    assert ds_out.error == ds_msg
+    assert ds_out.completion == ds_msg
+
+    # Moonshot prefers structured body message.
+    ms_msg = "Your request exceeded model token limit: 262144"
+    ms_ex = OpenAIAPIStatusError(
+        f"Error code: 400 - {ms_msg} (debug_trace=secret)",
+        response=httpx2.Response(400, request=req),
+        body={"error": {"message": ms_msg}},
+    )
+    ms_out = MoonshotAPI(model_name="kimi-k3").handle_bad_request(ms_ex)
+    assert isinstance(ms_out, ModelOutput)
+    assert ms_out.error == ms_msg
+
+    # Cloudflare extracts structured message or uses generic fallback (never raw str(ex)).
+    cf_msg = "Prompt exceeds context window limit"
+    cf_ex = OpenAIAPIStatusError(
+        f"Error code: 413 - {cf_msg} (account_meta=secret)",
+        response=httpx2.Response(413, request=req),
+        body={"errors": [{"message": cf_msg}]},
+    )
+    cf_api = CloudFlareAPI(model_name="@cf/meta/llama-3.3-70b-instruct-fp8-fast")
+    cf_out = cf_api.handle_bad_request(cf_ex)
+    assert isinstance(cf_out, ModelOutput)
+    assert cf_out.error == cf_msg
+
+    cf_unstructured = OpenAIAPIStatusError(
+        "Error code: 413 - exceeds context window limit (raw_meta=secret)",
+        response=httpx2.Response(413, request=req),
+        body=None,
+    )
+    cf_fallback_out = cf_api.handle_bad_request(cf_unstructured)
+    assert isinstance(cf_fallback_out, ModelOutput)
+    assert cf_fallback_out.error == CONTEXT_LENGTH_EXCEEDED_MESSAGE
+
+    # Together: output-param validation errors keep error=None; real overflow sets error.
+    together_api = TogetherAIAPI(model_name="meta-llama/Llama-3.1-8B-Instruct")
+    for param_msg in (
+        "max_new_tokens must be positive",
+        "max_new_tokens must be <= 2048",
+        "max_new_tokens exceeds the maximum output token limit",
+    ):
+        together_param_ex = OpenAIAPIStatusError(
+            param_msg,
+            response=httpx2.Response(
+                400,
+                request=req,
+                json={"message": param_msg, "debug_meta": "secret"},
+            ),
+            body={"message": param_msg, "debug_meta": "secret"},
+        )
+        together_param_out = together_api.handle_bad_request(together_param_ex)
+        assert isinstance(together_param_out, ModelOutput)
+        assert together_param_out.stop_reason == "model_length"
+        assert together_param_out.error is None
+        assert together_param_out.completion == param_msg
+        assert "debug_meta" not in together_param_out.completion
+
+    together_flat_unstructured = OpenAIAPIStatusError(
+        "context length exceeded (meta=secret)",
+        response=httpx2.Response(
+            400,
+            request=req,
+            json={"detail": "secret_internal_meta"},
+        ),
+        body={"detail": "secret_internal_meta"},
+    )
+    together_flat_out = together_api.handle_bad_request(together_flat_unstructured)
+    assert isinstance(together_flat_out, ModelOutput)
+    assert together_flat_out.error == CONTEXT_LENGTH_EXCEEDED_MESSAGE
+    assert "secret_internal_meta" not in together_flat_out.completion
+
+    together_overflow_msg = (
+        "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 32768."
+    )
+    together_overflow_ex = OpenAIAPIStatusError(
+        together_overflow_msg,
+        response=httpx2.Response(
+            400,
+            request=req,
+            json={"error": {"message": together_overflow_msg}},
+        ),
+        body={"message": together_overflow_msg},
+    )
+    together_overflow_out = together_api.handle_bad_request(together_overflow_ex)
+    assert isinstance(together_overflow_out, ModelOutput)
+    assert together_overflow_out.stop_reason == "model_length"
+    assert together_overflow_out.error == together_overflow_msg
+
+    # vLLM: output-param error keeps error=None; context-overflow error sets error.
+    vllm_api = VLLMAPI(
+        model_name="meta-llama/Llama-3.1-8B-Instruct",
+        base_url="http://localhost:8000/v1",
+        api_key="test-key",
+    )
+    vllm_param_ex = OpenAIAPIStatusError(
+        "max_tokens must be at least 1, got 0.",
+        response=httpx2.Response(400, request=req),
+        body={"message": "max_tokens must be at least 1, got 0."},
+    )
+    vllm_param_out = vllm_api.handle_bad_request(vllm_param_ex)
+    assert isinstance(vllm_param_out, ModelOutput)
+    assert vllm_param_out.stop_reason == "model_length"
+    assert vllm_param_out.error is None
+
+    vllm_overflow_ex = OpenAIAPIStatusError(
+        "max_tokens must be at least 1, got -12.",
+        response=httpx2.Response(400, request=req),
+        body={"message": "max_tokens must be at least 1, got -12."},
+    )
+    vllm_overflow_out = vllm_api.handle_bad_request(vllm_overflow_ex)
+    assert isinstance(vllm_overflow_out, ModelOutput)
+    assert vllm_overflow_out.stop_reason == "model_length"
+    assert vllm_overflow_out.error == "max_tokens must be at least 1, got -12."

@@ -311,7 +311,7 @@ async def _empty_stream(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> Non
 
 async def _no_retry(
     test: SuiteTest, monkeypatch: pytest.MonkeyPatch, stop_reason: str
-) -> None:
+) -> ModelOutput:
     """Rows 7 and 8: an output with `stop_reason`, no exception, no retry."""
     with recorded_retries(monkeypatch) as retries:
         outputs, player = await generate(
@@ -320,6 +320,7 @@ async def _no_retry(
     assert outputs[0].stop_reason == stop_reason
     assert retries == []
     assert player.requests == 1
+    return outputs[0]
 
 
 async def _bad_request(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -339,7 +340,15 @@ async def _content_filter(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 async def _model_length(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
-    await _no_retry(test, monkeypatch, "model_length")
+    output = await _no_retry(test, monkeypatch, "model_length")
+    grpc = test.fixture.response.grpc
+    rejected = (grpc is not None and grpc.status != "OK") or (
+        test.fixture.response.status or 0
+    ) >= 400
+    if rejected:
+        assert output.error is not None and output.error.strip()
+    else:
+        assert output.error is None
 
 
 async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -349,6 +358,7 @@ async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
         )
     output = outputs[0]
     assert output.stop_reason == "max_tokens"
+    assert output.error is None
     check_against_fixture(outcome(output), WIRES[test.adapter.wire], test.fixture)
     assert retries == []
 
