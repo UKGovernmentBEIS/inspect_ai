@@ -153,7 +153,7 @@ Some commands create models from a log, and the transient limit may not carry ov
 
 -   `eval_retry()` (`inspect eval-retry`) uses a model that the task sets for itself, with that model's retry settings, instead of the logged model. Pass `max_transient_retries` (`--max-transient-retries`) to the retry to keep the limit.
 -   `inspect log export-config` writes the model's settings under `model.config`, but `inspect eval --run-config` applies them at the eval level, where they also apply to model roles. If the eval set a transient limit on its model and a model role used batching, requests to that role fail with the batch error when the exported file is run with `inspect eval --run-config`. Remove the limit from the file, or run the eval with its original options.
--   `score()` (`inspect score`) rebuilds the eval's model with the eval's settings, so that model keeps the eval's transient limit. A model role uses its own transient limit instead of the eval's. To keep the limit on a role, pass the role again with `model_roles` (`--model-role`), using a `Model` created with the limit or a config that includes it.
+-   `score()` (`inspect score`) rebuilds the eval's model with the eval's settings by default, so that model keeps the eval's transient limit. A model name passed with `model` (`--model`) creates a model with fresh settings and no limit, even if it is the same name. A `Model` you create with a limit uses that limit. A model role keeps a limit set on the role itself. To apply a limit the role inherited from the eval, pass the role again with `model_roles` (`--model-role`) and set the limit on it.
 
 You can put a limit on the total time for retries using the `--timeout` option:
 
