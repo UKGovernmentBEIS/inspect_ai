@@ -2,13 +2,14 @@ import pathlib
 
 import pytest
 import rich
+from rich.prompt import Prompt
 from test_helpers.utils import skip_if_no_openai
 
 from inspect_ai._cli import score as score_cli
 from inspect_ai._cli.score import print_results, score
 from inspect_ai._display import display
 from inspect_ai._display.core.results import sample_coverage_messages
-from inspect_ai._eval.score import ScoreAction
+from inspect_ai._eval.score import ScoreAction, score_async
 from inspect_ai.log import EvalLog, read_eval_log_async, write_eval_log_async
 from inspect_ai.log._edit import (
     MetadataEdit,
@@ -25,7 +26,8 @@ from inspect_ai.log._log import (
     EvalSpec,
     EvalStats,
 )
-from inspect_ai.log._recorders import create_recorder_for_location
+from inspect_ai.log._recorders import Recorder, create_recorder_for_location
+from inspect_ai.scorer import match
 from inspect_ai.util._early_stopping import EarlyStop, EarlyStoppingSummary
 
 LOGS_DIR = pathlib.Path(__file__).parents[1] / "scorer/logs"
@@ -146,6 +148,7 @@ async def test_score_stream_preserves_log_updates(
         ],
         ProvenanceData(author="alice", reason="qa"),
     )
+    log.total_samples = 7
     await write_eval_log_async(log, str(input_file))
 
     monkeypatch.setattr(score_cli, "init_eval_context", lambda *args, **kwargs: None)
@@ -155,9 +158,20 @@ async def test_score_stream_preserves_log_updates(
     )
 
     async def fake_score_async(
-        *, log, scorers, metrics, model, model_roles, action, copy, samples
+        *,
+        log,
+        scorers,
+        metrics,
+        model,
+        model_roles,
+        action,
+        copy,
+        samples,
+        tamper_evident_store,
+        _log_scorers,
     ):
         assert samples is not None
+        assert tamper_evident_store is None
         return log
 
     monkeypatch.setattr(score_cli, "score_async", fake_score_async)
@@ -179,6 +193,51 @@ async def test_score_stream_preserves_log_updates(
     assert rescored_log.log_updates == log.log_updates
     assert rescored_log.tags == log.tags
     assert rescored_log.metadata == log.metadata
+    assert rescored_log.total_samples == 7
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "no-stream"])
+@pytest.mark.parametrize("source", ["eval", "json"])
+async def test_score_append_preserves_reductions(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    source: str,
+) -> None:
+    input_file = tmp_path / LOG_SCORED.with_suffix(f".{source}").name
+    output_file = tmp_path / f"rescored.{source}"
+
+    log = await read_eval_log_async(str(LOG_SCORED))
+    assert log.reductions
+    await write_eval_log_async(log, str(input_file))
+
+    monkeypatch.setattr(score_cli, "init_eval_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(score_cli, "print_results", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        score_cli, "resolve_scorers", lambda *args, **kwargs: [object()]
+    )
+
+    async def fake_score_async(*, log, **kwargs):
+        return log
+
+    monkeypatch.setattr(score_cli, "score_async", fake_score_async)
+
+    await score(
+        log_dir="",
+        log_file=str(input_file),
+        action="append",
+        log_level=None,
+        output_file=str(output_file),
+        overwrite=True,
+        scorer="match",
+        s=(),
+        metric=None,
+        stream=stream,
+    )
+
+    rescored_log = await read_eval_log_async(output_file)
+    assert rescored_log.reductions == log.reductions
 
 
 @pytest.mark.anyio
@@ -217,9 +276,20 @@ async def test_score_stream_flushes_periodically(
     )
 
     async def fake_score_async(
-        *, log, scorers, metrics, model, model_roles, action, copy, samples
+        *,
+        log,
+        scorers,
+        metrics,
+        model,
+        model_roles,
+        action,
+        copy,
+        samples,
+        tamper_evident_store,
+        _log_scorers,
     ):
         assert samples is not None
+        assert tamper_evident_store is None
         for idx in range(10):
             async with samples(idx):
                 pass
@@ -243,6 +313,53 @@ async def test_score_stream_flushes_periodically(
     assert flush_counts == [1, 2, 3]
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+async def test_score_stream_in_place_failure_leaves_the_log_unchanged(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, log_format: str
+) -> None:
+    log = await read_eval_log_async(str(LOG_SCORED))
+    # the space makes as_uri() below a percent-encoded alias of the input
+    input_file = tmp_path / f"scored log.{log_format}"
+    await write_eval_log_async(log, str(input_file))
+    original = input_file.read_bytes()
+    recorders: list[Recorder] = []
+
+    def create_recorder(location: str, log_dir: str) -> Recorder:
+        recorder = create_recorder_for_location(location, log_dir)
+        recorders.append(recorder)
+        return recorder
+
+    async def failing_score_async(*, samples, **kwargs):
+        for idx in range(len(log.samples or [])):
+            async with samples(idx):
+                pass
+        raise RuntimeError("scoring failed")
+
+    monkeypatch.setattr(score_cli, "create_recorder_for_location", create_recorder)
+    monkeypatch.setattr(score_cli, "score_async", failing_score_async)
+
+    try:
+        with pytest.raises(RuntimeError, match="scoring failed"):
+            await score(
+                log_dir="",
+                log_file=str(input_file),
+                action="overwrite",
+                log_level=None,
+                output_file=input_file.as_uri(),
+                overwrite=True,
+                scorer="match",
+                s=(),
+                metric=None,
+                stream=3,
+            )
+
+        assert input_file.read_bytes() == original
+    finally:
+        # score() does not discard the write recorder when scoring fails
+        await recorders[-1].log_discard(log.eval, keep_destination=True)
+
+
 def early_stops(count: int) -> EarlyStoppingSummary:
     return EarlyStoppingSummary(
         manager="test",
@@ -263,6 +380,47 @@ def messages(
         early_stopping=early_stopping,
         score_on_error=score_on_error,
     )
+
+
+@pytest.mark.parametrize("taken", [False, True])
+@pytest.mark.parametrize("in_subdir", [False, True])
+def test_score_suggested_output_file_stays_beside_the_log(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    in_subdir: bool,
+    taken: bool,
+) -> None:
+    """Choosing "create" suggests a file next to the log, not at the root.
+
+    A bare file name (scoring from inside the log directory) has no directory
+    part, and must not get a leading separator.
+    """
+    monkeypatch.chdir(tmp_path)
+    log_dir = pathlib.Path("logs")
+    log_dir.mkdir()
+    log_file = (log_dir / "run.eval") if in_subdir else pathlib.Path("run.eval")
+    log_file.write_text("")
+    if taken:
+        # the "-scored-{count}" fallback must also keep the bare name prefix-free
+        (log_file.parent / "run-scored.eval").write_text("")
+
+    suggested: list[str] = []
+
+    def fake_ask(prompt: str, *args: object, **kwargs: object) -> str:
+        if "default" in kwargs and "choices" not in kwargs:
+            suggested.append(str(kwargs["default"]))
+            return str(kwargs["default"])
+        return "create"
+
+    monkeypatch.setattr(Prompt, "ask", fake_ask)
+
+    output = score_cli._resolve_output_file(
+        log_file.as_posix(), output_file=None, overwrite=False
+    )
+    name = "run-scored-1.eval" if taken else "run-scored.eval"
+    expected = (log_dir / name) if in_subdir else pathlib.Path(name)
+    assert suggested == [pathlib.Path(expected).as_posix()]
+    assert output == pathlib.Path(expected).as_posix()
 
 
 def test_no_messages_when_every_sample_completed() -> None:
@@ -356,7 +514,8 @@ def _log(total_samples: int, completed_samples: int) -> EvalLog:
 def rendered(log: EvalLog, coverage: EvalResults | None = None) -> str:
     # `print_results` calls `display()`, which reconfigures the global console.
     # Doing that inside the capture resets the buffer and yields an empty
-    # string, so initialise the display first.
+    # string, so initialise the display first. Callers use `fresh_display`, as
+    # an earlier `display="none"` eval leaves the console quiet.
     display()
     console = rich.get_console()
     with console.capture() as capture:
@@ -364,7 +523,7 @@ def rendered(log: EvalLog, coverage: EvalResults | None = None) -> str:
     return capture.get()
 
 
-def test_score_cli_reports_samples_that_errored() -> None:
+def test_score_cli_reports_samples_that_errored(fresh_display: None) -> None:
     """A re-scored log that lost half its samples must not read as a complete run."""
     output = rendered(_log(total_samples=10, completed_samples=5))
     assert "accuracy" in output
@@ -373,19 +532,23 @@ def test_score_cli_reports_samples_that_errored() -> None:
     assert "were not scored" not in output
 
 
-def test_score_cli_stays_quiet_on_a_complete_run() -> None:
+def test_score_cli_stays_quiet_on_a_complete_run(fresh_display: None) -> None:
     output = rendered(_log(total_samples=10, completed_samples=10))
     assert "accuracy" in output
     assert "WARNING" not in output
 
 
 @pytest.mark.parametrize("completed", [0, 1, 9])
-def test_score_cli_reports_every_partial_run(completed: int) -> None:
+def test_score_cli_reports_every_partial_run(
+    fresh_display: None, completed: int
+) -> None:
     output = rendered(_log(total_samples=10, completed_samples=completed))
     assert f"{10 - completed} of 10 executed samples" in output
 
 
-def test_score_cli_uses_the_pre_score_coverage_when_results_were_overwritten() -> None:
+def test_score_cli_uses_the_pre_score_coverage_when_results_were_overwritten(
+    fresh_display: None,
+) -> None:
     """`--action overwrite` recounts `total_samples` over the samples in the log.
 
     Early-stopped samples were never written, so those counts do not share a
@@ -465,3 +628,55 @@ async def test_score_reads_coverage_before_the_scoring_pass_replaces_it(
     (coverage,) = captured
     assert coverage is not None
     assert (coverage.total_samples, coverage.completed_samples) == (10, 4)
+
+
+@pytest.mark.parametrize(("action", "named"), [("overwrite", True), ("append", False)])
+async def test_score_keeps_recorded_score_names_only_when_overwriting(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: ScoreAction,
+    named: bool,
+) -> None:
+    """Rebuilt scorers keep recorded names on overwrite; append generates names."""
+    input_file = tmp_path / LOG_SCORED.name
+    log = await score_async(
+        await read_eval_log_async(str(LOG_SCORED)),
+        {
+            "accuracy_strict": match(location="end"),
+            "accuracy_loose": match(location="begin"),
+        },
+        model="mockllm/model",
+    )
+    await write_eval_log_async(log, str(input_file))
+
+    captured: list[object] = []
+
+    monkeypatch.setattr(score_cli, "init_eval_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(score_cli, "print_results", lambda *args, **kwargs: None)
+
+    async def fake_score_async(*, log, scorers, **kwargs):
+        captured.append(scorers)
+        return log
+
+    monkeypatch.setattr(score_cli, "score_async", fake_score_async)
+
+    await score(
+        log_dir="",
+        log_file=str(input_file),
+        action=action,
+        log_level=None,
+        output_file=str(tmp_path / "rescored.eval"),
+        overwrite=True,
+        scorer=None,
+        s=(),
+        metric=None,
+        stream=False,
+    )
+
+    (scorers,) = captured
+    if named:
+        assert isinstance(scorers, dict)
+        assert list(scorers) == ["match", "accuracy_strict", "accuracy_loose"]
+    else:
+        assert isinstance(scorers, list)
+        assert len(scorers) == 3

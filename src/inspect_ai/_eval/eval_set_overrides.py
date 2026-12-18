@@ -62,9 +62,10 @@ outside the process. That is a property of the transport rather than a
 judgement about the field.
 
 Fields the rule admits but selection mode has already decided are excluded
-with their reason recorded in `NOT_OVERRIDABLE`: `fail_on_error` is forced
-`False` for a worker, task retry is disabled, and the eval-set orchestration
-arguments (`retry_*`, `bundle_*`, `log_dir_allow_dirty`, `embed_viewer`) never
+with their reason recorded in `NOT_OVERRIDABLE`: `fail_on_error` and task
+retry follow the selection's `completion`, and the other eval-set
+orchestration arguments (`retry_wait`, `retry_connections`,
+`retry_cleanup`, `bundle_*`, `log_dir_allow_dirty`, `embed_viewer`) never
 reach a worker at all.
 
 ## Versioning
@@ -98,11 +99,13 @@ from pydantic import (
     field_validator,
 )
 
+from inspect_ai._sentinel._config import SentinelConfig
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import file
 from inspect_ai.approval._policy import ApprovalPolicyConfig
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_data.model_data import ModelCost
+from inspect_ai.review._policy import ReviewPolicyConfig
 from inspect_ai.util import DisplayType, SandboxEnvironmentType
 from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._checkpoint._triggers.types import (
@@ -380,6 +383,20 @@ class EvalSetOverrides(BaseModel):
     The `list[ApprovalPolicy]` arm of the parameter is absent because its approvers are callables. A named policy or a policy config says the same thing from outside the process.
     """
 
+    review: str | ReviewPolicyConfig | None = None
+    """Review policy (or a path to one), overriding the definition's.
+
+    As for `approval`, the `list[ReviewPolicy]` arm is absent because its reviewers are callables.
+    """
+
+    sentinel: str | SentinelConfig | None = None
+    """Sentinel config file path, registered protocol name, or parsed configuration, overriding the definition's.
+
+    Constructed monitors and protocols are absent for the same reason as approvers.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
     # --- what happens when something goes wrong -------------------------------
 
     retry_on_error: StrictInt | None = None
@@ -430,21 +447,26 @@ NOT_OVERRIDABLE: dict[str, str] = {
     "cost_limit": "part of task identity",
     "eval_set_id": "carried by the selection document itself",
     "scanner": "carried by the selection document's own `scanners` field, with merge (not override) semantics",
-    "fail_on_error": "forced to False for a worker, so the runner adjudicates",
-    "continue_on_fail": "moot once fail_on_error is False",
-    "acp_server": "forced on for a worker, which is detached and cannot prompt",
+    "fail_on_error": "decided by the selection's `completion`: forced to False, or the definition's",
+    "continue_on_fail": "decided by the selection's `completion`: moot, or the definition's",
+    "acp_server": "forced on for a worker, which is detached and cannot prompt; the selection's `acp_transport` decides whether the definition chooses its transport",
     "ctl_server": "demoted to eval-set's own on/off, which owns the keep-alive park",
-    "retry_attempts": "eval-set retry orchestration, which a worker never performs",
+    "retry_attempts": "decided by the selection's `completion`: unused, or the definition's",
     "retry_wait": "eval-set retry orchestration, which a worker never performs",
     "retry_connections": "eval-set retry orchestration, which a worker never performs",
     "retry_cleanup": "eval-set retry orchestration, which a worker never performs",
-    "retry_immediate": "eval-set retry orchestration, which a worker never performs",
+    "retry_immediate": "decided by the selection's `completion`: unused, or only sets the attempt count",
     "incomplete_action": "eval-set recovery orchestration, which a worker never performs",
     "incomplete_max": "eval-set recovery orchestration, which a worker never performs",
     "bundle_dir": "eval-set bundling, which a worker skips",
     "bundle_overwrite": "eval-set bundling, which a worker skips",
     "embed_viewer": "eval-set bundling, which a worker skips",
     "log_dir_allow_dirty": "eval-set log directory bookkeeping, which a worker skips",
+    "sentinel_proxy": "experimental, and not yet part of the runner protocol",
+    "sentinel_endpoints": "experimental, and not yet part of the runner protocol",
+    "tamper_evident_store": "experimental, and not yet part of the runner protocol",
+    "log_convert": "log conversion output, not yet part of the runner protocol",
+    "log_convert_dir": "log conversion output, not yet part of the runner protocol",
 }
 """Every `eval_set()` parameter that is deliberately not overridable, and why.
 
@@ -566,12 +588,10 @@ def merge_eval_set_overrides(
         value = getattr(worker, name)
         if value is None:
             continue
-        if name == "generate_config" and isinstance(value, BaseModel):
+        if name == "generate_config" and isinstance(value, GenerateConfig):
             existing = getattr(run, name)
-            if isinstance(existing, BaseModel):
-                value = existing.model_copy(
-                    update=value.model_dump(exclude_unset=True, exclude_none=True)
-                )
+            if isinstance(existing, GenerateConfig):
+                value = existing.merge(value)
         setattr(merged, name, value)
     return merged
 

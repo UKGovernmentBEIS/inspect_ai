@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from sqlite3 import Connection, connect
+from sqlite3 import Connection, IntegrityError, connect
 from threading import RLock
-from typing import TextIO
+from typing import Iterator, TextIO
 
 from pydantic import JsonValue
 from pydantic_core import to_jsonable_python
@@ -25,6 +26,7 @@ from inspect_ai.event._pool_index import (
     condense_model_event_with_indices,
 )
 from inspect_ai.log._condense import (
+    AttachmentKeyConflictError,
     WalkContext,
     attachment_refs_from_object,
     attachment_refs_from_value,
@@ -45,6 +47,20 @@ class TranscriptEventStoreCounts:
     call_pool: int
     attachments: int
     db_bytes: int
+
+
+_ATTACHMENT_KEY_CONFLICT = "attachment key is already stored with different content"
+
+
+@contextmanager
+def _attachment_key_conflicts() -> Iterator[None]:
+    """Raise `AttachmentKeyConflictError` for an insert the attachments trigger refuses."""
+    try:
+        yield
+    except IntegrityError as ex:
+        if _ATTACHMENT_KEY_CONFLICT in str(ex):
+            raise AttachmentKeyConflictError(str(ex)) from ex
+        raise
 
 
 class TranscriptEventStore:
@@ -99,8 +115,26 @@ class TranscriptEventStore:
             raise RuntimeError("TranscriptEventStore is closed")
 
     def merge_event(
-        self, event: Event, attachment_lookup: Callable[[str], str | None]
+        self,
+        event: Event,
+        attachment_lookup: Callable[[str], str | None],
+        *,
+        condensed: bool = False,
     ) -> None:
+        """Merge an event.
+
+        The event holds raw values, except `ModelEvent.call`, which is
+        condensed as a transcript gives it to subscribers that keep their
+        own attachment store (see `Transcript._subscribe_store`). Literal text
+        that begins with `attachment://` or `tc://` in the raw values is
+        stored as an attachment of its own, so it reads back as written.
+
+        Args:
+            event: The event.
+            attachment_lookup: Content of the attachments the event references.
+            condensed: Every field of the event holds references already (an
+                event restored from a checkpoint).
+        """
         with self._lock:
             self._ensure_open()
             if event.uuid is None:
@@ -115,10 +149,15 @@ class TranscriptEventStore:
                     incoming_refs: set[str] = set()
                     if isinstance(event, ModelEvent):
                         condensed_event: Event = self._condense_model_event(
-                            event, event_attachments, incoming_refs
+                            event,
+                            event_attachments,
+                            incoming_refs,
+                            escape_refs=not condensed,
                         )
                     else:
-                        condensed_event = condense_event(event, event_attachments)
+                        condensed_event = condense_event(
+                            event, event_attachments, escape_refs=not condensed
+                        )
                         incoming_refs.update(self._attachment_refs(condensed_event))
                     event_json = json.dumps(
                         to_jsonable_python(
@@ -217,10 +256,11 @@ class TranscriptEventStore:
         for ref in refs:
             content = attachment_lookup(ref)
             if content is not None:
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO attachments(hash, content) VALUES (?, ?)",
-                    (ref, content),
-                )
+                with _attachment_key_conflicts():
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO attachments(hash, content) VALUES (?, ?)",
+                        (ref, content),
+                    )
             elif not self._has_attachment(ref):
                 logger.warning(
                     "Transcript event references missing attachment: %s", ref
@@ -269,10 +309,11 @@ class TranscriptEventStore:
     def _insert_attachments(self, attachments: Mapping[str, str]) -> None:
         if not attachments:
             return
-        self._conn.executemany(
-            "INSERT OR IGNORE INTO attachments(hash, content) VALUES (?, ?)",
-            attachments.items(),
-        )
+        with _attachment_key_conflicts():
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO attachments(hash, content) VALUES (?, ?)",
+                attachments.items(),
+            )
 
     def merge_attachment_refs(
         self, refs: Iterable[str], attachment_lookup: Callable[[str], str | None]
@@ -308,7 +349,10 @@ class TranscriptEventStore:
                 self._write_json_object_from_rows(
                     Path(attachments_path),
                     self._conn.execute(
-                        "SELECT hash, content FROM attachments ORDER BY hash"
+                        # Insertion order leaves existing attachments in place
+                        # as new ones are added, so checkpoint backups (restic)
+                        # deduplicate the file.
+                        "SELECT hash, content FROM attachments ORDER BY rowid"
                     ),
                 )
                 self._write_json_array(
@@ -335,6 +379,8 @@ class TranscriptEventStore:
         event: ModelEvent,
         event_attachments: dict[str, str],
         incoming_refs: set[str],
+        *,
+        escape_refs: bool,
     ) -> Event:
         """Condense a ModelEvent against the in-memory pool indices.
 
@@ -349,11 +395,15 @@ class TranscriptEventStore:
                 walking is added here (mutated via the walk closures).
             incoming_refs: Out-parameter — attachment refs from new pool
                 entries and the walked remainder are added here.
+            escape_refs: Store literal reference text outside the call as
+                attachments (the event's other fields hold raw values).
 
         Returns:
             The condensed event (input/call request replaced by pool refs).
         """
-        content_fn = events_attachment_fn(event_attachments)
+        content_fn = events_attachment_fn(event_attachments, escape_refs=escape_refs)
+        # the call is condensed already, so its references stay as they are
+        call_fn = events_attachment_fn(event_attachments)
         context = WalkContext(message_cache={}, only_core=False)
 
         def add_message(hash_value: str, walked: ChatMessage) -> int:
@@ -376,14 +426,18 @@ class TranscriptEventStore:
             messages=self._msg_pool_index,
             calls=self._call_pool_index,
             walk_message=lambda m: walk_chat_message(m, content_fn, context),
-            walk_call_message=lambda v: walk_json_value(v, content_fn, context),
+            walk_call_message=lambda v: walk_json_value(v, call_fn, context),
             add_message=add_message,
             add_call=add_call,
         )
 
         # walk the remainder (input now [], call request without messages)
         condensed_remainder = condense_event(
-            condensed, event_attachments, context=context
+            condensed,
+            event_attachments,
+            context=context,
+            escape_refs=escape_refs,
+            call_fn=call_fn,
         )
         incoming_refs.update(self._attachment_refs(condensed_remainder))
         return condensed_remainder
@@ -505,7 +559,7 @@ class TranscriptEventStore:
     @staticmethod
     def _init_schema(conn: Connection) -> None:
         conn.executescript(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -533,6 +587,16 @@ class TranscriptEventStore:
                 hash TEXT PRIMARY KEY,
                 content TEXT NOT NULL
             );
+
+            CREATE TRIGGER IF NOT EXISTS attachments_key_conflict
+            BEFORE INSERT ON attachments
+            WHEN EXISTS (
+                SELECT 1 FROM attachments
+                WHERE hash = NEW.hash AND content != NEW.content
+            )
+            BEGIN
+                SELECT RAISE(ABORT, '{_ATTACHMENT_KEY_CONFLICT}');
+            END;
             """
         )
         conn.commit()

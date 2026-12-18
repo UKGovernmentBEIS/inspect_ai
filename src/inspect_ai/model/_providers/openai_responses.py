@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
 from logging import getLogger
 from typing import Any
 
@@ -13,17 +14,20 @@ from openai import (
     BadRequestError,
     NotGiven,
 )
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
+    ResponseCreatedEvent,
     ResponseErrorEvent,
     ResponseFailedEvent,
     ResponseFormatTextJSONSchemaConfigParam,
     ResponseFunctionCallArgumentsDeltaEvent,
     ResponseFunctionToolCall,
     ResponseIncompleteEvent,
+    ResponseInProgressEvent,
     ResponseOutputItemAddedEvent,
+    ResponseQueuedEvent,
     ResponseReasoningSummaryTextDeltaEvent,
     ResponseReasoningTextDeltaEvent,
     ResponseTextDeltaEvent,
@@ -43,6 +47,7 @@ from inspect_ai.log._samples import set_active_model_event_call
 from inspect_ai.model._generate_config import has_image_output
 from inspect_ai.model._providers._openai_batch import OpenAIBatcher
 from inspect_ai.tool import ToolChoice, ToolInfo
+from inspect_ai.tool._mcp._remote import redact_responses_mcp_tools
 from inspect_ai.tool._tools._computer._computer import is_computer_tool_info
 from inspect_ai.util._json import json_schema_dump
 
@@ -52,17 +57,25 @@ from .._model_call import ModelCall, as_error_response
 from .._model_output import ModelOutput, ModelUsage
 from .._openai import (
     OpenAIResponseError,
+    apply_initial_system_checkpoint,
+    count_cache_breakpoints,
     openai_handle_bad_request,
     openai_handle_stream_error,
     openai_media_filter,
+    resolve_explicit_prompt_cache,
+    settle_converted_error,
 )
+from .._openai_models import cap_reasoning_effort
 from .._openai_responses import (
+    RESPONSES_VERBATIM,
     ResponsesModelInfo,
+    message_bypasses_content_conversion,
     model_usage_from_response_usage,
     openai_responses_chat_choices,
     openai_responses_inputs,
     openai_responses_tool_choice,
     openai_responses_tools,
+    reasons_at_effort,
     responses_extra_body_fields,
     should_swap_todo_write,
     substitute_update_plan_tools,
@@ -76,9 +89,37 @@ from .._stream import (
     report_model_stream_progress,
     report_model_stream_start,
 )
-from .util.hooks import HttpxHooks
+from .util.hooks import HttpxHooks, polling
 
 logger = getLogger(__name__)
+
+
+_REASONING_REMOVED_WARNING = (
+    "The Responses API removed replayed reasoning item(s) for model '{model}' "
+    "(reason: {reason}), so the model no longer sees that reasoning and may "
+    "redo it. A prefix_mismatch reason means earlier conversation content "
+    "or the tool list changed after the reasoning was produced (for example, "
+    "CompactionEdit clearing old tool results). Run with --log-model-api "
+    "(log_model_api=True) to record each response's input_transformations."
+)
+
+
+def _warn_reasoning_removed(model: str, response: dict[str, Any]) -> None:
+    """Warn when the API removed replayed reasoning items from the input.
+
+    Reads the dumped response because openai SDKs before 3.50.0 don't declare
+    `input_transformations` and pass its items through as plain dicts.
+
+    Skips `turn_boundary`: models that use only current-turn reasoning drop
+    earlier turns' reasoning on every request, so it isn't a sign of a problem.
+    """
+    reasons = {
+        t.get("reason")
+        for t in response.get("input_transformations") or []
+        if t.get("action") == "removed" and t.get("reason") != "turn_boundary"
+    }
+    for reason in sorted(str(r) for r in reasons):
+        warn_once(logger, _REASONING_REMOVED_WARNING.format(model=model, reason=reason))
 
 
 def _fix_function_tool_parameters(response: Response) -> None:
@@ -117,9 +158,23 @@ async def generate_responses(
     batcher: OpenAIBatcher[Response] | None,
     handle_bad_request: Callable[[APIStatusError], ModelOutput | Exception]
     | None = None,
+    handle_stream_error: Callable[[APIError | OpenAIResponseError], ModelOutput | None]
+    | None = None,
     model_family: str | None = None,
     streaming: bool = False,
+    supports_explicit_prompt_cache: bool = False,
+    extra_body: dict[str, Any] | None = None,
+    process_response: Callable[[Response], Response] | None = None,
 ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
+    """Generate a model output through the Responses API.
+
+    `extra_body` adds fields to the request body as given, except those that
+    Inspect sets itself (see `_raw_extra_body()`). `process_response`
+    receives each successful response after it is recorded on the model call
+    and before it is converted to model output, so a compatible service can
+    consume output items or usage fields that the OpenAI conversion does not
+    understand.
+    """
     # background in extra_body should be applied
     if background is None and config.extra_body:
         background = config.extra_body.get("background", None)
@@ -134,142 +189,255 @@ async def generate_responses(
         background = None
 
     # allocate request_id (so we can see it from ModelCall)
-    request_id = http_hooks.start_request()
+    with http_hooks.request() as request_id:
+        # present inspect's todo_write tool to the model under OpenAI's native update_plan
+        # name/schema (the model is post-trained on update_plan); todo_write remains the tool
+        # that is actually executed. Decided once here and threaded to outbound tools + replay.
+        swap_todo_write = should_swap_todo_write(tools, config)
+        wire_tools = substitute_update_plan_tools(tools, swap_todo_write)
 
-    # present inspect's todo_write tool to the model under OpenAI's native update_plan
-    # name/schema (the model is post-trained on update_plan); todo_write remains the tool
-    # that is actually executed. Decided once here and threaded to outbound tools + replay.
-    swap_todo_write = should_swap_todo_write(tools, config)
-    wire_tools = substitute_update_plan_tools(tools, swap_todo_write)
-
-    # prepare request (we do this so we can log the ModelCall)
-    tool_params = (
-        openai_responses_tools(
-            wire_tools,
-            model_family or model_name,
-            config,
-            is_latest=model_info.is_latest(),
-        )
-        if len(tools) > 0 or has_image_output(config.modalities)
-        else NOT_GIVEN
-    )
-
-    request = dict(
-        input=await openai_responses_inputs(
-            input,
-            model_info,
-            synthesize_phase=synthesize_phase,
-            swap_todo_write=swap_todo_write,
-        ),
-        tools=tool_params,
-        tool_choice=openai_responses_tool_choice(tool_choice, tool_params)
-        if isinstance(tool_params, list) and tool_choice != "auto" and len(tools) > 0
-        else NOT_GIVEN,
-        extra_headers={HttpxHooks.REQUEST_ID_HEADER: request_id}
-        | (config.extra_headers or {}),
-        **completion_params_responses(
-            model_name,
-            model_info=model_info,
-            config=config,
-            service_tier=service_tier,
-            prompt_cache_key=prompt_cache_key,
-            prompt_cache_retention=prompt_cache_retention,
-            safety_identifier=safety_identifier,
-            responses_store=responses_store,
-            tools=len(tools) > 0,
-            tool_params=[] if isinstance(tool_params, NotGiven) else tool_params,
-            has_computer_tool=any(is_computer_tool_info(t) for t in tools),
-        ),
-    )
-    if isinstance(background, bool):
-        request["background"] = background
-
-    # stream goes into the request pre-snapshot so the logged ModelCall
-    # matches the wire request (batched and background requests can't stream)
-    if streaming and not background and batcher is None:
-        request["stream"] = True
-
-    model_call = set_active_model_event_call(
-        request=request,
-        filter=openai_media_filter,
-    )
-
-    try:
-        # generate response
-        model_response: Response
-        if batcher:
-            model_response = await batcher.generate_for_request(request)
-        elif request.get("stream"):
-            model_response = await _generate_responses_stream(client, request)
-        else:
-            model_response = await client.responses.create(**request)
-        # model_response is `Response | Any`. The lazy type inference engine
-        # threw up its hands because of the `**request`.
-        assert isinstance(model_response, Response)
-
-        # if this is a background request then poll for status until we get it
-        if background:
-            model_response = await wait_for_background_response(client, model_response)
-
-        # check for error (recognized block codes, including invalid_prompt,
-        # convert to model output in the handler below)
-        if model_response.error is not None:
-            raise OpenAIResponseError(
-                code=model_response.error.code, message=model_response.error.message
+        # prepare request (we do this so we can log the ModelCall)
+        tool_params = (
+            openai_responses_tools(
+                wire_tools,
+                model_family or model_name,
+                config,
+                is_latest=model_info.is_latest(),
             )
-
-        # save response for model_call
-        _fix_function_tool_parameters(model_response)
-        # Use warnings=False to suppress Pydantic serialization warnings for
-        # action types the SDK may not yet support.
-        # See: https://github.com/pydantic/pydantic-ai/issues/3653
-        model_call.set_response(
-            model_response.model_dump(warnings=False),
-            http_hooks.end_request(request_id),
+            if len(tools) > 0 or has_image_output(config.modalities)
+            else NOT_GIVEN
         )
 
-        # parse out choices
-        choices = openai_responses_chat_choices(model_name, model_response, tools)
+        # explicit cache breakpoints (ContentText.cache_breakpoint): any
+        # ineligible condition falls back to normal implicit caching for the
+        # whole request. Also reject a mark on a message replayed natively
+        # (compaction/agent_message) — resolve_explicit_prompt_cache only sees
+        # roles, not this bypass. supports_explicit_prompt_cache gates callers
+        # other than the direct OpenAI provider (e.g. OpenRouter), whose
+        # endpoints' support for these fields is unverified.
+        explicit_cache = (
+            supports_explicit_prompt_cache
+            and resolve_explicit_prompt_cache(input, model_name, config.cache_prompt)
+            and not any(
+                message_bypasses_content_conversion(m)
+                and count_cache_breakpoints([m]) > 0
+                for m in input
+            )
+        )
+        if explicit_cache:
+            # retain a checkpoint at the end of the initial system/developer
+            # block (cumulatively covering preceding tools) when the caller left
+            # it unmarked — see `apply_initial_system_checkpoint`.
+            input = apply_initial_system_checkpoint(input)
 
-        # surface response-level `metadata` (echoed request metadata, which
-        # some models augment with additional fields) so callers can read it
-        # without parsing the raw model call
-        response_metadata = getattr(model_response, "metadata", None)
+        request = dict(
+            input=await openai_responses_inputs(
+                input,
+                model_info,
+                synthesize_phase=synthesize_phase,
+                swap_todo_write=swap_todo_write,
+                cache_breakpoints=explicit_cache,
+            ),
+            tools=tool_params,
+            tool_choice=openai_responses_tool_choice(tool_choice, tool_params)
+            if isinstance(tool_params, list)
+            and tool_choice != "auto"
+            and len(tools) > 0
+            else NOT_GIVEN,
+            extra_headers={HttpxHooks.REQUEST_ID_HEADER: request_id}
+            | (config.extra_headers or {}),
+            **completion_params_responses(
+                model_name,
+                model_info=model_info,
+                config=config,
+                service_tier=service_tier,
+                prompt_cache_key=prompt_cache_key,
+                prompt_cache_retention=prompt_cache_retention,
+                safety_identifier=safety_identifier,
+                responses_store=responses_store,
+                tools=len(tools) > 0,
+                tool_params=[] if isinstance(tool_params, NotGiven) else tool_params,
+                # a verbatim tool is sent as given (a function or custom tool),
+                # not as OpenAI's computer tool, which is what requires store
+                has_computer_tool=any(
+                    is_computer_tool_info(t)
+                    and RESPONSES_VERBATIM not in (t.options or {})
+                    for t in tools
+                ),
+            ),
+        )
+        if isinstance(background, bool):
+            request["background"] = background
+        if explicit_cache:
+            request["prompt_cache_options"] = {"mode": "explicit"}
 
-        # return output and call
-        return ModelOutput(
-            model=model_response.model,
-            choices=choices,
-            usage=model_usage_from_response(model_response),
-            metadata=dict(response_metadata) if response_metadata else None,
-        ), model_call
-    except BadRequestError as e:
-        model_call.set_error(
-            as_error_response(e.body), http_hooks.end_request(request_id)
+        # stream goes into the request pre-snapshot so the logged ModelCall
+        # matches the wire request (batched and background requests can't stream)
+        if streaming and not background and batcher is None:
+            request["stream"] = True
+        raw_extra_body = _raw_extra_body(extra_body or {}, request)
+        if raw_extra_body:
+            request["extra_body"] = raw_extra_body
+
+        model_call = set_active_model_event_call(
+            request=redact_responses_mcp_tools(request),
+            filter=openai_media_filter,
         )
-        if handle_bad_request:
-            return handle_bad_request(e), model_call
-        else:
-            return openai_handle_bad_request(model_name, e), model_call
-    except (APIError, OpenAIResponseError) as e:
-        # intentionally also catches the terminal `model_response.error` raise
-        # above, so recognized block codes convert on every path (streaming,
-        # non-streaming, background, batch); unrecognized codes return None
-        # and re-raise with their retry classification intact
-        output = openai_handle_stream_error(model_name, e)
-        if output is None:
-            raise
-        error_body = (
-            e.body if isinstance(e, APIError) else dict(code=e.code, message=e.message)
+        stream_state = _StreamState()
+
+        try:
+            # generate response
+            model_response: Response
+            if batcher:
+                model_response = await batcher.generate_for_request(request)
+            elif request.get("stream"):
+                model_response = await _generate_responses_stream(
+                    client, request, stream_state
+                )
+            else:
+                model_response = await client.responses.create(**request)
+            # model_response is `Response | Any`. The lazy type inference engine
+            # threw up its hands because of the `**request`.
+            assert isinstance(model_response, Response)
+            stream_state.response = model_response
+
+            # if this is a background request then poll for status until we get it
+            if background:
+                model_response = await wait_for_background_response(
+                    client, model_response
+                )
+                stream_state.response = model_response
+
+            # check for error (recognized block codes, including invalid_prompt,
+            # convert to model output in the handler below)
+            if model_response.error is not None:
+                # the converted error carries this response's usage, normalized
+                # as a completed response's is; output items the processing
+                # removes still count as received
+                stream_state.output = (
+                    stream_state.output or len(model_response.output) > 0
+                )
+                if process_response is not None:
+                    stream_state.response = process_response(model_response)
+                raise OpenAIResponseError(
+                    code=model_response.error.code,
+                    message=model_response.error.message,
+                    response_id=model_response.id,
+                )
+
+            # save response for model_call
+            _fix_function_tool_parameters(model_response)
+            # Use warnings=False to suppress Pydantic serialization warnings for
+            # action types the SDK may not yet support.
+            # See: https://github.com/pydantic/pydantic-ai/issues/3653
+            response_dump = model_response.model_dump(warnings=False)
+            model_call.set_response(response_dump, http_hooks.end_request(request_id))
+            if process_response is not None:
+                model_response = process_response(model_response)
+
+            # parse out choices
+            choices = openai_responses_chat_choices(model_name, model_response, tools)
+            _warn_reasoning_removed(model_response.model or model_name, response_dump)
+
+            # surface response-level `metadata` (echoed request metadata, which
+            # some models augment with additional fields) so callers can read it
+            # without parsing the raw model call
+            response_metadata = getattr(model_response, "metadata", None)
+
+            # `model` is typed as required but compatible services can omit it
+            # (Meta's streamed refusal has a null model); fall back to the request
+            return ModelOutput(
+                model=model_response.model or model_name,
+                choices=choices,
+                usage=model_usage_from_response(model_response),
+                metadata=dict(response_metadata) if response_metadata else None,
+                response_id=model_response.id,
+            ), model_call
+        except BadRequestError as e:
+            model_call.set_error(
+                as_error_response(e.body), http_hooks.end_request(request_id)
+            )
+            handled = (
+                handle_bad_request(e)
+                if handle_bad_request
+                else openai_handle_bad_request(model_name, e)
+            )
+            stream_state.settle(handled)
+            return handled, model_call
+        except (APIError, OpenAIResponseError) as e:
+            # intentionally also catches the terminal `model_response.error` raise
+            # above, so recognized block codes convert on every path (streaming,
+            # non-streaming, background, batch); unrecognized codes return None
+            # and re-raise with their retry classification intact
+            output = (
+                handle_stream_error(e)
+                if handle_stream_error
+                else openai_handle_stream_error(model_name, e)
+            )
+            if output is None:
+                raise
+            response_id = (
+                e.response_id if isinstance(e, OpenAIResponseError) else None
+            ) or stream_state.response_id
+            if response_id is not None:
+                output.response_id = response_id
+            error_body = (
+                e.body
+                if isinstance(e, APIError)
+                else dict(code=e.code, message=e.message)
+            )
+            model_call.set_error(
+                as_error_response(error_body), http_hooks.end_request(request_id)
+            )
+            stream_state.settle(output)
+            return output, model_call
+
+
+@dataclass
+class _StreamState:
+    response_id: str | None = None
+    """Id from `response.created`, for errors that end the stream early."""
+
+    output: bool = False
+    """Whether the request delivered output: a stream event other than those that only describe the response (see `_DESCRIBES_RESPONSE`), or an output item of a terminal response with an error."""
+
+    response: Response | None = None
+    """The request's last `Response`: a terminal event's, or the one returned by create, background polling or a batch."""
+
+    def settle(self, output: ModelOutput | Exception) -> None:
+        """Settle an output converted from an error that ended the request.
+
+        The output carries the usage of the request's last response, with
+        the model that response names, and is a rejection only when neither
+        that response nor the stream carried output or usage (see
+        `settle_converted_error()`).
+        """
+        response = self.response
+        settle_converted_error(
+            output,
+            received_output=self.output
+            or (response is not None and len(response.output) > 0),
+            usage=model_usage_from_response(response) if response is not None else None,
+            model=response.model if response is not None else None,
         )
-        model_call.set_error(
-            as_error_response(error_body), http_hooks.end_request(request_id)
-        )
-        return output, model_call
+
+
+_DESCRIBES_RESPONSE = (
+    ResponseCreatedEvent,
+    ResponseQueuedEvent,
+    ResponseInProgressEvent,
+    ResponseCompletedEvent,
+    ResponseIncompleteEvent,
+    ResponseFailedEvent,
+    ResponseErrorEvent,
+)
+"""Stream events that carry no output of their own: they announce or end the response, whose own output and usage are judged from the response."""
 
 
 async def _generate_responses_stream(
-    client: AsyncAzureOpenAI | AsyncOpenAI, request: dict[str, Any]
+    client: AsyncAzureOpenAI | AsyncOpenAI,
+    request: dict[str, Any],
+    state: _StreamState | None = None,
 ) -> Response:
     """Stream a Responses API request, reporting chunks to the stream observer.
 
@@ -281,7 +449,10 @@ async def _generate_responses_stream(
     arrives only on the terminal event, so intermediate chunks report bare
     heartbeats. Returns the complete `Response` carried by the terminal
     event, so downstream response handling matches the non-streaming path.
+    The response id from `response.created` is recorded on `state`.
     """
+    if state is None:
+        state = _StreamState()
     report_model_stream_start()
     # function_call items by item id, so argument fragments can be attributed
     # to their call id / function when reported as stream deltas
@@ -292,6 +463,8 @@ async def _generate_responses_stream(
     # (error events raise below; cancellation can land mid-iteration)
     async with stream:
         async for event in stream:
+            if not isinstance(event, _DESCRIBES_RESPONSE):
+                state.output = True
             if isinstance(
                 event,
                 (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent),
@@ -300,6 +473,7 @@ async def _generate_responses_stream(
                 # handling as their non-streaming equivalents
                 # (model_response.error checks)
                 model_response = event.response
+                state.response = event.response
                 report_model_stream_progress(
                     event.response.usage.output_tokens
                     if event.response.usage is not None
@@ -309,6 +483,9 @@ async def _generate_responses_stream(
                 raise OpenAIResponseError(
                     code=event.code or "server_error", message=event.message
                 )
+            elif isinstance(event, ResponseCreatedEvent):
+                state.response_id = event.response.id
+                report_model_stream_progress()
             elif not model_stream_requested():
                 # content deltas are gated on an on_stream consumer (see
                 # report_model_stream_delta); heartbeat only
@@ -367,7 +544,10 @@ async def wait_for_background_response(
         ),
     )
     async def check_model_response(model_response: Response) -> Response:
-        return await client.responses.retrieve(model_response.id)
+        # a poll carries no request id (each one would count as a retry), so
+        # the HTTP hooks are told to record the headers of its responses
+        with polling():
+            return await client.responses.retrieve(model_response.id)
 
     try:
         # keep checking status until we get "complete", "incomplete", of "failed"
@@ -387,6 +567,41 @@ async def wait_for_background_response(
                 )
                 pass
         raise
+
+
+# Responses `reasoning` fields that come from GenerateConfig (`generate_summary`
+# is the deprecated name for `summary`), never from a `reasoning` object in
+# `extra_body`.
+_GENERATE_CONFIG_REASONING_FIELDS = frozenset(
+    ["effort", "mode", "summary", "generate_summary"]
+)
+
+
+# `config.extra_body` fields that the request reads, besides
+# `responses_extra_body_fields()`.
+_REQUEST_EXTRA_BODY_FIELDS = frozenset(["background", "reasoning"])
+
+
+def _raw_extra_body(
+    extra_body: dict[str, Any], request: dict[str, Any]
+) -> dict[str, Any]:
+    """Fields of `extra_body` to send as given.
+
+    The SDK merges `extra_body` over the request with its fields winning, so a
+    field the request already reads or sets (`reasoning`, `include`, `text`)
+    would replace Inspect's value. Those fields are left out, with a warning
+    for the ones Inspect sets from `GenerateConfig` or the input.
+    """
+    read = _REQUEST_EXTRA_BODY_FIELDS.union(responses_extra_body_fields())
+    built = {k for k, v in request.items() if not isinstance(v, NotGiven)}
+    built.add("stream")
+    ignored = sorted(k for k in extra_body if k in built and k not in read)
+    if ignored:
+        warn_once(
+            logger,
+            f"extra_body fields {ignored} are set by Inspect and are not sent as given.",
+        )
+    return {k: v for k, v in extra_body.items() if k not in read and k not in built}
 
 
 def completion_params_responses(
@@ -449,20 +664,9 @@ def completion_params_responses(
     if config.seed is not None:
         unsupported_warning("seed")
 
-    # models with reasoning enabled don't do sampling params (gpt-6+ always
-    # reasons: `none` effort is rejected, so sampling params never apply)
-    reasoning_enabled = (
-        model_info.is_o_series()
-        or model_info.is_gpt_6()
-        or (model_info.is_gpt_5() and not model_info.is_gpt_5_plus())
-        or (
-            model_info.is_gpt_5_plus()
-            and (
-                config.reasoning_effort not in [None, "none"]
-                or (config.reasoning_effort is None and model_info.reasons_by_default())
-                or config.reasoning_mode == "pro"
-            )
-        )
+    # models with reasoning enabled don't do sampling params
+    reasoning_enabled = reasons_at_effort(model_info, config.reasoning_effort) or (
+        model_info.is_gpt_5_plus() and config.reasoning_mode == "pro"
     )
 
     if config.temperature is not None:
@@ -506,26 +710,26 @@ def completion_params_responses(
     ):
         params["parallel_tool_calls"] = config.parallel_tool_calls
 
-    reasoning: dict[str, str] = {}
+    reasoning: dict[str, Any] = {}
     if config.reasoning_effort is not None:
-        # models that predate `max` effort top out at `xhigh`; map `max` to it
-        # so the request isn't rejected. Mirrors the mapping in
-        # `OpenAIAPI._get_reasoning_params_for_config`.
-        reasoning["effort"] = (
-            "xhigh"
-            if (
-                config.reasoning_effort == "max"
-                and not model_info.supports_max_reasoning_effort()
-            )
-            else config.reasoning_effort
+        reasoning["effort"] = cap_reasoning_effort(
+            config.reasoning_effort, model_info.top_reasoning_effort()
         )
     if config.reasoning_mode is not None:
         # passed through for all models: the API accepts "pro" wherever it can
-        # be honored (gpt-5.6 and legacy -pro models; gpt-6 rejects it) and
-        # rejects it with a clear param-naming error otherwise.
+        # be honored (gpt-5.6+ and legacy -pro models) and rejects it with a
+        # clear param-naming error otherwise.
         reasoning["mode"] = config.reasoning_mode
     if config.reasoning_summary != "none":
         reasoning["summary"] = config.reasoning_summary or "auto"
+    # A `reasoning` object in config.extra_body (e.g. from a client talking to us
+    # through the agent bridge) contributes the fields GenerateConfig does not
+    # model (e.g. `context`); the fields it does model come from config above.
+    extra_reasoning = (config.extra_body or {}).get("reasoning")
+    if isinstance(extra_reasoning, dict):
+        for key, value in extra_reasoning.items():
+            if key not in _GENERATE_CONFIG_REASONING_FIELDS:
+                reasoning[key] = value
     if len(reasoning) > 0:
         if model_info.has_reasoning_options():
             params["reasoning"] = reasoning

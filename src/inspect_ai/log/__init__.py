@@ -1,3 +1,8 @@
+from inspect_ai._sentinel._config import (
+    SentinelConfig,
+    SentinelEndpointConfig,
+    SentinelEntry,
+)
 from inspect_ai._util.deprecation import relocated_module_attribute
 from inspect_ai._util.error import EvalError, WriteConflictError
 
@@ -15,6 +20,11 @@ from ._config_update import (
     effective_generate_config,
 )
 from ._convert import convert_eval_logs
+from ._disposition import (
+    SampleSelector,
+    exclude_samples,
+    zero_samples,
+)
 from ._edit import (
     LogEdit,
     LogUpdate,
@@ -32,14 +42,20 @@ from ._file import (
     list_eval_logs_async,
     read_eval_log,
     read_eval_log_async,
+    read_eval_log_headers_async,
     read_eval_log_sample,
+    read_eval_log_sample_async,
     read_eval_log_sample_summaries,
+    read_eval_log_sample_summaries_async,
     read_eval_log_samples,
     read_eval_log_samples_by_id,
+    read_eval_log_samples_by_id_async,
     write_eval_log,
     write_eval_log_async,
     write_log_dir_manifest,
 )
+from ._formats.atif import write_atif
+from ._formats.eee import EEEFiles, EEEOptions, write_eee
 from ._headline import ResolvedHeadlineMetric, headline_metric
 from ._log import (
     ConnectionLimitChange,
@@ -58,6 +74,8 @@ from ._log import (
     EvalSampleScore,
     EvalSampleSummary,
     EvalScore,
+    EvalShardEntry,
+    EvalShards,
     EvalSpec,
     EvalStats,
     EvalStatus,
@@ -76,6 +94,19 @@ from ._recover import (
 from ._resolve import resolve_sample_events_data
 from ._retry import retryable_eval_logs
 from ._score import edit_score
+from ._sentinel_stats import (
+    SentinelEvalStats,
+    SentinelHumanReviewCounts,
+    SentinelRemoteStats,
+    SentinelStats,
+    SentinelStepCounts,
+)
+from ._shards._api import (
+    ShardMergeResult,
+    merge_eval_log_shards,
+    merge_eval_log_shards_async,
+)
+from ._shards._errors import ShardSelectionError, ShardSetError, ShardSetIncomplete
 from ._transcript import (
     Transcript,
     TranscriptHistory,
@@ -90,6 +121,9 @@ __all__ = [
     "effective_eval_config",
     "effective_generate_config",
     "EvalConfig",
+    "SentinelConfig",
+    "SentinelEntry",
+    "SentinelEndpointConfig",
     "EvalError",
     "EvalDataset",
     "EvalLog",
@@ -105,9 +139,22 @@ __all__ = [
     "EvalSampleReductions",
     "EvalSampleSummary",
     "EvalScore",
+    "EvalShardEntry",
+    "EvalShards",
+    "ShardMergeResult",
+    "ShardSelectionError",
+    "ShardSetError",
+    "ShardSetIncomplete",
+    "merge_eval_log_shards",
+    "merge_eval_log_shards_async",
     "EvalSpec",
     "EvalStats",
     "EvalStatus",
+    "SentinelEvalStats",
+    "SentinelHumanReviewCounts",
+    "SentinelRemoteStats",
+    "SentinelStats",
+    "SentinelStepCounts",
     "EvalLogInfo",
     "WriteEvalLogResult",
     "HeadlineMetric",
@@ -118,14 +165,22 @@ __all__ = [
     "TranscriptHistoryUnavailableError",
     "transcript",
     "convert_eval_logs",
+    "EEEFiles",
+    "EEEOptions",
+    "write_eee",
+    "write_atif",
     "list_eval_logs",
     "list_eval_logs_async",
     "read_eval_log",
     "read_eval_log_async",
+    "read_eval_log_headers_async",
     "read_eval_log_sample",
+    "read_eval_log_sample_async",
     "read_eval_log_sample_summaries",
+    "read_eval_log_sample_summaries_async",
     "read_eval_log_samples",
     "read_eval_log_samples_by_id",
+    "read_eval_log_samples_by_id_async",
     "condense_sample",
     "condense_events",
     "EventsData",
@@ -147,6 +202,9 @@ __all__ = [
     "edit_eval_log",
     "invalidate_samples",
     "uninvalidate_samples",
+    "exclude_samples",
+    "zero_samples",
+    "SampleSelector",
     "recover_eval_log",
     "recoverable_eval_logs",
     "IncompleteAction",

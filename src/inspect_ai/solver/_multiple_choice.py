@@ -90,24 +90,50 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     However, if the answer isn't in the expected format the model has
     failed in the task so we'll ultimately just mark it as incorrect
     """
+    # Remove wrappers before matching so trailing text still reaches the lenient fallback.
+    # Each run of spaces can match only one way in these patterns, so matching
+    # model output stays linear (the inner text cannot end in a space).
+    completion = re.sub(
+        r"\x24\s*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\x24",
+        r"\1",
+        state.output.completion,
+    )
+    completion = re.sub(
+        r"\*\*\s*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\*\*", r"\1", completion
+    )
+    completion = re.sub(
+        r"(?i)(^|[:,])(\s*)\(([A-Za-z\d])\)(?=\s*(?:,|\.|\n|\Z))",
+        r"\1\2\3",
+        completion,
+    )
+
     # First check whether the string strictly ends with the expected answer
     # In this case, we're looking for a single line which contains the expected
     # ANSWER: <answer> string with only whitespace or a period/full stop at the end.
     # The CoT templates instruct the model to put the answer on the LAST line,
     # so if there are multiple matching lines we take the last one.
+    # Possessive quantifiers keep matching linear on long runs of spaces. The
+    # second branch keeps the whitespace-only answer that `\s*` reached by
+    # backtracking (e.g. "ANSWER: \n").
     matches = re.findall(
-        r"(?i)^ANSWER\s*:\s*([A-Za-z\d ,]+)\s*(?:$|\n|\.)",
-        state.output.completion,
+        r"(?i)^ANSWER\s*:(?:\s*+|[^\S ]*+)([A-Za-z\d ,]++)\s*(?:$|\n|\.)",
+        completion,
         flags=re.MULTILINE,
     )
 
     # If we couldn't match the strict version, we can try the less strict
     # version for backward compatibility
+    lenient_tail = ""
     if not matches:
-        matches = re.findall(
-            r"(?i)ANSWER\s*:\s*([A-Za-z\d ,]+)(?:[^\w]|\n|$|\.)",
-            state.output.completion,
+        lenient = list(
+            re.finditer(
+                r"(?i)ANSWER\s*:\s*([A-Za-z\d ,]+)(?:[^\w]|\n|$|\.)",
+                completion,
+            )
         )
+        matches = [m.group(1) for m in lenient]
+        if lenient:
+            lenient_tail = completion[lenient[-1].end(1) :]
 
     if not matches:
         return set()
@@ -121,6 +147,14 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     matched = matched.upper()
 
     allowed_options = set(answer_character(i) for i in range(len(state.choices)))
+
+    separated = _separated_choice_labels(lenient_tail, matched, allowed_options)
+    if separated is None:
+        return set()
+    if separated:
+        if not multiple_correct:
+            return set()
+        matched = ",".join([matched, *separated])
 
     if multiple_correct:
         # Match must contain only the allowed choices
@@ -152,10 +186,79 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     return set()
 
 
+# Possessive `[ \t]*+` so a long run of spaces is scanned once.
+_ANSWER_END = r"[.!?,)`]?[*_]*[.!?,)`]?[ \t]*(?:\r?\n|$)"
+_STRONG_SEPARATOR = r"[/&;+|]"
+# Atomic, so `, and` / `, or` is one separator: in `A/B, and C is also
+# possible`, `_LIST_END` must not fall back to `,` and read `and C ...` as words.
+_ANY_SEPARATOR = r"(?>[/&;+|]|,(?:[ \t]*+(?i:or|and)\b)?|(?i:or|and)\b)"
+# The first label must follow `/`, `&`, `;`, `+` or `|`. Once a list has
+# started, `,`, `and` and `or` also separate labels (`A/B/C, D`, `A/B and C`).
+_FIRST_SEPARATED_LABEL = re.compile(
+    rf"[ \t]*+({_STRONG_SEPARATOR})[ \t]*+([A-Za-z]|\d+)"
+    rf"(?=[ \t]*+(?:{_ANY_SEPARATOR}|{_ANSWER_END}))"
+)
+_NEXT_SEPARATED_LABEL = re.compile(
+    rf"[ \t]*+({_ANY_SEPARATOR})[ \t]*+([A-Za-z]|\d+)"
+    rf"(?=[ \t]*+(?:{_ANY_SEPARATOR}|{_ANSWER_END}))"
+)
+# What may follow the last label of a list: the end of the answer, or a
+# separator and then words (`A/B, because ...`), but not another label.
+_LIST_END = re.compile(
+    rf"[ \t]*+(?:{_ANSWER_END}|{_ANY_SEPARATOR}[ \t]*+(?!(?:[A-Za-z]|\d+)\b))"
+)
+
+
+def _separated_choice_labels(
+    tail: str, matched: str, allowed_options: set[str]
+) -> list[str] | None:
+    """Choice labels that follow an extracted answer after `/`, `&`, `;`, `+` or `|`.
+
+    The lenient `ANSWER:` regex stops at the first non-word character, so for
+    `ANSWER: A/B` it extracts only `A`. Returning the remaining labels lets the
+    caller treat the answer as naming several choices instead of only the first.
+
+    A label counts only when it is followed by another separator or the end of
+    the answer (optional `.!?,)` or a backtick and closing `**` or `__`, then
+    end of line), so explanations such as `B; a reasonable guess` or
+    `B; A is a distractor` are not read as labels, and in `B / 42` or `C / x`
+    (with four choices) the first letter stands. Once a list has started,
+    `,`, `and`, `or`, `, and` and `, or` also separate labels, so `A/B/C, D`,
+    `A/B/C and D` and `A/B, and C` are read in full.
+
+    Returns `None`, so that no choice is marked, when the list cannot be read
+    in full: it names a label that is not a choice (`A/B/E` with four
+    choices), or a label in it is followed by more text (`A/B/C, D is
+    wrong`, `A/B, and C is also possible`). Also returns `None` for `N/A`, which is not an answer. Returns an
+    empty list when no other label follows. Repeats of the extracted answer
+    (`B/b`) are dropped.
+    """
+    first = _FIRST_SEPARATED_LABEL.match(tail)
+    if first is None or first.group(2).upper() not in allowed_options:
+        return []
+    separators = [first.group(1)]
+    labels = [first.group(2).upper()]
+    pos = first.end()
+    while match := _NEXT_SEPARATED_LABEL.match(tail, pos):
+        separators.append(match.group(1))
+        labels.append(match.group(2).upper())
+        pos = match.end()
+    if not _LIST_END.match(tail, pos) or not set(labels).issubset(allowed_options):
+        return None
+    if matched == "N" and labels == ["A"] and separators == ["/"]:
+        return None
+    return list(dict.fromkeys(label for label in labels if label != matched))
+
+
 def set_choices_based_on_generated_response(
     state: TaskState, answers: set[str]
 ) -> None:
-    true_answers = [answer_index(letter) for letter in answers]
+    true_answers: list[int] = []
+    for letter in answers:
+        try:
+            true_answers.append(answer_index(letter))
+        except ValueError:
+            pass
 
     for i in range(len(state.choices)):
         if i in true_answers:

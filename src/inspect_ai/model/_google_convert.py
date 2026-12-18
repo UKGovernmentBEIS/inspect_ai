@@ -1,8 +1,11 @@
 """Conversion functions for Google GenAI models."""
 
 import base64
+import json
+from logging import getLogger
 from typing import TYPE_CHECKING, Any, Literal, Sequence, Union
 
+from pydantic_core import to_jsonable_python
 from shortuuid import uuid
 
 from inspect_ai._util.content import (
@@ -26,10 +29,12 @@ from inspect_ai.model._chat_message import (
 )
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.model._providers.providers import validate_google_client
-from inspect_ai.tool import ToolCall
+from inspect_ai.tool import ToolCall, ToolCallError
 
 if TYPE_CHECKING:
     from google.genai.types import Content, ContentDict, GenerateContentResponse, Part
+
+logger = getLogger(__name__)
 
 
 async def messages_from_google(
@@ -106,6 +111,7 @@ async def model_output_from_google(
         model=model_name,
         choices=completion_choices_from_candidates(model_name, response),
         usage=usage_metadata_to_model_usage(response.usage_metadata),
+        response_id=response.response_id,
     )
 
 
@@ -240,17 +246,54 @@ async def content_from_google_parts(
                     )
                 )
 
-        # Handle inline data (images)
-        elif part.inline_data and part.inline_data.mime_type and part.inline_data.data:
-            content.append(
-                ContentImage(
-                    image=as_data_uri(
-                        part.inline_data.mime_type,
-                        part.inline_data.data.decode("utf-8"),
+        # Handle inline data (images and audio)
+        elif part.inline_data and part.inline_data.data:
+            inline_mime_type = part.inline_data.mime_type or ""
+            if inline_mime_type.startswith("image/"):
+                content.append(
+                    ContentImage(
+                        image=as_data_uri(
+                            inline_mime_type,
+                            base64.b64encode(part.inline_data.data).decode(),
+                        )
                     )
                 )
-            )
-            working_reasoning_block = None
+                working_reasoning_block = None
+            elif inline_mime_type.startswith("audio/"):
+                # Mirror the streaming converter in _providers/google.py, which
+                # only has a format to represent wav and mp3 inline audio.
+                inline_audio_format: Literal["mp3", "wav"] | None = None
+                if "wav" in inline_mime_type:
+                    inline_audio_format = "wav"
+                elif "mp3" in inline_mime_type or "mpeg" in inline_mime_type:
+                    inline_audio_format = "mp3"
+                if inline_audio_format is None:
+                    logger.warning(
+                        f"Unsupported audio MIME type '{inline_mime_type}', "
+                        f"skipping audio content."
+                    )
+                else:
+                    content.append(
+                        ContentAudio(
+                            audio=as_data_uri(
+                                inline_mime_type,
+                                base64.b64encode(part.inline_data.data).decode(),
+                            ),
+                            format=inline_audio_format,
+                        )
+                    )
+                    working_reasoning_block = None
+            elif inline_mime_type:
+                logger.warning(
+                    f"Unsupported inline_data MIME type '{inline_mime_type}', "
+                    f"skipping inline content."
+                )
+            else:
+                # Bytes without a MIME type stay skipped rather than being
+                # assumed to be PNG.
+                logger.warning(
+                    "inline_data without a MIME type, skipping inline content."
+                )
 
         # Handle file data (audio, video, documents)
         elif part.file_data is not None:
@@ -326,9 +369,28 @@ async def tool_message_from_parts(parts: "list[Part]") -> ChatMessageTool:
             function_name = part.function_response.name
             response_content = part.function_response.response
 
-            # Extract text from response dict
+            # Gemini documents `output` and `error`; the SDK sends `result`, and
+            # older Inspect requests sent `content`
+            error: ToolCallError | None = None
             if isinstance(response_content, dict):
-                text = response_content.get("content", str(response_content))
+                key = next(
+                    (
+                        k
+                        for k in ("output", "result", "content")
+                        if response_content.get(k) is not None
+                    ),
+                    None,
+                )
+                if response_content.get("error"):
+                    error = ToolCallError(
+                        "unknown", _response_text(response_content["error"])
+                    )
+                if key is not None:
+                    text = _response_text(response_content[key])
+                elif error is not None:
+                    text = error.message
+                else:
+                    text = _response_text(response_content)
             else:
                 text = str(response_content)
 
@@ -336,7 +398,21 @@ async def tool_message_from_parts(parts: "list[Part]") -> ChatMessageTool:
                 function=function_name,
                 content=text,
                 tool_call_id=f"{function_name}_{uuid()}",
+                error=error,
             )
 
     # Shouldn't happen if caller checks properly
     raise ValueError("No function_response found in parts")
+
+
+def _response_text(value: Any) -> str:
+    """A function response value as text, with dicts and lists as JSON.
+
+    Values may hold Pydantic models, such as the MCP content blocks that
+    `FunctionResponse.from_mcp_response()` puts in `result`.
+    """
+    if isinstance(value, dict | list):
+        return json.dumps(
+            value, default=lambda v: to_jsonable_python(v, exclude_none=True)
+        )
+    return str(value)

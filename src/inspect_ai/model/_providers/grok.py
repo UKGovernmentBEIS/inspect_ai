@@ -1,10 +1,13 @@
+import asyncio
 import json
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from copy import copy
 from typing import Any, Literal, cast
 
+import anyio
 import grpc
 from google.protobuf.json_format import MessageToDict
 from pydantic import JsonValue
@@ -68,12 +71,16 @@ from inspect_ai.model._stream import (
     report_model_stream_progress,
     report_model_stream_start,
 )
-from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
-from inspect_ai.tool._mcp._remote import is_mcp_server_tool
+from inspect_ai.tool._mcp._remote import (
+    is_mcp_server_tool,
+    mcp_server_config,
+    redact_grok_mcp_tools,
+)
 from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.util._json import json_schema_dump, json_schema_to_base_model
+from inspect_ai.util._limit import usage_reported
 
 from .._generate_config import GenerateConfig, normalized_batch_config
 from .._model_output import (
@@ -85,18 +92,14 @@ from .._model_output import (
     StopReason,
     TopLogprob,
 )
+from ._first_party import FRONTIER_MODELS
 from ._grok_batch import GrokBatcher
+from ._grok_cache import GROK_CONV_ID_HEADER
 
 XAI_API_KEY = "XAI_API_KEY"
 XAI_BASE_URL = "XAI_BASE_URL"
 GROK_API_KEY = "GROK_API_KEY"
 GROK_BASE_URL = "GROK_BASE_URL"
-
-# xAI's prompt cache is per-server, and requests are otherwise load balanced
-# across servers. This header pins a conversation to one server so its turns
-# hit the cache the earlier turns populated.
-# https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits
-GROK_CONV_ID_HEADER = "x-grok-conv-id"
 
 # xAI model-name tokens for non-generative models (image/video generation,
 # embeddings) that must never be treated as a "latest" frontier chat model
@@ -143,6 +146,26 @@ def _sdk_supports_xhigh_effort() -> bool:
     (shipped alongside grok-4.6); older SDKs reject "xhigh" client-side.
     """
     return "EFFORT_XHIGH" in chat_pb2.ReasoningEffort.keys()
+
+
+@asynccontextmanager
+async def _scope_cancellation_restored() -> AsyncIterator[None]:
+    """Let an enclosing anyio cancel scope own the cancellation of a unary gRPC call.
+
+    grpc.aio runs a unary RPC in its own task: when the awaiting task is
+    cancelled, that task swallows the (anyio-marked) CancelledError and the
+    await raises a fresh, message-less one that anyio does not recognise as its
+    own. Left alone, `fail_after` leaks a bare CancelledError instead of
+    TimeoutError and `attempt_timeout` never becomes AttemptTimeoutError. The
+    checkpoint lets an already-cancelled enclosing scope re-deliver its marked
+    cancellation (chained to grpc's); any other cancellation re-raises unchanged.
+    Streaming calls re-raise the original exception and need no guard.
+    """
+    try:
+        yield
+    except asyncio.CancelledError:
+        await anyio.lowlevel.checkpoint()
+        raise
 
 
 class GrokAPI(ModelAPI):
@@ -218,6 +241,7 @@ class GrokAPI(ModelAPI):
         # initialize batcher
         self._batcher: GrokBatcher | None = None
         self._batch_client: AsyncClient | None = None
+        self._batch_api_key: str | None = None
 
         # create client
         self.initialize()
@@ -261,7 +285,7 @@ class GrokAPI(ModelAPI):
         (e.g. `sherlock-think`) that match none of the known naming
         conventions. Treat any such unrecognized name as the latest model so it
         gets frontier behavior. Mirrors OpenAI's `is_latest_model()` and
-        Anthropic's `is_claude_latest()`.
+        the Anthropic provider's unlisted releases.
         """
         name = self.model_family().lower()
         if any(token in name for token in _NON_GENERATIVE_TOKENS):
@@ -284,11 +308,22 @@ class GrokAPI(ModelAPI):
 
     @override
     async def count_text_tokens(self, text: str) -> int:
-        async with self.model_client() as client:
+        async with self.model_client() as client, _scope_cancellation_restored():
             tokens = await client.tokenize.tokenize_text(
                 text=text, model=self.service_model_name()
             )
             return len(tokens)
+
+    @override
+    async def refresh_credentials(self) -> None:
+        # Other requests build a client per call. The batcher shares one
+        # client that its in-flight batch operations are using, so it gets a
+        # new client rather than having this one closed under it.
+        self.initialize()
+        if self._batcher and self.api_key != self._batch_api_key:
+            self._batch_client = self.model_client()
+            self._batch_api_key = self.api_key
+            await self._batcher.replace_client(self._batch_client)
 
     @override
     async def aclose(self) -> None:
@@ -343,10 +378,15 @@ class GrokAPI(ModelAPI):
             )
 
         model_call = set_active_model_event_call(
-            request=request,
+            request=redact_grok_mcp_tools(request),
             filter=_grok_media_filter,
         )
 
+        # what a stream delivered before it ended or failed: whether any output
+        # arrived, and the last usage it reported (xai_sdk's accumulator copies
+        # every chunk's usage, so a later chunk without usage would zero it)
+        stream_output = False
+        stream_usage: ModelUsage | None = None
         try:
             if self._batcher:
                 # Batch requests carry response_format/schema to xAI; parse() is only
@@ -365,17 +405,26 @@ class GrokAPI(ModelAPI):
 
                     # handle structured output
                     if config.response_schema is not None:
-                        chat_response, _ = await chat.parse(
-                            json_schema_to_base_model(
-                                config.response_schema.json_schema
+                        async with _scope_cancellation_restored():
+                            chat_response, _ = await chat.parse(
+                                json_schema_to_base_model(
+                                    config.response_schema.json_schema
+                                )
                             )
-                        )
                     # stream the reponse for improved connectivity for long requests
                     elif self._resolve_streaming(config):
                         report_model_stream_start()
                         streamed_response: Response | None = None
                         async for streamed_response, chunk in chat.stream():
                             await _report_grok_stream_chunk(chunk)
+                            stream_output = stream_output or _grok_chunk_has_output(
+                                chunk
+                            )
+                            chunk_usage = _model_usage_from_sampling_usage(
+                                chunk.proto.usage
+                            )
+                            if usage_reported(chunk_usage):
+                                stream_usage = chunk_usage
                         if streamed_response is None:
                             raise NoStreamDataError(
                                 "No response chunks received from streaming "
@@ -383,29 +432,38 @@ class GrokAPI(ModelAPI):
                             )
                         chat_response = streamed_response
                     else:
-                        chat_response = await chat.sample()
+                        async with _scope_cancellation_restored():
+                            chat_response = await chat.sample()
 
             model_call.set_response(
-                MessageToDict(chat_response._proto), time.monotonic() - start_time
+                MessageToDict(chat_response._proto),  # noqa: SLF001  # dec-17-2026 baseline
+                time.monotonic() - start_time,
             )
 
-            # return
-            return self._model_output_from_response(chat_response, tools), model_call
+            output = self._model_output_from_response(chat_response, tools)
+            if stream_usage is not None:
+                output.usage = stream_usage
+            return output, model_call
         except grpc.RpcError as ex:
             model_call.set_error(
                 {"error": {"code": str(ex.code()), "details": ex.details()}},
                 time.monotonic() - start_time,
             )
+            converted: ModelOutput | Exception
             if ex.code() == grpc.StatusCode.PERMISSION_DENIED:
                 handled = self._handle_grpc_permission_denied(ex)
                 if handled:
-                    return handled, model_call
+                    converted = handled
                 else:
                     raise ex
             elif ex.code() == grpc.StatusCode.INVALID_ARGUMENT:
-                return self._handle_grpc_bad_request(ex), model_call
+                converted = self._handle_grpc_bad_request(ex)
             else:
                 raise ex
+            if isinstance(converted, ModelOutput):
+                converted.usage = stream_usage
+                converted._rejection = not stream_output and stream_usage is None
+            return converted, model_call
 
     def _resolve_streaming(self, config: GenerateConfig) -> bool:
         """Whether to stream this generate call.
@@ -427,6 +485,7 @@ class GrokAPI(ModelAPI):
 
         if not self._batch_client:
             self._batch_client = self.model_client()
+            self._batch_api_key = self.api_key
 
         self._batcher = GrokBatcher(
             self._batch_client,
@@ -498,7 +557,7 @@ class GrokAPI(ModelAPI):
             self.is_at_least_grok_4()
             and _get_model_info_direct(self.canonical_name()) is None
         ):
-            return "grok/grok-4.6"
+            return FRONTIER_MODELS["grok"]
         return super().input_tokens_name()
 
     def _handle_grpc_bad_request(self, ex: grpc.RpcError) -> ModelOutput | Exception:
@@ -521,7 +580,11 @@ class GrokAPI(ModelAPI):
 
     def _handle_grpc_permission_denied(self, ex: grpc.RpcError) -> ModelOutput | None:
         details = ex.details() or ""
-        if "safety_check" in details.lower():
+        normalized_details = details.casefold()
+        if (
+            "safety_check" in normalized_details
+            or "can't help with that request" in normalized_details
+        ):
             return ModelOutput.from_content(
                 model=self.model_name,
                 content=details,
@@ -554,7 +617,7 @@ class GrokAPI(ModelAPI):
         elif self._is_internal_code_execution_tool(tool_info):
             return code_execution()
         elif is_mcp_server_tool(tool_info):
-            mcp_config = MCPServerConfigHTTP.model_validate(tool_info.options)
+            mcp_config = mcp_server_config(tool_info)
             return mcp(
                 server_url=mcp_config.url,
                 server_label=mcp_config.name,
@@ -603,8 +666,8 @@ class GrokAPI(ModelAPI):
             gconfig["response_format"] = "json_object"
 
         # grok-3-mini and grok-4-or-later variants (4-fast, 4.1, 4.20, 4.3,
-        # 4.5, 4.6, plus future/codename models) accept reasoning_effort. The
-        # *original* grok-4 reasons but rejects the parameter and must be
+        # 4.5, 4.6, 4.7, plus future/codename models) accept reasoning_effort.
+        # The *original* grok-4 reasons but rejects the parameter and must be
         # excluded.
         if config.reasoning_effort is not None and (
             self.is_grok_3_mini()
@@ -643,6 +706,7 @@ class GrokAPI(ModelAPI):
             choices=[self._completion_choice_from_response(response, tools)],
             completion=response.content,
             usage=_model_usage_from_sampling_usage(response.usage),
+            response_id=response.id or None,
         )
 
     def _completion_choice_from_response(
@@ -668,7 +732,7 @@ class GrokAPI(ModelAPI):
         server_tool_calls: list[chat_pb2.ToolCall] = []
         client_tool_calls: list[chat_pb2.ToolCall] = []
         for tool_call in response.tool_calls:
-            if get_tool_call_type(tool_call) == "client_side_tool":
+            if self._is_client_tool_call(tool_call, tools):
                 client_tool_calls.append(tool_call)
             else:
                 server_tool_calls.append(tool_call)
@@ -737,6 +801,35 @@ class GrokAPI(ModelAPI):
         else:
             return False
 
+    def _is_client_tool_call(
+        self, tool_call: chat_pb2.ToolCall, tools: list[ToolInfo]
+    ) -> bool:
+        """Whether a returned tool call is for a client-side function tool.
+
+        xAI sometimes types a call to a client function named
+        `code_execution` as its built-in code execution tool, even though
+        the request declared it as a plain function and the server did not
+        run it. Trusting the reported type would render the call as a
+        completed server tool use and never execute it. So when the request
+        sent no native code execution tool, a code-execution-typed call whose
+        name matches a tool sent as a function is treated as a call to that
+        function. Other server types keep their reported type: a native web
+        search call, for example, may legitimately share a name with a
+        client function.
+        """
+        tool_call_type = get_tool_call_type(tool_call)
+        if tool_call_type == "client_side_tool":
+            return True
+        if tool_call_type != "code_execution_tool" or any(
+            self._is_internal_code_execution_tool(tool) for tool in tools
+        ):
+            return False
+        return any(
+            tool.name == tool_call.function.name
+            and self._grok_tool(tool).HasField("function")
+            for tool in tools
+        )
+
 
 async def _report_grok_stream_chunk(chunk: Chunk) -> None:
     """Report one streamed chunk to the model layer's stream observer.
@@ -772,6 +865,23 @@ async def _report_grok_stream_chunk(chunk: Chunk) -> None:
         report_model_stream_progress(completion_tokens)
     elif not reported:
         report_model_stream_progress()
+
+
+def _grok_chunk_has_output(chunk: Chunk) -> bool:
+    """Whether a streamed chunk delivered any output, in any of its outputs.
+
+    Text, reasoning (plain or encrypted), tool calls and citations (inline or
+    on the chunk) count; a chunk that only carries the role, a finish reason
+    or usage does not.
+    """
+    return bool(chunk.proto.citations) or any(
+        output.delta.content
+        or output.delta.reasoning_content
+        or output.delta.encrypted_content
+        or output.delta.tool_calls
+        or output.delta.citations
+        for output in chunk.proto.outputs
+    )
 
 
 def _tool_call_from_grok_call(
@@ -833,9 +943,20 @@ def _logprobs_from_grok_logprobs(grok_logprobs: chat_pb2.LogProbs) -> Logprobs |
 
 def _model_usage_from_sampling_usage(usage: usage_pb2.SamplingUsage) -> ModelUsage:
     cached = usage.cached_prompt_text_tokens or 0
+    # xAI has been observed to report reasoning outside completion_tokens
+    # (total = prompt + completion + reasoning). Fold it into output_tokens, as
+    # for Google, so output limits and cost count it; the total check leaves
+    # usage that already includes it (or reports no total) unchanged.
+    reasoning = usage.reasoning_tokens or 0
+    output_tokens = usage.completion_tokens
+    if (
+        reasoning > 0
+        and usage.total_tokens >= usage.prompt_tokens + output_tokens + reasoning
+    ):
+        output_tokens += reasoning
     return ModelUsage(
         input_tokens=usage.prompt_tokens - cached,
-        output_tokens=usage.completion_tokens,
+        output_tokens=output_tokens,
         total_tokens=usage.total_tokens,
         input_tokens_cache_read=usage.cached_prompt_text_tokens,
         reasoning_tokens=usage.reasoning_tokens,

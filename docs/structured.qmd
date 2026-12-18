@@ -129,14 +129,14 @@ config = GenerateConfig(
 )
 ```
 
-Note that not all model providers support all of these options. In particular, only the Mistral and OpenAI providers support the `name`, `description`, and `strict` fields (the Google provider takes the `json_schema` only). 
+Note that not all model providers support all of these options. In particular, only the Mistral and OpenAI providers support the `name`, `description`, and `strict` fields (the Google provider takes the `json_schema` only, and Amazon Ergo on the Bedrock provider takes `name` and `description` but not `strict`). 
 
 You should therefore never assume that specifying `strict` gets your scorer off the hook for parsing and validating the model output as some models won't respect `strict`. Using `strict` may also impact task performance---as always it's best to experiment and measure!
 
 
 ## vLLM/SGLang API
 
-The vLLM and SGLang providers support structured output from JSON schemas as above, as well as in the choice, regex, and context free grammar formats. This is currently implemented through the `extra_body` field in the `GenerateConfig` object. See the docs for [vLLM](https://docs.vllm.ai/en/stable/features/structured_outputs.html) and [SGLang](https://docs.sglang.ai/backend/structured_outputs.html) for more details.
+The vLLM and SGLang providers support structured output from JSON schemas as above, as well as in the choice, regex, and context free grammar formats. This is currently implemented through the `extra_body` field in the `GenerateConfig` object. See the docs for [vLLM](https://docs.vllm.ai/en/stable/features/structured_outputs.html) and [SGLang](https://docs.sglang.ai/advanced_features/structured_outputs.html) for more details.
 
 The key names for each guided decoding format differ between vLLM and SGLang:
 

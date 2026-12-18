@@ -25,12 +25,14 @@ import os
 import signal
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 
 from checkpoint.docker_projects import record_docker_projects
+from checkpoint.transcript_store_cache import redirect_transcript_store_cache_dir
 from inspect_ai import Task, eval, eval_retry, task
+from inspect_ai._util.hash import content_key
 from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
 from inspect_ai.log import read_eval_log
@@ -60,19 +62,24 @@ SCRIPTED_MODEL = "scripteddecode/model"
 # Write under $HOME (not /workspace) so the default-user home-dir auto-backup
 # captures it — the task declares no capture paths, exercising
 # `resolve_sandbox_backup_paths` / `_resolve_home_and_cache`. Also drop a file
-# under the XDG cache dir ($HOME/.cache) to prove auto-home mode excludes it.
+# under the XDG cache dir ($HOME/.cache) to prove auto-home mode excludes it,
+# and a symlink inside $HOME, which the scoped restore must bring back as a
+# symlink.
 WRITE_CMD = (
     'mkdir -p "$HOME/workspace/decoded" "$HOME/.cache" && '
     f"printf '{LAYER1_CONTENT}' > \"$HOME/workspace/decoded/layer1.txt\" && "
+    'ln -sfn decoded/layer1.txt "$HOME/workspace/layer1-link.txt" && '
     'printf cache > "$HOME/.cache/junk.txt"'
 )
 # Written on each post-resume turn so the new snapshot has a non-empty diff vs
 # its parent — used to assert file listing records the *changed* file. Also
-# cats the turn-0 file so the live post-resume ToolEvent's result proves the
-# sandbox filesystem was actually restored (not just that resume succeeded).
+# cats the turn-0 file *through the symlink* so the live post-resume
+# ToolEvent's result proves the sandbox filesystem — symlink included — was
+# actually restored (not just that resume succeeded).
 RESUME_WRITE_CMD = (
     'printf resumed > "$HOME/workspace/resumed.txt" && '
-    'cat "$HOME/workspace/decoded/layer1.txt"'
+    'test -L "$HOME/workspace/layer1-link.txt" && '
+    'cat "$HOME/workspace/layer1-link.txt"'
 )
 
 # The crash count + target live in a host file named by an env var, not module
@@ -92,6 +99,15 @@ STRATEGY_ENV = "INSPECT_TEST_RESUME_STRATEGY"
 
 def snapshot_strategy() -> str:
     return os.environ.get(STRATEGY_ENV, "restic")
+
+
+# Checkpoint retention for the *fresh* attempt ("retain" unless set to
+# "delete"); resumes reconstruct it from the log's recorded task args.
+RETENTION_ENV = "INSPECT_TEST_RESUME_RETENTION"
+
+
+def checkpoint_retention() -> Literal["delete", "retain"]:
+    return "delete" if os.environ.get(RETENTION_ENV) == "delete" else "retain"
 
 
 # Which signal the `crash` tool sends itself: SIGKILL (unanticipated death, no
@@ -128,6 +144,17 @@ TURN_LIMIT_ENV = "INSPECT_TEST_RESUME_TURN_LIMIT"
 
 # Tokens the scripted model reports per generate, each direction.
 GENERATE_TOKENS = 10
+
+# When set to "1", the remember turn's assistant text and the remember tool's
+# result are `literal_reply()`.
+LITERAL_ENV = "INSPECT_TEST_RESUME_LITERAL"
+
+
+def literal_reply() -> str | None:
+    """Text that names the attachment turn 0's bash command is pooled in, when `LITERAL_ENV` is set."""
+    if os.environ.get(LITERAL_ENV) != "1":
+        return None
+    return f"attachment://{content_key(WRITE_CMD)}"
 
 
 def crash_signal() -> signal.Signals:
@@ -190,7 +217,8 @@ def remember() -> Tool:
             Confirmation string.
         """
         store().set(key, value)
-        return f"remembered: {key}"
+        literal = literal_reply()
+        return literal if literal is not None else f"remembered: {key}"
 
     return execute
 
@@ -278,7 +306,10 @@ def _scripted_tool_call(input: list[ChatMessage]) -> ModelOutput:
         return ModelOutput.for_tool_call(SCRIPTED_MODEL, "bash", {"command": WRITE_CMD})
     if n == 1:
         return ModelOutput.for_tool_call(
-            SCRIPTED_MODEL, "remember", {"key": STORE_KEY, "value": LAYER1_CONTENT}
+            SCRIPTED_MODEL,
+            "remember",
+            {"key": STORE_KEY, "value": LAYER1_CONTENT},
+            content=literal_reply(),
         )
     # The k-th crash (k = done) lands at turn `2 + done`; cycles that don't
     # crash do a work turn that writes a new sandbox file (non-empty diff vs
@@ -306,7 +337,9 @@ def _scripteddecode_provider() -> type[MockLLM]:
 
 
 @task
-def resume_decode_task(strategy: str = "restic") -> Task:
+def resume_decode_task(
+    strategy: str = "restic", retention: Literal["delete", "retain"] = "retain"
+) -> Task:
     return Task(
         dataset=[Sample(id="resume", input="decode the layers", target=LAYER1_CONTENT)],
         solver=react(tools=[bash(timeout=60), remember(), crash()]),
@@ -326,7 +359,7 @@ def resume_decode_task(strategy: str = "restic") -> Task:
                 if strategy == "archive"
                 else None
             ),
-            retention="retain",
+            retention=retention,
         ),
     )
 
@@ -373,7 +406,9 @@ def run_eval(log_dir: str, retry_from: str | None = None) -> None:
             )
         else:
             eval(
-                resume_decode_task(strategy=snapshot_strategy()),
+                resume_decode_task(
+                    strategy=snapshot_strategy(), retention=checkpoint_retention()
+                ),
                 model=SCRIPTED_MODEL,
                 log_dir=log_dir,
                 turn_limit=turn_limit(),
@@ -390,7 +425,7 @@ def run_eval(log_dir: str, retry_from: str | None = None) -> None:
 def main() -> None:
     log_dir = sys.argv[1]
     retry_from = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None
-    with record_docker_projects():
+    with redirect_transcript_store_cache_dir(), record_docker_projects():
         run_eval(log_dir, retry_from)
 
 

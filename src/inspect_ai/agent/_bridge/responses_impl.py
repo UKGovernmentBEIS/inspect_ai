@@ -1,7 +1,8 @@
+import copy
 import json
 from logging import getLogger
 from time import time
-from typing import Any, Iterable, Set, cast
+from typing import Any, Iterable, Mapping, Sequence, cast
 
 from openai.types.responses import (
     Response,
@@ -27,7 +28,6 @@ from openai.types.responses import (
     ResponseOutputText,
     ResponseToolSearchCall,
     ToolParam,
-    WebSearchToolParam,
 )
 from openai.types.responses import (
     Tool as ResponsesTool,
@@ -47,20 +47,20 @@ from openai.types.responses.response_custom_tool_call_output_param import (
 from openai.types.responses.response_function_web_search import (
     Action as WebSearchAction,
 )
+from openai.types.responses.response_input_item_param import (
+    ItemReference,
+    Message,
+    ToolSearchCall,
+)
 from openai.types.responses.response_input_item_param import McpCall as McpCallParam
 from openai.types.responses.response_input_item_param import (
     McpListTools as McpListToolsParam,
-)
-from openai.types.responses.response_input_item_param import (
-    Message,
-    ToolSearchCall,
 )
 from openai.types.responses.response_output_item import (
     McpCall,
     McpListTools,
     McpListToolsTool,
 )
-from openai.types.responses.tool_param import CodeInterpreter
 from pydantic import TypeAdapter
 from shortuuid import uuid
 
@@ -72,11 +72,11 @@ from inspect_ai._util.content import (
     ContentText,
     ContentToolUse,
 )
-from inspect_ai._util.json import to_json_str_safe
+from inspect_ai._util.json import jsonable_python, to_json_str_safe
 from inspect_ai._util.logger import warn_once
 from inspect_ai.agent._bridge._errors import BridgePolicyError
 from inspect_ai.agent._bridge.types import AgentBridge
-from inspect_ai.model._call_tools import parse_tool_call
+from inspect_ai.model._call_tools import parse_tool_call, repeated_call_ids
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
@@ -88,9 +88,9 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._internal import (
     CONTENT_INTERNAL_TAG,
     content_internal_tag,
-    parse_content_with_internal,
+    parse_content_with_internal_blocks,
 )
-from inspect_ai.model._model import Model, ModelName
+from inspect_ai.model._model import Model, ModelName, tools_for_tool_choice
 from inspect_ai.model._model_output import StopReason
 from inspect_ai.model._openai_responses import (
     RESPONSES_NAMESPACE,
@@ -99,17 +99,20 @@ from inspect_ai.model._openai_responses import (
     TOOL_SEARCH_OPTIONS_MARKER,
     assistant_internal,
     code_interpreter_to_tool_use,
+    compaction_from_item,
     content_from_response_input_content_param,
     is_additional_tools,
     is_agent_message,
     is_assistant_message_param,
     is_code_interpreter_tool_param,
+    is_compaction_item,
     is_computer_call_output,
     is_computer_tool_param,
     is_custom_tool_call_output,
     is_custom_tool_param,
     is_function_call_output,
     is_function_tool_param,
+    is_item_reference,
     is_mcp_tool_param,
     is_namespace_tool_param,
     is_response_code_interpreter_call,
@@ -129,6 +132,7 @@ from inspect_ai.model._openai_responses import (
     is_tool_search_output,
     is_tool_search_tool_param,
     is_web_search_tool_param,
+    maybe_mcp_tool,
     mcp_call_to_tool_use,
     mcp_list_tools_to_tool_use,
     parse_web_search_action,
@@ -137,6 +141,8 @@ from inspect_ai.model._openai_responses import (
     responses_model_usage,
     to_inspect_citation,
     tool_call_from_openai_tool_search_call,
+    tool_search_output_tools,
+    tool_search_results,
     tool_use_to_code_interpreter_param,
     tool_use_to_mcp_call_param,
     tool_use_to_mcp_list_tools_param,
@@ -161,7 +167,7 @@ from inspect_ai.tool._tools._code_execution import (
     CodeExecutionProviders,
     code_execution,
 )
-from inspect_ai.tool._tools._computer._computer import computer
+from inspect_ai.tool._tools._computer._computer import computer, is_computer_tool_info
 from inspect_ai.tool._tools._web_search._web_search import (
     WebSearchProviders,
     web_search,
@@ -176,13 +182,18 @@ from .util import (
     client_request_object,
     client_request_string,
     client_response_schema,
+    client_tool_options,
+    eval_tool_options,
+    narrow_to_false,
     relax_tool_choice_for_withheld,
+    resolve_bridge_model,
     resolve_generate_config,
-    resolve_inspect_model,
     tool_choice_from_openai_string,
     validate_bridge_media,
     validate_client_config,
+    warn_ignored_client_setting,
     withheld_bridge_tool,
+    withhold_client_request_settings,
 )
 
 logger = getLogger(__name__)
@@ -205,6 +216,38 @@ def _is_openai_responses_provider(model: Model) -> bool:
     return isinstance(model.api, OpenAIAPI)
 
 
+def _sends_responses_requests(
+    model: Model,
+    tools: Sequence[ToolInfo | Tool],
+    tool_choice: ToolChoice | None,
+    config: GenerateConfig,
+) -> bool:
+    """Whether the resolved model sends this request to the OpenAI Responses API.
+
+    Only those requests carry the fields of a forwarded client `reasoning`
+    object that `GenerateConfig` does not model (e.g. `context`); other
+    providers receive its effort and summary through `GenerateConfig`. The
+    provider decides on the tools `Model.generate()` sends it, so the tool
+    choice narrows them first (`tools_for_tool_choice`).
+    """
+    try:
+        from inspect_ai.model._providers.openai import OpenAIAPI
+        from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
+    except Exception:
+        return False
+    if not isinstance(model.api, OpenAIAPI | OpenAICompatibleAPI):
+        return False
+    tool_infos, _ = tools_for_tool_choice(
+        model.api,
+        [
+            tool if isinstance(tool, ToolInfo) else tool_to_tool_info(tool)
+            for tool in tools
+        ],
+        tool_choice if tool_choice is not None else "auto",
+    )
+    return model.api.uses_responses_api(tool_infos, config)
+
+
 async def inspect_responses_api_request_impl(
     json_data: dict[str, Any],
     headers: dict[str, str] | None,
@@ -212,9 +255,19 @@ async def inspect_responses_api_request_impl(
     code_execution: CodeExecutionProviders | None,
     bridge: AgentBridge,
 ) -> Response:
+    _reject_previous_response_id(json_data)
+
     # resolve model
     bridge_model_name = str(json_data["model"])
-    model = resolve_inspect_model(bridge_model_name, bridge.model_aliases, bridge.model)
+    routing = resolve_bridge_model(
+        bridge_model_name,
+        model_aliases=bridge.model_aliases,
+        model_resolver=bridge.model_resolver,
+        model=bridge.model,
+        allow_client_model_names=bridge.allow_client_model_names,
+        provider="openai",
+    )
+    model = routing.model
     model_name = model.api.model_name
     is_openai = _is_openai_responses_provider(model)
 
@@ -242,13 +295,6 @@ async def inspect_responses_api_request_impl(
                         declared_tool_keys.add(key)
                         responses_tools.append(declared)
 
-    has_computer_use = any(is_computer_tool_param(tool) for tool in responses_tools)
-    if has_computer_use and not is_openai:
-        raise RuntimeError(
-            f"computer use with the OpenAI Responses agent bridge requires an "
-            f"OpenAI model, got '{ModelName(model)}'"
-        )
-
     # convert openai tools to inspect tools (don't pass custom tools on to
     # non openai models as they don't know how to handle them). Track which
     # tool names belong to a namespace so we can restore the `namespace`
@@ -266,10 +312,30 @@ async def inspect_responses_api_request_impl(
             _harvest_tool_namespaces(tool, tool_namespaces)
         tools.extend(
             tools_from_responses_tool(
-                tool, web_search, code_execution, bridge.allow_remote_mcp
+                tool,
+                web_search,
+                code_execution,
+                bridge.allow_remote_mcp,
+                bridge=bridge,
             )
         )
     tools = [tool for tool in tools if tool]
+
+    # checked on the converted tools, so a computer tool declared inside a
+    # namespace (top-level or in an `additional_tools` item) counts too
+    has_computer_use = _has_native_computer_tool(tools)
+    if has_computer_use and not is_openai:
+        raise RuntimeError(
+            f"computer use with the OpenAI Responses agent bridge requires an "
+            f"OpenAI model, got '{ModelName(model)}'"
+        )
+    if has_computer_use and _eval_responses_store(model) is False:
+        raise BridgePolicyError(
+            "the OpenAI computer tool requires provider-side storage, which this "
+            "eval turns off (store=False); enable it with the responses_store model "
+            "arg to allow computer use through the agent bridge"
+        )
+
     # client-controlled; validated by tool_choice_from_responses_tool_choice below
     responses_tool_choice: Any = json_data.get("tool_choice", None)
     tool_choice = relax_tool_choice_for_withheld(
@@ -282,16 +348,27 @@ async def inspect_responses_api_request_impl(
     # top-level `tools` array; they are discovered via tool_search and appear as
     # namespace entries inside tool_search_output items in the conversation.
     # Harvest those too so outgoing function calls carry the right `namespace`.
+    # (As declarations for grant resolution they are read from the generation
+    # input instead, per attempt: `_declarations_in_input` below.)
     if isinstance(input, list):
         for item in input:
             if isinstance(item, dict) and is_tool_search_output(item):
                 for discovered in item.get("tools", []) or []:
-                    if is_namespace_tool_param(discovered):
+                    if isinstance(discovered, dict) and is_namespace_tool_param(
+                        discovered
+                    ):
                         _harvest_tool_namespaces(discovered, tool_namespaces)
 
     debug_log("SCAFFOLD INPUT", input)
 
-    messages = messages_from_responses_input(input, tools, model_name)
+    messages = messages_from_responses_input(
+        input,
+        tools,
+        model_name,
+        output_items=cast(
+            Mapping[str, ResponseInputItemParam], bridge._responses_output_items
+        ),
+    )
     await validate_bridge_media(bridge, messages)
     debug_log("INSPECT MESSAGES", messages)
 
@@ -299,6 +376,9 @@ async def inspect_responses_api_request_impl(
     config = generate_config_from_openai_responses(json_data)
     if not bridge.forward_generation_config:
         clear_generation_params(config)
+    withhold_client_request_settings(
+        bridge, config, _eval_request_settings(model, has_computer_use)
+    )
     validate_client_config(config)
     config.extra_headers = headers
     if config.system_message:
@@ -311,17 +391,45 @@ async def inspect_responses_api_request_impl(
     # give inspect-level config priority over agent default config
     config = resolve_generate_config(model, config)
 
+    client_reasoning = json_data.get("reasoning", None)
+
+    def with_client_reasoning(
+        model: Model,
+        tools: Sequence[ToolInfo | Tool],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> GenerateConfig:
+        # the Responses provider takes the reasoning fields GenerateConfig does
+        # not model from extra_body (other providers would send them on as they
+        # are); a `reasoning` object in the Inspect model's own extra_body wins
+        if (
+            bridge.forward_generation_config
+            and isinstance(client_reasoning, dict)
+            and _sends_responses_requests(model, tools, tool_choice, config)
+        ):
+            extra_body = {"reasoning": client_reasoning} | (config.extra_body or {})
+            return config.model_copy(update={"extra_body": extra_body})
+        return config
+
     # if there is a bridge filter give it a shot first
     output, c_message = await bridge_generate(
-        bridge, model, messages, tools, tool_choice, config
+        bridge,
+        model,
+        messages,
+        tools,
+        tool_choice,
+        config,
+        requested_model=bridge_model_name,
+        declared_in_input=lambda messages: _declarations_in_input(
+            messages, web_search, code_execution, bridge
+        ),
+        routing=routing,
+        finalize_config=with_client_reasoning,
     )
     if c_message is not None:
         messages.append(c_message)
 
     debug_log("INSPECT OUTPUT", output.message)
-
-    # update state if we have more messages than the last generation
-    await bridge._track_state(messages, output)
 
     # return response
     response = Response(
@@ -339,8 +447,254 @@ async def inspect_responses_api_request_impl(
         usage=responses_model_usage(output.usage),
     )
     debug_log("SCAFFOLD RESPONSE", response)
+    output_item_params = [
+        cast(
+            ResponseInputItemParam,
+            item.model_dump(mode="json", exclude_none=True),
+        )
+        for item in response.output
+    ]
+    emitted_output_items: list[tuple[str, dict[str, Any]]] = []
+    for output_item in output_item_params:
+        item_id = output_item.get("id")
+        if isinstance(item_id, str) and item_id:
+            emitted_output_items.append(
+                (item_id, copy.deepcopy(cast(dict[str, Any], output_item)))
+            )
+    transported = messages_from_responses_input(
+        output_item_params,
+        tools,
+        model_name,
+    )
+
+    # update state if we have more messages than the last generation
+    await bridge._track_state(messages, output, [transported])
+
+    for item_id, output_item_copy in emitted_output_items:
+        bridge._responses_output_items[item_id] = output_item_copy
 
     return response
+
+
+def _reject_previous_response_id(json_data: dict[str, Any]) -> None:
+    """Refuse a request that continues from a stored response.
+
+    The bridge keeps no provider-side response state: it generates from the
+    request's `input` alone, and the response ids it returns are Inspect message
+    ids that the provider never issued. Forwarding the field could only continue
+    from a response this bridge did not produce (one stored at the provider under
+    the eval's credentials), and dropping it would generate without the earlier
+    turns, so the request is refused with a 400.
+    """
+    if json_data.get("previous_response_id", None) is not None:
+        raise BridgePolicyError(
+            "previous_response_id is not supported by the agent bridge; "
+            "send the full conversation in 'input'"
+        )
+
+
+def _has_native_computer_tool(tools: list[ToolInfo | Tool]) -> bool:
+    """Whether the request sends the provider's native computer tool.
+
+    Uses the provider's own test: Inspect's `computer()` tool, unless it is a
+    verbatim function or custom declaration that only shares the name. The
+    provider turns storage on for such a request.
+    """
+    for tool in tools:
+        info = tool if isinstance(tool, ToolInfo) else tool_to_tool_info(tool)
+        if is_computer_tool_info(info) and RESPONSES_VERBATIM not in (
+            info.options or {}
+        ):
+            return True
+    return False
+
+
+def _eval_request_settings(model: Model, has_computer_use: bool) -> dict[str, Any]:
+    """The values the eval's configuration gives the Responses fields the bridge withholds.
+
+    Follows the Responses request builder: the `responses_store` model arg of the
+    OpenAI and OpenAI-compatible providers, and the OpenAI provider's
+    `service_tier` model arg, take precedence over `GenerateConfig.extra_body`.
+    When neither sets a field, `store=False` is sent (or `store=True` for a
+    request with a native computer tool) and `service_tier` and `truncation` stay
+    at the API defaults.
+    """
+    extra_body = resolve_generate_config(model, GenerateConfig()).extra_body or {}
+    service_tier = extra_body.get("service_tier", "auto")
+    try:
+        from inspect_ai.model._providers.openai import OpenAIAPI
+    except ImportError:
+        pass
+    else:
+        if isinstance(model.api, OpenAIAPI):
+            service_tier = model.api.service_tier or service_tier
+    store = _eval_responses_store(model)
+    return {
+        "service_tier": service_tier,
+        "store": store is True or (has_computer_use and store is None),
+        "truncation": extra_body.get("truncation", "disabled"),
+    }
+
+
+def _eval_responses_store(model: Model) -> bool | None:
+    """The storage setting the eval's configuration gives Responses requests, if any.
+
+    The `responses_store` model arg of the OpenAI and OpenAI-compatible providers
+    takes precedence over `store` in `GenerateConfig.extra_body`. `None` means the
+    eval did not set it, in which case the provider sends `store=False` unless the
+    request has a computer tool, which turns storage on.
+    """
+    try:
+        from inspect_ai.model._providers.openai import OpenAIAPI
+        from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
+    except ImportError:
+        pass
+    else:
+        if (
+            isinstance(model.api, (OpenAIAPI, OpenAICompatibleAPI))
+            and model.api.responses_store is not None
+        ):
+            return model.api.responses_store
+    extra_body = resolve_generate_config(model, GenerateConfig()).extra_body or {}
+    store = extra_body.get("store", None)
+    return store if isinstance(store, bool) else None
+
+
+def _declarations_in_input(
+    messages: list[ChatMessage],
+    web_search: WebSearchProviders | None,
+    code_execution: CodeExecutionProviders | None,
+    bridge: AgentBridge,
+) -> list[ToolInfo]:
+    """The tools declared to the model by native `tool_search` results in `messages`.
+
+    `messages_from_responses_input` carries each `tool_search_output` item as a
+    `ChatMessageTool` whose content is the discovered tools as JSON; this reads
+    them back (`_discovered_tool_declarations`). `bridge_generate` calls it on
+    the input of each generation attempt, so the declarations are the ones the
+    model saw after compaction and any filter rewrite, not the request's.
+
+    A result counts as native discovery only when the Responses encoder replays
+    it as a `tool_search_output` item (`tool_search_results`): the call it
+    answers is cached as a ``tool_search_call`` (the bridge seeds that cache
+    from the inbound item) and replays from that cache. An ordinary tool's result is never one, however the tool
+    is named, so a function called ``tool_search`` cannot declare a host tool
+    through its output. The discovered tools are exactly the list the encoder
+    replays to the model (`tool_search_output_tools`): validated as a whole, so
+    a result with any invalid entry (a filter's or the scaffold's rewrite)
+    declares nothing, just as the model is then told nothing; no entry is
+    salvaged for grants alone. Of those, only the client-run entries can declare
+    a tool, and they are the ones `granted_discovered_tools` replays as sent;
+    the provider-run entries it converts or withholds are skipped here, since
+    the target may not be sent Responses requests at all.
+    """
+    declarations: list[ToolInfo] = []
+    for message in tool_search_results(messages):
+        if message.error is not None:
+            continue
+        for discovered in tool_search_output_tools(message):
+            if discovered.get("type") not in _CLIENT_RUN_TOOL_TYPES:
+                continue
+            declarations.extend(
+                _discovered_tool_declarations(
+                    discovered, web_search, code_execution, bridge
+                )
+            )
+    return declarations
+
+
+def _discovered_tool_declarations(
+    discovered: Any,
+    web_search: WebSearchProviders | None,
+    code_execution: CodeExecutionProviders | None,
+    bridge: AgentBridge,
+) -> list[ToolInfo]:
+    """The declarations a `tool_search_output` entry makes to the model.
+
+    A tool discovered through `tool_search` is declared to the model by this
+    entry rather than by the request's tools array, so the grant resolver must
+    see it too (`_declarations_in_input`, through
+    `bridge_generate(declared_in_input=)`), carrying the served description, the
+    schema and the namespace (`RESPONSES_NAMESPACE`) exactly as a top-level
+    declaration would. Conversion goes through
+    `tools_from_responses_tool`, which needs a schema: entries listed by name
+    only (Codex's deferred ``multi_agent`` tools) declare nothing a call could
+    be matched to and are skipped. Nothing here reaches the model or changes
+    what the scaffold receives.
+    """
+
+    def declarable(entry: Any) -> bool:
+        return isinstance(entry, dict) and "parameters" in entry
+
+    if is_namespace_tool_param(discovered):
+        inner = [
+            {**entry, "description": entry.get("description")}
+            for entry in discovered.get("tools", []) or []
+            if declarable(entry)
+        ]
+        if not inner:
+            return []
+        discovered = {**discovered, "tools": inner}
+    elif declarable(discovered):
+        discovered = {**discovered, "description": discovered.get("description")}
+    else:
+        return []
+    return [
+        tool
+        for tool in tools_from_responses_tool(
+            cast(ToolParam, discovered),
+            web_search,
+            code_execution,
+            bridge.allow_remote_mcp,
+            bridge=bridge,
+        )
+        if isinstance(tool, ToolInfo)
+    ]
+
+
+_CLIENT_RUN_TOOL_TYPES = ("function", "custom", "namespace")
+"""Tool types the scaffold runs itself, which a tool search result may carry as sent."""
+
+
+def granted_discovered_tools(
+    discovered: list[Any], allow_remote_mcp: bool
+) -> list[Any]:
+    """The tools of a `tool_search` result that the agent bridge grants.
+
+    OpenAI serves the tools a `tool_search_output` lists as if they were in the
+    request's `tools`, including provider-run tools such as `mcp`. Every bridge
+    dialect replays tool search results through the same encoder, so
+    `bridge_generate` applies this to each result it reads
+    (`tool_search_tools_policy`), whichever request produced the message.
+
+    `discovered` is the validated list. Function, custom and namespace entries
+    are kept. An `mcp` entry goes through `tool_from_responses_tool`, the rule
+    (and warning) of the `tools` path: it is dropped there unless
+    `allow_remote_mcp`, and otherwise replaced by the declaration that path
+    sends for it. Other tools are withheld even when the bridge grants them,
+    since their eval-governed options are applied only to tools in `tools`.
+    """
+    granted: list[Any] = []
+    for entry in discovered:
+        tool_type = entry.get("type") if isinstance(entry, dict) else None
+        if tool_type in _CLIENT_RUN_TOOL_TYPES:
+            granted.append(entry)
+        elif tool_type == "mcp":
+            tool = tool_from_responses_tool(
+                cast(ToolParam, entry), None, None, allow_remote_mcp
+            )
+            mcp = maybe_mcp_tool(tool) if isinstance(tool, ToolInfo) else None
+            if mcp is not None:
+                granted.append(mcp)
+        else:
+            warn_once(
+                logger,
+                f"The bridged agent returned a '{tool_type}' tool from tool search. "
+                "The agent bridge serves only function, custom, namespace and "
+                "granted mcp tools from a tool search result, so it has been "
+                "withheld from the model.",
+            )
+    return granted
 
 
 def _harvest_tool_namespaces(
@@ -356,20 +710,20 @@ def _harvest_tool_namespaces(
             tool_namespaces[inner_name] = ns_name
 
 
-def _seed_function_call_namespace(param: ResponseFunctionToolCallParam) -> None:
+def _seed_function_call_namespace(param: ResponseFunctionToolCallParam) -> bool:
     """Cache an inbound namespaced function call for verbatim replay to the real model.
 
     Only seeds when the call carries a `namespace` and isn't already cached
     (in-sample generations are cached by the provider with richer detail, so we
-    never clobber those).
+    never clobber those). Returns whether it seeded.
     """
     namespace = param.get("namespace")
     if not namespace:
-        return
+        return False
     call_id = param["call_id"]
     cache = assistant_internal().tool_calls
     if call_id in cache:
-        return
+        return False
     cache[call_id] = ResponseFunctionToolCallParam(
         type="function_call",
         call_id=call_id,
@@ -377,20 +731,21 @@ def _seed_function_call_namespace(param: ResponseFunctionToolCallParam) -> None:
         arguments=param["arguments"],
         namespace=namespace,
     )
+    return True
 
 
-def _seed_tool_search_call(call_id: str, arguments: dict[str, Any]) -> None:
+def _seed_tool_search_call(call_id: str, arguments: dict[str, Any]) -> bool:
     """Cache an inbound tool_search call so cross-process replay stays native.
 
     Within a sample the provider already caches the parsed call; seeding only
     matters when replaying scaffold-provided history in a fresh process (e.g.
     codex --resume), so the result replays as a native tool_search_output rather
     than a function_call_output. The `call_id in cache` guard ensures we never
-    clobber a richer in-sample entry.
+    clobber a richer in-sample entry. Returns whether it seeded.
     """
     cache = assistant_internal().tool_calls
     if call_id in cache:
-        return
+        return False
     cache[call_id] = ToolSearchCall(
         type="tool_search_call",
         id=call_id,
@@ -399,6 +754,7 @@ def _seed_tool_search_call(call_id: str, arguments: dict[str, Any]) -> None:
         execution="client",
         status="completed",
     )
+    return True
 
 
 def debug_log(caption: str, o: Any) -> None:
@@ -464,12 +820,28 @@ def responses_tool_choice_param_to_tool_choice(
         return tool_choice_adapter.validate_python(tool_choice)
 
 
+_AUTO_CONTAINER = {"type": "auto"}
+"""The code interpreter container the OpenAI provider uses when the eval names none."""
+
+
 def tool_from_responses_tool(
     tool_param: ToolParam,
     web_search_providers: WebSearchProviders | None,
     code_execution_providers: CodeExecutionProviders | None,
     allow_remote_mcp: bool,
+    *,
+    bridge: AgentBridge | None = None,
 ) -> ToolInfo | Tool | None:
+    """Convert a responses ToolParam into an inspect tool, or None to skip it.
+
+    The eval's `web_search` and `code_execution` configuration governs the
+    options of a declared web search or code interpreter tool. The client may
+    set a web search `user_location` or `search_context_size` the eval leaves
+    unset (they shape results without widening what can be searched), and may
+    turn `external_web_access` off. Other differing options are ignored, with a
+    warning once per `bridge`. Without a bridge (a caller that only observes
+    the declarations) the same options are used and nothing is logged.
+    """
     if is_function_tool_param(tool_param):
         # stash the original param so the OpenAI Responses provider can re-emit
         # it verbatim: ToolParams validation is lossy (drops schema extensions
@@ -498,35 +870,62 @@ def tool_from_responses_tool(
         if web_search_providers is None:
             withheld_bridge_tool("web_search")
             return None
-        return web_search(
-            resolve_web_search_providers(tool_param, web_search_providers)
+        openai_options = web_search_providers.get("openai", None)
+        options = eval_tool_options(
+            bridge,
+            "web_search options",
+            client_tool_options(tool_param, "type"),
+            openai_options if isinstance(openai_options, dict) else {},
+            "set them with the bridge's web_search option",
+            defaults={"external_web_access": True},
+            narrowing={"external_web_access": narrow_to_false},
+            client_settable=("user_location", "search_context_size"),
         )
+        if isinstance(openai_options, dict) and options != openai_options:
+            web_search_providers = cast(
+                WebSearchProviders, {**web_search_providers, "openai": options}
+            )
+        return web_search(web_search_providers)
     elif is_code_interpreter_tool_param(tool_param):
         if code_execution_providers is None:
             withheld_bridge_tool("code_interpreter")
             return None
-        return code_execution(
-            providers=resolve_code_interpreter_providers(
-                tool_param, code_execution_providers
-            )
+        openai_options = code_execution_providers.get("openai", None)
+        warn_ignored_client_setting(
+            bridge,
+            "code_interpreter container",
+            tool_param.get("container", None),
+            openai_options.get("container", _AUTO_CONTAINER)
+            if isinstance(openai_options, dict)
+            else _AUTO_CONTAINER,
+            "set it with the bridge's code_execution option",
         )
+        return code_execution(providers=code_execution_providers)
     elif is_computer_tool_param(tool_param):
         return computer()
     elif is_mcp_tool_param(tool_param):
         if not allow_remote_mcp:
             withheld_bridge_tool("mcp")
             return None
-        allowed_tools = tool_param["allowed_tools"]
+        server_url = tool_param.get("server_url")
+        if server_url is None:
+            warn_once(
+                logger,
+                "MCP connectors (an mcp tool without server_url) are not supported "
+                "by the agent bridge; ignoring this tool.",
+            )
+            return None
+        allowed_tools = tool_param.get("allowed_tools")
         if isinstance(allowed_tools, dict):
             raise RuntimeError(
                 "McpAllowedToolsMcpAllowedToolsFilter not supported by agent bridge"
             )
         config = MCPServerConfigHTTP(
-            type="sse" if "sse" in tool_param["server_url"] else "http",
+            type="sse" if "sse" in server_url else "http",
             name=tool_param["server_label"],
             tools=allowed_tools if isinstance(allowed_tools, list) else "all",
-            url=tool_param["server_url"],
-            headers=tool_param["headers"],
+            url=server_url,
+            headers=tool_param.get("headers"),
         )
         return ToolInfo(
             name=f"mcp_server_{config.name}",
@@ -563,6 +962,8 @@ def tools_from_responses_tool(
     web_search_providers: WebSearchProviders | None,
     code_execution_providers: CodeExecutionProviders | None,
     allow_remote_mcp: bool,
+    *,
+    bridge: AgentBridge | None = None,
 ) -> list[ToolInfo | Tool]:
     """Convert a responses ToolParam into zero or more inspect tools.
 
@@ -584,6 +985,7 @@ def tools_from_responses_tool(
                 web_search_providers,
                 code_execution_providers,
                 allow_remote_mcp,
+                bridge=bridge,
             )
             if inner_tool is not None:
                 # Stash the namespace so openai_responses_tools can re-group
@@ -599,45 +1001,13 @@ def tools_from_responses_tool(
                 flattened.append(inner_tool)
         return flattened
     tool = tool_from_responses_tool(
-        tool_param, web_search_providers, code_execution_providers, allow_remote_mcp
+        tool_param,
+        web_search_providers,
+        code_execution_providers,
+        allow_remote_mcp,
+        bridge=bridge,
     )
     return [tool] if tool is not None else []
-
-
-def resolve_code_interpreter_providers(
-    tool_param: CodeInterpreter,
-    code_execution: CodeExecutionProviders,
-) -> CodeExecutionProviders:
-    # pass through openai options if there is no special openai config
-    openai_options = code_execution.get("openai", False)
-    if openai_options is True or (
-        isinstance(openai_options, dict) and len(openai_options) == 0
-    ):
-        code_execution["openai"] = {"container": tool_param["container"]}
-
-    return code_execution
-
-
-def resolve_web_search_providers(
-    tool_param: WebSearchToolParam, web_search: WebSearchProviders
-) -> WebSearchProviders:
-    # pass through openai options if there is no special openai config
-    openai_options = web_search.get("openai", False)
-    if openai_options is True or (
-        isinstance(openai_options, dict) and len(openai_options) == 0
-    ):
-        if "user_location" in tool_param or "search_context_size" in tool_param:
-            # this came from the user in the external scaffold. we want
-            # all the fields except the type as our 'web_search' config
-            tool_param = tool_param.copy()
-            del tool_param["type"]  # type: ignore[misc]
-
-            # this came from the inspect agent_bridge() call. we want
-            # to replace it with whatever the user specified in the scaffold.
-            web_search = web_search.copy()
-            web_search["openai"] = tool_param  # type: ignore[typeddict-item]
-
-    return web_search
 
 
 tool_list_adapter = TypeAdapter(list[ResponsesTool])
@@ -682,6 +1052,11 @@ def generate_config_from_openai_responses(json_data: dict[str, Any]) -> Generate
             config.reasoning_effort = reasoning["effort"]
         if "summary" in reasoning:
             config.reasoning_summary = reasoning["summary"]
+        elif "generate_summary" in reasoning:
+            # deprecated name for `summary`
+            config.reasoning_summary = reasoning["generate_summary"]
+        if "mode" in reasoning:
+            config.reasoning_mode = reasoning["mode"]
     config.temperature = json_data.get("temperature", None)
     config.top_p = json_data.get("top_p", None)
 
@@ -721,10 +1096,32 @@ def generate_config_from_openai_responses(json_data: dict[str, Any]) -> Generate
     return config
 
 
+def _resolve_item_reference(
+    item: ItemReference,
+    output_items: Mapping[str, ResponseInputItemParam] | None,
+) -> ResponseInputItemParam:
+    """Resolve an `item_reference` against output items emitted by this bridge."""
+    item_id = item.get("id")
+    if (
+        isinstance(item_id, str)
+        and item_id
+        and output_items is not None
+        and item_id in output_items
+    ):
+        return copy.deepcopy(output_items[item_id])
+    raise BridgePolicyError(
+        f"item_reference id {item_id!r} is unknown to this agent bridge; "
+        "set store: false so the client resends full input items"
+    )
+
+
 def messages_from_responses_input(
     input: str | list[ResponseInputItemParam],
     tools: list[ToolInfo | Tool],
     model_name: str | None = None,
+    *,
+    output_items: Mapping[str, ResponseInputItemParam] | None = None,
+    read_compactions: bool = False,
 ) -> list[ChatMessage]:
     # enture input is a list
     if isinstance(input, str):
@@ -765,8 +1162,11 @@ def messages_from_responses_input(
 
         if len(pending_assistant_message_params) > 0:
             content: list[Content] = []
+            content_groups: list[tuple[str | None, list[Content]]] = []
             tool_calls: list[ToolCall] = []
+            seeded: set[str] = set()
             for param in pending_assistant_message_params:
+                content_start = len(content)
                 # convert simple assistant message to standard format
                 if is_simple_assistant_message(param):
                     if isinstance(param["content"], str):
@@ -779,36 +1179,33 @@ def messages_from_responses_input(
                         param_content = param["content"]
                     for c in param_content:
                         if c["type"] == "input_text":
-                            asst_content, content_internal = (
-                                parse_content_with_internal(
-                                    c["text"], CONTENT_INTERNAL_TAG
+                            for block in parse_content_with_internal_blocks(
+                                c["text"], CONTENT_INTERNAL_TAG
+                            ):
+                                asst_content, content_internal = block
+                                # Check for serialized <think> tags and restore as ContentReasoning
+                                remaining_text, reasoning_capsule = (
+                                    parse_content_with_reasoning(asst_content)
                                 )
-                            )
-                            # Check for serialized <think> tags and restore as ContentReasoning
-                            remaining_text, reasoning_capsule = (
-                                parse_content_with_reasoning(asst_content)
-                            )
-                            if reasoning_capsule is not None:
-                                content.append(
-                                    ContentReasoning(
-                                        reasoning=reasoning_capsule.reasoning,
-                                        signature=reasoning_capsule.signature,
-                                        redacted=reasoning_capsule.redacted,
-                                        summary=reasoning_capsule.summary,
-                                        # Preserve the stashed encrypted_content
-                                        # blob so it can be replayed next turn.
-                                        internal=reasoning_capsule.internal,
+                                if reasoning_capsule is not None:
+                                    content.append(
+                                        ContentReasoning(
+                                            reasoning=reasoning_capsule.reasoning,
+                                            signature=reasoning_capsule.signature,
+                                            redacted=reasoning_capsule.redacted,
+                                            summary=reasoning_capsule.summary,
+                                            # Preserve the stashed encrypted_content
+                                            # blob so it can be replayed next turn.
+                                            internal=reasoning_capsule.internal,
+                                        )
                                     )
-                                )
-                                asst_content = remaining_text
-                            if (
-                                asst_content
-                            ):  # Only add text if there's remaining content
-                                content.append(
-                                    ContentText(
-                                        text=asst_content, internal=content_internal
+                                    asst_content = remaining_text
+                                if asst_content or content_internal is not None:
+                                    content.append(
+                                        ContentText(
+                                            text=asst_content, internal=content_internal
+                                        )
                                     )
-                                )
                         elif c["type"] == "input_image" and c["image_url"] is not None:
                             content.append(
                                 ContentImage(image=c["image_url"], detail=c["detail"])
@@ -826,53 +1223,53 @@ def messages_from_responses_input(
                     for output in param["content"]:
                         text = str(output.get("text", output.get("refusal", "")))
 
-                        asst_content, content_internal = parse_content_with_internal(
+                        for block in parse_content_with_internal_blocks(
                             text, CONTENT_INTERNAL_TAG
-                        )
-
-                        if is_response_output_text(output):
-                            # Check for serialized <think> tags and restore as ContentReasoning
-                            remaining_text, reasoning_capsule = (
-                                parse_content_with_reasoning(asst_content)
-                            )
-                            if reasoning_capsule is not None:
-                                content.append(
-                                    ContentReasoning(
-                                        reasoning=reasoning_capsule.reasoning,
-                                        signature=reasoning_capsule.signature,
-                                        redacted=reasoning_capsule.redacted,
-                                        summary=reasoning_capsule.summary,
-                                        # Preserve the stashed encrypted_content
-                                        # blob so it can be replayed next turn.
-                                        internal=reasoning_capsule.internal,
-                                    )
+                        ):
+                            asst_content, content_internal = block
+                            if is_response_output_text(output):
+                                # Check for serialized <think> tags and restore as ContentReasoning
+                                remaining_text, reasoning_capsule = (
+                                    parse_content_with_reasoning(asst_content)
                                 )
-                                asst_content = remaining_text
-                            if (
-                                asst_content
-                            ):  # Only add text if there's remaining content
+                                if reasoning_capsule is not None:
+                                    content.append(
+                                        ContentReasoning(
+                                            reasoning=reasoning_capsule.reasoning,
+                                            signature=reasoning_capsule.signature,
+                                            redacted=reasoning_capsule.redacted,
+                                            summary=reasoning_capsule.summary,
+                                            # Preserve the stashed encrypted_content
+                                            # blob so it can be replayed next turn.
+                                            internal=reasoning_capsule.internal,
+                                        )
+                                    )
+                                    asst_content = remaining_text
+                                if asst_content or content_internal is not None:
+                                    content.append(
+                                        ContentText(
+                                            text=asst_content,
+                                            internal=content_internal,
+                                            citations=(
+                                                [
+                                                    to_inspect_citation(annotation)
+                                                    for annotation in output[
+                                                        "annotations"
+                                                    ]
+                                                ]
+                                                if output.get("annotations", None)
+                                                else None
+                                            ),
+                                        )
+                                    )
+                            elif is_response_output_refusal(output):
                                 content.append(
                                     ContentText(
                                         text=asst_content,
+                                        refusal=True,
                                         internal=content_internal,
-                                        citations=(
-                                            [
-                                                to_inspect_citation(annotation)
-                                                for annotation in output["annotations"]
-                                            ]
-                                            if output.get("annotations", None)
-                                            else None
-                                        ),
                                     )
                                 )
-                        elif is_response_output_refusal(output):
-                            content.append(
-                                ContentText(
-                                    text=output["refusal"],
-                                    refusal=True,
-                                    internal=content_internal,
-                                )
-                            )
 
                 elif is_response_function_tool_call(param):
                     function_calls_by_id[param["call_id"]] = param["name"]
@@ -883,7 +1280,8 @@ def messages_from_responses_input(
                     # checkpoint restore) arrives with an empty cache, so the
                     # namespace would otherwise be dropped. Seed the cache here
                     # when missing so the existing warm-path replay carries it.
-                    _seed_function_call_namespace(param)
+                    if _seed_function_call_namespace(param):
+                        seeded.add(param["call_id"])
                     tool_calls.append(
                         parse_tool_call(
                             id=param["call_id"],
@@ -903,7 +1301,12 @@ def messages_from_responses_input(
                     tool_calls.append(tool_call)
                 elif is_response_computer_tool_call(param):
                     ensure_id(param)
-                    computer_call = ResponseComputerToolCall.model_validate(param)
+                    # The API writes a call without `pending_safety_checks`, and
+                    # a call replays without `status`. Neither is read here, and
+                    # the item is left as it came.
+                    computer_call = ResponseComputerToolCall.model_validate(
+                        {"pending_safety_checks": [], "status": "completed", **param}
+                    )
                     tool_calls.append(
                         tool_call_from_openai_computer_tool_call(computer_call)
                     )
@@ -915,7 +1318,8 @@ def messages_from_responses_input(
                     function_calls_by_id[tool_call.id] = TOOL_SEARCH_NAME
                     # seed the provider cache so replay (incl. fresh-process
                     # resume) emits native tool_search items, not function calls
-                    _seed_tool_search_call(tool_call.id, tool_call.arguments)
+                    if _seed_tool_search_call(tool_call.id, tool_call.arguments):
+                        seeded.add(tool_call.id)
                     tool_calls.append(tool_call)
 
                 elif is_response_reasoning_item(param):
@@ -948,8 +1352,21 @@ def messages_from_responses_input(
                         f"Unexpected assitant message type: {param['type']}"
                     )
 
+                item_id = param.get("id")
+                content_groups.append(
+                    (
+                        item_id if isinstance(item_id, str) else None,
+                        content[content_start:],
+                    )
+                )
+
             # some scaffolds (e.g. codex) can present duplicate assistant content
-            content = filter_duplicate_assistant_content(content)
+            content = filter_duplicate_assistant_content(content_groups)
+
+            # an id the message repeats keeps no seeded item, as the provider's
+            # parse keeps none, so no call replays another's
+            for call_id in repeated_call_ids(tool_calls) & seeded:
+                assistant_internal().tool_calls.pop(call_id, None)
 
             messages.append(
                 ChatMessageAssistant(
@@ -962,6 +1379,9 @@ def messages_from_responses_input(
             pending_assistant_message_params.clear()
 
     for item in input:
+        if is_item_reference(item):
+            item = _resolve_item_reference(item, output_items)
+
         # accumulate assistant message params until we clear the assistant message
         if is_assistant_message_param(item):
             pending_assistant_message_params.append(item)
@@ -1021,6 +1441,8 @@ def messages_from_responses_input(
                     ]
                 )
             )
+        elif read_compactions and is_compaction_item(item):
+            messages.append(ChatMessageUser(content=[compaction_from_item(item)]))
         elif is_response_input_message(item):
             # normalize item content
             item_content: list[ResponseInputContentParam] = (
@@ -1096,14 +1518,11 @@ def messages_from_responses_input(
             pass
         else:
             # ImageGenerationCall
-            # ResponseCodeInterpreterToolCallParam
             # McpApprovalRequest
             # McpApprovalResponse
-            # ResponseCustomToolCallParam
             # LocalShellCall
             # LocalShellCallOutput
             # ResponseFileSearchToolCallParam
-            # ItemReference
             raise RuntimeError(
                 f"Type {item['type']} is not supported by the agent bridge"
             )
@@ -1137,21 +1556,39 @@ def _tool_content_from_openai_tool_output(
         return content
 
 
-# some scaffolds (e.g. codex) can present duplciate assistant messages
 def filter_duplicate_assistant_content(
-    input: list[Content],
+    input: list[tuple[str | None, list[Content]]],
 ) -> list[Content]:
-    filtered_input: list[Content] = []
-    messages_ids: Set[str] = set()
-    for c in reversed(input):
-        if c.type == "text" and c.internal:
-            internal = to_json_str_safe(c.internal)
-            if internal not in messages_ids:
-                filtered_input.append(c)
-                messages_ids.add(internal)
-        else:
-            filtered_input.append(c)
-    return list(reversed(filtered_input))
+    """Remove copied input items while preserving distinct output items.
+
+    Output item IDs distinguish repeated text runs separated by reasoning or
+    tool use. Remove copies of the complete sequence before comparing individual
+    items so that copies with only some IDs retain their original content order.
+    """
+    if all(group for _, group in input) and any(
+        c.type == "text" and c.internal for _, group in input for c in group
+    ):
+        group_keys = [
+            (item_id, tuple(json.dumps(jsonable_python(c)) for c in group))
+            for item_id, group in input
+        ]
+        for size in range(1, len(input) // 2 + 1):
+            if len(input) % size == 0 and group_keys == group_keys[:size] * (
+                len(input) // size
+            ):
+                input = input[:size]
+                break
+
+    filtered_groups: list[list[Content]] = []
+    seen_groups: set[tuple[str, ...]] = set()
+    for item_id, group in reversed(input):
+        if item_id is not None:
+            key = (item_id or "", *(json.dumps(jsonable_python(c)) for c in group))
+            if key in seen_groups:
+                continue
+            seen_groups.add(key)
+        filtered_groups.append(group)
+    return [c for group in reversed(filtered_groups) for c in group]
 
 
 output_item_adapter = TypeAdapter(list[ResponseOutputItem])
@@ -1170,7 +1607,10 @@ def responses_output_items_from_assistant_message(
         if isinstance(message.content, str)
         else message.content
     )
+    pending_text_message: ResponseOutputMessage | None = None
     for content in message_content:
+        if not isinstance(content, ContentText):
+            pending_text_message = None
         if isinstance(content, ContentText):
             # check for content.internal
             if content.internal:
@@ -1181,24 +1621,26 @@ def responses_output_items_from_assistant_message(
             # apply internal to content
             content_text = f"{content.text}{internal}"
 
-            output.append(
-                ResponseOutputMessage(
+            output_content = (
+                ResponseOutputRefusal(type="refusal", refusal=content_text)
+                if content.refusal
+                else ResponseOutputText(
+                    type="output_text",
+                    text=content_text,
+                    annotations=[],
+                    logprobs=[],
+                )
+            )
+            if pending_text_message is None:
+                pending_text_message = ResponseOutputMessage(
                     type="message",
                     id=uuid(),
                     role="assistant",
-                    content=[
-                        ResponseOutputRefusal(type="refusal", refusal=content_text)
-                        if content.refusal
-                        else ResponseOutputText(
-                            type="output_text",
-                            text=content_text,
-                            annotations=[],
-                            logprobs=[],
-                        )
-                    ],
+                    content=[],
                     status="completed",
                 )
-            )
+                output.append(pending_text_message)
+            pending_text_message.content.append(output_content)
         elif isinstance(content, ContentReasoning):
             # Serialize reasoning as <think> tag with full attributes (signature, redacted, summary)
             # so it travels through the scaffold as opaque text and can be restored on the way back
@@ -1225,7 +1667,7 @@ def responses_output_items_from_assistant_message(
                 output.append(
                     ResponseFunctionWebSearch(
                         type="web_search_call",
-                        id=content.id,
+                        id=content.id or uuid(),
                         action=cast(
                             WebSearchAction,
                             parse_web_search_action(content.arguments),
@@ -1235,6 +1677,7 @@ def responses_output_items_from_assistant_message(
                 )
             elif content.tool_type == "code_execution":
                 code_interpreter_param = tool_use_to_code_interpreter_param(content)
+                code_interpreter_param["id"] = code_interpreter_param["id"] or uuid()
                 output.append(
                     ResponseCodeInterpreterToolCall.model_validate(
                         code_interpreter_param
@@ -1277,16 +1720,28 @@ def responses_output_items_from_assistant_message(
         elif tool_call.type == "custom":
             output.append(
                 ResponseCustomToolCall(
+                    # See note on `id` for function_call below: Responses output
+                    # items need a non-null item id for streaming clients.
+                    id=uuid(),
                     type="custom_tool_call",
                     call_id=tool_call.id,
                     name=tool_call.function,
                     input=next(iter(tool_call.arguments.values())),
+                    namespace=(tool_namespaces or {}).get(tool_call.function),
                 )
             )
         else:
             namespace = (tool_namespaces or {}).get(tool_call.function)
             output.append(
                 ResponseFunctionToolCall(
+                    # A Responses output item must carry a non-null `id` (the
+                    # item id, distinct from `call_id`). Streaming clients such
+                    # as opencode's AI SDK key the emitted tool call on this
+                    # item id; when it is null the tool call is never registered
+                    # and the turn ends with `finish_reason=stop`, so the agent
+                    # stalls after one model call. Match the id convention used
+                    # by the other tool-call item types above.
+                    id=uuid(),
                     type="function_call",
                     call_id=tool_call.id,
                     name=tool_call.function,

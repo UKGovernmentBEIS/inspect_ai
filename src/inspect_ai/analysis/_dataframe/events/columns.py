@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Callable, Mapping, Type
+from typing import Any, Callable, Mapping, Type, TypeVar, cast
 
 from jsonpath_ng import JSONPath  # type: ignore
 from pydantic import JsonValue
@@ -7,13 +7,15 @@ from typing_extensions import override
 
 from inspect_ai.event._event import Event
 
-from ..columns import Column, ColumnType
+from ..columns import Column, ColumnType, JsonLike
 from .extract import (
     completion_as_str,
     model_event_input_as_str,
     tool_choice_as_str,
     tool_view_as_str,
 )
+
+E = TypeVar("E", bound=Event)
 
 
 class EventColumn(Column):
@@ -23,7 +25,7 @@ class EventColumn(Column):
         self,
         name: str,
         *,
-        path: str | JSONPath | Callable[[Event], JsonValue],
+        path: str | JSONPath | Callable[[E], JsonLike],
         required: bool = False,
         default: JsonValue | None = None,
         type: Type[ColumnType] | None = None,
@@ -37,7 +39,9 @@ class EventColumn(Column):
             type=type,
             value=value,
         )
-        self._extract_event = path if callable(path) else None
+        self._extract_event = (
+            cast(Callable[[Event], JsonValue], path) if callable(path) else None
+        )
 
     @override
     def path_schema(self) -> Mapping[str, Any] | None:
@@ -62,6 +66,7 @@ EventTiming: list[Column] = [
 ModelEventColumns: list[Column] = [
     EventColumn("model_event_model", path="model"),
     EventColumn("model_event_role", path="role"),
+    EventColumn("model_event_requested_model", path="requested_model"),
     EventColumn("model_event_input", path=model_event_input_as_str),
     EventColumn("model_event_tools", path="tools"),
     EventColumn("model_event_tool_choice", path=tool_choice_as_str),
@@ -86,3 +91,36 @@ ToolEventColumns: list[Column] = [
     EventColumn("tool_event_error_message", path="error.message"),
 ]
 """Tool event columns."""
+
+SentinelEventColumns: list[Column] = [
+    EventColumn("sentinel_event_factory", path="factory"),
+    EventColumn("sentinel_event_path", path="path"),
+    EventColumn("sentinel_event_function", path="function"),
+    EventColumn("sentinel_event_step_id", path="step_id"),
+    EventColumn("sentinel_event_execution_id", path="execution_id"),
+    EventColumn("sentinel_event_conversation", path="conversation"),
+    EventColumn("sentinel_event_stage", path="stage"),
+    EventColumn("sentinel_event_kind", path="kind"),
+    EventColumn("sentinel_event_status", path="status"),
+    EventColumn("sentinel_event_suspicion", path="suspicion"),
+    EventColumn("sentinel_event_action", path="action"),
+    EventColumn("sentinel_event_audit", path="audit"),
+    EventColumn("sentinel_event_error", path="error"),
+    EventColumn("sentinel_event_reason", path="reason"),
+    EventColumn("sentinel_event_remote_proxy_url", path="remote.proxy_url"),
+    EventColumn("sentinel_event_remote_request_id", path="remote.request_id"),
+    EventColumn(
+        "sentinel_event_remote_request_received",
+        path="remote.request_received",
+        type=datetime,
+    ),
+    EventColumn(
+        "sentinel_event_remote_reply_received",
+        path="remote.reply_received",
+        type=datetime,
+    ),
+    EventColumn("sentinel_event_remote_trimmed", path="remote.trimmed"),
+    EventColumn("sentinel_event_remote_human_reviews", path="remote.human_reviews"),
+    EventColumn("sentinel_event_remote_models", path="remote.models"),
+]
+"""Sentinel event columns."""

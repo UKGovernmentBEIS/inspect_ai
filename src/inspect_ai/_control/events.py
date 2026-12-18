@@ -43,6 +43,7 @@ from inspect_ai._control.terminal_cache import (
 
 if TYPE_CHECKING:
     from inspect_ai.event._event import Event
+    from inspect_ai.log._log import EvalSample
     from inspect_ai.log._transcript import TranscriptHistoryProvider
 
 logger = getLogger(__name__)
@@ -88,10 +89,14 @@ HIGH_SIGNAL_EVENT_TYPES = frozenset(
         "error",
         "score",
         "approval",
+        "review",
+        "sentinel",
         "input",
         "sandbox",
         "logger",
         "info",
+        "communication",
+        "swarm",
         "sample_limit",
         "interrupt",
     }
@@ -185,7 +190,37 @@ async def sample_events(
     )
     if source is None:
         return None
+    return page_events(
+        source,
+        since=since,
+        tail=tail,
+        types=types,
+        content=content,
+        full=full,
+        since_time=since_time,
+        until=until,
+        limit=limit,
+    )
 
+
+def page_events(
+    source: EventsSource,
+    *,
+    since: str | None = None,
+    tail: int | None = None,
+    types: frozenset[str] | None = None,
+    content: bool = False,
+    full: bool = False,
+    since_time: float | None = None,
+    until: float | None = None,
+    limit: int = DEFAULT_PAGE_LIMIT,
+) -> dict[str, Any]:
+    """One ``{events, next, done}`` page of a resolved source.
+
+    The cursor, tail, filter and projection half of :func:`sample_events`
+    (see it for the arguments), shared with the ``--log-dir`` reader, which
+    resolves its sources from log files instead of this process.
+    """
     nonce, fetch, total, done = source
 
     # Resolve the start offset: resume from the cursor (reset to 0 if the nonce
@@ -325,12 +360,9 @@ async def _resolve_logged_source(
     if sample is None:
         return None
 
-    nonce = _attempt_nonce(
-        sample.uuid, sample.id, epoch, len(sample.error_retries or [])
-    )
-
-    events = list(sample.events)
-    if not events:
+    listed = events_source_from_sample(sample, epoch)
+    nonce = listed.nonce
+    if listed.total == 0:
         # Streaming completion path: page through the eval's own buffer
         # instance via the registered events provider — the same
         # materialization as live bounded-transcript reads, with the page
@@ -388,6 +420,16 @@ async def _resolve_logged_source(
                 return EventsSource(
                     nonce=nonce, fetch=fetch_buffered, total=total, done=True
                 )
+
+    return listed
+
+
+def events_source_from_sample(sample: "EvalSample", epoch: int) -> EventsSource:
+    """The terminal source over a logged sample's own event list (always done)."""
+    nonce = _attempt_nonce(
+        sample.uuid, sample.id, epoch, len(sample.error_retries or [])
+    )
+    events = list(sample.events)
 
     def fetch(start: int, limit: int) -> list["Event"]:
         return events[start : start + limit]
@@ -478,7 +520,9 @@ def _project(event: "Event", *, content: bool, full: bool) -> dict[str, Any]:
         if output is not None:
             usage = getattr(output, "usage", None)
             out["tokens"] = getattr(usage, "total_tokens", None) if usage else None
-            out["stop_reason"] = getattr(output, "stop_reason", None)
+            # a call with no choices (e.g. a native compaction request) has
+            # no stop reason, and `ModelOutput.stop_reason` raises for it
+            out["stop_reason"] = None if output.empty else output.stop_reason
             if content:
                 out["completion"] = _truncate(getattr(output, "completion", "") or "")
         error = getattr(event, "error", None)
@@ -508,6 +552,42 @@ def _project(event: "Event", *, content: bool, full: bool) -> dict[str, Any]:
         out["source"] = getattr(event, "source", None)
         if content:
             out["data"] = _truncate(_to_text(getattr(event, "data", None)))
+    elif et == "communication":
+        send = getattr(event, "send", None)
+        rejected = send.rejected if send is not None else None
+        delivery = getattr(event, "delivery", None)
+        wait = getattr(event, "wait", None)
+        out["source"] = getattr(event, "source", None)
+        out["kind"] = getattr(event, "kind", None)
+        out["agent"] = getattr(event, "agent", None)
+        out["nested"] = getattr(event, "nested", None)
+        out["channel"] = getattr(event, "channel", None)
+        out["record_ids"] = getattr(event, "record_ids", None)
+        if delivery is not None:
+            out["recipients"] = delivery.recipients
+            out["seq"] = delivery.seq
+        if rejected is not None:
+            out["rejected"] = rejected.control
+        if wait is not None:
+            out["channels"] = wait.channels
+            out["outcome"] = wait.outcome
+            out["duration"] = wait.duration
+        if content:
+            if send is not None:
+                record_content = send.record.content
+                out["content"] = (
+                    _truncate(record_content) if record_content is not None else None
+                )
+            if rejected is not None:
+                out["reason"] = _truncate(rejected.reason)
+            out["data"] = _truncate(_to_text(getattr(event, "data", None)))
+    elif et == "swarm":
+        out["kind"] = getattr(event, "kind", None)
+        out["member"] = getattr(event, "member", None)
+        if content:
+            out["data"] = _truncate(_to_text(getattr(event, "data", None)))
+    if et in ("communication", "swarm"):
+        out = _escape_surrogates_in(out)
     return out
 
 
@@ -520,6 +600,26 @@ def _to_text(value: Any) -> str:
         return json.dumps(value, default=str)
     except (TypeError, ValueError):
         return str(value)
+
+
+def _escape_surrogates(text: str) -> str:
+    """Escape lone surrogates, which the JSON response cannot encode."""
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def _escape_surrogates_in(value: Any) -> Any:
+    """Escape lone surrogates in every string of a projected value.
+
+    Producers record the strings of communication and swarm events as given
+    (a refused record's text included), so any of them can hold one.
+    """
+    if isinstance(value, str):
+        return _escape_surrogates(value)
+    if isinstance(value, list):
+        return [_escape_surrogates_in(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _escape_surrogates_in(item) for key, item in value.items()}
+    return value
 
 
 def _truncate(text: str, width: int = _TRUNCATE) -> str:

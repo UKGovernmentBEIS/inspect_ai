@@ -224,7 +224,8 @@ review, meridianlabs-ai/inspect_ai#94):
    awaited at generate-attempt start (`wait_generate_dispatch`, gating
    `Model.compact()` too), held-sample accounting (`task_held_count`,
    surfaced as the `held` count on `GET /tasks` rows), incremental
-   waiting-time crediting so a held span never burns `working_limit`, and
+   waiting-time crediting so a held span burns `working_limit` only while
+   other known work runs in the sample, and
    cancel escalating over the hold via the gate's escape check. A sample
    parked at that gate mutates its `TaskState` only from its own coroutine,
    so the live state is stable while held — and the compact gate means the
@@ -420,6 +421,14 @@ per-sample `{sample_id, epoch, disposition, scores}` rows plus the interim
 metrics and an `as_of` stamp — the dashboard/agent surface. The envelope is
 process output, not persistence; a caller who wants a durable copy captures
 it.
+
+Each interim-metrics entry mirrors the fields of the `EvalScore` it came
+from — `{name, scorer, reducer, metrics}` — so a consumer can reconstruct
+the score and resolve a task's `HeadlineMetric`. `name` is the score's name
+(a dict-valued scorer names its scores for its value keys, e.g. `hijack`);
+`scorer` is the originating scorer (e.g. `oss_fuzz_scorer`). The two differ
+only for dict-valued scorers, and `scorer` is what tells two scorers' scores
+of the same `name` apart — `name` alone cannot.
 
 The pass **persists** through the log, via the transcript (in-flight
 samples): each held-state score is a `ScoreEvent(intermediate=True)` on the

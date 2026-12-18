@@ -67,13 +67,16 @@ files it added during this attempt. Only after these checks succeed
 does it tell the sandbox to mark the accepted files as shipped. If
 that acknowledgment fails, the next attempt can safely resend them.
 
-Ingress is the inverse: on resume, copy a host-side repo back into the
-sandbox and restic-restore the recorded snapshot at its original
-absolute paths.
+Ingress is the inverse: on resume, list the recorded snapshot on the
+host and refuse one that reaches outside this attempt's capture roots
+or carries special nodes or mode bits, then copy the host-side repo
+back into the sandbox and restic-restore each root at its original
+absolute path (see :func:`ingress_sandbox`).
 
 Layout under the same ``/root/.cache/inspect/`` root as :mod:`.repo`:
 - ``./egress-manifest.txt`` — sorted list of files already shipped
-- ``./staging/`` — per-cycle tarballs awaiting host-side extraction
+- ``./staging/`` — per-cycle tarballs awaiting host-side extraction, and
+  the resume tarball awaiting in-sandbox extraction
 """
 
 from __future__ import annotations
@@ -84,6 +87,7 @@ import os
 import re
 import shutil
 import tarfile
+import tempfile
 from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from functools import partial
@@ -92,11 +96,24 @@ from typing import IO, Any, NamedTuple
 
 import anyio
 
+from inspect_ai.util._sandbox._privileged import privileged_exec, privileged_shell
 from inspect_ai.util._sandbox.environment import SandboxEnvironment
 
 from .._async_fs import async_mkdir
-from .._copy import DEFAULT_COPY_CHUNK_SIZE, copy_out
-from .._repo_ops import SNAPSHOT_ID_RE, list_snapshots, match_snapshot_id
+from .._copy import DEFAULT_COPY_CHUNK_SIZE, copy_in, copy_out
+from .._repo_ops import (
+    SNAPSHOT_ID_RE,
+    list_snapshots,
+    match_snapshot_id,
+    walk_snapshot_nodes,
+)
+from .._restore_scope import (
+    RESTORED_XATTRS,
+    RestoreRoots,
+    restic_node,
+    restic_restore_args,
+)
+from .._sandbox_dir import ensure_root_sandbox_dir
 from .repo import _SANDBOX_RESTIC_DIR
 
 _HEX64 = r"[0-9a-f]{64}"
@@ -137,25 +154,47 @@ async def ingress_sandbox(
     env: SandboxEnvironment,
     src_repo: str,
     password: str,
-    snapshot_id: str | None = None,
+    snapshot_id: str,
     *,
+    roots: RestoreRoots,
+    host_restic: Path,
+    chunk_size: int = DEFAULT_COPY_CHUNK_SIZE,
     sandbox_dir: str = _SANDBOX_RESTIC_DIR,
 ) -> None:
     """Copy a host-side restic repo into the sandbox + restore from it.
 
     Inverse of :func:`egress_sandbox`. Used on resume:
 
-    1. Tar the host-side repo dir (put in place by the retry startup
+    1. List ``snapshot_id`` on the host (``restic ls --json`` against
+       the adopted repo, which the host already opens for ``snapshots``)
+       and check every node against ``roots`` — this attempt's capture
+       set — before any byte enters the sandbox: nothing outside a root,
+       no device/fifo/socket nodes, no setuid/setgid/sticky bits (see
+       ``_restore_scope``). A snapshot that fails is refused with the
+       offending path and the sandbox is left untouched.
+    2. Tar the host-side repo dir (put in place by the retry startup
        copy, or by the prior run of this sample on an in-eval requeue).
-    2. Stream the tarball into the sandbox via root ``sh`` so the agent
-       never sees the bytes in flight, extracting into the standard
-       in-sandbox repo location (``/root/.cache/inspect/repo``).
-    3. Run ``restic restore <snapshot_id> --target /`` inside the
-       sandbox so restored files land at their original absolute paths,
-       replacing whatever the fresh sandbox came up with.
-       ``snapshot_id`` is the latest committed checkpoint's recorded
-       id; ``None`` restores ``latest`` — the degenerate
-       resume with no committed record for this sandbox.
+    3. Copy the tarball in chunks (:func:`copy_in`) into the root-only
+       staging dir so the agent never sees the bytes in flight, then
+       extract it into the standard in-sandbox repo location
+       (``/root/.cache/inspect/repo``). Until extraction finishes, the
+       sandbox holds both, about twice the repo's size on disk.
+    4. For each root, ``restic restore --target <parent> --include /<name>
+       --include-xattr user.* -- <id>:<parent>`` inside the sandbox, so
+       the root lands at its original absolute path and nothing above
+       it is written (restic would otherwise restore the recorded
+       metadata of every ancestor directory on the way to a selected
+       node). Only ``user.*`` extended attributes are restored: the
+       listing cannot see xattrs, and restic running as root would
+       otherwise reapply a recorded ``security.capability`` — a setuid
+       bit by another name — or a ``system.posix_acl_*`` grant.
+
+    ``snapshot_id`` is the latest committed checkpoint's recorded id;
+    the caller resolves it, there is no ``latest`` fallback. The caller
+    has also already deleted every symlink the fresh image ships under a
+    root (``_restore_scope.remove_existing_symlinks``, run by the core
+    before the strategy's ``setup`` injected restic), so neither the repo
+    extracted in step 3 nor a snapshot node is written through one.
 
     Egress's two-phase manifest is reseeded by writing a manifest line
     for every file in the freshly-populated repo, so the next fire's
@@ -166,24 +205,40 @@ async def ingress_sandbox(
         raise RuntimeError(
             f"resume: expected sandbox repo at {src}, but it doesn't exist"
         )
-    if snapshot_id is not None and not SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+    if not SNAPSHOT_ID_RE.fullmatch(snapshot_id):
         raise RuntimeError(
             f"resume: checkpoint record has malformed sandbox snapshot id "
             f"{snapshot_id!r}"
         )
     paths = _sandbox_paths(sandbox_dir)
+    label = f"resume: sandbox snapshot {snapshot_id[:8]} from {src}"
+    full_id = await _check_snapshot_scope(
+        host_restic, src_repo, password, snapshot_id, roots, label=label
+    )
 
-    tar_bytes = _build_repo_tar(src)
+    staged = f"{paths.staging}/ingress.tar"
+    await ensure_root_sandbox_dir(env, sandbox_dir)
+    init = await privileged_shell(
+        env, f"set -e; mkdir -p {paths.staging}; rm -f {staged}", user="root"
+    )
+    if not init.success:
+        raise RuntimeError(f"Failed to ingress sandbox restic repo: {init.stderr}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tar_host = Path(tmp) / "ingress.tar"
+        await anyio.to_thread.run_sync(_build_repo_tar, src, tar_host)
+        await copy_in(
+            env, src=tar_host, dest=staged, label=label, chunk_size=chunk_size
+        )
 
     extract_script = (
         f"set -e; "
-        f"install -d -m 0700 {sandbox_dir}; "
         f"rm -rf {paths.repo}; "
         f"mkdir -p {paths.repo}; "
-        f"tar -xf - -C {paths.repo}; "
+        f"tar -xf {staged} -C {paths.repo}; "
+        f"rm -f {staged}; "
         # Seed the manifest with every inherited file so the next
         # egress only ships forward-progress entries.
-        f"mkdir -p {paths.staging}; "
         f"(cd {paths.repo} && "
         f"  {{ find config -type f 2>/dev/null; "
         f"     find keys -type f 2>/dev/null; "
@@ -192,36 +247,68 @@ async def ingress_sandbox(
         f"     find snapshots -type f 2>/dev/null; }} | "
         f"  LC_ALL=C sort > {paths.manifest})"
     )
-    result = await env.exec(["sh", "-c", extract_script], input=tar_bytes, user="root")
+    result = await privileged_shell(env, extract_script, user="root")
     if not result.success:
         raise RuntimeError(f"Failed to ingress sandbox restic repo: {result.stderr}")
 
-    restore = await env.exec(
-        [
-            paths.restic,
-            "-r",
-            paths.repo,
-            "restore",
-            snapshot_id if snapshot_id is not None else "latest",
-            "--target",
-            "/",
-        ],
-        env={"RESTIC_PASSWORD": password},
-        user="root",
-    )
-    if not restore.success:
-        raise RuntimeError(
-            f"Failed to restore sandbox state from in-container repo: {restore.stderr}"
+    for root in roots.roots:
+        args = restic_restore_args(full_id, root)
+        restore = await privileged_exec(
+            env,
+            [
+                paths.restic,
+                "-r",
+                paths.repo,
+                "restore",
+                "--target",
+                args.target,
+                "--include",
+                args.include,
+                "--include-xattr",
+                RESTORED_XATTRS,
+                "--",
+                args.snapshot_spec,
+            ],
+            env={"RESTIC_PASSWORD": password},
+            user="root",
         )
+        if not restore.success:
+            raise RuntimeError(
+                f"Failed to restore sandbox state under {root} from in-container "
+                f"repo: {restore.stderr}"
+            )
 
 
-def _build_repo_tar(repo: Path) -> bytes:
-    """Build an in-memory tarball of ``repo``'s contents, paths relative."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
+async def _check_snapshot_scope(
+    host_restic: Path,
+    repo: str,
+    password: str,
+    snapshot_id: str,
+    roots: RestoreRoots,
+    *,
+    label: str,
+) -> str:
+    """Host-side listing check of the snapshot about to be restored; return its full id.
+
+    Every node must pass the :class:`RestoreWalk` and every root must be
+    present in the snapshot. Nothing has been sent to the sandbox when
+    this runs, so a refused snapshot leaves it untouched.
+    """
+    walk = roots.walker(label=label)
+
+    def visit(record: dict[str, Any]) -> None:
+        walk.visit(restic_node(record, label=label))
+
+    full_id = await walk_snapshot_nodes(host_restic, repo, password, snapshot_id, visit)
+    walk.finish()
+    return full_id
+
+
+def _build_repo_tar(repo: Path, dest: Path) -> None:
+    """Write a tarball of ``repo``'s contents to ``dest``, paths relative."""
+    with tarfile.open(dest, mode="w") as tar:
         for entry in sorted(repo.rglob("*")):
             tar.add(entry, arcname=str(entry.relative_to(repo)), recursive=False)
-    return buf.getvalue()
 
 
 def _scratch_dir(dest_repo: str) -> Path:
@@ -443,7 +530,7 @@ tar -cf {paths.staging}/egress-{tag}.tar -T {paths.staging}/order.txt
 wc -c < {paths.staging}/egress-{tag}.tar
 cat {paths.staging}/new.txt
 """
-    result = await env.exec(["sh", "-c", script], user="root")
+    result = await privileged_shell(env, script, user="root")
     if not result.success:
         raise RuntimeError(f"sandbox egress (build) failed: {result.stderr}")
     lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
@@ -823,10 +910,8 @@ cat {paths.manifest} - | LC_ALL=C sort -u > {paths.manifest}.tmp
 mv {paths.manifest}.tmp {paths.manifest}
 rm -f {paths.staging}/egress-{tag}.tar {paths.staging}/chunk
 """
-    result = await env.exec(
-        ["sh", "-c", script],
-        input="\n".join(members) + "\n",
-        user="root",
+    result = await privileged_shell(
+        env, script, input="\n".join(members) + "\n", user="root"
     )
     if not result.success:
         raise RuntimeError(f"sandbox egress (commit) failed: {result.stderr}")

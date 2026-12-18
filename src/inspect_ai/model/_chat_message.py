@@ -3,7 +3,14 @@ import json
 from logging import getLogger
 from typing import Any, Literal, Type, Union
 
-from pydantic import BaseModel, Field, ModelWrapValidatorHandler, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    TypeAdapter,
+    model_validator,
+)
 from pydantic_core.core_schema import ValidationInfo
 from shortuuid import uuid
 
@@ -11,6 +18,7 @@ from inspect_ai._util.constants import DESERIALIZING, MESSAGE_CACHE
 from inspect_ai._util.content import Content, ContentText
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.metadata import MT, metadata_as
+from inspect_ai._util.model_validator import model_wrap_validator
 from inspect_ai.tool import ToolCall
 from inspect_ai.tool._tool_call import ToolCallError
 
@@ -21,7 +29,26 @@ class ChatMessageBase(BaseModel):
     """Base class for chat messages."""
 
     id: str | None = Field(default=None)
-    """Unique identifer for message."""
+    """Unique identifier for message.
+
+    An id names one message with one content: copies of a message keep its id,
+    and a version with different content has another. Content here is what the
+    message shows: its role, text and other content, tool calls and tool result.
+    A string and the same text as a content list are the same content, and
+    empty text parts don't count (an empty string equals an empty list);
+    provider-internal fields, `source`, `model`, `metadata` and a tool
+    message's `execution_id` don't count.
+
+    When Inspect edits a message (removing reasoning or a tool result for a
+    model call, compaction, a handoff, react's submit, a response filter or
+    approval in the agent bridge), the edit gets an id derived from the id of
+    the message it was made from and its own content, so the same edit is the
+    same message. Messages built from others (combined messages, media moved
+    out of tool results) get ids derived from their sources' ids and their
+    content. One exception: a response-filter output that keeps server-tool
+    items from an Anthropic turn with unfinished server work keeps the
+    generated message's id; other edits get a derived id.
+    """
 
     content: str | list[Content]
     """Content (simple string or list of content objects)"""
@@ -56,7 +83,7 @@ class ChatMessageBase(BaseModel):
         if self.id is None and not is_deserializing:
             self.id = uuid()
 
-    @model_validator(mode="wrap")
+    @model_wrap_validator
     @classmethod
     def _wrap(
         cls,
@@ -117,16 +144,26 @@ class ChatMessageBase(BaseModel):
         engineering) often need to interact with chat messages with
         the assumption that they are a simple string. The text property
         sets text either to content directly (if it is a `str`) or to
-        the first text content item in the message (inserting one at
-        the beginning if necessary). If there are multiple text content
-        items in the message then after the set there will be only
+        the first text content item in the message, keeping its position
+        (appending one at the end if necessary). If there are multiple text
+        content items in the message then after the set there will be only
         one remaining (image content will remain).
         """
         if isinstance(self.content, str):
             self.content = text
         else:
-            all_other = [content for content in self.content if content.type != "text"]
-            self.content = all_other + [ContentText(text=text)]
+            first_text_idx: int | None = None
+            new_content: list[Content] = []
+            for item in self.content:
+                if item.type == "text":
+                    if first_text_idx is None:
+                        first_text_idx = len(new_content)
+                        new_content.append(ContentText(text=text))
+                else:
+                    new_content.append(item)
+            if first_text_idx is None:
+                new_content.append(ContentText(text=text))
+            self.content = new_content
 
     @property
     def content_list(self) -> list[Content]:
@@ -182,6 +219,14 @@ class ChatMessageTool(ChatMessageBase):
     error: ToolCallError | None = Field(default=None)
     """Error which occurred during tool call."""
 
+    execution_id: str | None = Field(default=None)
+    """The tool execution this message is the result of: the `execution_id` of the `ToolEvent` that ran it, or, in an agent bridge, of the handout whose result the scaffold reported (`SentinelEvent.execution_id`).
+
+    Set by Inspect while a sentinel is active, on the result messages `execute_tools()` builds and on the results an agent bridge receives for a call it handed out once. Copies of the message keep it. `None` otherwise, including where the execution is unknown, and in logs written before this field. Like `metadata`, it is not part of what the message shows (see `id`).
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
     @property
     def tool_error(self) -> str | None:
         """Tool error (deprecated)."""
@@ -211,3 +256,22 @@ ChatMessage = Union[
     ChatMessageSystem, ChatMessageUser, ChatMessageAssistant, ChatMessageTool
 ]
 """Message in a chat conversation"""
+
+
+_logged_json_adapter: TypeAdapter[ChatMessage] = TypeAdapter(
+    ChatMessage, config=ConfigDict(ser_json_inf_nan="constants")
+)
+
+
+def logged_json(message: ChatMessage) -> bytes | None:
+    """JSON for comparing message versions, or None if it can't be serialized.
+
+    Uses `EvalSample`'s non-finite encoding: `model_dump_json()` writes NaN,
+    infinities and None all as null, which would hide an edit from one to
+    another. The message pool can still merge NaN, None and infinities in
+    saved logs. Values such as numpy arrays can't be serialized.
+    """
+    try:
+        return _logged_json_adapter.dump_json(message)
+    except ValueError:
+        return None

@@ -134,7 +134,7 @@ def cloudflare() -> type[ModelAPI]:
 def mistral() -> type[ModelAPI]:
     FEATURE = "Mistral API"
     PACKAGE = "mistralai"
-    MIN_VERSION = "2.0.1"
+    MIN_VERSION = "3.0.0"
 
     # verify we have the package
     try:
@@ -197,6 +197,22 @@ def moonshot() -> type[ModelAPI]:
     from .moonshot import MoonshotAPI
 
     return MoonshotAPI
+
+
+@modelapi(name="meta")
+def meta() -> type[ModelAPI]:
+    validate_openai_client("Meta Model API")
+    from .meta import MetaAPI
+
+    return MetaAPI
+
+
+@modelapi(name="litellm-proxy")
+def litellm_proxy() -> type[ModelAPI]:
+    validate_openai_client("LiteLLM Proxy")
+    from .litellm_proxy import LiteLLMProxyAPI
+
+    return LiteLLMProxyAPI
 
 
 @modelapi(name="deepseek")
@@ -312,12 +328,16 @@ def sglang() -> type[ModelAPI]:
 def transformer_lens() -> type[ModelAPI]:
     FEATURE = "TransformerLens API"
     PACKAGE = "transformer_lens"
+    MIN_VERSION = "4.0.0"
 
     # verify we have the package
     try:
         import transformer_lens  # type: ignore # noqa: F401
     except ImportError:
         raise pip_dependency_error(FEATURE, [PACKAGE])
+
+    # verify version
+    verify_required_version(FEATURE, PACKAGE, MIN_VERSION)
 
     # in the clear
     from .transformer_lens import TransformerLensAPI
@@ -363,7 +383,9 @@ def hf_inference_providers() -> type[ModelAPI]:
 def validate_openai_client(feature: str) -> None:
     FEATURE = feature
     PACKAGE = "openai"
-    MIN_VERSION = "3.1.0"
+    # 3.4.0: Azure clients ignore AZURE_OPENAI_AD_TOKEN when given explicit
+    # credentials, so OpenAIAPI.refresh_credentials() can update the key in place
+    MIN_VERSION = "3.4.0"
 
     # verify we have the package
     try:
@@ -377,9 +399,8 @@ def validate_openai_client(feature: str) -> None:
 
 def validate_anthropic_client(feature: str) -> None:
     PACKAGE = "anthropic"
-    # 1.0.0 removed temperature/top_p/top_k from method signatures, removed
-    # LegacyAPIResponse, and moved from httpx to httpx2 — inspect requires it
-    MIN_VERSION = "1.0.0"
+    # 2.0.0 split MessageParam into role-specific types — inspect requires it
+    MIN_VERSION = "2.0.0"
 
     # verify we have the package
     try:
@@ -393,7 +414,7 @@ def validate_anthropic_client(feature: str) -> None:
 
 def validate_google_client(feature: str) -> None:
     PACKAGE = "google-genai"
-    MIN_VERSION = "1.69.0"
+    MIN_VERSION = "3.3.0"
 
     # verify we have the package
     try:

@@ -869,9 +869,15 @@ async def run_score_pass(
                 metrics=handle.metrics,
                 scorer_names=handle.scorer_names,
             )
+            # mirror EvalScore's own fields (name, scorer, reducer) so a
+            # consumer can reconstruct the score and resolve a HeadlineMetric:
+            # a dict-valued scorer names its scores for its value keys, so
+            # `name` alone can't tell two scorers' same-key scores apart —
+            # `scorer` (the originating scorer) disambiguates them.
             score_pass.metrics = [
                 {
-                    "scorer": score.name,
+                    "name": score.name,
+                    "scorer": score.scorer,
                     "reducer": score.reducer,
                     "metrics": {
                         key: metric.value for key, metric in score.metrics.items()
@@ -1166,6 +1172,8 @@ async def _score_live_sample(
     ``sample_active()`` stays ``None``, so grader calls neither spend the
     sample's limits nor park at the sample-keyed hold.
     """
+    from inspect_ai._sentinel._sidecar._endpoint import SentinelProxyError
+    from inspect_ai._sentinel._sidecar._state import copy_sidecar_monitor_state
     from inspect_ai.log._transcript import init_transcript
     from inspect_ai.util._sandbox.context import (
         sandbox_default_context_var,
@@ -1182,6 +1190,15 @@ async def _score_live_sample(
     _init_pass_scoring_context(handle, target)
     init_transcript(active.transcript)
     init_subtask_store(live_state.store)
+    # A copy that fails because two sentinels keep one key fails the sample
+    # at its final scoring. A pass over running samples reports it for this
+    # sample alone, as any other reason scoring couldn't be attempted, and
+    # goes on to the others; the marker the copy left says why the state is
+    # missing.
+    try:
+        await copy_sidecar_monitor_state(live_state, active)
+    except SentinelProxyError as ex:
+        return str(ex)
     if active.sandbox_environments:
         sandbox_environments_context_var.set(active.sandbox_environments)
         # mirror sample init: the first environment is the default (without
@@ -1269,6 +1286,7 @@ async def _apply_scorers(
     """
     import functools
 
+    from inspect_ai._sentinel._scope import sentinel_scope
     from inspect_ai._util._async import tg_collect
     from inspect_ai._util.registry import (
         has_registry_params,
@@ -1281,7 +1299,8 @@ async def _apply_scorers(
 
     async def apply(scorer: "Scorer", scorer_name: str) -> None:
         try:
-            result = await scorer(task_state, target)
+            with sentinel_scope("scorer", final=True):
+                result = await scorer(task_state, target)
             if result is None:
                 return
             if not should_record():

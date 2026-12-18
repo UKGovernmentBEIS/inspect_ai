@@ -11,6 +11,13 @@ from __future__ import annotations
 import httpx
 import httpx2
 import pytest
+from botocore.exceptions import (
+    BotoCoreError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 
 from inspect_ai.model import RetryDecision, get_model
 
@@ -430,6 +437,26 @@ def test_anthropic_429_classifies_as_rate_limit() -> None:
     assert decision.retry_after == 20.0
 
 
+def test_anthropic_429_with_overloaded_message_is_still_a_rate_limit() -> None:
+    """The status is the provider's classification, whatever the message says."""
+    from anthropic import APIStatusError
+
+    from inspect_ai.model._providers.anthropic import AnthropicAPI
+
+    api = AnthropicAPI.__new__(AnthropicAPI)
+    ex = APIStatusError(
+        message="overloaded, slow down",
+        response=_httpx2_response(429),
+        body={
+            "type": "error",
+            "error": {"type": "rate_limit_error", "message": "overloaded, slow down"},
+        },
+    )
+    decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.kind == "rate_limit"
+
+
 def test_anthropic_503_classifies_as_transient() -> None:
     from anthropic import APIStatusError
 
@@ -440,6 +467,30 @@ def test_anthropic_503_classifies_as_transient() -> None:
         message="overloaded",
         response=_httpx2_response(503),
         body=None,
+    )
+    decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.kind == "transient"
+
+
+def test_anthropic_http_500_with_unknown_error_type_classifies_as_transient() -> None:
+    """Only an unclassified MID-STREAM error is exempt from the 500 retry rule.
+
+    A real HTTP 500 is transient however its body is typed; the exemption is
+    the provider's own `_UnclassifiedStreamError`, never the status alone.
+    """
+    from anthropic import APIStatusError
+
+    from inspect_ai.model._providers.anthropic import AnthropicAPI
+
+    api = AnthropicAPI.__new__(AnthropicAPI)
+    ex = APIStatusError(
+        message="upstream failure",
+        response=_httpx2_response(500),
+        body={
+            "type": "error",
+            "error": {"type": "some_future_error", "message": "upstream failure"},
+        },
     )
     decision = api.should_retry(ex)
     assert isinstance(decision, RetryDecision)
@@ -732,6 +783,19 @@ def test_mistral_500_classifies_as_transient() -> None:
     assert decision.kind == "transient"
 
 
+def test_mistral_httpx2_transport_error_classifies_as_transient() -> None:
+    """Mistral (mistralai >= 3) is built on httpx2 — raw httpx2 transport errors that escape the SDK unwrapped must still retry."""
+    pytest.importorskip("mistralai")
+    from inspect_ai.model._providers.mistral import MistralAPI
+
+    api = MistralAPI.__new__(MistralAPI)
+    ex = httpx2.ConnectError("connection reset")
+    decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is True
+    assert decision.kind == "transient"
+
+
 # ---------- Azure OpenAI ----------
 
 
@@ -811,6 +875,91 @@ def test_bedrock_unknown_code_does_not_retry() -> None:
     decision = api.should_retry(ex)
     assert isinstance(decision, RetryDecision)
     assert decision.retry is False
+
+
+@pytest.mark.parametrize(
+    "error_class",
+    [
+        ConnectionClosedError,
+        ReadTimeoutError,
+        ConnectTimeoutError,
+        EndpointConnectionError,
+    ],
+)
+def test_bedrock_transport_error_classifies_as_transient(
+    error_class: type[BotoCoreError],
+) -> None:
+    """A dropped or timed-out connection is retried when botocore's retries are off."""
+    from inspect_ai.model._providers.bedrock import BedrockAPI
+
+    api = BedrockAPI.__new__(BedrockAPI)
+    ex = error_class(endpoint_url="https://bedrock-runtime.us-east-1.amazonaws.com")
+    decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is True
+    assert decision.kind == "transient"
+
+
+def test_bedrock_non_transport_botocore_error_does_not_retry() -> None:
+    from botocore.exceptions import NoCredentialsError
+
+    from inspect_ai.model._providers.bedrock import BedrockAPI
+
+    api = BedrockAPI.__new__(BedrockAPI)
+    decision = api.should_retry(NoCredentialsError())
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is False
+
+
+def test_bedrock_cut_off_stream_classifies_as_transient() -> None:
+    """A stream body cut off on aiobotocore's aiohttp transport is retried."""
+    import aiohttp
+
+    from inspect_ai.model._providers.bedrock import BedrockAPI
+
+    api = BedrockAPI.__new__(BedrockAPI)
+    ex = aiohttp.ClientPayloadError("Response payload is not completed")
+    ex.__cause__ = aiohttp.http_exceptions.TransferEncodingError(
+        message="Not enough data to satisfy transfer length header."
+    )
+    decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is True
+    assert decision.kind == "transient"
+
+
+def test_bedrock_client_payload_non_encoding_cause_does_not_retry() -> None:
+    """A payload error without an aiohttp payload parser cause is not retried."""
+    import aiohttp
+
+    from inspect_ai.model._providers.bedrock import BedrockAPI
+
+    api = BedrockAPI.__new__(BedrockAPI)
+    ex = aiohttp.ClientPayloadError("Response payload is not completed")
+    ex.__cause__ = ValueError(
+        "Error -3 while decompressing data: incorrect header check"
+    )
+    decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is False
+
+
+@pytest.mark.parametrize("missing", ["a stop reason", "usage"])
+def test_bedrock_stream_ended_early_classifies_as_transient(missing: str) -> None:
+    """A stream that ends before its stop reason or its usage is retried."""
+    from inspect_ai.model._providers.bedrock import (
+        BedrockAPI,
+        BedrockStreamEndedError,
+    )
+
+    api = BedrockAPI.__new__(BedrockAPI)
+    ex = BedrockStreamEndedError(
+        f"Streaming response ended without delivering {missing}."
+    )
+    decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is True
+    assert decision.kind == "transient"
 
 
 # ---------- Google ----------

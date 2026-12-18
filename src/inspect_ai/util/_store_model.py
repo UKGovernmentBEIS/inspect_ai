@@ -1,8 +1,21 @@
-from typing import Any, Type, TypeVar
+from types import UnionType
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    Type,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
+)
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from ._store import Store, store
+
+# validation context key marking the temporary model built by _validate_store()
+_VALIDATING = "_inspect_store_model_validating"
 
 
 class StoreModel(BaseModel):
@@ -18,6 +31,16 @@ class StoreModel(BaseModel):
     instance: str | None = Field(exclude=True, default=None)
 
     def model_post_init(self, __context: Any) -> None:
+        # temporary model built by _validate_store(): take the model's
+        # instance and a scratch store (so field reads see the values under
+        # validation), and skip syncing with any real store
+        if isinstance(__context, dict) and __context.get(_VALIDATING):
+            self.__dict__["instance"] = __context["instance"]
+            self.__dict__["store"] = Store()
+            for name in self.__class__.model_fields.keys():
+                self._validate_value(name, self.__dict__[name])
+            return
+
         for name in self.__class__.model_fields.keys():
             if name == "store":
                 continue
@@ -51,6 +74,11 @@ class StoreModel(BaseModel):
             return super().__getattribute__(name)
 
     def __setattr__(self, name: str, value: Any) -> None:
+        if name in ["store", "instance"]:
+            raise AttributeError(
+                f"'{name}' can't be changed after a StoreModel is created "
+                "(bind the model with store_as() or the constructor)."
+            )
         self._validate_value(name, value)
         if name in self.__class__.model_fields:
             # validate with the new value (can throw ValidationError)
@@ -73,25 +101,33 @@ class StoreModel(BaseModel):
         return super().model_dump_json(*args, **kwargs)
 
     def _sync_model(self) -> None:
-        self._validate_store()
+        validated = self._validate_store()
         for field_name in self.__class__.model_fields.keys():
             if field_name == "store":
                 continue
+            # restore the default for a field deleted from the store
+            ns_name = self._ns_name(field_name)
+            if ns_name not in self.store:
+                self.store.set(ns_name, validated.__dict__[field_name])
             self._get_and_coerce_field(field_name)
 
-    def _validate_store(self, data: dict[str, Any] | None = None) -> None:
+    def _validate_store(self, data: dict[str, Any] | None = None) -> "StoreModel":
         # validate store or custom dict
         data = data if data is not None else self.store._data
 
-        # pick out keys to validate
+        # pick out this instance's fields to validate
         validate: dict[str, Any] = {}
-        for k, v in data.items():
-            if k.startswith(f"{self.__class__.__name__}:"):
-                unprefixed = self._un_ns_name(k)
-                validate[unprefixed] = v
+        for name in self.__class__.model_fields.keys():
+            if name in ["store", "instance"]:
+                continue
+            ns_name = self._ns_name(name)
+            if ns_name in data:
+                validate[name] = data[ns_name]
 
         # perform validation
-        self.__class__.model_validate(validate)
+        return self.__class__.model_validate(
+            validate, context={_VALIDATING: True, "instance": self.instance}
+        )
 
     def _validate_value(self, name: str, value: Any) -> None:
         # validate that we aren't using a nested StoreModel
@@ -104,12 +140,6 @@ class StoreModel(BaseModel):
     def _ns_name(self, name: str) -> str:
         namespace = f"{self.instance}:" if self.instance is not None else ""
         return f"{self.__class__.__name__}:{namespace}{name}"
-
-    def _un_ns_name(self, name: str) -> str:
-        name = name.replace(f"{self.__class__.__name__}:", "", 1)
-        if self.instance:
-            name = name.replace(f"{self.instance}:", "", 1)
-        return name
 
     def _get_and_coerce_field(self, field_name: str) -> Any:
         """Get a field value from the store, coerce it to the proper type, and update if needed.
@@ -145,9 +175,14 @@ class StoreModel(BaseModel):
 
         field_info = self.__class__.model_fields[field_name]  # pylint: disable=unsubscriptable-object
         field_type = field_info.annotation
+        if field_type is None:
+            return value
 
-        # Skip coercion for scalar types (they don't need it)
-        if self._is_scalar(value):
+        # Skip coercion for scalars that already have the field's type. A
+        # scalar of another type still needs it: e.g. an Enum or datetime
+        # field holds its JSON form (int/str) when the store is read back
+        # from a log.
+        if self._is_scalar(value) and _scalar_has_type(value, field_type):
             return value
 
         # For everything else, attempt coercion with TypeAdapter
@@ -169,6 +204,27 @@ class StoreModel(BaseModel):
         return isinstance(value, str | int | float | bool | type(None) | bytes)
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
+
+
+def _scalar_has_type(value: Any, field_type: Any) -> bool:
+    """Whether a scalar `value` already satisfies `field_type` without coercion."""
+    if field_type is Any:
+        return True
+    origin = get_origin(field_type)
+    if origin is Annotated:
+        return _scalar_has_type(value, get_args(field_type)[0])
+    if origin is Literal:
+        return value in get_args(field_type)
+    if origin in (Union, UnionType):
+        return any(_scalar_has_type(value, arg) for arg in get_args(field_type))
+    supertype = getattr(field_type, "__supertype__", None)  # NewType
+    if supertype is not None:
+        return _scalar_has_type(value, supertype)
+    return (
+        isinstance(field_type, type)
+        and origin is None
+        and isinstance(value, field_type)
+    )
 
 
 SMT = TypeVar("SMT", bound=StoreModel)

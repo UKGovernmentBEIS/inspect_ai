@@ -12,10 +12,11 @@ An external runner first enumerates an eval set with
 `INSPECT_EVAL_SET_SELECTION`, naming tasks by the `identifier` values from the
 capture manifest. Because a worker performs no eval-set bookkeeping, many
 workers can write into a single flat log directory concurrently: each writes
-one (atomically replaced) `.eval` file per selected task, and the runner is the
-sole writer of the directory's eval-set metadata. A selection must therefore
-name each task at most once — one task means one log, and two entries for it
-would have the same task id competing for the same file.
+one (atomically replaced) `.eval` file per selected task, or one per attempt
+under `completion="definition"`, and the runner is the sole writer of the
+directory's eval-set metadata. A selection must therefore name each task at
+most once — two entries for it would have the same task id competing for the
+same file.
 
 The definition still calls `eval_set()` — that is what preserves the side
 effects of executing it (registered models, `set_model_info`, dynamically
@@ -84,6 +85,14 @@ definition author's control. The values the definition asked for are recorded
 in the capture manifest's `options`, so a runner can see what it is honouring
 and what is being overridden.
 
+That is `completion="runner"`, the default. Under `completion="definition"`
+(version 9) a worker keeps the definition's failure thresholds and retry
+budget; see `EvalSetSelection.completion`.
+
+A worker always serves ACP, its only human channel: on the default owner-only
+socket, or under `acp_transport="definition"` (version 10) on the transport the
+definition chose; see `EvalSetSelection.acp_transport`.
+
 Scanning in selection mode is **record-only**: a worker dispatches scanners
 per settled sample and writes scout's per-transcript buffer, but never touches
 the scan directory's lifecycle — no init, no finalize, no orphan cleanup. The
@@ -92,6 +101,15 @@ worker starts (a worker finding it absent refuses rather than silently not
 scanning) and compacts/finalizes it as the single writer. A selection may also
 carry `scanners` — runner-injected scanner specs merged with the definition's
 own before dispatch (introduced in version 7).
+
+A selection may set `empty_attempt` (introduced in version 8) to run its tasks
+with the `empty_attempt()` solver in place of their own, which is how a runner
+produces the log `zero_samples()` copies verdicts from for a task as the
+definition defines it. The solver is part of task identity, so it cannot be an
+override: tasks are matched to their identifiers with the definition's solver,
+and only the run that follows uses `empty_attempt()`. The log therefore records
+`inspect_ai/empty_attempt` as its solver and has an identifier of its own, so a
+selection that sets it may not `resume` a task.
 
 This module is deliberately not part of the public API: the models here are a
 versioned wire format (see `EVAL_SET_SELECTION_VERSION`) written by external
@@ -103,7 +121,7 @@ Schema changes require a version bump and corresponding golden-test updates
 import json
 import os
 from collections import Counter
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -114,7 +132,7 @@ from .eval_set_overrides import EvalSetOverrides, validate_eval_set_overrides
 
 INSPECT_EVAL_SET_SELECTION = "INSPECT_EVAL_SET_SELECTION"
 
-EVAL_SET_SELECTION_VERSION = 7
+EVAL_SET_SELECTION_VERSION = 10
 
 
 def eval_set_selection_requested() -> str | None:
@@ -198,6 +216,30 @@ class EvalSetSelection(BaseModel):
     These are *merged with* the definition's own `scanner` argument before per-sample dispatch — a name collision with a definition scanner is refused rather than resolved, since either resolution silently changes what one of the two records. A worker may scan through this field alone, with a definition that declares no scanners of its own. The scan directory's lifecycle (init/finalize) belongs to the runner in selection mode, so the merged set here must match the spec the runner wrote into the scan directory.
     """
 
+    empty_attempt: bool | None = None
+    """Run the selected tasks with the `empty_attempt()` solver in place of their own (`None` or `False` keeps the definition's solver).
+
+    Tasks are still matched to their identifiers with the definition's solver. The logs record `inspect_ai/empty_attempt` as their solver, which is what `zero_samples()` requires of an empty-attempt log. Cannot be combined with `resume`.
+    """
+
+    completion: Literal["runner", "definition"] | None = None
+    """Whose failure and retry policy a worker applies (`None` is `"runner"`).
+
+    `"runner"`: the worker forces `fail_on_error=False` and does no task retry; the runner decides from the log what to rerun.
+
+    `"definition"`: the worker keeps `eval_set()`'s failure thresholds (`fail_on_error`, `continue_on_fail`) and retry budget. Retries are immediate and rerun the same task object, so `retry_wait` and `retry_connections` do not apply, and with `retry_immediate=False` there are at most `retry_attempts` attempts in all (at least one); each failed attempt leaves its `error` log. An eval set with `incomplete_action="error"` is refused; a capture's `options` records the value.
+
+    Either way a `resume` log is always resumed, recovered first with the default disposition if it crashed: which logs to resume is the runner's decision, for example from a capture's `log` and `complete`.
+    """
+
+    acp_transport: Literal["default", "definition"] | None = None
+    """Where the worker serves ACP (`None` is `"default"`).
+
+    `"default"`: on the default owner-only socket, whatever the definition passes as `acp_server`.
+
+    `"definition"`: on the transport the definition passes as `acp_server`, so a runner can reach the worker: a port or a `host:port`, bound without authentication, or a socket path. Two workers given the same one must not share a network namespace (for a port) or a filesystem (for a path). A definition that passes none still gets the default socket. For an `inspect eval-set` definition, `INSPECT_EVAL_ACP_SERVER` in the worker's environment sets it.
+    """
+
 
 # The version each optional field was introduced in. A document may not use a
 # field newer than the version it declares: the declaration is what an older
@@ -209,7 +251,13 @@ class EvalSetSelection(BaseModel):
 # The gate is not ceremony, and `limit` is what shows why: an unknown field an
 # older inspect ignores usually costs nothing, but an ignored `limit` means a
 # worker asked for two samples runs five thousand.
-_FIELD_MIN_VERSION: dict[str, int] = {"overrides": 3, "scanners": 7}
+_FIELD_MIN_VERSION: dict[str, int] = {
+    "overrides": 3,
+    "scanners": 7,
+    "empty_attempt": 8,
+    "completion": 9,
+    "acp_transport": 10,
+}
 
 # the same rule for fields of a *task* entry. It needs its own dict rather than
 # a dotted key because the check has to look at every entry: a facet set on one
@@ -278,7 +326,7 @@ def read_eval_set_selection(selection_path: str) -> EvalSetSelection:
         The selection.
 
     Raises:
-        PrerequisiteError: If the file cannot be read or parsed, if it uses a schema version this version of inspect does not understand, if it sets a field newer than the version it declares, or if it names no tasks, names the same task more than once, or carries a nonsensical override.
+        PrerequisiteError: If the file cannot be read or parsed, if it uses a schema version this version of inspect does not understand, if it sets a field newer than the version it declares, or if it names no tasks, names the same task more than once, carries a nonsensical override, or sets `empty_attempt` and resumes a task.
     """
 
     def unreadable(ex: Exception) -> PrerequisiteError:
@@ -379,5 +427,19 @@ def read_eval_set_selection(selection_path: str) -> EvalSetSelection:
             f"The eval set selection at '{selection_path}' sets `scanners` to "
             "an empty mapping. Omit the field to inject no scanners."
         )
+
+    # a resumed task reuses samples run with the definition's solver, and its
+    # log is checked against the task's identifier, which an empty attempt's
+    # log never matches.
+    if selection.empty_attempt:
+        resumed = sorted(
+            entry.identifier for entry in selection.tasks if entry.resume is not None
+        )
+        if resumed:
+            raise PrerequisiteError(
+                f"The eval set selection at '{selection_path}' sets "
+                "`empty_attempt` and resumes tasks: "
+                f"{', '.join(resumed)}. An empty attempt cannot resume a task."
+            )
 
     return selection

@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import anyio
 import pytest
 from pydantic import JsonValue
+from test_helpers.limits import priced_models
 
+from inspect_ai import Task, eval_async
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.working import (
     init_sample_working_time,
     report_sample_waiting_time,
     sample_waiting_time,
     sample_working_time,
+)
+from inspect_ai.agent import as_solver, react
+from inspect_ai.event import SampleLimitEvent
+from inspect_ai.log._transcript import Transcript, init_transcript
+from inspect_ai.model import (
+    ChatMessage,
+    GenerateConfig,
+    ModelOutput,
+    get_model,
 )
 from inspect_ai.model._model import (
     init_sample_model_data,
@@ -20,12 +33,16 @@ from inspect_ai.model._model import (
     sample_role_usage,
 )
 from inspect_ai.model._model_output import ModelUsage
+from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
+from inspect_ai.solver import TaskState
+from inspect_ai.tool import Tool, ToolCall, ToolChoice, ToolInfo, tool
 from inspect_ai.util._checkpoint.sample_runtime import (
     dump_sample_runtime,
     restore_sample_runtime,
 )
 from inspect_ai.util._limit import (
     LimitExceededError,
+    check_limits,
     cost_limit,
     record_model_cost,
     record_model_usage,
@@ -144,24 +161,117 @@ async def test_time_remaining_does_not_charge_downtime() -> None:
         assert limit.remaining == pytest.approx(10.0 - elapsed, abs=0.05)
 
 
-async def test_working_restore_continues_from_snapshot() -> None:
-    """Working/waiting continue from the snapshot; downtime is not working time."""
-    import time
+class _Clock:
+    """A fake sample clock."""
 
-    init_sample_working_time(time.monotonic())
-    with working_limit(30.0) as limit:
+    def __init__(self) -> None:
+        self.t = 100.0
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+
+async def test_working_restore_continues_from_snapshot() -> None:
+    """Working/waiting continue from the snapshot; downtime is not working time.
+
+    Covers a normal resume, then a scoring resume of the next attempt.
+    """
+    clock = _Clock()
+    init_sample_working_time(clock(), clock)
+    with working_limit(30.0):
+        clock.advance(1.0)
         report_sample_waiting_time(0.4)
-        await anyio.sleep(0.12)
+        clock.advance(0.2)
         payload = dump_sample_runtime()
-        assert isinstance(payload, dict)
-        waiting = payload["working_waiting"]
-        elapsed = payload["working_elapsed"]
-        assert isinstance(waiting, (int, float))
-        assert isinstance(elapsed, (int, float))
-        assert float(waiting) == pytest.approx(0.4)
-        await anyio.sleep(0.25)
+    assert payload["sample_elapsed"] == pytest.approx(1.2)
+    assert payload["working_elapsed"] == pytest.approx(0.8)
+    assert payload["working_waiting"] == pytest.approx(0.4)
+
+    # normal resume after 10 s of downtime, which is not charged
+    clock.advance(10.0)
+    init_sample_working_time(clock(), clock)
+    with working_limit(30.0) as limit:
         restore_sample_runtime(payload, check=True)
-        assert limit.usage == pytest.approx(float(elapsed), abs=0.08)
+        assert limit.usage == pytest.approx(0.8)
+        clock.advance(2.0)
+        assert limit.usage == pytest.approx(2.8)
+        assert sample_working_time() == pytest.approx(2.8)
+        assert sample_waiting_time() == 0.0
+        payload = dump_sample_runtime()
+    assert payload["sample_elapsed"] == pytest.approx(3.2)
+    assert payload["working_elapsed"] == pytest.approx(2.8)
+
+    # a scoring resume reports the prior working time but does not enforce it
+    clock.advance(10.0)
+    init_sample_working_time(clock(), clock)
+    with working_limit(30.0) as limit:
+        restore_sample_runtime(payload, check=False)
+        clock.advance(1.0)
+        assert limit.usage == pytest.approx(1.0)
+        assert sample_working_time() == pytest.approx(3.8)
+        payload = dump_sample_runtime()
+    assert payload["sample_elapsed"] == pytest.approx(4.2)
+    assert payload["working_elapsed"] == pytest.approx(3.8)
+
+
+async def test_sample_elapsed_includes_time_before_restore() -> None:
+    """``sample_elapsed`` counts the attempt's time before restore.
+
+    ``time_elapsed`` comes from the time-limit node, whose origin restore
+    resets, so with 5 s from earlier attempts, 10 s before restore and 2 s
+    after it misses the 10 s. ``sample_elapsed`` reads 17.
+    """
+    clock = _Clock()
+    init_sample_working_time(clock(), clock)
+    with time_limit(None), working_limit(None) as limit:
+        clock.advance(10.0)
+        restore_sample_runtime(
+            {"time_elapsed": 5.0, "sample_elapsed": 5.0, "working_elapsed": 5.0},
+            check=True,
+        )
+        clock.advance(2.0)
+        payload = dump_sample_runtime()
+        assert limit.usage == pytest.approx(17.0)
+    assert payload["sample_elapsed"] == pytest.approx(17.0)
+    assert payload["working_elapsed"] == pytest.approx(17.0)
+    assert payload["time_elapsed"] == pytest.approx(5.0, abs=0.5)
+
+
+@pytest.mark.parametrize(
+    "payload,prior_wall,prior_working",
+    [
+        # an old snapshot with a negative working time
+        ({"time_elapsed": 10.0, "working_elapsed": -12.5}, 10.0, 0.0),
+        # working time is clamped to the wall time
+        ({"time_elapsed": 7.0, "working_elapsed": 9.0}, 7.0, 7.0),
+        # no sample_elapsed or time_elapsed
+        ({"working_elapsed": 8.0, "working_waiting": 2.0}, 10.0, 8.0),
+        ({"working_elapsed": 8.0}, 8.0, 8.0),
+        ({}, 0.0, 0.0),
+        # sample_elapsed wins over time_elapsed
+        (
+            {"sample_elapsed": 20.0, "time_elapsed": 7.0, "working_elapsed": 9.0},
+            20.0,
+            9.0,
+        ),
+    ],
+)
+async def test_restore_prior_wall_and_working(
+    payload: dict[str, float], prior_wall: float, prior_working: float
+) -> None:
+    clock = _Clock()
+    init_sample_working_time(clock(), clock)
+    with working_limit(None) as limit:
+        restore_sample_runtime(dict(payload), check=True)
+        assert limit.usage == pytest.approx(prior_working)
+        assert sample_working_time() == pytest.approx(prior_working)
+        dumped = dump_sample_runtime()
+    assert dumped["sample_elapsed"] == pytest.approx(prior_wall)
+    assert dumped["working_elapsed"] == pytest.approx(prior_working)
+    assert dumped["working_waiting"] == pytest.approx(prior_wall - prior_working)
 
 
 async def test_scoring_resume_does_not_seed_working_enforcement() -> None:
@@ -179,8 +289,11 @@ async def test_scoring_resume_does_not_seed_working_enforcement() -> None:
 
 async def test_over_working_limit_raises_on_check() -> None:
     """A normal resume over the working budget reports it at hydrate, not ~1s later."""
-    with working_limit(30.0), pytest.raises(LimitExceededError) as exc_info:
-        restore_sample_runtime({"working_elapsed": 45.0}, check=True)
+    with working_limit(30.0):
+        with pytest.raises(LimitExceededError) as exc_info:
+            restore_sample_runtime({"working_elapsed": 45.0}, check=True)
+        # the once-a-second monitor finds nothing to cancel the sample for
+        assert working_limit_exceeded() is None
     assert exc_info.value.type == "working"
 
 
@@ -250,11 +363,26 @@ async def test_scoring_resume_retune_does_not_rearm_spent_deadline() -> None:
         reset_sample_limit_overrides()
 
 
-async def test_resume_arms_time_deadline_when_over_budget() -> None:
-    """A normal resume over the time budget is still cancelled."""
+async def test_resume_over_time_budget_raises_and_arms_nothing() -> None:
+    """A normal resume over the time budget reports it at hydrate.
+
+    Arming the spent deadline would cancel the sample at its next await,
+    which can come before the agent has restored its state.
+    """
+    with time_limit(30) as limit:
+        with pytest.raises(LimitExceededError) as exc_info:
+            restore_sample_runtime({"time_elapsed": 45.0}, check=True)
+        assert exc_info.value.type == "time"
+        # an armed deadline would cancel the scope here
+        await anyio.sleep(0.05)
+        assert limit.usage == pytest.approx(45.0, abs=0.5)
+
+
+async def test_resume_within_time_budget_has_only_what_is_left() -> None:
+    """A normal resume charges the prior attempt against the deadline."""
     with pytest.raises(LimitExceededError) as exc_info:
         with time_limit(30):
-            restore_sample_runtime({"time_elapsed": 45.0}, check=True)
+            restore_sample_runtime({"time_elapsed": 29.95}, check=True)
             await anyio.sleep(1)
     assert exc_info.value.type == "time"
 
@@ -322,3 +450,140 @@ def test_role_usage_round_trips() -> None:
     assert sample_role_usage() == {}
     restore_sample_runtime(payload, check=False)
     assert sample_role_usage()["solver"].total_tokens == 7
+
+
+def test_restored_token_root_at_its_budget_refuses_the_next_call() -> None:
+    """A token root restored at exactly its budget refuses a call before dispatch."""
+    with token_limit(10):
+        record_model_usage(ModelUsage(total_tokens=10))
+        with pytest.raises(LimitExceededError):
+            check_limits(raise_for_equal=True)
+        payload = dump_sample_runtime()
+
+    calls: list[int] = []
+
+    def outputs(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        calls.append(1)
+        return ModelOutput.from_content("mockllm/model", "hello")
+
+    model = get_model("mockllm/model", custom_outputs=outputs)
+
+    async def generate_after_restore() -> None:
+        with token_limit(10) as limit:
+            restore_sample_runtime(payload, check=True)
+            with pytest.raises(LimitExceededError) as exc_info:
+                await model.generate("hi")
+            assert exc_info.value.source is limit
+
+    anyio.run(generate_after_restore)
+    assert calls == []
+
+
+def test_restore_over_every_budget_raises_the_token_limit_alone() -> None:
+    """A normal restore checks token, cost and turn in turn; the token limit raises first."""
+    with token_limit(100), cost_limit(10.0), turn_limit(10):
+        record_model_usage(ModelUsage(total_tokens=11))
+        record_model_cost(2.0)
+        record_turn()
+        record_turn()
+        payload = dump_sample_runtime()
+
+    transcript = Transcript()
+    init_transcript(transcript)
+    with token_limit(10) as token, cost_limit(1.0), turn_limit(1):
+        with pytest.raises(LimitExceededError) as exc_info:
+            restore_sample_runtime(payload, check=True)
+
+    assert exc_info.value.source is token
+    assert exc_info.value.limits == [exc_info.value]
+    events = [e.type for e in transcript.events if isinstance(e, SampleLimitEvent)]
+    assert events == ["token"]
+
+
+@tool
+def _spend_past_every_budget() -> Tool:
+    async def execute() -> str:
+        """Spend past the token, cost and turn budgets without a check."""
+        record_model_usage(ModelUsage(total_tokens=100))
+        record_model_cost(100.0)
+        record_turn()
+        record_turn()
+        return "spent"
+
+    return execute
+
+
+@pytest.mark.slow
+async def test_scoring_resume_over_spent_budgets_is_not_limited(
+    tmp_path: Path,
+) -> None:
+    """A resume for scoring restores spent budgets without the sample's exit check.
+
+    The first attempt's react agent spends past its token, cost and turn
+    budgets in a tool called beside `submit`, so it completes; the sample's
+    exit check records the limit and the scorer fails. The retry resumes
+    for scoring with the spent usage restored: react makes no model call,
+    and the sample is scored and not recorded as limited.
+    """
+    calls: list[int] = []
+    scoring_runs = 0
+
+    def outputs(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        calls.append(1)
+        output = ModelOutput.for_tool_call(
+            "mockllm/model", tool_name="_spend_past_every_budget", tool_arguments={}
+        )
+        output.message.tool_calls = [
+            *(output.message.tool_calls or []),
+            ToolCall(id="submit", function="submit", arguments={"answer": "done"}),
+        ]
+        output.usage = ModelUsage(total_tokens=1)
+        return output
+
+    @scorer(metrics=[accuracy()])
+    def fails_once() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            nonlocal scoring_runs
+            scoring_runs += 1
+            if scoring_runs == 1:
+                raise RuntimeError("scoring failed")
+            return Score(value=1)
+
+        return score
+
+    with priced_models({"model": 1.0}):
+        log = (
+            await eval_async(
+                Task(
+                    solver=as_solver(react(tools=[_spend_past_every_budget()])),
+                    scorer=fails_once(),
+                    checkpoint=True,
+                    token_limit=10,
+                    cost_limit=1.0,
+                    turn_limit=1,
+                ),
+                model=get_model("mockllm/model", custom_outputs=outputs),
+                retry_on_error=1,
+                log_dir=str(tmp_path / "logs"),
+            )
+        )[0]
+
+    # the first attempt made the only model call and was recorded as limited
+    assert calls == [1]
+    assert log.samples is not None
+    sample = log.samples[0]
+    assert sample.error_retries is not None and len(sample.error_retries) == 1
+    assert sample.error is None
+    assert sample.limit is None
+    assert sample.scores is not None
+    assert sample.scores["fails_once"].value == 1

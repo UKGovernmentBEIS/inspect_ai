@@ -1,6 +1,10 @@
 """Tests for Google GenAI model API conversion functions."""
 
+import logging
+
+import pytest
 from google.genai.types import (
+    Blob,
     Candidate,
     Content,
     ContentDict,
@@ -11,8 +15,14 @@ from google.genai.types import (
     GenerateContentResponseUsageMetadata,
     Part,
 )
+from test_helpers.utils import skip_if_no_mcp_package
 
-from inspect_ai._util.content import ContentReasoning, ContentText
+from inspect_ai._util.content import (
+    ContentAudio,
+    ContentImage,
+    ContentReasoning,
+    ContentText,
+)
 from inspect_ai.model import (
     messages_from_google,
     model_output_from_google,
@@ -129,6 +139,113 @@ async def test_messages_from_google_with_tool_response() -> None:
     assert "Sunny" in message.content
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"output": "Sunny, 72°F"},
+        {"result": "Sunny, 72°F"},
+        {"content": "Sunny, 72°F", "safety_acknowledgement": "true"},
+    ],
+)
+async def test_messages_from_google_tool_response_keys(
+    response: dict[str, object],
+) -> None:
+    contents = [
+        Content(
+            role="user",
+            parts=[
+                Part(
+                    function_response=FunctionResponse(
+                        name="get_weather", response=response
+                    )
+                )
+            ],
+        ),
+    ]
+
+    (message,) = await messages_from_google(contents)
+
+    assert isinstance(message, ChatMessageTool)
+    assert message.content == "Sunny, 72°F"
+    assert message.error is None
+
+
+async def test_messages_from_google_tool_response_error() -> None:
+    contents = [
+        Content(
+            role="user",
+            parts=[
+                Part(
+                    function_response=FunctionResponse(
+                        name="get_weather", response={"error": "City not found"}
+                    )
+                )
+            ],
+        ),
+    ]
+
+    (message,) = await messages_from_google(contents)
+
+    assert isinstance(message, ChatMessageTool)
+    assert message.content == "City not found"
+    assert message.error is not None
+    assert message.error.message == "City not found"
+
+
+@pytest.mark.parametrize(
+    "response,content,error",
+    [
+        ({"output": "42", "error": None}, "42", None),
+        ({"output": "42", "error": ""}, "42", None),
+        ({"result": 42, "error": False}, "42", None),
+        ({"output": "ok", "error": {}}, "ok", None),
+        ({"error": []}, '{"error": []}', None),
+        ({"result": {"temp": 72, "ok": True}}, '{"temp": 72, "ok": true}', None),
+        ({"result": [1, 2]}, "[1, 2]", None),
+        ({"error": {"code": 404}}, '{"code": 404}', '{"code": 404}'),
+        ({"data": {"ok": True}}, '{"data": {"ok": true}}', None),
+    ],
+)
+async def test_messages_from_google_tool_response_values(
+    response: dict[str, object], content: str, error: str | None
+) -> None:
+    contents = [
+        Content(
+            role="user",
+            parts=[
+                Part(
+                    function_response=FunctionResponse(
+                        name="get_weather", response=response
+                    )
+                )
+            ],
+        ),
+    ]
+
+    (message,) = await messages_from_google(contents)
+
+    assert isinstance(message, ChatMessageTool)
+    assert message.content == content
+    assert (message.error.message if message.error else None) == error
+
+
+@skip_if_no_mcp_package
+async def test_messages_from_google_mcp_response() -> None:
+    from mcp.types import CallToolResult, TextContent
+
+    response = FunctionResponse.from_mcp_response(
+        name="lookup",
+        response=CallToolResult(content=[TextContent(type="text", text="42")]),
+    )
+    contents = [Content(role="user", parts=[Part(function_response=response)])]
+
+    (message,) = await messages_from_google(contents)
+
+    assert isinstance(message, ChatMessageTool)
+    assert message.content == '[{"type": "text", "text": "42"}]'
+    assert message.error is None
+
+
 async def test_messages_from_google_with_reasoning() -> None:
     """Test Content with thought parts (reasoning) conversion."""
     contents = [
@@ -197,6 +314,7 @@ async def test_model_output_from_google_basic() -> None:
             total_token_count=30,
         ),
         model_version="gemini-2.0-flash-exp",
+        response_id="g-convert-response",
     )
 
     result = await model_output_from_google(response)
@@ -210,6 +328,7 @@ async def test_model_output_from_google_basic() -> None:
     assert result.usage.input_tokens == 10
     assert result.usage.output_tokens == 20
     assert result.usage.total_tokens == 30
+    assert result.response_id == "g-convert-response"
 
 
 async def test_model_output_from_google_with_tool_calls() -> None:
@@ -600,3 +719,223 @@ async def test_messages_from_google_multiple_tool_responses_in_user() -> None:
     assert isinstance(result[2], ChatMessageUser)
     assert isinstance(result[3], ChatMessageTool)
     assert result[3].function == "tool2"
+
+
+async def test_messages_from_google_inline_image_binary_bytes() -> None:
+    """Test inline_data image with binary bytes converts to a base64 data URI."""
+    contents = [
+        Content(
+            role="model",
+            parts=[
+                Part(
+                    inline_data=Blob(
+                        mime_type="image/png",
+                        data=b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+                        b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00",
+                    )
+                )
+            ],
+        ),
+    ]
+
+    result = await messages_from_google(contents)
+
+    message = result[0]
+    assert isinstance(message, ChatMessageAssistant)
+    assert isinstance(message.content, list)
+    assert len(message.content) == 1
+    image = message.content[0]
+    assert isinstance(image, ContentImage)
+    assert (
+        image.image == "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAAA="
+    )
+
+
+async def test_messages_from_google_inline_image_mime_type_verbatim() -> None:
+    """Test inline_data data URI uses the MIME type the response provides."""
+    contents = [
+        Content(
+            role="model",
+            parts=[
+                Part(
+                    inline_data=Blob(
+                        mime_type="image/webp",
+                        data=b"RIFF\x24\x00\x00\x00WEBPVP8 \r\n\xff\xd8",
+                    )
+                )
+            ],
+        ),
+    ]
+
+    result = await messages_from_google(contents)
+
+    message = result[0]
+    assert isinstance(message, ChatMessageAssistant)
+    assert isinstance(message.content, list)
+    assert len(message.content) == 1
+    image = message.content[0]
+    assert isinstance(image, ContentImage)
+    assert image.image == "data:image/webp;base64,UklGRiQAAABXRUJQVlA4IA0K/9g="
+
+
+async def test_messages_from_google_inline_data_without_mime_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test inline_data without a mime_type is skipped rather than defaulted.
+
+    Bytes the response does not label must not be assumed to be PNG, so the part
+    is dropped with a warning instead of being wrapped in a ContentImage.
+    """
+    contents = [
+        Content(
+            role="model",
+            parts=[
+                Part(text="Here is the image:"),
+                Part(inline_data=Blob(data=b"\x89PNG\r\n\x1a\n")),
+            ],
+        ),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="inspect_ai.model._google_convert"):
+        result = await messages_from_google(contents)
+
+    message = result[0]
+    assert isinstance(message, ChatMessageAssistant)
+    assert isinstance(message.content, list)
+    assert len(message.content) == 1
+    assert isinstance(message.content[0], ContentText)
+    assert message.content[0].text == "Here is the image:"
+
+    assert any(
+        "without a MIME type" in record.getMessage() for record in caplog.records
+    )
+
+
+async def test_messages_from_google_inline_audio_mapped() -> None:
+    """Test inline_data audio is mapped to ContentAudio like the streaming path.
+
+    The streaming converter in `_providers/google.py` turns inline wav/mp3 bytes
+    into a data-URI `ContentAudio`; the convert path must agree for the same
+    response, otherwise a caller that reconstructs messages from a Google
+    response sees different content than a streaming caller.
+    """
+    contents = [
+        Content(
+            role="model",
+            parts=[
+                Part(
+                    inline_data=Blob(
+                        mime_type="audio/wav",
+                        data=b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00",
+                    )
+                ),
+                Part(
+                    inline_data=Blob(
+                        mime_type="audio/mp3",
+                        data=b"\xff\xfb\x90D\x00\x00\x00\x00\x00\x00",
+                    )
+                ),
+                Part(
+                    inline_data=Blob(
+                        mime_type="audio/mpeg",
+                        data=b"ID3data",
+                    )
+                ),
+            ],
+        ),
+    ]
+
+    result = await messages_from_google(contents)
+
+    message = result[0]
+    assert isinstance(message, ChatMessageAssistant)
+    assert isinstance(message.content, list)
+    assert len(message.content) == 3
+    wav = message.content[0]
+    assert isinstance(wav, ContentAudio)
+    assert wav.format == "wav"
+    assert wav.audio == "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAA="
+    mp3 = message.content[1]
+    assert isinstance(mp3, ContentAudio)
+    assert mp3.format == "mp3"
+    assert mp3.audio == "data:audio/mp3;base64,//uQRAAAAAAAAA=="
+    mpeg = message.content[2]
+    assert isinstance(mpeg, ContentAudio)
+    assert mpeg.format == "mp3"
+    assert mpeg.audio == "data:audio/mpeg;base64,SUQzZGF0YQ=="
+
+
+async def test_messages_from_google_inline_audio_unsupported_skipped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test inline audio without a representable format is skipped with a warning.
+
+    ContentAudio only carries wav and mp3, so other audio subtypes must be
+    dropped rather than mislabelled, matching the streaming converter.
+    """
+    contents = [
+        Content(
+            role="model",
+            parts=[
+                Part(text="Here is the audio:"),
+                Part(
+                    inline_data=Blob(
+                        mime_type="audio/ogg",
+                        data=b"OggS\x00\x02\x00\x00\x00\x00\x00\x00",
+                    )
+                ),
+            ],
+        ),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="inspect_ai.model._google_convert"):
+        result = await messages_from_google(contents)
+
+    message = result[0]
+    assert isinstance(message, ChatMessageAssistant)
+    assert isinstance(message.content, list)
+    assert len(message.content) == 1
+    assert isinstance(message.content[0], ContentText)
+    assert message.content[0].text == "Here is the audio:"
+
+    assert any(
+        "Unsupported audio MIME type" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_messages_from_google_inline_data_non_image_skipped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test non-image, non-audio inline_data is skipped with a warning.
+
+    The convert path only builds ContentImage for image bytes and ContentAudio
+    for wav/mp3, so inline data with any other MIME type must be dropped with
+    a warning rather than mis-typed.
+    """
+    contents = [
+        Content(
+            role="model",
+            parts=[
+                Part(text="Here is the document:"),
+                Part(
+                    inline_data=Blob(
+                        mime_type="application/pdf",
+                        data=b"%PDF-1.4\n%fake\n",
+                    )
+                ),
+            ],
+        ),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="inspect_ai.model._google_convert"):
+        result = await messages_from_google(contents)
+
+    message = result[0]
+    assert isinstance(message, ChatMessageAssistant)
+    assert isinstance(message.content, list)
+    assert len(message.content) == 1
+    assert isinstance(message.content[0], ContentText)
+    assert message.content[0].text == "Here is the document:"
+
+    assert any("application/pdf" in record.getMessage() for record in caplog.records)

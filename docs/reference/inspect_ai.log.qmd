@@ -11,11 +11,18 @@ description: List, read, write, and analyse logs.
 ### write_eval_log_async
 ### read_eval_log
 ### read_eval_log_async
+### read_eval_log_headers_async
 ### read_eval_log_sample
+### read_eval_log_sample_async
 ### read_eval_log_samples
 ### read_eval_log_sample_summaries
+### read_eval_log_sample_summaries_async
 ### recompute_metrics
 ### convert_eval_logs
+### write_eee
+### write_atif
+### EEEOptions
+### EEEFiles
 ### bundle_log_dir
 ### write_log_dir_manifest
 ### retryable_eval_logs
@@ -28,6 +35,9 @@ description: List, read, write, and analyse logs.
 ### edit_score
 ### invalidate_samples
 ### uninvalidate_samples
+### exclude_samples
+### zero_samples
+### SampleSelector
 ### LogUpdate
 ### LogEdit
 ### MetadataEdit
@@ -49,6 +59,17 @@ description: List, read, write, and analyse logs.
 ### RecoverableEvalLog
 ### RecoveryNotAvailable
 ### RecoveryThresholdExceeded
+
+## Sharding
+
+### merge_eval_log_shards
+### merge_eval_log_shards_async
+### ShardMergeResult
+### ShardSetError
+### ShardSelectionError
+### ShardSetIncomplete
+### EvalShards
+### EvalShardEntry
 
 ## Eval Log API
 

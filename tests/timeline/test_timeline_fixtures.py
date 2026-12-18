@@ -7,7 +7,11 @@ TypeScript timeline builders consistent without duplicating test logic.
 
 Fixture format: {"description": ..., "events": [...], "expected": {...}}
 with expected sections "init", "agent", and "scoring" (see the assertion
-helpers below for the supported expectation fields).
+helpers below for the supported expectation fields). A fixture whose events
+record no origin also runs with every model call recorded as "agent", which
+timeline_build treats alike. Continuity applies only in replay's log driver
+(``_timeline_build(continuity=True)``); a fixture whose tree it changes gives
+the driver's tree as "expected_continuity".
 """
 
 import json
@@ -179,3 +183,154 @@ def test_timeline_fixture(fixture_name: str) -> None:
     events = _events_adapter.validate_python(fixture["events"])
     timeline = timeline_build(events)
     _assert_timeline_matches(timeline, fixture["expected"])
+
+
+def _without_origin(events: list[dict[str, Any]]) -> bool:
+    return all(
+        "origin" not in event and _without_origin(event.get("events") or [])
+        for event in events
+    )
+
+
+def _recorded_as_agent(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            **event,
+            **({"origin": "agent"} if event["event"] == "model" else {}),
+            **(
+                {"events": _recorded_as_agent(event["events"])}
+                if event.get("events")
+                else {}
+            ),
+        }
+        for event in events
+    ]
+
+
+@pytest.mark.parametrize(
+    "fixture_name",
+    [
+        name
+        for name in _fixture_names()
+        if _without_origin(_load_fixture(name)["events"])
+    ],
+)
+def test_timeline_fixture_with_every_call_recorded_as_agent(fixture_name: str) -> None:
+    # timeline_build gives a call recorded as "agent" the rules it gives one
+    # with no origin
+    fixture = _load_fixture(fixture_name)
+    events = _events_adapter.validate_python(_recorded_as_agent(fixture["events"]))
+    timeline = timeline_build(events)
+    _assert_timeline_matches(timeline, fixture["expected"])
+
+
+@pytest.mark.parametrize("fixture_name", _fixture_names())
+def test_timeline_fixture_with_continuity(fixture_name: str) -> None:
+    # the timeline replay's log driver builds to infer turns
+    from inspect_ai.event._timeline import _timeline_build
+
+    fixture = _load_fixture(fixture_name)
+    events = _events_adapter.validate_python(fixture["events"])
+    timeline = _timeline_build(events, continuity=True)
+    _assert_timeline_matches(
+        timeline, fixture.get("expected_continuity", fixture["expected"])
+    )
+
+
+def _utility_uuids(span: TimelineSpan) -> list[str]:
+    uuids: list[str] = []
+    for item in span.content:
+        if isinstance(item, TimelineSpan):
+            if item.utility:
+                uuids.extend(_all_event_uuids(item))
+            else:
+                uuids.extend(_utility_uuids(item))
+    for branch in span.branches:
+        uuids.extend(_utility_uuids(branch))
+    return uuids
+
+
+@pytest.mark.parametrize("fixture_name", _fixture_names())
+def test_timeline_fixture_reads_pooled_inputs_as_expanded_ones(
+    fixture_name: str,
+) -> None:
+    # the log driver builds the timeline over model inputs stored as ranges
+    # of the message pool, which continuity looks up by range
+    from inspect_ai.event._pool import condense_model_event_inputs
+    from inspect_ai.event._timeline import _timeline_build
+
+    events = _events_adapter.validate_python(_load_fixture(fixture_name)["events"])
+    condensed, _, entries = condense_model_event_inputs(events, 0, {})
+    pool = [message for _, message in entries]
+    expanded = _timeline_build(events, continuity=True).root
+    pooled = _timeline_build(condensed, message_pool=pool, continuity=True).root
+    assert _utility_uuids(pooled) == _utility_uuids(expanded)
+
+
+def test_an_agent_result_only_a_utility_call_holds_is_found_with_pooled_inputs() -> (
+    None
+):
+    # the log's own form: the result is looked up in the message pool
+    from inspect_ai.event._pool import condense_model_event_inputs
+    from inspect_ai.event._timeline import _timeline_build
+
+    fixture = _load_fixture("helper_call_holds_agent_result")
+    events = _events_adapter.validate_python(fixture["events"])
+    condensed, _, entries = condense_model_event_inputs(events, 0, {})
+    pool = [message for _, message in entries]
+    timeline = _timeline_build(condensed, message_pool=pool)
+    _assert_timeline_matches(timeline, fixture["expected"])
+
+
+def test_an_agent_span_named_like_a_utility_wrapper_is_not_one() -> None:
+    # a span of the log with the wrapper's name and id prefix, holding one
+    # call under another system prompt, is a utility agent but not the
+    # wrapper the timeline makes for a utility call of its parent
+    from inspect_ai.event._timeline import is_utility_wrapper
+
+    fixture = _load_fixture("utility_requests_stay_in_the_agent")
+    events: list[dict[str, Any]] = fixture["events"]
+    answer = next(e for e in events if e.get("uuid") == "m3")
+    system = {"role": "system", "content": "You are a helper."}
+    helper = {
+        **answer,
+        "uuid": "h1",
+        "span_id": "utility-helper",
+        "input": [system, {"role": "user", "content": "Help."}],
+    }
+    warm_up = {
+        **answer,
+        "uuid": "w1",
+        "input": [{"role": "user", "content": "warmup"}],
+        "config": {"max_tokens": 1},
+    }
+    end = next(i for i, e in enumerate(events) if e.get("uuid") == "se-bridge")
+    events[end:end] = [
+        {
+            "event": "span_begin",
+            "id": "utility-helper",
+            "name": "utility",
+            "type": "agent",
+            "parent_id": "bridge",
+            "timestamp": "2026-01-01T00:00:10Z",
+            "uuid": "sb-helper",
+        },
+        helper,
+        warm_up,
+        {
+            "event": "span_end",
+            "id": "utility-helper",
+            "timestamp": "2026-01-01T00:00:10Z",
+            "uuid": "se-helper",
+        },
+    ]
+    root = timeline_build(_events_adapter.validate_python(events)).root
+
+    def spans(span: TimelineSpan) -> list[TimelineSpan]:
+        children = _child_spans(span)
+        return children + [s for child in children for s in spans(child)]
+
+    utility = {span.id: span for span in spans(root) if span.utility}
+    assert sorted(utility) == ["utility-helper", "utility-w1"]
+    assert is_utility_wrapper(utility["utility-w1"])
+    assert not is_utility_wrapper(utility["utility-helper"])

@@ -1,17 +1,19 @@
 from contextvars import ContextVar
 from copy import deepcopy
-from typing import Any, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import (
     BaseModel,
     Field,
     ValidationInfo,
+    WrapSerializer,
     field_validator,
     model_validator,
 )
 from typing_extensions import TypedDict
 
 from inspect_ai._util.constants import DEFAULT_BATCH_SIZE, DESERIALIZING
+from inspect_ai._util.redact import redact_credentials
 from inspect_ai.model._cache import CachePolicy
 from inspect_ai.util._concurrency import AdaptiveConcurrency
 from inspect_ai.util._json import JSONSchema
@@ -127,7 +129,7 @@ class GenerateConfigArgs(TypedDict, total=False):
     """Random seed. OpenAI, Google, Mistral, Groq, HuggingFace, and vLLM only."""
 
     top_k: int | None
-    """Randomly sample the next word from the top_k most likely next words. Anthropic, Google, and HuggingFace only."""
+    """Randomly sample the next word from the top_k most likely next words. Google and HuggingFace only."""
 
     num_choices: int | None
     """How many chat completion choices to generate for each input message. OpenAI, Grok, Google, and TogetherAI only."""
@@ -151,10 +153,13 @@ class GenerateConfigArgs(TypedDict, total=False):
     """Maximum tool output (in bytes). Defaults to 16 * 1024."""
 
     cache_prompt: Literal["auto"] | bool | None
-    """Whether to cache the prompt prefix. Enabled by default. Set to False to disable. Anthropic and Bedrock Converse (Claude and Nova) only."""
+    """Whether to cache the prompt prefix. Enabled by default. Set to False to disable: on Anthropic and Bedrock Converse (Claude and Nova) this turns off the provider's own automatic caching; on OpenAI it only turns off explicit `cache_breakpoint` marks — the model's own implicit caching still applies regardless. Use `ContentText(cache_breakpoint=True)` to mark an explicit cache boundary (e.g. a fixed rubric ahead of a varying item) instead of relying on automatic caching; Anthropic and OpenAI `gpt-5.6`+ only."""
 
     fallback_models: list[str] | None
     """Fallback models tried in order when the model's safety classifiers refuse the request. Anthropic Claude API only (not supported on Bedrock/Vertex/Azure or with batch mode)."""
+
+    fail_on_refusal: bool | None
+    """Raise a `ModelRefusalError` (failing the sample) when the model returns `stop_reason="content_filter"`. Defaults to False."""
 
     verbosity: Literal["low", "medium", "high"] | None
     """Constrains the verbosity of the model's response. Lower values will result in more concise responses, while higher values will result in more verbose responses. GPT 5.x models only (defaults to "medium" for OpenAI models)."""
@@ -250,7 +255,7 @@ class GenerateConfig(BaseModel):
     """Random seed. OpenAI, Google, Mistral, Groq, HuggingFace, and vLLM only."""
 
     top_k: int | None = Field(default=None)
-    """Randomly sample the next word from the top_k most likely next words. Anthropic, Google, HuggingFace, vLLM, and SGLang only."""
+    """Randomly sample the next word from the top_k most likely next words. Google, HuggingFace, vLLM, and SGLang only."""
 
     num_choices: int | None = Field(default=None)
     """How many chat completion choices to generate for each input message. OpenAI, Grok, Google, TogetherAI, vLLM, and SGLang only."""
@@ -281,10 +286,13 @@ class GenerateConfig(BaseModel):
     """Maximum tool output (in bytes). Defaults to 16 * 1024."""
 
     cache_prompt: Literal["auto"] | bool | None = Field(default=None)
-    """Whether to cache the prompt prefix. Enabled by default. Set to False to disable. Anthropic and Bedrock Converse (Claude and Nova) only."""
+    """Whether to cache the prompt prefix. Enabled by default. Set to False to disable: on Anthropic and Bedrock Converse (Claude and Nova) this turns off the provider's own automatic caching; on OpenAI it only turns off explicit `cache_breakpoint` marks — the model's own implicit caching still applies regardless. Use `ContentText(cache_breakpoint=True)` to mark an explicit cache boundary (e.g. a fixed rubric ahead of a varying item) instead of relying on automatic caching; Anthropic and OpenAI `gpt-5.6`+ only."""
 
     fallback_models: list[str] | None = Field(default=None)
     """Fallback models tried in order when the model's safety classifiers refuse the request. Anthropic Claude API only (not supported on Bedrock/Vertex/Azure or with batch mode)."""
+
+    fail_on_refusal: bool | None = Field(default=None)
+    """Raise a `ModelRefusalError` (failing the sample) when the model returns `stop_reason="content_filter"`. Defaults to False."""
 
     verbosity: Literal["low", "medium", "high"] | None = Field(default=None)
     """Constrains the verbosity of the model's response. Lower values will result in more concise responses, while higher values will result in more verbose responses. GPT 5.x models only (defaults to "medium" for OpenAI models)."""
@@ -391,6 +399,39 @@ class GenerateConfig(BaseModel):
             if value is not None:
                 setattr(config, key, deepcopy(value))
         return config
+
+
+def generate_config_dict(config: GenerateConfig) -> dict[str, Any]:
+    """Dump a generate config without its None fields, except a cache's expiry.
+
+    A cache policy with no ``expiry`` validates with the "1W" default, so a
+    cache that never expires keeps an explicit None.
+    """
+    config_dict = config.model_dump(exclude_none=True)
+    if isinstance(config.cache, CachePolicy) and config.cache.expiry is None:
+        config_dict["cache"]["expiry"] = None
+    return config_dict
+
+
+def generate_config_for_log(config: GenerateConfig) -> GenerateConfig:
+    """`config` as logs record it, with credentials in `extra_headers` redacted.
+
+    Types that record a config serialize it through this function. The config
+    itself keeps its headers, which are sent with requests.
+    """
+    if not config.extra_headers:
+        return config
+    return config.model_copy(
+        update={"extra_headers": redact_credentials(config.extra_headers)}
+    )
+
+
+GenerateConfigForLog = Annotated[
+    GenerateConfig,
+    # a lambda has no return annotation, which keeps the field's schema
+    WrapSerializer(lambda config, handler: handler(generate_config_for_log(config))),
+]
+"""A `GenerateConfig` field of a type that logs record (see `generate_config_for_log()`)."""
 
 
 def active_generate_config() -> GenerateConfig:

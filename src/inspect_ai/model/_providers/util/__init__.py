@@ -29,7 +29,6 @@ from .llama31 import Llama31Handler
 from .util import (
     environment_prerequisite_error,
     forced_tool_choice_degraded_metadata,
-    is_claude_fable_5_1_model,
     is_forced_tool_choice,
     model_base_url,
     normalize_stream_arg,
@@ -49,7 +48,6 @@ __all__ = [
     "should_retry_chat_api_error",
     "classify_chat_api_error",
     "forced_tool_choice_degraded_metadata",
-    "is_claude_fable_5_1_model",
     "is_forced_tool_choice",
     "model_base_url",
     "normalize_stream_arg",

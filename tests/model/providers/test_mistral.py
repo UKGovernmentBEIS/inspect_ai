@@ -1,18 +1,25 @@
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
 
-import httpx
+import httpx2
 import pytest
-from test_helpers.utils import skip_if_no_mistral, skip_if_no_mistral_package
+from test_helpers.utils import (
+    no_network,
+    skip_if_no_mistral,
+    skip_if_no_mistral_package,
+)
 
-from inspect_ai._util.content import ContentImage
+from inspect_ai._util.content import ContentImage, ContentText
 from inspect_ai.model import (
+    ChatMessageTool,
     ChatMessageUser,
     GenerateConfig,
+    ModelOutput,
     get_model,
 )
 from inspect_ai.tool import (
+    ToolCallError,
     ToolInfo,
     ToolParam,
     ToolParams,
@@ -135,25 +142,44 @@ async def test_completion_content_chunks_image_url_string():
     assert result[0].image == image
 
 
-@skip_if_no_mistral_package
-async def test_completion_content_chunks_image_url_object():
-    """Test that ImageURLChunk with ImageURL object converts to ContentImage with detail."""
-    from unittest.mock import AsyncMock, patch
+def _assert_image_url_placeholder(content: Any, url: str) -> None:
+    assert isinstance(content, ContentText)
+    assert content.text == f"[Image URL returned by the model, not downloaded: {url}]"
 
+
+@skip_if_no_mistral_package
+@pytest.mark.parametrize("detail", [None, "high"])
+async def test_completion_content_chunks_image_url_is_not_downloaded(
+    detail: Literal["low", "high"] | None,
+) -> None:
     from mistralai.client.models import ImageURL, ImageURLChunk
 
     from inspect_ai.model._providers.mistral import completion_content_chunks
 
     url = "https://example.com/img.png"
-    image = "data:image/png;base64,iVBORw0KGgo="
-    chunk = ImageURLChunk(image_url=ImageURL(url=url, detail="high"))
-    with patch(
-        "inspect_ai.model._providers.mistral.provider_image_data_uri",
-        new=AsyncMock(return_value=image),
-    ) as materialize:
+    chunk = ImageURLChunk(
+        image_url=url if detail is None else ImageURL(url=url, detail=detail)
+    )
+    with no_network() as (getaddrinfo, connect):
         result = await completion_content_chunks(chunk)
 
-    materialize.assert_awaited_once_with(url)
+    getaddrinfo.assert_not_called()
+    connect.assert_not_called()
+    assert len(result) == 1
+    _assert_image_url_placeholder(result[0], url)
+
+
+@skip_if_no_mistral_package
+async def test_completion_content_chunks_data_uri_object_keeps_detail() -> None:
+    from mistralai.client.models import ImageURL, ImageURLChunk
+
+    from inspect_ai.model._providers.mistral import completion_content_chunks
+
+    image = "data:image/png;base64,iVBORw0KGgo="
+    chunk = ImageURLChunk(image_url=ImageURL(url=image, detail="high"))
+    with no_network():
+        result = await completion_content_chunks(chunk)
+
     assert len(result) == 1
     assert isinstance(result[0], ContentImage)
     assert result[0].image == image
@@ -161,10 +187,8 @@ async def test_completion_content_chunks_image_url_object():
 
 
 @skip_if_no_mistral_package
-async def test_mistral_output_url_is_materialized_before_replay():
-    from unittest.mock import AsyncMock, patch
-
-    from mistralai.client.models import ImageURL, ImageURLChunk
+async def test_mistral_output_url_placeholder_replays_as_text() -> None:
+    from mistralai.client.models import ImageURL, ImageURLChunk, TextChunk
 
     from inspect_ai.model._providers.mistral import (
         completion_content_chunks,
@@ -172,26 +196,22 @@ async def test_mistral_output_url_is_materialized_before_replay():
     )
 
     url = "https://example.com/img.png"
-    image = "data:image/png;base64,iVBORw0KGgo="
     chunk = ImageURLChunk(image_url=ImageURL(url=url, detail="high"))
-    with patch(
-        "inspect_ai.model._providers.mistral.provider_image_data_uri",
-        new=AsyncMock(return_value=image),
-    ) as materialize:
+    with no_network():
         content = (await completion_content_chunks(chunk))[0]
+        replayed = await mistral_content_chunk(content)
 
-    replayed = await mistral_content_chunk(content)
-
-    materialize.assert_awaited_once_with(url)
-    assert isinstance(content, ContentImage)
-    assert content.image == image
-    assert replayed.image_url.url == image
+    _assert_image_url_placeholder(content, url)
+    assert isinstance(content, ContentText)
+    assert isinstance(replayed, TextChunk)
+    assert replayed.text == content.text
 
 
 @skip_if_no_mistral_package
-async def test_mistral_conversation_output_url_is_materialized():
-    from unittest.mock import AsyncMock, patch
-
+@pytest.mark.parametrize("detail", [None, "low"])
+async def test_mistral_conversation_output_url_is_not_downloaded(
+    detail: Literal["low", "high"] | None,
+) -> None:
     from mistralai.client.models import ImageURL, ImageURLChunk
 
     from inspect_ai.model._providers.mistral_conversation import (
@@ -199,18 +219,65 @@ async def test_mistral_conversation_output_url_is_materialized():
     )
 
     url = "https://example.com/img.png"
-    image = "data:image/png;base64,iVBORw0KGgo="
-    chunk = ImageURLChunk(image_url=ImageURL(url=url, detail="low"))
-    with patch(
-        "inspect_ai.model._providers.mistral_conversation.provider_image_data_uri",
-        new=AsyncMock(return_value=image),
-    ) as materialize:
+    chunk = ImageURLChunk(
+        image_url=url if detail is None else ImageURL(url=url, detail=detail)
+    )
+    with no_network() as (getaddrinfo, connect):
         content = await content_from_mistral_content_chunk(chunk)
 
-    materialize.assert_awaited_once_with(url)
+    getaddrinfo.assert_not_called()
+    connect.assert_not_called()
+    _assert_image_url_placeholder(content, url)
+
+
+@skip_if_no_mistral_package
+@pytest.mark.parametrize("detail", [None, "low"])
+async def test_mistral_conversation_output_data_uri_unchanged(
+    detail: Literal["low", "high"] | None,
+) -> None:
+    from mistralai.client.models import ImageURL, ImageURLChunk
+
+    from inspect_ai.model._providers.mistral_conversation import (
+        content_from_mistral_content_chunk,
+    )
+
+    image = "data:image/png;base64,iVBORw0KGgo="
+    chunk = ImageURLChunk(
+        image_url=image if detail is None else ImageURL(url=image, detail=detail)
+    )
+    with no_network():
+        content = await content_from_mistral_content_chunk(chunk)
+
     assert isinstance(content, ContentImage)
     assert content.image == image
-    assert content.detail == "low"
+    assert content.detail == (detail or "auto")
+
+
+@skip_if_no_mistral_package
+async def test_mistral_output_image_url_warns_once(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mistralai.client.models import ImageURLChunk
+
+    from inspect_ai.model._providers.mistral import completion_content_chunks
+    from inspect_ai.model._providers.mistral_conversation import (
+        content_from_mistral_content_chunk,
+    )
+
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    with no_network(), caplog.at_level(logging.WARNING):
+        await completion_content_chunks(
+            ImageURLChunk(image_url="https://example.com/a.png")
+        )
+        await content_from_mistral_content_chunk(
+            ImageURLChunk(image_url="https://example.org/b.png")
+        )
+
+    warnings = [
+        r for r in caplog.records if "does not download image URLs" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "example" not in warnings[0].getMessage()
 
 
 @skip_if_no_mistral_package
@@ -222,7 +289,7 @@ async def test_mistral_chat_forwards_config_extra_headers() -> None:
     from unittest import mock
     from unittest.mock import AsyncMock, MagicMock
 
-    import httpx
+    import httpx2
 
     from inspect_ai.model._providers.mistral import MistralAPI
     from inspect_ai.model._providers.util.hooks import HttpxHooks
@@ -242,7 +309,7 @@ async def test_mistral_chat_forwards_config_extra_headers() -> None:
     client = MagicMock()
     client.__enter__.return_value = client
     client.__exit__.return_value = False
-    client.sdk_configuration.async_client = httpx.AsyncClient()
+    client.sdk_configuration.async_client = httpx2.AsyncClient()
     client.chat.complete_async = AsyncMock(side_effect=_capture)
 
     with mock.patch("inspect_ai.model._providers.mistral.Mistral", return_value=client):
@@ -280,7 +347,7 @@ async def test_mistral_chat_forwards_reasoning_effort() -> None:
     from unittest import mock
     from unittest.mock import AsyncMock, MagicMock
 
-    import httpx
+    import httpx2
 
     from inspect_ai.model._providers.mistral import MistralAPI
 
@@ -300,7 +367,7 @@ async def test_mistral_chat_forwards_reasoning_effort() -> None:
         client = MagicMock()
         client.__enter__.return_value = client
         client.__exit__.return_value = False
-        client.sdk_configuration.async_client = httpx.AsyncClient()
+        client.sdk_configuration.async_client = httpx2.AsyncClient()
         client.chat.complete_async = AsyncMock(side_effect=_capture)
 
         with mock.patch(
@@ -318,6 +385,65 @@ async def test_mistral_chat_forwards_reasoning_effort() -> None:
     assert await request_effort(GenerateConfig(reasoning_effort="low")) == "high"
     assert await request_effort(GenerateConfig(reasoning_effort="none")) == "none"
     assert await request_effort(GenerateConfig()) == "OMITTED"
+
+
+@skip_if_no_mistral_package
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_mistral_chat_forwards_sampling_config(streaming: bool) -> None:
+    """Stop sequences, penalties and num_choices must reach the chat request."""
+    from unittest import mock
+    from unittest.mock import AsyncMock
+
+    from inspect_ai.model._providers.mistral import MistralAPI
+
+    api = MistralAPI(
+        model_name="mistral/mistral-small-latest",
+        api_key="test-key",
+        conversation_api=False,
+        streaming=streaming,
+    )
+
+    async def request_params(config: GenerateConfig) -> dict[str, object]:
+        captured: dict[str, object] = {}
+
+        async def _capture(**kwargs: object) -> object:
+            captured.update(kwargs)
+            raise RuntimeError("stop after capture")
+
+        client = _mock_mistral_client()
+        if streaming:
+            client.chat.stream_async = AsyncMock(side_effect=_capture)
+        else:
+            client.chat.complete_async = AsyncMock(side_effect=_capture)
+
+        with mock.patch(
+            "inspect_ai.model._providers.mistral.Mistral", return_value=client
+        ):
+            with pytest.raises(RuntimeError, match="stop after capture"):
+                await api.generate(
+                    input=[ChatMessageUser(content="hi")],
+                    tools=[],
+                    tool_choice="none",
+                    config=config,
+                )
+        return captured
+
+    params = await request_params(
+        GenerateConfig(
+            stop_seqs=["END"],
+            presence_penalty=0.5,
+            frequency_penalty=0.25,
+            num_choices=2,
+        )
+    )
+    assert params["stop"] == ["END"]
+    assert params["presence_penalty"] == 0.5
+    assert params["frequency_penalty"] == 0.25
+    assert params["n"] == 2
+
+    params = await request_params(GenerateConfig())
+    for key in ("stop", "presence_penalty", "frequency_penalty", "n"):
+        assert key not in params
 
 
 # -- Streaming (on_stream) ------------------------------------------------------
@@ -764,11 +890,11 @@ def _mistral_sdk_stream(body: bytes) -> Any:
     from mistralai.client.utils import unmarshal_json
     from mistralai.client.utils.eventstreaming import EventStreamAsync
 
-    response = httpx.Response(
+    response = httpx2.Response(
         200,
         headers={"content-type": "text/event-stream"},
         content=body,
-        request=httpx.Request("POST", "https://api.mistral.ai/v1/chat/completions"),
+        request=httpx2.Request("POST", "https://api.mistral.ai/v1/chat/completions"),
     )
     return EventStreamAsync(
         response, lambda raw: unmarshal_json(raw, CompletionEvent), sentinel="[DONE]"
@@ -916,3 +1042,174 @@ async def test_mistral_stream_end_to_end() -> None:
     assert len(response.completion) >= 1
     streamed = "".join(e.text for e in events if isinstance(e, StreamTextEvent))
     assert streamed == response.completion
+
+
+def _mock_mistral_client() -> Any:
+    from unittest.mock import MagicMock
+
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.__exit__.return_value = False
+    client.sdk_configuration.async_client = httpx2.AsyncClient()
+    return client
+
+
+@skip_if_no_mistral_package
+async def test_mistral_chat_output_records_response_id() -> None:
+    from unittest import mock
+    from unittest.mock import AsyncMock
+
+    from mistralai.client.models import (
+        AssistantMessage,
+        ChatCompletionChoice,
+        ChatCompletionResponse,
+        UsageInfo,
+    )
+
+    from inspect_ai.model._providers.mistral import MistralAPI
+
+    api = MistralAPI(
+        model_name="mistral/mistral-small-latest",
+        api_key="test-key",
+        conversation_api=False,
+    )
+    client = _mock_mistral_client()
+    client.chat.complete_async = AsyncMock(
+        return_value=ChatCompletionResponse(
+            id="mistral-response",
+            object="chat.completion",
+            model="mistral-small-latest",
+            created=0,
+            usage=UsageInfo(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+            choices=[
+                ChatCompletionChoice(
+                    index=0,
+                    message=AssistantMessage(content="hi"),
+                    finish_reason="stop",
+                )
+            ],
+        )
+    )
+
+    with mock.patch("inspect_ai.model._providers.mistral.Mistral", return_value=client):
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="hi")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(),
+        )
+
+    assert isinstance(output, ModelOutput)
+    assert output.response_id == "mistral-response"
+
+
+@skip_if_no_mistral_package
+async def test_mistral_conversation_output_records_conversation_id() -> None:
+    from unittest import mock
+    from unittest.mock import AsyncMock
+
+    from mistralai.client.models import (
+        ConversationResponse,
+        ConversationUsageInfo,
+        MessageOutputEntry,
+    )
+
+    from inspect_ai.model._providers.mistral import MistralAPI
+
+    api = MistralAPI(model_name="mistral/mistral-small-latest", api_key="test-key")
+    client = _mock_mistral_client()
+    client.beta.conversations.start_async = AsyncMock(
+        return_value=ConversationResponse(
+            conversation_id="conv_response",
+            outputs=[MessageOutputEntry(content="hi")],
+            usage=ConversationUsageInfo(
+                prompt_tokens=1, completion_tokens=1, total_tokens=2
+            ),
+        )
+    )
+
+    with mock.patch("inspect_ai.model._providers.mistral.Mistral", return_value=client):
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="hi")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(),
+        )
+
+    assert isinstance(output, ModelOutput)
+    assert output.response_id == "conv_response"
+
+
+@skip_if_no_mistral_package
+@pytest.mark.parametrize("conversation_api", [False, True])
+async def test_mistral_converted_status_error_is_a_rejection(
+    conversation_api: bool,
+) -> None:
+    """A 400 converted to output arrives before any output or usage."""
+    from unittest import mock
+    from unittest.mock import AsyncMock
+
+    from mistralai.client.errors import SDKError
+
+    from inspect_ai.model._providers.mistral import MistralAPI
+
+    body = '{"message": "Prompt contains 40000 tokens, too large for model with maximum context length 32000"}'
+    error = SDKError(
+        "API error occurred",
+        httpx2.Response(
+            400, request=httpx2.Request("POST", "https://api.mistral.ai"), text=body
+        ),
+        body,
+    )
+    api = MistralAPI(
+        model_name="mistral/mistral-small-latest",
+        api_key="test-key",
+        conversation_api=conversation_api,
+        streaming=False,
+    )
+    client = _mock_mistral_client()
+    client.chat.complete_async = AsyncMock(side_effect=error)
+    client.beta.conversations.start_async = AsyncMock(side_effect=error)
+
+    with mock.patch("inspect_ai.model._providers.mistral.Mistral", return_value=client):
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="hi")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(),
+        )
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "model_length"
+    assert output._rejection is True
+
+
+@skip_if_no_mistral_package
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        (None, "result text"),
+        (ToolCallError("unknown", "boom"), "Error: boom"),
+    ],
+)
+async def test_mistral_tool_message_error(
+    error: ToolCallError | None, expected: str
+) -> None:
+    from mistralai.client.models import FunctionResultEntry
+
+    from inspect_ai.model._providers.mistral import mistral_chat_message
+    from inspect_ai.model._providers.mistral_conversation import (
+        mistral_conversation_inputs,
+    )
+
+    message = ChatMessageTool(
+        content="result text", tool_call_id="call_1", function="f", error=error
+    )
+
+    chat = await mistral_chat_message(message)
+    assert chat.content == expected
+
+    _, inputs = await mistral_conversation_inputs([message], GenerateConfig())
+    assert len(inputs) == 1
+    assert isinstance(inputs[0], FunctionResultEntry)
+    assert inputs[0].result == expected

@@ -57,8 +57,10 @@ async def run(
     Args:
         agent: Agent to run.
         input: Agent input (string, list of messages, or an `AgentState`).
-        limits: List of limits to apply to the agent. Should one of these limits be
-            exceeded, the `LimitExceededError` is caught and returned.
+        limits: List of limits to apply to the agent. A `LimitExceededError` whose
+            limits were all passed here or entered inside the agent is caught and
+            returned. An error that holds any other limit (e.g. a sample limit)
+            propagates. When `limits` is None, no error is caught.
         name: Optional display name for the transcript entry. If not provided, the
             agent's name as defined in the registry will be used.
         span_id: Optional span ID for the agent span. If not provided, one is
@@ -68,9 +70,10 @@ async def run(
     Returns:
         AgentState: Messages and generated output. This is all that is returned if no
             limits are supplied.
-        LimitExceededError | None: If a non-empty limits list is supplied, a tuple is
+        LimitExceededError | None: If a limits list is supplied, a tuple is
             returned. If a limit was exceeded, the second value in the tuple is the
-            exception instance. If no limit was exceeded, the second element is None.
+            exception instance, which lists every limit that raised in its `limits`. If no
+            limit was exceeded, the second element is None.
     """
     # copy input so we don't mutate it in place
     input = copy(input)
@@ -93,18 +96,15 @@ async def run(
     # create state
     state = AgentState(messages=input_messages)
 
-    # run the agent with limits, catching errors which are a direct result of our limits
-    with apply_limits(limits or [], catch_errors=True) as limit_scope:
+    # run the agent with limits; without a limits list there is no way to
+    # return a caught error, so nothing is caught
+    with apply_limits(limits or [], catch_errors=limits is not None) as limit_scope:
         # run the agent
         agent_name = name or agent_display_name(agent)
         async with span(name=agent_name, type=AGENT_SPAN_TYPE, id=span_id):
             state = await agent(state, **agent_kwargs)
-            if limits is None:
-                return state
-            else:
-                return state, None
 
-    # execution reaches this point iff one of "our" limits was exceeded
+    # read the error after the block, so one raised by the exit check is returned
     if limits is not None:
         return state, limit_scope.limit_error
     else:

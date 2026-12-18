@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import fcntl
 import json
@@ -68,6 +69,15 @@ def _rpc(request: dict[str, Any], *, server_dir: Path, cwd: Path) -> dict[str, A
     response = json.loads(result.stdout)
     assert "error" not in response, response
     return response
+
+
+def _ack_seq(exec_result: dict[str, Any], ack_seq: int) -> int:
+    """The seq to acknowledge after an exec_remote reply: its highest chunk seq."""
+    return max([ack_seq, *(chunk["seq"] for chunk in exec_result["chunks"])])
+
+
+def _joined(exec_result: dict[str, Any], stream: str) -> str:
+    return "".join(chunk[stream] for chunk in exec_result["chunks"])
 
 
 def _wait_for_file(path: Path, timeout: float = 5) -> None:
@@ -248,6 +258,52 @@ def test_prepare_socket_parent_rejects_unsafe_long_path_fallback(
         server_module._prepare_socket_parent()
 
 
+def test_directory_creation_is_confined_to_verified_helper() -> None:
+    """Guard against security regressions from unchecked directory adoption.
+
+    Reusing an unverified directory can make Inspect trust state controlled by
+    another sandbox user. Walk the AST of every Python module in
+    ``inspect_sandbox_tools`` (the code injected into and run inside sandboxes)
+    to flag direct ``mkdir`` and ``makedirs`` calls outside
+    ``ensure_private_server_dir`` in ``_util/server_dir.py``.
+
+    See the ownership, ancestor and verification-before-use requirements in
+    ``src/inspect_ai/util/_sandbox/_framework_directory.py`` (host contract) and
+    ``src/inspect_sandbox_tools/src/inspect_sandbox_tools/_util/server_dir.py``
+    (injected tools contract).
+
+    This checks call names and placement, not safety. Renamed functions, shell
+    commands and directory creation inside libraries are not detected.
+    """
+    package_dir = Path(__file__).parents[1] / "src" / "inspect_sandbox_tools"
+    assert package_dir.is_dir(), package_dir
+    offenders: list[str] = []
+    for path in sorted(package_dir.rglob("*.py")):
+        relative_path = path.relative_to(package_dir).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for statement in tree.body:
+            if (
+                relative_path == "_util/server_dir.py"
+                and isinstance(statement, ast.FunctionDef)
+                and statement.name == "ensure_private_server_dir"
+            ):
+                continue
+            for node in ast.walk(statement):
+                if not isinstance(node, ast.Call):
+                    continue
+                match node.func:
+                    case ast.Attribute(attr=name) | ast.Name(id=name):
+                        if name in {"mkdir", "makedirs"}:
+                            offenders.append(
+                                f"{relative_path}:{node.lineno}: {ast.unparse(node.func)}"
+                            )
+    assert not offenders, (
+        "Raw directory creation outside _util/server_dir.py:ensure_private_server_dir; "
+        "use that helper and follow its documented ownership and ancestor requirements:\n"
+        + "\n".join(offenders)
+    )
+
+
 def test_ensure_private_server_dir_creates_and_reuses_private_directory(
     tmp_path: Path,
 ) -> None:
@@ -381,8 +437,7 @@ def test_ensure_private_server_dir_rejects_planted_entry(
         with pytest.raises(
             RuntimeError,
             match=re.escape(
-                f"Sandbox-tools server directory {server_dir} cannot be trusted: "
-                f"{reason}"
+                f"Sandbox-tools directory {server_dir} cannot be trusted: {reason}"
             ),
         ):
             ensure_private_server_dir(server_dir)
@@ -611,7 +666,7 @@ def test_start_server_cli_refuses_planted_server_dir() -> None:
 
         assert result.returncode != 0
         assert (
-            f"Sandbox-tools server directory {server_dir} cannot be trusted: "
+            f"Sandbox-tools directory {server_dir} cannot be trusted: "
             "it is a symbolic link"
         ) in result.stderr
         assert not any(target.iterdir())
@@ -743,7 +798,7 @@ def test_per_sample_server_shutdown_terminates_resources_and_preserves_next_cwd(
                     "method": "exec_remote_poll",
                     "params": {
                         "pid": exec_response["result"]["pid"],
-                        "ack_seq": exec_poll["result"]["seq"],
+                        "ack_seq": _ack_seq(exec_poll["result"], 0),
                     },
                     "id": 2,
                 },
@@ -867,8 +922,9 @@ def test_per_sample_server_shutdown_terminates_resources_and_preserves_next_cwd(
             server_dir=second_server_dir,
             cwd=second_cwd,
         )
-        stdout = poll_response["result"]["stdout"]
-        stderr = poll_response["result"]["stderr"]
+        stdout = _joined(poll_response["result"], "stdout")
+        stderr = _joined(poll_response["result"], "stderr")
+        ack_seq = _ack_seq(poll_response["result"], 0)
         deadline = time.monotonic() + 5
         while poll_response["result"]["state"] == "running":
             assert time.monotonic() < deadline
@@ -877,17 +933,15 @@ def test_per_sample_server_shutdown_terminates_resources_and_preserves_next_cwd(
                 {
                     "jsonrpc": "2.0",
                     "method": "exec_remote_poll",
-                    "params": {
-                        "pid": second_pid,
-                        "ack_seq": poll_response["result"]["seq"],
-                    },
+                    "params": {"pid": second_pid, "ack_seq": ack_seq},
                     "id": 7,
                 },
                 server_dir=second_server_dir,
                 cwd=second_cwd,
             )
-            stdout += poll_response["result"]["stdout"]
-            stderr += poll_response["result"]["stderr"]
+            stdout += _joined(poll_response["result"], "stdout")
+            stderr += _joined(poll_response["result"], "stderr")
+            ack_seq = _ack_seq(poll_response["result"], ack_seq)
 
         assert stderr == ""
         output_lines = stdout.splitlines()

@@ -1,4 +1,4 @@
-//#region ../../node_modules/.pnpm/mathxyjax3@0.8.3/node_modules/mathxyjax3/dist/tex-svg-full-BI3fonbT.js
+// ../../node_modules/.pnpm/mathxyjax3@0.8.3/node_modules/mathxyjax3/dist/tex-svg-full-BI3fonbT.js
 var e = { env: {} };
 (function() {
 	var t = {
@@ -79,8 +79,7 @@ var e = { env: {} };
 				}(e);
 			}
 			function m(e) {
-				var t;
-				return t = function(e) {
+				var t = function(e) {
 					function t() {
 						var t = [...arguments], n = e.apply(this, s([], o(t), !1)) || this, r = n.constructor, i = r.ProcessBits;
 						return i.has(`assistive-mml`) || i.allocate(`assistive-mml`), n.visitor = new f(n.mmlFactory), n.options.MathItem = p(n.options.MathItem), `addStyles` in n && n.addStyles(r.assistiveStyles), n;
@@ -107,7 +106,8 @@ var e = { env: {} };
 					}, t.prototype.state = function(t, n) {
 						return n === void 0 && (n = !1), e.prototype.state.call(this, t, n), t < l.STATE.ASSISTIVEMML && this.processed.clear(`assistive-mml`), this;
 					}, t;
-				}(e), t.OPTIONS = a(a({}, e.OPTIONS), {
+				}(e);
+				return t.OPTIONS = a(a({}, e.OPTIONS), {
 					enableAssistiveMml: !0,
 					renderActions: (0, d.expandable)(a(a({}, e.OPTIONS.renderActions), { assistiveMml: [l.STATE.ASSISTIVEMML] }))
 				}), t.assistiveStyles = {
@@ -591,10 +591,7 @@ var e = { env: {} };
 						})));
 					};
 					try {
-						for (var u = a(i), d = u.next(); !d.done; d = u.next()) {
-							var f = d.value;
-							l(f);
-						}
+						for (var u = a(i), d = u.next(); !d.done; d = u.next()) l(d.value);
 					} catch (e) {
 						n = { error: e };
 					} finally {
@@ -7576,7 +7573,7 @@ var e = { env: {} };
 					var i, a, c = this.adaptor;
 					try {
 						for (var l = s(r[e]), u = l.next(); !u.done; u = l.next()) {
-							var d = u.value, f = o(d, 2), p = f[0], m = f[1];
+							var f = o(u.value, 2), p = f[0], m = f[1];
 							if (t <= m && c.kind(p) === `#text`) return {
 								node: p,
 								n: Math.max(t, 0),
@@ -21712,8 +21709,7 @@ var e = { env: {} };
 				return o;
 			};
 			Object.defineProperty(t, `__esModule`, { value: !0 }), t.CommonMsubsupMixin = t.CommonMsupMixin = t.CommonMsubMixin = void 0, t.CommonMsubMixin = function(e) {
-				var t;
-				return t = function(e) {
+				var t = function(e) {
 					function t() {
 						return e !== null && e.apply(this, arguments) || this;
 					}
@@ -21726,7 +21722,8 @@ var e = { env: {} };
 					}), t.prototype.getOffset = function() {
 						return [0, -this.getV()];
 					}, t;
-				}(e), t.useIC = !1, t;
+				}(e);
+				return t.useIC = !1, t;
 			}, t.CommonMsupMixin = function(e) {
 				return function(e) {
 					function t() {
@@ -21743,8 +21740,7 @@ var e = { env: {} };
 					}, t;
 				}(e);
 			}, t.CommonMsubsupMixin = function(e) {
-				var t;
-				return t = function(e) {
+				var t = function(e) {
 					function t() {
 						var t = e !== null && e.apply(this, arguments) || this;
 						return t.UVQ = null, t;
@@ -21783,7 +21779,8 @@ var e = { env: {} };
 							d
 						], this.UVQ;
 					}, t;
-				}(e), t.useIC = !1, t;
+				}(e);
+				return t.useIC = !1, t;
 			};
 		},
 		6237: function(e, t, n) {
@@ -22191,8 +22188,7 @@ var e = { env: {} };
 				n(e, t), e.prototype = t === null ? Object.create(t) : (r.prototype = t.prototype, new r());
 			});
 			Object.defineProperty(t, `__esModule`, { value: !0 }), t.CommonMtextMixin = void 0, t.CommonMtextMixin = function(e) {
-				var t;
-				return t = function(e) {
+				var t = function(e) {
 					function t() {
 						return e !== null && e.apply(this, arguments) || this;
 					}
@@ -22203,7 +22199,8 @@ var e = { env: {} };
 							this.variant = this.explicitVariant(o, a[2] ? `bold` : ``, a[1] ? `italic` : ``);
 						} else e.prototype.getVariant.call(this);
 					}, t;
-				}(e), t.INHERITFONTS = {
+				}(e);
+				return t.INHERITFONTS = {
 					normal: [
 						``,
 						!1,
@@ -22550,8 +22547,7 @@ var e = { env: {} };
 			Object.defineProperty(t, `__esModule`, { value: !0 }), t.CommonScriptbaseMixin = void 0;
 			var c = n(9007);
 			t.CommonScriptbaseMixin = function(e) {
-				var t;
-				return t = function(e) {
+				var t = function(e) {
 					function t() {
 						var t = [...arguments], n = e.apply(this, o([], a(t), !1)) || this;
 						n.baseScale = 1, n.baseIc = 0, n.baseRemoveIc = !1, n.baseIsChar = !1, n.baseHasAccentOver = null, n.baseHasAccentUnder = null, n.isLineAbove = !1, n.isLineBelow = !1, n.isMathAccent = !1;
@@ -22630,7 +22626,7 @@ var e = { env: {} };
 						return Math.max(this.baseCharZero(e.d * this.baseScale + n.sub_drop * t.rscale), r, t.h * t.rscale - .8 * n.x_height);
 					}, t.prototype.getU = function() {
 						var e = this.baseCore.getOuterBBox(), t = this.scriptChild.getOuterBBox(), n = this.font.params, r = this.node.attributes.getList(`displaystyle`, `superscriptshift`), i = this.node.getProperty(`texprimestyle`) ? n.sup3 : r.displaystyle ? n.sup1 : n.sup2, a = this.length2em(r.superscriptshift, i);
-						return Math.max(this.baseCharZero(e.h * this.baseScale - n.sup_drop * t.rscale), a, t.d * t.rscale + 1 / 4 * n.x_height);
+						return Math.max(this.baseCharZero(e.h * this.baseScale - n.sup_drop * t.rscale), a, t.d * t.rscale + .25 * n.x_height);
 					}, t.prototype.hasMovableLimits = function() {
 						var e = this.node.attributes.get(`displaystyle`), t = this.baseChild.coreMO().node;
 						return !e && !!t.attributes.get(`movablelimits`);
@@ -22733,7 +22729,8 @@ var e = { env: {} };
 							}
 						}
 					}, t;
-				}(e), t.useIC = !0, t;
+				}(e);
+				return t.useIC = !0, t;
 			};
 		},
 		5806: function(e, t) {
@@ -22803,15 +22800,15 @@ var e = { env: {} };
 				return e.concat(r || Array.prototype.slice.call(t));
 			};
 			Object.defineProperty(t, `__esModule`, { value: !0 }), t.CommonTeXFontMixin = void 0, t.CommonTeXFontMixin = function(e) {
-				var t;
-				return t = function(e) {
+				var t = function(e) {
 					function t() {
 						return e !== null && e.apply(this, arguments) || this;
 					}
 					return r(t, e), t.prototype.getDelimiterData = function(e) {
 						return this.getChar(`-smallop`, e) || this.getChar(`-size4`, e);
 					}, t;
-				}(e), t.NAME = `TeX`, t.defaultVariants = o(o([], a(e.defaultVariants), !1), [
+				}(e);
+				return t.NAME = `TeX`, t.defaultVariants = o(o([], a(e.defaultVariants), !1), [
 					[`-smallop`, `normal`],
 					[`-largeop`, `normal`],
 					[`-size3`, `normal`],
@@ -42930,8 +42927,7 @@ var e = { env: {} };
 				}(e);
 			}
 			function m(e) {
-				var t;
-				return t = function(e) {
+				var t = function(e) {
 					function t() {
 						var t = [...arguments], n = e.apply(this, s([], o(t), !1)) || this;
 						n.menu = new n.options.MenuClass(n, n.options.menuOptions);
@@ -42966,7 +42962,8 @@ var e = { env: {} };
 					}, t.prototype.updateDocument = function() {
 						return e.prototype.updateDocument.call(this), this.menu.menu.store.sort(), this;
 					}, t;
-				}(e), t.OPTIONS = a(a({
+				}(e);
+				return t.OPTIONS = a(a({
 					enableEnrichment: !0,
 					enableComplexity: !0,
 					enableExplorer: !0,
@@ -43871,7 +43868,7 @@ var e = { env: {} };
 					for (var e, t, n = [], r = 0; r < arguments.length; r++) n[r] = arguments[r];
 					try {
 						for (var i = a(n), s = i.next(); !s.done; s = i.next()) {
-							var c = s.value, l = new o(c);
+							var l = new o(s.value);
 							l.next = this.list, l.prev = this.list.prev, this.list.prev = l, l.prev.next = l;
 						}
 					} catch (t) {
@@ -43891,7 +43888,7 @@ var e = { env: {} };
 					for (var e, t, n = [], r = 0; r < arguments.length; r++) n[r] = arguments[r];
 					try {
 						for (var i = a(n.slice(0).reverse()), s = i.next(); !s.done; s = i.next()) {
-							var c = s.value, l = new o(c);
+							var l = new o(s.value);
 							l.next = this.list.next, l.prev = this.list, this.list.next = l, l.next.prev = l;
 						}
 					} catch (t) {
@@ -49722,10 +49719,7 @@ $2$3`).split(`\r
 			let a = r(1377);
 			class o {
 				static extRequire(e) {
-					{
-						let t = globalThis.MathJax_require;
-						return t(e);
-					}
+					return (0, globalThis.MathJax_require)(e);
 				}
 			}
 			exports.default = o, o.windowSupported = !1, o.documentSupported = o.windowSupported && window.document !== void 0, o.xmldom = o.documentSupported ? window : o.extRequire(`xmldom-sre`), o.document = o.documentSupported ? window.document : new o.xmldom.DOMImplementation().createDocument(``, ``, 0), o.xpath = o.documentSupported ? document : function() {
@@ -60320,6 +60314,5 @@ In order to be iterable, non-array objects must have a [Symbol.iterator]() metho
 		}));
 	})();
 })();
-//#endregion
 
 //# sourceMappingURL=tex-svg-full-BI3fonbT.js.map

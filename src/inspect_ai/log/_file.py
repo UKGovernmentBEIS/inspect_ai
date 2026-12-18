@@ -2,12 +2,22 @@ import asyncio
 import contextlib
 import inspect
 import os
+import posixpath
 import re
 from collections.abc import Iterable
 from functools import partial
 from logging import getLogger
 from pathlib import Path
-from typing import IO, Any, AsyncIterator, Callable, Generator, Literal, cast
+from typing import (
+    IO,
+    Any,
+    AsyncIterator,
+    Callable,
+    Generator,
+    Literal,
+    NamedTuple,
+    cast,
+)
 
 import anyio.to_thread
 import fsspec  # type: ignore
@@ -25,14 +35,18 @@ from inspect_ai._util.asyncfiles import AsyncFilesystem, get_async_filesystem
 from inspect_ai._util.azure import AzureAuthError, is_azure_listing_auth_error
 from inspect_ai._util.constants import ALL_LOG_FORMATS, EVAL_LOG_FORMAT
 from inspect_ai._util.dateutil import UtcDatetimeStr
-from inspect_ai._util.error import EvalError
+from inspect_ai._util.error import EvalError, PrerequisiteError
 from inspect_ai._util.file import (
     FileInfo,
+    FileSystem,
     default_fs_options,
     file,
     filesystem,
+    local_path,
+    url_protocol,
 )
 from inspect_ai._util.json import to_json_safe
+from inspect_ai._util.path import native_path
 from inspect_ai.log._condense import resolve_sample_attachments
 from inspect_ai.log._log import EvalSampleSummary
 from inspect_ai.log._resolve import rebind_sample_timelines, resolve_sample_events_data
@@ -44,6 +58,8 @@ from ._recorders import (
     recorder_type_for_format,
     recorder_type_for_location,
 )
+from ._recorders.recorder import SampleRecordKey
+from ._shard_listing import filter_merged_shards, merged_logs_to_check
 
 logger = getLogger(__name__)
 
@@ -104,8 +120,69 @@ class LogOverview(BaseModel):
     primary_metric: EvalMetric | None = Field(default=None)
 
 
+def _list_log_files(fs: FileSystem, log_dir: str, recursive: bool) -> list[FileInfo]:
+    options: dict[str, Any] = {"on_error": "raise"} if recursive else {}
+    try:
+        return fs.ls(log_dir, recursive=recursive, **options)
+    except FileNotFoundError:
+        return []
+
+
+class LogExcludeDirsError(PrerequisiteError):
+    """`INSPECT_LOG_EXCLUDE_DIRS` cannot be applied to a listing."""
+
+
+def excluded_dir_names() -> set[str]:
+    """The directory names in `INSPECT_LOG_EXCLUDE_DIRS` (comma separated).
+
+    Raises:
+        LogExcludeDirsError: A name is a path. It could never match a
+            directory name, which would leave the filter silently off.
+    """
+    value = os.environ.get("INSPECT_LOG_EXCLUDE_DIRS", "")
+    names = {name.strip() for name in value.split(",")} - {""}
+    if any(sep in name for name in names for sep in {"/", os.sep}):
+        raise LogExcludeDirsError(
+            f"INSPECT_LOG_EXCLUDE_DIRS takes directory names, not paths: '{value}'."
+        )
+    return names
+
+
+def without_excluded_dirs(
+    files: list[FileInfo], log_dir: str, fs: FileSystem
+) -> list[FileInfo]:
+    """Drop the files below a directory named in `INSPECT_LOG_EXCLUDE_DIRS`.
+
+    A file listed from `log_dir` is dropped when a directory on its path below
+    `log_dir`, at any depth, has one of the names in the variable.
+
+    Raises:
+        LogExcludeDirsError: A name in the variable is a path, or a listed
+            file is not below `log_dir`.
+    """
+    excluded = excluded_dir_names()
+    if not excluded:
+        return files
+    root = fs.dir_as_uri(log_dir).rstrip(fs.sep)
+    prefix = root + fs.sep
+
+    def kept(name: str) -> bool:
+        # log_dir itself: a log file passed as log_dir, or a store's folder marker
+        if name == root:
+            return True
+        if not name.startswith(prefix):
+            # keeping it would leave the filter silently off for this file
+            raise LogExcludeDirsError(
+                f"INSPECT_LOG_EXCLUDE_DIRS cannot be applied to '{log_dir}': "
+                f"'{name}' is not listed below '{prefix}'."
+            )
+        return excluded.isdisjoint(name[len(prefix) :].split(fs.sep)[:-1])
+
+    return [file for file in files if kept(file.name)]
+
+
 def list_eval_logs(
-    log_dir: str = os.environ.get("INSPECT_LOG_DIR", "./logs"),
+    log_dir: str | None = None,
     formats: list[Literal["eval", "json"]] | None = None,
     filter: Callable[[EvalLog], bool] | None = None,
     recursive: bool = True,
@@ -114,8 +191,12 @@ def list_eval_logs(
 ) -> list[EvalLogInfo]:
     """List all eval logs in a directory.
 
+    Logs below a subdirectory of `log_dir` named in the
+    `INSPECT_LOG_EXCLUDE_DIRS` environment variable (comma separated directory
+    names) are not listed.
+
     Args:
-      log_dir (str): Log directory (defaults to INSPECT_LOG_DIR)
+      log_dir (str | None): Log directory (defaults to INSPECT_LOG_DIR)
       formats (Literal["eval", "json"]): Formats to list (default
         to listing all formats)
       filter (Callable[[EvalLog], bool]): Filter to limit logs returned.
@@ -130,6 +211,8 @@ def list_eval_logs(
        List of EvalLog Info.
 
     """
+    if log_dir is None:
+        log_dir = os.environ.get("INSPECT_LOG_DIR", "./logs")
     # don't mix trio and asyncio (guard only the filter path: it reads log
     # headers via the trio-incompatible sync read_eval_log; unfiltered listing
     # is called from async code and only reads headers as a best-effort
@@ -143,12 +226,8 @@ def list_eval_logs(
     # get the eval logs
     logger.debug(f"Listing eval logs for {log_dir}")
     fs = filesystem(log_dir, fs_options)
-    if fs.exists(log_dir):
-        eval_logs = log_files_from_ls(
-            fs.ls(log_dir, recursive=recursive), formats, descending
-        )
-    else:
-        eval_logs = []
+    files = without_excluded_dirs(_list_log_files(fs, log_dir, recursive), log_dir, fs)
+    eval_logs = log_files_from_ls(files, formats, descending)
     logger.debug(f"Listing eval logs for {log_dir} completed")
 
     # apply filter if requested
@@ -163,7 +242,7 @@ def list_eval_logs(
 
 
 async def list_eval_logs_async(
-    log_dir: str = os.environ.get("INSPECT_LOG_DIR", "./logs"),
+    log_dir: str | None = None,
     formats: list[Literal["eval", "json"]] | None = None,
     filter: Callable[[EvalLog], bool] | None = None,
     recursive: bool = True,
@@ -182,7 +261,7 @@ async def list_eval_logs_async(
     context.
 
     Args:
-      log_dir (str): Log directory (defaults to INSPECT_LOG_DIR)
+      log_dir (str | None): Log directory (defaults to INSPECT_LOG_DIR)
       formats (Literal["eval", "json"]): Formats to list (default
         to listing all formats)
       filter (Callable[[EvalLog], bool]): Filter to limit logs returned.
@@ -197,6 +276,8 @@ async def list_eval_logs_async(
        List of EvalLog Info.
 
     """
+    if log_dir is None:
+        log_dir = os.environ.get("INSPECT_LOG_DIR", "./logs")
     logger.debug(f"Listing eval logs for {log_dir}")
     eval_logs = await _list_eval_logs_async(
         log_dir, formats, recursive, descending, fs_options
@@ -227,8 +308,13 @@ async def _list_eval_logs_async(
 ) -> list[EvalLogInfo]:
     # async filesystem if we can
     fs = filesystem(log_dir, fs_options)
+
+    async def resolve(files: list[FileInfo]) -> list[EvalLogInfo]:
+        files = without_excluded_dirs(files, log_dir, fs)
+        return await log_files_from_ls_async(files, formats, descending)
+
     if fs.is_s3() and not fs_options:
-        # S3: list via the shared async filesystem (one warm aioboto3 client +
+        # S3: list via the shared async filesystem (one warm aiobotocore client +
         # connection pool, reused across requests when the view server binds it).
         # iter_files(detail=True) is a single list_objects_v2 sweep that returns
         # FileInfo (name/size/mtime) — no separate existence precheck or per-file
@@ -242,8 +328,7 @@ async def _list_eval_logs_async(
                     )
                 ]
         except ClientError as ex:
-            # a missing bucket is an empty listing (as with the existence
-            # precheck the other branches perform), not an error
+            # A missing bucket is an empty listing, as in the other branches.
             if ex.response.get("Error", {}).get("Code") in (
                 "NoSuchBucket",
                 "404",
@@ -253,7 +338,7 @@ async def _list_eval_logs_async(
             raise
         # resolve to eval logs (async fan-out so header reads on
         # non-conforming filenames don't block the event loop)
-        return await log_files_from_ls_async(logs, formats, descending)
+        return await resolve(logs)
     elif fs.is_async() and current_async_backend() != "asyncio":
         # fsspec's asynchronous=True mode requires a running asyncio loop, so
         # under trio list via fsspec's sync API instead, which drives its own
@@ -261,34 +346,18 @@ async def _list_eval_logs_async(
         # directly rather than via to_thread: remote-fsspec sync calls must
         # not run in our threadpool (see the fsspec warning in AGENTS.md).
         try:
-            exists = fs.exists(log_dir)
+            logs = _list_log_files(fs, log_dir, recursive)
         except Exception as ex:  # noqa: BLE001
             if is_azure_listing_auth_error(log_dir, ex):
                 # An auth failure is not an empty directory: surface it with
                 # remediation guidance instead of silently reporting no logs.
                 raise AzureAuthError(log_dir, ex) from ex
             raise
-        if not exists:
-            return []
-        logs = fs.ls(log_dir, recursive=recursive)
-        return await log_files_from_ls_async(logs, formats, descending)
+        return await resolve(logs)
     elif fs.is_async():
         async with async_filesystem(log_dir, fs_options=fs_options) as async_fs:
             try:
-                exists = await async_fs._exists(log_dir)
-            except Exception as ex:  # noqa: BLE001
-                if is_azure_listing_auth_error(log_dir, ex):
-                    # An auth failure is not an empty directory: surface it with
-                    # remediation guidance instead of silently reporting no logs.
-                    raise AzureAuthError(log_dir, ex) from ex
-                # TODO: Add S3 login error catching, as well as any other remote file system of interest
-                # Re-raise non-auth related issues
-                raise
-
-            if exists:
-                # prevent caching of listings
                 async_fs.invalidate_cache(log_dir)
-                # list logs
                 if recursive:
                     if _walk_supports_detail(async_fs):
                         files = await _walk_with_detail(async_fs, log_dir)
@@ -299,22 +368,21 @@ async def _list_eval_logs_async(
                         list[dict[str, Any]],
                         await async_fs._ls(log_dir, detail=True),
                     )
-                logs = [fs._file_info(file) for file in files]
-                # resolve to eval logs (async fan-out so header reads on
-                # non-conforming filenames don't block the event loop)
-                return await log_files_from_ls_async(logs, formats, descending)
-            else:
+            except FileNotFoundError:
                 return []
+            except Exception as ex:  # noqa: BLE001
+                if is_azure_listing_auth_error(log_dir, ex):
+                    raise AzureAuthError(log_dir, ex) from ex
+                raise
+
+            logs = [fs._file_info(file) for file in files]
+            return await resolve(logs)
     else:
-        # sync filesystem (e.g. local) — run the existence check and the
-        # (potentially large recursive) listing in a worker thread so they
-        # don't block the event loop
-        if not await anyio.to_thread.run_sync(fs.exists, log_dir):
-            return []
+        # Local recursive listings can be large; keep them off the event loop.
         logs = await anyio.to_thread.run_sync(
-            partial(fs.ls, log_dir, recursive=recursive)
+            partial(_list_log_files, fs, log_dir, recursive)
         )
-        return await log_files_from_ls_async(logs, formats, descending)
+        return await resolve(logs)
 
 
 @contextlib.asynccontextmanager
@@ -340,7 +408,8 @@ async def async_filesystem(
         try:
             yield s3
         finally:
-            await session.close()
+            with anyio.CancelScope(shield=True):
+                await session.close()
     else:
         options.update({"asynchronous": True, "loop": asyncio.get_event_loop()})
         yield fsspec.filesystem(protocol, **options)
@@ -365,7 +434,7 @@ def _walk_supports_detail(fs: AsyncFileSystem) -> bool:
 
 async def _walk_with_detail(fs: AsyncFileSystem, log_dir: str) -> list[dict[str, Any]]:
     files: list[dict[str, Any]] = []
-    async for _, _, filenames in fs._walk(log_dir, detail=True):
+    async for _, _, filenames in fs._walk(log_dir, detail=True, on_error="raise"):
         files.extend(filenames.values())
     return files
 
@@ -381,9 +450,8 @@ async def _walk_without_detail(
         try:
             entries = await fs._ls(current, detail=True)
         except OSError:
-            # match fsspec walk's on_error="omit" (used by _walk_with_detail
-            # and the sync fs.ls path): skip unlistable directories, but let
-            # non-OSError failures (e.g. auth errors) propagate
+            if current == log_dir:
+                raise
             continue
         for entry in entries:
             name = entry.get("name") or entry.get("path")
@@ -516,13 +584,14 @@ def write_log_dir_manifest(
     """
     # resolve log dir to full path
     fs = filesystem(log_dir)
-    log_dir = fs.info(log_dir).name
+    log_dir_uri = fs.dir_as_uri(log_dir)
+    log_dir = fs.dir_location(log_dir)
 
     # list eval logs
     logs = list_eval_logs(log_dir)
 
     # resolve to manifest (make filenames relative to the log dir)
-    names = [manifest_eval_log_name(log, log_dir, fs.sep) for log in logs]
+    names = [manifest_eval_log_name(log, log_dir_uri, fs.sep) for log in logs]
     headers = read_eval_log_headers(logs)
 
     manifest_logs = dict(zip(names, headers))
@@ -677,6 +746,15 @@ async def read_eval_log_headers_async(
     log_files: list[str] | list[Path] | list[EvalLogInfo],
     progress: ReadEvalLogsProgress | None = None,
 ) -> list[EvalLog]:
+    """Read the headers of multiple evaluation logs.
+
+    Args:
+       log_files: Log files to read.
+       progress: Optional progress callbacks.
+
+    Returns:
+       EvalLog objects without the "samples" and "logging" fields.
+    """
     if progress:
         progress.before_reading_logs(len(log_files))
 
@@ -996,7 +1074,7 @@ def read_eval_log_sample_summaries(
     # don't mix trio and asyncio
     if current_async_backend() == "trio":
         raise RuntimeError(
-            "read_eval_log_sample_summaries cannot be called from a trio async context (please use read_eval_log_sample_summaries_asymc instead)"
+            "read_eval_log_sample_summaries cannot be called from a trio async context (please use read_eval_log_sample_summaries_async instead)"
         )
 
     # will use s3fs and is not called from main inspect solver/scorer/tool/sandbox
@@ -1085,22 +1163,46 @@ def read_eval_log_samples(
             + "Specify all_samples_required=False to read the samples that exist."
         )
 
+    # the header's sample_ids describe the seed dataset only, so add the
+    # samples a SampleSource / enqueue_sample added at runtime from the log.
+    # Keyed by string id like the recorders, since a retry can record "1" in
+    # the header for a reused sample stored as 1.
+    location = (
+        log_file
+        if isinstance(log_file, str)
+        else log_file.as_posix()
+        if isinstance(log_file, Path)
+        else log_file.name
+    )
+    recorder_type = (
+        recorder_type_for_location(location)
+        if format == "auto"
+        else recorder_type_for_format(format)
+    )
+    sample_keys = dict.fromkeys(
+        [
+            SampleRecordKey(str(sample_id), epoch_id)
+            for sample_id in log_header.eval.dataset.sample_ids
+            for epoch_id in range(1, (log_header.eval.config.epochs or 1) + 1)
+        ]
+        + run_coroutine(recorder_type.read_log_sample_keys(location))
+    )
+
     # loop over samples and epochs
-    for sample_id in log_header.eval.dataset.sample_ids:
-        for epoch_id in range(1, (log_header.eval.config.epochs or 1) + 1):
-            try:
-                sample = read_eval_log_sample(
-                    log_file=log_file,
-                    id=sample_id,
-                    epoch=epoch_id,
-                    resolve_attachments=resolve_attachments,
-                    format=format,
-                    exclude_fields=exclude_fields,
-                )
-                yield sample
-            except IndexError:
-                if all_samples_required:
-                    raise
+    for sample_id, epoch_id in sample_keys:
+        try:
+            sample = read_eval_log_sample(
+                log_file=log_file,
+                id=sample_id,
+                epoch=epoch_id,
+                resolve_attachments=resolve_attachments,
+                format=format,
+                exclude_fields=exclude_fields,
+            )
+            yield sample
+        except IndexError:
+            if all_samples_required:
+                raise
 
 
 def manifest_eval_log_name(info: EvalLogInfo, log_dir: str, sep: str) -> str:
@@ -1155,6 +1257,95 @@ async def log_files_from_ls_async(
 ) -> list[EvalLogInfo]:
     files = _filter_log_files(ls, formats, descending, sort)
     return await tg_collect([partial(log_file_info_async, f) for f in files])
+
+
+class LogDestination(NamedTuple):
+    """A listed log directory entry and where it is written beneath a target."""
+
+    relative: str
+    """The entry's name relative to the log directory, with `/` separators."""
+
+    destination: str
+    """Where to write the entry (with `extension`, if given).
+
+    For a local target, the resolved native path that was checked; otherwise
+    `relative` joined beneath the target URL.
+    """
+
+
+def resolve_local_path(path: str) -> str:
+    """Resolve a path on the local filesystem to the native path writers use.
+
+    Applies to every form fsspec opens locally (a plain path, `file://` or
+    `local://`). The result is absolute, with `~` expanded, `file://`
+    escapes decoded and symlinks resolved, so a containment check and the
+    writer that follows it see the same file. Other URLs are returned
+    unchanged.
+    """
+    if not filesystem(path).is_local():
+        return path
+    if url_protocol(path) == "file":
+        path = local_path(path)
+    return os.path.realpath(native_path(path))
+
+
+def contained_log_destination(
+    name: str, log_dir: str, target_dir: str, extension: str | None = None
+) -> LogDestination:
+    """Place a listed log directory entry beneath a target directory.
+
+    Names listed from a remote store can contain `.` or `..` components,
+    an empty component (so the rest reads as absolute) or fsspec's `::`
+    URL-chain separator. Such a name is refused rather than normalized. The destination must stay beneath
+    `target_dir`. For a local target, both are resolved with
+    `resolve_local_path()` first and the resolved destination is returned.
+
+    Args:
+        name: Entry name as listed (e.g. `FileInfo.name`).
+        log_dir: Listed name of the log directory (e.g. `info(log_dir).name`).
+        target_dir: Local path or URL of the directory to write beneath.
+        extension: Replaces the entry's extension in the destination.
+
+    Raises:
+        ValueError: If `name` is not inside `log_dir`, or would be written
+            outside `target_dir`.
+    """
+    from inspect_ai.util._checkpoint._layout._paths import contained_relative
+
+    prefix = log_dir if log_dir.endswith("/") else f"{log_dir}/"
+    if not name.startswith(prefix):
+        raise ValueError(f"Log file '{name}' is not inside '{log_dir}'.")
+    relative = name[len(prefix) :]
+    try:
+        contained_relative(relative)
+    except ValueError as ex:
+        raise ValueError(f"Log file '{name}' has an invalid path: {ex}") from ex
+    # fsspec reads "::" as a URL chain, so a writer would open a different path
+    if "::" in relative:
+        raise ValueError(f"Log file '{name}' has an invalid path: it contains '::'.")
+
+    written = (
+        relative
+        if extension is None
+        else f"{posixpath.splitext(relative)[0]}.{extension}"
+    )
+    destination = posixpath.join(target_dir, written)
+    if filesystem(target_dir).is_local():
+        root = resolve_local_path(target_dir)
+        destination = resolve_local_path(destination)
+        try:
+            contained = (
+                destination != root and os.path.commonpath([root, destination]) == root
+            )
+        except ValueError:  # different drives on Windows
+            contained = False
+    else:
+        root = posixpath.normpath(target_dir)
+        dest = posixpath.normpath(destination)
+        contained = dest.startswith(root.rstrip("/") + "/")
+    if not contained:
+        raise ValueError(f"Log file '{name}' would be written outside '{target_dir}'.")
+    return LogDestination(relative=relative, destination=destination)
 
 
 log_file_pattern = r"^\d{4}-\d{2}-\d{2}T\d{2}[:-]\d{2}[:-]\d{2}.*$"
@@ -1275,6 +1466,36 @@ def eval_log_json_str(log: EvalLog) -> str:
     return eval_log_json(log).decode()
 
 
+def without_merged_shards(
+    logs: list[EvalLogInfo], fs_options: dict[str, Any] = {}
+) -> list[EvalLogInfo]:
+    """Leave out shard logs that a finished merged log already covers.
+
+    Reads the header of each merged log that could hide a shard; see
+    :func:`~inspect_ai.log._shard_listing.filter_merged_shards` for the rule.
+
+    Args:
+        logs: The listing.
+        fs_options: Options for the filesystem the logs were listed from
+            (e.g. credentials, anonymous access, or an endpoint), used to
+            read the merged logs' headers.
+    """
+    merged = merged_logs_to_check(logs)
+    if fs_options:
+        headers = [_read_header(log.name, fs_options) for log in merged]
+    else:
+        headers = read_eval_log_headers(merged)
+    finished = {
+        log.name for log, header in zip(merged, headers) if header.status == "success"
+    }
+    return filter_merged_shards(logs, finished).logs
+
+
+def _read_header(location: str, fs_options: dict[str, Any]) -> EvalLog:
+    with file(location, "rb", fs_options=fs_options) as f:
+        return read_eval_log(f, header_only=True)
+
+
 def write_log_listing(
     log_dir: str,
     *,
@@ -1282,6 +1503,7 @@ def write_log_listing(
     filename: str = "listing.json",
     output_dir: str | None = None,
     fs_options: dict[str, Any] = {},
+    hide_merged_shards: bool = True,
 ) -> None:
     """Write a listing file for a log directory.
 
@@ -1294,21 +1516,27 @@ def write_log_listing(
       output_dir (str | None): Output directory for manifest (defaults to log_dir)
       fs_options (dict[str,Any]): Optional. Additional arguments to pass through
         to the filesystem provider (e.g. `S3FileSystem`).
+      hide_merged_shards (bool): Leave out shard logs that a finished merged
+        log already covers, as the view server's listing does.
     """
     # resolve log dir to full path
     fs = filesystem(log_dir)
-    log_dir = fs.info(log_dir).name
+    log_dir_uri = fs.dir_as_uri(log_dir)
+    log_dir = fs.dir_location(log_dir)
 
     # list eval logs
     if logs is None:
         logs = list_eval_logs(log_dir)
 
-    # resolve to overview (make filenames relative to the log dir)
-    names = [manifest_eval_log_name(log, log_dir, fs.sep) for log in logs]
-    headers = read_eval_log_headers(logs)
-    overviews = [to_overview(header) for header in headers]
+    if hide_merged_shards:
+        logs = without_merged_shards(logs)
+    headers = dict(zip([log.name for log in logs], read_eval_log_headers(logs)))
 
-    file_overviews = dict(zip(names, overviews))
+    # resolve to overview (make filenames relative to the log dir)
+    file_overviews = {
+        manifest_eval_log_name(log, log_dir_uri, fs.sep): to_overview(headers[log.name])
+        for log in logs
+    }
 
     # form target path and write
     output_dir = output_dir or log_dir
@@ -1362,8 +1590,9 @@ def _normalize_excluded_fields(exclude_fields: set[str] | None) -> set[str] | No
             # events_data is needed to resolve refs in events
             exclude_fields = exclude_fields - {"events_data"}
         else:
-            # no events means events_data is useless
-            exclude_fields = exclude_fields | {"events_data"}
+            # no events means events_data is useless, and timelines cannot be
+            # resolved (their event references point back into the events)
+            exclude_fields = exclude_fields | {"events_data", "timelines"}
     return exclude_fields
 
 
@@ -1372,7 +1601,8 @@ def _resolve_sample_for_read(
     resolve_attachments: bool | Literal["full", "core"],
 ) -> "EvalSample":
     """Apply read-time event resolution and bind timelines to final events."""
-    sample = resolve_sample_events_data(sample)
     if resolve_attachments:
         sample = resolve_sample_attachments(sample, resolve_attachments)
+    else:
+        sample = resolve_sample_events_data(sample)
     return rebind_sample_timelines(sample)

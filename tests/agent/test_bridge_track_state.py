@@ -7,10 +7,13 @@ as the agent state. See meridianlabs-ai/inspect_ai#140 for the failure
 mode where a longer side call permanently displaced the real conversation.
 """
 
+from collections.abc import Callable
 from typing import Any
 
+import pytest
 from test_helpers.checkpoint import RecordingCheckpointer
 
+from inspect_ai._util.content import ContentText
 from inspect_ai._util.hash import mm3_hash
 from inspect_ai.agent._agent import AgentState
 from inspect_ai.agent._bridge.anthropic_api import inspect_anthropic_api_request
@@ -20,6 +23,7 @@ from inspect_ai.agent._bridge.util import (
     default_code_execution_providers,
     internal_web_search_providers,
 )
+from inspect_ai.log._condense import attachment_fn
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
@@ -43,7 +47,7 @@ async def track(
     bridge: AgentBridge, input: list[ChatMessage], completion: str
 ) -> ModelOutput:
     output = ModelOutput.from_content(model="mockllm/model", content=completion)
-    await bridge._track_state(input, output)
+    await bridge._track_state(input, output, [])
     return output
 
 
@@ -89,6 +93,32 @@ async def test_side_call_arriving_first_does_not_displace_task_thread() -> None:
         TASK,
         "Castle",
     ]
+
+
+async def test_main_loop_resending_its_prompt_with_empty_text_parts_continues() -> None:
+    """Empty text parts around a resent message leave it the same message.
+
+    The main loop resends the task between empty text parts, which show
+    nothing (as `content_hash` treats them), so its second turn continues
+    the tracked thread.
+    """
+    bridge = task_bridge()
+
+    turn1: list[ChatMessage] = [TASK_SYSTEM, ChatMessageUser(content=TASK)]
+    out1 = await track(bridge, turn1, "let me look into that")
+    padded = ChatMessageUser(
+        content=[ContentText(text=""), ContentText(text=TASK), ContentText(text="")]
+    )
+    turn2: list[ChatMessage] = [
+        TASK_SYSTEM,
+        padded,
+        out1.message,
+        ChatMessageTool(content="result"),
+    ]
+    await track(bridge, turn2, "Castle")
+
+    assert bridge.state.output.completion == "Castle"
+    assert len(bridge.state.messages) == len(turn2) + 1
 
 
 async def test_side_call_after_main_loop_does_not_displace_task_thread() -> None:
@@ -586,7 +616,7 @@ async def test_title_call_then_multi_turn_main_loop() -> None:
 
 def condensed(text: str) -> str:
     """The attachment reference a text condenses to (see log/_condense.py)."""
-    return f"attachment://{mm3_hash(text)}"
+    return attachment_fn({})(text)
 
 
 async def test_condensed_user_turn_anchors_descent() -> None:
@@ -623,6 +653,40 @@ async def test_condensed_user_turn_anchors_descent() -> None:
         condensed(TASK),
         "Castle",
     ]
+
+
+@pytest.mark.parametrize(
+    "placement",
+    [
+        lambda ref: ref,
+        lambda ref: f'"{ref}"',
+        lambda ref: f"Please answer this question: {ref}",
+    ],
+    ids=["bare", "quoted", "embedded"],
+)
+async def test_legacy_condensed_user_turn_anchors_descent(
+    placement: Callable[[str], str],
+) -> None:
+    """A user turn condensed by an Inspect version before `content_key` anchors too.
+
+    A scaffold's history restored from such a version's checkpoint holds the
+    prompt as `attachment://<mm3_hash>`.
+    """
+    bridge = task_bridge()
+    turn = placement(f"attachment://{mm3_hash(TASK)}")
+
+    await track(
+        bridge,
+        [
+            ChatMessageSystem(content="You are a title generator ..."),
+            ChatMessageUser(content="Generate a title for this conversation:\n"),
+            ChatMessageUser(content=turn),
+        ],
+        "Doctor Who Series 9 setting",
+    )
+    await track(bridge, [TASK_SYSTEM, ChatMessageUser(content=turn)], "Castle")
+
+    assert bridge.state.output.completion == "Castle"
 
 
 async def test_condensed_main_loop_keeps_extending() -> None:
@@ -1422,8 +1486,8 @@ async def test_completions_handler_tracks_main_thread_end_to_end() -> None:
     """The opencode scenario through the real OpenAI completions handler.
 
     Exercises message conversion, system-prompt handling and message-id
-    assignment together with `_track_state`: `apply_message_ids` gives every
-    request fresh ids, so thread continuity must survive the full request
+    assignment together with `_track_state`: every request is rebuilt from
+    the scaffold's JSON, so thread continuity must survive the full request
     path, not just hand-constructed messages.
     """
     model = scenario_model(

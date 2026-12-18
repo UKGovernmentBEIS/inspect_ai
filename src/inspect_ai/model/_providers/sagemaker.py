@@ -3,14 +3,7 @@ import json
 from logging import getLogger
 from typing import Any
 
-from botocore.config import Config  # type: ignore[import-untyped]
-from botocore.exceptions import (  # type: ignore[import-untyped]
-    ClientError,
-    ConnectionClosedError,
-    ConnectTimeoutError,
-    EndpointConnectionError,
-    ReadTimeoutError,
-)
+from botocore.exceptions import ClientError  # type: ignore[import-untyped]
 from openai.types.chat import ChatCompletion
 from typing_extensions import override
 
@@ -48,6 +41,8 @@ from .._stream import (
     report_model_stream_start,
 )
 from .util import normalize_stream_arg
+from .util.botocore_retry import BOTOCORE_TRANSPORT_ERRORS
+from .util.hooks import header_recording_config
 
 logger = getLogger(__name__)
 
@@ -78,19 +73,6 @@ SAGEMAKER_RETRY_STREAM_ERROR_CODES = {
     "ModelStreamError",
     "InternalStreamFailure",
 }
-
-# botocore transport-layer exceptions raised before a response is received —
-# the connection could not be established, was dropped mid-flight, or timed
-# out. These are transient (a redialed request typically succeeds) and are not
-# ClientErrors, so they must be classified for retry separately. Since the
-# runtime client is configured with botocore retries disabled
-# (total_max_attempts=1), retrying these is left to Inspect's own retry loop.
-SAGEMAKER_RETRY_TRANSPORT_ERRORS = (
-    EndpointConnectionError,
-    ConnectionClosedError,
-    ConnectTimeoutError,
-    ReadTimeoutError,
-)
 
 # https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/sagemaker-runtime/client/invoke_endpoint.html
 
@@ -139,17 +121,17 @@ class SagemakerAPI(ModelAPI):
                 merged_args[key] = int(str(merged_args[key]))
         self.model_args = merged_args
 
-        # import aioboto3 on demand
+        # import aiobotocore on demand
         try:
-            import aioboto3  # type: ignore[import-untyped]
+            from aiobotocore.session import get_session
 
-            verify_required_version("Sagemaker API", "aioboto3", "13.0.0")
+            verify_required_version("Sagemaker API", "aiobotocore", "2.18.0")
 
             # Create a shared session to be used when generating
-            self.session = aioboto3.Session()
+            self.session = get_session()
 
         except ImportError:
-            raise pip_dependency_error("Sagemaker API", ["aioboto3"])
+            raise pip_dependency_error("Sagemaker API", ["aiobotocore"])
 
         self.request_content_type = "application/json"
         self.request_accept_type = "application/json"
@@ -213,7 +195,7 @@ class SagemakerAPI(ModelAPI):
         # Transport-layer failures (connection could not be established/was
         # dropped/timed out) are transient — the request never reached the
         # model, so a redial typically succeeds.
-        elif isinstance(ex, SAGEMAKER_RETRY_TRANSPORT_ERRORS):
+        elif isinstance(ex, BOTOCORE_TRANSPORT_ERRORS):
             return RetryDecision.transient()
         # backstop for in-band stream error events (see the class docstring)
         elif isinstance(ex, SageMakerStreamError):
@@ -432,11 +414,11 @@ class SagemakerAPI(ModelAPI):
 
     def _create_client(self) -> Any:
         """Create SageMaker runtime client with proper configuration."""
-        return self.session.client(  # type: ignore[call-overload]
+        return self.session.create_client(
             service_name="sagemaker-runtime",
             region_name=str(self.model_args["region_name"]),
             endpoint_url=self.model_args.get("endpoint_url"),
-            config=Config(
+            config=header_recording_config(
                 read_timeout=int(str(self.model_args["read_timeout"])),
                 connect_timeout=int(str(self.model_args["connect_timeout"])),
                 retries={"total_max_attempts": 1, "mode": "standard"},

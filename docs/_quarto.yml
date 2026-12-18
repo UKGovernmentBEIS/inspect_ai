@@ -112,11 +112,14 @@ inspect-docs:
         - href: tools-custom.qmd
         - href: sandboxing.qmd
         - href: approval.qmd
+        - href: review.qmd
+        - href: sentinel.qmd
     - text: Running
       href: running.qmd
       contents:
         - href: eval-sets.qmd
         - href: parallelism.qmd
+        - href: sharding.qmd
         - href: handling-errors.qmd
         - href: setting-limits.qmd
         - href: control-channel.qmd
@@ -128,6 +131,7 @@ inspect-docs:
       href: analysis.qmd
       contents:
         - href: eval-logs.qmd
+        - href: tamper-evident-logs.qmd
         - text: Dataframes
           href: dataframe.qmd
         - href: scanners.qmd

@@ -4,15 +4,18 @@ from pathlib import Path
 from typing import Any, AsyncIterator, cast
 
 import anyio
+import boto3
 import pytest
 
 from inspect_ai._util.azure import AzureAuthError
-from inspect_ai._util.file import filesystem
+from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.file import FileInfo, filesystem
 from inspect_ai.log import list_eval_logs, list_eval_logs_async
 from inspect_ai.log._file import (
     EvalLogInfo,
     _walk_without_detail,
     manifest_eval_log_name,
+    without_excluded_dirs,
 )
 
 AZURE_AUTH_MESSAGE = "Server failed to authenticate the request"
@@ -60,6 +63,67 @@ def test_list_logs():
     assert all(file not in names for file in ignored_files)
 
 
+@pytest.mark.parametrize("recursive", [False, True])
+def test_list_logs_with_prefix_scoped_s3(
+    prefix_scoped_s3: str, recursive: bool
+) -> None:
+    client = boto3.client("s3")
+    prefix = prefix_scoped_s3.removeprefix("s3://test-bucket/")
+    filename = "2026-01-01T00-00-00_task_id.eval"
+    client.put_object(Bucket="test-bucket", Key=f"{prefix}/{filename}", Body=b"")
+    client.put_object(Bucket="test-bucket", Key=f"{prefix}/nested/{filename}", Body=b"")
+
+    logs = list_eval_logs(prefix_scoped_s3, recursive=recursive)
+    expected = {f"{prefix_scoped_s3}/{filename}"}
+    if recursive:
+        expected.add(f"{prefix_scoped_s3}/nested/{filename}")
+    assert {log.name for log in logs} == expected
+
+
+@pytest.mark.parametrize(
+    ("recursive", "error"),
+    [(False, FileNotFoundError), (False, PermissionError), (True, PermissionError)],
+)
+def test_list_logs_root_listing_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recursive: bool,
+    error: type[OSError],
+) -> None:
+    fs = filesystem(str(tmp_path))
+
+    def deny_listing(path: str, **kwargs: Any) -> list[dict[str, Any]]:
+        raise error("root listing denied")
+
+    monkeypatch.setattr(fs.fs, "ls", deny_listing)
+    monkeypatch.setattr("inspect_ai.log._file.filesystem", lambda *args: fs)
+
+    if error is FileNotFoundError:
+        assert list_eval_logs(str(tmp_path), recursive=recursive) == []
+    else:
+        with pytest.raises(PermissionError, match="root listing denied"):
+            list_eval_logs(str(tmp_path), recursive=recursive)
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+async def test_list_logs_async_with_prefix_scoped_s3(
+    prefix_scoped_s3: str,
+    recursive: bool,
+) -> None:
+    prefix = prefix_scoped_s3.removeprefix("s3://test-bucket/")
+    filename = "2026-01-01T00-00-00_task_id.eval"
+    boto3.client("s3").put_object(
+        Bucket="test-bucket", Key=f"{prefix}/nested/{filename}", Body=b""
+    )
+    logs = await list_eval_logs_async(
+        prefix_scoped_s3,
+        recursive=recursive,
+        fs_options={"anon": True},
+    )
+    expected = {f"{prefix_scoped_s3}/nested/{filename}"} if recursive else set()
+    assert {log.name for log in logs} == expected
+
+
 async def test_list_logs_async_matches_sync():
     sync_names = sorted(
         log.name for log in list_eval_logs(log_dir, formats=["eval", "json"])
@@ -70,6 +134,66 @@ async def test_list_logs_async_matches_sync():
     )
 
     assert async_names == sync_names
+
+
+async def test_list_logs_exclude_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    filename = "2026-01-01T00-00-00_task_id.eval"
+    kept = ["", "nested", "artifacts-v2"]
+    for subdir in [*kept, "artifacts/sample/project", "nested/reports/sample"]:
+        (tmp_path / subdir).mkdir(parents=True, exist_ok=True)
+        (tmp_path / subdir / filename).touch()
+    monkeypatch.setenv("INSPECT_LOG_EXCLUDE_DIRS", "artifacts, reports")
+
+    def subdirs(logs: list[EvalLogInfo], log_dir: Path) -> set[str]:
+        root = filesystem(str(log_dir)).dir_as_uri(str(log_dir))
+        return {
+            log.name.removeprefix(root).removesuffix(filename).strip("/")
+            for log in logs
+        }
+
+    assert subdirs(list_eval_logs(str(tmp_path)), tmp_path) == set(kept)
+    logs = await list_eval_logs_async(str(tmp_path))
+    assert subdirs(logs, tmp_path) == set(kept)
+    # only directories below the listed one count
+    inside = tmp_path / "artifacts" / "sample" / "project"
+    assert subdirs(list_eval_logs(str(inside)), inside) == {""}
+    # a log file passed as log_dir is listed as itself
+    assert len(list_eval_logs(str(tmp_path / filename))) == 1
+
+
+async def test_list_logs_exclude_dirs_s3(
+    prefix_scoped_s3: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefix = prefix_scoped_s3.removeprefix("s3://test-bucket/")
+    filename = "2026-01-01T00-00-00_task_id.eval"
+    for key in [filename, f"nested/artifacts/sample/{filename}"]:
+        boto3.client("s3").put_object(
+            Bucket="test-bucket", Key=f"{prefix}/{key}", Body=b""
+        )
+    monkeypatch.setenv("INSPECT_LOG_EXCLUDE_DIRS", "artifacts")
+
+    expected = {f"{prefix_scoped_s3}/{filename}"}
+    options = {"anon": True}
+    logs = list_eval_logs(prefix_scoped_s3, fs_options=options)
+    assert {log.name for log in logs} == expected
+    logs = await list_eval_logs_async(prefix_scoped_s3, fs_options=options)
+    assert {log.name for log in logs} == expected
+    logs = await list_eval_logs_async(prefix_scoped_s3)
+    assert {log.name for log in logs} == expected
+
+
+def test_exclude_dirs_refuses_a_file_it_cannot_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fs = filesystem("memory://logs")
+    stray = FileInfo(
+        name="memory://elsewhere/artifacts/x.eval", type="file", size=0, mtime=None
+    )
+    monkeypatch.setenv("INSPECT_LOG_EXCLUDE_DIRS", "artifacts")
+    with pytest.raises(PrerequisiteError, match="is not listed below"):
+        without_excluded_dirs([stray], "memory://logs", fs)
 
 
 async def test_list_logs_async_missing_dir(tmp_path: Path):
@@ -121,8 +245,7 @@ async def test_list_logs_unfiltered_in_async_context():
 
 
 async def test_walk_without_detail_error_handling():
-    # unlistable directories are skipped (fsspec walk's on_error="omit"
-    # semantics), while non-OSError failures propagate
+    # Unreadable descendants are skipped, but the requested root must be readable.
     class FakeFS:
         async def _ls(self, path: str, detail: bool = True) -> list[dict[str, Any]]:
             if path == "root":
@@ -149,6 +272,13 @@ async def test_walk_without_detail_error_handling():
 
     with pytest.raises(ValueError, match="auth failure"):
         await _walk_without_detail(cast(Any, FailingFS()), "root")
+
+    class DeniedRoot:
+        async def _ls(self, path: str, detail: bool = True) -> list[dict[str, Any]]:
+            raise PermissionError("root listing denied")
+
+    with pytest.raises(PermissionError, match="root listing denied"):
+        await _walk_without_detail(cast(Any, DeniedRoot()), "root")
 
 
 # NOTE: The trio tests below use anyio.run(backend="trio") directly so the
@@ -199,14 +329,14 @@ class _FakeAsyncAzureFilesystem:
     def is_s3(self) -> bool:
         return False
 
-    async def _exists(self, path: str) -> bool:
+    def invalidate_cache(self, path: str) -> None:
+        pass
+
+    async def _ls(self, path: str, detail: bool = True) -> list[dict[str, Any]]:
         raise Exception(AZURE_AUTH_MESSAGE)
 
-    def exists(self, path: str) -> bool:
+    def ls(self, path: str, recursive: bool = True, **kwargs: Any) -> list[Any]:
         raise Exception(AZURE_AUTH_MESSAGE)
-
-    def ls(self, path: str, recursive: bool = True) -> list[Any]:
-        raise AssertionError("listing must not be reached after an auth failure")
 
 
 def _patch_azure_auth_filesystem(monkeypatch: pytest.MonkeyPatch) -> None:

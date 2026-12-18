@@ -41,13 +41,43 @@
 >    records — not just ids past the latest — and the strategy must
 >    raise if the latest committed record's snapshot is absent from the
 >    adopted storage area. `restore` restores the recorded
->    `ref.snapshot_id`, whose receipt was checked during egress. When
->    this sandbox has no committed record, restore still falls back to
->    `latest` and skips orphan discard.
+>    `ref.snapshot_id`, whose receipt was checked during egress. A
+>    sandbox with no committed record is a hard error at hydration
+>    (nothing in its storage area can be vouched for), not a fallback
+>    to `latest`.
 >    The shared chunked copy-out (`_checkpoint/_copy.py`, capped by
 >    `SnapshotContext.max_snapshot_bytes` from
 >    `CheckpointConfig.max_sandbox_snapshot_bytes`) landed with this
 >    change; both strategies use it.
+> 5. **`restore` takes this attempt's `SandboxBackupPaths`** and is
+>    scoped to them: `restore(env, paths, ref, ctx)`. The snapshot is
+>    listed on the host before any byte enters the sandbox (`restic ls
+>    --json` against the adopted repo; `tarfile` over the stored
+>    archive) and refused if any node lies outside `paths.include`
+>    (directories on the way to a root excepted), is a device, fifo or
+>    socket, is a hard link out of scope, or is a regular file carrying
+>    a setuid, setgid or sticky bit (`_checkpoint/_restore_scope.py`;
+>    directory sticky/setgid bits carry no privilege and are kept, so
+>    `/tmp` or a `g+s` shared dir can be a root). For the archive the
+>    host's `tarfile` and the image's `tar` must also agree on member
+>    boundaries: the raw header stream is scanned alongside `tarfile`
+>    and refused on a PAX, sparse, device or fifo header (`tarfile`
+>    consumes a PAX header without listing it), a repeated GNU long
+>    header or one claiming more than 64 KiB (which `tarfile` would
+>    read into memory whole), members carrying PAX records are refused,
+>    only zero padding may follow the last parsed member, and
+>    a `find` over the roots after extraction fails the restore on any
+>    special file or device node the sandbox's tar produced anyway.
+>    Each root is then restored individually (`restic restore
+>    <id>:<parent> --target <parent> --include /<name> --include-xattr
+>    user.*`; `tar -x -- <root>`) so nothing above a root is written or
+>    has its metadata restored, and no `security.*`/`system.*` extended
+>    attribute (file capabilities, ACLs) is reapplied. `snapshot()` records
+>    `paths.include` as a `roots` extra on `SnapshotDetails`; a recorded
+>    set that differs from this attempt's is an error naming both. For
+>    an auto-included home dir the core re-owns everything restored
+>    under it to the home dir's owner; configured `sandbox_paths` keep
+>    recorded ownership (the documented residual).
 >
 > Strategy selection is accepted at every config layer — sample, task,
 > and eval: `sandbox_paths` values are `list[str] |
@@ -80,7 +110,9 @@ full dataset again and space can never be reclaimed mid-run.
 - Retry handoff: carrying strategy state from a prior attempt's sample
   checkpoints dir into the new attempt.
 - Orphan discard (snapshots from fires that never committed).
-- Mid-run storage retention and end-of-eval cleanup of strategy data.
+- Mid-run storage retention of strategy data.
+- End-of-eval cleanup of strategy data through `cleanup()`. Today the
+  core deletes the whole eval checkpoints dir instead (§2, Retention).
 
 **Out of scope** — unchanged:
 
@@ -104,7 +136,14 @@ The interface already exists in the code, inlined at two call sites:
 | Fire | `checkpointer_impl._backup_and_egress_sandbox`: `run_sandbox_backup(env, ...)` → `egress_sandbox(env, dest_repo=sandbox_repo_dir(sample_root, name), ...)`; then `_fire_once` runs `list_changed_files` host-side and records a `SnapshotDetails` per sandbox |
 | Remote shipping | `_host_egress.host_egress`: manifest-diff the staging dir, ship in restic-aware safe order (`config`/`keys` → `data` → `index` → `snapshots` → catch-all (everything unmatched) → `restic-config.json` → `ckpt-*.json` last) |
 | Resume | retry startup copy (`_resume_copy.copy_resume_payloads`, before the new log exists) → `hydrate._hydrate_sandbox` (resume set): `forget_unrecorded_snapshots` (keep exactly the snapshots committed checkpoints record; the latest committed one must be present) → `ingress_sandbox` (tar repo into container, `restic restore <recorded snapshot id> --target /`) |
-| Retention | `retention: "delete" \| "retain"` — all-or-nothing at eval end *(defined and merged in `config.py`, but not yet enforced — no eval-end delete is implemented)* |
+| Retention | `retention: "delete" \| "retain"`, all-or-nothing at eval end. With `"delete"`, an attempt deletes its own eval checkpoints dir after a success in which every planned sample is logged without error. Every other outcome keeps the dir. A deleted dir never fails a retry: a sample that the retry runs again starts from the beginning. `task_run` checks the success with `is_reusable_sample` and deletes with `delete_eval_checkpoints_dir`. Samples without stable ids (a `SampleSource`'s anonymous follow-ups) run from the start on any retry, because their ids are attempt-local |
+
+
+Known limits of the `"delete"` retention guarantee. Each one costs a restart of the affected sample:
+
+- A retry that is drained or gracefully cancelled (a task cancel that ends in success) before it re-admits a dynamic `SampleSource` follow-up that had checkpointed and failed deletes that follow-up's checkpoints.
+- A drained retry with `log_samples=False` that admitted nothing (0 of 0 samples) deletes the dir.
+- A successful retry with a narrower `limit` deletes the checkpoints it copied for samples outside the limit.
 
 Two pieces of restic knowledge currently leak outside this boundary and
 must move inside it:
@@ -211,7 +250,7 @@ Call-site mapping (extraction, not redesign):
 | `restore` | `ingress_sandbox` |
 | `discard_orphans` | `_drop_orphan_snapshots` (now `forget_unrecorded_snapshots`, keyed on the committed records rather than a latest id) |
 | `apply_retention` | *(new — restic no-op until generation rotation)* |
-| `cleanup` | eval-end retention delete, scoped to the storage area *(net-new enforcement — the `retention` option is defined in `config.py` today but nothing reads it outside config resolution; no eval-end delete exists yet)* |
+| `cleanup` | eval-end retention delete, scoped to the storage area *(not extracted yet: `delete_eval_checkpoints_dir` deletes the whole eval checkpoints dir, storage areas included)* |
 
 Core call order on resume: `setup` → `discard_orphans` → `restore`.
 The strategy's storage area is already in the sample root by then: the
@@ -325,6 +364,33 @@ replacement of existing restic repository files, and tie resume to a
 recorded snapshot when one exists. They do not establish that a snapshot
 faithfully captures the sandbox or that its contents are recent or truthful.
 
+The restic strategy accepts two residual risks. Each lets a sandbox
+make its sample's checkpoints fail to capture or restore. A checkpoint
+captures the host context and every sandbox together, so one sandbox's
+failure fails the whole checkpoint:
+
+- Egress never replaces an accepted repository file, but the sandbox
+  can add new, correctly content-addressed files that restic cannot
+  read, such as an index that does not decrypt. The sample's later
+  checkpoints then fail, and with a local checkpoints location its
+  earlier ones cannot be restored. Recovery is removing the file from
+  `restic/sandboxes/<name>/index/` in the sample dir the retry copies
+  from: `restic repair index --read-all-packs` on that repository
+  ignores unreadable indexes and rebuilds the index from the pack
+  files. With an S3 location only the host's staging copy is affected,
+  and earlier checkpoints still restore from the destination.
+- The sandbox initializes its own repository, so the `config` and
+  `keys/*` the host accepts on the first egress are sandbox-authored. It
+  already holds the repository password, so this gives it no access it
+  lacks, only another way to make restores fail. Not covered by this
+  acceptance: restic rejects malformed key files and invalid KDF
+  parameters first, but it derives the key of a well-formed key file
+  with that file's own KDF parameters before it can reject it. Inspect
+  sets no limit on those parameters or on host restic run time, so a
+  sandbox can make host restic do key-derivation work that shares CPU
+  and memory with other samples and delays the sample's checkpoints
+  ([meridianlabs-ai/inspect_ai#654](https://github.com/meridianlabs-ai/inspect_ai/issues/654)).
+
 File-list agreement, newly received snapshot ids, and expected tags enforce
 transfer protocol consistency. A compromised sandbox can satisfy these
 checks with fabricated state. Content-addressed filenames bind names to
@@ -336,7 +402,12 @@ Implementation requirements:
 - Tooling placed inside the sandbox lives under a root-only (0700)
   path whose *parent* is unlistable by an unprivileged agent (the
   `/root/.cache/inspect` pattern), streamed in via root `sh` stdin so
-  bytes never touch an agent-readable temp path.
+  bytes never touch an agent-readable temp path. The area is prepared
+  through the verified framework-directory helper
+  (`_sandbox_dir.ensure_root_sandbox_dir`, pinning uid 0), never a bare
+  `install -d`/`mkdir -p` that would adopt an entry already at the path,
+  and the binary is written by `_sandbox_dir.exec_in_root_sandbox_dir`
+  with the verified directory as cwd rather than by absolute path.
 - Any in-sandbox staging must sit inside that area and be excluded
   from the strategy's own capture.
 - Bytes read out of the sandbox are attacker-controlled: host-side
@@ -352,6 +423,19 @@ Implementation requirements:
 - All in-sandbox execution runs as `user="root"`; output must respect
   `MAX_EXEC_OUTPUT_SIZE` (suppress progress streams — see
   `run_sandbox_backup`'s `--quiet` note).
+- A restore writes as root into a fresh sandbox from data the resume
+  source supplied, so it is scoped to this attempt's resolved capture
+  roots and structurally validated on the host before any byte enters
+  the sandbox (implementation-status item 5; `_restore_scope`). The
+  resume source is not authenticated; structural validation is the
+  whole defense. The validation is lexical, and the restoring tool
+  resolves paths through what the fresh image already has, so on
+  resume the core deletes every symlink the image ships under a root
+  before the strategy's `setup` places anything in the sandbox
+  (`_restore_scope.remove_existing_symlinks`); the strategy's own
+  tooling under `/root/.cache/inspect` is inside the root when the
+  default user is root, so a later pass would sever it. The snapshot
+  recreates the links it holds.
 
 ### 4.7 Strategy identity is recorded and pinned
 
@@ -665,8 +749,8 @@ builds the shared primitive both need:
   file via per-exec root `sh` stdin. `exec`'s fully materialized
   `input` otherwise forces the whole payload into host RAM — the same
   problem in reverse. First consumer: the archive strategy's `restore`
-  (§7.2); `ingress_sandbox` (which today streams the entire repo tar
-  through one exec) migrates onto it too.
+  (§7.2); `ingress_sandbox` uses it too, so restic resume, like archive
+  restore, briefly needs twice the staged data's size in sandbox disk.
 - Destination side: object stores have no append, so "streaming to
   the destination" means one long-lived streaming write (a single S3
   multipart upload) fed chunk-by-chunk.

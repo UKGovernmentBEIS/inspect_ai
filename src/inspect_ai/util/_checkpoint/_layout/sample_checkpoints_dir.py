@@ -28,14 +28,11 @@ from typing import TypeVar
 import anyio.to_thread
 from pydantic import BaseModel, ValidationError
 
-from inspect_ai._util.asyncfiles import (
-    get_async_filesystem,
-    is_s3_filename,
-    s3_bucket_and_key,
-)
+from inspect_ai._util.asyncfiles import get_async_filesystem, is_s3_filename
 from inspect_ai._util.file import local_path
 
 from .._async_fs import async_mkdir
+from ._paths import sample_dir_segment
 from .schemas import Checkpoint, ResticConfig
 from .staging_dir import clear_sample_staging_dir, restic_config_path, restic_dir
 
@@ -44,7 +41,7 @@ logger = getLogger(__name__)
 _M = TypeVar("_M", bound=BaseModel)
 
 
-_CHECKPOINT_FILE_RE = re.compile(r"^ckpt-(\d+)\.json$")
+_CHECKPOINT_FILE_RE = re.compile(r"ckpt-([0-9]+)\.json")
 
 
 def checkpoint_file_id(name: str) -> int | None:
@@ -52,14 +49,33 @@ def checkpoint_file_id(name: str) -> int | None:
 
     The one predicate for "is this a checkpoint file" — the copy, the
     delete, host egress, hydrate's validation, and the id scan all use it.
+    Only the exact form ``write_checkpoint_file`` emits is accepted: ASCII
+    digits, zero-padded to at least five, so that ``checkpoint_file_name``
+    round-trips the id back to ``name``. ``ckpt-1.json`` and
+    ``ckpt-000001.json`` both parse as an int but are not checkpoint
+    files; a listing (an object store yields key names verbatim) cannot
+    smuggle in a second name for the same id.
     """
-    match = _CHECKPOINT_FILE_RE.match(name)
-    return int(match.group(1)) if match else None
+    match = _CHECKPOINT_FILE_RE.fullmatch(name)
+    if match is None:
+        return None
+    checkpoint_id = int(match.group(1))
+    return checkpoint_id if checkpoint_file_name(checkpoint_id) == name else None
+
+
+def checkpoint_file_name(checkpoint_id: int) -> str:
+    """The ``ckpt-NNNNN.json`` file name for ``checkpoint_id``."""
+    return f"ckpt-{checkpoint_id:05d}.json"
 
 
 def sample_dir_name(sample_id: int | str, epoch: int) -> str:
-    """The name of a sample's checkpoints dir within its eval checkpoints dir."""
-    return f"{sample_id}__{epoch}"
+    """The name of a sample's checkpoints dir within its eval checkpoints dir.
+
+    The sample id is dataset-supplied; ``sample_dir_segment`` reduces it
+    to one safe path component so an id containing ``/`` or ``..`` cannot
+    relocate the per-sample tree out of the eval checkpoints dir.
+    """
+    return f"{sample_dir_segment(sample_id)}__{epoch}"
 
 
 def sample_checkpoints_dir(eval_dir: str, sample_id: int | str, epoch: int) -> str:
@@ -183,7 +199,7 @@ async def _read_checkpoint_file(
     would reuse its id and overwrite it.
     """
     raw = await get_async_filesystem().read_file(
-        f"{sample_checkpoints_dir}/ckpt-{n:05d}.json"
+        f"{sample_checkpoints_dir}/{checkpoint_file_name(n)}"
     )
     try:
         return Checkpoint.model_validate_json(raw)
@@ -205,13 +221,33 @@ async def delete_sample_checkpoints_dir(
     cleared too, so fresh provisioning starts from nothing on both sides.
     """
     await clear_sample_staging_dir(log_location, sample_id, epoch)
-    target = sample_checkpoints_dir(eval_dir, sample_id, epoch)
+    await _delete_tree_checkpoints_first(
+        sample_checkpoints_dir(eval_dir, sample_id, epoch)
+    )
+
+
+async def delete_eval_checkpoints_dir(eval_dir: str) -> None:
+    """Delete an eval checkpoints dir and every sample dir in it (idempotent).
+
+    Checkpoint files go first, as in :func:`delete_sample_checkpoints_dir`.
+    Host-local staging dirs are not cleared.
+    """
+    await _delete_tree_checkpoints_first(eval_dir)
+
+
+async def _delete_tree_checkpoints_first(target: str) -> None:
+    """Delete ``target`` and everything under it; a missing dir is a no-op.
+
+    Checkpoint files (matched by base name at any depth) go first, newest
+    first: they are the commit point, so an interrupted delete leaves at
+    most an older checkpoint behind.
+    """
     if not is_s3_filename(target):
 
         def rmtree_checkpoints_first() -> None:
             root = Path(local_path(target))
             for checkpoint_file in sorted(
-                root.glob("ckpt-*.json"),
+                (f for f in root.rglob("ckpt-*.json") if f.is_file()),
                 key=lambda f: checkpoint_file_id(f.name) or 0,
                 reverse=True,
             ):
@@ -230,14 +266,11 @@ async def delete_sample_checkpoints_dir(
         files = [uri async for uri in async_fs.iter_files(target, recursive=True)]
     except FileNotFoundError:
         files = []
-    bucket, key = s3_bucket_and_key(target)
-    prefix_len = len(f"s3://{bucket}/{key}".rstrip("/")) + 1
-    # top-level checkpoint files first (the anchored name pattern rejects
-    # any nested path), newest first
+    # checkpoint files first, newest first
     files.sort(
         key=lambda uri: (
-            checkpoint_file_id(uri[prefix_len:]) is None,
-            -(checkpoint_file_id(uri[prefix_len:]) or 0),
+            checkpoint_file_id(uri.rsplit("/", 1)[-1]) is None,
+            -(checkpoint_file_id(uri.rsplit("/", 1)[-1]) or 0),
         )
     )
     for uri in files:
@@ -258,7 +291,7 @@ async def write_checkpoint_file(
     costs at most one checkpoint's progress — same as crashing before
     the file starts.
     """
-    path = f"{sample_checkpoints_dir}/ckpt-{checkpoint.checkpoint_id:05d}.json"
+    path = f"{sample_checkpoints_dir}/{checkpoint_file_name(checkpoint.checkpoint_id)}"
     await _write_model_json(path, checkpoint)
     return path
 

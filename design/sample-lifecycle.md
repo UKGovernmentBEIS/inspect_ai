@@ -6,8 +6,8 @@ moves from queued to terminal, where each transition lives in
 side-effects every terminal outcome must perform. Companion docs:
 [`ctl/sample-requeue.md`](ctl/sample-requeue.md) (re-running a terminal
 sample in a live eval), [`sample-source.md`](sample-source.md) (dynamic
-sample feeds), [`retry-reused-sample-flush.md`](retry-reused-sample-flush.md)
-(the reuse sweep on task retry).
+sample feeds), [`retry-seeded-attempt-log.md`](retry-seeded-attempt-log.md)
+(seeding a retry attempt's log from the prior attempt).
 
 Deliberately **not** a dispatch mechanism: transitions here are ordinary
 control flow, and cancellation / fail-on-error propagate as exceptions
@@ -65,14 +65,27 @@ The code anchors:
   inside `active_sample` — a halted run is terminal completed without the
   init span ever opening (so nothing is logged), but unlike the queue-exit
   abandon it has already materialized and registered as an active sample.
+  A cancellation escaping the solvers that the sample's task group absorbs
+  (no interrupt, limit or enclosing cancel issued it) takes the errored
+  transition as a `RuntimeError` with the cancellation as its cause (see
+  [`foreign-cancellation-sample-error.md`](foreign-cancellation-sample-error.md)).
+  An attempt that fails during setup (input media, the resume-checkpoint
+  probe, sandbox entry) raises outside the sandbox context's handlers;
+  which callbacks that attempt skips is the rule in
+  [Handling Errors](../docs/handling-errors.qmd#scoring-errored-samples).
 - **retrying.** An attempt that errored with retries remaining returns a
   `_SampleRetry` to `task_run_sample`'s loop (after releasing the
   semaphore), which advances the `SampleAttempt` — error appended, sample
   uuid carried — and re-enters. Retries are re-entries of the *same run*:
   same uuid (the control channel's event cursor keys on it), no terminal
   side-effects for the failed attempt, its buffered log events removed.
-- **terminal.** The attempt's tail dispatch resolves exactly one outcome and
-  reports it through the run's `SampleTerminalReporter` (below). Cancellation
+- **terminal.** Once the attempt's sample events are drained,
+  `_attempt_outcome` resolves its outcome once (retry, cancelled, completed,
+  or errored) from the attempt's recorded error, cancellation and handled
+  interrupt. The logging block and the tail dispatch both read that value.
+  At the tail, after the sample's teardown, a retry becomes the drain-window
+  abandon if an interrupt is stamped by then. The tail reports the outcome
+  through the run's `SampleTerminalReporter` (below). Cancellation
   is then re-raised to preserve structured concurrency (except an operator
   per-sample cancel, which is sample-scoped), and a fail-on-error terminal
   raises to tear the task down.
@@ -96,7 +109,7 @@ retry budget, prior history seeded via `previous_attempt_errors`):
 ## Terminal side-effects: `SampleTerminalReporter`
 
 Every terminal path must fire the same bookkeeping exactly once, and there
-are eight such paths. Before the reporter existed each spelled the calls
+are nine such paths. Before the reporter existed each spelled the calls
 out by hand, and paths missed pieces: the injected-slot release was once
 forgotten on the reuse and early-stop paths (fixed separately), and until
 this consolidation the drain-window abandon skipped the slot-release
@@ -106,16 +119,28 @@ path — but the invariant now holds by construction rather than by
 argument). One reporter is created per run in `run_sample` and shared by
 all of the run's attempts; only the attempt that goes terminal reports.
 
-| Terminal path (in `_task_run_sample_attempt` unless noted) | Counter | Slot release | Progress tick | Metrics (`sample_complete`) | Log record |
-| --- | --- | --- | --- | --- | --- |
-| completed (no error) | completed + usage | ✓ | ✓ | scores (may be empty) | written |
-| errored, returned (`fail_on_error` off / threshold uncrossed) | errored + usage | ✓ | ✓ | scores, when present | written with error |
-| errored, raised (fails the eval) | errored + usage | ✓ | ✓ | — (eval is dying; scores stay in the sample log) | written with error |
-| cancelled (external / sibling / operator per-sample) | cancelled + usage | ✓ | ✓ | — | written with error |
-| drain-window abandon (interrupt suppressed a pending retry) | cancelled + usage | ✓ | — | — | removed |
-| abandoned before start (graceful task-cancel while queued) | cancelled | ✓ | — | — | never written |
-| early stop | completed | ✓ | — | — | never written |
-| reused prior sample (`run_sample`, never enters `task_run_sample`) | completed + prior usage | ✓ | ✓ | prior scores | re-logged |
+| Terminal path (in `_task_run_sample_attempt` unless noted) | Counter | Slot release | Progress tick | Metrics (`sample_complete`) | Log record | Source hook |
+| --- | --- | --- | --- | --- | --- | --- |
+| completed (no error) | completed + usage | ✓ | ✓ | scores (may be empty) | written | `sample_complete` |
+| errored, returned (`fail_on_error` off / threshold uncrossed) | errored + usage | ✓ | ✓ | scores, when present | written with error | `sample_complete` |
+| errored, raised (fails the eval) | errored + usage | ✓ | ✓ | — (eval is dying; scores stay in the sample log) | written with error | `sample_complete` (before the raise) |
+| cancelled (external / sibling / operator per-sample) | cancelled + usage | ✓ | ✓ | — | written with error | `sample_complete` (operator per-sample only) |
+| drain-window abandon (interrupt suppressed a pending retry) | cancelled + usage | ✓ | — | — | removed | `sample_abandoned` |
+| abandoned before start (graceful task-cancel while queued) | cancelled | ✓ | — | — | never written | `sample_abandoned` |
+| cancelled before start (`ctl sample cancel` while queued; `discarded()`) | cancelled (at accept) | ✓ | — | — | never written | `sample_abandoned` |
+| early stop | completed | ✓ | — | — | never written | — |
+| reused prior sample (`run_sample`, never enters `task_run_sample`) | completed + prior usage | ✓ | ✓ | prior scores | re-logged | `sample_complete` |
+
+The **Source hook** column is the `SampleSource` / `TaskSource`
+notification for the path (see [`sample-source.md`](sample-source.md)):
+`sample_complete` delivers the logged `EvalSample`; `sample_abandoned`
+covers the never-logged cancels — every path that returns `DISCARDED` from
+`task_run_sample` — and is fired by `run_sample` on that result with the
+dataset `Sample` and epoch. Neither fires while the task is unwinding
+(`abort`/`retry` stamp), and `sample_abandoned` also skips requeue re-runs
+(the prior outcome stands). Early stopping is rejected for `SampleSource`
+tasks, so its silent row concerns only a `TaskSource` (an early-stopped
+sample is completed-not-logged, not a cancel, and is not reported).
 
 One accepted gap: the `SampleSource` / `TaskSource` `sample_complete`
 callbacks run after the log write and before the terminal report, in the live
@@ -123,6 +148,12 @@ callbacks run after the log write and before the terminal report, in the live
 unwinds the attempt from there, so that run is logged but never counted or
 released. The task is ending and the eval finishes errored/cancelled
 regardless, so the missing count is only visible in the dead task's listing.
+(`sample_abandoned` has no such gap: it fires after the terminal report, once
+`task_run_sample` has returned. The flip side is that the last run's count
+can land before its callback finishes, which would stamp `completed_at` and
+make `ctl task cancel` a no-op while the callback blocks — so every
+source-driven eval, `TaskSource` included, registers as `dynamic` and is
+stamped finished only by `finalize_eval`.)
 
 Column meanings:
 
@@ -168,8 +199,10 @@ now a loop:
 
 - `SampleAttempt` carries the run's invariant `retry_limit`
   (`retry_on_error`) plus the `errors` accrued, so `retries_remaining`,
-  `number`, and `is_first` (which gates the once-per-run `sample_init` /
-  `sample_start` hook emits) all derive from one list.
+  `number`, and `is_first` (which gates the once-per-run `sample_init`
+  hook emit) all derive from one list. Its `sample_started` flag gates the
+  once-per-run `sample_start` emit: the first attempt that starts emits it,
+  so an attempt that failed during initialization leaves it to the retry.
 - `_task_run_sample_attempt` returns `_SampleRetry` (the triggering error +
   the attempt's uuid) to request re-entry — *after* exiting the semaphore
   scope, so the retry re-acquires it and goes to the back of the queue.

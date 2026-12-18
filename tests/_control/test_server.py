@@ -15,6 +15,17 @@ from pathlib import Path
 import httpx
 import pytest
 
+from inspect_ai.event import (
+    CommunicationDelivery,
+    CommunicationEvent,
+    CommunicationRecord,
+    CommunicationRejection,
+    CommunicationSend,
+    CommunicationWait,
+    Event,
+    SwarmEvent,
+)
+
 
 def _worker_threads() -> int:
     return sum(1 for t in threading.enumerate() if t.name == "AnyIO worker thread")
@@ -101,6 +112,9 @@ def test_stop_reraises_cancellation_without_warning(
             await stop_task
         # the cancellation must have propagated (stop did not swallow it)...
         assert stop_task.cancelled()
+        # ...and stop() dropped the uvicorn server, whose listeners hold the
+        # run's context on Python 3.15+
+        assert server._uvicorn_server is None
         return cleaned_up
 
     with caplog.at_level(logging.WARNING, logger="inspect_ai._control.server"):
@@ -856,6 +870,179 @@ async def test_sample_events_endpoint_parses_type_and_404(
         assert missing.status_code == 404
 
 
+_SURROGATE = "x\ud800y"
+_SURROGATE_ESCAPED = "x\\ud800y"
+
+
+def _sent_event(**fields: object) -> Event:
+    record_fields: dict[str, object] = {
+        "kind": "message",
+        "sender": "a",
+        "content": fields.pop("content", "hi"),
+    }
+    rejection = CommunicationRejection(
+        control=str(fields.pop("control", "admit")),
+        reason=str(fields.pop("reason", "no")),
+    )
+    event_fields: dict[str, object] = {
+        "kind": "sent",
+        "source": "inspect_swarm",
+        "agent": "a",
+        "channel": "bus",
+        "send": CommunicationSend(
+            record=CommunicationRecord.model_validate(record_fields),
+            rejected=rejection,
+        ),
+    }
+    return CommunicationEvent.model_validate(event_fields | fields)
+
+
+def _delivered_event(recipients: list[str]) -> Event:
+    return CommunicationEvent(
+        kind="delivered",
+        source="inspect_swarm",
+        agent="a",
+        channel="bus",
+        delivery=CommunicationDelivery(recipients=recipients),
+    )
+
+
+def _waited_event(**fields: object) -> Event:
+    wait_fields: dict[str, object] = {"outcome": "ready", "duration": 1.0} | fields
+    return CommunicationEvent(
+        kind="waited",
+        source="inspect_swarm",
+        agent="a",
+        wait=CommunicationWait.model_validate(wait_fields),
+    )
+
+
+def _swarm_event(**fields: object) -> Event:
+    return SwarmEvent.model_validate({"kind": "final", "data": {}} | fields)
+
+
+# (projected key, expected value, content tier only, event)
+_SURROGATE_FIELDS: dict[str, tuple[str, object, bool, Event]] = {
+    "communication.source": (
+        "source",
+        _SURROGATE_ESCAPED,
+        False,
+        _sent_event(source=_SURROGATE),
+    ),
+    "communication.agent": (
+        "agent",
+        _SURROGATE_ESCAPED,
+        False,
+        _sent_event(agent=_SURROGATE),
+    ),
+    "communication.channel": (
+        "channel",
+        _SURROGATE_ESCAPED,
+        False,
+        _sent_event(channel=_SURROGATE),
+    ),
+    "communication.record_ids": (
+        "record_ids",
+        [_SURROGATE_ESCAPED],
+        False,
+        _sent_event(record_ids=[_SURROGATE]),
+    ),
+    "communication.data": (
+        "data",
+        '{"k": "x\\ud800y"}',
+        True,
+        _sent_event(data={"k": _SURROGATE}),
+    ),
+    "send.record.content": (
+        "content",
+        _SURROGATE_ESCAPED,
+        True,
+        _sent_event(content=_SURROGATE),
+    ),
+    "send.rejected.control": (
+        "rejected",
+        _SURROGATE_ESCAPED,
+        False,
+        _sent_event(control=_SURROGATE),
+    ),
+    "send.rejected.reason": (
+        "reason",
+        _SURROGATE_ESCAPED,
+        True,
+        _sent_event(reason=_SURROGATE),
+    ),
+    "delivery.recipients": (
+        "recipients",
+        [_SURROGATE_ESCAPED],
+        False,
+        _delivered_event([_SURROGATE]),
+    ),
+    "wait.channels": (
+        "channels",
+        [_SURROGATE_ESCAPED],
+        False,
+        _waited_event(channels=[_SURROGATE]),
+    ),
+    "wait.outcome": (
+        "outcome",
+        _SURROGATE_ESCAPED,
+        False,
+        _waited_event(outcome=_SURROGATE),
+    ),
+    "swarm.kind": ("kind", _SURROGATE_ESCAPED, False, _swarm_event(kind=_SURROGATE)),
+    "swarm.member": (
+        "member",
+        _SURROGATE_ESCAPED,
+        False,
+        _swarm_event(member=_SURROGATE),
+    ),
+    "swarm.data": (
+        "data",
+        '{"k": "x\\ud800y"}',
+        True,
+        _swarm_event(data={"k": _SURROGATE}),
+    ),
+}
+
+
+@pytest.mark.parametrize("content", [False, True], ids=["metadata", "content"])
+@pytest.mark.parametrize("field", list(_SURROGATE_FIELDS))
+async def test_sample_events_endpoint_serializes_surrogates_in_swarm_events(
+    monkeypatch: pytest.MonkeyPatch, field: str, content: bool
+) -> None:
+    """A lone surrogate in any projected string of the swarm events is escaped.
+
+    Producers record these strings as given, so any of them can hold one; the
+    response escapes it rather than failing to encode, at both compact tiers.
+    """
+    from inspect_ai._control import server as server_mod
+    from inspect_ai._control.events import _project
+
+    key, expected, content_only, event = _SURROGATE_FIELDS[field]
+
+    async def _fake(
+        eval_id: str, sample_id: str, epoch: int, *, content: bool, **kwargs: object
+    ) -> dict[str, object]:
+        projected = _project(event, content=content, full=False)
+        return {"events": [projected], "next": "c", "done": True}
+
+    monkeypatch.setattr(server_mod, "sample_events", _fake)
+
+    params = {"sample_id": "1"} | ({"content": "true"} if content else {})
+    app = server_mod.ControlServer(run_id="test")._build_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://localhost"
+    ) as client:
+        response = await client.get("/evals/e1/sample/events", params=params)
+    assert response.status_code == 200, response.text
+    [projected] = response.json()["events"]
+    if content or not content_only:
+        assert projected[key] == expected
+    else:
+        assert key not in projected
+
+
 async def test_sample_messages_endpoint_round_trips_and_404(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1076,7 +1263,7 @@ async def test_404_body_shape_distinguishes_missing_route(
         assert not _handler_404(router)
 
 
-def test_resolve_ctl_server_values() -> None:
+def test_resolve_ctl_server_values(monkeypatch: pytest.MonkeyPatch) -> None:
     """The ``ctl_server`` param resolves to ``(enabled, keep_alive)``.
 
     ``None`` and ``True`` are the default-on shape, ``False`` disables,
@@ -1087,8 +1274,11 @@ def test_resolve_ctl_server_values() -> None:
     typo of ``keep``, and dropping the requested park would strand the
     user.
     """
-    from inspect_ai._control.server import resolve_ctl_server
+    from inspect_ai._control.server import CTL_SERVER_ENV_VAR, resolve_ctl_server
     from inspect_ai._util.error import PrerequisiteError
+
+    # the suite-wide fixture sets the env var; this test pins the bare default
+    monkeypatch.delenv(CTL_SERVER_ENV_VAR, raising=False)
 
     assert resolve_ctl_server(None) == (True, False)
     assert resolve_ctl_server(True) == (True, False)
@@ -1110,6 +1300,372 @@ def test_resolve_ctl_server_values() -> None:
 
     with pytest.raises(PrerequisiteError, match="keepalive"):
         resolve_ctl_server("keepalive")
+
+
+def test_resolve_ctl_server_reads_env_when_unspecified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``ctl_server=None`` falls back to ``INSPECT_EVAL_CTL_SERVER``.
+
+    The documented CI-wide switch has to reach in-process ``eval()`` calls,
+    not just the CLI (where click's ``envvar`` handles it) — a pytest run
+    setting ``INSPECT_EVAL_CTL_SERVER=false`` must skip the bind. Explicit
+    values win over the env var; an empty value counts as unset (as click
+    treats it); an unparseable value is rejected naming the env var.
+    """
+    from inspect_ai._control.server import CTL_SERVER_ENV_VAR, resolve_ctl_server
+    from inspect_ai._util.error import PrerequisiteError
+
+    monkeypatch.setenv(CTL_SERVER_ENV_VAR, "false")
+    assert resolve_ctl_server(None) == (False, False)
+    assert resolve_ctl_server(True) == (True, False)
+    assert resolve_ctl_server("keep") == (True, True)
+
+    monkeypatch.setenv(CTL_SERVER_ENV_VAR, "keep")
+    assert resolve_ctl_server(None) == (True, True)
+    assert resolve_ctl_server(False) == (False, False)
+
+    monkeypatch.setenv(CTL_SERVER_ENV_VAR, "")
+    assert resolve_ctl_server(None) == (True, False)
+
+    monkeypatch.setenv(CTL_SERVER_ENV_VAR, "keepalive")
+    with pytest.raises(PrerequisiteError, match=CTL_SERVER_ENV_VAR):
+        resolve_ctl_server(None)
+
+
+def test_eval_honours_ctl_server_env(
+    monkeypatch: pytest.MonkeyPatch, short_data_dir: Path
+) -> None:
+    """An in-process ``eval()`` skips the bind under ``INSPECT_EVAL_CTL_SERVER=false``.
+
+    Pins the end-to-end effect of the env fallback: no discovery file is
+    published (nothing for ``inspect ctl`` to find), where the explicit
+    ``ctl_server=True`` on the same task does publish one.
+    """
+    from inspect_ai import Task, eval
+    from inspect_ai._control.discovery import list_discovered_servers
+    from inspect_ai._control.server import CTL_SERVER_ENV_VAR
+    from inspect_ai.dataset import Sample
+    from inspect_ai.solver import Generate, Solver, TaskState, solver
+
+    published: list[int] = []
+
+    # observed from inside the sample: the server binds after run-start hooks
+    # fire and tears down before the eval returns
+    @solver
+    def probe() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            published.append(len(list_discovered_servers()))
+            return state
+
+        return solve
+
+    task = Task(dataset=[Sample(input="hi")], solver=probe())
+    monkeypatch.setenv(CTL_SERVER_ENV_VAR, "false")
+    eval(task, model="mockllm/model", display="none", log_dir=str(short_data_dir))
+    assert published == [0]
+
+    published.clear()
+    eval(
+        task,
+        model="mockllm/model",
+        display="none",
+        log_dir=str(short_data_dir),
+        ctl_server=True,
+    )
+    assert published == [1]
+
+
+@pytest.mark.real_ctl_server
+def test_eval_logs_freed_after_control_server_stops(short_data_dir: Path) -> None:
+    """The logs ``eval()`` returns are freed once the caller drops them.
+
+    The process-wide app keeps the last control server after it stops, so the
+    server must not keep the run's context (the run queue and its logs).
+    """
+    import gc
+    import time
+    import weakref
+
+    from inspect_ai import Task, eval
+    from inspect_ai._control.discovery import list_discovered_servers
+    from inspect_ai.dataset import Sample
+    from inspect_ai.solver import Generate, Solver, TaskState, solver
+
+    published: list[int] = []
+
+    @solver
+    def probe() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            published.append(len(list_discovered_servers()))
+            return state
+
+        return solve
+
+    logs = eval(
+        Task(dataset=[Sample(input="hi")], solver=probe()),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(short_data_dir),
+    )
+    assert published == [1]
+    log_ref = weakref.ref(logs[0])
+    del logs
+    # anyio's worker thread holds the root task's result (the eval() logs)
+    # until it exits, which can lag on a busy machine
+    for _ in range(100):
+        gc.collect()
+        if log_ref() is None:
+            break
+        time.sleep(0.01)
+    assert log_ref() is None
+
+
+def test_eval_set_honours_ctl_server_env_from_dotenv(
+    monkeypatch: pytest.MonkeyPatch, short_data_dir: Path, tmp_path: Path
+) -> None:
+    """The first ``eval_set()`` in a process honours ``INSPECT_EVAL_CTL_SERVER`` from ``.env``.
+
+    ``eval_set()`` resolves the setting up front and hands the inner
+    ``eval()`` an explicit value, so it has to load the project ``.env``
+    itself: before the fix the first call bound the server (nothing had
+    loaded ``.env`` yet) and only the second call, seeing the variable the
+    first call's ``eval()`` had loaded, skipped it. An explicit argument
+    still wins over the ``.env`` value.
+    """
+    from inspect_ai import Task, eval_set
+    from inspect_ai._control.discovery import list_discovered_servers
+    from inspect_ai._control.server import CTL_SERVER_ENV_VAR
+    from inspect_ai.dataset import Sample
+    from inspect_ai.solver import Generate, Solver, TaskState, solver
+
+    published: list[int] = []
+
+    @solver
+    def probe() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            published.append(len(list_discovered_servers()))
+            return state
+
+        return solve
+
+    # the variable must come from the .env file alone (the autouse fixture
+    # sets it in the process environment; load_dotenv doesn't override)
+    monkeypatch.delenv(CTL_SERVER_ENV_VAR, raising=False)
+    (tmp_path / ".env").write_text(f"{CTL_SERVER_ENV_VAR}=false\n")
+    monkeypatch.chdir(tmp_path)
+
+    task = Task(dataset=[Sample(input="hi")], solver=probe(), name="probe")
+    eval_set(
+        task,
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path / "logs-env"),
+    )
+    assert published == [0]
+
+    published.clear()
+    eval_set(
+        task,
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path / "logs-explicit"),
+        ctl_server=True,
+    )
+    assert published == [1]
+
+
+def test_stop_is_prompt_when_idle(short_data_dir: Path) -> None:
+    """Tearing down an idle server takes milliseconds, not uvicorn's polls.
+
+    Regression for meridianlabs-ai/inspect_ai#393: stock uvicorn notices
+    ``should_exit`` only on its 100ms main-loop tick and then sleeps another
+    unconditional 100ms in ``shutdown()``, so every ``eval()`` paid 100-200ms
+    at teardown. The server now wakes on the exit signal and skips the settle
+    sleep when no connection is open. The bound is deliberately below the
+    100ms floor the stock path can't get under; the minimum over a few cycles
+    keeps a loaded runner's one-off stall from failing the assertion.
+    """
+    import time
+
+    from inspect_ai._control.server import ControlServer
+
+    async def cycle() -> float:
+        server = ControlServer(run_id="run-1")
+        await server.start()
+        # let the serve task reach its main loop, so the stop below exercises
+        # the wake-up rather than racing the startup
+        while not server._uvicorn_server.started:
+            await asyncio.sleep(0.001)
+        started = time.perf_counter()
+        await server.stop()
+        return time.perf_counter() - started
+
+    async def run() -> float:
+        return min([await cycle() for _ in range(3)])
+
+    assert asyncio.run(run()) < 0.08
+
+
+def test_should_exit_wakes_a_blocked_loop(short_data_dir: Path) -> None:
+    """Setting ``should_exit`` from outside the loop ends the serve task promptly.
+
+    uvicorn's signal handler assigns ``should_exit`` from a signal context
+    while the loop sits in ``select()``; a plain ``Event.set()`` there only
+    queues a callback the blocked loop won't see until its next 1s tick. The
+    setter goes through the loop's self-pipe instead. Modelled here with a
+    thread (the same "loop is idle, setter runs outside a callback" shape),
+    bounded well under the 1s tick.
+    """
+    import threading
+    import time
+
+    from inspect_ai._control.server import ControlServer
+
+    async def run() -> float:
+        server = ControlServer(run_id="run-1")
+        await server.start()
+        try:
+            uvicorn_server = server._uvicorn_server
+            serve_task = server._serve_task
+            assert serve_task is not None
+            while not uvicorn_server.started:
+                await asyncio.sleep(0.001)
+
+            def _exit_from_thread() -> None:
+                uvicorn_server.should_exit = True
+
+            started = time.perf_counter()
+            threading.Timer(0.05, _exit_from_thread).start()
+            await asyncio.wait_for(serve_task, timeout=5)
+            return time.perf_counter() - started
+        finally:
+            await server.stop()
+
+    assert asyncio.run(run()) < 0.5
+
+
+def test_uvicorn_shutdown_mirror_is_current() -> None:
+    """The uvicorn sources our ``PromptExitServer`` mirrors haven't changed.
+
+    ``shutdown()`` reimplements ``uvicorn.Server.shutdown`` (to make its
+    settle sleep conditional) and ``main_loop()`` replaces the polling loop,
+    both relying on ``should_exit`` being a plain attribute the subclass can
+    shadow with a property. ``uvicorn`` is unpinned, so pin the mirrored
+    code here: when an upgrade changes it, re-check the subclass in
+    ``_prompt_exit_server_class`` against the new code and update the hashes.
+
+    The digest covers code tokens only — comments and blank lines are dropped
+    so a comment-only upstream edit doesn't trip it. (Token streams, unlike
+    ``ast.dump`` output, are stable across the Python versions CI runs.)
+    """
+    import hashlib
+    import inspect
+    import io
+    import textwrap
+    import tokenize
+
+    import uvicorn.server
+
+    structural = {tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT}
+    significant = {tokenize.NAME, tokenize.NUMBER, tokenize.STRING, tokenize.OP}
+
+    def digest(name: str) -> str:
+        source = inspect.getsource(getattr(uvicorn.server.Server, name))
+        tokens = tokenize.generate_tokens(io.StringIO(textwrap.dedent(source)).readline)
+        parts = [
+            tokenize.tok_name[tok.type] if tok.type in structural else tok.string
+            for tok in tokens
+            if tok.type in structural or tok.type in significant
+        ]
+        return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
+
+    assert not isinstance(
+        inspect.getattr_static(uvicorn.server.Server, "should_exit", None), property
+    )
+    accepted = {
+        # uvicorn 0.54.0, 0.55.0 (asyncio.timeout in place of wait_for),
+        # 0.57.0 (opt-in lame-duck phase; off unless timeout_lame_duck > 0)
+        "shutdown": {"248c7bf71a637115", "2ce3eb89b04d05a7", "7b1754afd5ad610e"},
+        "main_loop": {"c50e6ef76aa27676"},
+    }
+    changed = {
+        name: digest(name)
+        for name, digests in accepted.items()
+        if digest(name) not in digests
+    }
+    assert not changed, (
+        f"uvicorn {uvicorn.__version__} changed {changed}, which PromptExitServer"
+        " mirrors. Re-check it, then add the new digest."
+    )
+
+
+def test_stop_drains_an_open_connection(short_data_dir: Path) -> None:
+    """An idle keep-alive connection is closed by ``stop()``, which still returns.
+
+    The prompt-shutdown path skips uvicorn's settle sleep only when no
+    connection is open; with one open it must still shut the connection
+    (the client sees EOF) and complete rather than hang on the drain.
+    """
+    import socket
+
+    from inspect_ai._control.server import ControlServer
+
+    async def run() -> bytes:
+        server = ControlServer(run_id="run-1")
+        await server.start()
+        assert server.socket_path is not None
+        loop = asyncio.get_running_loop()
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.setblocking(False)
+        try:
+            await loop.sock_connect(client, str(server.socket_path))
+            # a served request leaves the connection open (keep-alive)
+            await loop.sock_sendall(client, b"GET /tasks HTTP/1.1\r\nHost: x\r\n\r\n")
+            response = await asyncio.wait_for(loop.sock_recv(client, 65536), 5)
+            assert response.startswith(b"HTTP/1.1 200")
+            await asyncio.wait_for(server.stop(), 5)
+            # the server closed its side: the client reads EOF
+            return await asyncio.wait_for(loop.sock_recv(client, 1), 5)
+        finally:
+            client.close()
+
+    assert asyncio.run(run()) == b""
+
+
+def test_build_app_is_shared_and_rebound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One FastAPI app per process, bound to whichever server built it last.
+
+    The route table is static and costs ~40ms to build, so it's cached; the
+    per-server state routes need rides ``app.state.server``. ``GET /tasks``
+    must report the *bound* server's ``started_at``.
+    """
+    from inspect_ai._control import server as server_mod
+    from inspect_ai._control.server import ControlServer
+
+    seen: list[float] = []
+
+    async def _record(started_at: float) -> list[dict]:
+        seen.append(started_at)
+        return []
+
+    monkeypatch.setattr(server_mod, "current_eval_summaries", _record)
+
+    async def scenario() -> None:
+        first = ControlServer(run_id="a")
+        second = ControlServer(run_id="b")
+        second._started_at = first.started_at + 100
+        app_a = first._build_app()
+        app_b = second._build_app()
+        assert app_a is app_b
+        transport = httpx.ASGITransport(app=app_b)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://localhost"
+        ) as client:
+            assert (await client.get("/tasks")).status_code == 200
+        assert seen == [second.started_at]
+
+    asyncio.run(scenario())
 
 
 def test_control_server_disabled_binds_nothing(

@@ -75,7 +75,9 @@ from inspect_ai.model._reasoning import (
     reasoning_to_think_tag,
 )
 from inspect_ai.tool import ToolCall, ToolChoice, ToolFunction, ToolInfo
+from inspect_ai.tool._tool_info import tool_function_dump
 from inspect_ai.util._json import json_schema_dump
+from inspect_ai.util._limit import usage_reported
 
 from .._call_tools import parse_tool_call
 from .._chat_message import (
@@ -253,6 +255,13 @@ class GroqAPI(ModelAPI):
         self._http_hooks = HttpxHooks(self.client._client, api=self)
 
     @override
+    async def refresh_credentials(self) -> None:
+        # In-flight requests and SDK retries share this client; closing it
+        # during credential refresh would also fail other samples.
+        super().initialize()
+        self.client.api_key = cast(str, self.api_key)
+
+    @override
     async def aclose(self) -> None:
         await self.client.close()
 
@@ -264,123 +273,122 @@ class GroqAPI(ModelAPI):
         config: GenerateConfig,
     ) -> tuple[ModelOutput | Exception, ModelCall]:
         # allocate request_id (so we can see it from ModelCall)
-        request_id = self._http_hooks.start_request()
+        with self._http_hooks.request() as request_id:
+            messages = await as_groq_chat_messages(input)
 
-        messages = await as_groq_chat_messages(input)
+            params = self.completion_params(config)
+            if tools:
+                params["tools"] = chat_tools(tools)
+                params["tool_choice"] = (
+                    chat_tool_choice(tool_choice) if tool_choice else "auto"
+                )
+                if config.parallel_tool_calls is not None:
+                    params["parallel_tool_calls"] = config.parallel_tool_calls
 
-        params = self.completion_params(config)
-        if tools:
-            params["tools"] = chat_tools(tools)
-            params["tool_choice"] = (
-                chat_tool_choice(tool_choice) if tool_choice else "auto"
+            # resolve streaming and mutate the request accordingly before the
+            # ModelCall snapshot, so the logged request matches the wire request
+            streaming = self.resolve_streaming(config)
+            request = dict(
+                messages=messages,
+                model=self.model_name,
+                extra_headers={HttpxHooks.REQUEST_ID_HEADER: request_id}
+                | (config.extra_headers or {}),
+                **params,
             )
-            if config.parallel_tool_calls is not None:
-                params["parallel_tool_calls"] = config.parallel_tool_calls
-
-        # resolve streaming and mutate the request accordingly before the
-        # ModelCall snapshot, so the logged request matches the wire request
-        streaming = self.resolve_streaming(config)
-        request = dict(
-            messages=messages,
-            model=self.model_name,
-            extra_headers={HttpxHooks.REQUEST_ID_HEADER: request_id}
-            | (config.extra_headers or {}),
-            **params,
-        )
-        if streaming:
-            request["stream"] = True
-
-        model_call = set_active_model_event_call(
-            request=request,
-            filter=model_call_filter,
-        )
-
-        try:
             if streaming:
-                async with cast(
-                    AsyncStream[ChatCompletionChunk],
-                    await self.client.chat.completions.create(**request),
-                ) as chunk_stream:
-                    completion = await groq_completion_from_stream(chunk_stream)
-            else:
-                completion = cast(
-                    ChatCompletion,
-                    await self.client.chat.completions.create(**request),
-                )
+                request["stream"] = True
 
-            model_call.set_response(
-                completion.model_dump(), self._http_hooks.end_request(request_id)
+            model_call = set_active_model_event_call(
+                request=request,
+                filter=model_call_filter,
             )
 
-            # a streamed response should carry usage on its final chunk —
-            # warn rather than under-count silently if it does not
-            if streaming and completion.usage is None:
-                warn_once(
-                    logger,
-                    f"groq model '{self.model_name}' reported no token usage "
-                    "for a streamed response; pass -M streaming=false if you "
-                    "require usage reporting.",
-                )
-
-            # extract metadata
-            metadata: dict[str, Any] = {
-                "id": completion.id,
-                "system_fingerprint": completion.system_fingerprint,
-                "created": completion.created,
-            }
-            if completion.usage:
-                metadata = metadata | {
-                    "queue_time": completion.usage.queue_time,
-                    "prompt_time": completion.usage.prompt_time,
-                    "completion_time": completion.usage.completion_time,
-                    "total_time": completion.usage.total_time,
-                }
-            if completion.choices[0].message.executed_tools:
-                metadata["executed_tools"] = [
-                    tool.model_dump()
-                    for tool in completion.choices[0].message.executed_tools
-                ]
-
-            # extract output
-            choices = self._chat_choices_from_response(completion, tools)
-            output = ModelOutput(
-                model=completion.model,
-                choices=choices,
-                usage=(
-                    ModelUsage(
-                        input_tokens=completion.usage.prompt_tokens,
-                        output_tokens=completion.usage.completion_tokens,
-                        total_tokens=completion.usage.total_tokens,
+            progress = _StreamProgress()
+            try:
+                if streaming:
+                    async with cast(
+                        AsyncStream[ChatCompletionChunk],
+                        await self.client.chat.completions.create(**request),
+                    ) as chunk_stream:
+                        completion = await groq_completion_from_stream(
+                            chunk_stream, progress
+                        )
+                else:
+                    completion = cast(
+                        ChatCompletion,
+                        await self.client.chat.completions.create(**request),
                     )
-                    if completion.usage
-                    else None
-                ),
-                metadata=metadata,
-            )
 
-            # return
-            return output, model_call
-        except APIError as ex:
-            model_call.set_error(
-                as_error_response(
-                    ex.body
-                    if ex.body is not None
-                    else {"error": {"message": ex.message}}
-                ),
-                self._http_hooks.end_request(request_id),
-            )
-            if isinstance(ex, APIStatusError):
-                return self.handle_bad_request(ex), model_call
-            # an error payload delivered in the stream body (HTTP 200 already
-            # sent) arrives as a plain APIError: convert a recognized
-            # bad-request condition, otherwise re-raise so should_retry can
-            # classify it; connection/validation errors keep their own semantics
-            if isinstance(ex, APIConnectionError | APIResponseValidationError):
-                raise
-            converted = self.handle_bad_request(ex)
-            if not isinstance(converted, ModelOutput):
-                raise
-            return converted, model_call
+                model_call.set_response(
+                    completion.model_dump(), self._http_hooks.end_request(request_id)
+                )
+
+                # a streamed response should carry usage on its final chunk —
+                # warn rather than under-count silently if it does not
+                if streaming and completion.usage is None:
+                    warn_once(
+                        logger,
+                        f"groq model '{self.model_name}' reported no token usage "
+                        "for a streamed response; pass -M streaming=false if you "
+                        "require usage reporting.",
+                    )
+
+                # extract metadata
+                metadata: dict[str, Any] = {
+                    "id": completion.id,
+                    "system_fingerprint": completion.system_fingerprint,
+                    "created": completion.created,
+                }
+                if completion.usage:
+                    metadata = metadata | {
+                        "queue_time": completion.usage.queue_time,
+                        "prompt_time": completion.usage.prompt_time,
+                        "completion_time": completion.usage.completion_time,
+                        "total_time": completion.usage.total_time,
+                    }
+                if completion.choices[0].message.executed_tools:
+                    metadata["executed_tools"] = [
+                        tool.model_dump()
+                        for tool in completion.choices[0].message.executed_tools
+                    ]
+
+                # extract output
+                choices = self._chat_choices_from_response(completion, tools)
+                output = ModelOutput(
+                    model=completion.model,
+                    choices=choices,
+                    usage=(
+                        _groq_model_usage(completion.usage)
+                        if completion.usage
+                        else None
+                    ),
+                    metadata=metadata,
+                    response_id=completion.id,
+                )
+
+                # return
+                return output, model_call
+            except APIError as ex:
+                model_call.set_error(
+                    as_error_response(
+                        ex.body
+                        if ex.body is not None
+                        else {"error": {"message": ex.message}}
+                    ),
+                    self._http_hooks.end_request(request_id),
+                )
+                if isinstance(ex, APIStatusError):
+                    return progress.settle(self.handle_bad_request(ex)), model_call
+                # an error payload delivered in the stream body (HTTP 200 already
+                # sent) arrives as a plain APIError: convert a recognized
+                # bad-request condition, otherwise re-raise so should_retry can
+                # classify it; connection/validation errors keep their own semantics
+                if isinstance(ex, APIConnectionError | APIResponseValidationError):
+                    raise
+                converted = self.handle_bad_request(ex)
+                if not isinstance(converted, ModelOutput):
+                    raise
+                return progress.settle(converted), model_call
 
     def completion_params(self, config: GenerateConfig) -> Dict[str, Any]:
         params: dict[str, Any] = {}
@@ -543,6 +551,64 @@ class GroqAPI(ModelAPI):
         return ex
 
 
+def _groq_model_usage(usage: CompletionUsage) -> ModelUsage:
+    """Convert Groq's usage to `ModelUsage`.
+
+    `prompt_tokens` includes cached tokens, so they are moved to
+    `input_tokens_cache_read`, as `model_usage_from_openai()` does.
+    """
+    cached_tokens = _groq_usage_detail(usage, "prompt_tokens_details", "cached_tokens")
+    reasoning_tokens = _groq_usage_detail(
+        usage, "completion_tokens_details", "reasoning_tokens"
+    )
+    return ModelUsage(
+        input_tokens=usage.prompt_tokens - (cached_tokens or 0),
+        output_tokens=usage.completion_tokens,
+        input_tokens_cache_read=cached_tokens,
+        reasoning_tokens=reasoning_tokens,
+        total_tokens=usage.total_tokens,
+    )
+
+
+def _groq_usage_detail(usage: CompletionUsage, details: str, field: str) -> int | None:
+    """Read a token count from a usage details object (`None` when absent).
+
+    groq 0.28.0 does not declare the details fields, so they are missing or
+    kept as plain dicts there.
+    """
+    value = getattr(usage, details, None)
+    if isinstance(value, dict):
+        count = value.get(field)
+    else:
+        count = getattr(value, field, None)
+    return count if isinstance(count, int) else None
+
+
+class _StreamProgress:
+    """What a stream delivered before it ended or failed.
+
+    `groq_completion_from_stream` records whether any output arrived and the
+    last usage reported, so that `generate()` can settle an error it converts
+    from a failed stream.
+    """
+
+    def __init__(self) -> None:
+        self.output = False
+        self.usage: CompletionUsage | None = None
+
+    def settle(self, converted: ModelOutput | Exception) -> ModelOutput | Exception:
+        """Give an output converted from an error the stream's usage and label.
+
+        The output carries the usage the stream reported before the error. It
+        is a rejection when nothing (no output, no reported usage) came first.
+        """
+        if isinstance(converted, ModelOutput):
+            usage = _groq_model_usage(self.usage) if self.usage is not None else None
+            converted.usage = usage
+            converted._rejection = not self.output and not usage_reported(usage)
+        return converted
+
+
 class _StreamToolCall(NamedTuple):
     """Accumulated state for one streamed tool call."""
 
@@ -563,6 +629,7 @@ class _StreamChoice:
 
 async def groq_completion_from_stream(
     stream: AsyncIterator[ChatCompletionChunk],
+    progress: _StreamProgress | None = None,
 ) -> ChatCompletion:
     """Consume a Groq chat-completions chunk stream into a final completion.
 
@@ -579,14 +646,15 @@ async def groq_completion_from_stream(
     server stopped the stream early) raises `GroqStreamError` (retried as
     transient) rather than returning a truncated completion. Content deltas
     are gated on `model_stream_requested()` (see `report_model_stream_delta`);
-    the usage/heartbeat progress channel runs regardless.
+    the usage/heartbeat progress channel runs regardless. `progress`, when
+    given, records what arrived, for an error that ends the stream.
     """
     report_model_stream_start()
+    progress = progress if progress is not None else _StreamProgress()
     completion_id: str | None = None
     created: int | None = None
     model: str | None = None
     system_fingerprint: str | None = None
-    usage: CompletionUsage | None = None
     choices: dict[int, _StreamChoice] = {}
 
     async for chunk in stream:
@@ -604,7 +672,9 @@ async def groq_completion_from_stream(
             )
         chunk_usage = chunk.usage or (chunk.x_groq.usage if chunk.x_groq else None)
         if chunk_usage is not None:
-            usage = chunk_usage
+            # a later update without usage does not erase reported usage
+            if progress.usage is None or usage_reported(_groq_model_usage(chunk_usage)):
+                progress.usage = chunk_usage
             report_model_stream_progress(chunk_usage.completion_tokens)
 
         # report deltas from the first choice only, and only when an
@@ -619,6 +689,16 @@ async def groq_completion_from_stream(
             delta = chunk_choice.delta
             if delta is None:
                 continue
+            if (
+                delta.content
+                or delta.reasoning
+                # Groq SDK 0.28.0 (the supported minimum) has no ChoiceDelta.annotations
+                or getattr(delta, "annotations", None)
+                or delta.tool_calls
+                or delta.executed_tools
+                or delta.function_call
+            ):
+                progress.output = True
             report = chunk_choice.index == 0 and deltas_requested
             if delta.reasoning:
                 choice.reasoning.append(delta.reasoning)
@@ -670,7 +750,7 @@ async def groq_completion_from_stream(
         model=model,
         object="chat.completion",
         system_fingerprint=system_fingerprint,
-        usage=usage,
+        usage=progress.usage,
         choices=[
             # model_construct: chunk finish reasons include values (e.g.
             # "content_filter") that the non-streaming Choice literal omits;
@@ -752,7 +832,9 @@ async def groq_chat_message(message: ChatMessage) -> ChatCompletionMessageParam:
     elif isinstance(message, ChatMessageTool):
         return ChatCompletionToolMessageParam(
             role="tool",
-            content=message.text,
+            content=(
+                f"Error: {message.error.message}" if message.error else message.text
+            ),
             tool_call_id=str(message.tool_call_id),
         )
 
@@ -777,7 +859,9 @@ async def as_chat_completion_part(
 
 
 def chat_tools(tools: List[ToolInfo]) -> List[Dict[str, Any]]:
-    return [{"type": "function", "function": json_schema_dump(tool)} for tool in tools]
+    return [
+        {"type": "function", "function": tool_function_dump(tool)} for tool in tools
+    ]
 
 
 def chat_tool_choice(tool_choice: ToolChoice) -> str | Dict[str, Any]:

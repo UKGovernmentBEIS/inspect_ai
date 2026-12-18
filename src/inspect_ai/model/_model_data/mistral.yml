@@ -1,6 +1,35 @@
 mistral:
   display_name: Mistral
   models:
+    # Mistral 5 Flash and Nano are public previews, released 2026-12-17.
+    # https://docs.mistral.ai/models/mistral-5-flash
+    # https://docs.mistral.ai/models/mistral-5-nano
+    # Reasoning levels are low, high and max, default high:
+    # https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview
+    # https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
+    mistral-5-flash:
+      display_name: Mistral 5 Flash
+      release_date: 2026-12-17
+      context_length: 1048576
+      output_tokens: 262144
+      reasoning: True
+      reasoning_effort_default: high
+      aliases:
+        - mistral-5-0-flash
+    mistral-5-nano:
+      display_name: Mistral 5 Nano
+      release_date: 2026-12-17
+      context_length: 1048576
+      output_tokens: 262144
+      reasoning: True
+      reasoning_effort_default: high
+      aliases:
+        - mistral-5-0-nano
+    mistral-large-4:
+      display_name: Mistral Large 4
+      context_length: 1048576
+      aliases:
+        - mistral-large-4-0
     mistral-medium-2604:
       display_name: Mistral Medium 3.5
       release_date: 2026-04-29

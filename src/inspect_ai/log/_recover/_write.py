@@ -5,12 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from logging import getLogger
-from typing import Iterator
+from typing import Any, Iterator, Literal, NamedTuple
+
+from pydantic import ValidationError
 
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.error import EvalError
+from inspect_ai._util.zip_common import ZipEntry
 from inspect_ai.log._condense import condense_sample
+from inspect_ai.log._edit import LogUpdate
 from inspect_ai.log._log import (
     EvalLog,
     EvalResults,
@@ -21,9 +26,23 @@ from inspect_ai.log._log import (
     EvalStats,
     EvalStatus,
 )
+from inspect_ai.log._metric import LogMetrics
 from inspect_ai.log._recorders.buffer.filestore import SampleBufferFilestore
-from inspect_ai.log._recorders.eval import EvalRecorder, _sample_filename
+from inspect_ai.log._recorders.eval import (
+    EvalRecorder,
+    ZipLogFile,
+    _journal_summary_file,
+    _journal_summary_path,
+    _sample_filename,
+)
+from inspect_ai.log._sentinel_stats import SentinelEvalStats, add_sample_sentinel_stats
+from inspect_ai.log._shards._write import (
+    SampleMember,
+    _ScoringFields,
+    copy_sample_member,
+)
 from inspect_ai.model._model_output import ModelUsage
+from inspect_ai.scorer._metric import Score
 
 from ._read import CrashedEvalLog, read_flushed_sample
 from ._reconstruct import IncompleteAction
@@ -97,13 +116,19 @@ async def write_recovered_eval_log(
     no_events: bool = False,
     incomplete_action: IncompleteAction = "retry",
     stats: RecoveryStats | None = None,
+    metrics: LogMetrics | None,
+    status: Literal["error", "cancelled"] = "error",
+    error_message: str | None = None,
+    completed_at: datetime | None = None,
+    log_update: LogUpdate | None = None,
+    has_buffer: bool = True,
 ) -> EvalLog:
     """Write a recovered .eval file with true streaming.
 
-    Flushed samples are read from the crashed .eval file one at a time
-    via AsyncZipReader. Buffer DB samples are consumed from the provided
-    iterator one at a time. Each sample is condensed and flushed to disk
-    incrementally -- memory usage is bounded to a small batch of samples.
+    Flushed samples are copied from the crashed .eval file as compressed
+    bytes; one the copy cannot take is read whole and rewritten. Buffer DB
+    samples are consumed from the provided iterator one at a time, condensed
+    and flushed to disk incrementally.
 
     When ``streaming_buffer`` is provided (filestore recovery), segments
     are processed one at a time via ``_write_sample_streaming`` and the
@@ -127,15 +152,19 @@ async def write_recovered_eval_log(
         stats: If provided, populated with sample and failed counts so
             callers can report progress without re-reading the just-written
             file (which would trigger lazy loading of all samples).
+        metrics: Reducers and metrics resolved from the crashed log's header
+            (`resolve_log_metrics()`), or `None` to write the log without
+            results.
+        status: Status of the log when it is not finalized as "success".
+        error_message: Message of the `EvalError` of a log with status
+            "error" (default: "Eval recovered from crash").
+        completed_at: `stats.completed_at` of the log (default: now).
+        log_update: Appended to the crashed log's `log_updates`.
+        has_buffer: Whether a sample buffer was found for the log.
 
     Returns:
         The written EvalLog (header only, samples on disk).
     """
-    from inspect_ai._eval.score import (
-        metrics_from_log_header,
-        reducers_from_log_header,
-        resolve_scorers_info,
-    )
     from inspect_ai._eval.task.results import eval_results
     from inspect_ai._util.file import dirname
     from inspect_ai.scorer._metric import SampleScore
@@ -146,12 +175,30 @@ async def write_recovered_eval_log(
     await recorder.log_init(crashed.eval, location=output, clean=True)
     await recorder.log_start(crashed.eval, crashed.plan)
 
+    zip_log = recorder.data[recorder._log_file_key(crashed.eval)]
+
     sample_count = 0
     failed_count = 0
     in_progress_count = 0
     written_keys: set[str] = set()
     stats_acc = _StatsAccumulator(crashed)
     scores_acc: list[dict[str, SampleScore]] = []
+    # summaries of copied samples that have no journal row yet
+    unjournaled: list[EvalSampleSummary] = []
+
+    def _journal_copied() -> None:
+        if unjournaled:
+            zip_log._summary_counter += 1
+            zip_log._zip_writestr(
+                _journal_summary_path(_journal_summary_file(zip_log._summary_counter)),
+                unjournaled,
+            )
+            unjournaled.clear()
+
+    async def _flush() -> None:
+        # journal first, so the flushed log lists every copied sample it holds
+        _journal_copied()
+        await recorder.flush(crashed.eval)
 
     async def _write_sample(sample: EvalSample, in_progress: bool = False) -> None:
         nonlocal sample_count, failed_count, in_progress_count
@@ -176,22 +223,69 @@ async def write_recovered_eval_log(
         await recorder.log_sample(crashed.eval, sample)
         sample_count += 1
         if sample_count % _FLUSH_INTERVAL == 0:
-            await recorder.flush(crashed.eval)
+            await _flush()
 
     # Stream flushed samples from the crashed .eval file one at a time
+    # (only the authoritative ones: a seeded record the buffer supersedes is
+    # left out, its key written from the buffer below)
     if crashed.sample_entries:
+        # a summary that is not a completed sample's (as Inspect journaled
+        # them before 0.3.93, without usage) cannot stand for its member
+        journaled = {
+            _sample_filename(s.id, s.epoch): s for s in crashed.summaries if s.completed
+        }
         async with AsyncFilesystem() as fs:
-            reader = AsyncZipReader(fs, crashed.location)
+            reader = AsyncZipReader(fs, crashed.location, verify_crc=True)
             for entry_name in crashed.sample_entries:
-                sample = await read_flushed_sample(reader, entry_name)
-                await _write_sample(sample)
+                if flushed_keys is not None and entry_name not in flushed_keys:
+                    continue
+                journal_summary = journaled.get(entry_name)
+                copied = (
+                    await _copy_flushed_sample(
+                        zip_log,
+                        reader,
+                        await reader.get_member_entry(entry_name),
+                        crashed.location,
+                    )
+                    if journal_summary is not None
+                    else None
+                )
+                if journal_summary is None or copied is None:
+                    await _write_sample(await read_flushed_sample(reader, entry_name))
+                    continue
+                if copied.error is not None and journal_summary.error is None:
+                    # a streaming recovery journals an interrupted sample
+                    # without the error it gives the sample
+                    journal_summary = journal_summary.model_copy(
+                        update={"error": copied.error}
+                    )
+                written_keys.add(entry_name)
+                stats_acc.add_summary(journal_summary)
+                unjournaled.append(journal_summary)
+                zip_log._summaries.append(journal_summary)
+                if copied.scores:
+                    scores_acc.append(
+                        {
+                            name: SampleScore(
+                                score=score,
+                                sample_id=copied.id,
+                                sample_metadata=copied.metadata,
+                            )
+                            for name, score in copied.scores.items()
+                        }
+                    )
+                if copied.error is not None:
+                    failed_count += 1
+                sample_count += 1
+                if sample_count % _FLUSH_INTERVAL == 0:
+                    await _flush()
+        _journal_copied()
 
     # Stream buffer samples
     if streaming_buffer is not None and streaming_summaries is not None:
         # Streaming path: process segments one at a time with bounded memory
         manifest = streaming_buffer.read_manifest()
         if manifest is not None:
-            zip_log = recorder.data[recorder._log_file_key(crashed.eval)]
             effective_flushed = flushed_keys or set()
             total_streaming = len(streaming_summaries)
             processed = 0
@@ -215,7 +309,7 @@ async def write_recovered_eval_log(
                     f"Recovering sample {processed}/{total_streaming} "
                     f"id={summary.id} epoch={summary.epoch} segments={seg_count}"
                 )
-                written_summary, sample_metadata = _write_sample_streaming(
+                written = _write_sample_streaming(
                     zip_log,
                     streaming_buffer,
                     summary,
@@ -226,19 +320,19 @@ async def write_recovered_eval_log(
                     include_events=not no_events,
                 )
                 written_keys.add(entry)
-                stats_acc.add_summary(written_summary)
-                if is_in_progress or written_summary.error is not None:
+                stats_acc.add_summary(written.summary)
+                if is_in_progress or written.summary.error is not None:
                     failed_count += 1
-                zip_log._summaries.append(written_summary)
-                if written_summary.scores:
+                zip_log._summaries.append(written.summary)
+                if written.scores:
                     scores_acc.append(
                         {
                             name: SampleScore(
                                 score=score,
-                                sample_id=written_summary.id,
-                                sample_metadata=sample_metadata,
+                                sample_id=written.summary.id,
+                                sample_metadata=written.metadata,
                             )
-                            for name, score in written_summary.scores.items()
+                            for name, score in written.scores.items()
                         }
                     )
                 sample_count += 1
@@ -247,7 +341,7 @@ async def write_recovered_eval_log(
                     f"id={summary.id} epoch={summary.epoch}"
                 )
                 if sample_count % _FLUSH_INTERVAL == 0:
-                    await recorder.flush(crashed.eval)
+                    await _flush()
     else:
         # Non-streaming path: consume buffer_samples iterator
         for sample, in_progress in buffer_samples:
@@ -264,23 +358,22 @@ async def write_recovered_eval_log(
         status="error",
     )
 
-    try:
-        reducers = reducers_from_log_header(header)
-        metrics = metrics_from_log_header(header)
-        scorers_info = resolve_scorers_info(header)
-        results, reductions = eval_results(
-            samples=sample_count,
-            scores=scores_acc,
-            reducers=reducers,
-            scorers=scorers_info,
-            metrics=metrics,
-            # failed_count covers errored and still-in-progress samples, so
-            # the remainder is exactly the samples that completed cleanly
-            completed_samples=sample_count - failed_count,
-            headline_metric=header.eval.headline_metric,
-        )
-    except Exception as ex:
-        logger.warning(f"Unable to recompute metrics for recovered log: {ex}")
+    if metrics is not None:
+        try:
+            results, reductions = eval_results(
+                samples=sample_count,
+                scores=scores_acc,
+                reducers=metrics.reducers,
+                scorers=metrics.scorers,
+                metrics=metrics.metrics,
+                # failed_count covers errored and still-in-progress samples, so
+                # the remainder is exactly the samples that completed cleanly
+                completed_samples=sample_count - failed_count,
+                headline_metric=header.eval.headline_metric,
+                scorer_names=metrics.score_names,
+            )
+        except Exception as ex:
+            logger.warning(f"Unable to recompute metrics for recovered log: {ex}")
 
     # A resolving disposition finalizes the log with status "success" when
     # every expected sample is final (present in the recovered log: flushed,
@@ -331,21 +424,27 @@ async def write_recovered_eval_log(
             logger.warning(
                 "Recovered log not finalized: every expected sample is final "
                 "but metrics could not be recomputed, so the log keeps status "
-                "'error' and a retry will re-run the samples resolved during "
+                f"'{status}' and a retry will re-run the samples resolved during "
                 "recovery."
             )
 
-    status: EvalStatus
+    final_status: EvalStatus
+    error: EvalError | None = None
     if finalized:
-        status = "success"
-        error = None
+        final_status = "success"
     else:
-        status = "error"
-        error = EvalError(
-            message="Eval recovered from crash",
-            traceback="Eval process crashed; log recovered from sample buffer database.\n",
-            traceback_ansi="Eval process crashed; log recovered from sample buffer database.\n",
-        )
+        final_status = status
+        if status == "error":
+            # Only the default error describes the recovery, and its text names
+            # the buffer, so it is left out when there was none.
+            traceback = ""
+            if error_message is None:
+                error_message = "Eval recovered from crash"
+                if has_buffer:
+                    traceback = "Eval process crashed; log recovered from sample buffer database.\n"
+            error = EvalError(
+                message=error_message, traceback=traceback, traceback_ansi=traceback
+            )
 
     if stats is not None:
         stats.sample_count = sample_count
@@ -353,14 +452,65 @@ async def write_recovered_eval_log(
         stats.in_progress_count = in_progress_count
         stats.not_finalized_reason = not_finalized_reason
 
+    log_updates = crashed.log_updates + ([log_update] if log_update else [])
     return await recorder.log_finish(
         crashed.eval,
-        status,
-        stats_acc.stats(),
+        final_status,
+        stats_acc.stats(completed_at),
         results,
         reductions,
         error=error,
+        invalidated=crashed.invalidated,
+        log_updates=log_updates or None,
         config_updates=crashed.config_updates or None,
+    )
+
+
+class _CopiedSample(NamedTuple):
+    """What the writer needs from a flushed sample it copied."""
+
+    id: int | str
+    scores: dict[str, Score] | None
+    metadata: dict[str, Any]
+    error: str | None
+    """The sample's error, as its summary gives it."""
+
+
+async def _copy_flushed_sample(
+    zip_log: ZipLogFile, reader: AsyncZipReader, entry: ZipEntry, location: str
+) -> _CopiedSample | None:
+    """Copy a flushed sample member's compressed bytes into the recovered log.
+
+    Returns None, with the copy removed from the directory, for a member the
+    parse of its kept fields cannot vouch for (a deprecated field, kept fields
+    that do not validate, or an id or epoch other than its name's); the
+    caller then reads the sample whole.
+    """
+    # recovery is this recorder's only task, so the copy does not take its lock
+    zf = zip_log._zip
+    assert zf is not None
+    member_count = len(zf.filelist)
+    parsed = await copy_sample_member(
+        zf, entry.filename, SampleMember(reader, entry, location)
+    )
+    fields: _ScoringFields | None = None
+    if not parsed.deprecated:
+        try:
+            fields = _ScoringFields.model_validate(
+                parsed.fields, context=get_deserializing_context()
+            )
+        except ValidationError:
+            pass
+    if fields is None or _sample_filename(fields.id, fields.epoch) != entry.filename:
+        # as buffer_sample_streaming drops a failed member: its bytes stay, unlisted
+        del zf.filelist[member_count:]
+        zf.NameToInfo.pop(entry.filename, None)
+        return None
+    return _CopiedSample(
+        id=fields.id,
+        scores=fields.scores,
+        metadata=fields.metadata,
+        error=fields.error.message if fields.error is not None else None,
     )
 
 
@@ -378,12 +528,15 @@ class _StatsAccumulator:
         self._started_at: str | None = crashed.eval.created
         self._model_usage: dict[str, ModelUsage] = {}
         self._role_usage: dict[str, ModelUsage] = {}
+        self._sentinel_stats: dict[str, SentinelEvalStats] = {}
 
     def add_sample(self, sample: EvalSample) -> None:
         self._add_stats(sample.started_at, sample.model_usage, sample.role_usage)
+        add_sample_sentinel_stats(self._sentinel_stats, sample.sentinel_stats)
 
     def add_summary(self, summary: EvalSampleSummary) -> None:
         self._add_stats(summary.started_at, summary.model_usage, summary.role_usage)
+        add_sample_sentinel_stats(self._sentinel_stats, summary.sentinel_stats)
 
     def _add_stats(
         self,
@@ -403,10 +556,11 @@ class _StatsAccumulator:
                 self._role_usage[role] = ModelUsage()
             self._role_usage[role] += usage
 
-    def stats(self) -> EvalStats:
+    def stats(self, completed_at: datetime | None = None) -> EvalStats:
         return EvalStats(
             started_at=self._started_at or "",
-            completed_at=datetime.now(timezone.utc).isoformat(),
+            completed_at=(completed_at or datetime.now(timezone.utc)).isoformat(),
             model_usage=self._model_usage,
             role_usage=self._role_usage,
+            sentinel_stats=self._sentinel_stats or None,
         )

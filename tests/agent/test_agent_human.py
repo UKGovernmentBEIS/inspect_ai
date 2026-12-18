@@ -11,18 +11,25 @@ from argparse import Namespace
 from collections.abc import AsyncIterator, Iterator
 from io import StringIO
 from pathlib import Path
-from typing import Callable, Literal, NamedTuple, overload
+from typing import Awaitable, Callable, Literal, NamedTuple, overload
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import anyio
 import pytest
+from pydantic import JsonValue
+from test_helpers.local_shell_sandbox import LocalShellSandbox
 from test_helpers.sandbox import CannedSandbox
 from test_helpers.utils import skip_if_no_docker
 
 from inspect_ai import Task, eval
+from inspect_ai._util.exception import TerminateSampleError
+from inspect_ai.agent._agent import AgentState
 from inspect_ai.agent._human import install as human_install
 from inspect_ai.agent._human.agent import human_cli
 from inspect_ai.agent._human.commands import submit
 from inspect_ai.agent._human.commands.command import HumanAgentCommand
+from inspect_ai.agent._human.commands.score import ScoreCommand
 from inspect_ai.agent._human.commands.submit import QuitCommand, SubmitCommand
 from inspect_ai.agent._human.install import (
     _BASHRC_APPEND_SCRIPT,
@@ -36,6 +43,12 @@ from inspect_ai.agent._human.install import (
     human_agent_commands,
     install_human_agent,
 )
+from inspect_ai.agent._human.service import run_human_agent_service
+from inspect_ai.agent._human.state import HumanAgentState
+from inspect_ai.dataset import Sample
+from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
+from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.util import sandbox
 from inspect_ai.util._sandbox._framework_directory import (
     _SCRIPT,
     _STAT_ENTRY,
@@ -43,14 +56,15 @@ from inspect_ai.util._sandbox._framework_directory import (
     _VERIFIED_MARKER,
     _VIOLATION_MARKER,
     _WRITE_ENTRY,
-    SHELL_PATH,
     FrameworkDirectoryError,
     write_file_in_framework_directory,
 )
+from inspect_ai.util._sandbox._privileged import SHELL_PATH, SYSTEM_PATH, pinned_env
 from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
 from inspect_ai.util._sandbox.environment import (
     SandboxEnvironment,
     SandboxEnvironmentConfigType,
+    SandboxUserUnsupportedError,
 )
 from inspect_ai.util._sandbox.local import LocalSandboxEnvironment
 from inspect_ai.util._subprocess import ExecResult
@@ -84,6 +98,101 @@ def test_session_end_commands_decline_on_eof(
     command.cli(args)
 
     assert calls == expected_calls
+
+
+@pytest.mark.parametrize("command_type", [QuitCommand, SubmitCommand])
+@pytest.mark.parametrize("failure", [PermissionError, SandboxUserUnsupportedError])
+async def test_session_end_continues_when_log_listing_raises(
+    command_type: type[QuitCommand] | type[SubmitCommand],
+    failure: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def listing(cmd: list[str], user: str | None) -> ExecResult[str]:
+        assert user == "agent"
+        raise failure("cannot list recordings")
+
+    provider = CannedSandbox(listing)
+    read_mock = AsyncMock()
+    monkeypatch.setattr(provider, "read_file", read_mock)
+    monkeypatch.setattr(submit, "sandbox", lambda: provider)
+    state = HumanAgentState(instructions="test")
+    state.running = True
+    command = command_type(record_session=True, user="agent")
+
+    if isinstance(command, SubmitCommand):
+        await command.service(state)("answer")
+        assert state.answer == "answer"
+    else:
+        await command.service(state)()
+        assert state.answer == ""
+
+    assert not state.running
+    assert state.logs == {}
+    read_mock.assert_not_awaited()
+    assert len(caplog.records) == 1
+    assert "cannot list recordings" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "failure,expected_reads,expected_logs",
+    [
+        (SandboxUserUnsupportedError("user unsupported"), 1, {}),
+        (PermissionError("file denied"), 2, {"second": "recording"}),
+    ],
+)
+async def test_session_log_read_failures_preserve_user_and_submission(
+    failure: Exception,
+    expected_reads: int,
+    expected_logs: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = CannedSandbox.returning(
+        ExecResult(success=True, returncode=0, stdout="first\nsecond\n", stderr="")
+    )
+    read_mock = AsyncMock(side_effect=[failure, "recording"])
+    monkeypatch.setattr(provider, "read_file", read_mock)
+    monkeypatch.setattr(submit, "sandbox", lambda: provider)
+    state = HumanAgentState(instructions="test")
+
+    await SubmitCommand(record_session=True, user="agent").service(state)("answer")
+
+    assert state.answer == "answer"
+    assert not state.running
+    assert state.logs == expected_logs
+    assert provider.exec_calls[0][1] == "agent"
+    assert read_mock.await_count == expected_reads
+    assert all(call.kwargs == {"user": "agent"} for call in read_mock.await_args_list)
+    assert len(caplog.records) == 1
+    assert str(failure) in caplog.text
+
+
+def test_score_command_when_no_scorer_returns_a_score() -> None:
+    @scorer(metrics=[accuracy()])
+    def abstain() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score | None:
+            return None
+
+        return score
+
+    @solver
+    def run_score_command() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            human_state = HumanAgentState(instructions="test")
+            command = ScoreCommand(AgentState(messages=state.messages))
+            message = await command.service(human_state)("my answer")
+            assert message == "No scorer returned a score for this answer."
+            assert human_state.scorings == []
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="x")], solver=run_score_command(), scorer=abstain()
+    )
+    log = eval(task, model="mockllm/model")[0]
+    assert log.status == "success", log.error
 
 
 # ---------------------------------------------------------------------------
@@ -239,9 +348,12 @@ async def test_install_writes_task_py_into_verified_root_dir_after_bashrc(
     assert is_task_py_write(write)
     assert sandbox.inputs[3] == human_agent_commands([])
 
-    # Every command is launched through the absolute shell path; nothing is staged,
-    # chowned, or executed from a directory the login user could replace.
+    # Every command is launched through the absolute shell path with the shared PATH
+    # pin in its env (the framework-directory helper and the .bashrc append alike);
+    # nothing is staged, chowned, or executed from a directory the login user could
+    # replace.
     assert all(cmd[0] == SHELL_PATH for cmd, _ in sandbox.exec_calls)
+    assert sandbox.envs == [pinned_env(None)] * len(sandbox.exec_calls)
     assert sandbox.written == []
 
 
@@ -543,7 +655,7 @@ class _HomeSandbox(SandboxEnvironment):
         (self.bindir / "getent").chmod(0o700)
         self.env: dict[str, str] | None = None
         """Extra environment for the script (e.g. ``HOME`` for the no-getent fallback)."""
-        path_line = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
+        path_line = f"PATH={SYSTEM_PATH}"
         assert path_line in _BASHRC_APPEND_SCRIPT
         self.script = _BASHRC_APPEND_SCRIPT.replace(path_line, f"PATH={self.bindir}")
 
@@ -563,20 +675,29 @@ class _HomeSandbox(SandboxEnvironment):
         concurrency: bool = True,
     ) -> ExecResult[str]:
         assert cmd[:3] == [SHELL_PATH, "-c", _BASHRC_APPEND_SCRIPT]
+        assert env == pinned_env(None)
         return await self.inner.exec(
             [SHELL_PATH, "-c", self.script, *cmd[3:]], input, env=self.env
         )
 
-    async def write_file(self, file: str, contents: str | bytes) -> None:
+    async def write_file(
+        self, file: str, contents: str | bytes, *, user: str | None = None
+    ) -> None:
         raise NotImplementedError
 
     @overload
-    async def read_file(self, file: str, text: Literal[True] = True) -> str: ...
+    async def read_file(
+        self, file: str, text: Literal[True] = True, *, user: str | None = None
+    ) -> str: ...
 
     @overload
-    async def read_file(self, file: str, text: Literal[False]) -> bytes: ...
+    async def read_file(
+        self, file: str, text: Literal[False], *, user: str | None = None
+    ) -> bytes: ...
 
-    async def read_file(self, file: str, text: bool = True) -> str | bytes:
+    async def read_file(
+        self, file: str, text: bool = True, *, user: str | None = None
+    ) -> str | bytes:
         raise NotImplementedError
 
     @classmethod
@@ -670,7 +791,7 @@ async def test_bashrc_append_refuses_the_wrong_uid_with_the_shipped_script(
 ) -> None:
     """The unmodified script, with the real ``getent``, refuses a uid mismatch.
 
-    ``LocalSandboxEnvironment`` ignores ``user`` and runs as the test process, which
+    ``LocalShellSandbox`` ignores ``user`` and runs as the test process, which
     is exactly the provider behavior the check exists for. The shim tests above
     replace the script's ``PATH`` line; this one runs the shipped text.
     """
@@ -680,16 +801,11 @@ async def test_bashrc_append_refuses_the_wrong_uid_with_the_shipped_script(
         pytest.skip("login user root matches the running uid")
     own_bashrc = Path.home() / BASHRC
     own_before = own_bashrc.read_text() if own_bashrc.is_file() else None
-    local = LocalSandboxEnvironment()
-    try:
-        with pytest.warns(UserWarning, match="'user' parameter is ignored"):
-            with pytest.raises(
-                RuntimeError,
-                match=f"refusing to append as uid {os.getuid()}: login user root is uid 0",
-            ):
-                await append_bashrc(local, "root", "payload\n")
-    finally:
-        local.directory.cleanup()
+    with pytest.raises(
+        RuntimeError,
+        match=f"refusing to append as uid {os.getuid()}: login user root is uid 0",
+    ):
+        await append_bashrc(LocalShellSandbox(), "root", "payload\n")
     own_after = own_bashrc.read_text() if own_bashrc.is_file() else None
     assert own_after == own_before
 
@@ -772,8 +888,6 @@ async def test_task_py_detection_against_a_real_directory(
     parent.mkdir(mode=0o755)
     target = parent / "human_agent"
     monkeypatch.setattr(human_install, "HUMAN_AGENT_DIR", str(target))
-    # The local sandbox ignores `user`, so the root probe succeeds exactly when the
-    # test process itself is root.
     owner = "root" if os.getuid() == 0 else None
     local = LocalSandboxEnvironment()
     try:
@@ -1136,3 +1250,85 @@ def test_human_cli_submit_no_answer(capsys: pytest.CaptureFixture[str]):
             assert log.samples[0].output.choices[0].message.content == ""
         else:
             raise Exception("eval() did not complete within timeout")
+
+
+class _TerminateCommand(HumanAgentCommand):
+    """A service command that terminates the sample, as a tool call can."""
+
+    @property
+    def name(self) -> str:
+        return "stop_now"
+
+    @property
+    def description(self) -> str:
+        return "Terminate the sample."
+
+    @property
+    def contexts(self) -> list[Literal["cli", "service"]]:
+        return ["service"]
+
+    def service(self, state: HumanAgentState) -> Callable[..., Awaitable[JsonValue]]:
+        async def stop_now() -> None:
+            raise TerminateSampleError("human tool says stop")
+
+        return stop_now
+
+
+_CALL_STOP_NOW = """
+import os, sys, time
+service_dir = "/var/tmp/sandbox-services/human_agent"
+while not os.path.exists(f"{service_dir}/human_agent.py"):
+    time.sleep(0.1)
+sys.path.append(service_dir)
+from human_agent import call_human_agent
+call_human_agent("stop_now")
+"""
+
+
+@pytest.mark.slow
+@skip_if_no_docker
+def test_human_agent_service_terminate_ends_the_sample() -> None:
+    """A service method's `TerminateSampleError` ends the sample as a termination.
+
+    The service dispatcher answers the call and propagates the termination out of
+    `run_human_agent_service`, so the sample ends once with an operator limit
+    rather than the error being logged and the service left running.
+    """
+    completed: list[bool] = []
+
+    @solver
+    def terminating_service() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await sandbox().write_file("stop_now.py", _CALL_STOP_NOW)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(sandbox().exec, ["python3", "stop_now.py"])
+                with anyio.fail_after(60):
+                    await run_human_agent_service(
+                        None, AgentState(messages=[]), [_TerminateCommand()], None
+                    )
+            # must not be reached: the termination unwinds the service
+            completed.append(True)
+            return state
+
+        return solve
+
+    log = eval(
+        Task(dataset=[Sample(input="Stop.")], solver=terminating_service()),
+        sandbox="docker",
+        model="mockllm/model",
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples is not None
+    sample = log.samples[0]
+    assert sample.error is None, sample.error
+    assert sample.limit is not None
+    assert (sample.limit.type, sample.limit.reason) == (
+        "operator",
+        "human tool says stop",
+    )
+    limits = [e for e in sample.events if e.event == "sample_limit"]
+    assert [(e.type, e.message) for e in limits] == [
+        ("operator", "human tool says stop")
+    ]
+    assert completed == []
