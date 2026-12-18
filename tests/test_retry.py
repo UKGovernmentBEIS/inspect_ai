@@ -1325,6 +1325,8 @@ def test_eval_retry_does_not_restore_names_onto_reordered_scorers(
         ({"match": exact()}, [match()]),
         # a name the previous run generated for another scorer
         ([match()], {"match": exact()}),
+        # the same scorer with an option changed between a boolean and a number
+        ({"loose": match(numeric=False)}, {"loose": match(numeric=cast(bool, 0))}),
     ],
 )
 def test_eval_retry_rejects_score_name_reused_for_another_scorer(
@@ -1360,6 +1362,78 @@ def test_eval_retry_headline_metric_follows_restored_score_names(
     assert log2.eval.headline_metric == HeadlineMetric(scorer="match1")
     headline = resolve_headline_metric(log2.results, log2.eval.headline_metric)
     assert headline is not None and headline.metric.value == 1.0
+
+
+def test_eval_retry_keeps_explicit_name_that_matches_the_generated_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recorded name stays recorded when the retried task generates the same name."""
+    log2 = _run_then_retry(
+        tmp_path,
+        monkeypatch,
+        first={"scorer": {"match": match()}},
+        retry={"scorer": [match()]},
+    )
+    assert log2.status == "success"
+    assert log2.eval.scorers is not None
+    assert [(s.name, s.score_name) for s in log2.eval.scorers] == [("match", "match")]
+
+
+@pytest.mark.parametrize(
+    ("first", "retry", "headline", "restored"),
+    [
+        # a generated name the restored names don't include
+        (
+            {"strict": match(), "loose": match(location="any")},
+            [match(), match(location="any")],
+            HeadlineMetric(score="match1"),
+            HeadlineMetric(score="loose"),
+        ),
+        # names exchanged between the two scorers
+        (
+            {"a": match(), "b": match(location="any")},
+            {"b": match(), "a": match(location="any")},
+            HeadlineMetric(score="a"),
+            HeadlineMetric(score="b"),
+        ),
+        # scorer and score both name the whole score
+        (
+            {"strict": match(), "loose": match(location="any")},
+            [match(), match(location="any")],
+            HeadlineMetric(scorer="match1", score="match1"),
+            HeadlineMetric(scorer="loose", score="loose"),
+        ),
+        # a value key of a scorer is not a score name
+        (
+            {"strict": match(), "loose": match(location="any")},
+            [match(), match(location="any")],
+            HeadlineMetric(scorer="match1", score="match"),
+            HeadlineMetric(scorer="loose", score="match"),
+        ),
+    ],
+)
+def test_eval_retry_headline_score_follows_restored_score_names(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first: Any,
+    retry: Any,
+    headline: HeadlineMetric,
+    restored: HeadlineMetric,
+) -> None:
+    """A headline metric selecting a score by name selects it under the restored name."""
+    log2 = _run_then_retry(
+        tmp_path,
+        monkeypatch,
+        first={"scorer": first},
+        retry={"scorer": retry, "headline_metric": headline},
+    )
+    assert log2.status == "success"
+    assert log2.eval.headline_metric == restored
+    if restored.score != "match":
+        resolved = resolve_headline_metric(log2.results, log2.eval.headline_metric)
+        assert resolved is not None
+        assert resolved.score.name == restored.score
+        assert resolved.metric.value == 1.0
 
 
 def test_eval_retry_preserves_token_usage():

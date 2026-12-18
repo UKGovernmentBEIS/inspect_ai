@@ -2348,6 +2348,67 @@ async def test_score_empty_dict_on_unscored_log_keeps_header(
     assert from_list.eval.scorers == unscored.eval.scorers
 
 
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize(
+    ("scorers", "score_name"),
+    [
+        # the name the task planned for a scorer that never ran
+        ({"strict": includes()}, "strict"),
+        # another name
+        ({"other": includes()}, "other"),
+        # a list, which is named for its scorer
+        ([includes()], "includes"),
+    ],
+)
+async def test_score_appended_to_unscored_named_log_replaces_planned_scorers(
+    tmp_path: pathlib.Path,
+    streamed: bool,
+    scorers: dict[str, Scorer] | list[Scorer],
+    score_name: str,
+) -> None:
+    """Names a task planned are free, and leave the header, when its scorers never ran."""
+    task = Task(
+        dataset=[Sample(input="a", target="a", id=1)],
+        scorer={"strict": match()},
+    )
+    (unscored,) = await eval_async(
+        task, model="mockllm/model", log_dir=str(tmp_path), score=False
+    )
+    assert unscored.eval.scorers is not None
+    assert [s.score_name for s in unscored.eval.scorers] == ["strict"]
+    samples = unscored.samples
+    assert samples is not None
+
+    @contextlib.asynccontextmanager
+    async def read_sample(index: int) -> AsyncIterator[EvalSample]:
+        yield samples[index]
+
+    if streamed:
+        scored = await score_async(
+            unscored.model_copy(update={"samples": None}),
+            scorers,
+            samples=read_sample,
+        )
+        scored.samples = samples
+    else:
+        scored = await score_async(unscored, scorers)
+
+    assert scored.eval.scorers is not None and scored.results is not None
+    assert [(s.name, s.score_name) for s in scored.eval.scorers] == [
+        ("includes", score_name)
+    ]
+    assert _sample_score_keys(scored) == [[score_name]]
+    entries = _score_entries(scored)
+    headline = scored.results.headline
+    assert headline is not None
+
+    recompute_metrics(scored)
+
+    assert [entry["name"] for entry in entries] == [score_name]
+    assert _score_entries(scored) == entries
+    assert scored.results.headline == headline
+
+
 @scorer(metrics=[])
 def _unaggregated_scorer() -> Scorer:
     async def score(state: TaskState, target: Target) -> Score:

@@ -34,7 +34,7 @@ from inspect_ai._sentinel._config import (
     resolve_sentinel_spec,
 )
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.json import jsonable_python
+from inspect_ai._util.json import json_equal, jsonable_python
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
 from inspect_ai._util.registry import (
@@ -865,9 +865,10 @@ def _is_recorded_scorer(scorer: Scorer, eval_scorer: EvalScorer) -> bool:
     if registry_unqualified_name(scorer) != eval_scorer.name:
         return False
     # options reach the header through JSON, so compare them in that form
-    return bool(
-        jsonable_python(registry_params(scorer))
-        == jsonable_python(eval_scorer.options or {})
+    # (where True and 1 differ)
+    return json_equal(
+        jsonable_python(registry_params(scorer)),
+        jsonable_python(eval_scorer.options or {}),
     )
 
 
@@ -941,18 +942,28 @@ def with_previous_score_names(task: Task, previous_log: EvalLog) -> Task:
             )
         return task
 
-    if previous_names == own_names:
+    # a recorded name stays recorded when the task generates the same name
+    if previous_names == own_names and (
+        recorded_names is None or task._score_names is not None
+    ):
         return task
 
     task = copy(task)
     task._score_names = recorded_names
     task._score_names_scorers = _named_scorers(task._scorer, recorded_names)
-    # the headline metric addresses a scorer by the name this run gives it
+    # the headline metric addresses a score by the name this run gives it: as
+    # its scorer, or as the score of that scorer (another `score` is a value
+    # key of a scorer that returns a dict, which a score name doesn't change)
     headline = task.headline_metric
-    if headline is not None and headline.scorer in own_names:
-        task.headline_metric = headline.model_copy(
-            update={"scorer": previous_names[own_names.index(headline.scorer)]}
-        )
+    if headline is not None:
+        renamed = dict(zip(own_names, previous_names, strict=True))
+        update: dict[str, str] = {}
+        if headline.scorer in renamed:
+            update["scorer"] = renamed[headline.scorer]
+        if headline.score in renamed and headline.scorer in (None, headline.score):
+            update["score"] = renamed[headline.score]
+        if update:
+            task.headline_metric = headline.model_copy(update=update)
     return task
 
 
