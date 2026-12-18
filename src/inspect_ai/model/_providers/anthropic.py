@@ -222,6 +222,7 @@ from .._providers._anthropic_citations import (
     to_anthropic_citation,
     to_inspect_citation,
 )
+from .._reasoning import reasoning_to_think_tag
 from .._stream import (
     NoStreamDataError,
     StreamReasoningEvent,
@@ -3654,10 +3655,25 @@ def _strip_text_block_citations(block: MessageBlockParam) -> MessageBlockParam:
 
 
 async def assistant_message_blocks(
-    message: ChatMessageAssistant, *, beta: bool = False
+    message: ChatMessageAssistant,
+    *,
+    beta: bool = False,
+    reasoning_as_think_tag: bool = False,
 ) -> list[MessageBlock]:
+    """Render an assistant message as Anthropic response blocks.
+
+    Args:
+       message: Assistant message to render.
+       beta: Use the beta block types.
+       reasoning_as_think_tag: Render reasoning that has no Anthropic thinking
+          block as a full `<think>` tag (see `reasoning_to_think_tag`), so a
+          client that echoes it back can restore it with its `internal`,
+          `signature` and `redacted` fields.
+    """
     blocks: list[MessageBlock] = []
-    block_params = await assistant_message_block_params(message)
+    block_params = await assistant_message_block_params(
+        message, reasoning_as_think_tag=reasoning_as_think_tag
+    )
     for block_param in block_params:
         if block_param["type"] == "text":
             text_cls = BetaTextBlock if beta else TextBlock
@@ -3737,6 +3753,7 @@ async def assistant_message_block_params(
     message: ChatMessageAssistant,
     *,
     computer_toolset_call_ids: Collection[str] = frozenset(),
+    reasoning_as_think_tag: bool = False,
 ) -> list[MessageBlockParam]:
     block_params: list[MessageBlockParam] = []
     derive_anthropic_recorded_functions(message)
@@ -3771,7 +3788,11 @@ async def assistant_message_block_params(
                     emitted.add(id(span))
                     segment.extend(_span_block_params(span, message))
             else:
-                segment.extend(await message_block_params(content))
+                segment.extend(
+                    await message_block_params(
+                        content, reasoning_as_think_tag=reasoning_as_think_tag
+                    )
+                )
             segments.append(segment)
         # a span whose results never arrived (the turn ended first, e.g. a
         # client tool call cut in) has no content item to anchor it, so the
@@ -5942,6 +5963,8 @@ beta_text_block_param_adapter = TypeAdapter[Union[str, Iterable[BetaTextBlockPar
 
 async def message_block_params(
     content: Content,
+    *,
+    reasoning_as_think_tag: bool = False,
 ) -> list[MessageBlockParam]:
     if isinstance(content, ContentText):
         text = content.text or NO_CONTENT
@@ -5993,7 +6016,10 @@ async def message_block_params(
 
         # if it's not in there then this is reasoning that is coming from another
         # system (e.g. in an agent handoff) so we turn it into normal text
-        return [TextBlockParam(type="text", text=content.text)]
+        text = (
+            reasoning_to_think_tag(content) if reasoning_as_think_tag else content.text
+        )
+        return [TextBlockParam(type="text", text=text)]
 
     elif isinstance(content, ContentToolUse):
         # Check if result was cleared during compaction
