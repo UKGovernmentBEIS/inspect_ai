@@ -45,7 +45,7 @@ from inspect_ai.util._checkpoint.config import CheckpointDisabled
 
 def _local(parent: str, name: str) -> str:
     """The plain local path ``eval_checkpoints_dir`` gives on this platform."""
-    return os.path.join(os.getcwd(), f"{parent}/{name}")
+    return os.path.join(os.path.abspath(parent), name)
 
 
 def test_eval_checkpoints_dir_strips_eval_suffix() -> None:
@@ -292,16 +292,19 @@ def test_backslash_log_name_maps_as_on_main() -> None:
     )
 
 
-def test_parent_segment_is_left_for_the_os() -> None:
-    """A ``..`` in a local location is kept, so a link before it is followed.
+def test_parent_segment_resolves_through_a_link_as_the_os_does(
+    tmp_path: Path,
+) -> None:
+    """A ``..`` after a link names the link target's parent, as the OS reads it.
 
-    The OS resolves the path as earlier versions' file I/O did.
+    Restic collapses ``..`` by name, so the path is resolved first and every
+    step reaches the same directory.
     """
-    if os.name == "nt":
-        pytest.skip("POSIX path spelling")
-    assert (
-        eval_checkpoints_dir("/logs/link/../x.eval", None)
-        == "/logs/link/../x.checkpoints"
+    (tmp_path / "real" / "sub").mkdir(parents=True)
+    _link_or_skip(tmp_path / "link", tmp_path / "real" / "sub")
+    location = os.path.join(tmp_path, "link", os.pardir, "x.eval")
+    assert eval_checkpoints_dir(location, None) == os.path.join(
+        os.path.realpath(tmp_path / "real"), "x.checkpoints"
     )
 
 
@@ -1240,9 +1243,9 @@ async def test_raw_file_uri_log_dir_with_a_hash_fails_before_the_solver(
 ) -> None:
     """A ``file://`` log dir holding a raw ``#`` fails the task loudly.
 
-    ``local_path`` drops everything after ``#``, so the checkpoints dir is
-    the decoded path, where the recorder already wrote the log as a file.
-    The task fails before the solver runs, and the log file is kept.
+    ``local_path`` drops everything after ``#``, which would make the
+    decoded path (where the recorder already wrote the log as a file) the
+    checkpoints dir. The task fails before the solver runs.
     """
     attempts_file = tmp_path / "attempts.txt"
     (log,) = await eval_async(
@@ -1251,9 +1254,65 @@ async def test_raw_file_uri_log_dir_with_a_hash_fails_before_the_solver(
         log_dir=f"file://{tmp_path.as_posix()}/logs#1",
     )
     assert log.status == "error"
-    assert log.error is not None and "not a directory" in log.error.message
+    assert log.error is not None and "raw '#'" in log.error.message
     assert not attempts_file.exists()
-    assert (tmp_path / "logs").is_file()
+
+
+@pytest.mark.parametrize("delimiter", ["#", "?"])
+async def test_file_uri_location_cut_by_a_raw_delimiter_leaves_its_parent_alone(
+    tmp_path: Path, delimiter: str
+) -> None:
+    """A ``file://`` checkpoints location whose name a raw delimiter would cut is refused.
+
+    Decoded, the location would name its parent, which retention would then
+    delete. The task fails before the solver runs and the parent is kept.
+    """
+    parent = tmp_path / "ck"
+    parent.mkdir()
+    (parent / "keep").write_text("keep")
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(
+            str(attempts_file), ["s"], [], f"{parent.as_uri()}{delimiter}x"
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )
+    assert log.status == "error"
+    assert log.error is not None and "raw '#' or '?'" in log.error.message
+    assert not attempts_file.exists()
+    assert sorted(p.name for p in parent.iterdir()) == ["keep"]
+
+
+async def test_log_dir_with_a_parent_segment_after_a_link_resumes(
+    tmp_path: Path,
+) -> None:
+    """A log dir holding ``..`` after a link checkpoints and resumes in one place.
+
+    The log, the checkpoint files and restic's data all go beside the link
+    target's parent, where the OS resolves the log dir.
+    """
+    real = tmp_path / "real"
+    (real / "sub").mkdir(parents=True)
+    _link_or_skip(tmp_path / "link", real / "sub")
+    log_dir = os.path.join(tmp_path, "link", os.pardir)
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"]),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert log.status == "error"
+    (first,) = real.glob("*.checkpoints")
+    assert list(first.glob("s__1/ckpt-*.json"))
+    assert list(first.glob("s__1/restic/*"))
+    assert not list(tmp_path.glob("*.checkpoints"))
+
+    (retried,) = await eval_retry_async(log, log_dir=log_dir)
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+    assert sorted(real.glob("*.checkpoints")) == [first]
+    assert not list(tmp_path.glob("*.checkpoints"))
 
 
 async def test_file_uri_log_dir_keeps_a_uri_like_sample_id_literal(

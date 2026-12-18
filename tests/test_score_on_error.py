@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import anyio
+import pytest
 from test_helpers.utils import failing_solver_deterministic, identity_solver
 
 from inspect_ai import Task, eval
@@ -469,3 +470,26 @@ def test_eval_log_sample_source_no_resume_when_sidecar_absent(tmp_path: Path) ->
     result = anyio.run(call)
     assert isinstance(result, PreviousError)
     assert result.sample.error is not None
+
+
+@pytest.mark.parametrize("change", ["resized", "shuffled_without_ids"])
+def test_eval_log_sample_source_withholds_prior_location_for_an_unstable_dataset(
+    change: str,
+) -> None:
+    # resume keys on (id, epoch), so a dataset whose sample identity cannot
+    # be trusted gets no prior location, and so no startup copy, even with a
+    # prior log location to copy checkpoints from
+    log = eval(_make_task([True]), score_on_error=True, fail_on_error=False)[0]
+    assert log.location
+    if change == "resized":
+        dataset = MemoryDataset([Sample(input="a"), Sample(input="b")])
+    else:
+        dataset = MemoryDataset([Sample(input="a")], shuffled=True)
+
+    source = eval_log_sample_source(log, None, dataset, log.location)
+
+    assert source.prior_log_location is None
+    stable = eval_log_sample_source(
+        log, None, MemoryDataset([Sample(id=1, input="a")]), log.location
+    )
+    assert stable.prior_log_location == log.location

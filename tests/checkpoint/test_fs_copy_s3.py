@@ -459,15 +459,24 @@ async def test_hashed_sample_dir_round_trips_through_s3(
 
 
 async def test_copy_resume_payloads_local_destination_writes_validated_names(
-    tmp_path: Path, mock_s3: None
+    tmp_path: Path, mock_s3: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A local destination receives the validated strings, not decoded ones.
 
     ``%2e%2e`` is a legal, contained key segment; it must not reach the OS
-    as ``..``.
+    as ``..``. Each payload is downloaded with ``get_file``, the managed S3
+    download, rather than buffered through memory.
     """
     source_eval = f"{S3_BUCKET}/{tmp_path.name}.checkpoints"
     dest_eval = tmp_path / "root" / "new-eval.checkpoints"
+    downloads: list[str] = []
+    real_get_file = AsyncFilesystem.get_file
+
+    async def get_file(self: AsyncFilesystem, remote: str, local: str) -> None:
+        downloads.append(remote.removeprefix(f"{source_eval}/"))
+        await real_get_file(self, remote, local)
+
+    monkeypatch.setattr(AsyncFilesystem, "get_file", get_file)
 
     async with AsyncFilesystem() as fs:
         await _put(fs, f"{source_eval}/s__0/restic/host/config", b"cfg")
@@ -485,6 +494,11 @@ async def test_copy_resume_payloads_local_destination_writes_validated_names(
     assert literal.read_bytes() == b"evil"
     assert (dest_eval / "%2e%2e" / "x__1" / "ckpt-00001.json").exists()
     _assert_nothing_outside(dest_eval)
+    assert sorted(downloads) == [
+        "%2e%2e/x__1/ckpt-00001.json",
+        "s__0/%2e%2e/%2e%2e/%2e%2e/escape",
+        "s__0/restic/host/config",
+    ]
 
 
 async def test_copy_payload_files_local_source_reads_listed_names(

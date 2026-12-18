@@ -240,7 +240,8 @@ async def test_copy_resume_payloads_refuses_links_in_source(
     """A link at a file or directory of the source tree fails the copy.
 
     A link directly in the source eval dir is refused before it is known to
-    name a directory, so one to a file or to nothing fails too.
+    name a directory, so one to a file or to nothing fails too. The sample
+    holding the link writes no payload, whatever another sample has copied.
     """
     outside = tmp_path / "outside"
     _build_payload(outside, checkpoint_ids=[1])
@@ -262,11 +263,15 @@ async def test_copy_resume_payloads_refuses_links_in_source(
             at.unlink()
         _symlink(at, outside.joinpath(*Path(link).parts[1:]))
 
+    dest_eval = tmp_path / "new.checkpoints"
     with pytest.raises(UnsafePathError, match="it is a link"):
         await copy_resume_payloads(
             source_eval_dir=str(source_eval),
-            destination_eval_dir=str(tmp_path / "new.checkpoints"),
+            destination_eval_dir=str(dest_eval),
         )
+    offending = "s3__1" if link in ("dangling", "file_target") else link.split("/")[0]
+    assert not [p for p in (dest_eval / offending).rglob("*") if p.is_file()]
+    assert not (dest_eval / offending).is_symlink()
 
 
 async def test_copy_resume_payloads_refuses_junction_at_source_sample_slot(

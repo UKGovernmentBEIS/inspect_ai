@@ -649,6 +649,24 @@ async def test_ensure_refuses_unsafe_existing_dir(
     assert list(outside.iterdir()) == []
 
 
+@pytest.mark.skipif(os.name != "posix", reason="owners are checked on POSIX")
+async def test_ensure_checks_the_owner_only_of_existing_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dirs that provisioning creates are used whatever owner they report.
+
+    Every dir here reports another owner, as on storage with mapped
+    ownership; none existed before, so none is refused.
+    """
+    eval_dir = tmp_path / "a.checkpoints"
+    monkeypatch.setattr(os, "geteuid", lambda: tmp_path.stat().st_uid + 1)
+
+    sample_dir = await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0)
+
+    assert Path(sample_dir) == eval_dir / "s__0"
+    assert Path(sample_dir).is_dir()
+
+
 async def test_escaped_file_uri_log_dir_is_checked_where_it_is_provisioned(
     tmp_path: Path,
 ) -> None:
