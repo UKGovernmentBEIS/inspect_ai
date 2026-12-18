@@ -1447,6 +1447,29 @@ def test_hf_task_refuses_template_fields_with_steps(
         _hf_tasks(monkeypatch, tmp_path, solvers, scorers)
 
 
+@pytest.mark.parametrize("field", ["{row[name]}", "{a[/b]}"])
+def test_hf_task_refusal_prints_the_field_in_the_cli(monkeypatch, tmp_path, field):
+    import io
+
+    import rich
+    from rich.console import Console
+
+    from inspect_ai._util.error import PrerequisiteError, exception_hook
+
+    with pytest.raises(PrerequisiteError) as ex:
+        _hf_tasks(
+            monkeypatch,
+            tmp_path,
+            [{"name": "prompt_template", "args": {"template": f"{field} {{prompt}}"}}],
+            [{"name": "match"}],
+        )
+    output = io.StringIO()
+    monkeypatch.setattr(rich, "_console", Console(file=output, width=1000))
+    exception_hook()(PrerequisiteError, ex.value, None)
+    printed = output.getvalue()
+    assert f"replacement field '{field}' has an attribute or index step" in printed
+
+
 def test_hf_task_refuses_a_template_that_does_not_parse(monkeypatch, tmp_path):
     from inspect_ai._util.error import PrerequisiteError
 

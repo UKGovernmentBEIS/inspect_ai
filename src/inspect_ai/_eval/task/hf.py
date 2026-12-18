@@ -17,6 +17,7 @@ from pydantic import (
     ValidationError,
 )
 from pydantic_core import PydanticCustomError
+from rich.markup import escape
 
 from inspect_ai._eval.task import Task
 from inspect_ai._eval.task.epochs import Epochs
@@ -272,8 +273,12 @@ def _printable(text: str) -> str:
 
 
 def _spec_error(message: str) -> PrerequisiteError:
-    """An error whose Hub-supplied task and argument names stay on one line."""
-    return PrerequisiteError(_printable(message))
+    """An error that shows Hub-supplied text as written, on one line.
+
+    The CLI prints a `PrerequisiteError` message as Rich markup, so markup in
+    `message` is escaped.
+    """
+    return PrerequisiteError(escape(_printable(message)))
 
 
 def _hf_spec_args(
