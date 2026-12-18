@@ -621,12 +621,13 @@ def responses_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None
         isinstance(tool, Mapping) and tool.get("type") == "mcp" for tool in tools
     ):
         raise ValueError(
-            "extra_body['tools'] has a remote MCP server, which Inspect does not "
-            "send. Pass the server to generate with mcp_server_http() instead. "
-            "By default its tool calls run in Inspect, under any approval policy. "
-            'execution="remote" has the provider run them, which works only on '
-            "providers that support remote MCP and while no approval policy is "
-            "active."
+            "Inspect blocks remote MCP servers in extra_body['tools'] because they "
+            "bypass approval policies and auth header redaction in logs. Pass the "
+            "server as a tool using mcp_server_http() instead. By default, Inspect "
+            "calls the MCP server itself, so any approval policy applies to those "
+            "calls. To have the model provider call the server instead, set "
+            'execution="remote". This works only if the provider\'s API can call '
+            "MCP servers itself and no approval policy is active."
         )
     return extra_body
 

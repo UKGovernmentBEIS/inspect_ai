@@ -290,7 +290,9 @@ async def test_raw_remote_mcp_in_extra_body_refused(
             if policy
             else nullcontext()
         ):
-            with pytest.raises(ValueError, match="remote MCP server") as ex:
+            with pytest.raises(
+                ValueError, match=r"blocks remote MCP servers in extra_body"
+            ) as ex:
                 await model.generate(
                     "Search the MCP spec.",
                     config=GenerateConfig(extra_body=raw_mcp_extra_body(container)),
