@@ -32,9 +32,11 @@ from inspect_ai._util.constants import DESERIALIZING
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.metadata import MT, metadata_as
 from inspect_ai._util.registry import (
+    ARG_DECODER_KEY,
     RegistryInfo,
     create_registry_object,
     is_registry_object,
+    register_arg_decoder,
     registry_add,
     registry_info,
     registry_name,
@@ -406,6 +408,37 @@ class SampleScore(BaseModel):
 ValueToFloat = Callable[[Value], float]
 """Function used by metrics to translate from a Score value to a float value."""
 
+VALUE_TO_FLOAT_DECODER = "value_to_float"
+"""Name under `ARG_DECODER_KEY` of the decoder that rebuilds a converter."""
+
+VALUE_TO_FLOAT_ARG_KEYS = ("correct", "incorrect", "partial", "noanswer")
+"""Keyword names that `value_to_float()` records and its decoder reads."""
+
+
+UNREPLAYABLE_SENTINEL_KEY = "__inspect_unreplayable_sentinel__"
+"""Recorded sentinel value whose original cannot be compared after a log round trip."""
+
+
+def _replayable_sentinel(value: Any) -> bool:
+    """Whether a sentinel survives a saved log round trip with the same comparison."""
+    if value is None or type(value) in (str, int, float, bool):
+        return True
+    if type(value) is dict:
+        if UNREPLAYABLE_SENTINEL_KEY in value:
+            return False
+        return all(
+            isinstance(key, str) and _replayable_sentinel(item)
+            for key, item in value.items()
+        )
+    return False
+
+
+def _recorded_sentinel(value: Any) -> Any:
+    """A sentinel as saved in the log, tagged to refuse replay when it cannot be compared."""
+    if _replayable_sentinel(value):
+        return value
+    return {UNREPLAYABLE_SENTINEL_KEY: type(value).__name__}
+
 
 def value_to_float(
     correct: Value = CORRECT,
@@ -436,6 +469,12 @@ def value_to_float(
     returned function to the elements of list and dict values,
     so custom numeric sentinels also map matching elements
     inside those containers.
+
+    A list, tuple or mapping subclass sentinel is not rebuilt from a saved
+    log: score values are saved as JSON, where a tuple becomes a list and a
+    mapping subclass cannot be recorded. The sentinel is recorded as an
+    unreplayable marker and rebuilding such a converter raises
+    ``ValueError``.
 
     Args:
        correct (Value): Value that represents a correct answer (1)
@@ -472,7 +511,48 @@ def value_to_float(
         logger.warning(f"Unable to convert value to float: {value}")
         return 0.0
 
+    # recorded in logs as its arguments (not its name) so a log can rebuild it
+    params = dict(
+        correct=_recorded_sentinel(correct),
+        incorrect=_recorded_sentinel(incorrect),
+        partial=_recorded_sentinel(partial),
+        noanswer=_recorded_sentinel(noanswer),
+    )
+    setattr(
+        to_float,
+        "_repr_params_",
+        lambda: {ARG_DECODER_KEY: VALUE_TO_FLOAT_DECODER, "params": params},
+    )
     return to_float
+
+
+def _value_to_float_from_args(params: dict[str, Any]) -> ValueToFloat:
+    """Rebuild a converter recorded by `value_to_float()` from its arguments.
+
+    Requires exactly the four recorded parameters and replayable sentinel
+    values, so an untrusted log cannot pass anything else to the constructor.
+    A list, tuple or mapping subclass sentinel is rejected: score values are
+    saved as JSON, so replaying that comparison can change the metric in
+    either direction.
+    """
+    if set(params) != set(VALUE_TO_FLOAT_ARG_KEYS):
+        raise ValueError(
+            "a recorded value_to_float() in a saved log must have exactly the "
+            f"parameters {', '.join(VALUE_TO_FLOAT_ARG_KEYS)}"
+        )
+    for key in VALUE_TO_FLOAT_ARG_KEYS:
+        if not _replayable_sentinel(params[key]):
+            raise ValueError(
+                f"value_to_float() sentinel '{key}' cannot be compared faithfully "
+                "across a saved log round trip: score values and parameters are "
+                "saved as JSON, which does not preserve tuples, lists, or mapping "
+                "subclasses. Use scalar sentinels or plain dictionaries of "
+                "scalars, or recompute from the original task."
+            )
+    return value_to_float(**params)
+
+
+register_arg_decoder(VALUE_TO_FLOAT_DECODER, _value_to_float_from_args)
 
 
 @runtime_checkable
