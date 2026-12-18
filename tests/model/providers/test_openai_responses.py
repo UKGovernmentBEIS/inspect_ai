@@ -1949,6 +1949,107 @@ def test_completion_params_no_error_when_computer_tool_and_store_true():
     assert "store" not in params or params["store"] is not False
 
 
+@pytest.mark.parametrize(
+    ("model_name", "config", "verbatim", "responses_store", "sent_as", "store"),
+    [
+        # the native computer tool is sent, and it requires store
+        ("gpt-5.4", {}, False, None, "computer", None),
+        # internal_tools=False keeps the tool a function: nothing requires store
+        ("gpt-5.4", {"internal_tools": False}, False, None, "function", False),
+        # a model without native computer use gets a function too
+        ("gpt-5.1", {}, False, None, "function", False),
+        # a verbatim function declaration is sent as given
+        ("gpt-5.4", {}, True, None, "function", False),
+        # the eval's own store setting stands when the tool is a function
+        ("gpt-5.1", {}, False, False, "function", False),
+    ],
+    ids=["native", "internal-tools-off", "no-native-support", "verbatim", "store-off"],
+)
+async def test_store_is_forced_only_when_the_native_computer_tool_is_sent(
+    model_name: str,
+    config: dict[str, Any],
+    verbatim: bool,
+    responses_store: bool | None,
+    sent_as: str,
+    store: bool | None,
+) -> None:
+    """computer() overrides store only when it is sent as OpenAI's computer tool."""
+    from unittest.mock import MagicMock
+
+    from openai._types import NOT_GIVEN
+
+    from inspect_ai.model._openai_responses import RESPONSES_VERBATIM
+    from inspect_ai.model._providers.openai_responses import generate_responses
+    from inspect_ai.model._providers.util.hooks import HttpxHooks
+    from inspect_ai.tool._tool_params import ToolParams
+    from inspect_ai.tool._tools._computer._computer import (
+        _COMPUTER_TOOL_PARAMETERS,
+        is_computer_tool_info,
+    )
+    from inspect_ai.util._json import JSONSchema
+
+    function_declaration = {"type": "function", "name": "computer", "parameters": {}}
+    computer = ToolInfo(
+        name="computer",
+        description="Use the computer.",
+        parameters=ToolParams(
+            properties={
+                name: JSONSchema(type="string")
+                for name in sorted(_COMPUTER_TOOL_PARAMETERS)
+            }
+        ),
+        options={RESPONSES_VERBATIM: function_declaration} if verbatim else None,
+    )
+    assert is_computer_tool_info(computer)
+
+    class _Sent(Exception):
+        """Raised by the fake client once the request has been captured."""
+
+    captured: dict[str, Any] = {}
+
+    class _FakeResponses:
+        async def create(self, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            raise _Sent()
+
+    client: Any = SimpleNamespace(responses=_FakeResponses())
+    http_hooks = MagicMock(spec=HttpxHooks)
+    http_hooks.request = MagicMock(return_value=nullcontext("req_1"))
+    http_hooks.end_request = MagicMock(return_value=None)
+    model_info = _make_mock_model_info()
+    model_info.is_latest.return_value = False
+    model_info.has_reasoning_options.return_value = True
+
+    with pytest.raises(_Sent):
+        await generate_responses(
+            client=client,
+            http_hooks=http_hooks,
+            model_name=model_name,
+            input=[],
+            tools=[computer],
+            tool_choice="auto",
+            config=GenerateConfig(**config),
+            background=None,
+            service_tier=None,
+            prompt_cache_key=NOT_GIVEN,
+            prompt_cache_retention=NOT_GIVEN,
+            safety_identifier=NOT_GIVEN,
+            responses_store=responses_store,
+            synthesize_phase=False,
+            model_info=model_info,
+            batcher=None,
+        )
+
+    assert [tool["type"] for tool in captured["tools"]] == [sent_as]
+    if store is None:
+        # forced on: store is left to the API default and reasoning is replayed by id
+        assert "store" not in captured
+        assert "reasoning.encrypted_content" not in captured["include"]
+    else:
+        assert captured["store"] is store
+        assert "reasoning.encrypted_content" in captured["include"]
+
+
 def test_image_generation_round_trip():
     """Test that an image generation call round-trips through assistant message → input items."""
     from openai.types.responses.response_output_item import ImageGenerationCall
