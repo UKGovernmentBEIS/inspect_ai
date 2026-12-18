@@ -83,6 +83,20 @@ async def drop_orphan_snapshots(
         )
 
 
+async def prune_unreferenced_data(restic: Path, repo: str, password: str) -> None:
+    """Delete every blob in ``repo`` that no remaining snapshot references.
+
+    Forgetting a snapshot removes only its snapshot file, so without this
+    its data stays readable to anyone who holds the repo and its password
+    (``restic recover``).
+    """
+    # `--max-unused 0` also repacks partly used packs; restic's default
+    # leaves up to 5% of the repo unused
+    await _run_restic(
+        [str(restic), "-r", repo, "prune", "--max-unused", "0"], password=password
+    )
+
+
 async def _run_restic(
     command: list[str], *, password: str
 ) -> subprocess.CompletedProcess[bytes]:
