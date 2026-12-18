@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 from typing import Awaitable, Callable
 
 from inspect_ai._util.content import (
@@ -21,10 +22,12 @@ from inspect_ai.model._chat_message import ChatMessage, ChatMessageAssistant
 
 logger = logging.getLogger(__name__)
 
-# Set once loading the tiktoken encoding has failed (e.g. offline host with
-# an empty cache), so later calls estimate directly instead of retrying a
-# download that times out on every token count.
-_o200k_load_failed = False
+# When loading the tiktoken encoding fails (e.g. offline host with an empty
+# cache), remember when to retry so later calls estimate directly instead of
+# retrying a download that times out on every token count, while still
+# recovering tokenizer-based counts if connectivity returns.
+_o200k_retry_at: float | None = None
+_O200K_RETRY_COOLDOWN_SECONDS = 300.0
 
 # Type alias for media content
 MediaContent = ContentImage | ContentAudio | ContentVideo | ContentDocument
@@ -131,22 +134,25 @@ def count_text_tokens(text: str) -> int:
     (~4 characters per token) and counts CJK text at about one token per
     character (3 bytes each).
     """
-    global _o200k_load_failed
-    if not _o200k_load_failed:
+    global _o200k_retry_at
+    if _o200k_retry_at is None or time.monotonic() >= _o200k_retry_at:
         try:
             import tiktoken
 
             enc = tiktoken.get_encoding("o200k_base")
         except Exception as ex:
-            _o200k_load_failed = True
+            _o200k_retry_at = time.monotonic() + _O200K_RETRY_COOLDOWN_SECONDS
             warn_once(
                 logger,
                 "Could not load the tiktoken o200k_base encoding "
                 f"({type(ex).__name__}); estimating token counts from text "
-                "length instead. Pre-populate the tiktoken cache "
-                "(TIKTOKEN_CACHE_DIR) for exact counts on offline hosts.",
+                "length instead; loading will be retried after a "
+                f"{int(_O200K_RETRY_COOLDOWN_SECONDS)}s cooldown. "
+                "Pre-populate the tiktoken cache (TIKTOKEN_CACHE_DIR) "
+                "for exact counts on offline hosts.",
             )
         else:
+            _o200k_retry_at = None
             token_count = len(enc.encode(text, disallowed_special=()))
             return max(1, int(token_count * 1.1))
     return max(1, math.ceil(len(text.encode("utf-8", errors="replace")) / 3))
