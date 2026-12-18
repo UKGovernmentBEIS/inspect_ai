@@ -294,6 +294,17 @@ def test_file_uri_with_localhost_or_drive_authority_is_accepted() -> None:
         )
 
 
+@pytest.mark.parametrize("prefix", ["file://C:", "file:///C:"])
+def test_windows_listed_file_uri_keeps_its_drive(prefix: str) -> None:
+    """A Windows listing name, with the drive as host or after ``///``, keeps it."""
+    if os.name != "nt":
+        pytest.skip("drive paths are Windows only")
+    assert (
+        eval_checkpoints_dir(f"{prefix}/logs/a b/x.json", None)
+        == "C:\\logs\\a b\\x.json.checkpoints"
+    )
+
+
 def test_file_uri_with_drive_authority_is_refused_on_posix() -> None:
     """Outside Windows a drive-like host is a host, so the URI is refused."""
     if os.name == "nt":
