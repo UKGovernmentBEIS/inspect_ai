@@ -2,11 +2,12 @@ import inspect
 from dataclasses import dataclass, field
 from logging import getLogger
 from pathlib import Path
-from string import ascii_uppercase
+from string import Formatter, ascii_uppercase
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import yaml
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -15,6 +16,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
 )
+from pydantic_core import PydanticCustomError
 
 from inspect_ai._eval.task import Task
 from inspect_ai._eval.task.epochs import Epochs
@@ -78,11 +80,44 @@ class HFScorer(BaseModel):
     """Checked when the scorer is created from the task."""
 
 
+def _plain_fields(template: str) -> str:
+    """Check that every replacement field in `template` is a plain name.
+
+    Fields nested in format specs (`{x:{width}}`) are checked too.
+    Conversions (`!r`) and format specs are allowed; attribute and index
+    steps (`{x.y}`, `{x[0]}`) are not.
+
+    Raises:
+        PydanticCustomError: `template` is not a valid format string, or
+            a replacement field in it has an attribute or index step.
+    """
+    try:
+        fields = list(Formatter().parse(template))
+    except ValueError as ex:
+        raise PydanticCustomError(
+            "template_syntax", "it is not a valid template: {error}", {"error": ex}
+        ) from None
+    for _, name, spec, _ in fields:
+        if name is not None and ("." in name or "[" in name):
+            raise PydanticCustomError(
+                "template_field",
+                "replacement field '{field}' has an attribute or index step "
+                "(eval.yaml templates can only use plain field names)",
+                {"field": "{" + name + "}"},
+            )
+        if spec:
+            _plain_fields(spec)
+    return template
+
+
+HFTemplate = Annotated[str, AfterValidator(_plain_fields)]
+"""A template argument in an `eval.yaml`: a string whose fields are plain names."""
+
 HF_SOLVER_ARGS: dict[str, dict[str, Any]] = {
-    "prompt_template": {"template": str},
-    "system_message": {"template": str},
-    "user_message": {"template": str},
-    "chain_of_thought": {"template": str},
+    "prompt_template": {"template": HFTemplate},
+    "system_message": {"template": HFTemplate},
+    "user_message": {"template": HFTemplate},
+    "chain_of_thought": {"template": HFTemplate},
     "use_tools": {},
     "generate": {
         "max_tokens": int,
@@ -94,9 +129,12 @@ HF_SOLVER_ARGS: dict[str, dict[str, Any]] = {
         "frequency_penalty": FiniteFloat,
         "presence_penalty": FiniteFloat,
     },
-    "self_critique": {"critique_template": str, "completion_template": str},
+    "self_critique": {
+        "critique_template": HFTemplate,
+        "completion_template": HFTemplate,
+    },
     "multiple_choice": {
-        "template": str,
+        "template": HFTemplate,
         "cot": bool,
         "multiple_correct": bool,
         "max_tokens": int,
@@ -105,7 +143,7 @@ HF_SOLVER_ARGS: dict[str, dict[str, Any]] = {
 """Arguments an `eval.yaml` may pass to each solver, with their types."""
 
 _MODEL_GRADED_ARGS: dict[str, Any] = {
-    "template": str,
+    "template": HFTemplate,
     "instructions": str,
     "grade_pattern": str,
     "include_history": bool,
@@ -234,7 +272,8 @@ def _hf_spec_args(
         PrerequisiteError: An argument name is not a string, an argument is
             not in the schema, its value does not have the schema's type, or
             a string in it is not valid Unicode (an unpaired surrogate from a
-            YAML escape).
+            YAML escape). A template's replacement fields must be plain
+            names (see `HFTemplate`).
     """
     for arg, value in args.items():
         if not isinstance(arg, str):
