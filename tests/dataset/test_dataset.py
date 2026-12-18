@@ -196,6 +196,41 @@ def test_file_dataset_url_query_uses_path_extension(
 
 
 @pytest.mark.parametrize(
+    ("file", "reader", "file_argument"),
+    [
+        (r"C:\Users\alice\run#1\data.csv", "csv_dataset", "csv_file"),
+        ("s3://my-bucket/run#1/data.json", "json_dataset", "json_file"),
+        ("s3://my-bucket/run?v=1/data.jsonl", "json_dataset", "json_file"),
+        ("/tmp/dir?x/data.tsv", "csv_dataset", "csv_file"),
+    ],
+)
+def test_file_dataset_hash_or_question_in_earlier_segment(
+    file: str,
+    reader: str,
+    file_argument: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = object()
+    mock_reader = Mock(return_value=expected)
+    monkeypatch.setattr(f"inspect_ai.dataset._sources.file.{reader}", mock_reader)
+
+    assert file_dataset(file) is expected
+    assert mock_reader.call_args.kwargs[file_argument] == file
+
+
+def test_file_dataset_reads_csv_under_hash_directory(tmp_path: Path) -> None:
+    hash_dir = tmp_path / "dir#1"
+    hash_dir.mkdir()
+    csv_file = hash_dir / "data.csv"
+    csv_file.write_text("input,target\nhello,world\n", encoding="utf-8")
+
+    dataset = file_dataset(str(csv_file))
+
+    assert len(dataset) == 1
+    assert dataset[0].input == "hello"
+
+
+@pytest.mark.parametrize(
     ("suffix", "delimiter"),
     [(".csv", None), (".tsv", "\t"), (".tab", "\t")],
 )
