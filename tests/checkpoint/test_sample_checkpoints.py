@@ -1053,6 +1053,29 @@ async def test_delete_refuses_local_uri_before_deleting(
     assert staging.is_dir()
 
 
+@pytest.mark.parametrize("log_name", ["x.eval", "..eval"])
+async def test_local_delete_leaves_staging_alone(tmp_path: Path, log_name: str) -> None:
+    """Deleting a local sample dir neither computes nor clears staging.
+
+    Staging belongs to S3 destinations only, so a log name with no usable
+    staging name (``.``) does not stop the delete.
+    """
+    eval_dir = tmp_path / "x.checkpoints"
+    sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
+    (sample_dir / "ckpt-00001.json").write_text("{}")
+    log_location = str(tmp_path / log_name)
+    staging = None
+    if log_name == "x.eval":
+        staging = Path(staging_dir_module.sample_staging_dir(log_location, "s", 0))
+        staging.mkdir(parents=True)
+
+    await delete_sample_checkpoints_dir(
+        str(eval_dir), "s", 0, log_location=log_location
+    )
+    assert not sample_dir.exists()
+    assert staging is None or staging.is_dir()
+
+
 @pytest.mark.parametrize("slot", ["in_sample", "sample"])
 async def test_delete_removes_junction_not_its_target(
     tmp_path: Path, slot: str

@@ -27,7 +27,7 @@ import anyio.to_thread
 from inspect_ai._util.appdirs import inspect_cache_dir
 from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import local_path
-from inspect_ai._util.log_layout import is_single_component, log_file_stem
+from inspect_ai._util.log_layout import is_single_component, log_basename
 from inspect_ai._util.nofollow import UnsafePathError, ensure_dir, is_link
 
 from .._async_fs import check_adoptable_dir
@@ -150,7 +150,7 @@ def context_dir(sample_root: str) -> str:
 
 
 def _eval_staging_dir(log_location: str) -> str:
-    """The eval staging dir: the log's name as written, under the user cache.
+    """The eval staging dir: the log's basename, under the user cache.
 
     The cache dir is not created here; ``ensure_dir`` creates it.
 
@@ -158,7 +158,7 @@ def _eval_staging_dir(log_location: str) -> str:
         ValueError: The log's name is not one local path component, so it
             would not name its own dir under the cache.
     """
-    stem = log_file_stem(log_location)
+    stem = log_basename(log_location)
     if not is_single_component(stem):
         raise ValueError(
             f"Log name {stem!r} is not a single local path component, so it "

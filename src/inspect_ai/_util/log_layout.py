@@ -117,29 +117,22 @@ def log_basename(log_location: str) -> str:
     return base
 
 
-def _strip_log_suffixes(base: str) -> str:
-    base = base[: -len(_LOG_SUFFIX)] if base.endswith(_LOG_SUFFIX) else base
-    if base.endswith(_RECOVERED_SUFFIX):
-        base = base[: -len(_RECOVERED_SUFFIX)]
-    return base
-
-
 def eval_checkpoints_dir(
     log_location: str, override_root: str | None, base_dir: str | None = None
 ) -> str:
     """Compute the eval checkpoints dir path.
 
-    Strips a trailing ``.eval`` from the log basename and appends
-    ``.checkpoints``. Parent is ``override_root`` (the *evals
-    checkpoints dir*) if provided, else the log's directory. A local log
-    location or override becomes a plain absolute path first (see
-    :func:`_plain_local_path`; a relative one is resolved against
-    ``base_dir``, or the current directory), so checkpoint files, restic
-    and every other checkpoint step use the same directory. Other
-    locations are kept as given. Any trailing slash on a remote parent is
-    stripped so the join never produces an empty path segment (which S3
-    honors literally as an extra "directory"). The log's file name is used
-    as written.
+    Strips a trailing ``.eval`` from the log basename (see
+    :func:`log_basename`) and appends ``.checkpoints``. Parent is
+    ``override_root`` (the *evals checkpoints dir*) if provided, else the
+    log's directory. A local log location or override becomes a plain
+    absolute path first (see :func:`_plain_local_path`; a relative one is
+    resolved against ``base_dir``, or the current directory), so checkpoint
+    files, restic and every other checkpoint step use the same directory.
+    A ``file://`` log is decoded before its name is taken. Other locations
+    are kept as given. Any trailing slash on a remote parent is stripped so
+    the join never produces an empty path segment (which S3 honors
+    literally as an extra "directory").
 
     Raises:
         ValueError: A local checkpoints dir path holds ``::``, which fsspec
@@ -147,13 +140,13 @@ def eval_checkpoints_dir(
             ``local://``, or names a host; or a remote log's name is not a
             single local path component under a local checkpoints dir.
     """
-    name = f"{log_file_stem(log_location)}.checkpoints"
-    log_is_local = is_local_location(log_location)
-    parent = override_root or (
-        os.path.dirname(_plain_local_path(log_location, base_dir))
-        if log_is_local
-        else log_location.rstrip("/").rsplit("/", 1)[0]
+    log = (
+        _plain_local_path(log_location, base_dir)
+        if is_local_location(log_location)
+        else log_location
     )
+    name = f"{log_basename(log)}.checkpoints"
+    parent = override_root or _log_dir(log)
     if not is_local_location(parent):
         return f"{parent.rstrip('/')}/{name}"
     if not is_single_component(name):
@@ -191,17 +184,16 @@ def is_single_component(name: str, pathmod: ModuleType = os.path) -> bool:
     )
 
 
-def log_file_stem(location: str) -> str:
-    """The log's file name as written in ``location``, log suffixes stripped.
+def _log_dir(log: str) -> str:
+    """The directory of ``log``, a plain absolute path or a remote URI.
 
-    A plain local path's name is its native basename; a URI's is its last
-    ``/`` segment, undecoded. Distinct stored names give distinct stems.
+    As :func:`dirname`, which also splits a POSIX name at a backslash, so
+    the companion stays where earlier versions put it. A log at a
+    filesystem root keeps that root.
     """
-    if url_protocol(location) is None:
-        name = os.path.basename(location.rstrip(os.sep))
-    else:
-        name = location.rstrip("/").rsplit("/", 1)[-1]
-    return _strip_log_suffixes(name)
+    if url_protocol(log) is None and basename(log) == os.path.basename(log):
+        return os.path.dirname(log)
+    return dirname(log)
 
 
 def _plain_local_path(location: str, base_dir: str | None) -> str:

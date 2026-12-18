@@ -244,6 +244,29 @@ async def test_hydrate_refuses_link_at_storage_dir_in_staging(
     assert sorted(p.name for p in outside.iterdir()) == ["kept"]
 
 
+async def test_hydrate_refuses_destination_neither_local_nor_s3(
+    cache_dir: Path,
+) -> None:
+    """A destination with no host path (not local, not S3) fails before provisioning."""
+    with pytest.raises(ValueError, match="is not supported"):
+        await hydrate(
+            config=ResolvedCheckpointConfig(trigger=Manual()),
+            log_location="gs://bucket/logs/foo.eval",
+            sample_id="s1",
+            epoch=0,
+            resume_checkpoint=None,
+        )
+    assert not (cache_dir / "checkpoints").exists()
+
+
+async def test_lookup_and_clear_leave_a_missing_cache_absent(cache_dir: Path) -> None:
+    """Computing staging paths and clearing an absent sample create nothing."""
+    _eval_staging_dir("/logs/foo.eval")
+    sample_staging_dir("/logs/foo.eval", "s1", 0)
+    await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
+    assert not (cache_dir / "checkpoints").exists()
+
+
 async def test_clear_removes_sample_dir(cache_dir: Path) -> None:
     sample_dir = Path(await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0))
     (sample_dir / "file").write_text("x")

@@ -165,7 +165,9 @@ async def _dir_names(base: str) -> list[str]:
     trailing slash.
 
     A local ``base`` is listed without following links: a link at ``base``
-    or among its entries raises ``UnsafePathError``.
+    or among its entries raises ``UnsafePathError``. Other non-directory
+    entries are ignored and never opened; special files are refused only
+    inside the copied sample dirs (see ``copy_payload_files``).
     """
     if is_local_path(base):
         uris = await anyio.to_thread.run_sync(_local_dir_names, base)

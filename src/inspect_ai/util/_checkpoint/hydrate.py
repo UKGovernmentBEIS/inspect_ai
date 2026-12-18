@@ -57,6 +57,7 @@ from shortuuid import uuid as shortuuid
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import get_async_filesystem
 from inspect_ai._util.file import file, local_path
+from inspect_ai._util.log_layout import is_local_location
 from inspect_ai._util.trace import trace_action, trace_message
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.event._event import Event
@@ -289,6 +290,15 @@ async def hydrate(
     new_eval_checkpoints_dir = eval_checkpoints_dir or eval_checkpoints_dir_for(
         log_location, config.checkpoints_location
     )
+    # restic and the working dirs need a host path: a local destination is
+    # used directly and an S3 one through local staging
+    if not is_local_location(new_eval_checkpoints_dir) and not is_remote_destination(
+        new_eval_checkpoints_dir
+    ):
+        raise ValueError(
+            f"Checkpoints dir {new_eval_checkpoints_dir} is not supported: use a "
+            "local path or an s3:// location."
+        )
     if not resume_checkpoint:
         _warn_if_sample_dir_renamed(sample_id)
     new_sample_checkpoints_dir = await ensure_sample_checkpoints_dir(

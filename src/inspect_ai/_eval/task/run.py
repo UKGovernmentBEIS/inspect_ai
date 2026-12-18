@@ -1,4 +1,5 @@
 import contextlib
+import os
 import sys
 import time
 from contextvars import Token
@@ -22,6 +23,7 @@ from typing import (
 )
 
 import anyio
+import anyio.to_thread
 from anyio.abc import TaskGroup
 from typing_extensions import Unpack
 
@@ -86,6 +88,7 @@ from inspect_ai._util.exception import (
     TerminateSampleError,
     TerminateTaskError,
 )
+from inspect_ai._util.file import local_path, url_protocol
 from inspect_ai._util.json import to_json_str_safe
 from inspect_ai._util.notgiven import NOT_GIVEN
 from inspect_ai._util.registry import (
@@ -1369,10 +1372,17 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                 sample_source.prior_log_location, checkpoint, eval_checkpoint, eval_wd
             )
             assert prior_checkpoints_dir is not None
-            await copy_resume_payloads(
-                source_eval_dir=prior_checkpoints_dir,
-                destination_eval_dir=eval_checkpoints_dir,
-            )
+            if await _names_existing_log(sample_source.prior_log_location):
+                await copy_resume_payloads(
+                    source_eval_dir=prior_checkpoints_dir,
+                    destination_eval_dir=eval_checkpoints_dir,
+                )
+            else:
+                py_logger.info(
+                    "Not resuming checkpoints: prior log location "
+                    f"{sample_source.prior_log_location} does not name an "
+                    "existing file."
+                )
         except Exception as ex:
             raise RuntimeError(
                 "checkpoint startup copy failed (from "
@@ -4954,3 +4964,15 @@ async def _finish_task_log(
         prune_unplanned=prune_unplanned,
         total_samples=total_samples,
     )
+
+
+async def _names_existing_log(location: str) -> bool:
+    """Whether a ``file://`` prior log location names an existing file.
+
+    A listed log's ``file://`` location can hold its path undecoded, so
+    decoding it can name another directory and, with it, another log's
+    checkpoints. Other locations are taken as given.
+    """
+    if url_protocol(location) != "file":
+        return True
+    return await anyio.to_thread.run_sync(os.path.isfile, local_path(location))
