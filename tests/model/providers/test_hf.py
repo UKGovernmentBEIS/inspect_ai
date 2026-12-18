@@ -18,6 +18,8 @@ from test_helpers.utils import (
 
 from inspect_ai._util._async import tg_collect
 from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
     ChatMessageUser,
     GenerateConfig,
     get_model,
@@ -472,6 +474,38 @@ async def test_hf_no_chat_template_keeps_default_special_tokens(
     assert tokenizer.tokenized[0][0] == 2
 
 
+@pytest.mark.parametrize(
+    ("messages", "expected_chat"),
+    [
+        (
+            [
+                ChatMessageUser(content="What is 1+1?"),
+                ChatMessageAssistant(content="1+1="),
+            ],
+            "<user>What is 1+1?</>\n<assistant>1+1=",
+        ),
+        (
+            [ChatMessageUser(content="What is 1+1?")],
+            "<user>What is 1+1?</>\n<assistant>",
+        ),
+    ],
+    ids=["prefilled", "not_prefilled"],
+)
+def test_hf_chat_continues_prefilled_assistant_message(
+    monkeypatch: pytest.MonkeyPatch,
+    messages: list[ChatMessage],
+    expected_chat: str,
+) -> None:
+    """A trailing assistant message is continued, not closed."""
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        api = _fake_hf_api_with_tokenizer(
+            provider, "fake-chat", _FakeModel(101), _FakeChatTokenizer()
+        )
+        chat = api.hf_chat(messages, [])
+
+    assert chat == expected_chat
+
+
 class _FakeStopStringCriteria:
     def __init__(self, tokenizer: Any, stop_strings: list[str]) -> None:
         self.stop_strings = tuple(stop_strings)
@@ -604,11 +638,34 @@ class _FakeBosTokenizer:
         return [f"{self.name}:{row}" for row in sequences.rows]
 
 
+class _FakeChatTokenizer:
+    """Renders `<role>content</>` turns."""
+
+    chat_template = "fake-template"
+    eos_token = "</>"
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        add_generation_prompt: bool = False,
+        continue_final_message: bool = False,
+        **kwargs: Any,
+    ) -> str:
+        chat = "\n".join(
+            f"<{m['role']}>{m['content']}{self.eos_token}" for m in messages
+        )
+        if continue_final_message:
+            return chat.removesuffix(self.eos_token)
+        if add_generation_prompt:
+            return f"{chat}\n<assistant>"
+        return chat
+
+
 def _fake_hf_api_with_tokenizer(
     provider: ModuleType,
     name: str,
     model: _FakeModel,
-    tokenizer: _FakeBosTokenizer,
+    tokenizer: _FakeBosTokenizer | _FakeChatTokenizer,
     **api_kwargs: Any,
 ) -> Any:
     setattr(
