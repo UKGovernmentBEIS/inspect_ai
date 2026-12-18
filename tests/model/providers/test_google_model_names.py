@@ -51,6 +51,7 @@ KNOWN_MODELS = [
     "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-4-neon",
+    "gemini-helium",
 ]
 
 NON_GENERATIVE_MODELS = [
@@ -113,6 +114,8 @@ def test_pro_codename_is_thinking_only() -> None:
         ("vertex/gemini-4-carbon", False),
         ("gemini-4-hydrogen", False),
         ("gemini-4-neon", False),
+        ("gemini-helium", True),
+        ("vertex/gemini-helium", True),
         ("gemini-3.1-flash-lite", True),
         ("gemini-3.1-flash-lite-preview", True),
         ("gemini-3.5-flash-lite", True),
@@ -166,6 +169,7 @@ def test_supports_minimal_thinking(model_name: str, expected: bool) -> None:
         ("gemini-4-carbon", (4,)),
         ("gemini-4-hydrogen", (4,)),
         ("gemini-4-neon", (4,)),
+        ("gemini-helium", None),
         ("gemini-3.8-flash", (3, 8)),
         ("gemini-3-pro", (3,)),
         ("gemini-2.5-flash-lite", (2, 5)),
@@ -268,6 +272,18 @@ def test_codename_context_window_resolves() -> None:
             "xhigh",
             "xhigh",
         ),
+        ("gemini-helium", "minimal", "minimal"),
+        ("gemini-helium", "low", "low"),
+        ("gemini-helium", "medium", "medium"),
+        ("gemini-helium", "high", "high"),
+        ("gemini-helium", "xhigh", "xhigh"),
+        ("gemini-helium", "max", "xhigh"),
+        ("gemini-helium", "none", None),
+        (
+            "projects/my-project/locations/us-central1/publishers/google/models/gemini-helium",
+            "xhigh",
+            "xhigh",
+        ),
         ("nimbus-preview", "minimal", "low"),
         ("gemini-3-pro", "low", "low"),
         ("gemini-3-pro", "medium", "medium"),
@@ -313,6 +329,7 @@ def test_gemini_is_latest(family: str, expected: bool) -> None:
         ("gemini-4-carbon", True, True, False),
         ("gemini-4-hydrogen", True, True, True),
         ("gemini-4-neon", True, True, True),
+        ("gemini-helium", True, True, True),
         ("gemini-4-pro", True, True, True),
         ("gemini-pro-latest", True, True, True),
         (
@@ -329,6 +346,12 @@ def test_gemini_is_latest(family: str, expected: bool) -> None:
         ),
         (
             "projects/my-project/locations/us-central1/publishers/google/models/gemini-4-neon",
+            True,
+            True,
+            True,
+        ),
+        (
+            "projects/my-project/locations/us-central1/publishers/google/models/gemini-helium",
             True,
             True,
             True,
