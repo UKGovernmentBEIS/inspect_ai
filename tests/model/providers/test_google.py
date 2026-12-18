@@ -1916,6 +1916,8 @@ def _chunk(
     finish_reason: FinishReason | None = None,
     token: bytes | None = None,
     usage: tuple[int, int, int] | None = None,
+    *,
+    index: int | None = 0,
 ) -> GenerateContentResponse:
     response = GenerateContentResponse(
         candidates=[
@@ -1923,7 +1925,7 @@ def _chunk(
                 content=Content(role="model", parts=parts),
                 finish_reason=finish_reason,
                 continuation_token=token,
-                index=0,
+                index=index,
             )
         ]
     )
@@ -1932,12 +1934,14 @@ def _chunk(
 
 async def _generate_streamed(
     legs: list[list[GenerateContentResponse]],
+    *,
+    streaming: bool | None = True,
 ) -> tuple[ModelOutput, Any, AsyncMock]:
     mock_stream = AsyncMock(side_effect=[_leg_chunks(leg) for leg in legs])
     mock_client = _create_mock_google_client(AsyncMock())
     mock_client.aio.models.generate_content_stream = mock_stream
     output, model_call = await _generate_with_client(
-        mock_client, model_args=dict(streaming=True)
+        mock_client, model_args=dict(streaming=streaming)
     )
     return output, model_call, mock_stream
 
@@ -2717,7 +2721,8 @@ async def test_streamed_continuation_citations(first_leg: str) -> None:
 
 
 @pytest.mark.anyio
-async def test_cut_off_stream_resumes_from_its_checkpoint() -> None:
+@pytest.mark.parametrize("index", [0, None], ids=["explicit-index", "missing-index"])
+async def test_cut_off_stream_resumes_from_its_checkpoint(index: int | None) -> None:
     """A stream that ends after a checkpoint with no finish reason is continued.
 
     The text after the checkpoint is dropped, since the next leg resumes from
@@ -2745,10 +2750,19 @@ async def test_cut_off_stream_resumes_from_its_checkpoint() -> None:
         output, model_call, mock_stream = await _generate_streamed(
             [
                 [
-                    _chunk([Part(text="kept")], token=b"t1", usage=(10, 2, 3)),
-                    _chunk([Part(text=" lost")], usage=(10, 4, 3)),
+                    _chunk(
+                        [Part(text="kept")], token=b"t1", usage=(10, 2, 3), index=index
+                    ),
+                    _chunk([Part(text=" lost")], usage=(10, 4, 3), index=index),
                 ],
-                [_chunk([Part(text=" rest")], FinishReason.STOP, usage=(20, 1, 0))],
+                [
+                    _chunk(
+                        [Part(text=" rest")],
+                        FinishReason.STOP,
+                        usage=(20, 1, 0),
+                        index=index,
+                    )
+                ],
             ]
         )
 
@@ -2776,6 +2790,45 @@ def _streamed_text(events: list[StreamEvent]) -> str:
         elif isinstance(event, StreamTextEvent):
             text += event.text
     return text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streaming", [True, None], ids=["forced", "auto"])
+async def test_streamed_candidates_without_index(streaming: bool | None) -> None:
+    events: list[StreamEvent] = []
+
+    async def collect(event: StreamEvent) -> None:
+        events.append(event)
+
+    observer = ModelStreamObserver(model="google/test", on_stream=collect)
+    with model_stream_observer(observer):
+        output, model_call, _ = await _generate_streamed(
+            [
+                [
+                    _chunk([Part(text="pong")], index=None),
+                    _chunk(
+                        [Part(text="", thought_signature=b"S")],
+                        FinishReason.STOP,
+                        usage=(7, 1, 0),
+                        index=None,
+                    ),
+                ]
+            ],
+            streaming=streaming,
+        )
+
+    assert output.completion == "pong"
+    assert _streamed_text(events) == "pong"
+    assert output.stop_reason == "stop"
+    assert model_call.response["candidates"][0]["finishReason"] == "STOP"
+    assert output.input_context_tokens == 7
+    assert output.usage is not None
+    assert output.usage.output_tokens == 1
+    assert output.usage.total_tokens == 8
+
+    stored = ModelOutput.model_validate_json(output.model_dump_json())
+    replayed = await content(MagicMock(), stored.message)
+    assert replayed.parts == [_signed("pong", b"S")]
 
 
 @pytest.mark.anyio

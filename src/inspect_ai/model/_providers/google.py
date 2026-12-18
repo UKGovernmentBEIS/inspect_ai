@@ -385,9 +385,8 @@ class _StreamedLeg:
         report_model_stream_progress(output_tokens)
 
         for candidate in chunk.candidates or []:
-            if candidate.index is None:
-                continue
-            idx = candidate.index
+            # Vertex can omit the default index of the first candidate.
+            idx = candidate.index or 0
             parts = self.parts.setdefault(idx, [])
             self.candidates[idx] = candidate
             if candidate.finish_reason is not None:

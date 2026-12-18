@@ -15,7 +15,7 @@ from .fixtures import WIRES, load_fixtures
 from .matrix import DOES_NOT_APPLY, GAPS, MISSING
 from .player import Delivery
 from .runner import baseline, generate, outcome, prepare, recorded_retries, run
-from .scenarios import SuiteTest, check_matrix, plan
+from .scenarios import SuiteTest, check_matrix, main_ok, plan
 
 FIXTURES = load_fixtures()
 CELLS = plan(FIXTURES)
@@ -70,11 +70,8 @@ async def test_bedrock_stream_without_usage_is_retried(
     then the whole `ok`, with botocore's retries off.
     """
     adapter = ADAPTERS["bedrock"]
-    ok = next(
-        f
-        for f in FIXTURES
-        if f.wire == adapter.wire and f.case == "ok" and f.mode == "streamed"
-    )
+    ok = main_ok(FIXTURES, adapter.wire, "streamed")
+    assert ok is not None
     events = ok.response.events
     assert events is not None and events[-1].event == "metadata"
     assert events[-2].event == "messageStop"

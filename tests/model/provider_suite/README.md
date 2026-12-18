@@ -73,8 +73,9 @@ entry for the same test or cell.
 ## Fixtures
 
 A fixture is `fixtures/<wire>/<case>.<label>.<mode>.json`, for example
-`content_filter.biorisk.non_streamed.json`. The loader reads only the file's
-`case` and `mode` fields; the name is a convention.
+`content_filter.biorisk.non_streamed.json`. The loader takes `case`, `mode`
+and `extra_ok` from the JSON, not from the name; the file name's stem is the
+fixture's name in test ids.
 
 - `mode` is the request modes the source shows the server sending this
   response for: `streamed`, `non_streamed` or `both`. `both` needs evidence
@@ -104,11 +105,12 @@ A fixture is `fixtures/<wire>/<case>.<label>.<mode>.json`, for example
   no messages is trailers-only, so its metadata goes in `trailers`.
 - A fixture stores nothing about the request.
 
-A wire has one `ok` fixture per mode. A second normal response per wire and
-mode (for an adapter whose normal response has a shape the main `ok` lacks,
-such as citations) is future work; the likely route is a labelled extra
-`ok` fixture that runs only in rows 4, 5 and 10, while the error rows keep
-the wire's main `ok`.
+A wire has one main `ok` fixture per mode. A normal response with a shape
+the main `ok` lacks is an extra `ok`: an `ok` fixture with `"extra_ok": true`
+and its own label, such as `ok.vertex_missing_index.streamed.json`. Rows 4,
+5 and 10 run each extra `ok` as a test of its own, in addition to their test
+of the main `ok`. The other rows serve only the main `ok`, so an extra `ok`
+needs the main `ok` of each of its modes.
 
 ### Recorded fixtures
 
@@ -146,7 +148,7 @@ usage), the wire's prompt-too-long rejection, with HTTP 400, for
 the SDK read. The script also writes nothing
 for a payload that is not valid UTF-8 or cannot be stored as UTF-8, or an
 event whose data is a JSON string (the fixture format would serve it without
-its quotes). A wire has one `ok` per mode, so delete the `ok` fixture a
+its quotes). A wire has one main `ok` per mode, so delete the main `ok` a
 capture replaces.
 
 ### Incident fixtures
@@ -166,6 +168,12 @@ Never copy the request's body, headers or message content. Add the protocol
 headers the named error code implies on that wire, replace any message
 content in the error body with neutral text, and put the request id and the
 log in `source.evidence`.
+
+A normal response that a real failure shows the server sending, such as the
+Vertex stream captured in issue 6512, is an incident fixture too (usually an
+extra `ok`). Copy its payload from the report as captured, with the report's
+own shortenings, keep its content only when it is neutral (otherwise replace
+it with neutral text), and link the report in `source.evidence`.
 
 ### Documented fixtures
 
