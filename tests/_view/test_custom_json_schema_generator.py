@@ -112,6 +112,8 @@ def _get_openapi_schemas(model: type[BaseModel]) -> dict[str, Any]:
         (NullableWithValidator, "field", False),
         (NullableWithBeforeValidator, "field", False),
         (NullableWithWrapValidator, "field", False),
+        # JsonValue annotated as nullable is not required
+        (WithNullableJsonValue, "value", False),
     ],
     ids=[
         "str_no_default",
@@ -124,6 +126,7 @@ def _get_openapi_schemas(model: type[BaseModel]) -> dict[str, Any]:
         "int|None_with_after_validator",
         "int|None_with_before_validator",
         "int|None_with_wrap_validator",
+        "JsonValue|None_default_None",
     ],
 )
 def test_field_requiredness(
