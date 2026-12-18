@@ -1,5 +1,5 @@
 import base64
-from typing import cast
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -595,3 +595,121 @@ async def test_assistant_internal_indentation_round_trip() -> None:
         [{"role": "assistant", "content": serialized}]
     )
     assert restored.content == original.content
+
+
+@pytest.mark.parametrize("tool_calls_value", [None, []])
+async def test_assistant_message_with_empty_or_null_tool_calls(
+    tool_calls_value: list[Any] | None,
+) -> None:
+    messages: list[ChatCompletionMessageParam] = [
+        {"role": "user", "content": "hi"},
+        cast(
+            ChatCompletionMessageParam,
+            {"role": "assistant", "content": "one", "tool_calls": tool_calls_value},
+        ),
+        {"role": "user", "content": "again"},
+    ]
+
+    chat_msgs = await messages_from_openai(messages)
+
+    assert [m.role for m in chat_msgs] == ["user", "assistant", "user"]
+    assistant = chat_msgs[1]
+    assert isinstance(assistant, ChatMessageAssistant)
+    assert assistant.text == "one"
+    assert assistant.tool_calls is None
+
+
+async def test_assistant_message_with_null_tool_calls_reducer() -> None:
+    # An assistant message with tool_calls=None is not a tool-call carrier,
+    # so a subsequent assistant message is not merged into it.
+    unmerged = await messages_from_openai(
+        [
+            cast(ChatCompletionMessageParam, {"role": "user", "content": "hi"}),
+            cast(
+                ChatCompletionMessageParam,
+                {"role": "assistant", "content": None, "tool_calls": None},
+            ),
+            cast(
+                ChatCompletionMessageParam,
+                {"role": "tool", "content": "out", "tool_call_id": "call_1"},
+            ),
+            cast(
+                ChatCompletionMessageParam,
+                {"role": "assistant", "content": "next", "tool_calls": None},
+            ),
+        ]
+    )
+    assert [m.role for m in unmerged] == ["user", "assistant", "tool", "assistant"]
+
+    # An assistant message with content and tool_calls=None following a
+    # split assistant[tool_calls] -> tool sequence is still reduced.
+    merged = await messages_from_openai(
+        [
+            cast(ChatCompletionMessageParam, {"role": "user", "content": "hi"}),
+            cast(
+                ChatCompletionMessageParam,
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": "{}"},
+                        }
+                    ],
+                },
+            ),
+            cast(
+                ChatCompletionMessageParam,
+                {"role": "tool", "content": "out", "tool_call_id": "call_1"},
+            ),
+            cast(
+                ChatCompletionMessageParam,
+                {"role": "assistant", "content": "done", "tool_calls": None},
+            ),
+        ]
+    )
+    assert [m.role for m in merged] == ["user", "assistant", "tool"]
+    assert isinstance(merged[1], ChatMessageAssistant)
+    assert merged[1].text == "done"
+    assert merged[1].tool_calls is not None
+    assert len(merged[1].tool_calls) == 1
+
+    # An assistant refusal/empty message with content=None and tool_calls=None
+    # after assistant[tool_calls] -> tool must not be dropped by the reducer.
+    refusal_kept = await messages_from_openai(
+        [
+            cast(ChatCompletionMessageParam, {"role": "user", "content": "hi"}),
+            cast(
+                ChatCompletionMessageParam,
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": "{}"},
+                        }
+                    ],
+                },
+            ),
+            cast(
+                ChatCompletionMessageParam,
+                {"role": "tool", "content": "out", "tool_call_id": "call_1"},
+            ),
+            cast(
+                ChatCompletionMessageParam,
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "refusal": "cannot comply",
+                    "tool_calls": None,
+                },
+            ),
+        ]
+    )
+    assert [m.role for m in refusal_kept] == ["user", "assistant", "tool", "assistant"]
+    assert isinstance(refusal_kept[3], ChatMessageAssistant)
+    assert refusal_kept[3].text == "cannot comply"

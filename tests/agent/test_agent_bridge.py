@@ -127,6 +127,26 @@ def raw_response_completions_agent() -> Agent:
     return execute
 
 
+@agent
+def replay_completions_agent() -> Agent:
+    async def execute(state: AgentState) -> AgentState:
+        async with agent_bridge(state) as bridge:
+            async with AsyncOpenAI(api_key="inspect") as client:
+                messages: list[Any] = [{"role": "user", "content": "hi"}]
+                first = await client.chat.completions.create(
+                    model="inspect", messages=messages
+                )
+                messages.append(first.choices[0].message)
+                messages.append({"role": "user", "content": "again"})
+                second = await client.chat.completions.create(
+                    model="inspect", messages=messages
+                )
+                bridge.state.output = await model_output_from_openai(second)
+        return bridge.state
+
+    return execute
+
+
 def check_openai_responses_log_json(log_json: str, tools: bool):
     assert r'"model": "gpt-6-luna"' in log_json
     assert r'"You are a dope model."' in log_json
@@ -1070,6 +1090,21 @@ def test_bridged_agent_completions():
 def test_bridged_completions_with_raw_response():
     log = eval(bridged_task(raw_response_completions_agent()), model="mockllm/model")[0]
     assert log.status == "success"
+
+
+def test_bridged_completions_replay_assistant_message() -> None:
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[
+            ModelOutput.from_content("mockllm/model", "one"),
+            ModelOutput.from_content("mockllm/model", "two"),
+        ],
+    )
+    log = eval(bridged_task(replay_completions_agent()), model=model)[0]
+    assert log.status == "success"
+    assert log.error is None
+    assert log.samples is not None
+    assert log.samples[0].output.completion == "two"
 
 
 def test_bridged_anthropic_beta_usage():
