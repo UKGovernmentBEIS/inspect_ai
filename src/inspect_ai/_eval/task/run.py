@@ -238,6 +238,7 @@ from inspect_ai.util._store import init_subtask_store
 
 from ..context import init_task_context
 from ..task import Task
+from ..task.task import resolve_scorer_metrics
 from .enqueue import TaskRecord, attempt_scope, get_run_queue
 from .error import SampleErrorHandler, _should_eval_fail
 from .generate import task_generate
@@ -1079,6 +1080,9 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
 
     # destructure options
     task = options.task
+    # metrics can be set after the task is built (`task_with()`, or an assignment to
+    # `task.scorer`/`task.metrics`), so bind them to the scorers before scoring
+    task.scorer = resolve_scorer_metrics(task.scorer, task.metrics)
     model = options.model
     model_roles = options.model_roles
     sandbox = options.sandbox

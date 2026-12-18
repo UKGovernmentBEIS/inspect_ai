@@ -509,6 +509,9 @@ def task_with(
         task.scorer = resolve_scorer(scorer)
     if not isinstance(metrics, NotGiven):
         task.metrics = metrics
+    # the metrics are recorded in the log header, so they also have to be bound to
+    # the scorers: the constructor does that, assigning them separately does not
+    task.scorer = resolve_scorer_metrics(task.scorer, task.metrics)
     if not isinstance(model, NotGiven):
         task.model = resolve_model(model)
     if not isinstance(config, NotGiven):

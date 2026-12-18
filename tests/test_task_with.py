@@ -4,12 +4,13 @@ from typing import Any
 import pytest
 from test_helpers.tasks import minimal_task
 
-from inspect_ai import task_with
+from inspect_ai import eval, task_with
 from inspect_ai._eval.task.task import Task
 from inspect_ai.agent import Agent, AgentState, agent
 from inspect_ai.approval._policy import ApprovalPolicyConfig, ApproverPolicyConfig
+from inspect_ai.dataset import Sample
 from inspect_ai.log import HeadlineMetric
-from inspect_ai.scorer import match
+from inspect_ai.scorer import match, mean
 
 
 def test_task_with_add_options():
@@ -155,3 +156,33 @@ def test_task_with_scorer_dict_is_type_error() -> None:
     scorers: Any = {"accuracy_strict": match(location="end")}
     with pytest.raises(TypeError, match="dict of scorers"):
         task_with(Task(), scorer=scorers)
+
+
+def test_metrics_override_is_the_one_computed(tmp_path) -> None:
+    """Every entry point computes the metrics the log header records."""
+    dataset = [Sample(input="hi", target="hello")]
+
+    def computed(task: Task) -> dict[str, list[str]]:
+        log = eval(
+            task,
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+            display="none",
+        )[0]
+        assert [m.name.split("/")[-1] for m in (log.eval.metrics or [])] == ["mean"]
+        return {score.name: list(score.metrics) for score in log.results.scores}
+
+    assert computed(Task(dataset=dataset, scorer=[match()], metrics=[mean()])) == {
+        "match": ["mean"]
+    }
+    assert computed(
+        task_with(Task(dataset=dataset), scorer=[match()], metrics=[mean()])
+    ) == {"match": ["mean"]}
+
+    assigned = Task(dataset=dataset, metrics=[mean()])
+    assigned.scorer = [match()]
+    assert computed(assigned) == {"match": ["mean"]}
+
+    assert computed(
+        task_with(Task(dataset=dataset, metrics=[mean()]), scorer=[match()])
+    ) == {"match": ["mean"]}
