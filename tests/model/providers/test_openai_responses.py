@@ -4,10 +4,11 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
+import anyio
 import pytest
-from test_helpers.utils import skip_if_no_openai
+from test_helpers.utils import skip_if_no_openai, skip_if_trio, with_timeout
 
-from inspect_ai import Task, eval
+from inspect_ai import Task, eval, eval_async
 from inspect_ai._util.constants import NO_CONTENT
 from inspect_ai._util.content import ContentData, ContentReasoning, ContentText
 from inspect_ai.dataset import Sample
@@ -69,13 +70,29 @@ def test_openai_responses_assistant_messages():
 
 
 @skip_if_no_openai
-def test_openai_responses_pro_mode():
-    log = eval(
+@skip_if_trio
+@with_timeout(390)
+async def test_openai_responses_pro_mode():
+    # Pro mode polls a background response until OpenAI finishes it. The eval's
+    # attempt ends before the test's own timeout, so a response that never
+    # finishes fails the attempt by name and is cancelled. The flaky retry
+    # cancels any attempt still running at 800 s, leaving the eval's shielded
+    # cleanup time to finish before the 900 s pytest timeout.
+    logs = await eval_async(
         Task(dataset=[Sample(input="Please tell me your favorite color")]),
         model="openai/gpt-6.1-sol",
         reasoning_mode="pro",
-    )[0]
-    assert log.status == "success"
+        attempt_timeout=360,
+        max_retries=0,
+    )
+    # eval_async absorbs cancellation; re-raise it so the test timeout or the
+    # retry deadline reports itself
+    await anyio.lowlevel.checkpoint_if_cancelled()
+    assert logs and logs[0].status != "cancelled", "eval_async was cancelled"
+    # the traceback names the attempt timeout, which the message does not
+    assert logs[0].status == "success", (
+        logs[0].error.traceback if logs[0].error else None
+    )
 
 
 @skip_if_no_openai
@@ -951,6 +968,91 @@ async def test_background_response_reraises_connection_error_on_exhaustion() -> 
 
     assert exc_info.value is connection_error
     assert client.responses.retrieve.await_count == 5
+
+
+async def test_background_response_attempt_timeout_cancels_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """attempt_timeout ends a background response that never finishes.
+
+    It also cancels the job with OpenAI. `test_openai_responses_pro_mode`
+    relies on this to fail an attempt before its test timeout.
+    """
+    from unittest.mock import AsyncMock
+
+    import anyio
+    import tenacity
+
+    from inspect_ai.model._model import AttemptTimeoutError
+    from inspect_ai.model._providers.openai import OpenAIAPI
+
+    queued = _completed_mock_response().model_copy(update={"status": "queued"})
+    in_progress = queued.model_copy(update={"status": "in_progress"})
+    polled: list[str] = []
+    cancelled: list[str] = []
+
+    # the attempt's timeout scope, found by its distinct duration, so the test
+    # can expire it at a set point rather than race the wall clock
+    attempt_timeout = 3600
+    attempt_scopes: list[anyio.CancelScope] = []
+    real_move_on_after = anyio.move_on_after
+
+    def move_on_after(delay: float | None, shield: bool = False) -> anyio.CancelScope:
+        scope = real_move_on_after(delay, shield=shield)
+        if delay == attempt_timeout:
+            attempt_scopes.append(scope)
+        return scope
+
+    async def retrieve(response_id: str) -> Any:
+        polled.append(response_id)
+        if len(polled) > 1:
+            # still pending when the attempt times out
+            (scope,) = attempt_scopes
+            scope.deadline = anyio.current_time()
+            await anyio.Event().wait()
+        return in_progress
+
+    async def cancel(response_id: str) -> None:
+        # completes only if the cancel request is shielded from the timeout
+        await anyio.lowlevel.checkpoint()
+        cancelled.append(response_id)
+
+    real_sleep = anyio.sleep
+
+    async def short_sleep(delay: float) -> None:
+        await real_sleep(min(delay, 0.01))
+
+    model = get_model(
+        "openai/gpt-6.1-sol", api_key="test", memoize=False, responses_api=True
+    )
+    assert isinstance(model.api, OpenAIAPI)
+    responses = model.api.client.responses
+    create = AsyncMock(return_value=queued)
+    monkeypatch.setattr(responses, "create", create)
+    monkeypatch.setattr(responses, "retrieve", retrieve)
+    monkeypatch.setattr(responses, "cancel", cancel)
+    monkeypatch.setattr("inspect_ai.model._model.anyio.move_on_after", move_on_after)
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.openai_responses.anyio.sleep", short_sleep
+    )
+    try:
+        # backstop in case the attempt timeout stops interrupting the poll
+        with anyio.fail_after(10), pytest.raises(tenacity.RetryError) as exc_info:
+            await model.generate(
+                "Please tell me your favorite color",
+                config=GenerateConfig(
+                    reasoning_mode="pro",
+                    attempt_timeout=attempt_timeout,
+                    max_retries=0,
+                ),
+            )
+    finally:
+        await model.api.aclose()
+
+    assert isinstance(exc_info.value.last_attempt.exception(), AttemptTimeoutError)
+    assert create.call_args.kwargs["background"] is True
+    assert polled == [queued.id, queued.id]
+    assert cancelled == [queued.id]
 
 
 def test_fix_function_tool_parameters_string_to_dict():
