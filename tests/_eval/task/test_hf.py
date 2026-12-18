@@ -1448,7 +1448,8 @@ def test_hf_task_refuses_template_fields_with_steps(
 
 
 @pytest.mark.parametrize(
-    "field", ["{row[name]}", "{a[/b]}", "{a[:smile:]}", "{a\\[0]}"]
+    "field",
+    ["{row[name]}", "{a[/b]}", "{a[:smile:]}", "{a\\[0]}", "{row[first  last name]}"],
 )
 def test_hf_task_refusal_prints_the_field_as_written(
     monkeypatch, tmp_path, capsys, field
@@ -1476,9 +1477,17 @@ def test_hf_task_refusal_prints_the_field_as_written(
     assert expected in str(ex.value)
     assert expected in ex.value.message
 
-    # default, plain and log displays
+    # default, plain and log displays: no highlighting, and no wrapping on a
+    # narrow terminal
+    def no_highlighting(text):
+        raise AssertionError("the message was highlighted")
+
     output = io.StringIO()
-    monkeypatch.setattr(rich, "_console", Console(file=output, width=1000))
+    monkeypatch.setattr(
+        rich,
+        "_console",
+        Console(file=output, width=20, highlighter=no_highlighting),
+    )
     exception_hook()(PrerequisiteError, ex.value, None)
     assert expected in output.getvalue()
 

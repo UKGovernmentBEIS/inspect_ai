@@ -72,7 +72,9 @@ class PrerequisiteError(Exception):
         Args:
             message: The message to print.
             markup: Whether the CLI reads `message` as Rich markup and emoji
-                codes. Pass `False` for text that must print as written.
+                codes. Pass `False` for text that must print as written: the
+                CLI then prints it without markup, emoji, highlighting or
+                wrapping.
         """
         self.message = message
         self.markup = markup
@@ -105,9 +107,7 @@ def exception_hook() -> Callable[..., None]:
             elif exception.markup:
                 print(f"\n{exception.message}\n")
             else:
-                get_console().print(
-                    f"\n{exception.message}\n", markup=False, emoji=False
-                )
+                get_console().out(f"\n{exception.message}\n", highlight=False)
         elif isinstance(exception, (CancelledError, KeyboardInterrupt)):
             # User-initiated interruption (Ctrl-C → SIGINT, or an inner
             # CancelledError re-raised from the task group to preserve
