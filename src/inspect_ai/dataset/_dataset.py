@@ -23,7 +23,9 @@ from inspect_ai.util._checkpoint.config import CheckpointSampleConfig
 from inspect_ai.util._sandbox.environment import resolve_sandbox_environment
 
 if TYPE_CHECKING:
-    from _typeshed import SupportsRichComparison  # noqa: PLC2701  # the annotations mirror list.sort's key contract, which typeshed states only with these _typeshed protocols
+    from _typeshed import (
+        SupportsRichComparison,  # noqa: PLC2701  # the annotations mirror list.sort's key contract, which typeshed states only with these _typeshed protocols
+    )
 
 
 class Sample(BaseModel):

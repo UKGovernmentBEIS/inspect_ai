@@ -1,4 +1,6 @@
-from contextlib import _AsyncGeneratorContextManager  # noqa: PLC2701  # dec-17-2026 baseline
+from contextlib import (
+    _AsyncGeneratorContextManager,  # noqa: PLC2701  # dec-17-2026 baseline
+)
 from typing import Callable, TypeAlias
 
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream

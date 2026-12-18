@@ -181,19 +181,24 @@ def run_package_check(
     tarballs: int = 1,
     manifest: dict[str, Any] | None = None,
     members: tuple[str, ...] = (),
+    tarball_name: str = "pkg{i}.tgz",
+    artifact: tuple[str, ...] = (),
 ) -> PackageCheck:
     """Run the publish job's "Check the package" script on packed tarballs.
 
-    ``members`` names extra files, or directories when ending in ``/``.
+    ``members`` names extra tarball members, and ``artifact`` extra entries
+    in the downloaded artifact; both are files, or directories when ending
+    in ``/``. ``tarball_name`` is formatted with the tarball's index ``i``.
     """
     package = tmp_path / "package"
     package.mkdir()
     (package / "package.json").write_text(
         json.dumps({"name": name, "version": version, **(manifest or {})})
     )
-    (tmp_path / "npm-package").mkdir()
+    (tmp_path / "npm-package").mkdir(exist_ok=True)
     for i in range(tarballs):
-        with tarfile.open(tmp_path / "npm-package" / f"pkg{i}.tgz", "w:gz") as tar:
+        tarball = tmp_path / "npm-package" / tarball_name.format(i=i)
+        with tarfile.open(tarball, "w:gz") as tar:
             tar.add(package, arcname="package")
             for member in members:
                 info = tarfile.TarInfo(member)
@@ -203,10 +208,17 @@ def run_package_check(
                 else:
                     info.size = 2
                     tar.addfile(info, io.BytesIO(b"{}"))
+    for entry in artifact:
+        if entry.endswith("/"):
+            (tmp_path / "npm-package" / entry).mkdir()
+        else:
+            (tmp_path / "npm-package" / entry).write_text("{}")
     output = tmp_path / "github_output"
     output.touch()
     scratch = tmp_path / "tmp"
     scratch.mkdir()
+    runner_temp = tmp_path / "runner_temp"
+    runner_temp.mkdir()
 
     script = next(s for s in job_steps("publish") if s.get("id") == "package")["run"]
     result = subprocess.run(
@@ -218,6 +230,7 @@ def run_package_check(
             "PRERELEASE": prerelease,
             "GITHUB_OUTPUT": str(output),
             "TMPDIR": str(scratch),
+            "RUNNER_TEMP": str(runner_temp),
         },
         capture_output=True,
         text=True,
@@ -243,8 +256,72 @@ def test_package_check_hands_npm_an_absolute_tarball_path(
         members=("package/lib/", "package/lib/a.js"),
     )
     assert check.returncode == 0, check.stdout
-    assert pathlib.Path(check.outputs["tarball"]).is_absolute()
+    tarball = pathlib.Path(check.outputs["tarball"])
+    assert tarball.is_absolute()
+    # A path the workflow chose, holding the checked artifact's bytes.
+    assert tarball == tmp_path / "runner_temp" / "log-viewer.tgz"
+    assert tarball.read_bytes() == (tmp_path / "npm-package" / "pkg0.tgz").read_bytes()
     assert check.outputs["version"] == "0.3.285"
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.parametrize(
+    "tarball_name,artifact,error",
+    [
+        # A line break in the name, next to a directory named with its prefix.
+        (
+            "pkg{i}\n.tgz",
+            ("pkg0/",),
+            "Expected only the package tarball in the artifact, found 2 entries",
+        ),
+        (
+            "pkg{i}.tgz",
+            ("extra.js",),
+            "Expected only the package tarball in the artifact, found 2 entries",
+        ),
+        (
+            "pkg{i}.tgz",
+            ("extra/",),
+            "Expected only the package tarball in the artifact, found 2 entries",
+        ),
+        (
+            "pkg{i}.tgz",
+            (".extra",),
+            "Expected only the package tarball in the artifact, found 2 entries",
+        ),
+    ],
+)
+def test_package_check_rejects_anything_else_in_the_artifact(
+    tmp_path: pathlib.Path,
+    tarball_name: str,
+    artifact: tuple[str, ...],
+    error: str,
+) -> None:
+    check = run_package_check(
+        tmp_path, "0.3.285", "0.3.285", tarball_name=tarball_name, artifact=artifact
+    )
+    assert check.returncode != 0
+    assert f"::error::{error}" in check.stdout
+    assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.parametrize("kind", ["directory", "link"])
+def test_package_check_rejects_a_tarball_that_is_not_a_regular_file(
+    tmp_path: pathlib.Path, kind: str
+) -> None:
+    (tmp_path / "npm-package").mkdir()
+    entry = tmp_path / "npm-package" / "pkg.tgz"
+    if kind == "directory":
+        entry.mkdir()
+    else:
+        with tarfile.open(tmp_path / "elsewhere.tgz", "w:gz"):
+            pass
+        entry.symlink_to(tmp_path / "elsewhere.tgz")
+    check = run_package_check(tmp_path, "0.3.285", "0.3.285", tarballs=0)
+    assert check.returncode != 0
+    assert "::error::The package tarball is not a regular file" in check.stdout
+    assert check.outputs == {}
 
 
 @pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")

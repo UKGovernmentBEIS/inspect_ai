@@ -115,7 +115,10 @@ from .recorder import SampleRecordKey, exclude_sample_fields, sample_read_exclus
 logger = getLogger(__name__)
 
 if TYPE_CHECKING:
-    from _typeshed import SupportsRichComparison, SupportsRichComparisonT  # noqa: PLC2701  # the annotations mirror list.sort's key contract, which typeshed states only with these _typeshed protocols
+    from _typeshed import (  # noqa: PLC2701  # the annotations mirror list.sort's key contract, which typeshed states only with these _typeshed protocols
+        SupportsRichComparison,
+        SupportsRichComparisonT,
+    )
 
     from inspect_ai.log._recorders.buffer.history import SampleHistory
 
