@@ -77,14 +77,13 @@ def test_count_text_tokens_without_tiktoken_encoding(monkeypatch):
     tiktoken downloads the encoding on first use, so offline hosts with an
     empty cache raise here; counting must not fail the evaluation.
     """
-
     load_attempts = []
 
     def raise_connection_error(name):
         load_attempts.append(name)
         raise ConnectionError("no egress to download o200k_base")
 
-    monkeypatch.setattr("inspect_ai.model._tokens._o200k_retry_at", None)
+    monkeypatch.setattr("inspect_ai.model._tokens._o200k_retry_at", None, raising=False)
     monkeypatch.setattr("tiktoken.get_encoding", raise_connection_error)
     assert count_text_tokens("") == 1
     assert count_text_tokens("a" * 300) == 100
@@ -116,7 +115,7 @@ def test_count_text_tokens_recovers_after_cooldown(monkeypatch):
             raise ConnectionError("transient failure downloading o200k_base")
         return StubEncoding()
 
-    monkeypatch.setattr("inspect_ai.model._tokens._o200k_retry_at", None)
+    monkeypatch.setattr("inspect_ai.model._tokens._o200k_retry_at", None, raising=False)
     monkeypatch.setattr("tiktoken.get_encoding", fail_once_then_recover)
     # First call fails and falls back to the byte estimate.
     assert count_text_tokens("a" * 300) == 100
