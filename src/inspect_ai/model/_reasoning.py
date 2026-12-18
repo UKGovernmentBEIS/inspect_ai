@@ -159,12 +159,12 @@ def _think_blocks(content: str) -> Iterator[_ThinkBlock]:
         except NotInternal:
             continue
 
-        attrs_str = match.group(1)
         reasoning = match.group(2).strip()
 
-        # Parse attributes from opening tag
-        signature = _parse_attr(attrs_str, "signature")
-        redacted = _parse_attr(attrs_str, "redacted") == "true"
+        # Parse attributes from opening tag (not kept in a local, which would
+        # hold a copy of them while the caller parses the next block)
+        signature = _parse_attr(match.group(1), "signature")
+        redacted = _parse_attr(match.group(1), "redacted") == "true"
 
         # Extract nested <summary> tag from content
         reasoning, summary = _parse_summary(reasoning)
@@ -213,8 +213,9 @@ def _think_matches(content: str) -> Iterator[re.Match[str]]:
     if last_close == -1:
         return
     tags_end = last_close + len("</think>")
-    # Sorted starts of openings with no balanced close, once known (an array
-    # rather than a list or set keeps this to 8 bytes per opening).
+    # Sorted starts of openings with no balanced close that a later search can
+    # reach, once known (an array rather than a list or set keeps this to 8
+    # bytes per opening).
     unbalanced: array[int] | None = None
     # Index of the first of those at or after `start`. `start` only increases,
     # so this only moves forward (a binary search per opening would not be
@@ -231,23 +232,35 @@ def _think_matches(content: str) -> Iterator[re.Match[str]]:
             or cursor == len(unbalanced)
             or unbalanced[cursor] != start
         ):
+            # If this opening has no balanced close, the fallback below ends at
+            # the first "</think>" after its tag and the search resumes after
+            # that, so openings before it are only counted.
+            fallback_end = content.find("</think>", content.find(">", start), tags_end)
+            skipped = 0
             opens = array("q")
             # Popping never shrinks an array's buffer, which stays the size of
             # the deepest nesting.
             deepest = 0
             for tag in _THINK_TAG.finditer(content, start, tags_end):
                 if tag.group(1) is not None:
+                    if tag.start() < fallback_end:
+                        skipped += 1
+                        continue
                     opens.append(tag.start())
                     if len(opens) > deepest:
                         deepest = len(opens)
                     continue
-                opens.pop()
-                if not opens:
+                if opens:
+                    opens.pop()
+                else:
+                    skipped -= 1
+                if not opens and not skipped:
                     match = _THINK_BLOCK_BALANCED.match(content, start, tag.end())
                     break
             else:
                 # Keep a mostly empty buffer only as a compact copy.
                 unbalanced = opens if 2 * len(opens) >= deepest else array("q", opens)
+                cursor = 0
             # Free the buffer before the caller copies the block's body.
             del opens
         if match is None:
@@ -255,6 +268,11 @@ def _think_matches(content: str) -> Iterator[re.Match[str]]:
             match = _THINK_BLOCK_FIRST_CLOSE.match(content, start)
             if match is None:
                 return
+        if unbalanced is not None and (not unbalanced or unbalanced[-1] < match.end()):
+            # No later search reaches these, so free them before the caller
+            # copies the block's body.
+            unbalanced = None
+            cursor = 0
         yield match
         offset = match.end()
 
