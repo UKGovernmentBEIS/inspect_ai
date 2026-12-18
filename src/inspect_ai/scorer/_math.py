@@ -7,7 +7,7 @@ import math as stdlib_math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import anyio
 from anyio.lowlevel import RunVar
@@ -259,39 +259,83 @@ def _boxed_candidates(text: str) -> list[str]:
     return [last] if last is not None else []
 
 
-def _last_single_dollar_math(text: str) -> str | None:
-    positions: list[int] = []
-    for index, char in enumerate(text):
-        if char == "$" and (index == 0 or text[index - 1] != "\\"):
-            if index + 1 < len(text) and text[index + 1] == "$":
-                continue
-            if index > 0 and text[index - 1] == "$":
-                continue
-            positions.append(index)
-    last_match: str | None = None
+class _DelimitedMatch(NamedTuple):
+    end: int
+    content: str
+
+
+class _DollarTokens(NamedTuple):
+    singles: list[int]
+    doubles: list[int]
+
+
+def _dollar_tokens(text: str) -> _DollarTokens:
+    """Locate unescaped `$` and `$$` delimiters.
+
+    A run of n unescaped `$` yields n // 2 non-overlapping `$$` tokens (so
+    `$$a$$$$b$$` has four), or one single `$` when n == 1. The odd leftover of
+    a longer run is not a delimiter and stays in the span text. A run preceded
+    by an odd number of backslashes is escaped and skipped entirely; an even
+    number (e.g. a LaTeX line break) does not escape it.
+    """
+    singles: list[int] = []
+    doubles: list[int] = []
+    index = 0
+    while index < len(text):
+        if text[index] != "$":
+            index += 1
+            continue
+        run_end = index
+        while run_end < len(text) and text[run_end] == "$":
+            run_end += 1
+        run = run_end - index
+        backslashes = 0
+        while index - backslashes > 0 and text[index - backslashes - 1] == "\\":
+            backslashes += 1
+        escaped = backslashes % 2 == 1
+        if not escaped:
+            if run == 1:
+                singles.append(index)
+            else:
+                doubles.extend(index + 2 * n for n in range(run // 2))
+        index = run_end
+    return _DollarTokens(singles=singles, doubles=doubles)
+
+
+def _last_pair(text: str, positions: list[int], width: int) -> _DelimitedMatch | None:
+    """Last complete span when delimiters are paired left to right.
+
+    An unmatched trailing delimiter is ignored rather than paired with the
+    closer of the previous span.
+    """
+    last_match: _DelimitedMatch | None = None
     for index in range(0, len(positions) - 1, 2):
-        last_match = text[positions[index] + 1 : positions[index + 1]]
+        start, end = positions[index], positions[index + 1]
+        last_match = _DelimitedMatch(end=end, content=text[start + width : end])
     return last_match
 
 
 def _last_delimited_math(text: str) -> str | None:
-    matches: list[tuple[int, str]] = []
-    for opening, closing in (("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)")):
+    matches: list[_DelimitedMatch] = []
+    for opening, closing in ((r"\[", r"\]"), (r"\(", r"\)")):
         end = text.rfind(closing)
         if end < 0:
             continue
         start = text.rfind(opening, 0, end)
         if start >= 0:
-            matches.append((end, text[start + len(opening) : end]))
+            matches.append(
+                _DelimitedMatch(end=end, content=text[start + len(opening) : end])
+            )
 
-    single_dollar = _last_single_dollar_math(text)
-    if single_dollar is not None:
-        end = text.rfind("$")
-        matches.append((end, single_dollar))
+    dollars = _dollar_tokens(text)
+    for positions, width in ((dollars.doubles, 2), (dollars.singles, 1)):
+        dollar_match = _last_pair(text, positions, width)
+        if dollar_match is not None:
+            matches.append(dollar_match)
 
     if not matches:
         return None
-    return max(matches, key=lambda item: item[0])[1]
+    return max(matches, key=lambda item: item.end).content
 
 
 def _strip_delimiters(text: str) -> str:
