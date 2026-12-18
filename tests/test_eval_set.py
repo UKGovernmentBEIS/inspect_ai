@@ -22,6 +22,7 @@ import anyio
 import pytest
 from test_helpers.buffer import simulate_crashed_buffer_db
 from test_helpers.utils import (
+    changing_named_scorer_failing_once_task,
     failing_solver,
     failing_task,
     failing_task_deterministic,
@@ -263,6 +264,49 @@ def test_eval_set_retry_attributes_reused_named_scores_to_their_scorer(
         (2, "strict"): "match",
         (2, "loose"): "includes",
     }
+
+
+def test_eval_set_resume_attributes_reused_named_score_to_the_scorer_that_produced_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resumed eval set names the prior run's scorer for a score it reuses."""
+    import inspect_ai._eval.task.run as run_mod
+
+    captured: list[list[dict[str, Any]]] = []
+    orig = getattr(run_mod, "eval_results")
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        scores = kwargs.get("scores", args[1] if len(args) > 1 else None)
+        captured.append(list(scores or []))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(run_mod, "eval_results", spy)
+
+    marker = str(tmp_path / "failed")
+    success, _ = eval_set(
+        tasks=changing_named_scorer_failing_once_task(marker),
+        log_dir=str(tmp_path / "logs"),
+        retry_attempts=0,
+        model="mockllm/model",
+    )
+    assert not success
+    captured.clear()
+
+    # the task is made again, now with `includes()` behind `primary`
+    success, _ = eval_set(
+        tasks=changing_named_scorer_failing_once_task(marker),
+        log_dir=str(tmp_path / "logs"),
+        retry_attempts=0,
+        model="mockllm/model",
+    )
+    assert success
+
+    attributed = {
+        (ss.sample_id, name): ss.scorer
+        for sample_scores in captured[-1]
+        for name, ss in sample_scores.items()
+    }
+    assert attributed == {(1, "primary"): "match", (2, "primary"): "includes"}
 
 
 @pytest.mark.parametrize("retry_immediate", [False, True])

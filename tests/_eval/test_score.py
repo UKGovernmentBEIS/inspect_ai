@@ -2323,6 +2323,64 @@ async def test_score_dict_appended_to_unscored_log_replaces_its_planned_scorers(
     assert score_names_from_log_header(scored) == ["loose"]
 
 
+@scorer(metrics=[])
+def _scores_nothing() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score | None:
+        return None
+
+    return score
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("written_by", ["score", "eval"])
+async def test_score_dict_appended_to_json_log_keeps_named_scorer_that_left_nothing(
+    tmp_path: pathlib.Path, written_by: str, streamed: bool
+) -> None:
+    """A named scorer that ran and left no scores keeps its header entry in a JSON log.
+
+    A JSON log drops empty reductions, so it looks like a log from a run without
+    scoring except in its samples' events.
+    """
+    samples_in = [Sample(input="a", target="a", id=1)]
+    if written_by == "eval":
+        (tagged,) = await eval_async(
+            Task(dataset=samples_in, scorer={"tag": _scores_nothing()}),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+            log_format="json",
+        )
+    else:
+        (unscored,) = await eval_async(
+            Task(dataset=samples_in, scorer=match()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+            log_format="json",
+            score=False,
+        )
+        tagged = await score_async(unscored, {"tag": _scores_nothing()})
+    path = str(tmp_path / "tagged.json")
+    await write_eval_log_async(tagged, path)
+    samples = (await read_eval_log_async(path)).samples
+    assert samples is not None
+    assert not any(sample.scores for sample in samples)
+
+    @contextlib.asynccontextmanager
+    async def read_sample(index: int) -> AsyncIterator[EvalSample]:
+        yield samples[index]
+
+    if streamed:
+        header = await read_eval_log_async(path, header_only=True)
+        scored = await score_async(header, {"extra": match()}, samples=read_sample)
+    else:
+        scored = await score_async(await read_eval_log_async(path), {"extra": match()})
+
+    assert scored.eval.scorers is not None
+    assert [(s.name, s.score_name) for s in scored.eval.scorers] == [
+        ("_scores_nothing", "tag"),
+        ("match", "extra"),
+    ]
+
+
 @scorer(metrics=[std()])
 def _point_seven() -> Scorer:
     async def score(state: TaskState, target: Target) -> Score:

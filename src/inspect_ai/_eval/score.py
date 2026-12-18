@@ -531,6 +531,9 @@ async def score_async(
         sample_completed: list[bool] = [False] * total_samples
         sample_held_scores: list[bool] = [False] * total_samples
         held_score_names: set[str] = set()
+        # whether an earlier scoring pass shows in each sample's events
+        # (None when the sample carries no events to tell from)
+        sample_scoring_ran: list[bool | None] = [None] * total_samples
 
         async def _score_sample(idx_sample: int) -> None:
             nonlocal scorer_names
@@ -539,6 +542,7 @@ async def score_async(
             async with samples(idx_sample) as sample:
                 sample_held_scores[idx_sample] = bool(sample.scores)
                 held_score_names.update(sample.scores or {})
+                sample_scoring_ran[idx_sample] = _scoring_ran(sample)
                 # run the task, capturing the resulting sample scores
                 # and sample names for later use. The sample scores
                 # returned here are only the _newly created_ scores
@@ -621,13 +625,14 @@ async def score_async(
         # the results carefully, depending upon whether the action was "append" or "overwrite"
         # Named scores replace the header of a log that held no scores: its
         # scorers were only planned (an eval run without scoring). A header
-        # that records names may instead be score()'s, whose scorers ran
-        # without leaving a score, and that one is kept. The two differ in
-        # that a scoring pass always records reductions (possibly empty) and
-        # an eval run without scoring records none.
+        # that records names may instead be one whose scorers were applied
+        # without leaving a score, and that one is kept. The samples' events
+        # tell the two apart: a scoring pass leaves its mark in every sample
+        # it visits. A sample without events can't say, and then the header
+        # is kept.
         replace_header = (
             bool(score_names)
-            and (not records_names or log.reductions is None)
+            and (not records_names or _never_scored(sample_scoring_ran))
             and _held_no_scores(log, sample_held_scores)
         )
         if action == "overwrite" or replace_header:
@@ -1343,6 +1348,36 @@ def _header_score_names(eval_scorers: list[EvalScorer]) -> list[str]:
             f"Log header records duplicate score names: {', '.join(duplicates)}."
         )
     return score_names
+
+
+def _scoring_ran(sample: EvalSample) -> bool | None:
+    """Whether a scoring pass shows in `sample`'s events, or None when it has none.
+
+    A scorer that runs opens a span of its own, as shard merging looks for, even
+    when it returns no score. A pass that applied no scorer to the sample because
+    its monitor state was missing says so in an event instead.
+    """
+    if not sample.events:
+        return None
+    return any(
+        (isinstance(event, SpanBeginEvent) and event.type == SCORER_SPAN_TYPE)
+        or (
+            isinstance(event, InfoEvent)
+            and isinstance(event.data, dict)
+            and "not_scored" in event.data
+        )
+        for event in sample.events
+    )
+
+
+def _never_scored(sample_scoring_ran: list[bool | None]) -> bool:
+    """Whether the samples show that no scoring pass was applied to the log.
+
+    True only when every sample had events to read and none shows a pass. With no
+    samples, or one without events, there is nothing to tell from, and the answer
+    is False so that no scorer definition is dropped on a guess.
+    """
+    return bool(sample_scoring_ran) and all(ran is False for ran in sample_scoring_ran)
 
 
 def _held_no_scores(log: EvalLog, sample_held_scores: list[bool]) -> bool:

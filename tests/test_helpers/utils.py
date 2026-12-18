@@ -724,6 +724,23 @@ def named_scorers_failing_once_task(marker: str) -> Task:
     )
 
 
+@task
+def changing_named_scorer_failing_once_task(marker: str) -> Task:
+    """As `named_scorers_failing_once_task`, with one score whose scorer changes.
+
+    `primary` is `match()` when the task is first made and `includes()` once the
+    first attempt has failed, as when a task's code changes between runs.
+    """
+    return Task(
+        dataset=[
+            Sample(input="Say hello", target="hello", id=1),
+            Sample(input="Say hello", target="hello", id=2),
+        ],
+        solver=[failing_once_solver(marker, sample_id=2), generate()],
+        scorer={"primary": includes() if Path(marker).exists() else match()},
+    )
+
+
 @solver
 def sleep_for_solver(seconds: int):
     async def solve(state: TaskState, generate: Generate):

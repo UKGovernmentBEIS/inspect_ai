@@ -7,6 +7,7 @@ from typing import Any, Generator, Literal, cast
 import pytest
 import test_helpers.utils
 from test_helpers.utils import (
+    changing_named_scorer_failing_once_task,
     failing_once_solver,
     failing_task,
     failing_task_deterministic,
@@ -1092,6 +1093,41 @@ def test_eval_retry_attributes_reused_named_scores_to_their_scorer(
         (2, "strict"): "match",
         (2, "loose"): "includes",
     }
+
+
+def test_eval_retry_attributes_reused_named_score_to_the_scorer_that_produced_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reused score names the prior run's scorer when the task's scorer has changed."""
+    import inspect_ai._eval.task.run as run_mod
+
+    captured: list[list[dict[str, Any]]] = []
+    orig = getattr(run_mod, "eval_results")
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        scores = kwargs.get("scores", args[1] if len(args) > 1 else None)
+        captured.append(list(scores or []))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(run_mod, "eval_results", spy)
+
+    log1 = eval(
+        changing_named_scorer_failing_once_task(str(tmp_path / "failed")),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log1.status == "error"
+    captured.clear()
+
+    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
+    assert log2.status == "success"
+
+    attributed = {
+        (ss.sample_id, name): ss.scorer
+        for sample_scores in captured[-1]
+        for name, ss in sample_scores.items()
+    }
+    assert attributed == {(1, "primary"): "match", (2, "primary"): "includes"}
 
 
 def test_eval_retry_keeps_dict_score_names(tmp_path: Path) -> None:

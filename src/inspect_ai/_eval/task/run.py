@@ -374,6 +374,9 @@ class EvalSampleSource(NamedTuple):
     generated sample ids from repeating (see `dynamic_id_token`).
     `prior_eval_id` is the prior log's eval id: the eval a reused sample
     comes from (the tamper-evident store's start record holds it).
+    `prior_score_scorers` maps each score name the prior log's header records
+    to the name of the scorer that produced it, so a reused score is
+    attributed to its producer whatever the task's scorers are now.
     """
 
     lookup: SampleLookup
@@ -381,6 +384,7 @@ class EvalSampleSource(NamedTuple):
     prior_checkpoints_dir: str | None = None
     prior_created: str | None = None
     prior_eval_id: str | None = None
+    prior_score_scorers: dict[str, str] = {}
 
 
 # Bound on concurrent checkpoint-dir probes/deletes in `run_sample` (a retry
@@ -1472,16 +1476,10 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             for s in scorers:
                 scorer_names.append(unique_scorer_name(s, scorer_names))
 
-    # registry name of the scorer behind each score name the task chose: a
-    # reused sample's score is attributed to it, as a fresh sample's is (a
-    # generated name is kept as the attribution, as before)
-    score_scorers: dict[str, str] = {}
-    if scorers and task_score_names(task) is not None:
-        score_scorers = {
-            score_name: registry_unqualified_name(scorer)
-            for score_name, scorer in zip(scorer_names or [], scorers, strict=True)
-            if is_registry_object(scorer)
-        }
+    # the scorer that produced each named score of the prior log: a reused
+    # sample's score is attributed to it (a score the prior header gives no
+    # name for keeps its key as the attribution, as before)
+    score_scorers = sample_source.prior_score_scorers if sample_source else {}
 
     scorer_profiles = (
         [registry_log_name(scorer) for scorer in scorers if is_registry_object(scorer)]
@@ -4577,6 +4575,12 @@ def eval_log_sample_source(
             + "reusing prior samples by id and running only the newly added samples."
         )
 
+    prior_score_scorers = {
+        eval_scorer.score_name: eval_scorer.name
+        for eval_scorer in eval_log.eval.scorers or []
+        if eval_scorer.score_name is not None
+    }
+
     if eval_log_info:
         reader: AsyncZipReader | None = None
 
@@ -4606,6 +4610,7 @@ def eval_log_sample_source(
             prior_checkpoints_dir=eval_checkpoints_dir,
             prior_created=eval_log.eval.created,
             prior_eval_id=eval_log.eval.eval_id,
+            prior_score_scorers=prior_score_scorers,
         )
     else:
 
@@ -4630,6 +4635,7 @@ def eval_log_sample_source(
             prior_checkpoints_dir=eval_checkpoints_dir,
             prior_created=eval_log.eval.created,
             prior_eval_id=eval_log.eval.eval_id,
+            prior_score_scorers=prior_score_scorers,
         )
 
 
