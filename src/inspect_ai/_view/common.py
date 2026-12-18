@@ -16,10 +16,7 @@ from fsspec.asyn import AsyncFileSystem  # type: ignore
 from fsspec.core import split_protocol  # type: ignore
 from pydantic import BaseModel
 from s3fs import S3FileSystem  # type: ignore
-from s3fs.core import (  # type: ignore  # noqa: PLC2701  # dec-17-2026 baseline
-    _error_wrapper,
-    version_id_kw,
-)
+from s3fs.core import _error_wrapper, version_id_kw  # type: ignore  # noqa: PLC2701  # dec-17-2026 baseline
 
 from inspect_ai._eval.evalset import EvalSet
 from inspect_ai._util._async import tg_collect

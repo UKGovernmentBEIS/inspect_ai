@@ -25,9 +25,7 @@ from textual.containers import Container, Vertical
 from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.widgets import DataTable, Input, Markdown, Static
-from textual.widgets._data_table import (
-    CellDoesNotExist,  # noqa: PLC2701  # dec-17-2026 baseline
-)
+from textual.widgets._data_table import CellDoesNotExist  # noqa: PLC2701  # dec-17-2026 baseline
 
 from .client import SessionRow
 from .widgets import AppFooter

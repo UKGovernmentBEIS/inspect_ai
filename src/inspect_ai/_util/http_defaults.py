@@ -75,9 +75,7 @@ try:
     # Private to httpx, but replicating its NO_PROXY rules would drift; the
     # anthropic SDK vendors a copy for the same reason. Degrade to no mounts
     # rather than failing to import if httpx moves it.
-    from httpx._utils import (
-        get_environment_proxies as _get_environment_proxies,  # noqa: PLC2701  # httpx has no public API for its proxy environment rules; a copy would drift from httpx's NO_PROXY handling
-    )
+    from httpx._utils import get_environment_proxies as _get_environment_proxies  # noqa: PLC2701  # httpx has no public API for its proxy environment rules; a copy would drift from httpx's NO_PROXY handling
 except ImportError:  # pragma: no cover - httpx moved its internals
     _get_environment_proxies = _no_environment_proxies
 

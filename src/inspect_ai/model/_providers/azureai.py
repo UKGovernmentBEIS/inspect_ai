@@ -42,9 +42,7 @@ from azure.core.exceptions import (
 )
 
 # azure.core.pipeline.transport resolves this name lazily, which hides its type
-from azure.core.pipeline.transport._aiohttp import (
-    AioHttpTransport,  # noqa: PLC2701  # dec-17-2026 baseline
-)
+from azure.core.pipeline.transport._aiohttp import AioHttpTransport  # noqa: PLC2701  # dec-17-2026 baseline
 from typing_extensions import override
 
 from inspect_ai._util.constants import DEFAULT_MAX_TOKENS

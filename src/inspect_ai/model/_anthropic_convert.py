@@ -43,9 +43,7 @@ async def model_output_from_anthropic(
     """
     validate_anthropic_client("model_output_from_anthropic()")
 
-    from anthropic._models import (
-        construct_type,  # noqa: PLC2701  # anthropic has no public way to build a Message without validating it; advisor blocks are validated against the beta schema, which the non-beta Message rejects
-    )
+    from anthropic._models import construct_type  # noqa: PLC2701  # anthropic has no public way to build a Message without validating it; advisor blocks are validated against the beta schema, which the non-beta Message rejects
     from anthropic.types import Message
     from anthropic.types.beta import BetaMessage
 
