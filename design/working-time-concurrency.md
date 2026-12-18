@@ -286,8 +286,8 @@ named below), not here.
   minus the sample's waiting time over the node's own interval, computed
   when it is read. That current-attempt part lies in `[0, elapsed]` and
   picks up waits recorded after the fact, such as a retried attempt that began before the
-  node was entered. On a normal resume the root node also adds the prior
-  attempts' working time (see "Resume accounting"). Outside a running
+  node was entered. On a normal resume within its budgets the root node
+  also adds the prior attempts' working time (see "Resume accounting"). Outside a running
   sample a scoped limit measures wall-clock time.
 - **Monitor.** `monitor_working_limit` checks the sample's working limit
   once a second. An open wait stops the clock in real time, so no wait is
@@ -322,7 +322,9 @@ and restore adds them back:
 - Logged durations, `EvalSample.working_time` included, cover only the
   current attempt.
 - Prior working time counts toward the root `working_limit` only on a
-  normal resume; a resume for scoring enforces nothing already spent.
+  normal resume whose restore finds every budget within its limit;
+  otherwise the root's `usage` counts the resumed attempt only (see
+  "Checkpoints" in [limit-handling.md](limit-handling.md)).
 
 The checkpoint stores `sample_elapsed` (wall time of every attempt, from
 the sample clock's start, so it includes time spent before restore),

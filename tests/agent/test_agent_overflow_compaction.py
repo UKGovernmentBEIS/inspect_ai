@@ -19,6 +19,7 @@ from inspect_ai.model import (
     GenerateConfig,
     Model,
     ModelOutput,
+    ModelUsage,
     get_model,
 )
 from inspect_ai.model._compaction import CompactionStrategy
@@ -750,3 +751,59 @@ def test_overflow_recovery_with_local_counting_removes_reasoning(
     assert "ENCRYPTED-1" in json.dumps(agent_requests[2]["input"])
     assert "ENCRYPTED-1" not in json.dumps(agent_requests[3]["input"])
     assert "done" in (log.samples[0].output.completion or "")
+
+
+@pytest.mark.parametrize("filter_shortens", [True, False])
+def test_summary_past_the_sample_token_budget_ends_the_sample(
+    filter_shortens: bool,
+) -> None:
+    """A forced summary that exceeds the sample token limit is not lost.
+
+    The overflow handler swallows the summary call's limit error and falls
+    back to the overflow filter. If the filter shortens the conversation,
+    the next generation is refused with the limit; otherwise the agent
+    returns and the sample's exit check records it.
+    """
+    calls: list[str] = []
+
+    def outputs(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: Any,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        if not calls:
+            calls.append("lookup")
+            output = _lookup_turns(1)[0]
+            output.usage = ModelUsage(total_tokens=1)
+        elif len(calls) == 1:
+            calls.append("overflow")
+            output = _overflow_output()
+            output.usage = ModelUsage(total_tokens=1)
+        else:
+            calls.append("summary")
+            output = ModelOutput.from_content(model="mockllm/model", content="summary")
+            output.usage = ModelUsage(total_tokens=100)
+        return output
+
+    async def overflow_filter(messages: list[ChatMessage]) -> list[ChatMessage]:
+        return messages[:-1] if filter_shortens else messages
+
+    task = Task(
+        dataset=[Sample(input="Test", target="done")],
+        solver=react(
+            tools=[lookup()],
+            compaction=CompactionSummary(threshold=10_000, memory=False),
+            truncation=overflow_filter,
+        ),
+        token_limit=50,
+    )
+
+    log = eval(task, model=get_model("mockllm/model", custom_outputs=outputs))[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    # no generation after the summary call
+    assert calls == ["lookup", "overflow", "summary"]
+    assert sample.error is None
+    assert sample.limit is not None and sample.limit.type == "token"

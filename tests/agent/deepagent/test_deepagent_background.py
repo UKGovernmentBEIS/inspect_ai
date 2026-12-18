@@ -10,7 +10,7 @@ background, abandon-on-exit, timeout partials).
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Awaitable, Callable, Coroutine, Iterator
 
 import anyio
@@ -35,16 +35,17 @@ from inspect_ai.agent._deepagent.deepagent import (
 from inspect_ai.dataset import Sample
 from inspect_ai.event._tool import ToolEvent
 from inspect_ai.log import EvalLog
-from inspect_ai.model import ChatMessageUser, ModelOutput, get_model
+from inspect_ai.model import ChatMessageUser, ModelOutput, ModelUsage, get_model
 from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
 from inspect_ai.tool import Tool, ToolError, tool
-from inspect_ai.util import message_limit
+from inspect_ai.util import LimitExceededError, message_limit, token_limit
 from inspect_ai.util._background import (
     BackgroundTarget,
     PosArgsT,
     background_target,
 )
+from inspect_ai.util._limit import Limit, check_limits, record_model_usage
 
 # ---------------------------------------------------------------------------
 # Test-only helper: wait for a specific AgentFuture to complete and report
@@ -1783,6 +1784,88 @@ class TestBackgroundLimits:
         assert "worker" in span_names
         total = sum(u.total_tokens for u in result["log"].stats.model_usage.values())
         assert total > 0
+
+
+async def _run_child_spending(
+    limits: list[Limit], inner_limit: int | None
+) -> AgentFuture:
+    """Run a background child whose agent spends 2 tokens, checked.
+
+    With `inner_limit`, the spend is inside a plain `with token_limit()`
+    block the agent enters.
+    """
+    from inspect_ai.agent import AgentState
+    from inspect_ai.agent._deepagent.agent_tool import _run_background
+
+    async def child(state: AgentState) -> AgentState:
+        with token_limit(inner_limit) if inner_limit else nullcontext():
+            record_model_usage(ModelUsage(total_tokens=2))
+            check_limits()
+        return state
+
+    future = AgentFuture(
+        agent_id="AGENT-1",
+        span_id="test-limits",
+        subagent_name="worker",
+        cancel_scope=anyio.CancelScope(),
+    )
+    await _run_background(
+        future,
+        child,
+        _build_limited_subagent("worker", limits),
+        "go",
+        future.span_id,
+        False,
+        None,
+    )
+    return future
+
+
+class TestBackgroundChildOwnership:
+    """A background child catches only when it has limits of its own."""
+
+    async def test_child_without_limits_passes_a_limit_entered_inside_it(
+        self,
+    ) -> None:
+        with pytest.raises(LimitExceededError) as exc_info:
+            await _run_child_spending([], inner_limit=1)
+        assert exc_info.value.limit == 1
+
+    async def test_child_with_limits_reports_a_limit_entered_inside_it(
+        self,
+    ) -> None:
+        future = await _run_child_spending([token_limit(100)], inner_limit=1)
+        assert future.status == "completed"
+        assert future.result == (
+            "Subagent 'worker' stopped: Token limit exceeded. value: 2; limit: 1"
+        )
+
+    async def test_child_with_limits_passes_its_parents_limit(self) -> None:
+        with token_limit(1) as parent:
+            with pytest.raises(LimitExceededError) as exc_info:
+                await _run_child_spending([token_limit(100)], inner_limit=None)
+        assert exc_info.value.source is parent
+
+    async def test_sync_subagent_reports_its_limit_swallowed_in_the_agent(
+        self,
+    ) -> None:
+        from inspect_ai.agent import AgentState
+        from inspect_ai.agent._deepagent.agent_tool import _dispatch
+
+        async def child(state: AgentState) -> AgentState:
+            try:
+                record_model_usage(ModelUsage(total_tokens=2))
+                check_limits()
+            except LimitExceededError:
+                pass
+            return state
+
+        result = await _dispatch(
+            child, _build_limited_subagent("worker", [token_limit(1)]), "go"
+        )
+        assert result == (
+            "Subagent 'worker' stopped: Token limit exceeded. value: 2; limit: 1"
+        )
 
 
 class TestBackgroundErrors:

@@ -43,6 +43,8 @@ When you evaluate an adversarial model, the sandbox is the security boundary. Wi
 ### Out of scope
 
 - The `local` sandbox runs commands directly on your machine with no isolation. This is documented behavior and is not a vulnerability.
+- Dataset fields you map to a sample's `sandbox`, `files` or `setup`, with a `FieldSpec` or in your own `record_to_sample` function. These can run code and read files on the host, so mapping them trusts the dataset as you would task code. Inspect does not read these fields from a dataset unless you map them.
+- Media paths and other file references that your own `record_to_sample` function copies from a dataset into a sample. Inspect only limits file paths in `input` when it reads the input itself, with a `FieldSpec` or from a Hugging Face `eval.yaml`.
 - Model-generated code running inside a sandbox is the purpose of the sandbox and is not a vulnerability.
 - Capabilities you grant to an agent, such as agent bridge grants, writable host mounts, sandbox networking, or an ACP server on a TCP address the sandbox or other machines can reach.
 - Credentials you put in a sandbox yourself, for example through an agent's environment. Code in the sandbox can read them.

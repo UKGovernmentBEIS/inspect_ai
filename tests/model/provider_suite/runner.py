@@ -31,6 +31,7 @@ from inspect_ai.model import (
 
 from .adapters import Adapter
 from .fixtures import WIRES, Fixture, Mode, Wire
+from .grpc_player import GrpcPlayer
 from .player import HOLD_TIMEOUT, Delivery, Player, PlayerError
 from .scenarios import Gap, GapCheck, SuiteTest, Variant
 
@@ -38,6 +39,16 @@ PROMPT = "Reply with a short greeting."
 
 INSPECT_RETRIES = 3
 """Inspect's own retry budget per call, so a regression fails instead of looping."""
+
+
+AnyPlayer = Player | GrpcPlayer
+
+
+def player_for(wire: Wire, deliveries: list[Delivery]) -> AnyPlayer:
+    """The player for `wire`: gRPC for a gRPC wire, HTTP otherwise."""
+    if wire.grpc:
+        return GrpcPlayer(wire, deliveries)
+    return Player(wire, deliveries)
 
 
 class Outcome(NamedTuple):
@@ -98,7 +109,7 @@ def recorded_retries(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
 
 
 def model_for(
-    adapter: Adapter, player: Player, mode: Mode, variant: Variant | None
+    adapter: Adapter, player: AnyPlayer, mode: Mode, variant: Variant | None
 ) -> Model:
     model_args = dict(adapter.model_args)
     model_args[adapter.stream_arg] = mode == "streamed"
@@ -122,13 +133,47 @@ def is_gap_failure(gap: Gap, ex: BaseException) -> bool:
         return False
     if not isinstance(ex, gap.raises) or isinstance(ex, PlayerError):
         return False
-    tb = ex.__traceback__
-    if tb is None:
+    module = _raising_module(ex)
+    if module is None:
         return False
-    while tb.tb_next is not None:
-        tb = tb.tb_next
-    module = str(tb.tb_frame.f_globals.get("__name__", ""))
     return module == gap.origin or module.startswith(gap.origin + ".")
+
+
+_FUTURE_PROPAGATION = frozenset(
+    {
+        ("asyncio.futures", "Future.__await__"),
+        ("asyncio.futures", "Future.result"),
+        ("asyncio.tasks", "Task.__step"),
+        ("asyncio.tasks", "Task.__step_run_and_handle_result"),
+        ("asyncio.tasks", "Task.__wakeup"),
+    }
+)
+"""asyncio's pure-Python frames that re-raise an exception set on a Future."""
+
+
+def _raising_module(ex: BaseException) -> str | None:
+    """The module of the innermost traceback frame that raised `ex`.
+
+    An exception set on asyncio's pure-Python Future (installed by
+    `nest_asyncio` on Python 3.11) is re-raised from the Future's and Task's
+    own frames, so those trailing frames are skipped: the code that awaited the
+    future is the one that raised it. Any other asyncio frame keeps its origin.
+    """
+    frames = []
+    tb = ex.__traceback__
+    while tb is not None:
+        frames.append(tb.tb_frame)
+        tb = tb.tb_next
+    while (
+        len(frames) > 1
+        and (
+            str(frames[-1].f_globals.get("__name__", "")),
+            frames[-1].f_code.co_qualname,
+        )
+        in _FUTURE_PROPAGATION
+    ):
+        frames.pop()
+    return str(frames[-1].f_globals.get("__name__", "")) if frames else None
 
 
 def named_check(test: SuiteTest, check: GapCheck, passed: bool, message: str) -> None:
@@ -152,7 +197,7 @@ async def generate(
     calls: int = 1,
     gap: Gap | None = None,
     on_stream: list[StreamHandler] | None = None,
-) -> tuple[list[ModelOutput], Player]:
+) -> tuple[list[ModelOutput], AnyPlayer]:
     """Serve `deliveries` and make `calls` concurrent generate calls.
 
     With `gap`, the failure it records ends the test as an expected failure.
@@ -162,21 +207,25 @@ async def generate(
         list(on_stream) if on_stream is not None else [None] * calls
     )
     assert len(handlers) == calls
-    async with Player(WIRES[adapter.wire], deliveries) as player:
-        model = model_for(adapter, player, mode, variant)
-        async with model:
-            try:
-                outputs = await tg_collect(
-                    [partial(model.generate, PROMPT, on_stream=h) for h in handlers]
-                )
-            except Exception as ex:
-                # a problem the player saw explains the failure better
-                player.check()
-                if gap is not None and is_gap_failure(gap, ex):
-                    pytest.xfail(f"gap: {gap.bug}")
-                raise
-        player.check()
-        return outputs, player
+    with pytest.MonkeyPatch.context() as patch:
+        if variant == "inspect":
+            for name, value in adapter.no_sdk_retries_env.items():
+                patch.setenv(name, value)
+        async with player_for(WIRES[adapter.wire], deliveries) as player:
+            model = model_for(adapter, player, mode, variant)
+            async with model:
+                try:
+                    outputs = await tg_collect(
+                        [partial(model.generate, PROMPT, on_stream=h) for h in handlers]
+                    )
+                except Exception as ex:
+                    # a problem the player saw explains the failure better
+                    player.check()
+                    if gap is not None and is_gap_failure(gap, ex):
+                        pytest.xfail(f"gap: {gap.bug}")
+                    raise
+            player.check()
+            return outputs, player
 
 
 async def baseline(adapter: Adapter, mode: Mode, fixture: Fixture) -> Outcome:
@@ -274,7 +323,7 @@ async def _no_retry(
 
 
 async def _bad_request(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
-    async with Player(WIRES[test.adapter.wire], [Delivery(test.fixture)]) as player:
+    async with player_for(WIRES[test.adapter.wire], [Delivery(test.fixture)]) as player:
         model = model_for(test.adapter, player, test.mode, None)
         async with model:
             with recorded_retries(monkeypatch) as retries:

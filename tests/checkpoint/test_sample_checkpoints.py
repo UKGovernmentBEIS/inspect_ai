@@ -16,6 +16,7 @@ from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
     _read_restic_config,
     checkpoint_file_id,
+    delete_eval_checkpoints_dir,
     delete_sample_checkpoints_dir,
     ensure_restic_config,
     ensure_sample_checkpoints_dir,
@@ -480,6 +481,49 @@ async def test_delete_sample_checkpoints_dir(tmp_path: Path) -> None:
     await delete_sample_checkpoints_dir(  # idempotent
         eval_dir, "s", 0, log_location=log_location
     )
+
+
+async def test_delete_eval_checkpoints_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Removes every sample dir, checkpoint files first; missing dir is a no-op."""
+    module = importlib.import_module(
+        "inspect_ai.util._checkpoint._layout.sample_checkpoints_dir"
+    )
+    eval_dir = str(tmp_path / "a.checkpoints")
+    for sample_id in ("s1", "s2"):
+        sample_dir = await ensure_sample_checkpoints_dir(eval_dir, sample_id, 1)
+        (Path(sample_dir) / "restic" / "host").mkdir(parents=True)
+        (Path(sample_dir) / "restic" / "host" / "config").write_text("cfg")
+        await write_checkpoint_file(
+            sample_checkpoints_dir=sample_dir,
+            checkpoint=_checkpoint(
+                checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+            ),
+        )
+    sibling_log = tmp_path / "a.eval"
+    sibling_log.write_text("log")
+
+    remaining_at_rmtree: list[str] = []
+    rmtree = module.shutil.rmtree
+
+    def recording_rmtree(path: Path) -> None:
+        remaining_at_rmtree.extend(
+            p.relative_to(path).as_posix() for p in path.rglob("*") if p.is_file()
+        )
+        rmtree(path)
+
+    monkeypatch.setattr(module.shutil, "rmtree", recording_rmtree)
+    await delete_eval_checkpoints_dir(eval_dir)
+
+    assert not Path(eval_dir).exists()
+    assert sibling_log.exists()
+    # checkpoint files were gone before the rest of the tree
+    assert sorted(remaining_at_rmtree) == [
+        "s1__1/restic/host/config",
+        "s2__1/restic/host/config",
+    ]
+    await delete_eval_checkpoints_dir(eval_dir)  # idempotent
 
 
 async def test_scan_torn_only_checkpoint_file_is_uncommitted(

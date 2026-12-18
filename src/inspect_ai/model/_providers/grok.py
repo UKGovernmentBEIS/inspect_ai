@@ -285,7 +285,7 @@ class GrokAPI(ModelAPI):
         (e.g. `sherlock-think`) that match none of the known naming
         conventions. Treat any such unrecognized name as the latest model so it
         gets frontier behavior. Mirrors OpenAI's `is_latest_model()` and
-        Anthropic's `is_claude_latest()`.
+        the Anthropic provider's unlisted releases.
         """
         name = self.model_family().lower()
         if any(token in name for token in _NON_GENERATIVE_TOKENS):
@@ -436,7 +436,8 @@ class GrokAPI(ModelAPI):
                             chat_response = await chat.sample()
 
             model_call.set_response(
-                MessageToDict(chat_response._proto), time.monotonic() - start_time
+                MessageToDict(chat_response._proto),  # noqa: SLF001  # dec-17-2026 baseline
+                time.monotonic() - start_time,
             )
 
             output = self._model_output_from_response(chat_response, tools)

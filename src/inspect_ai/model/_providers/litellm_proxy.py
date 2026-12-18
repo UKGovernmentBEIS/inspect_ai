@@ -1,6 +1,6 @@
 import os
 import re
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, AsyncIterator
 from contextvars import ContextVar
 from logging import getLogger
 from typing import Any, Literal, NamedTuple
@@ -11,6 +11,7 @@ from openai import (
     APIResponseValidationError,
     APIStatusError,
     BadRequestError,
+    InternalServerError,
     PermissionDeniedError,
 )
 from openai.types.chat import (
@@ -23,16 +24,17 @@ from typing_extensions import override
 
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
-from inspect_ai._util.redact import is_redacted_url, redacted_names
-from inspect_ai.log._samples import sample_active
+from inspect_ai._util.redact import is_redacted_url, redact_url, redacted_names
+from inspect_ai.log._samples import active_model_event_call, sample_active
 from inspect_ai.tool import ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.tool._tool_info import INTERNAL_TOOL_TYPE
 from inspect_ai.tool._tools._computer._computer import is_computer_tool_info
+from inspect_ai.util._limit import usage_reported
 
 from .._chat_message import ChatMessage
 from .._generate_config import GenerateConfig
 from .._model import same_model
-from .._model_call import ModelCall
+from .._model_call import ModelCall, as_error_response
 from .._model_data.model_data import ModelInfo
 from .._model_info import (
     MODEL_INFO_LOOKUP_API_KEY,
@@ -51,11 +53,11 @@ from .._model_output import (
 from .._openai import (
     OpenAIResponseError,
     chat_choices_from_openai,
-    is_gpt_5_model,
-    is_o_series_model,
     openai_chat_completion_stream_final,
     openai_refusal_model_output,
+    record_chat_completion_chunks,
 )
+from .._openai_models import is_gpt_5_model, is_o_series_model
 from .._openai_responses import (
     RESPONSES_VERBATIM,
     _maybe_native_tool_param,
@@ -65,11 +67,8 @@ from .._reasoning import (
     clamp_reasoning_effort_to_minimal_low_medium_high,
 )
 from .._stream import report_model_stream_restart
-from ._anthropic_max_tokens import (
-    ANTHROPIC_HIGH_EFFORT_MAX_TOKENS,
-    ANTHROPIC_MAX_TOKENS,
-    anthropic_effort_max_tokens,
-)
+from ._anthropic_max_tokens import ANTHROPIC_HIGH_EFFORT_MAX_TOKENS
+from ._claude import default_max_tokens, named_claude_capabilities
 from ._gemini_function_calling import MAX_TOOL_CALLING_ATTEMPTS
 from ._google_reasoning import (
     gemini_3_plus,
@@ -94,6 +93,7 @@ from ._litellm_proxy_errors import (
 )
 from ._litellm_proxy_gemini import (
     malformed_function_call,
+    malformed_function_call_reported,
     malformed_function_retry,
     with_json_tool_results_wrapped,
     with_malformed_function_apology,
@@ -387,7 +387,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                 logger,
                 f"LiteLLM proxy model '{self.service_model_name()}' is served "
                 f"by more than one proxy "
-                f"({', '.join(sorted([str(previous.base_url), str(self.base_url)]))}) "
+                f"({', '.join(sorted(redact_url(str(url)) for url in (previous.base_url, self.base_url)))}) "
                 "with different model info; models with this name use the "
                 "info from the one created last.",
             )
@@ -600,23 +600,33 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
 
     @override
     def max_tokens_for_config(self, config: GenerateConfig) -> int | None:
-        """For Claude, sized as the native provider does for adaptive thinking.
+        """For Claude, the native provider's default for the reasoning effort.
 
         Anthropic requires max_tokens, and LiteLLM sends 4096 when it lacks
-        one for the model. The model's registered output limit caps it. The
-        64k floor keys on `reasoning_effort`, which LiteLLM maps to Anthropic's
-        effort (the native provider keys it on `config.effort`, which this
-        provider does not send).
+        one for the model. The model's registered output limit caps it, and
+        so does the limit the proxy reports for its deployments. Only
+        `reasoning_effort` counts, because it is the only thinking setting
+        this provider sends.
+
+        An alias need not name its model, so a name that is no known release
+        gets at most 64k, where the native provider assumes a 128k limit.
         """
         if not self._is_claude():
             return super().max_tokens_for_config(config)
-        effort = config.reasoning_effort
-        max_tokens = ANTHROPIC_MAX_TOKENS + anthropic_effort_max_tokens(effort)
-        if effort in ("xhigh", "max"):
-            max_tokens = max(max_tokens, ANTHROPIC_HIGH_EFFORT_MAX_TOKENS)
-        info = _get_custom_model_info(self._model_info_key())
-        if info is not None and info.output_tokens:
-            max_tokens = min(max_tokens, info.output_tokens)
+        caps = named_claude_capabilities(self.model_family())
+        max_tokens = default_max_tokens(
+            caps, GenerateConfig(reasoning_effort=config.reasoning_effort)
+        )
+        if caps.unknown_release:
+            max_tokens = min(max_tokens, ANTHROPIC_HIGH_EFFORT_MAX_TOKENS)
+        # the registered limit can be Inspect's entry for the model, which
+        # wins over a lower one the proxy reports for the deployment
+        for info in (
+            _get_custom_model_info(self._model_info_key()),
+            proxy_model_info(self._deployments or []),
+        ):
+            if info is not None and info.output_tokens:
+                max_tokens = min(max_tokens, info.output_tokens)
         return max_tokens
 
     @override
@@ -631,7 +641,12 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     @override
     def on_response(self, response: dict[str, Any]) -> None:
         usage = response.get("usage")
-        if not self._is_claude() or not isinstance(usage, dict):
+        if isinstance(usage, dict):
+            self._record_cache_write_ttl(usage)
+
+    def _record_cache_write_ttl(self, usage: dict[str, Any]) -> None:
+        """Record the TTL of the cache writes a Claude response's usage reports."""
+        if not self._is_claude():
             return
         ttl = cache_write_ttl(usage)
         _cache_write_ttl.set(ttl)
@@ -853,9 +868,26 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     ) -> ChatCompletion:
         accumulators: dict[int, ThinkingBlocksAccumulator] = {}
         completion = await openai_chat_completion_stream_final(
-            without_thinking_block_deltas(stream, accumulators)
+            without_thinking_block_deltas(
+                self._with_cache_write_ttl(record_chat_completion_chunks(stream)),
+                accumulators,
+            )
         )
         return with_streamed_thinking_blocks(completion, accumulators)
+
+    async def _with_cache_write_ttl(
+        self, stream: AsyncIterable[ChatCompletionChunk]
+    ) -> AsyncIterator[ChatCompletionChunk]:
+        """Pass chunks through, recording the cache-write TTL their usage reports.
+
+        `on_response()` records it from a completed response; this also covers
+        usage carried to an error converted after the usage chunk, so that it
+        is priced at the same rate.
+        """
+        async for chunk in stream:
+            if chunk.usage is not None:
+                self._record_cache_write_ttl(chunk.usage.model_dump())
+            yield chunk
 
     @override
     async def generate(
@@ -871,8 +903,9 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         breakpoints unless `cache_prompt` is false (see
         `_litellm_proxy_caching`).
 
-        Gemini efforts are first mapped as in the native provider (see
-        `_gemini_effort`). A rejection (see `_litellm_proxy_reasoning_effort`)
+        Gemini efforts and Grok's `max` are first mapped as in the native
+        providers (see `_mapped_effort`). A rejection (see
+        `_litellm_proxy_reasoning_effort`)
         is remembered for this model, a warning names the value used instead,
         and the request is retried. Later requests use the lowered value
         directly. A rejected `thinking` parameter (see `_thinking_for`) is
@@ -895,7 +928,8 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         gemini_tools = self._vendor == "google" and len(tools) > 0
         tool_calling_attempts = 0
         discarded_usage: ModelUsage | None = None
-        # the first attempt is the request built from the input
+        discarded_output = False
+        # the prompt of the first attempt that reports usage
         input_context_tokens: int | None = None
         # ends: each rejection is recorded, so the next attempt sends a value
         # not yet rejected, no effort, or no thinking; malformed function
@@ -909,15 +943,31 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                 update["extra_body"] = (config.extra_body or {}) | {
                     "thinking": thinking
                 }
-            result = await super().generate(
-                input, tools, tool_choice, config.model_copy(update=update)
-            )
+            try:
+                result = await super().generate(
+                    input, tools, tool_choice, config.model_copy(update=update)
+                )
+            except InternalServerError as ex:
+                if not gemini_tools or not malformed_function_call_reported(
+                    _error_message(ex)
+                ):
+                    raise
+                # an output with no choice is a malformed function call; the
+                # model generated this one, so the call is not a rejection
+                result = ModelOutput(model=self.service_model_name())
+                discarded_output = True
+                failed_call = active_model_event_call()
+                if failed_call is not None:
+                    failed_call.set_error(as_error_response(ex.body))
+                    result = (result, failed_call)
             output = result[0] if isinstance(result, tuple) else result
-            message = (
-                _error_message(output) if isinstance(output, BadRequestError) else None
+            message, param = (
+                (_error_message(output), output.param)
+                if isinstance(output, BadRequestError)
+                else (None, None)
             )
             rejection = (
-                rejected_effort(message, effort)
+                rejected_effort(message, effort, param)
                 if effort is not None and message is not None
                 else None
             )
@@ -960,13 +1010,18 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                     )
                     if malformed is not None:
                         tool_calling_attempts += 1
-                        if tool_calling_attempts == 1:
+                        if input_context_tokens is None:
                             input_context_tokens = usage_input_tokens(output.usage)
                         if tool_calling_attempts < MAX_TOOL_CALLING_ATTEMPTS:
                             # the retry regenerates the turn, so streamed output
                             # of this attempt is stale
                             await report_model_stream_restart()
                             discarded_usage = sum_usage(discarded_usage, output.usage)
+                            discarded_output = (
+                                discarded_output
+                                or not output.empty
+                                or usage_reported(output.usage)
+                            )
                             input = input + malformed_function_retry(malformed)
                             if tool_choice == "auto":
                                 tool_choice = "any"
@@ -983,6 +1038,11 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                                 },
                             }
                         )
+                        # a discarded attempt that delivered a choice or
+                        # reported usage means the call is not a rejection,
+                        # whatever its last attempt was
+                        if discarded_output:
+                            output._rejection = False
                         result = (output, call) if call is not None else output
                 if self._vendor == "meta" and isinstance(output, ModelOutput):
                     _flag_refusal_stop(output)
@@ -1054,9 +1114,15 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     ) -> str | None:
         """The effort to ask for, before any rejections.
 
-        `requested`, except for Google models (see `_gemini_effort`).
+        `requested`, except for Google models (see `_gemini_effort`) and for
+        `max` on Grok, which becomes `xhigh` as in the native provider: xAI
+        accepts `max` but documents no level above `xhigh`.
         """
-        if requested is None or self._vendor != "google":
+        if requested is None:
+            return None
+        if self._vendor == "grok":
+            return "xhigh" if requested == "max" else requested
+        if self._vendor != "google":
             return requested
         return self._gemini_effort(requested, config)
 
@@ -1167,7 +1233,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
 
     @override
     def supports_max_reasoning_effort(self) -> bool:
-        """Always true: `max` is sent, and lowered by `generate` if rejected.
+        """Always true: `generate` maps `max` or lowers it if rejected.
 
         The base check recognizes only OpenAI models, so it would lower `max`
         for other upstreams (e.g. Claude) that accept it.

@@ -2,6 +2,7 @@ import pathlib
 
 import pytest
 import rich
+from rich.prompt import Prompt
 from test_helpers.utils import skip_if_no_openai
 
 from inspect_ai._cli import score as score_cli
@@ -166,9 +167,11 @@ async def test_score_stream_preserves_log_updates(
         action,
         copy,
         samples,
+        tamper_evident_store,
         _log_scorers,
     ):
         assert samples is not None
+        assert tamper_evident_store is None
         return log
 
     monkeypatch.setattr(score_cli, "score_async", fake_score_async)
@@ -282,9 +285,11 @@ async def test_score_stream_flushes_periodically(
         action,
         copy,
         samples,
+        tamper_evident_store,
         _log_scorers,
     ):
         assert samples is not None
+        assert tamper_evident_store is None
         for idx in range(10):
             async with samples(idx):
                 pass
@@ -375,6 +380,47 @@ def messages(
         early_stopping=early_stopping,
         score_on_error=score_on_error,
     )
+
+
+@pytest.mark.parametrize("taken", [False, True])
+@pytest.mark.parametrize("in_subdir", [False, True])
+def test_score_suggested_output_file_stays_beside_the_log(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    in_subdir: bool,
+    taken: bool,
+) -> None:
+    """Choosing "create" suggests a file next to the log, not at the root.
+
+    A bare file name (scoring from inside the log directory) has no directory
+    part, and must not get a leading separator.
+    """
+    monkeypatch.chdir(tmp_path)
+    log_dir = pathlib.Path("logs")
+    log_dir.mkdir()
+    log_file = (log_dir / "run.eval") if in_subdir else pathlib.Path("run.eval")
+    log_file.write_text("")
+    if taken:
+        # the "-scored-{count}" fallback must also keep the bare name prefix-free
+        (log_file.parent / "run-scored.eval").write_text("")
+
+    suggested: list[str] = []
+
+    def fake_ask(prompt: str, *args: object, **kwargs: object) -> str:
+        if "default" in kwargs and "choices" not in kwargs:
+            suggested.append(str(kwargs["default"]))
+            return str(kwargs["default"])
+        return "create"
+
+    monkeypatch.setattr(Prompt, "ask", fake_ask)
+
+    output = score_cli._resolve_output_file(
+        log_file.as_posix(), output_file=None, overwrite=False
+    )
+    name = "run-scored-1.eval" if taken else "run-scored.eval"
+    expected = (log_dir / name) if in_subdir else pathlib.Path(name)
+    assert suggested == [pathlib.Path(expected).as_posix()]
+    assert output == pathlib.Path(expected).as_posix()
 
 
 def test_no_messages_when_every_sample_completed() -> None:

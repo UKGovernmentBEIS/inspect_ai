@@ -283,7 +283,7 @@ anthropic:
       release_date: 2026-02-17
       knowledge_cutoff_date: 2025-08-01
       context_length: 1000000
-      output_tokens: 64000
+      output_tokens: 128000
       reasoning: True
       # Adaptive thinking: model selects effort per-request.
       # https://platform.claude.com/docs/en/build-with-claude/adaptive-thinking

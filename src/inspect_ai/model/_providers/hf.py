@@ -15,7 +15,7 @@ from logging import getLogger
 from queue import Empty, Queue
 from threading import Thread
 from types import MethodType
-from typing import Any, Hashable, Literal, Protocol, cast
+from typing import Any, Hashable, Literal, NamedTuple, Protocol, cast
 
 import anyio
 import numpy as np
@@ -43,7 +43,8 @@ from inspect_ai._util.content import (
 from inspect_ai._util.trace import trace_action
 from inspect_ai.model._reasoning import emulate_reasoning_history
 from inspect_ai.tool import ToolChoice, ToolInfo
-from inspect_ai.util._json import JSON_SCHEMA_EXTENDED_FIELDS, json_schema_dump
+from inspect_ai.tool._tool_info import tool_function_dump
+from inspect_ai.util._json import JSON_SCHEMA_EXTENDED_FIELDS
 
 from .._chat_message import ChatMessage, ChatMessageAssistant
 from .._generate_config import GenerateConfig
@@ -55,6 +56,7 @@ from .._model_output import (
     Logprobs,
     ModelOutput,
     ModelUsage,
+    StopReason,
     TopLogprob,
 )
 from .util import ChatAPIHandler, HFHandler
@@ -342,6 +344,9 @@ class HuggingFaceAPI(ModelAPI):
                 generator=generator,
                 decoder=decoder,
                 batch_size=config.max_connections or self.max_connections(),
+                end_tokens=self._end_tokens(),
+                max_new_tokens=config.max_tokens,
+                stop_seqs=tuple(config.stop_seqs) if config.stop_seqs else (),
             )
         )
 
@@ -355,19 +360,17 @@ class HuggingFaceAPI(ModelAPI):
             )
 
         # construct choice
-        choice = ChatCompletionChoice(
-            message=ChatMessageAssistant(
-                content=response.output, model=self.model_name, source="generate"
-            ),
-            logprobs=(
-                Logprobs(content=final_logprobs) if final_logprobs is not None else None
-            ),
+        message = chat_completion_assistant_message(
+            response, tools, handler, self.model_name
         )
-
+        stop_reason: StopReason = (
+            "tool_calls"
+            if message.tool_calls and response.stop_reason == "stop"
+            else response.stop_reason
+        )
         choice = ChatCompletionChoice(
-            message=chat_completion_assistant_message(
-                response, tools, handler, self.model_name
-            ),
+            message=message,
+            stop_reason=stop_reason,
             logprobs=(
                 Logprobs(content=final_logprobs) if final_logprobs is not None else None
             ),
@@ -439,6 +442,34 @@ class HuggingFaceAPI(ModelAPI):
             trust_remote_code=self.trust_remote_code,
         )
 
+    def _end_tokens(self) -> "EndTokens":
+        """Token ids `model.generate` ends and pads a sequence with.
+
+        EOS ids come from the model's generation config. The pad id is the
+        tokenizer's when it has one (`generate` is passed it explicitly), else
+        the generation config's, else the first EOS id, as `generate` does.
+        When the generation config has no `eos_token_id`, `generate` has no EOS
+        stopping criterion and doesn't pad finished rows, so the pad id is None
+        and no tokens are trimmed.
+        """
+        generation_config = getattr(self.model, "generation_config", None)
+        eos = getattr(generation_config, "eos_token_id", None)
+        if eos is None:
+            return EndTokens(eos_token_ids=frozenset(), pad_token_id=None)
+        eos_ids = (
+            [eos]
+            if isinstance(eos, int)
+            else [v for v in eos if isinstance(v, int)]
+            if isinstance(eos, list | tuple)
+            else []
+        )
+        pad = self.tokenizer.pad_token_id
+        if not isinstance(pad, int):
+            pad = getattr(generation_config, "pad_token_id", None)
+        if not isinstance(pad, int):
+            pad = eos_ids[0] if eos_ids else None
+        return EndTokens(eos_token_ids=frozenset(eos_ids), pad_token_id=pad)
+
     @override
     def max_tokens(self) -> int | None:
         """Default is 16, bump it up to a value suitable for evals."""
@@ -470,7 +501,7 @@ class HuggingFaceAPI(ModelAPI):
         hf_messages = copy.deepcopy(emulate_reasoning_history(messages))
         if len(tools) > 0:
             tools_list = [
-                json_schema_dump(tool, exclude=JSON_SCHEMA_EXTENDED_FIELDS)
+                tool_function_dump(tool, exclude=JSON_SCHEMA_EXTENDED_FIELDS)
                 for tool in tools
             ]
             family = self.model_family().lower()
@@ -598,7 +629,7 @@ def resolve_generation_config(
     # transformers 4.x regenerates a config marked as derived from the model
     # config from the model's config.json on generate(), which would restore
     # the repository's legacy generation parameters
-    config._from_model_config = False
+    config._from_model_config = False  # noqa: SLF001  # transformers 4.x has no public option to stop generate() regenerating the config; without this the repository's legacy generation parameters return
     return config
 
 
@@ -716,6 +747,13 @@ class Decoder(Protocol):
     def __call__(self, sequences: Tensor) -> list[str]: ...
 
 
+class EndTokens(NamedTuple):
+    """Token ids `model.generate` ends a sequence with and pads it with."""
+
+    eos_token_ids: frozenset[int]
+    pad_token_id: int | None
+
+
 @dataclass
 class GenerateInput:
     input: str
@@ -724,6 +762,10 @@ class GenerateInput:
     generator: Generator
     decoder: Decoder
     batch_size: int
+    end_tokens: EndTokens
+    """EOS and padding ids, used to find where each sample's output ends."""
+    max_new_tokens: int | None = None
+    stop_seqs: tuple[str, ...] = ()
 
 
 @dataclass
@@ -735,6 +777,7 @@ class GenerateOutput:
     logprobs: torch.Tensor | None
     hidden_states: list[list[Any]] | None
     time: float
+    stop_reason: StopReason = "unknown"
 
 
 @dataclass
@@ -892,12 +935,33 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
             assert logprobs.shape[1] == generated_tokens.shape[1]
         outputs = decoder(sequences=generated_tokens)
 
+        # inputs are padded to the longest prompt and outputs to the longest
+        # generation in the batch, so count each sample's own tokens
+        input_lengths = attention_mask.sum(dim=1).tolist()
+        generated_rows = generated_tokens.tolist()
+        output_lengths = [
+            _output_length(row, first_input.end_tokens) for row in generated_rows
+        ]
+        stop_reasons = [
+            _stop_reason(
+                tokens=row,
+                output_tokens=output_length,
+                end_tokens=item.input.end_tokens,
+                max_new_tokens=item.input.max_new_tokens,
+                output=output,
+                stop_seqs=item.input.stop_seqs,
+            )
+            for item, row, output_length, output in zip(
+                batch, generated_rows, output_lengths, outputs
+            )
+        ]
+
         # call back futures
         total_time = time.monotonic() - start_time
         for i, output in enumerate(outputs):
             future = batch[i].future
-            input_tokens = input_ids.size(dim=1)
-            output_tokens = generate_ids.size(dim=1) - input_ids.size(dim=1)
+            input_tokens = int(input_lengths[i])
+            output_tokens = output_lengths[i]
 
             # asyncio futures are not thread safe, so we need to pass the event loop
             # down to this point, so we can mark the future as done in a thread safe manner.
@@ -908,7 +972,9 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     total_tokens=input_tokens + output_tokens,
-                    logprobs=logprobs[i] if logprobs is not None else None,
+                    logprobs=(
+                        logprobs[i][:output_tokens] if logprobs is not None else None
+                    ),
                     # slice this sample out of the batch dimension and
                     # materialize to lists here (off the event loop) so each
                     # sample records only its own activations, once
@@ -916,6 +982,7 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
                         hidden_states, sample_index=i
                     ),
                     time=total_time,
+                    stop_reason=stop_reasons[i],
                 )
             )
 
@@ -925,6 +992,67 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
             # exception on it would raise and stop the batch thread
             if not item.future.done():
                 item.future.set_exception(ex)
+
+
+def _output_length(tokens: list[int], end_tokens: EndTokens) -> int:
+    """Number of tokens a sample generated, excluding batch padding.
+
+    `generate` pads a finished sequence with a trailing run of pad ids, so the
+    count ends at the first EOS id (inclusive) or where that trailing run
+    starts, whichever is first. A pad id generated mid-text is counted. When
+    the pad id is also an EOS id, a sample that ended on a stop string and was
+    then padded can't be told apart from one that ended on EOS, so it counts
+    one token too many. When the pad id is not an EOS id, a sample whose real
+    output ends with the pad id has those tokens dropped, since they look like
+    padding.
+    """
+    length = len(tokens)
+    for i, token in enumerate(tokens):
+        if token in end_tokens.eos_token_ids:
+            length = i + 1
+            break
+    pad = end_tokens.pad_token_id
+    if pad is not None:
+        unpadded = len(tokens)
+        while unpadded > 0 and tokens[unpadded - 1] == pad:
+            unpadded -= 1
+        if pad in end_tokens.eos_token_ids and unpadded < len(tokens):
+            # the first token of the run is the sequence's own EOS
+            unpadded += 1
+        length = min(length, unpadded)
+    return length
+
+
+def _stop_reason(
+    tokens: list[int],
+    output_tokens: int,
+    end_tokens: EndTokens,
+    max_new_tokens: int | None,
+    output: str,
+    stop_seqs: tuple[str, ...],
+) -> StopReason:
+    """Determine why a sample stopped generating.
+
+    EOS takes precedence over `max_new_tokens` so an EOS emitted on the final
+    allowed token is reported as `"stop"`. A sequence that finished earlier
+    than its batch (leaving trailing padding) or matched a stop sequence is
+    also `"stop"`. A stop string that is a special token is stripped by
+    `skip_special_tokens=True` decoding, so it is only detected via the
+    early-stop length check. Otherwise reaching `max_new_tokens` is
+    `"max_tokens"`.
+    """
+    if output_tokens > 0 and tokens[output_tokens - 1] in end_tokens.eos_token_ids:
+        return "stop"
+    if output_tokens < len(tokens):
+        return "stop"
+    if stop_seqs and (
+        any(seq and seq in output for seq in stop_seqs)
+        or (max_new_tokens is not None and output_tokens < max_new_tokens)
+    ):
+        return "stop"
+    if max_new_tokens is not None and output_tokens >= max_new_tokens:
+        return "max_tokens"
+    return "unknown"
 
 
 def extract_logprobs(

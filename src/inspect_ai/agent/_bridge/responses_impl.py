@@ -99,11 +99,13 @@ from inspect_ai.model._openai_responses import (
     TOOL_SEARCH_OPTIONS_MARKER,
     assistant_internal,
     code_interpreter_to_tool_use,
+    compaction_from_item,
     content_from_response_input_content_param,
     is_additional_tools,
     is_agent_message,
     is_assistant_message_param,
     is_code_interpreter_tool_param,
+    is_compaction_item,
     is_computer_call_output,
     is_computer_tool_param,
     is_custom_tool_call_output,
@@ -1119,6 +1121,7 @@ def messages_from_responses_input(
     model_name: str | None = None,
     *,
     output_items: Mapping[str, ResponseInputItemParam] | None = None,
+    read_compactions: bool = False,
 ) -> list[ChatMessage]:
     # enture input is a list
     if isinstance(input, str):
@@ -1438,6 +1441,8 @@ def messages_from_responses_input(
                     ]
                 )
             )
+        elif read_compactions and is_compaction_item(item):
+            messages.append(ChatMessageUser(content=[compaction_from_item(item)]))
         elif is_response_input_message(item):
             # normalize item content
             item_content: list[ResponseInputContentParam] = (

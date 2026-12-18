@@ -804,6 +804,8 @@ def unjudged_error(
 
     A sidecar that lost the eval's token in a restart refuses the call without keeping it, so its judgment is unavailable, not `unregistered`. With `auto`, the call's error stands, as it would with no sidecar: a sandbox-bridged agent is handed it, and may go on once the eval registers again, with monitor state that began after the restart.
 
+    A sidecar that is judging as many calls as it allows refuses the call with a 429, and says it didn't judge the call because it was `busy`. That is a rate limit, as a provider's 429 is, and not a call the sidecar couldn't judge: the call's error stands, whether or not the task requires a sidecar, and fails or is retried as it would with no sidecar.
+
     Args:
         looked: What `request_result` said of the call.
         error: The call's error.
@@ -819,6 +821,8 @@ def unjudged_error(
             f"The sentinel sidecar's judgment of the call is unavailable ({looked.reason}), and a sidecar is required: {error}"
         ) from error
     if looked is None or looked.state != "not_judged":
+        return
+    if looked.reason == "busy":
         return
     if looked.reason == "unregistered":
         if registered_beforehand:

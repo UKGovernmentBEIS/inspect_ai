@@ -47,6 +47,17 @@ runs):
 scripts/release-sandbox-tools.sh [--dry-run] [--auto]
 ```
 
+The local branch name must equal the PR's head branch name. The wizard finds
+the PR with `gh pr list --head <branch>` and pushes the digest commit with a
+bare `git push`, so a local branch with a different name (for example, a
+worktree branch with an added suffix) stops the wizard at its first stage.
+`gh pr checkout <N>` gives the right name.
+
+A dry run rewrites `src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS` and
+leaves it modified in the working tree, for inspection. Do not commit it.
+Restore it with
+`git checkout -- src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS`.
+
 The sections below document the underlying commands. For a walkthrough of the
 flow and every failure with its recovery, see
 [sandbox-tools-release-flow.md](sandbox-tools-release-flow.md).
@@ -240,14 +251,31 @@ head differs; the reviewer then confirms the build inputs match. The summary
 omits PRs from forks; for a fork release PR, compare the built commit with the
 PR's head on the PR page.
 
+The summary shows on the run page in GitHub. The REST API does not serve job
+summaries, and `gh run view --log` fails until the whole run finishes, which
+is after the approval. From a shell, read the finished `check` job's log
+instead. The `Write the job summary` step's `BUILT_SHA` value in that log is
+the built commit:
+
+```bash
+JOB_ID=$(gh run view {PUBLISH_RUN_ID} --repo UKGovernmentBEIS/inspect_ai \
+  --json jobs --jq '.jobs[] | select(.name == "check") | .databaseId')
+gh api --allow-escape-sequences \
+  repos/UKGovernmentBEIS/inspect_ai/actions/jobs/$JOB_ID/logs | grep BUILT_SHA:
+```
+
+The log does not show the summary's table of open PRs. Compare the built
+commit with the release PR's head (`gh pr view {PR} --json headRefOid`).
+
 If all four objects are already published with matching bytes (for example,
 the wizard is re-run after a publish run succeeded), the wizard does not
 dispatch the publish workflow.
 
 `upload_to_s3.py` uploads all four artifacts (amd64/arm64 × glibc/musl) to the
-`inspect-sandbox-tools` bucket (us-east-2) with public-read ACL so runtime S3
-downloads work without credentials, using `aws s3api put-object
---if-none-match '*'` so a put never overwrites. It refuses to run unless
+`inspect-sandbox-tools` bucket (us-east-2) with `aws s3api put-object
+--if-none-match '*'`, so a put never overwrites. It sets no object ACL: the
+bucket policy makes release objects publicly readable, so runtime S3 downloads
+work without credentials. It refuses to run unless
 `{VERSION}` matches the committed `sandbox_tools_version.txt`, skips any object
 already published with matching bytes, refuses to overwrite a published version
 with different bytes (published S3 objects are immutable; if a published
