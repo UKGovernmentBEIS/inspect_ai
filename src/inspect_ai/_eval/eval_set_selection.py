@@ -115,7 +115,9 @@ This module is deliberately not part of the public API: the models here are a
 versioned wire format (see `EVAL_SET_SELECTION_VERSION`) written by external
 runners (currently inspect_steward, which imports them from this module).
 Schema changes require a version bump and corresponding golden-test updates
-(see `tests/test_eval_set_selection.py`).
+(see `tests/test_eval_set_selection.py`). A new `GenerateConfig` field inside `overrides.generate_config` is not a
+schema change: an older reader refuses it by name when a document sets it, so
+a document that sets `max_transient_retries` needs a reader that knows it.
 """
 
 import json

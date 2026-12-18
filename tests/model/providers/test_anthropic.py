@@ -1391,7 +1391,9 @@ async def test_anthropic_continuation_preserves_server_tool_pairing() -> None:
     assert tool_uses[0].id == "toolu_1"
 
 
-def _pause_turn_chain_api(messages: list[Any]) -> tuple[AnthropicAPI, AsyncMock]:
+def _pause_turn_chain_api(
+    messages: list[Any], *, cache_diagnostics: bool = False
+) -> tuple[AnthropicAPI, AsyncMock]:
     """An API whose client returns `messages` in turn, for continuation tests."""
     from anthropic import AsyncAnthropic
 
@@ -1399,7 +1401,7 @@ def _pause_turn_chain_api(messages: list[Any]) -> tuple[AnthropicAPI, AsyncMock]
     api._batcher = None
     api.model_name = "claude-sonnet-4-6"
     api.service_model_name.return_value = "claude-sonnet-4-6"
-    api.cache_diagnostics_enabled.return_value = False
+    api.cache_diagnostics_enabled.return_value = cache_diagnostics
 
     client = create_autospec(AsyncAnthropic, instance=True)
     create = AsyncMock(side_effect=messages)
@@ -1568,6 +1570,301 @@ async def test_anthropic_initial_request_error_reports_no_usage(kind: str) -> No
     assert output._rejection
 
 
+def _diag_miss(reason: str, n: int) -> dict[str, Any]:
+    return {"cache_miss_reason": {"type": reason, "cache_missed_input_tokens": n}}
+
+
+def _thinking_drop(reason: str) -> dict[str, Any]:
+    return {"type": "thinking_dropped", "reason": reason}
+
+
+_DIAG_SYS = _diag_miss("system_changed", 42)
+_DIAG_TOOLS = _diag_miss("tools_changed", 99)
+_DROP_H = _thinking_drop("head")
+_DROP_T = _thinking_drop("tail")
+_DIAG_PRECEDENCE_CASES: list[
+    tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]
+] = [
+    (_DIAG_SYS, {"cache_miss_reason": None}, _DIAG_SYS),
+    (_DIAG_SYS, None, _DIAG_SYS),
+    ({"cache_miss_reason": None}, _DIAG_TOOLS, _DIAG_TOOLS),
+    (_DIAG_SYS | {"head_diag_extra": "should_not_leak"}, _DIAG_TOOLS, _DIAG_TOOLS),
+]
+
+
+def _pause_turn_metadata_message(
+    index: int, stop_reason: str, *, extra: dict[str, Any] | None = None
+) -> Any:
+    """Build a synthetic SDK Message with optional diagnostics and extra_body fields."""
+    from anthropic.types import Message
+
+    return Message.model_validate(
+        {
+            "id": f"msg_{index}",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "stop_reason": stop_reason,
+            "content": [{"type": "text", "text": f"part {index}"}],
+            "usage": {"input_tokens": 10 * index, "output_tokens": index},
+            **(extra or {}),
+        }
+    )
+
+
+async def _run_pause_turn_metadata(
+    messages: list[Any], *, cache_diagnostics: bool = False
+) -> tuple[ModelOutput, AsyncMock]:
+    api, create = _pause_turn_chain_api(messages, cache_diagnostics=cache_diagnostics)
+    _, output = await api._perform_request_and_continuations(
+        request={"messages": []}, streaming=False, tools=[], config=GenerateConfig()
+    )
+    return output, create
+
+
+@pytest.mark.parametrize("populated_turn", ["head", "tail"])
+async def test_anthropic_pause_turn_metadata_none_turns(
+    populated_turn: Literal["head", "tail"],
+) -> None:
+    """Pause-turn continuation preserves metadata when the other turn has None."""
+    diag = _DIAG_SYS if populated_turn == "head" else _DIAG_TOOLS
+    transforms = [_thinking_drop(f"{populated_turn}_drop")]
+    extra = {
+        "diagnostics": diag,
+        "input_transformations": transforms,
+        f"{populated_turn}_only": f"from_{populated_turn}",
+    }
+    output, _ = await _run_pause_turn_metadata(
+        [
+            _pause_turn_metadata_message(
+                1, "pause_turn", extra=extra if populated_turn == "head" else None
+            ),
+            _pause_turn_metadata_message(
+                2, "end_turn", extra=extra if populated_turn == "tail" else None
+            ),
+        ],
+        cache_diagnostics=True,
+    )
+
+    assert output.metadata == {
+        "extra_body": {
+            "input_transformations": transforms,
+            f"{populated_turn}_only": f"from_{populated_turn}",
+        },
+        "diagnostics": diag,
+    }
+
+
+@pytest.mark.parametrize(
+    ("head_t", "tail_t", "expected_t"),
+    [
+        ([_DROP_H], [_DROP_T], [_DROP_H, _DROP_T]),
+        ([_DROP_H], [], [_DROP_H]),
+        ([], [_DROP_T], [_DROP_T]),
+        ([_DROP_H], None, [_DROP_H]),
+        (None, [_DROP_T], [_DROP_T]),
+    ],
+)
+async def test_anthropic_pause_turn_metadata_disjoint_and_list_concat(
+    head_t: list[dict[str, Any]] | None,
+    tail_t: list[dict[str, Any]] | None,
+    expected_t: list[dict[str, Any]],
+) -> None:
+    """Disjoint extra_body fields survive and list fields concatenate across turns."""
+    output, _ = await _run_pause_turn_metadata(
+        [
+            _pause_turn_metadata_message(
+                1, "pause_turn", extra={"input_transformations": head_t, "h": "v1"}
+            ),
+            _pause_turn_metadata_message(
+                2, "end_turn", extra={"input_transformations": tail_t, "t": "v2"}
+            ),
+        ]
+    )
+
+    assert output.metadata == {
+        "extra_body": {
+            "input_transformations": expected_t,
+            "h": "v1",
+            "t": "v2",
+        }
+    }
+
+
+async def test_anthropic_pause_turn_three_turn_metadata_chain() -> None:
+    """A 3-turn pause_turn chain preserves chronological lists and disjoint fields."""
+    turns = [
+        (1, "pause_turn", _DIAG_SYS, "a", "first"),
+        (2, "pause_turn", {"cache_miss_reason": None}, "b", "second"),
+        (3, "end_turn", {"cache_miss_reason": None}, "c", "third"),
+    ]
+    output, create = await _run_pause_turn_metadata(
+        [
+            _pause_turn_metadata_message(
+                i,
+                stop,
+                extra={
+                    "diagnostics": diag,
+                    "input_transformations": [{"step": i}],
+                    f"turn_{i}_only": tag,
+                    "shared": shared,
+                },
+            )
+            for i, stop, diag, tag, shared in turns
+        ],
+        cache_diagnostics=True,
+    )
+
+    assert create.await_count == 3
+    assert output.metadata == {
+        "extra_body": {
+            "input_transformations": [{"step": 1}, {"step": 2}, {"step": 3}],
+            "turn_1_only": "a",
+            "shared": "third",
+            "turn_2_only": "b",
+            "turn_3_only": "c",
+        },
+        "diagnostics": _DIAG_SYS,
+    }
+
+
+@pytest.mark.parametrize(
+    ("head_diag", "tail_diag", "expected_diag"), _DIAG_PRECEDENCE_CASES
+)
+async def test_anthropic_pause_turn_diagnostics_precedence(
+    head_diag: dict[str, Any],
+    tail_diag: dict[str, Any] | None,
+    expected_diag: dict[str, Any],
+) -> None:
+    """Continuation preserves non-null diagnostics and replaces without leaking keys."""
+    output, _ = await _run_pause_turn_metadata(
+        [
+            _pause_turn_metadata_message(
+                1, "pause_turn", extra={"diagnostics": head_diag, "scalar": "old"}
+            ),
+            _pause_turn_metadata_message(
+                2, "end_turn", extra={"diagnostics": tail_diag, "scalar": "new"}
+            ),
+        ],
+        cache_diagnostics=True,
+    )
+
+    assert output.metadata == {
+        "extra_body": {"scalar": "new"},
+        "diagnostics": expected_diag,
+    }
+
+
+@pytest.mark.parametrize("in_extra_body", [False, True])
+@pytest.mark.parametrize(
+    ("head_diag", "tail_diag", "expected_diag"), _DIAG_PRECEDENCE_CASES
+)
+def test_merge_output_metadata_diagnostics_precedence(
+    in_extra_body: bool,
+    head_diag: dict[str, Any],
+    tail_diag: dict[str, Any] | None,
+    expected_diag: dict[str, Any],
+) -> None:
+    """Diagnostics precedence and no-key-leakage hold at top level and inside extra_body."""
+    from inspect_ai.model._providers.anthropic import _merge_output_metadata
+
+    head_extra = {"scalar": "old", "nested": {"only_head": 1, "shared": "a"}}
+    tail_extra = {"scalar": "new", "nested": {"shared": "b"}}
+    if in_extra_body:
+        head: dict[str, Any] = {"extra_body": head_extra | {"diagnostics": head_diag}}
+        tail: dict[str, Any] = {"extra_body": tail_extra | {"diagnostics": tail_diag}}
+        expected: dict[str, Any] = {
+            "extra_body": tail_extra | {"diagnostics": expected_diag}
+        }
+    else:
+        head = {"diagnostics": head_diag, "extra_body": head_extra}
+        tail = {"diagnostics": tail_diag, "extra_body": tail_extra}
+        expected = {"diagnostics": expected_diag, "extra_body": tail_extra}
+
+    assert _merge_output_metadata(head, tail) == expected
+
+
+def test_merge_output_metadata_edge_cases() -> None:
+    """Edge cases for empty dicts, mismatched containers, falsy values, and copy isolation."""
+    from inspect_ai.model._providers.anthropic import _merge_output_metadata
+
+    assert _merge_output_metadata(None, None) is None
+    assert _merge_output_metadata({}, None) is None
+    assert _merge_output_metadata(None, {}) is None
+    assert _merge_output_metadata({}, {}) is None
+    assert _merge_output_metadata({}, {"a": 1}) == {"a": 1}
+    assert _merge_output_metadata({"a": 1}, {}) == {"a": 1}
+
+    # Type mismatches replace rather than attempting cross-type merge.
+    assert _merge_output_metadata({"k": [1, 2]}, {"k": {"a": 1}}) == {"k": {"a": 1}}
+    assert _merge_output_metadata({"k": {"a": 1}}, {"k": [1, 2]}) == {"k": [1, 2]}
+    assert _merge_output_metadata(
+        {"extra_body": {"k": [1, 2]}}, {"extra_body": {"k": {"a": 1}}}
+    ) == {"extra_body": {"k": {"a": 1}}}
+    assert _merge_output_metadata({"extra_body": {"a": 1}}, {"extra_body": {}}) == {
+        "extra_body": {"a": 1}
+    }
+    assert _merge_output_metadata({"extra_body": {"a": 1}}, {"extra_body": None}) == {
+        "extra_body": {"a": 1}
+    }
+
+    # Only top-level extra_body merges 1 level deep; nested extra_body does not recurse.
+    assert _merge_output_metadata(
+        {"extra_body": {"extra_body": {"h": 1, "s": "a"}, "nested": {"h": 1}, "hb": 1}},
+        {"extra_body": {"extra_body": {"s": "b"}, "nested": {"t": 1}, "tb": 2}},
+    ) == {
+        "extra_body": {
+            "extra_body": {"s": "b"},
+            "nested": {"t": 1},
+            "hb": 1,
+            "tb": 2,
+        }
+    }
+
+    # None on tail preserves head, whereas explicit falsy values overwrite head.
+    falsy = _merge_output_metadata(
+        types.MappingProxyType(
+            {"k": "h", "flag": True, "n": 5, "s": "x", "m": {"a": 1}}
+        ),
+        types.MappingProxyType(
+            {"k": None, "flag": False, "n": 0, "s": "", "m": {}, "z": 1}
+        ),
+    )
+    assert falsy == {"k": "h", "flag": False, "n": 0, "s": "", "m": {}, "z": 1}
+    assert list(falsy.keys()) == ["k", "flag", "n", "s", "m", "z"]
+
+    # Nested MappingProxyType inside dicts and lists must not raise TypeError.
+    p = types.MappingProxyType
+    proxy = p({"extra_body": p({"items": [p({"k": 1})], "n": p({"x": 2})})})
+    unproxied = {"extra_body": {"items": [{"k": 1}], "n": {"x": 2}}}
+    assert _merge_output_metadata(None, proxy) == unproxied
+    assert _merge_output_metadata(proxy, None) == unproxied
+    assert _merge_output_metadata(
+        {"items": [p({"k": 1})]}, {"items": [p({"k": 2})]}
+    ) == {"items": [{"k": 1}, {"k": 2}]}
+
+    # Deepcopy isolation on inputs and outputs.
+    head_in: dict[str, Any] = {
+        "extra_body": {"input_transformations": [_thinking_drop("head")], "n": {"x": 1}}
+    }
+    tail_in: dict[str, Any] = {
+        "extra_body": {"input_transformations": [_thinking_drop("tail")], "o": [1]}
+    }
+    merged = _merge_output_metadata(head_in, tail_in)
+    assert merged is not None
+    head_in["extra_body"]["input_transformations"][0]["reason"] = "mutated"
+    head_in["extra_body"]["n"]["x"] = 999
+    tail_in["extra_body"]["input_transformations"].append({"extra": True})
+    tail_in["extra_body"]["o"].append(2)
+    merged["extra_body"]["input_transformations"].append({"mutated": True})
+    merged["extra_body"]["n"]["x"] = -1
+
+    assert merged["extra_body"]["input_transformations"][:2] == [_DROP_H, _DROP_T]
+    assert merged["extra_body"]["o"] == [1]
+    assert head_in["extra_body"]["n"]["x"] == 999
+    assert len(tail_in["extra_body"]["input_transformations"]) == 2
+
+
 def _sse_stream(events: list[dict[str, Any]]) -> bytes:
     return "".join(
         f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
@@ -1606,6 +1903,85 @@ _STREAMED_OK_EVENTS: list[dict[str, Any]] = [
     },
     {"type": "message_stop"},
 ]
+
+
+async def test_anthropic_streaming_pause_turn_preserves_metadata_and_tool_choice_degraded() -> (
+    None
+):
+    """Streaming pause_turn through api.generate preserves extra_body, diagnostics, and tool_choice_degraded."""
+    import httpx2
+
+    def turn_sse(i: int, stop: str, extra: dict[str, Any]) -> bytes:
+        msg = _STREAMED_OK_EVENTS[0]["message"] | {
+            "id": f"msg_stream_{i}",
+            "model": "claude-sonnet-5-5",
+            **extra,
+        }
+        delta = {
+            **_STREAMED_OK_EVENTS[4],
+            "delta": {"stop_reason": stop, "stop_sequence": None},
+        }
+        return _sse_stream(
+            [
+                {**_STREAMED_OK_EVENTS[0], "message": msg},
+                *_STREAMED_OK_EVENTS[1:4],
+                delta,
+                _STREAMED_OK_EVENTS[5],
+            ]
+        )
+
+    t1 = {"diagnostics": _DIAG_SYS, "input_transformations": [_DROP_H], "head": "h"}
+    t2 = {
+        "diagnostics": {"cache_miss_reason": None},
+        "input_transformations": [_DROP_T],
+        "tail": "t",
+    }
+    bodies = [turn_sse(1, "pause_turn", t1), turn_sse(2, "end_turn", t2)]
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=bodies[len(requests) - 1],
+        )
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(respond)
+    ) as http_client:
+        api = AnthropicAPI(
+            model_name="claude-sonnet-5-5",
+            api_key="test-key",
+            base_url="https://example.com",
+            http_client=http_client,
+            streaming=True,
+            betas=["cache-diagnosis-2026-04-07"],
+        )
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[
+                ToolInfo(name="addition", description="Add", parameters=ToolParams())
+            ],
+            tool_choice=ToolFunction(name="addition"),
+            config=GenerateConfig(max_tokens=64),
+        )
+
+    assert len(requests) == 2
+    assert isinstance(output, ModelOutput)
+    assert output.message.text == "ok\nok"
+    assert output.metadata == {
+        "extra_body": {
+            "input_transformations": [_DROP_H, _DROP_T],
+            "head": "h",
+            "tail": "t",
+        },
+        "diagnostics": _DIAG_SYS,
+        "tool_choice_degraded": {
+            "requested": {"type": "tool", "name": "addition"},
+            "used": {"type": "auto"},
+        },
+    }
 
 
 @pytest.mark.anyio

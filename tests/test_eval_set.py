@@ -123,7 +123,14 @@ from inspect_ai.scorer import (
     scorer,
 )
 from inspect_ai.scorer._match import includes
-from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
+from inspect_ai.solver import (
+    Generate,
+    Solver,
+    TaskState,
+    generate,
+    self_critique,
+    solver,
+)
 from inspect_ai.tool._tool_info import REDACTED
 from inspect_ai.util import (
     ComposeConfig,
@@ -2011,6 +2018,7 @@ def test_task_identifier_with_model_roles_model_configs():
         ("max_connections", 48),
         ("adaptive_connections", False),
         ("max_retries", 20),
+        ("max_transient_retries", 2),
         ("timeout", 600),
         ("attempt_timeout", 60),
         ("batch", True),
@@ -2055,6 +2063,32 @@ def test_task_identifier_ignores_runtime_config(field: str, value: object):
     assert ident(plan_cfg=semantic) != baseline
     assert ident(role_cfg=semantic) != baseline
     assert ident(role_list_cfg=semantic) != baseline
+
+
+@pytest.mark.parametrize("route", ["generate", "model"])
+def test_task_identifier_counts_a_solver_argument_transient_retry_limit(
+    route: str,
+) -> None:
+    """A limit passed to generate() or on a solver's model changes identity."""
+
+    def ident(limit: int | None) -> str:
+        if route == "generate":
+            solver = generate(max_transient_retries=limit)
+        else:
+            grader = get_model(
+                "mockllm/model",
+                config=GenerateConfig(max_transient_retries=limit),
+                memoize=False,
+            )
+            solver = self_critique(model=grader)
+        t = Task(name="capped", dataset=[Sample(input="hi")], solver=[solver])
+        p = get_model("mockllm/model")
+        (resolved,) = resolve_tasks([t], {}, p, None, None, None)
+        return task_identifier(
+            resolved, EvalSetArgsInTaskIdentifier(config=GenerateConfig())
+        )
+
+    assert len({ident(None), ident(1), ident(0)}) == 3
 
 
 def test_task_identifier_ignores_role_base_url():

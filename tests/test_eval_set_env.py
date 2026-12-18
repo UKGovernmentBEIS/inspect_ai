@@ -434,11 +434,16 @@ def test_a_value_that_cannot_mean_anything_names_its_variable(
 
 def test_the_identity_neutral_generate_config_variables_are_collected() -> None:
     resolved = resolve_eval_env(
-        {"INSPECT_EVAL_MAX_CONNECTIONS": "40", "INSPECT_EVAL_MAX_RETRIES": "2"}
+        {
+            "INSPECT_EVAL_MAX_CONNECTIONS": "40",
+            "INSPECT_EVAL_MAX_RETRIES": "2",
+            "INSPECT_EVAL_MAX_TRANSIENT_RETRIES": "0",
+        }
     )
     assert resolved is not None and resolved.generate_config is not None
     assert resolved.generate_config.max_connections == 40
     assert resolved.generate_config.max_retries == 2
+    assert resolved.generate_config.max_transient_retries == 0
 
 
 def test_a_generate_config_file_cannot_smuggle_in_an_identity_bearing_field(
@@ -519,6 +524,7 @@ EVERY: dict[str, str] = {
     "INSPECT_EVAL_TRACE": "1",
     # the generate-config half, whose values need the command body's pass too
     "INSPECT_EVAL_MAX_RETRIES": "3",
+    "INSPECT_EVAL_MAX_TRANSIENT_RETRIES": "1",
     "INSPECT_EVAL_TIMEOUT": "60",
     "INSPECT_EVAL_ATTEMPT_TIMEOUT": "30",
     "INSPECT_EVAL_STREAM_IDLE_TIMEOUT": "15",
