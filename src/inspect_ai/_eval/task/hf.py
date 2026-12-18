@@ -2,11 +2,12 @@ import inspect
 from dataclasses import dataclass, field
 from logging import getLogger
 from pathlib import Path
-from string import ascii_uppercase
+from string import Formatter, ascii_uppercase
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import yaml
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -15,6 +16,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
 )
+from pydantic_core import PydanticCustomError
 
 from inspect_ai._eval.task import Task
 from inspect_ai._eval.task.epochs import Epochs
@@ -78,11 +80,61 @@ class HFScorer(BaseModel):
     """Checked when the scorer is created from the task."""
 
 
+def _plain_fields(template: str) -> str:
+    """Check that every replacement field in `template` is a plain name.
+
+    Fields nested in a format spec (`{x:{width}}`) are checked too; a format
+    spec nested in such a field can be static text but cannot hold another
+    field. Conversions (`!r`) and format specs are allowed; attribute and
+    index steps (`{x.y}`, `{x[0]}`) are not. Only the template's syntax is
+    checked: field lookup and conversion still happen during formatting.
+
+    Raises:
+        PydanticCustomError: `template` cannot be parsed, a replacement
+            field in it has an attribute or index step, or fields are nested
+            more than one level deep.
+    """
+    _check_fields(template, depth=0)
+    return template
+
+
+def _check_fields(template: str, depth: int) -> None:
+    try:
+        fields = list(Formatter().parse(template))
+    except ValueError as ex:
+        raise PydanticCustomError(
+            "template_syntax", "it is not a valid template: {error}", {"error": ex}
+        ) from None
+    for _, name, spec, _ in fields:
+        if name is None:
+            continue
+        field = "{" + name + "}"
+        if depth > 1:
+            raise PydanticCustomError(
+                "template_nesting",
+                "replacement field '{field}' is nested in format specs more "
+                "than one level deep",
+                {"field": field},
+            )
+        if "." in name or "[" in name:
+            raise PydanticCustomError(
+                "template_field",
+                "replacement field '{field}' has an attribute or index step "
+                "(eval.yaml templates can only use plain field names)",
+                {"field": field},
+            )
+        if spec:
+            _check_fields(spec, depth + 1)
+
+
+HFTemplate = Annotated[str, AfterValidator(_plain_fields)]
+"""A template argument in an `eval.yaml`: a string whose fields are plain names."""
+
 HF_SOLVER_ARGS: dict[str, dict[str, Any]] = {
-    "prompt_template": {"template": str},
-    "system_message": {"template": str},
-    "user_message": {"template": str},
-    "chain_of_thought": {"template": str},
+    "prompt_template": {"template": HFTemplate},
+    "system_message": {"template": HFTemplate},
+    "user_message": {"template": HFTemplate},
+    "chain_of_thought": {"template": HFTemplate},
     "use_tools": {},
     "generate": {
         "max_tokens": int,
@@ -94,9 +146,12 @@ HF_SOLVER_ARGS: dict[str, dict[str, Any]] = {
         "frequency_penalty": FiniteFloat,
         "presence_penalty": FiniteFloat,
     },
-    "self_critique": {"critique_template": str, "completion_template": str},
+    "self_critique": {
+        "critique_template": HFTemplate,
+        "completion_template": HFTemplate,
+    },
     "multiple_choice": {
-        "template": str,
+        "template": HFTemplate,
         "cot": bool,
         "multiple_correct": bool,
         "max_tokens": int,
@@ -105,7 +160,7 @@ HF_SOLVER_ARGS: dict[str, dict[str, Any]] = {
 """Arguments an `eval.yaml` may pass to each solver, with their types."""
 
 _MODEL_GRADED_ARGS: dict[str, Any] = {
-    "template": str,
+    "template": HFTemplate,
     "instructions": str,
     "grade_pattern": str,
     "include_history": bool,
@@ -217,8 +272,8 @@ def _printable(text: str) -> str:
 
 
 def _spec_error(message: str) -> PrerequisiteError:
-    """An error whose Hub-supplied task and argument names stay on one line."""
-    return PrerequisiteError(_printable(message))
+    """An error that shows Hub-supplied text as written, on one line."""
+    return PrerequisiteError(_printable(message), markup=False)
 
 
 def _hf_spec_args(
@@ -234,7 +289,8 @@ def _hf_spec_args(
         PrerequisiteError: An argument name is not a string, an argument is
             not in the schema, its value does not have the schema's type, or
             a string in it is not valid Unicode (an unpaired surrogate from a
-            YAML escape).
+            YAML escape). A template's replacement fields must be plain
+            names (see `HFTemplate`).
     """
     for arg, value in args.items():
         if not isinstance(arg, str):
@@ -249,17 +305,17 @@ def _hf_spec_args(
                 f"{context} is not supported in eval.yaml "
                 f"(supported arguments: {supported})."
             )
+        for text in value if isinstance(value, list) else [value]:
+            if isinstance(text, str) and not _valid_unicode(text):
+                raise _spec_error(
+                    f"{context} is not a valid value: it is not valid Unicode."
+                )
         try:
             TypeAdapter(schema[arg]).validate_python(value, strict=True)
         except ValidationError as ex:
             raise _spec_error(
                 f"{context} is not a valid value: {ex.errors()[0]['msg']}."
             ) from None
-        for text in value if isinstance(value, list) else [value]:
-            if isinstance(text, str) and not _valid_unicode(text):
-                raise _spec_error(
-                    f"{context} is not a valid value: it is not valid Unicode."
-                )
 
 
 _REQUIRED_GRADER = {"name": "grader", "required": True}
