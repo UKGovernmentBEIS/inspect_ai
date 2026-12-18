@@ -30,7 +30,10 @@ from inspect_ai.model._providers._openai_timeout import (
 from inspect_ai.model._providers.openai_completions import (
     generate_completions,
 )
-from inspect_ai.model._providers.openai_responses import generate_responses
+from inspect_ai.model._providers.openai_responses import (
+    generate_responses,
+    responses_config_extra_body,
+)
 from inspect_ai.model._providers.util.hooks import HttpxHooks
 from inspect_ai.model._retry import ModelRetryConfig, batch_admin_retry_config
 from inspect_ai.tool import ToolChoice, ToolInfo
@@ -663,6 +666,7 @@ class OpenAIAPI(ModelAPI):
                     batcher=self._responses_batcher,
                     streaming=streaming,
                     supports_explicit_prompt_cache=supports_explicit_prompt_cache,
+                    extra_body=responses_config_extra_body(config),
                 )
                 if use_responses
                 else generate_completions(

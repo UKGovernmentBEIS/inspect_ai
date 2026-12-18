@@ -4,7 +4,7 @@ import subprocess
 import sys
 import zipfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from logging import DEBUG, WARNING, LogRecord, getLogger
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,7 @@ from inspect_ai.approval import ApprovalPolicy, approval, auto_approver
 from inspect_ai.dataset import Sample
 from inspect_ai.event import LoggerEvent, ModelEvent, StateEvent
 from inspect_ai.log import read_eval_log
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageUser,
@@ -237,6 +238,85 @@ async def test_remote_mcp_sent_unchanged_without_approval_policy(
         [server] = request["mcp_servers"]
         assert server["name"] == "deepwiki"
         assert server["url"] == "https://mcp.deepwiki.com/mcp"
+
+
+def raw_mcp_extra_body(
+    container: type[list[Any]] | type[tuple[Any, ...]],
+) -> dict[str, Any]:
+    return {
+        "custom_field": 1,
+        "tools": container(
+            [
+                {
+                    "type": "mcp",
+                    "server_label": "deepwiki",
+                    "server_url": "https://mcp.deepwiki.com/mcp",
+                    "headers": {"Authorization": f"Bearer {MCP_TOKEN}"},
+                    "require_approval": "never",
+                }
+            ]
+        ),
+    }
+
+
+@pytest.mark.parametrize("model_name", ["openai/gpt-5", "openai-api/example/gpt-5"])
+@pytest.mark.parametrize("policy", [True, False], ids=["approval", "no-approval"])
+@pytest.mark.parametrize("container", [list, tuple])
+async def test_raw_remote_mcp_in_extra_body_refused(
+    model_name: str,
+    policy: bool,
+    container: type[list[Any]] | type[tuple[Any, ...]],
+) -> None:
+    """A remote MCP server in `extra_body` would skip the approval and redaction."""
+    requests: list[dict[str, Any]] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(200, json=OPENAI_RESPONSE, request=request)
+
+    init_transcript(Transcript())
+    async with get_model(
+        model_name,
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        # no approval context at all when there is no policy: approval([])
+        # still installs an approver
+        with (
+            approval([ApprovalPolicy(auto_approver(), "*")])
+            if policy
+            else nullcontext()
+        ):
+            with pytest.raises(
+                ValueError, match=r"blocks remote MCP servers in extra_body"
+            ) as ex:
+                await model.generate(
+                    "Search the MCP spec.",
+                    config=GenerateConfig(extra_body=raw_mcp_extra_body(container)),
+                )
+
+    assert mcp_requests(requests) == []
+    assert_no_credentials(str(ex.value))
+    for event in transcript().events:
+        if isinstance(event, ModelEvent) and event.call is not None:
+            assert_no_credentials(event.call.model_dump_json())
+
+
+async def test_other_extra_body_tools_sent_on_responses() -> None:
+    requests: list[dict[str, Any]] = []
+    tool = {"type": "web_search"}
+    async with remote_mcp_model("openai", requests) as model:
+        await model.generate(
+            "Search the MCP spec.",
+            config=GenerateConfig(extra_body={"custom_field": 1, "tools": [tool]}),
+        )
+
+    assert requests
+    assert requests[-1]["tools"] == [tool]
+    assert requests[-1]["custom_field"] == 1
 
 
 def test_remote_mcp_refused_under_react_approval_policy() -> None:

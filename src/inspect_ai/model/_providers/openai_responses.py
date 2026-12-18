@@ -1,5 +1,5 @@
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from logging import getLogger
 from typing import Any
@@ -602,6 +602,34 @@ def _raw_extra_body(
             f"extra_body fields {ignored} are set by Inspect and are not sent as given.",
         )
     return {k: v for k, v in extra_body.items() if k not in read and k not in built}
+
+
+def responses_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None:
+    """`config.extra_body` for a Responses request.
+
+    A remote MCP server in `extra_body["tools"]` would bypass the approval
+    policy check and the redaction of its headers from the logged model call,
+    which Inspect applies only to servers passed as tools.
+
+    Raises:
+        ValueError: If `extra_body["tools"]` has a remote MCP server.
+    """
+    extra_body = config.extra_body
+    tools = (extra_body or {}).get("tools")
+    # the SDK sends a list or a tuple as a JSON array (and rejects other iterables)
+    if isinstance(tools, list | tuple) and any(
+        isinstance(tool, Mapping) and tool.get("type") == "mcp" for tool in tools
+    ):
+        raise ValueError(
+            "Inspect blocks remote MCP servers in extra_body['tools'] because they "
+            "bypass approval policies and auth header redaction in logs. Pass the "
+            "server as a tool using mcp_server_http() instead. By default, Inspect "
+            "calls the MCP server itself, so any approval policy applies to those "
+            "calls. To have the model provider call the server instead, set "
+            'execution="remote". This works only if the provider\'s API can call '
+            "MCP servers itself and no approval policy is active."
+        )
+    return extra_body
 
 
 def completion_params_responses(
