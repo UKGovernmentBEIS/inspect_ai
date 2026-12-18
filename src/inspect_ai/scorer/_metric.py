@@ -415,13 +415,29 @@ VALUE_TO_FLOAT_ARG_KEYS = ("correct", "incorrect", "partial", "noanswer")
 """Keyword names that `value_to_float()` records and its decoder reads."""
 
 
-def _contains_sequence(value: Any) -> bool:
-    """Whether a recorded sentinel holds a list or tuple anywhere."""
-    if isinstance(value, (list, tuple)):
+UNREPLAYABLE_SENTINEL_KEY = "__inspect_unreplayable_sentinel__"
+"""Recorded sentinel value whose original cannot be compared after a log round trip."""
+
+
+def _replayable_sentinel(value: Any) -> bool:
+    """Whether a sentinel survives a saved log round trip with the same comparison."""
+    if value is None or type(value) in (str, int, float, bool):
         return True
-    if isinstance(value, dict):
-        return any(_contains_sequence(item) for item in value.values())
+    if type(value) is dict:
+        if UNREPLAYABLE_SENTINEL_KEY in value:
+            return False
+        return all(
+            isinstance(key, str) and _replayable_sentinel(item)
+            for key, item in value.items()
+        )
     return False
+
+
+def _recorded_sentinel(value: Any) -> Any:
+    """A sentinel as saved in the log, tagged to refuse replay when it cannot be compared."""
+    if _replayable_sentinel(value):
+        return value
+    return {UNREPLAYABLE_SENTINEL_KEY: type(value).__name__}
 
 
 def value_to_float(
@@ -454,10 +470,11 @@ def value_to_float(
     so custom numeric sentinels also map matching elements
     inside those containers.
 
-    A list or tuple sentinel is not rebuilt from a saved log: score
-    values are saved as lists, so a tuple score value would compare
-    differently after the round trip. Rebuilding such a converter
-    raises ``ValueError``.
+    A list, tuple or mapping subclass sentinel is not rebuilt from a saved
+    log: score values are saved as JSON, where a tuple becomes a list and a
+    mapping subclass cannot be recorded. The sentinel is recorded as an
+    unreplayable marker and rebuilding such a converter raises
+    ``ValueError``.
 
     Args:
        correct (Value): Value that represents a correct answer (1)
@@ -496,7 +513,10 @@ def value_to_float(
 
     # recorded in logs as its arguments (not its name) so a log can rebuild it
     params = dict(
-        correct=correct, incorrect=incorrect, partial=partial, noanswer=noanswer
+        correct=_recorded_sentinel(correct),
+        incorrect=_recorded_sentinel(incorrect),
+        partial=_recorded_sentinel(partial),
+        noanswer=_recorded_sentinel(noanswer),
     )
     setattr(
         to_float,
@@ -509,26 +529,27 @@ def value_to_float(
 def _value_to_float_from_args(params: dict[str, Any]) -> ValueToFloat:
     """Rebuild a converter recorded by `value_to_float()` from its arguments.
 
-    Only the recorded keys are read, so an untrusted log cannot pass anything
-    else to the constructor. A list or tuple sentinel is rejected: a score
-    value that was a tuple is saved as a list, so replaying that comparison
-    can change the metric in either direction.
+    Requires exactly the four recorded parameters and replayable sentinel
+    values, so an untrusted log cannot pass anything else to the constructor.
+    A list, tuple or mapping subclass sentinel is rejected: score values are
+    saved as JSON, so replaying that comparison can change the metric in
+    either direction.
     """
-    recorded: dict[str, Any] = {}
+    if set(params) != set(VALUE_TO_FLOAT_ARG_KEYS):
+        raise ValueError(
+            "a recorded value_to_float() in a saved log must have exactly the "
+            f"parameters {', '.join(VALUE_TO_FLOAT_ARG_KEYS)}"
+        )
     for key in VALUE_TO_FLOAT_ARG_KEYS:
-        if key not in params:
-            continue
-        value = params[key]
-        if _contains_sequence(value):
+        if not _replayable_sentinel(params[key]):
             raise ValueError(
-                f"value_to_float() sentinel '{key}' contains a list or tuple, "
-                "which cannot be compared faithfully across a saved log round "
-                "trip: score values are saved as JSON, where a tuple is a "
-                "list. Use scalar sentinels or recompute from the original "
-                "task."
+                f"value_to_float() sentinel '{key}' cannot be compared faithfully "
+                "across a saved log round trip: score values and parameters are "
+                "saved as JSON, which does not preserve tuples, lists, or mapping "
+                "subclasses. Use scalar sentinels or plain dictionaries of "
+                "scalars, or recompute from the original task."
             )
-        recorded[key] = value
-    return value_to_float(**recorded)
+    return value_to_float(**params)
 
 
 register_arg_decoder(VALUE_TO_FLOAT_DECODER, _value_to_float_from_args)

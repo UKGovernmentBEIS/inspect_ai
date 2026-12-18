@@ -1,6 +1,7 @@
 """Tests for score editing functionality."""
 
 import json
+from collections import UserDict
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -45,6 +46,7 @@ from inspect_ai.scorer import (
     value_to_float,
 )
 from inspect_ai.scorer._metric import (
+    UNREPLAYABLE_SENTINEL_KEY,
     VALUE_TO_FLOAT_ARG_KEYS,
     VALUE_TO_FLOAT_DECODER,
     ScoreEdit,
@@ -1739,17 +1741,21 @@ def test_value_to_float_metric_option_recorded_with_arguments():
     }
 
 
-def test_value_to_float_decoder_reads_only_recorded_arguments():
-    converter = registry_arg(_recorded_arg({"correct": "pass", "extra": object()}))
-
-    assert callable(converter)
-    assert converter("pass") == 1.0
+def test_value_to_float_decoder_requires_exact_arguments():
+    params = {"correct": "pass", "incorrect": "I", "partial": "P", "noanswer": "N"}
+    with pytest.raises(ValueError, match="exactly"):
+        registry_arg(_recorded_arg({k: v for k, v in params.items() if k != "correct"}))
+    with pytest.raises(ValueError, match="exactly"):
+        registry_arg(_recorded_arg({**params, "extra": "pass"}))
+    assert registry_arg(_recorded_arg(params))("pass") == 1.0
 
 
 def test_value_to_float_decoder_runs_under_untrusted_allowed_types():
     """The decoder is reached for an untrusted log, whose options may build only metrics."""
     converter = registry_arg(
-        _recorded_arg({"correct": "pass"}),
+        _recorded_arg(
+            {"correct": "pass", "incorrect": "I", "partial": "P", "noanswer": "N"}
+        ),
         allowed_types=frozenset({"metric"}),
     )
 
@@ -1761,7 +1767,14 @@ def test_value_to_float_decoder_does_not_exempt_its_siblings():
     with pytest.raises(DisallowedRegistryArg):
         registry_arg(
             {
-                "to_float": _recorded_arg({"correct": "pass"}),
+                "to_float": _recorded_arg(
+                    {
+                        "correct": "pass",
+                        "incorrect": "I",
+                        "partial": "P",
+                        "noanswer": "N",
+                    }
+                ),
                 "nested": {"type": "solver", "name": "solver", "params": {}},
             },
             allowed_types=frozenset({"metric"}),
@@ -1809,12 +1822,14 @@ def test_value_to_float_option_dict_is_not_read_as_a_converter(type_name: str):
         pytest.param(("pass", "ok"), id="tuple"),
         pytest.param(["pass", "ok"], id="list"),
         pytest.param({"answers": ["pass", "ok"]}, id="nested-list"),
+        pytest.param(UserDict({"answers": "pass"}), id="userdict"),
     ],
 )
-def test_value_to_float_decoder_rejects_sequence_sentinels(sentinel: Any):
-    """A saved log lists tuple score values, so a sequence sentinel cannot replay faithfully."""
+def test_value_to_float_decoder_rejects_unreplayable_sentinels(sentinel: Any):
+    """A saved log lists tuple score values and drops mapping subclasses, so these cannot replay."""
+    params = {"correct": "pass", "incorrect": "I", "partial": "P", "noanswer": "N"}
     with pytest.raises(ValueError, match="saved log"):
-        registry_arg(_recorded_arg({"correct": sentinel}))
+        registry_arg(_recorded_arg({**params, "correct": sentinel}))
 
 
 @scorer(metrics=[accuracy(to_float=value_to_float(correct=("pass", "ok")))])
@@ -1960,3 +1975,108 @@ async def test_custom_metric_option_type_dict_reaches_metric_from_a_saved_log(
     assert value(loaded) == 1.0
     edit_score(loaded, "a", scorer_name, ScoreEdit(explanation="checked"))
     assert value(loaded) == 1.0
+
+
+@scorer(
+    metrics=[accuracy(to_float=value_to_float(correct=UserDict({"verdict": "pass"})))]
+)
+def userdict_marker_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        return Score(value={"verdict": "pass"}, explanation="original")
+
+    return score
+
+
+@pytest.mark.anyio
+async def test_userdict_marker_is_rejected_before_edit(tmp_path: Path):
+    """A mapping subclass sentinel is saved as null, so replay refuses before an edit."""
+    log = (
+        await eval_async(
+            Task(
+                dataset=MemoryDataset([Sample(id="a", input="")]),
+                scorer=userdict_marker_scorer(),
+                epochs=Epochs(1, []),
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    def value(log: EvalLog) -> float:
+        assert log.results
+        return next(iter(log.results.scores[0].metrics.values())).value
+
+    assert value(log) == 1.0
+    log_file = tmp_path / "log.eval"
+    await write_eval_log_async(log, str(log_file))
+    loaded = await read_eval_log_async(str(log_file))
+    assert loaded.eval.scorers
+    metrics = cast(Any, loaded.eval.scorers[0].metrics)
+    assert metrics[0].options["to_float"]["params"]["correct"] == {
+        UNREPLAYABLE_SENTINEL_KEY: "UserDict"
+    }
+    scorer_name = loaded.eval.scorers[0].name
+
+    with pytest.raises(ValueError, match="saved log"):
+        recompute_metrics(loaded)
+    assert value(loaded) == 1.0
+    with pytest.raises(ValueError, match="saved log"):
+        edit_score(loaded, "a", scorer_name, ScoreEdit(explanation="checked"))
+    assert value(loaded) == 1.0
+    assert loaded.samples
+    assert loaded.samples[0].scores
+    assert loaded.samples[0].scores[scorer_name].explanation == "original"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("corrupt", ["missing-correct", "extra-parameter"])
+async def test_malformed_recorded_parameters_are_rejected_before_edit(
+    corrupt: str, tmp_path: Path
+):
+    """A saved converter marker must carry exactly the four converter parameters."""
+    log = (
+        await eval_async(
+            Task(
+                dataset=MemoryDataset(
+                    [Sample(id="a", input="", metadata={"value": "pass"})]
+                ),
+                scorer=pass_fail_scorer(),
+                epochs=Epochs(1, []),
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    def value(log: EvalLog) -> float:
+        assert log.results
+        return next(iter(log.results.scores[0].metrics.values())).value
+
+    assert value(log) == 1.0
+    assert log.eval.scorers
+    metrics = cast(Any, log.eval.scorers[0].metrics)
+    params = metrics[0].options["to_float"]["params"]
+    if corrupt == "missing-correct":
+        del params["correct"]
+    else:
+        params["extra"] = "pass"
+
+    log_file = tmp_path / "log.eval"
+    await write_eval_log_async(log, str(log_file))
+    loaded = await read_eval_log_async(str(log_file))
+    assert loaded.eval.scorers
+    loaded_metrics = cast(Any, loaded.eval.scorers[0].metrics)
+    assert set(loaded_metrics[0].options["to_float"]["params"]) != set(
+        VALUE_TO_FLOAT_ARG_KEYS
+    )
+    scorer_name = loaded.eval.scorers[0].name
+
+    with pytest.raises(ValueError, match="saved log"):
+        recompute_metrics(loaded)
+    assert value(loaded) == 1.0
+    with pytest.raises(ValueError, match="saved log"):
+        edit_score(loaded, "a", scorer_name, ScoreEdit(explanation="checked"))
+    assert value(loaded) == 1.0
+    assert loaded.samples
+    assert loaded.samples[0].scores
+    assert loaded.samples[0].scores[scorer_name].explanation == "original"
