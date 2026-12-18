@@ -6,6 +6,7 @@ sandbox-limiter registry), the server routes that wrap it, and the CLI rendering
 """
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any, cast
 
 import anyio
@@ -703,11 +704,15 @@ def test_retry_override_reaches_live_retry_stop() -> None:
         lambda ex: True,
         lambda ex: None,
         lambda name, rs: None,
+        max_transient_retries=10,  # a launch cap the overrides don't replace
     )
     stop = retry_config["stop"]
     assert callable(stop)
 
-    state = RetryCallState(cast(Any, None), None, (), {})
+    statistics: dict[str, Any] = {}
+    state = RetryCallState(
+        cast(Any, SimpleNamespace(statistics=statistics)), None, (), {}
+    )
     state.attempt_number = 5
     assert stop(state) is False  # no override → retry forever
 
@@ -733,6 +738,10 @@ def test_retry_override_reaches_live_retry_stop() -> None:
     assert stop(state) is True
     set_generate_config_override("timeout", 200)
     assert stop(state) is False
+
+    # the launch cap still stops the call under the retuned limits
+    statistics["transient_failures"] = 11
+    assert stop(state) is True
 
 
 def test_retry_override_defers_to_base_config_when_unset() -> None:
