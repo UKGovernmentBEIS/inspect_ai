@@ -120,7 +120,12 @@ def convert_eval_logs(
         # compute full output file and enforce overwrite
         if output_file is None:
             output_file = f"{output_dir}{output_fs.sep}{output_file_basename}.{to}"
-        if exists(output_file) and not overwrite:
+        written = (
+            "s3://{}/{}".format(*s3_bucket_and_key(output_file))
+            if is_s3_filename(output_file)
+            else output_file
+        )
+        if exists(written) and not overwrite:
             raise FileExistsError(
                 f"Output file {output_file} already exists (use --overwrite to overwrite existing files)"
             )
@@ -278,16 +283,20 @@ def _remote_paths(url: str, fs: Any) -> set[str]:
 def _may_be_one_s3_object(input_file: str, output_file: str) -> bool:
     """Whether two S3 URLs with one key may name one object.
 
-    An access point reaches its bucket under an ARN, so the same key under an
-    ARN and under a bucket, or under two ARNs, may be one object.
+    An access point reaches its bucket under an ARN or a `-s3alias` alias, so
+    the same key under either and under a bucket, or under two access points,
+    may be one object.
     """
     urls = (input_file, output_file)
-    if not all(url.startswith(("s3://", "s3a://")) for url in urls):
+    if not all(map(is_s3_filename, urls)):
         return False
     (input_bucket, input_key), (output_bucket, output_key) = map(
         s3_bucket_and_key, urls
     )
-    return input_key == output_key and "arn:" in (input_bucket[:4], output_bucket[:4])
+    return input_key == output_key and any(
+        bucket.startswith("arn:") or bucket.endswith("-s3alias")
+        for bucket in (input_bucket, output_bucket)
+    )
 
 
 def _comparable_path(path: str) -> str:

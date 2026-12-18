@@ -2645,7 +2645,7 @@ def s3_bucket_and_key(filename: str) -> tuple[str, str]:
 
 
 def is_s3_filename(filename: str) -> bool:
-    return filename.startswith("s3://")
+    return filename.startswith(("s3://", "s3a://"))
 
 
 _current_async_fs: ContextVar[AsyncFilesystem | None] = ContextVar(

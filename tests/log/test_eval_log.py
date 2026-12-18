@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -34,6 +35,7 @@ from inspect_ai._util.asyncfiles import (
 )
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.content import ContentDocument
+from inspect_ai._util.error import WriteConflictError
 from inspect_ai._util.file import FileInfo, filesystem, local_path
 from inspect_ai.dataset import Sample
 from inspect_ai.event._info import InfoEvent
@@ -3985,13 +3987,31 @@ def test_json_log_reads_the_s3_version_a_url_names(
     assert full.etag
 
 
-async def test_async_filesystem_refuses_an_s3_version_id(
-    s3_two_json_log_versions: tuple[str, list[str]],
+@pytest.mark.parametrize("header_only", [True, False])
+@pytest.mark.parametrize("scheme", ["s3", "s3a"])
+def test_json_log_read_of_an_s3_version_with_a_leading_slash_is_refused(
+    s3_two_json_log_versions: tuple[str, list[str]], scheme: str, header_only: bool
 ) -> None:
     location, (old, _) = s3_two_json_log_versions
+    bucket, key = location.removeprefix("s3://").split("/", 1)
+    url = f"{scheme}://{bucket}//{key}?versionId={old}"
+    with pytest.raises(ValueError, match="cannot be used"):
+        read_eval_log(url, header_only=header_only, format="json")
+
+
+@pytest.mark.parametrize("scheme", ["s3", "s3a"])
+async def test_async_filesystem_refuses_an_s3_version_id(
+    s3_two_json_log_versions: tuple[str, list[str]], scheme: str
+) -> None:
+    location, (old, _) = s3_two_json_log_versions
+    url = f"{scheme}://{location.removeprefix('s3://')}?versionId={old}"
+    before = _s3_object_versions(location)
     async with AsyncFilesystem() as fs:
         with pytest.raises(ValueError, match="cannot be used"):
-            await fs.read_file(f"{location}?versionId={old}")
+            await fs.read_file(url)
+        with pytest.raises(ValueError, match="cannot be used"):
+            await fs.write_file(url, b"replacement")
+    assert _s3_object_versions(location) == before
 
 
 def _s3_object_versions(location: str) -> list[tuple[str, str]]:
@@ -4113,3 +4133,39 @@ def test_eval_log_with_a_hash_or_query_in_the_s3_key_round_trips(
     current = read_eval_log(location)
     assert current.eval.metadata == {"edited": "etag"}
     assert current.samples == log.samples
+
+
+# s3a:// reads, checks the ETag of and writes the key that s3:// does
+@pytest.mark.parametrize("char", ["#", "?"], ids=["hash", "query"])
+def test_s3a_header_only_edit_at_a_leading_slash_keeps_each_log(
+    mock_s3: None, tmp_path: Path, char: str
+) -> None:
+    import boto3
+
+    logs = eval(
+        [
+            Task(dataset=[Sample(input=name, target="x")], name=name)
+            for name in ("normalized", "literal")
+        ],
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+    )
+    prefix = f"s3a-{uuid.uuid4().hex[:8]}"
+    keys = [f"{prefix}/run{char}1.eval", f"/{prefix}/run{char}1.eval"]
+    s3 = boto3.client("s3")
+    for log, key in zip(logs, keys):
+        s3.put_object(
+            Bucket="test-bucket", Key=key, Body=Path(log.location).read_bytes()
+        )
+    literal = s3.get_object(Bucket="test-bucket", Key=keys[1])["Body"].read()
+
+    url = f"s3a://test-bucket//{prefix}/run{char}1.eval"
+    log = read_eval_log(url)
+    log.eval.metadata = {"edited": "header"}
+    with contextlib.suppress(WriteConflictError):
+        write_eval_log(log, url, if_match_etag=log.etag, header_only=True)
+
+    current = read_eval_log(f"s3://test-bucket/{keys[0]}")
+    assert current.samples == logs[0].samples
+    assert s3.get_object(Bucket="test-bucket", Key=keys[1])["Body"].read() == literal

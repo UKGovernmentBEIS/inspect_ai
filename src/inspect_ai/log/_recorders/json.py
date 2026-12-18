@@ -309,6 +309,15 @@ class JSONRecorder(FileRecorder):
         exclude_fields: set[str] | None = None,
     ) -> EvalLog:
         fs = filesystem(location)
+        if (
+            fs.is_s3()
+            and "?versionId=" in location
+            and fs.fs.split_path(location)[1].startswith("/")
+        ):
+            raise ValueError(
+                f"{location} cannot be used: an S3 URL with '?versionId=' is "
+                "not supported for a key that starts with '/'."
+            )
 
         if header_only:
             # Fast path: header only

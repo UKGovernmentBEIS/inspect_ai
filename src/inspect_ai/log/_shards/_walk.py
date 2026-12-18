@@ -53,7 +53,8 @@ def check_s3_location(location: str, error: type[Exception] = ValueError) -> Non
     if not is_s3_filename(location):
         return
     try:
-        supported = "s3://{}/{}".format(*s3_bucket_and_key(location)) == location
+        bucket_and_key = "{}/{}".format(*s3_bucket_and_key(location))
+        supported = bucket_and_key == location.split("://", 1)[1]
     except ValueError:
         supported = False
     if not supported or any(c in location for c in "#?\t\r\n"):

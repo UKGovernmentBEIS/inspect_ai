@@ -770,6 +770,9 @@ _ARN = "arn:aws:s3:us-west-1:123456789012:accesspoint"
         ("s3://bucket/log.eval", f"s3://{_ARN}/ap/log.eval", True),
         (f"s3://{_ARN}/ap/log.eval", "s3://bucket/log.eval", True),
         (f"s3://{_ARN}/ap/log.eval", f"s3://{_ARN}/ap/other.eval", False),
+        ("s3://bucket/log.eval", "s3://ap-abc-s3alias/log.eval", True),
+        ("s3a://ap-abc-s3alias/log.eval", "s3://bucket/log.eval", True),
+        ("s3://ap-abc-s3alias/log.eval", "s3://bucket/other.eval", False),
     ],
     ids=[
         "protocol-alias",
@@ -783,6 +786,9 @@ _ARN = "arn:aws:s3:us-west-1:123456789012:accesspoint"
         "bucket-to-access-point",
         "access-point-to-bucket",
         "access-point-different-key",
+        "bucket-to-alias",
+        "alias-to-bucket",
+        "alias-different-key",
     ],
 )
 def test_is_same_log_file_remote(input_file: str, output_file: str, same: bool) -> None:
@@ -2473,3 +2479,63 @@ def test_stream_convert_s3_to_a_key_with_a_fragment_or_query_keeps_the_input(
     ]
     source = s3.get_object(Bucket="test-bucket", Key=f"{root}/log.eval")
     assert source["Body"].read() == original
+
+
+@pytest.mark.parametrize("stream", [False, 1])
+@pytest.mark.parametrize("to", ["eval", "json"])
+@pytest.mark.parametrize("scheme", ["s3", "s3a"])
+def test_convert_without_overwrite_refuses_the_s3_key_it_would_write(
+    mock_s3: None, scheme: str, to: Literal["eval", "json"], stream: int | bool
+) -> None:
+    """The recorder writes `s3://bucket//x` to the key `x`."""
+    import shortuuid
+
+    root = f"convert-{shortuuid.uuid()}"
+    source_file = f"s3://test-bucket/{root}/src/log.eval"
+    _write_four_sample_log(source_file)
+    output_dir = f"{scheme}://test-bucket//{root}"
+    key = f"{root}/log.{to}"
+    s3 = boto3.client("s3")
+    s3.put_object(Bucket="test-bucket", Key=key, Body=b"existing")
+
+    with pytest.raises(FileExistsError):
+        convert_eval_logs(
+            source_file,
+            to,
+            output_dir,
+            overwrite=False,
+            stream=stream,
+        )
+    assert s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() == b"existing"
+
+
+@pytest.mark.parametrize("to_alias", [True, False], ids=["to-alias", "from-alias"])
+def test_stream_convert_s3_between_a_bucket_and_an_access_point_alias_is_refused(
+    mock_s3: None, to_alias: bool
+) -> None:
+    import shortuuid
+
+    # moto serves the alias as a bucket of its own, so the source is checked
+    # where it was written
+    alias = f"ap-{shortuuid.uuid().lower()[:8]}-s3alias"
+    s3 = boto3.client("s3")
+    s3.create_bucket(
+        Bucket=alias, CreateBucketConfiguration={"LocationConstraint": "us-west-1"}
+    )
+    source_bucket, output_bucket = (
+        ("test-bucket", alias) if to_alias else (alias, "test-bucket")
+    )
+    root = f"convert-{shortuuid.uuid()}"
+    key = f"{root}/run#1.eval"
+    _write_four_sample_log(f"s3://{source_bucket}/{key}")
+    original = s3.get_object(Bucket=source_bucket, Key=key)["Body"].read()
+
+    with pytest.raises(PrerequisiteError, match="in place"):
+        convert_eval_logs(
+            f"s3://{source_bucket}/{root}/run#1.eval",
+            "eval",
+            f"s3://{output_bucket}/{root}",
+            overwrite=True,
+            stream=1,
+        )
+    assert s3.get_object(Bucket=source_bucket, Key=key)["Body"].read() == original
