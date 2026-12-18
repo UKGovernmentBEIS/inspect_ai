@@ -646,13 +646,13 @@ class AnthropicAPI(ModelAPI):
     @override
     async def refresh_credentials(self) -> None:
         # In-flight requests and SDK retries share this client; closing it
-        # during credential refresh would also fail other samples. Bedrock,
-        # Vertex and ANTHROPIC_AUTH_TOKEN credentials don't come from the key
-        # hooks, so those keep the default rebuild.
+        # during credential refresh would also fail other samples. Rebuild
+        # for Bedrock, Vertex, and token auth, including when an environment
+        # key switches to a token. Explicit and hook-supplied keys still win.
         if (
             not isinstance(self.client, AsyncAnthropic)
             or self.client.auth_token
-            or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+            or (not self.api_key and os.environ.get("ANTHROPIC_AUTH_TOKEN"))
         ):
             await super().refresh_credentials()
             return

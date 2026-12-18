@@ -320,16 +320,80 @@ async def test_refresh_preserves_concurrent_requests(
 async def test_anthropic_auth_token_refresh_rereads_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The key hooks don't cover ANTHROPIC_AUTH_TOKEN, so a refresh re-reads it."""
+    """An environment key can switch to an environment token on refresh."""
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
-    api = AnthropicAPI("claude-sonnet-4-6", api_key="api-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "api-key")
+    api = AnthropicAPI("claude-sonnet-4-6")
     try:
+        assert isinstance(api.client, anthropic.AsyncAnthropic)
+        assert api.client.api_key == "api-key"
         monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "new-token")
         await api.refresh_credentials()
         assert isinstance(api.client, anthropic.AsyncAnthropic)
         assert api.client.auth_headers == {"Authorization": "Bearer new-token"}
     finally:
         await api.aclose()
+
+
+@pytest.mark.parametrize("from_hook", [False, True])
+async def test_anthropic_key_refresh_ignores_environment_token(
+    monkeypatch: pytest.MonkeyPatch, from_hook: bool
+) -> None:
+    key = "old-key"
+    seen: list[str] = []
+
+    def override_api_key(env_var_name: str, value: str) -> str:
+        return key
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.headers["authorization"])
+        if len(seen) == 1:
+            return httpx2.Response(401, json={"error": {"message": "expired"}})
+        return httpx2.Response(200, json=_ANTHROPIC_MESSAGE)
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-token")
+    if from_hook:
+        monkeypatch.setattr(
+            "inspect_ai.hooks._hooks.has_api_key_override", lambda: True
+        )
+        monkeypatch.setattr(
+            "inspect_ai.hooks._hooks.override_api_key", override_api_key
+        )
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(respond)
+    ) as http_client:
+        api = AnthropicAPI(
+            "claude-sonnet-4-6",
+            api_key=None if from_hook else key,
+            base_url="https://example.com",
+            http_client=http_client,
+            max_retries=0,
+        )
+        client = api.client
+
+        async def create() -> None:
+            await api.client.messages.create(
+                model="test-model",
+                max_tokens=1,
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+        try:
+            with pytest.raises(anthropic.AuthenticationError) as exc:
+                await create()
+            key = "new-key"
+            await Model(api=api, config=GenerateConfig()).before_retry(exc.value)
+            assert api.client is client
+            assert not http_client.is_closed
+            await create()
+            assert seen == [
+                "Bearer old-key",
+                "Bearer new-key" if from_hook else "Bearer old-key",
+            ]
+        finally:
+            await api.aclose()
 
 
 async def test_azure_openai_refresh_ignores_environment_ad_token(
