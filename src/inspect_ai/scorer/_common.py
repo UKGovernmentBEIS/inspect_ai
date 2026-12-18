@@ -41,16 +41,17 @@ def str_match_scorer(match: Callable[[str, str], tuple[str, bool]]) -> Scorer:
     async def score(state: TaskState, target: Target) -> Score:
         # Decided once, above the loop, because a raw-empty completion can reach
         # the CORRECT return as well as the INCORRECT one. match() with a target
-        # of "." normalizes that target to empty, and "".endswith("") is True;
-        # includes() with an empty target is contained in anything. Both score
-        # CORRECT off a completion the model never produced. The accepted scope
-        # tags a raw-empty completion regardless of the value it ended up with,
-        # so the value is preserved here and only the reason is added.
+        # of "." normalizes that target to empty, and "".endswith("") is True,
+        # so it scores CORRECT off a completion the model never produced. The
+        # accepted scope tags a raw-empty completion regardless of the value it
+        # ended up with, so the value is preserved here and only the reason is
+        # added.
         empty = no_response(state.output.completion or "")
         answer: str | None = None
         for value in target:
             answer, matched = match(state.output.completion, value)
-            if matched:
+            # a blank target is contained in anything, so a match means nothing
+            if matched and value.strip():
                 return Score(
                     value=CORRECT,
                     answer=answer,
