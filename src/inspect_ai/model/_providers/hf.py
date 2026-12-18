@@ -538,8 +538,10 @@ class HuggingFaceAPI(ModelAPI):
         # (e.g. `message.get('reasoning')`) render correctly
         messages = [message.model_dump(exclude_none=True) for message in hf_messages]
 
+        prefilled = hf_messages and hf_messages[-1].role == "assistant"
         template_args: dict[str, Any] = dict(
-            add_generation_prompt=True,
+            add_generation_prompt=not prefilled,
+            continue_final_message=prefilled,
             tokenize=False,
             tools=tools_list if len(tools_list) > 0 else None,
             enable_thinking=self.enable_thinking,
