@@ -1,5 +1,7 @@
+import re
 import textwrap
 import time
+from typing import Literal
 
 import pytest
 from test_helpers.utils import simple_task_state
@@ -374,3 +376,165 @@ async def test_line_handles_very_long_completions(
     else:
         assert result.answer == expected_answer
         assert result.text == CORRECT
+
+
+# Answers wrapped in markdown or LaTeX, and a letter after a lone `$` (#5055).
+
+
+def extract(pattern: str, completion: str) -> str | None:
+    match = re.search(pattern, completion)
+    return match.group(1) if match else None
+
+
+@pytest.mark.parametrize(
+    "model_output,letter,word,line",
+    [
+        # trailing punctuation after a wrapped answer: LETTER and WORD drop it
+        # as they do for plain answers, LINE keeps it as it does for plain ones
+        ("ANSWER: **B**.", "B", "B", "**B**."),
+        ("ANSWER: $B.", "B", "B", "$B."),
+        ("ANSWER: `B`!", "B", "B", "`B`!"),
+    ],
+)
+def test_answer_patterns_wrapped_answer_with_trailing_punctuation(
+    model_output: str, letter: str | None, word: str | None, line: str | None
+):
+    from inspect_ai.scorer import AnswerPattern
+
+    assert extract(AnswerPattern.LETTER, model_output) == letter
+    assert extract(AnswerPattern.WORD, model_output) == word
+    assert extract(AnswerPattern.LINE, model_output) == line
+
+
+WRAPPED_ANSWERS = [
+    "ANSWER: **{a}**",
+    "ANSWER: __{a}__",
+    "ANSWER: *{a}*",
+    "ANSWER: _{a}_",
+    "ANSWER: `{a}`",
+    "ANSWER: ${a}$",
+    "ANSWER: ${a}",
+]
+
+
+@pytest.mark.parametrize("template", WRAPPED_ANSWERS)
+def test_answer_patterns_capture_wrapped_answer_without_wrapper(template: str):
+    from inspect_ai.scorer import AnswerPattern
+
+    for pattern in (AnswerPattern.LETTER, AnswerPattern.WORD, AnswerPattern.LINE):
+        completion = template.format(a="B")
+        match = re.search(pattern, completion)
+        assert match is not None, completion
+        # a single capture group holding the bare answer, as callers expect
+        assert match.groups() == ("B",), completion
+
+
+@pytest.mark.parametrize("template", WRAPPED_ANSWERS)
+@pytest.mark.parametrize("kind", ["letter", "word", "line"])
+@pytest.mark.anyio
+async def test_answer_scores_wrapped_answer(
+    kind: Literal["letter", "word", "line"], template: str
+):
+    scorer = answer(kind)
+    state = simple_task_state(model_output=template.format(a="B"))
+    result = await scorer(state, Target(["B"]))
+
+    assert result is not None
+    assert result.answer == "B"
+    assert result.text == CORRECT
+
+
+@pytest.mark.parametrize(
+    "model_output,target",
+    [
+        ("ANSWER: **yes**", "yes"),
+        ("ANSWER: $3.14$", "3.14"),
+        ("ANSWER: `N/A`", "N/A"),
+        ("ANSWER: **yes**.", "yes"),
+        ("some reasoning\nANSWER: __Paris__", "Paris"),
+    ],
+)
+@pytest.mark.anyio
+async def test_word_scores_wrapped_word(model_output: str, target: str):
+    scorer = answer("word")
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target([target]))
+
+    assert result is not None
+    assert result.answer == target
+    assert result.text == CORRECT
+
+
+@pytest.mark.parametrize(
+    "model_output,expected",
+    [
+        ("ANSWER: **hello world**", "hello world"),
+        ("ANSWER: $x^2 + 1$", "x^2 + 1"),
+        ("ANSWER: `two words`", "two words"),
+        ("ANSWER: **42**\n", "42"),
+        ("first line\nANSWER: _some answer_", "some answer"),
+    ],
+)
+@pytest.mark.anyio
+async def test_line_scores_wrapped_line(model_output: str, expected: str):
+    scorer = answer("line")
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target([expected]))
+
+    assert result is not None
+    assert result.answer == expected
+    assert result.text == CORRECT
+
+
+@pytest.mark.parametrize(
+    "model_output,letter,word,line",
+    [
+        # plain answers are unchanged
+        ("ANSWER: B", "B", "B", "B"),
+        ("ANSWER: B.", "B", "B", "B."),
+        ("ANSWER: b", "b", "b", "b"),
+        ("ANSWER: B because it is red", "B", None, "B because it is red"),
+        ("ANSWER: B\nmore text", "B", "B", None),
+        ("ANSWER: A/B", None, "A/B", "A/B"),
+        ("ANSWER: A or B", None, None, "A or B"),
+        ("ANSWER: N/A", None, "N/A", "N/A"),
+        ("ANSWER: A*B", "A", "A*B", "A*B"),
+        ("ANSWER: A_", None, "A_", "A_"),
+        ("ANSWER: yes**", None, "yes**", "yes**"),
+        # unclosed or mismatched wrappers keep their previous result
+        ("ANSWER: **B", None, "**B", "**B"),
+        ("ANSWER: B**", "B", "B**", "B**"),
+        ("ANSWER: _B", None, "_B", "_B"),
+        ("ANSWER: `B", None, "`B", "`B"),
+        ("ANSWER: *B**", None, "*B**", "*B**"),
+        ("ANSWER: **B*", None, "**B*", "**B*"),
+        ("ANSWER: **B__", None, "**B__", "**B__"),
+        ("ANSWER: (B]", None, "(B]", "(B]"),
+        # wrappers this change does not cover keep their previous result
+        ("ANSWER: (B)", None, "(B)", "(B)"),
+        ("ANSWER: [B]", None, "[B]", "[B]"),
+        ("ANSWER: ***B***", None, "***B***", "***B***"),
+        ("ANSWER: $$B$$", None, "$$B$$", "$$B$$"),
+        ("ANSWER: **$B$**", None, "**$B$**", "**$B$**"),
+        ("ANSWER: ** B **", None, None, "** B **"),
+        # a lone `$` is removed only before a single letter
+        ("ANSWER: $yes", None, "$yes", "$yes"),
+        # the wrapper must enclose the whole answer
+        ("ANSWER: **B** extra", None, None, "**B** extra"),
+        ("ANSWER: **B**/**C**", None, "**B**/**C**", "**B**/**C**"),
+        ("ANSWER: $B$C", None, "$B$C", "$B$C"),
+        # wrapped letters followed by more text on the line are not read,
+        # and wrapped hedges stay hedges
+        ("ANSWER: **B** because it is red", None, None, "**B** because it is red"),
+        ("ANSWER: **B** or **C**", None, None, "**B** or **C**"),
+        ("ANSWER: $B or $C", None, None, "$B or $C"),
+    ],
+)
+def test_answer_patterns_keep_previous_results(
+    model_output: str, letter: str | None, word: str | None, line: str | None
+):
+    from inspect_ai.scorer import AnswerPattern
+
+    assert extract(AnswerPattern.LETTER, model_output) == letter
+    assert extract(AnswerPattern.WORD, model_output) == word
+    assert extract(AnswerPattern.LINE, model_output) == line
