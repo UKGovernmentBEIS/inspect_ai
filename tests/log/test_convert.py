@@ -10,7 +10,7 @@ import socket
 import sys
 import zipfile
 from types import SimpleNamespace
-from typing import Any, Callable, Literal, NamedTuple
+from typing import Any, Callable, Iterator, Literal, NamedTuple
 from urllib.parse import urlsplit
 
 import boto3
@@ -668,25 +668,20 @@ def _resolves(host: str) -> bool:
     return True
 
 
-# botocore sends an access point's requests to `<name>-<account>.<endpoint
-# host>`, which moto serves as the bucket `<name>-<account>`
-@pytest.mark.skipif(
-    not _resolves("ap-123456789012.localhost"), reason="needs *.localhost"
-)
-@pytest.mark.parametrize(
-    "source,output_dir",
-    [
-        ("s3a://{arn}:ap/{root}/log.eval", "s3://{arn}/ap/{root}"),
-        ("s3://ap-123456789012/{root}/log.eval", "s3://{arn}/ap/{root}"),
-        ("s3://{arn}/ap/{root}/log.eval", "s3://ap-123456789012/{root}"),
-    ],
-    ids=["arn-separator", "bucket-to-access-point", "access-point-to-bucket"],
-)
-def test_stream_convert_s3_onto_an_access_point_alias_is_refused(
-    mock_s3: None, monkeypatch: pytest.MonkeyPatch, source: str, output_dir: str
-) -> None:
-    import shortuuid
+_ACCESS_POINT = "arn:aws:s3:us-west-1:123456789012:accesspoint"
 
+
+@pytest.fixture
+def s3_access_point(
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[str, str]]:
+    """The access point ARN `<_ACCESS_POINT>/ap` and the moto bucket it reaches.
+
+    botocore sends an access point's requests to `<name>-<account>.<endpoint
+    host>`, which moto serves as the bucket `<name>-<account>`.
+    """
+    if not _resolves("ap-123456789012.localhost"):
+        pytest.skip("needs *.localhost")
     port = urlsplit(os.environ["AWS_ENDPOINT_URL"]).port
     monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://localhost:{port}")
     s3fs = filesystem("s3://test-bucket").fs
@@ -697,7 +692,25 @@ def test_stream_convert_s3_onto_an_access_point_alias_is_refused(
             Bucket="ap-123456789012",
             CreateBucketConfiguration={"LocationConstraint": "us-west-1"},
         )
-    arn = "arn:aws:s3:us-west-1:123456789012:accesspoint"
+    yield f"{_ACCESS_POINT}/ap", "ap-123456789012"
+    s3fs.clear_instance_cache()
+
+
+@pytest.mark.parametrize(
+    "source,output_dir",
+    [
+        ("s3a://{arn}:ap/{root}/log.eval", "s3://{arn}/ap/{root}"),
+        ("s3://ap-123456789012/{root}/log.eval", "s3://{arn}/ap/{root}"),
+        ("s3://{arn}/ap/{root}/log.eval", "s3://ap-123456789012/{root}"),
+    ],
+    ids=["arn-separator", "bucket-to-access-point", "access-point-to-bucket"],
+)
+def test_stream_convert_s3_onto_an_access_point_alias_is_refused(
+    s3_access_point: tuple[str, str], source: str, output_dir: str
+) -> None:
+    import shortuuid
+
+    s3 = boto3.client("s3")
     root = f"convert-{shortuuid.uuid()}"
     _write_four_sample_log(f"s3://ap-123456789012/{root}/log.eval")
 
@@ -706,18 +719,38 @@ def test_stream_convert_s3_onto_an_access_point_alias_is_refused(
         return bytes(response["Body"].read())
 
     original = source_bytes()
-    try:
-        with pytest.raises(PrerequisiteError, match="in place"):
-            convert_eval_logs(
-                source.format(arn=arn, root=root),
-                "eval",
-                output_dir.format(arn=arn, root=root),
-                overwrite=True,
-                stream=1,
-            )
-        assert source_bytes() == original
-    finally:
-        s3fs.clear_instance_cache()
+    with pytest.raises(PrerequisiteError, match="in place"):
+        convert_eval_logs(
+            source.format(arn=_ACCESS_POINT, root=root),
+            "eval",
+            output_dir.format(arn=_ACCESS_POINT, root=root),
+            overwrite=True,
+            stream=1,
+        )
+    assert source_bytes() == original
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["convert", "chunked"])
+@pytest.mark.parametrize("root", ["bucket", "access-point"])
+def test_convert_a_directory_from_an_s3_root_with_a_trailing_slash(
+    s3_access_point: tuple[str, str], tmp_path: pathlib.Path, root: str, chunked: bool
+) -> None:
+    """Each log is joined to the root with `/`, which gives `s3://bucket//x`."""
+    from inspect_ai.log._recorders.chunked import convert_eval_logs_to_chunked
+
+    access_point, bucket = s3_access_point
+    s3 = boto3.client("s3")
+    for item in s3.list_objects_v2(Bucket=bucket).get("Contents", []):
+        s3.delete_object(Bucket=bucket, Key=item["Key"])
+    _write_four_sample_log(f"s3://{bucket}/run.eval")
+    source = f"s3://{bucket if root == 'bucket' else access_point}/"
+    output_dir = tmp_path / "out"
+    if chunked:
+        convert_eval_logs_to_chunked(source, str(output_dir))
+    else:
+        convert_eval_logs(source, "json", str(output_dir))
+    outputs = [p for p in output_dir.rglob("*") if p.is_file()]
+    assert [p.stem for p in outputs] == ["run"]
 
 
 _ARN = "arn:aws:s3:us-west-1:123456789012:accesspoint"

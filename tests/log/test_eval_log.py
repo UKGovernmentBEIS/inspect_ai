@@ -4055,3 +4055,40 @@ def test_eval_with_a_leading_slash_s3_log_dir_writes_and_reads_back(
         f"{prefix}/{log.location.rsplit('/', 1)[1]}"
     ]
     assert read_eval_log(log.location).samples == log.samples
+    name = log.location.rsplit("/", 1)[1]
+    for location in [log.location, f"s3://test-bucket//{prefix}/{name}"]:
+        header = read_eval_log(location, header_only=True)
+        assert header.status == "success" and header.samples is None
+
+
+# '#' and '?' are part of the key: S3 helpers that cut them off read or wrote
+# another object
+@pytest.mark.parametrize("char", ["#", "?"], ids=["hash", "query"])
+def test_eval_log_with_a_hash_or_query_in_the_s3_key_round_trips(
+    mock_s3: None, tmp_path: Path, char: str
+) -> None:
+    import boto3
+
+    log = eval(
+        Task(dataset=[Sample(input="hi", target="x")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+    )[0]
+    prefix = f"literal-{uuid.uuid4().hex[:8]}"
+    location = f"s3://test-bucket/{prefix}/run{char}1.eval"
+    result = write_eval_log(log, location)
+    assert read_eval_log(location).samples == log.samples
+
+    log.eval.metadata = {"edited": "header"}
+    write_eval_log(log, location, header_only=True)
+    log.eval.metadata = {"edited": "etag"}
+    etag = filesystem(location).info(location).etag
+    assert etag != result.etag
+    write_eval_log(log, location, if_match_etag=etag, header_only=True)
+
+    listed = boto3.client("s3").list_objects_v2(Bucket="test-bucket", Prefix=prefix)
+    assert [o["Key"] for o in listed["Contents"]] == [f"{prefix}/run{char}1.eval"]
+    current = read_eval_log(location)
+    assert current.eval.metadata == {"edited": "etag"}
+    assert current.samples == log.samples

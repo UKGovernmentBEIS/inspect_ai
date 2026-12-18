@@ -3861,6 +3861,21 @@ def test_s3_locations_with_unsupported_names_are_refused(
     assert [_s3_objects(root) for root in roots] == before
 
 
+@pytest.mark.parametrize("char", ["\t", "\r", "\n"], ids=["tab", "cr", "newline"])
+def test_s3_locations_with_control_characters_are_refused(
+    s3_shards: tuple[str, str], s3_root: str, char: str
+) -> None:
+    # moto cannot store these keys, so check only that nothing is touched
+    before = _s3_objects(f"{s3_root}/")
+    with pytest.raises(ValueError, match="cannot be used"):
+        merge_eval_log_shards(
+            f"s3://test-bucket/{s3_root}/{NAME}{char}tag.eval",
+            _task(),
+            delete_shards=True,
+        )
+    assert _s3_objects(f"{s3_root}/") == before
+
+
 def test_a_literal_percent_sign_in_an_s3_name_merges(
     s3_shards: tuple[str, str], s3_root: str
 ) -> None:
