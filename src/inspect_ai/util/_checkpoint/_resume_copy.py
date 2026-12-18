@@ -54,7 +54,7 @@ from inspect_ai._util.asyncfiles import (
     is_s3_filename,
     s3_bucket_and_key,
 )
-from inspect_ai._util.file import dirname, filesystem
+from inspect_ai._util.file import dirname, filesystem, local_path
 from inspect_ai._util.nofollow import Directory, UnsafePathError, is_link, iter_files
 from inspect_ai._util.trace import trace_action
 
@@ -63,7 +63,6 @@ from ._async_fs import (
     check_adoptable_dir,
     check_checkpoint_tree,
     is_local_path,
-    require_plain_local,
     strip_trailing_separator,
 )
 from ._layout._paths import contained_component, contained_relative
@@ -106,10 +105,10 @@ async def copy_resume_payloads(
     name that fails containment) others may already have been copied into
     the destination; the attempt then fails before its log is written.
 
-    A local side is a plain path, as ``eval_checkpoints_dir`` returns it;
-    a ``file://`` or ``local://`` URI raises ``ValueError``.
+    A local URI is resolved with ``local_path`` first, as before.
     """
-    require_plain_local("resume copy", source_eval_dir, destination_eval_dir)
+    source_eval_dir = local_path(source_eval_dir)
+    destination_eval_dir = local_path(destination_eval_dir)
     assert source_eval_dir != destination_eval_dir
 
     with trace_action(
@@ -225,10 +224,11 @@ async def copy_payload_files(source_dir: str, destination_dir: str) -> list[str]
 
     A local side is checked for links first: a link in the local source
     (``context/`` aside) or anywhere in a local destination raises
-    ``UnsafePathError`` (see ``check_checkpoint_tree``). A local side is a
-    plain path; a ``file://`` or ``local://`` URI raises ``ValueError``.
+    ``UnsafePathError`` (see ``check_checkpoint_tree``). A local URI is
+    resolved with ``local_path`` first, as before.
     """
-    require_plain_local("resume copy", source_dir, destination_dir)
+    source_dir = local_path(source_dir)
+    destination_dir = local_path(destination_dir)
     await anyio.to_thread.run_sync(check_checkpoint_tree, destination_dir)
     rels = await _list_payload(source_dir)
     await _copy_payload_data(source_dir, destination_dir, rels)

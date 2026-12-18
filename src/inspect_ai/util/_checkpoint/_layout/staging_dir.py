@@ -166,8 +166,7 @@ def _eval_staging_dir(log_location: str) -> str:
         ValueError: The log's name is not one local path component, so it
             would not name its own dir under the cache; or the staging dir
             holds ``::``, which fsspec reads as a chained URL, so staging
-            metadata would be read from outside the dir the link checks scan;
-            or it has a ``..`` segment (see ``check_checkpoint_path``).
+            metadata would be read from outside the dir the link checks scan.
     """
     stem = log_basename(log_location)
     if not is_single_component(stem):

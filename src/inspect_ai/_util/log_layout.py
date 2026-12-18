@@ -11,9 +11,7 @@ Pure path computation — no filesystem side effects.
 """
 
 import os
-from pathlib import Path
 from types import ModuleType
-from urllib.parse import urlparse
 
 from inspect_ai._util.constants import MODEL_NONE
 from inspect_ai._util.file import (
@@ -129,73 +127,34 @@ def eval_checkpoints_dir(
     produces an empty path segment (which S3 honors literally as an
     extra "directory").
 
-    A local result is then made a plain path once: a ``file://`` URI is
-    converted with ``local_path`` (as the startup copy and deletion always
-    did; with ``override_root``, only the override is converted, so the log's
-    own name is kept as written) and a relative path is joined onto
-    ``base_dir`` (or the current directory), its leading ``..`` segments
-    climbing out of that directory. ``~`` and ``local://`` are left
-    as written. Checkpoint files, restic, the startup copy and deletion all
-    use that one path.
+    A ``file://`` result is converted with ``local_path`` (with
+    ``override_root``, only the override is converted, so the log's own
+    name is kept as written), and a relative path is joined onto
+    ``base_dir`` (or the current directory). Any other spelling, ``~`` and
+    ``local://`` included, is returned as main derives it.
 
     Raises:
-        ValueError: A ``file://`` URI holds a raw ``#`` or ``?`` that would
-            cut the path; or the local checkpoints dir path cannot be named
-            (see :func:`check_checkpoint_path`).
+        ValueError: The local checkpoints dir path holds ``::`` (see
+            :func:`check_checkpoint_path`).
     """
     parent = (override_root if override_root else dirname(log_location)).rstrip("/")
     name = f"{log_basename(log_location)}.checkpoints"
     path = f"{parent}/{name}"
     if not is_local_location(path):
         return path
-    path = f"{_local(parent)}/{name}" if override_root else _local(path)
-    if url_protocol(path) is None and not os.path.isabs(path):
-        path = _join_relative(base_dir or os.getcwd(), path)
+    path = f"{local_path(parent)}/{name}" if override_root else local_path(path)
+    if url_protocol(path) is None and not path.startswith("~"):
+        path = os.path.join(base_dir or os.getcwd(), path)
     check_checkpoint_path(path, "Checkpoints dir")
     return path
 
 
-def _join_relative(base_dir: str, path: str) -> str:
-    """Join relative ``path`` onto ``base_dir``, climbing for its leading ``..``.
-
-    ``base_dir`` is a working directory, which ``os.getcwd()`` returns with no
-    links in it, so removing a ``..`` that climbs out of it by name gives the
-    directory the OS reaches. A later ``..`` is kept (and refused).
-    """
-    parts = Path(path).parts
-    climb = 0
-    while climb < len(parts) and parts[climb] == os.pardir:
-        climb += 1
-    for _ in range(climb):
-        base_dir = os.path.dirname(base_dir)
-    return os.path.join(base_dir, *parts[climb:])
-
-
-def _local(location: str) -> str:
-    """``location`` converted with ``local_path``, refusing a raw ``#`` or ``?``."""
-    if location.startswith("file://"):
-        uri = urlparse(location)
-        if uri.query or uri.fragment:
-            raise ValueError(
-                f"Checkpoints location {location} holds a raw '#' or '?', which "
-                "ends a file:// URI's path. Escape it, or give a plain path."
-            )
-    return local_path(location)
-
-
 def check_checkpoint_path(path: str, what: str) -> None:
-    """Refuse a local checkpoint path that cannot be named as one directory.
-
-    A ``..`` segment is read by name by restic and after links by the OS, and
-    fsspec reads ``::`` as a chained URL.
+    """Refuse a local checkpoint path holding ``::``, which fsspec reads as a chained URL.
 
     Raises:
-        ValueError: ``path`` has a ``..`` segment or holds ``::``.
+        ValueError: ``path`` holds ``::``.
     """
-    if os.pardir in Path(path).parts:
-        raise ValueError(
-            f"{what} {path} has a '..' segment. Give the location without '..'."
-        )
     if "::" in path:
         raise ValueError(
             f"{what} {path} holds '::', which fsspec reads as a chained URL. "

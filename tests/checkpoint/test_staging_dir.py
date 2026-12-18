@@ -412,23 +412,6 @@ async def test_staging_refuses_log_name_that_is_not_one_component(
     assert list(cache_dir.iterdir()) == []
 
 
-async def test_staging_refuses_parent_segment(cache_dir: Path) -> None:
-    """A ``..`` segment in the staging path is refused.
-
-    Clearing returns without looking inside.
-    """
-    (cache_dir / "sub").mkdir()
-    with patch(
-        "inspect_ai.util._checkpoint._layout.staging_dir.inspect_cache_dir",
-        lambda *_, **__: cache_dir / "sub" / os.pardir / "cache",
-    ):
-        with pytest.raises(ValueError, match="has a '..' segment"):
-            await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0)
-        await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
-    assert not (cache_dir / "cache").exists()
-    assert not list((cache_dir / "sub").iterdir())
-
-
 @pytest.mark.parametrize(
     "entry",
     ["repo", "in_repo", "strategy", "in_context", "config", "pin", "special"],

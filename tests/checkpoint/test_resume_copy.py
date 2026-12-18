@@ -529,34 +529,6 @@ async def test_copy_resume_payloads_between_memory_dirs(tmp_path: Path) -> None:
     assert not fs.exists(f"{dest_eval}/s1__1/context")
 
 
-@pytest.mark.parametrize("scheme", ["file://", "local://", "file:", "local:"])
-@pytest.mark.parametrize("side", ["source", "destination"])
-@pytest.mark.parametrize("entry_point", ["payloads", "payload_files"])
-async def test_copy_refuses_local_uris(
-    tmp_path: Path, scheme: str, side: str, entry_point: str
-) -> None:
-    """Each local side must be a plain path, not a local URI in any spelling."""
-    source_eval = tmp_path / "old.checkpoints"
-    _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
-    dest_eval = tmp_path / "new.checkpoints"
-    source, destination = str(source_eval), str(dest_eval)
-    if entry_point == "payload_files":
-        source, destination = f"{source}/s1__1", f"{destination}/s1__1"
-    if side == "source":
-        source = f"{scheme}{source}"
-    else:
-        destination = f"{scheme}{destination}"
-
-    with pytest.raises(ValueError, match="local URI"):
-        if entry_point == "payloads":
-            await copy_resume_payloads(
-                source_eval_dir=source, destination_eval_dir=destination
-            )
-        else:
-            await resume_copy.copy_payload_files(source, destination)
-    assert not dest_eval.exists()
-
-
 async def test_copied_sample_dirs_are_used_by_the_resumed_attempt(
     tmp_path: Path,
 ) -> None:

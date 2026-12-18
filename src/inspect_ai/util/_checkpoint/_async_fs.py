@@ -15,7 +15,7 @@ from typing import Callable
 import anyio.to_thread
 
 from inspect_ai._util.asyncfiles import is_s3_filename
-from inspect_ai._util.file import filesystem, url_protocol
+from inspect_ai._util.file import filesystem, local_path
 from inspect_ai._util.log_layout import is_local_location
 from inspect_ai._util.nofollow import Directory, UnsafePathError, iter_files
 
@@ -46,29 +46,12 @@ def is_local_path(path: str) -> bool:
     return is_local_location(path)
 
 
-def require_plain_local(action: str, *paths: str) -> None:
-    """Raise ``ValueError`` for a local URI among ``paths``.
-
-    Checkpoint steps check and use a local side as a plain path, as
-    ``eval_checkpoints_dir`` returns it. A ``file:`` or ``local:`` URI, in
-    any spelling, would be read differently by fsspec and by the native
-    checks, so it is refused.
-    """
-    for path in paths:
-        if url_protocol(path) in ("file", "local") or path.startswith(
-            ("file:", "local:")
-        ):
-            raise ValueError(
-                f"{action}: {path} is a local URI; expected a plain path "
-                "(see eval_checkpoints_dir)."
-            )
-
-
 def check_checkpoint_tree(path: str) -> None:
     """Refuse a link in a local sample checkpoints dir.
 
-    ``path`` is a sample checkpoints dir or sample staging dir, a plain
-    path (see ``eval_checkpoints_dir``). The dir, its parent (the eval
+    ``path`` is a sample checkpoints dir or sample staging dir; a local
+    URI is checked at ``local_path`` of it, the path the copy, deletion and
+    restic use. The dir, its parent (the eval
     checkpoints dir) and every entry below it are examined without
     following links. A link (on Windows, a junction or other reparse point
     too), dangling or not, a parent or dir that is not a directory, or an
@@ -82,7 +65,7 @@ def check_checkpoint_tree(path: str) -> None:
     """
     if not is_local_path(path):
         return
-    path = strip_trailing_separator(path)
+    path = strip_trailing_separator(local_path(path))
 
     def scan() -> None:
         for directory in (os.path.dirname(path) or ".", path):
@@ -106,7 +89,7 @@ def check_adoptable_dir(path: str) -> None:
     if not is_local_path(path):
         return
     try:
-        directory = Directory(path)
+        directory = Directory(local_path(path))
     except FileNotFoundError:
         return
     directory.close()

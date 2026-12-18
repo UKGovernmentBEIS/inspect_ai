@@ -14,7 +14,7 @@ from typing import Literal
 
 import anyio.to_thread
 
-from ._async_fs import check_checkpoint_tree, require_plain_local
+from ._async_fs import check_checkpoint_tree
 from ._layout.sample_checkpoints_dir import (
     sample_checkpoints_dir,
     scan_latest_committed_checkpoint,
@@ -28,12 +28,10 @@ async def resolve_resume_checkpoint(
     """The sample's checkpoint resume, or ``None`` when it has nothing committed.
 
     A local sample dir is first checked for links (see
-    ``check_checkpoint_tree``), which raise ``UnsafePathError``. A local
-    URI raises ``ValueError`` (see ``require_plain_local``).
+    ``check_checkpoint_tree``), which raise ``UnsafePathError``.
     """
     if eval_checkpoints_dir is None:
         return None
-    require_plain_local("resume lookup", eval_checkpoints_dir)
     sample_dir = sample_checkpoints_dir(eval_checkpoints_dir, sample_id, epoch)
     await anyio.to_thread.run_sync(check_checkpoint_tree, sample_dir)
     checkpoint = await scan_latest_committed_checkpoint(sample_dir)

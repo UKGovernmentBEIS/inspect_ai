@@ -1368,15 +1368,6 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             prior_checkpoints_dir = eval_checkpoints_dir_from_config(
                 sample_source.prior_log_location, checkpoint, eval_checkpoint, eval_wd
             )
-        except ValueError as ex:
-            # the prior log's checkpoints dir cannot be named safely, so its
-            # samples run fresh rather than copy from another directory
-            py_logger.warning(
-                "Not resuming from checkpoints of "
-                f"{sample_source.prior_log_location}: {ex}"
-            )
-            prior_checkpoints_dir = None
-        try:
             if prior_checkpoints_dir is not None:
                 await copy_resume_payloads(
                     source_eval_dir=prior_checkpoints_dir,

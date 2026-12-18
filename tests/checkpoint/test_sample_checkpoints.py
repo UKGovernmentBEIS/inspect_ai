@@ -1044,50 +1044,6 @@ async def test_delete_unlinks_checkpoint_files_newest_first(
     assert outside.read_text() == "{}"
 
 
-@pytest.mark.parametrize("scheme", ["file", "local", "file:", "local:"])
-async def test_delete_refuses_local_uri_before_deleting(
-    tmp_path: Path, scheme: str
-) -> None:
-    """Deletion takes a plain local path; a local URI is refused before any delete.
-
-    Shortened spellings (``file:/x``, ``local:x``) are refused too.
-    """
-    eval_dir = tmp_path / "a b.checkpoints"
-    sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
-    (sample_dir / "ckpt-00001.json").write_text("{}")
-    log_location = str(tmp_path / "a b.eval")
-    staging = Path(staging_dir_module.sample_staging_dir(log_location, "s", 0))
-    staging.mkdir(parents=True)
-    uri = {
-        "file": eval_dir.as_uri(),
-        "local": f"local://{eval_dir.as_posix()}",
-    }.get(scheme, f"{scheme}{eval_dir.as_posix()}")
-
-    with pytest.raises(ValueError, match="local URI"):
-        await delete_sample_checkpoints_dir(uri, "s", 0, log_location=log_location)
-    with pytest.raises(ValueError, match="local URI"):
-        await delete_eval_checkpoints_dir(uri)
-    assert (sample_dir / "ckpt-00001.json").exists()
-    assert staging.is_dir()
-
-
-@pytest.mark.parametrize("step", ["lookup", "provision"])
-async def test_lookup_and_provisioning_refuse_local_uri(
-    tmp_path: Path, step: str
-) -> None:
-    """The resume lookup and provisioning take a plain path, not a local URI.
-
-    Nothing is created before the refusal.
-    """
-    eval_dir = tmp_path / "a b.checkpoints"
-    with pytest.raises(ValueError, match="local URI"):
-        if step == "lookup":
-            await resolve_resume_checkpoint(eval_dir.as_uri(), "s", 0)
-        else:
-            await ensure_sample_checkpoints_dir(eval_dir.as_uri(), "s", 0)
-    assert list(tmp_path.iterdir()) == []
-
-
 @pytest.mark.parametrize("log_name", ["x.eval", "..eval"])
 async def test_local_delete_leaves_staging_alone(tmp_path: Path, log_name: str) -> None:
     """Deleting a local sample dir neither computes nor clears staging.
