@@ -1940,8 +1940,8 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         directories use ``os.scandir`` without following directory symlinks,
         so a symlink loop cannot recurse; other fsspec backends use ``ls``.
 
-        Paths keep the form ``base`` was given in (plain path, ``file://`` or
-        ``s3://``); a ``file://`` child is built from its local path with
+        Paths keep the form ``base`` was given in (plain path, ``file://``,
+        ``s3://`` or ``s3a://``); a ``file://`` child is built from its local path with
         ``to_uri``, so reserved characters in names are percent-encoded. Local
         ``mtime`` is in milliseconds, as on the other backends.
 
@@ -1957,6 +1957,7 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         """
         prefix_path = base.rstrip("/")
         if is_s3_filename(base):
+            scheme = base.partition("://")[0]
             bucket, prefix = s3_bucket_and_key(base)
             prefix = prefix.rstrip("/") + "/" if prefix else ""
             if current_async_backend() == "asyncio":
@@ -1977,9 +1978,9 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
             for page in pages:
                 for obj in page.get("Contents", []):
                     if _is_s3_file_key(obj["Key"], "*"):
-                        files.append(_s3_obj_to_file_info(bucket, obj))
+                        files.append(_s3_obj_to_file_info(bucket, obj, scheme))
                 for cp in page.get("CommonPrefixes", []):
-                    dirs.append(f"s3://{bucket}/{cp['Prefix'].rstrip('/')}")
+                    dirs.append(f"{scheme}://{bucket}/{cp['Prefix'].rstrip('/')}")
             return DirListing(files=files, dirs=dirs)
 
         fsw = filesystem(base)
@@ -2262,10 +2263,12 @@ def _s3_head_to_file_info(filename: str, response: dict[str, Any]) -> FileInfo:
     return FileInfo(name=filename, type="file", size=size, mtime=mtime, etag=etag)
 
 
-def _s3_obj_to_file_info(bucket: str, obj: dict[str, Any]) -> FileInfo:
+def _s3_obj_to_file_info(
+    bucket: str, obj: dict[str, Any], scheme: str = "s3"
+) -> FileInfo:
     """Build a FileInfo from a `list_objects_v2` `Contents` entry.
 
-    Mirrors `FileSystem._file_info`: name is the full `s3://` URI and mtime is
+    Mirrors `FileSystem._file_info`: name is the full URI, under `scheme`, and mtime is
     `LastModified` in milliseconds, so listings match the fsspec-built path.
     """
     last_modified = obj.get("LastModified")
@@ -2273,7 +2276,7 @@ def _s3_obj_to_file_info(bucket: str, obj: dict[str, Any]) -> FileInfo:
     etag_raw = obj.get("ETag")
     etag = cast(str, etag_raw).strip('"') if etag_raw else None
     return FileInfo(
-        name=f"s3://{bucket}/{obj['Key']}",
+        name=f"{scheme}://{bucket}/{obj['Key']}",
         type="file",
         size=cast(int, obj.get("Size", 0)),
         mtime=mtime,
