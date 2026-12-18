@@ -864,7 +864,7 @@ async def test_refresh_begun_before_a_restart_keeps_the_new_server_key(
 
 
 async def test_refresh_during_a_start_never_sees_half_of_the_new_record(
-    vllm_launcher: _LaunchRecorder,
+    vllm_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import threading
 
@@ -903,7 +903,7 @@ async def test_refresh_during_a_start_never_sees_half_of_the_new_record(
         def __exit__(self, *args: Any) -> None:
             self.lock.release()
 
-    server._record_lock = _PublishSpy()  # type: ignore[assignment]
+    monkeypatch.setattr(server, "_record_lock", _PublishSpy())
     starter = Thread(target=api2._resolve_server)
     starter.start()
     starter.join()
