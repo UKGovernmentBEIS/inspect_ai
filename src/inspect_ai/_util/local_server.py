@@ -248,7 +248,7 @@ def reserve_port(
         # On macOS, let the OS pick a free port but not open it
         # It leads to a small racode condition window until the port
         # is actually opened by the llm server
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        with socket.socket(_socket_family(host), socket.SOCK_STREAM) as s:
             s.bind((host, 0))  # Bind to any free port
             port = s.getsockname()[1]
         return port, s
@@ -258,7 +258,7 @@ def reserve_port(
     random.shuffle(candidates)
 
     for port in candidates:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock = socket.socket(_socket_family(host), socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             # Attempt to bind to the port on localhost
@@ -268,6 +268,30 @@ def reserve_port(
             sock.close()  # Failed to bind, try next port
             continue
     raise RuntimeError("No free port available.")
+
+
+def _socket_family(host: str) -> socket.AddressFamily:
+    """The address family of a bind address: IPv6 for a literal such as `::1`."""
+    return socket.AF_INET6 if ":" in host else socket.AF_INET
+
+
+def check_api_key_header_value(api_key: str | None, server_type: str) -> None:
+    """Stop if an API key cannot be sent in an HTTP Authorization header.
+
+    A key read from a file often ends in a newline. HTTP clients reject such
+    a header, and their errors and debug logs quote it, key included, so the
+    key is refused before any request is made. The error omits the value.
+    """
+    if api_key and (
+        api_key != api_key.strip()
+        or any(ord(c) < 0x20 or ord(c) == 0x7F or ord(c) > 0xFF for c in api_key)
+    ):
+        raise PrerequisiteError(
+            f"The API key for the {server_type} server cannot be sent in an HTTP "
+            "header: it has leading or trailing whitespace (for example a "
+            "newline read from a file), a control character or a character "
+            "outside Latin-1. Remove those characters from the key."
+        )
 
 
 def release_port(lock_socket: socket.socket) -> None:
@@ -442,6 +466,7 @@ def wait_for_server(
         timeout: Maximum time to wait in seconds. None means wait forever.
         api_key: The API key to use for the request
     """
+    check_api_key_header_value(api_key, "local")
     logger.info(f"Waiting for server at {base_url} to become ready...")
     start_time = time.time()
     debug_advice = "Try rerunning with '--log-level debug' to see the full traceback."
@@ -526,6 +551,9 @@ def start_local_server(
     Raises:
         RuntimeError: If server fails to start
     """
+    # before anything is started: see check_api_key_header_value()
+    check_api_key_header_value(api_key, server_type)
+
     full_command = base_cmd
     server_process = None
 

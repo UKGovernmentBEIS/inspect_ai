@@ -194,6 +194,8 @@ class VLLMAPI(OpenAICompatibleAPI):
             raise ValueError("base_url and port cannot both be provided.")
 
         self._configured_api_key = api_key or os.environ.get("VLLM_API_KEY")
+        # the key a server this instance is starting was launched with
+        self._launch_api_key: str | None = None
         self.api_key = self._configured_api_key
         self.api_key_vars = ["VLLM_API_KEY"]
         self.model_name = model_name
@@ -289,7 +291,10 @@ class VLLMAPI(OpenAICompatibleAPI):
                 # vLLM prefers a key in its config file to VLLM_API_KEY, so
                 # a file that sets one would start a server Inspect cannot reach
                 _reject_config_file_api_key(self.server_args.get("config"))
-                self.api_key = self.api_key or generate_api_key()
+                # the launch key is fixed here: a credential refresh on this
+                # instance can change self.api_key while the server starts
+                launch_key = self.api_key or generate_api_key()
+                self.api_key = self._launch_api_key = launch_key
                 base_url, process, port = self._start_server(self.base_model, self.port)
                 logger.info(f"vLLM server started at {base_url}")
 
@@ -297,10 +302,11 @@ class VLLMAPI(OpenAICompatibleAPI):
                 # Key and process are published together: a refresh on another
                 # thread sees the whole record of this server or none of it.
                 with server._record_lock:
-                    server.api_key = self.api_key
+                    server.api_key = launch_key
                     server.base_url = base_url
                     server.process = process
                     server.port = port
+                    self.api_key = launch_key
         elif server.process is None:
             self._resolve_existing_server_key()
 
@@ -585,14 +591,16 @@ class VLLMAPI(OpenAICompatibleAPI):
         # The key goes to vLLM in VLLM_API_KEY, not as --api-key: other users
         # of the machine can read a process's arguments, not its environment.
         # The key is a str here: __init__ and the override paths set only strs.
-        env_vars["VLLM_API_KEY"] = cast(str, self.api_key)
+        # _launch_api_key, not self.api_key, which a refresh can change meanwhile
+        api_key = self._launch_api_key or cast(str, self.api_key)
+        env_vars["VLLM_API_KEY"] = api_key
         cmd = ["vllm", "serve", model_path, "--host", host]
 
         base_url, process, found_port = start_local_server(
             cmd,
             host=host,
             port=port,
-            api_key=self.api_key,
+            api_key=api_key,
             server_type="vLLM",
             timeout=timeout,
             server_args=server_args,

@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from inspect_ai._util import local_server
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.local_server import _server_arg_to_cli_key
 
 
@@ -399,13 +400,66 @@ def test_started_server_is_checked_and_called_where_it_listens(
     ]
 
 
-def test_readiness_check_log_does_not_expose_a_malformed_key(
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param(f"{SECRET}\n", id="trailing-newline"),
+        pytest.param(f"{SECRET}\r\n", id="trailing-crlf"),
+        pytest.param(f" {SECRET}", id="leading-space"),
+        pytest.param(f"{SECRET[:4]}\n{SECRET[4:]}", id="inner-newline"),
+        pytest.param(f"{SECRET}\x00", id="nul"),
+        pytest.param(f"{SECRET}\u2603", id="non-latin-1"),
+    ],
+)
+def test_key_that_cannot_be_a_header_value_stops_before_launch(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, key: str
+) -> None:
+    # a key read from a file with its trailing newline: the HTTP client
+    # rejects the header, and its error and debug log hold the whole value
+    caplog.set_level(logging.DEBUG, logger=local_server.__name__)
+    for transport in ("httpx", "httpcore", "httpcore.http11", "httpcore.connection"):
+        caplog.set_level(logging.DEBUG, logger=transport)
+    launched: list[Any] = []
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **k: launched.append(a))
+
+    with pytest.raises(PrerequisiteError) as excinfo:
+        local_server.start_local_server(
+            ["vllm", "serve", "m"], host="127.0.0.1", port=31234, api_key=key
+        )
+
+    assert launched == []
+    assert SECRET not in str(excinfo.value)
+    assert SECRET[:4] not in caplog.text
+
+
+def test_readiness_check_refuses_a_malformed_key_before_any_request(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG, logger=local_server.__name__)
-    # a key read from a file with its trailing newline: the HTTP client
-    # rejects the header, and its error text holds the whole header value
-    key = f"{SECRET}\n"
+    for transport in ("httpx", "httpcore", "httpcore.http11", "httpcore.connection"):
+        caplog.set_level(logging.DEBUG, logger=transport)
+
+    # a listening socket: without the check, the header would be written,
+    # rejected and logged by the transport once the connection is made
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        with pytest.raises(PrerequisiteError) as excinfo:
+            local_server.wait_for_server(
+                f"http://127.0.0.1:{port}",
+                cast("subprocess.Popen[str]", _FakeProcess()),
+                api_key=f"{SECRET}\n",
+            )
+
+    assert SECRET not in str(excinfo.value)
+    assert SECRET not in caplog.text
+
+
+def test_readiness_check_log_records_only_the_error_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=local_server.__name__)
 
     class _ExitsAfterOnePoll:
         polls = 0
@@ -414,20 +468,47 @@ def test_readiness_check_log_does_not_expose_a_malformed_key(
             self.polls += 1
             return None if self.polls == 1 else 1
 
-    # the header is only written, and rejected, once a connection is made
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
-        port = listener.getsockname()[1]
-        with pytest.raises(RuntimeError, match="exited unexpectedly"):
-            local_server.wait_for_server(
-                f"http://127.0.0.1:{port}",
-                cast("subprocess.Popen[str]", _ExitsAfterOnePoll()),
-                api_key=key,
-            )
+    # a port nothing listens on: the connection error names the address
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+    with pytest.raises(RuntimeError, match="exited unexpectedly"):
+        local_server.wait_for_server(
+            f"http://127.0.0.1:{port}",
+            cast("subprocess.Popen[str]", _ExitsAfterOnePoll()),
+            api_key="k",
+        )
 
-    assert "Server check failed: LocalProtocolError" in caplog.text
-    assert SECRET not in caplog.text
+    assert "Server check failed: ConnectError, retrying..." in caplog.text
+
+
+def _has_ipv6_loopback() -> bool:
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not _has_ipv6_loopback(), reason="no IPv6 loopback")
+@pytest.mark.parametrize("host", ["::1", "::"])
+def test_a_free_port_is_reserved_on_an_ipv6_bind_address(host: str) -> None:
+    port, lock_socket = local_server.reserve_port(host)
+    try:
+        assert lock_socket.family == socket.AF_INET6
+        assert port > 0
+    finally:
+        local_server.release_port(lock_socket)
+
+
+def test_a_free_port_is_reserved_on_an_ipv4_bind_address() -> None:
+    port, lock_socket = local_server.reserve_port("127.0.0.1")
+    try:
+        assert lock_socket.family == socket.AF_INET
+        assert port > 0
+    finally:
+        local_server.release_port(lock_socket)
 
 
 def test_start_failure_masks_a_key_given_as_one_flag_shaped_argument(

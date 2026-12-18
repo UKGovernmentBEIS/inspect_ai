@@ -952,6 +952,59 @@ async def test_refresh_before_a_start_is_published_is_overwritten_by_it(
     assert api1.client.api_key == key
 
 
+async def test_refresh_on_the_restarting_instance_keeps_the_launch_key(
+    vllm_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    api1 = VLLMAPI("org/model")
+    await api1._resolve_server_off_loop()
+    old_key = vllm_launcher.key(0)
+    api1.close()
+
+    # api1's credential refresh is paused in its hook, holding the old key,
+    # when api1 restarts the server. The hook returns no key once the
+    # launcher has the new key, before the new server is published.
+    in_hook = threading.Event()
+    launched = threading.Event()
+    calls: list[str] = []
+
+    def paused_hook(env_var: str, value: str) -> str | None:
+        calls.append(value)
+        if len(calls) == 1:
+            in_hook.set()
+            assert launched.wait(5)
+        return None
+
+    monkeypatch.setattr("inspect_ai.hooks._hooks.has_api_key_override", lambda: True)
+    monkeypatch.setattr("inspect_ai.hooks._hooks.override_api_key", paused_hook)
+    refresh = Thread(target=api1._apply_api_key_overrides)
+    refresh.start()
+    assert in_hook.wait(5)
+    launch = vllm_launcher.__call__
+
+    def launch_then_finish_refresh(*args: Any, **kwargs: Any) -> Any:
+        result = launch(*args, **kwargs)
+        launched.set()
+        refresh.join()
+        return result
+
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.vllm.start_local_server",
+        launch_then_finish_refresh,
+    )
+    api1._resolve_server()
+
+    assert calls[0] == old_key
+    key = vllm_launcher.key(1)
+    assert key and key != old_key
+    assert api1._server.api_key == key
+    assert api1.client.api_key == key
+    api2 = VLLMAPI("org/model")
+    await api2._resolve_server_off_loop()
+    assert api2.client.api_key == key
+
+
 @pytest.mark.parametrize("provider", ["chat", "completions"])
 @pytest.mark.parametrize(
     "model_args",
