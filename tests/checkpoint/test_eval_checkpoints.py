@@ -208,24 +208,37 @@ def test_file_uri_location_is_decoded_with_local_path() -> None:
     ["/ckpts", "file:///ckpts", "s3://bucket/ckpts"],
     ids=["local", "file_uri", "s3"],
 )
-def test_file_uri_log_name_is_kept_as_written_under_another_parent(
-    override: str,
-) -> None:
-    """Under an override, a ``file://`` log's name is not decoded.
+def test_file_uri_log_name_under_an_override_is_decoded(override: str) -> None:
+    """Under a local override, a ``file://`` log's name comes from its decoded path.
 
-    Only a ``file://`` override itself is decoded, so two logs whose names
-    decode alike (``a%41`` and ``aA``) keep separate checkpoints dirs.
+    That is the name the startup copy used on main. An S3 override keeps
+    the name as written.
     """
     log = (Path(os.path.abspath(os.sep)) / "logs" / "a b.eval").as_uri()
-
-    for name in ["a%2Fb", "a%2Fc", "x%3Fy%23z", "a%20b", "a%41", "aA"]:
+    decoded = {
+        "a%2Fb": "b",
+        "x%3Fy%23z": "x?y#z",
+        "a%20b": "a b",
+        "a%41": "aA",
+        "aA": "aA",
+    }
+    for name, local_name in decoded.items():
         location = log.replace("a%20b.eval", f"{name}.eval")
         if override.startswith("s3://"):
             assert eval_checkpoints_dir(location, override) == (
                 f"{override}/{name}.checkpoints"
             )
         else:
-            assert _ckpt(location, override) == _local("/ckpts", f"{name}.checkpoints")
+            assert _ckpt(location, override) == _local(
+                "/ckpts", f"{local_name}.checkpoints"
+            )
+
+
+def test_relative_location_naming_a_filesystem_is_not_joined(tmp_path: Path) -> None:
+    """A relative location with a ``name:`` prefix is returned as main derives it."""
+    assert eval_checkpoints_dir("/logs/x.eval", "mem:ckpts", str(tmp_path)) == (
+        "mem:ckpts/x.checkpoints"
+    )
 
 
 def test_log_at_a_filesystem_root_keeps_its_companion_there() -> None:
@@ -1144,7 +1157,9 @@ async def test_listed_json_log_with_a_file_uri_override_resumes(
     (retried,) = await eval_retry_async(info, log_dir=log_dir)
     assert retried.status == "success"
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
-    assert sources == [str(tmp_path / "ck dir" / f"{written.name}.checkpoints")]
+    assert [Path(source) for source in sources] == [
+        tmp_path / "ck dir" / f"{written.name}.checkpoints"
+    ]
 
 
 async def test_listed_json_log_with_an_override_resumes(tmp_path: Path) -> None:
@@ -1167,6 +1182,35 @@ async def test_listed_json_log_with_an_override_resumes(tmp_path: Path) -> None:
     assert "logs %41" in info.name
 
     (retried,) = await eval_retry_async(info, log_dir=log_dir)
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+
+
+async def test_loaded_log_with_an_escaped_name_resumes_under_an_override(
+    tmp_path: Path,
+) -> None:
+    """A loaded log whose ``file://`` name is escaped resumes from its override.
+
+    The log's name is taken from the decoded location, as main's startup
+    copy did, so the prior checkpoints are found under the override.
+    """
+    log_dir = str(tmp_path / "logs")
+    ck = tmp_path / "ck"
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], ck.as_uri()),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert log.status == "error"
+    written = Path(log.location)
+    renamed = written.rename(written.with_name("my log.eval"))
+    (ck / f"{written.stem}.checkpoints").rename(ck / "my log.checkpoints")
+    loaded = await read_eval_log_async(str(renamed))
+    loaded.location = renamed.as_uri()
+    assert loaded.location.endswith("my%20log.eval")
+
+    (retried,) = await eval_retry_async(loaded, log_dir=log_dir)
     assert retried.status == "success"
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
 
@@ -1247,6 +1291,7 @@ async def test_parent_relative_locations_checkpoint_and_resume(
     assert not list(wd.iterdir())
 
 
+@pytest.mark.skipif(os.name != "posix", reason="a local: dir name is POSIX only")
 async def test_local_uri_location_checkpoints_as_on_main(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

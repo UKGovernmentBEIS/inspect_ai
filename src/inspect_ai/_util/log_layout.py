@@ -11,6 +11,7 @@ Pure path computation — no filesystem side effects.
 """
 
 import os
+import re
 from types import ModuleType
 
 from inspect_ai._util.constants import MODEL_NONE
@@ -115,6 +116,10 @@ def log_basename(log_location: str) -> str:
     return base
 
 
+_NAMED_FILESYSTEM = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:")
+"""A ``name:`` prefix (two or more characters, so not a Windows drive)."""
+
+
 def eval_checkpoints_dir(
     log_location: str, override_root: str | None, base_dir: str | None = None
 ) -> str:
@@ -128,10 +133,11 @@ def eval_checkpoints_dir(
     extra "directory").
 
     A ``file://`` result is converted with ``local_path`` (with
-    ``override_root``, only the override is converted, so the log's own
-    name is kept as written), and a relative path is joined onto
-    ``base_dir`` (or the current directory). Any other spelling, ``~`` and
-    ``local://`` included, is returned as main derives it.
+    ``override_root``, the override and the log location are converted
+    separately, as the startup copy did), and a relative path that names
+    no filesystem (no ``name:`` prefix) is joined onto ``base_dir`` (or the
+    current directory). Any other spelling, ``~`` and ``local://``
+    included, is returned as main derives it.
 
     Raises:
         ValueError: The local checkpoints dir path holds ``::`` (see
@@ -142,8 +148,12 @@ def eval_checkpoints_dir(
     path = f"{parent}/{name}"
     if not is_local_location(path):
         return path
-    path = f"{local_path(parent)}/{name}" if override_root else local_path(path)
-    if url_protocol(path) is None and not path.startswith("~"):
+    if override_root:
+        name = f"{log_basename(local_path(log_location))}.checkpoints"
+        path = f"{local_path(parent)}/{name}"
+    else:
+        path = local_path(path)
+    if not path.startswith("~") and not _NAMED_FILESYSTEM.match(path):
         path = os.path.join(base_dir or os.getcwd(), path)
     check_checkpoint_path(path, "Checkpoints dir")
     return path
