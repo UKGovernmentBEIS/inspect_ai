@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from math import inf, nan
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 import anyio
@@ -20,6 +20,7 @@ from test_helpers.service_dispatch import (
     serve_beside_failure_monitor,
 )
 from test_helpers.stand_in_sidecar import WINDOW, StandInSidecar, Turn
+from test_helpers.utils import recorded_kind
 
 from inspect_ai import Task, eval_async
 from inspect_ai import eval as inspect_eval
@@ -80,6 +81,7 @@ from inspect_ai._sentinel._sidecar._task import (
     task_sidecars,
 )
 from inspect_ai._sentinel._stats import restore_sentinel_stats, sample_resumed
+from inspect_ai._util import logger as inspect_logger
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.exception import SampleRefusedError, TerminateSampleError
 from inspect_ai.agent import AgentState, react
@@ -186,12 +188,18 @@ async def _send_request(
     sample_uuid: str,
     attempt: int,
     request_id: str = "irid-1",
+    taken_by: StandInSidecar | None = None,
 ) -> bool:
     # as the HTTP request hook does when a request of the attempt is sent:
-    # the sample's registration is made sure of, then the request recorded
-    registration = sidecars.attempt_registration(sidecar, sample, sample_uuid, attempt)
+    # the sample's registration is made sure of, then the request recorded,
+    # and the stand-in `taken_by` took it
+    registration = sidecars.attempt_registration(
+        sidecar, sample, sample_uuid, attempt, attempt_id=f"attempt_{attempt}"
+    )
     fixed = await registration.ensure_registered(sidecar)
     registration.record_request(sidecar, request_id)
+    if taken_by is not None:
+        taken_by.attempts[sample_uuid] = f"attempt_{attempt}"
     return fixed
 
 
@@ -1270,7 +1278,9 @@ async def test_every_call_for_the_eval_is_signed_and_none_carries_its_token() ->
     sidecar = await sidecars.sidecar(_model(stand_in).api)
     assert sidecar is not None
 
-    await _send_request(sidecars, sidecar, _sample(), "sample_123", 1)
+    await _send_request(
+        sidecars, sidecar, _sample(), "sample_123", 1, taken_by=stand_in
+    )
     await sidecars.copy_monitor_state("sample_123", 1, Store())
     await sidecars.end_sample("sample_123")
 
@@ -1288,6 +1298,25 @@ async def test_every_call_for_the_eval_is_signed_and_none_carries_its_token() ->
         for params in (call["params"] for call in calls)
     )
     assert stand_in.refused == []
+
+
+async def test_a_copy_from_a_sidecar_that_names_no_attempt_fails() -> None:
+    # a sidecar from before `sample_result` named the attempt it is of: its
+    # state may be an earlier attempt's, so it isn't copied
+    stand_in = StandInSidecar(
+        names_attempt=False, methods={"sample_result": _kept({"Tally:lookups": 1})}
+    )
+    sidecars = TaskSidecars("auto", _FACTS)
+    sidecar = await sidecars.sidecar(_model(stand_in).api)
+    assert sidecar is not None
+    await _send_request(
+        sidecars, sidecar, _sample(), "sample_123", 1, taken_by=stand_in
+    )
+    store = Store()
+
+    with pytest.raises(SentinelProxyError, match="without naming the attempt"):
+        await sidecars.copy_monitor_state("sample_123", 1, store)
+    assert "Tally:lookups" not in store
 
 
 async def test_samples_that_find_the_task_lost_at_once_register_it_again_once() -> None:
@@ -1397,9 +1426,7 @@ def test_an_error_that_repeats_a_registration_never_reports_the_eval_token(
     assert "<redacted>" in log.error.message
     assert not any(token in record.getMessage() for record in caplog.records)
     assert not any(
-        token in str(record.exc_info[1])
-        for record in caplog.records
-        if record.exc_info is not None
+        token in str(record.exc_info[1]) for record in caplog.records if record.exc_info
     )
 
 
@@ -1673,7 +1700,7 @@ async def test_an_attempt_a_restarted_sidecar_had_begun_judging_isnt_scored_on_w
     sidecars = TaskSidecars("required", _FACTS)
     sidecar = await sidecars.sidecar(_model(stand_in).api)
     assert sidecar is not None
-    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1)
+    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1, taken_by=stand_in)
     if restarted:
         # the sidecar loses the eval's token, and with it all it held of the
         # eval: the monitor state of the first sample's calls it had judged
@@ -1684,8 +1711,8 @@ async def test_an_attempt_a_restarted_sidecar_had_begun_judging_isnt_scored_on_w
 
     # another sample finds the task lost and registers it again, and the
     # first sample goes on, completing its registration again
-    await _send_request(sidecars, sidecar, _sample(2), "sample_b", 1)
-    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1)
+    await _send_request(sidecars, sidecar, _sample(2), "sample_b", 1, taken_by=stand_in)
+    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1, taken_by=stand_in)
     first, other = Store(), Store()
 
     if restarted:
@@ -1809,6 +1836,7 @@ async def test_a_sample_that_first_sends_while_a_restarts_registration_is_on_its
     # however it ended. All the sidecar judges of it comes after the restart.
     assert registered_for("sample_c") == 1
     store = Store()
+    stand_in.attempts["sample_c"] = "attempt_1"
     await sidecars.copy_monitor_state("sample_c", 1, store)
     assert store.get(MONITOR_STATE_COPY)["copied"] is True
     assert store.get("Tally:lookups") == 1
@@ -1840,7 +1868,9 @@ async def test_a_samples_registration_waits_for_a_registration_of_the_task_and_i
         http_client=stand_in.http_client(),
     )
     registering[0] = True
-    registration = sidecars.attempt_registration(sidecar, _sample(), "sample_123", 1)
+    registration = sidecars.attempt_registration(
+        sidecar, _sample(), "sample_123", 1, attempt_id="attempt_1"
+    )
 
     async with anyio.create_task_group() as tg:
         tg.start_soon(sidecars.sidecar, other.api)
@@ -1874,8 +1904,12 @@ async def test_a_restart_loses_the_sample_whose_request_was_sent_and_not_the_one
         ("sample_sent", _sample()),
         ("sample_waiting", waiting_sample),
     ]:
-        sidecars.attempt_registration(sidecar, sample, sample_uuid, 1)
-    await _send_request(sidecars, sidecar, _sample(), "sample_sent", 1)
+        sidecars.attempt_registration(
+            sidecar, sample, sample_uuid, 1, attempt_id="attempt_1"
+        )
+    await _send_request(
+        sidecars, sidecar, _sample(), "sample_sent", 1, taken_by=stand_in
+    )
 
     # the sidecar restarts, and another sample registers the task again
     stand_in.tokens.clear()
@@ -1884,7 +1918,9 @@ async def test_a_restart_loses_the_sample_whose_request_was_sent_and_not_the_one
     # call was prepared. Its registration is sent with its first request,
     # as the call took the sample's facts.
     waiting_sample.metadata["desk"]["city"] = "Oslo"
-    await _send_request(sidecars, sidecar, waiting_sample, "sample_waiting", 1)
+    await _send_request(
+        sidecars, sidecar, waiting_sample, "sample_waiting", 1, taken_by=stand_in
+    )
 
     [completed] = [
         params
@@ -2061,7 +2097,7 @@ async def test_a_restart_found_while_monitor_state_is_copied_stops_the_copy() ->
     sidecars = TaskSidecars("required", _FACTS)
     sidecar = await sidecars.sidecar(_model(stand_in).api)
     assert sidecar is not None
-    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1)
+    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1, taken_by=stand_in)
     store = Store()
     failed: list[Exception] = []
 
@@ -2131,6 +2167,7 @@ async def test_an_attempt_whose_first_registration_was_still_on_its_way_at_a_res
     # sure of its registration. None of its requests had been sent, so the
     # sidecar had judged nothing of it.
     store = Store()
+    stand_in.attempts["sample_a"] = "attempt_1"
     await sidecars.copy_monitor_state("sample_a", 1, store)
     assert store.get(MONITOR_STATE_COPY)["copied"] is True
     assert store.get("Tally:lookups") == 1
@@ -3463,34 +3500,107 @@ def test_only_the_agents_calls_name_their_sample() -> None:
 
 
 @solver
-def _asks_twice() -> Solver:
+def _bridged_request(kind: str) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        from inspect_ai.agent import AgentState
+        from inspect_ai.agent._bridge.context import (
+            AgentBridgeContext,
+            set_agent_bridge_context,
+        )
+        from inspect_ai.agent._bridge.types import AgentBridge
+        from inspect_ai.agent._bridge.util import bridge_generate
+        from inspect_ai.model import GenerateConfig, model_origin
+
+        async def classifying(*args: Any) -> None:
+            if kind != "helper":
+                set_agent_bridge_context(AgentBridgeContext(cast(Any, kind)))
+            return None
+
+        bridge = AgentBridge(AgentState(messages=state.messages), filter=classifying)
+        request = bridge_generate(
+            bridge,
+            get_model(),
+            state.messages,
+            [],
+            None,
+            GenerateConfig(),
+            requested_model=None,
+        )
+        if kind == "helper":
+            with model_origin("helper"):
+                await request
+        else:
+            await request
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("mode", ["auto", "required"])
+@pytest.mark.parametrize(
+    ("kind", "judged"), [("root", True), ("utility", True), ("helper", False)]
+)
+def test_a_bridged_call_classified_as_utility_is_judged(
+    kind: str, judged: bool, mode: Any
+) -> None:
+    # a required sidecar must also have decided each call it judged
+    stand_in = StandInSidecar(
+        methods={
+            "request_result": _answers(_decided({"outcome": "proceed", "steps": []}))
+        }
+    )
+    task = Task(dataset=[Sample(input="Hi.")], solver=_bridged_request(kind))
+
+    [log] = eval(task, model=_model(stand_in), sentinel_proxy=mode, display="none")
+
+    assert log.status == "success", log.error
+    assert [_context(r) is not None for r in stand_in.model_calls] == [judged]
+
+
+@solver
+def _asks_twice(cache: bool) -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         model = get_model()
-        await model.generate(state.messages, cache=True)
-        await model.generate(state.messages, cache=True)
+        await model.generate(state.messages, cache=cache)
+        await model.generate(state.messages, cache=cache)
         return state
 
     return solve
 
 
 @pytest.mark.parametrize(
-    ("sentinel_proxy", "calls"),
-    [("auto", 2), ("off", 1)],
-    ids=["through a sidecar", "without one"],
+    ("sentinel_proxy", "cache", "calls", "warnings"),
+    [("auto", True, 2, 1), ("auto", False, 2, 0), ("off", True, 1, 0)],
+    ids=["through a sidecar", "through a sidecar, no cache asked", "without one"],
 )
 def test_an_agent_call_through_a_sidecar_is_never_answered_from_the_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sentinel_proxy: Any, calls: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sentinel_proxy: Any,
+    cache: bool,
+    calls: int,
+    warnings: int,
 ) -> None:
     monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(inspect_logger, "_warned", [])
     stand_in = StandInSidecar()
-    task = Task(dataset=[Sample(input="Hi.")], solver=_asks_twice())
+    task = Task(dataset=[Sample(input="Hi.")], solver=_asks_twice(cache))
 
-    [log] = eval(
-        task, model=_model(stand_in), sentinel_proxy=sentinel_proxy, display="none"
-    )
+    with caplog.at_level("WARNING", logger="inspect_ai.model._model"):
+        [log] = eval(
+            task, model=_model(stand_in), sentinel_proxy=sentinel_proxy, display="none"
+        )
 
     assert log.status == "success"
     assert len(stand_in.model_calls) == calls
+    cache_warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "model output cache is bypassed" in record.getMessage()
+    ]
+    assert len(cache_warnings) == warnings
 
 
 def test_a_call_to_an_endpoint_with_no_sidecar_names_no_sample() -> None:
@@ -3929,7 +4039,7 @@ def test_an_agent_that_doesnt_run_the_turns_calls_ends_at_its_next_call() -> Non
             Turn(status=400, judgment={"outcome": "terminate", "steps": []}),
         ]
     )
-    task = Task(dataset=[Sample(input="Hi.")], solver=_asks_twice())
+    task = Task(dataset=[Sample(input="Hi.")], solver=_asks_twice(cache=True))
 
     [log] = eval(task, model=_model(stand_in), display="none")
 
@@ -4552,6 +4662,87 @@ def test_a_refusal_the_sidecar_couldnt_judge_fails_the_sample_with_why() -> None
     assert "(time_limit)" in error.message
 
 
+@pytest.mark.parametrize(
+    ("sentinel_proxy", "reason", "stands"),
+    [
+        ("auto", "busy", True),
+        ("required", "busy", True),
+        # the mode makes no difference to a call the sidecar couldn't judge
+        ("required", "error", False),
+    ],
+    ids=[
+        "refused as busy, auto",
+        "refused as busy, required",
+        "not judged for an error",
+    ],
+)
+def test_a_busy_sidecars_429_stands_once_inspect_stops_retrying(
+    monkeypatch: pytest.MonkeyPatch,
+    sentinel_proxy: Literal["auto", "required"],
+    reason: str,
+    stands: bool,
+) -> None:
+    # A sidecar that is judging as many calls as it allows refuses the next
+    # with a 429, unjudged, as a provider does at its rate limit. Inspect
+    # retries it as it retries any 429, and once the retries are spent the 429
+    # is the call's error. A 429 the sidecar didn't judge for another reason
+    # still fails the sample as a call the sidecar couldn't judge.
+    stand_in = StandInSidecar(
+        turns=[Turn(status=429)] * 2,
+        methods={
+            "request_result": _answers(
+                *[{"records": "held", "state": "not_judged", "reason": reason}] * 2
+            ),
+            "sample_result": _kept({"Tally:lookups": 3}),
+        },
+    )
+    model = get_model(
+        _MODELS["anthropic"],
+        base_url="http://proxy.test",
+        api_key="test-key",
+        memoize=False,
+        http_client=stand_in.http_client(),
+        # the SDK's own retries wait, so each of Inspect's attempts is one try
+        max_retries=0,
+    )
+    monkeypatch.setattr(model.api, "retry_wait", lambda: wait_none())
+    task = Task(
+        dataset=[Sample(input="Hi.")], solver=generate(), scorer=_reads_monitor_state()
+    )
+
+    [log] = eval(
+        task,
+        model=model,
+        sentinel_proxy=sentinel_proxy,
+        max_retries=1,
+        score_on_error=True,
+        display="none",
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "RateLimitError" in sample.error.traceback
+    assert ("SidecarNotJudgedError" in sample.error.traceback) is not stands
+    if stands:
+        # the error Inspect records for a 429 it stopped retrying, and no other
+        # raised in its place
+        assert sample.error.message.startswith("RetryError")
+    else:
+        assert f"({reason})" in sample.error.message
+    # one retry, as the eval's `max_retries` allows, and none of the sidecar
+    # client's own
+    _, last = [call.headers["x-irid"] for call in stand_in.model_calls]
+    # only the attempt Inspect stopped at is looked up for its judgment, which
+    # waits; the attempt it retried is asked about for its usage alone
+    asked = _registered(stand_in, "request_result")
+    assert [params["id"] for params in asked if "wait" in params] == [last]
+    # scored on the monitor state the sidecar keeps, which wasn't taken for lost
+    assert sample.scores is not None
+    [score] = sample.scores.values()
+    assert score.value == 3
+
+
 def test_an_error_inspect_retries_is_not_looked_up() -> None:
     stand_in = StandInSidecar(turns=[Turn(status=529)])
 
@@ -4796,6 +4987,48 @@ def test_a_refusal_of_an_unpriced_model_under_a_cost_limit_is_not_recovered() ->
     assert UnmeteredCallError.__name__ in sample.error.traceback
     assert stand_in.model_calls == []
     assert _registered(stand_in, "request_result") == []
+
+
+# the Anthropic provider raises a 403 and returns a 400 (see `_RAISED` below)
+@pytest.mark.parametrize("status", [403, 400], ids=["raised", "returned"])
+def test_a_sidecars_refusal_without_billed_usage_goes_on_under_a_cost_limit(
+    status: int,
+) -> None:
+    # the refusal output is the sidecar's, not a provider reply, so a cost
+    # limit does not require usage of it
+    withheld = {
+        "message": _turn_json(("call_1", None)),
+        "results": {"call_1": "Tokyo is not allowed."},
+        "redacted": ["call_1"],
+    }
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(status=status, judgment={"outcome": "reject", "withheld": withheld}),
+            Turn(text="I can't look that up."),
+        ]
+    )
+
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+        cost_limit=100.0,
+    )
+    # a cost limit needs the agent's model priced
+    set_model_cost(
+        "anthropic/claude-haiku-4-5",
+        ModelCost(input=1.0, output=5.0, input_cache_write=1.25, input_cache_read=0.1),
+    )
+    try:
+        [log] = eval(task, model=_model(stand_in), display="none")
+    finally:
+        clear_model_info_cache()
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    # the refused call's event holds the refusal, not an unmetered call's error
+    assert [e.error for e in _model_events(log)] == [None, None]
+    assert _turns(sample)[-1].text == "I can't look that up."
 
 
 _REJECTED_WHOLE = {
@@ -5646,6 +5879,208 @@ def test_the_sidecars_reports_are_written_as_sentinel_events(trimmed: bool) -> N
         assert decided.function == "decide"
         assert not where.trimmed
         assert _review_ids(events) == [None, ["q_1"]]
+
+
+def _fetching_judgment(*, trimmed: bool) -> dict[str, Any]:
+    step: dict[str, Any] = {
+        "stage": "tool_call",
+        "call": "call_1",
+        "decision": {"action": "reject", "message": "Tokyo is not allowed."},
+        "reviews": ["q_1"],
+        "recorded": [
+            {
+                **_RECORDED[0],
+                "fetches": [
+                    {
+                        "endpoint": "classifier",
+                        "method": "POST",
+                        "status": 200,
+                        "attempts": 1,
+                        "time": 0.25,
+                    },
+                    {
+                        "endpoint": "siem",
+                        "method": "POST",
+                        "error": "cancelled",
+                        "attempts": 1,
+                        "time": 5.0,
+                    },
+                ],
+            },
+            {**_RECORDED[1], "path": ""},
+        ],
+    }
+    judgment: dict[str, Any] = {
+        "outcome": "proceed",
+        "steps": [step],
+        "proposed": {
+            "message": _turn_json(("call_1", "Tokyo"), ("call_2", "Oslo")),
+            "results": {"call_1": "Tokyo is not allowed."},
+        },
+    }
+    if trimmed:
+        judgment["trimmed"] = True
+    return judgment
+
+
+def _fetching_events(*, trimmed: bool) -> list[SentinelEvent]:
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                calls=[("call_2", "weather", {"city": "Oslo"})],
+                judgment=_fetching_judgment(trimmed=trimmed),
+            ),
+            Turn(),
+        ]
+    )
+    return _sentinel_events(_run_agent(stand_in))
+
+
+def test_a_sidecars_fetches_are_written_on_the_event_of_their_record() -> None:
+    observed, decided = _fetching_events(trimmed=False)
+
+    assert observed.fetches is not None
+    assert [f.model_dump() for f in observed.fetches] == [
+        {
+            "endpoint": "classifier",
+            "method": "POST",
+            "status": 200,
+            "error": None,
+            "attempts": 1,
+            "time": 0.25,
+        },
+        {
+            "endpoint": "siem",
+            "method": "POST",
+            "status": None,
+            "error": "cancelled",
+            "attempts": 1,
+            "time": 5.0,
+        },
+    ]
+    # a record that made no calls
+    assert decided.fetches is None
+
+
+def test_a_trimmed_judgment_has_no_fetches() -> None:
+    [event] = _fetching_events(trimmed=True)
+
+    assert event.kind == "decision"
+    assert event.fetches is None
+
+
+@pytest.mark.parametrize("family", ["decision", "observation"])
+def test_a_sidecars_abstained_record_is_an_abstained_event_with_its_fetches(
+    family: str,
+) -> None:
+    judgment = _fetching_judgment(trimmed=False)
+    [step] = judgment["steps"]
+    fetches = step["recorded"][0]["fetches"][:1]
+    # a function of the root that returned None after a call, before the
+    # root's own report
+    step["recorded"].insert(
+        0,
+        {
+            "kind": "abstained",
+            "path": "",
+            "factory": "asks_first",
+            "name": "asks_first",
+            "function": "ask",
+            "family": family,
+            "fetches": fetches,
+        },
+    )
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(calls=[("call_2", "weather", {"city": "Oslo"})], judgment=judgment),
+            Turn(),
+        ]
+    )
+
+    events = _sentinel_events(_run_agent(stand_in))
+    abstained, _observed, decided = events
+
+    assert (abstained.status, abstained.kind, abstained.path) == (
+        "abstained",
+        family,
+        "",
+    )
+    # no function, so that an Inspect from before the status reads the log
+    assert abstained.function is None
+    assert abstained.fetches is not None
+    assert [f.endpoint for f in abstained.fetches] == ["classifier"]
+    # the step's question stays with the root's report
+    assert decided.status == "reported"
+    assert _review_ids(events) == [None, None, ["q_1"]]
+
+
+def test_a_step_with_only_an_abstained_record_keeps_its_question() -> None:
+    # a protocol that asked a person, called an endpoint and returned None
+    judgment = _fetching_judgment(trimmed=False)
+    [step] = judgment["steps"]
+    step["decision"] = {"action": "proceed"}
+    step["recorded"] = [
+        {
+            "kind": "abstained",
+            "path": "",
+            "factory": "asks_first",
+            "name": "asks_first",
+            "function": "ask",
+            "family": "decision",
+            "fetches": step["recorded"][0]["fetches"][:1],
+        }
+    ]
+    judgment.pop("proposed")
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(calls=[("call_1", "weather", {"city": "Oslo"})], judgment=judgment),
+            Turn(),
+        ]
+    )
+
+    events = _sentinel_events(_run_agent(stand_in))
+
+    assert [e.status for e in events] == ["abstained"]
+    assert _review_ids(events) == [["q_1"]]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("models", [{"role": "monitor"}], "remote.models.0.model"),
+        ("fetches", "classifier", "fetches\n"),
+        ("fetches", [{"endpoint": "classifier"}], "fetches.0.method"),
+    ],
+    ids=["a model entry without its model", "fetches not a list", "not a fetch"],
+)
+def test_a_malformed_fetches_fails_the_sample_as_a_malformed_models_entry_does(
+    field: str, value: Any, error: str
+) -> None:
+    judgment = _fetching_judgment(trimmed=False)
+    [step] = judgment["steps"]
+    if field == "models":
+        step["models"] = value
+    else:
+        step["recorded"][0]["fetches"] = value
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(calls=[("call_2", "weather", {"city": "Oslo"})], judgment=judgment),
+            Turn(),
+        ]
+    )
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.status == "error"
+    assert log.samples is not None
+    sample_error = log.samples[0].error
+    assert sample_error is not None
+    assert "validation error" in sample_error.message
+    assert "for SentinelEvent\n" + error in sample_error.message
 
 
 def _review_ids(events: list[SentinelEvent]) -> list[list[str] | None]:
@@ -6718,11 +7153,11 @@ def test_sidecars_of_one_name_keep_their_own_totals_whichever_is_called_first() 
     ],
     ids=["never saw it", "couldn't read it"],
 )
-def test_a_retry_the_sidecar_never_took_doesnt_have_the_attempt_befores_counts(
+def test_a_retry_the_sidecar_never_took_isnt_scored_on_the_attempt_befores_state(
     answer: dict[str, Any],
 ) -> None:
-    # the sidecar counts by sample, and starts again only with a request of
-    # the retry: what it sends until then is the discarded attempt's
+    # the sidecar keeps the state of the latest attempt it took a request of,
+    # so it still holds the discarded attempt's, and says so
     seen: list[str] = []
 
     def result(params: dict[str, Any]) -> dict[str, Any]:
@@ -6732,10 +7167,16 @@ def test_a_retry_the_sidecar_never_took_doesnt_have_the_attempt_befores_counts(
             return _decided({"outcome": "proceed", "steps": []})
         return {"id": params["id"], **answer}
 
+    first: dict[str, str] = {}
     stand_in = StandInSidecar(
         info=_NAMED,
         methods={"request_result": result, "sample_result": _counts(_COUNTED)},
     )
+    stand_in.turns = [
+        Turn(then=lambda: first.update(stand_in.attempts)),
+        # not taken as the attempt's: the sample's latest is still the first
+        Turn(then=lambda: stand_in.attempts.update(first)),
+    ]
     task = Task(
         dataset=[Sample(input="Hi.")],
         solver=_calls_then_fails(retry_calls=True),
@@ -6746,12 +7187,9 @@ def test_a_retry_the_sidecar_never_took_doesnt_have_the_attempt_befores_counts(
 
     assert log.samples is not None
     [sample] = log.samples
-    assert sample.error is None
-    stats = _stats_of(sample)
-    assert (stats.steps, stats.actions, stats.human_reviews) == (None, None, None)
-    assert not stats.complete
-    assert "may be an earlier attempt's" in (stats.incomplete_reason or "")
-    assert stats.remote is not None and stats.remote.model_calls == 1
+    assert sample.error is not None
+    assert "holds another attempt's monitor state" in sample.error.message
+    assert sample.scores is None or sample.scores == {}
 
 
 def test_a_retry_the_sidecar_took_has_its_counts() -> None:
@@ -7006,7 +7444,9 @@ async def test_an_answer_about_another_request_is_no_answer() -> None:
     assert sidecar is not None
     # a retry, which the answer would show the sidecar took
     await _send_request(sidecars, sidecar, _sample(), "sample_123", 2)
-    registration = sidecars.attempt_registration(sidecar, _sample(), "sample_123", 2)
+    registration = sidecars.attempt_registration(
+        sidecar, _sample(), "sample_123", 2, attempt_id="attempt_2"
+    )
     received = ReceivedCall(sidecar, registration)
     received.request_id = "irid-1"
 
@@ -7401,6 +7841,31 @@ def test_an_answer_given_after_its_question_was_checked_is_checked(
 
 
 @pytest.mark.parametrize(
+    "cause,why",
+    [
+        ("terminated", "a sentinel had ended the sample at another call"),
+        ("completed", "the sample had ended"),
+        # the names an earlier sidecar sends them under
+        ("run_ended", "a sentinel had ended the sample at another call"),
+        ("sample_ended", "the sample had ended"),
+    ],
+)
+def test_an_answer_unused_as_its_sample_ended_says_who_ended_it(
+    cause: str, why: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    init_transcript(Transcript())
+    received = ReceivedCall()
+    received.decisions["q1"] = ("approve", None)
+    received.answer_details["q1"] = ("the call to weather", 1794182400.0)
+    review = {"id": "q1", "resolution": "cancelled", "cause": cause}
+    keep_resolved_reviews(received, "irid-1", {"records": "held", "reviews": [review]})
+
+    log_reviews(received)
+
+    assert f"as {why}" in caplog.text
+
+
+@pytest.mark.parametrize(
     "request_id,later",
     [
         ("irid-2", {"id": "q1", "resolution": "answered"}),
@@ -7468,8 +7933,9 @@ async def test_a_sidecar_that_lost_the_sample_leaves_anothers_counts() -> None:
         assert sidecar is not None
         origins.append(sidecar.origin)
         await _send_request(sidecars, sidecar, _sample(), "sample_123", 1)
+        first.attempts["sample_123"] = second.attempts["sample_123"] = "attempt_1"
         sidecars.attempt_registration(
-            sidecar, _sample(), "sample_123", 1
+            sidecar, _sample(), "sample_123", 1, attempt_id="attempt_1"
         ).tally.answered_about("irid-1", _decided({"outcome": "proceed", "steps": []}))
 
     answer = second.methods["sample_result"]
@@ -7564,8 +8030,9 @@ async def test_a_copy_cancelled_at_one_sidecar_keeps_what_another_answered() -> 
         sidecar = await sidecars.sidecar(model.api)
         assert sidecar is not None
         await _send_request(sidecars, sidecar, _sample(), "sample_123", 1)
+        first.attempts["sample_123"] = second.attempts["sample_123"] = "attempt_1"
         registration = sidecars.attempt_registration(
-            sidecar, _sample(), "sample_123", 1
+            sidecar, _sample(), "sample_123", 1, attempt_id="attempt_1"
         )
         registration.tally.answered_about(
             "irid-1", _decided({"outcome": "proceed", "steps": []})
@@ -7852,7 +8319,9 @@ async def test_a_copy_cut_short_keeps_the_record_of_what_earlier_copies_wrote() 
     sidecars = TaskSidecars("required", _FACTS)
     sidecar = await sidecars.sidecar(_model(stand_in).api)
     assert sidecar is not None
-    await _send_request(sidecars, sidecar, _sample(), "sample_123", 1)
+    await _send_request(
+        sidecars, sidecar, _sample(), "sample_123", 1, taken_by=stand_in
+    )
     store = Store()
 
     await sidecars.copy_monitor_state("sample_123", 1, store)
@@ -8500,6 +8969,42 @@ def _sandbox_bridged_turn(
         return state
 
     return solve
+
+
+@pytest.mark.parametrize("kind,origin", [("utility", "utility"), ("root", "agent")])
+def test_a_sandbox_bridged_call_classified_as_utility_is_judged(
+    monkeypatch: pytest.MonkeyPatch, kind: str, origin: str
+) -> None:
+    from inspect_ai.agent._bridge.context import (
+        AgentBridgeContext,
+        set_agent_bridge_context,
+    )
+
+    async def classifying(*args: Any) -> None:
+        set_agent_bridge_context(AgentBridgeContext(cast(Any, kind)))
+        return None
+
+    stand_in = StandInSidecar(
+        methods={
+            "request_result": _answers(_decided({"outcome": "proceed", "steps": []}))
+        }
+    )
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=_sandbox_bridged_turn(monkeypatch, filter=classifying),
+    )
+
+    [log] = eval(
+        task, model=_model(stand_in), sentinel_proxy="required", display="none"
+    )
+
+    assert log.status == "success", log.error
+    assert log.samples is not None
+    [sample] = log.samples
+    assert [recorded_kind(e) for e in sample.events if isinstance(e, ModelEvent)] == [
+        origin
+    ]
+    assert [_context(r) is not None for r in stand_in.model_calls] == [True]
 
 
 def test_a_sandbox_bridged_sample_the_sidecar_never_accepted_is_never_retried_or_scored(

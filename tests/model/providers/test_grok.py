@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from inspect_ai.model._providers._grok_batch import GrokBatcher
 from inspect_ai.model._providers.util.batch import Batch, BatchRequest
 from inspect_ai.model._retry import model_retry_config
 from inspect_ai.scorer import includes
+from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import json_schema
 
 
@@ -160,40 +162,62 @@ def test_grok_service_tier_requires_sdk_support(monkeypatch) -> None:
         GrokAPI(model_name="grok-4.6", api_key="test-key", service_tier="priority")
 
 
-class _AlarmTimeout(Exception):
-    """Raised when the smoke test alarm times out."""
-
-    pass
-
-
-def _alarm_handler(_signum: int, _frame: object) -> None:
-    """Signal handler that converts SIGALRM into _AlarmTimeout."""
-    raise _AlarmTimeout
-
-
 @skip_if_no_grok
-def test_grok_batch_submission_smoke() -> None:
-    """Batch submission should not be rejected immediately by Grok provider."""
-    import signal
+def test_grok_batch_submission_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batch submission should not be rejected immediately by Grok provider.
 
-    old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
-    signal.alarm(4)
-    try:
-        eval(
-            Task(
-                dataset=[Sample(input="What is 2+2?", target="4")],
-                scorer=includes(),
-            ),
-            # grok-3-mini currently rejects this batch endpoint for some keys.
-            model="grok/grok-4-1-fast-non-reasoning",
-            batch=BatchConfig(size=1, send_delay=0, tick=0.1),
-            fail_on_error=True,
-        )
-    except _AlarmTimeout:
-        pass  # submission succeeded, batch just didn't complete
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old_handler)
+    The sample's time limit ends the wait for the batch result. It cancels the
+    wait cooperatively, so it cannot interrupt grpc's own callbacks the way an
+    exception raised from a SIGALRM handler can. The test compares when
+    submission returns a batch id with the sample's deadline, so a submission
+    that does not finish within the time limit fails the test.
+    """
+    deadlines: list[float] = []
+    batches_created_at: list[float] = []
+    create_batch = GrokBatcher._create_batch
+
+    async def recording_create_batch(
+        self: GrokBatcher, batch_requests: list[BatchRequest[Any]]
+    ) -> str:
+        batch_id = await create_batch(self, batch_requests)
+        batches_created_at.append(anyio.current_time())
+        return batch_id
+
+    monkeypatch.setattr(GrokBatcher, "_create_batch", recording_create_batch)
+
+    @solver
+    def generate_recording_deadline() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            deadlines.append(anyio.current_effective_deadline())
+            return await generate(state)
+
+        return solve
+
+    log = eval(
+        Task(
+            dataset=[Sample(input="What is 2+2?", target="4")],
+            solver=generate_recording_deadline(),
+            scorer=includes(),
+            time_limit=4,
+        ),
+        # grok-3-mini currently rejects this batch endpoint for some keys.
+        # a fresh model, so a retried attempt does not reuse the batcher whose
+        # worker the previous attempt's eval cancelled
+        model=get_model("grok/grok-4-1-fast-non-reasoning", memoize=False),
+        batch=BatchConfig(size=1, send_delay=0, tick=0.1),
+        fail_on_error=True,
+    )[0]
+    assert log.status == "success", log.error
+    assert log.samples is not None
+    sample = log.samples[0]
+    # the batch either completed or was still pending at the time limit
+    assert sample.error is None
+    assert sample.limit is None or sample.limit.type == "time"
+    assert len(deadlines) == 1 and deadlines[0] != math.inf
+    assert len(batches_created_at) == 1, "batch submission did not finish"
+    assert batches_created_at[0] <= deadlines[0], (
+        "batch submission finished after the sample's time limit"
+    )
 
 
 def _make_grok_batcher_and_batch(

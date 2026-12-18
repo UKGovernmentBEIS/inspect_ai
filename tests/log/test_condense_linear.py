@@ -21,7 +21,7 @@ buffer-to-transcript-store export (hash parity, insertion-order storage
 round-trips), and prefix matching never merges python-equal but
 JSON-distinct wire values (0 vs 0.0, True vs 1).
 
-Transcript-level call walk-cache linearity: counts mm3_hash invocations (the
+Transcript-level call walk-cache linearity: counts content_key invocations (the
 attachment-walk path bound in log/_condense) while driving a single growing
 request lineage, several interleaved or forked lineages, and the realistic
 pending/registration/completion/stamping notification shape through
@@ -110,15 +110,15 @@ def attachment_hash_counter(
 ) -> Iterator[AttachmentHashCounter]:
     """Count content hashes in the attachment-walk path (log/_condense binding)."""
     import inspect_ai.log._condense as condense
-    from inspect_ai._util.hash import mm3_hash
+    from inspect_ai._util.hash import content_key
 
     counter = AttachmentHashCounter()
 
     def counting(text: str) -> str:
         counter.hashes += 1
-        return mm3_hash(text)
+        return content_key(text)
 
-    monkeypatch.setattr(condense, "mm3_hash", counting)
+    monkeypatch.setattr(condense, "content_key", counting)
     yield counter
 
 
@@ -769,7 +769,7 @@ def test_transcript_call_condense_is_linear(
 ) -> None:
     """_process_event's call walk must hash only new content per turn.
 
-    Counts mm3_hash as bound by log/_condense (attachment_fn hashes every
+    Counts content_key as bound by log/_condense (attachment_fn hashes every
     >100-char string it attaches); a full re-walk per notification is
     O(history) hashes per turn = quadratic.
     """

@@ -40,7 +40,7 @@ To get started using Inspect:
 
 2.  If you are using VS Code, install the [Inspect VS Code Extension](vscode.qmd) (not required but highly recommended).
 
-To develop and run evaluations, you'll also need access to a model, which typically requires installation of a Python package as well as ensuring that the appropriate API key is available in the environment. For example:
+To develop and run evaluations, you'll also need access to a model, which typically requires installation of a Python package as well as ensuring that the appropriate API key is available in the environment. For example (where `simpleqa.py` is the [SimpleQA example](#benchmark-simpleqa) below, saved to a file):
 
 ::: {.panel-tabset .code-tabset}
 #### OpenAI
@@ -128,7 +128,7 @@ def simpleqa():
 
 4.  The `generate()` solver simply sends each `input` to the model and collects its response.
 
-5.  Because the answers are free-form text, `model_graded_qa()` uses a model to grade each response against the `target`.
+5.  Because the answers are free-form text, `model_graded_qa()` uses a model to grade each response against the `target`. By default the grader is the model being evaluated, so it grades its own answers, unless you bind the `grader` model role or pass `model=` (see [Model Grading](model-graded.qmd)).
 
 Run it from the command line with `inspect eval`, choosing a model with `--model`:
 

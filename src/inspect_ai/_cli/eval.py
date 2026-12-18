@@ -43,10 +43,11 @@ from inspect_ai._util.file import filesystem
 from inspect_ai._util.generate_config_args import (
     _parse_adaptive_connections_cli,
     config_from_locals,
+    parse_extra_headers,
 )
 from inspect_ai._util.samples import parse_sample_id, parse_samples_limit
 from inspect_ai.approval._policy import ApprovalPolicyConfig
-from inspect_ai.log import IncompleteAction
+from inspect_ai.log import EEEOptions, IncompleteAction
 from inspect_ai.log._file import log_file_info
 from inspect_ai.log._log import EvalConfig, EvalLog
 from inspect_ai.model import GenerateConfig, GenerateConfigArgs, Model
@@ -73,6 +74,7 @@ from .util import (
     int_bool_or_str_flag_callback,
     int_bool_or_str_retry_flag_callback,
     int_or_bool_flag_callback,
+    log_convert_options,
     parse_cli_config,
     parse_model_role_bindings,
     parse_model_role_cli_args,
@@ -471,7 +473,6 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         "--sentinel",
         type=str,
         envvar="INSPECT_EVAL_SENTINEL",
-        hidden=True,
         help="Config file or registered protocol name of the monitors and protocols that watch the agent's steps (requires inspect_sentinel).",
     )
     @click.option(
@@ -480,8 +481,13 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         multiple=True,
         type=str,
         envvar="INSPECT_EVAL_SENTINEL_ARGS",
-        hidden=True,
         help="One or more arguments for the registered monitor or protocol named by --sentinel (e.g. --sentinel-arg key=value).",
+    )
+    @click.option(
+        "--sentinel-endpoints",
+        type=str,
+        envvar="INSPECT_EVAL_SENTINEL_ENDPOINTS",
+        help="YAML or JSON file of the named HTTP endpoints the sentinel's monitors may call (requires inspect_sentinel).",
     )
     @click.option(
         "--sentinel-proxy",
@@ -489,6 +495,12 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         envvar="INSPECT_EVAL_SENTINEL_PROXY",
         hidden=True,
         help="Whether to look for a sentinel sidecar behind each model's proxy: off (the default) never looks, auto uses one it finds, and required fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed.",
+    )
+    @click.option(
+        "--tamper-evident-store",
+        type=str,
+        default=None,
+        help="URL of the tamper-evident store (s3://bucket/prefix, or http(s)://host:port/store with a token in INSPECT_TAMPER_EVIDENT_TOKEN). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental.",
     )
     @click.option(
         "--notification",
@@ -1060,6 +1072,7 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         envvar="INSPECT_LOG_LEVEL_TRANSCRIPT",
         help=f"Set the log level of the transcript (defaults to '{DEFAULT_LOG_LEVEL_TRANSCRIPT}')",
     )
+    @log_convert_options
     @common_options
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> click.Context:
@@ -1242,6 +1255,8 @@ def _eval_command_impl(
     sentinel: str | None,
     sentinel_arg: tuple[str, ...] | None,
     sentinel_proxy: SentinelProxy | None,
+    sentinel_endpoints: str | None,
+    tamper_evident_store: str | None,
     notification: bool | str | None,
     sandbox: str | None,
     no_sandbox_cleanup: bool | None,
@@ -1320,6 +1335,8 @@ def _eval_command_impl(
     log_refusals: bool | None,
     log_buffer: int | None,
     log_shared: int | None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None,
+    log_convert_dir: str | None,
     no_score: bool | None,
     no_score_display: bool | None,
     log_format: Literal["eval", "json"] | None,
@@ -1383,6 +1400,8 @@ def _eval_command_impl(
         sentinel=sentinel,
         sentinel_arg=sentinel_arg,
         sentinel_proxy=sentinel_proxy,
+        sentinel_endpoints=sentinel_endpoints,
+        tamper_evident_store=tamper_evident_store,
         notification=notification,
         sandbox=sandbox,
         no_sandbox_cleanup=no_sandbox_cleanup,
@@ -1419,6 +1438,8 @@ def _eval_command_impl(
         log_refusals=log_refusals,
         log_buffer=log_buffer,
         log_shared=log_shared,
+        log_convert=log_convert,
+        log_convert_dir=log_convert_dir,
         no_score=no_score,
         no_score_display=no_score_display,
         acp_server=acp_server,
@@ -1452,7 +1473,7 @@ def _eval_command_impl(
     "--retry-attempts",
     type=int,
     help="Maximum number of retry attempts before giving up (defaults to 10).",
-    envvar="INSPECT_EVAL_RETRY_ATTEMPS",
+    envvar=["INSPECT_EVAL_RETRY_ATTEMPTS", "INSPECT_EVAL_RETRY_ATTEMPS"],
 )
 @click.option(
     "--retry-immediate/--no-retry-immediate",
@@ -1546,6 +1567,8 @@ def eval_set_command(
     sentinel: str | None,
     sentinel_arg: tuple[str, ...] | None,
     sentinel_proxy: SentinelProxy | None,
+    sentinel_endpoints: str | None,
+    tamper_evident_store: str | None,
     notification: bool | str | None,
     model: str | None,
     model_base_url: str | None,
@@ -1650,6 +1673,8 @@ def eval_set_command(
     log_refusals: bool | None,
     log_buffer: int | None,
     log_shared: int | None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None,
+    log_convert_dir: str | None,
     no_score: bool | None,
     no_score_display: bool | None,
     bundle_dir: str | None,
@@ -1732,6 +1757,8 @@ def eval_set_command(
             sentinel=sentinel,
             sentinel_arg=sentinel_arg,
             sentinel_proxy=sentinel_proxy,
+            sentinel_endpoints=sentinel_endpoints,
+            tamper_evident_store=tamper_evident_store,
             notification=notification,
             sandbox=sandbox,
             no_sandbox_cleanup=no_sandbox_cleanup,
@@ -1768,6 +1795,8 @@ def eval_set_command(
             log_refusals=log_refusals,
             log_buffer=log_buffer,
             log_shared=log_shared,
+            log_convert=log_convert,
+            log_convert_dir=log_convert_dir,
             no_score=no_score,
             no_score_display=no_score_display,
             acp_server=acp_server,
@@ -1991,7 +2020,9 @@ def parse_run_config(
 
 
 def merge_run_config_params(
-    run_params: dict[str, Any], cli_params: dict[str, Any]
+    run_params: dict[str, Any],
+    cli_params: dict[str, Any],
+    solver_args: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     params = dict(run_params)
     for key, value in cli_params.items():
@@ -2003,8 +2034,22 @@ def merge_run_config_params(
             params[key] = params[key] | value
         elif key == "model_roles" and key in params:
             params[key] = params[key] | value
+        elif (
+            key == "epochs"
+            and isinstance(value, Epochs)
+            and value.reducer is None
+            and isinstance(file_epochs := params.get(key), Epochs)
+        ):
+            params[key] = Epochs(value.epochs, file_epochs.reducer)
         else:
             params[key] = value
+    if (
+        solver_args
+        and cli_params.get("solver") is None
+        and isinstance(file_solver := run_params.get("solver"), SolverSpec)
+    ):
+        args = file_solver.args | solver_args
+        params["solver"] = SolverSpec(file_solver.solver, args, args)
     return params
 
 
@@ -2135,6 +2180,8 @@ def eval_exec(
     sentinel: str | None,
     sentinel_arg: tuple[str, ...] | None,
     sentinel_proxy: SentinelProxy | None,
+    sentinel_endpoints: str | None,
+    tamper_evident_store: str | None,
     notification: bool | str | None,
     sandbox: str | None,
     no_sandbox_cleanup: bool | None,
@@ -2173,6 +2220,8 @@ def eval_exec(
     log_refusals: bool | None,
     log_buffer: int | None,
     log_shared: int | None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None,
+    log_convert_dir: str | None,
     no_score: bool | None,
     no_score_display: bool | None,
     is_eval_set: bool = False,
@@ -2313,6 +2362,8 @@ def eval_exec(
             review=review,
             sentinel=eval_sentinel,
             sentinel_proxy=sentinel_proxy,
+            sentinel_endpoints=sentinel_endpoints,
+            tamper_evident_store=tamper_evident_store,
             notification=notification,
             sandbox=parse_sandbox(sandbox),
             sandbox_cleanup=sandbox_cleanup,
@@ -2350,6 +2401,8 @@ def eval_exec(
             log_refusals=log_refusals,
             log_buffer=log_buffer,
             log_shared=log_shared,
+            log_convert=log_convert,
+            log_convert_dir=log_convert_dir,
             score=score,
             score_display=score_display,
             acp_server=acp_server,
@@ -2358,7 +2411,9 @@ def eval_exec(
         | kwargs
     )
     params = (
-        merge_run_config_params(run_params, cli_params) if run_params else cli_params
+        merge_run_config_params(run_params, cli_params, solver_args=solver_args)
+        if run_params
+        else cli_params
     )
 
     # evaluate
@@ -2823,7 +2878,45 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
     hidden=True,
     help="Whether to look for a sentinel sidecar behind each model's proxy, as for eval. Defaults to what the log records.",
 )
+@click.option(
+    "--sentinel-endpoints",
+    type=str,
+    envvar="INSPECT_EVAL_SENTINEL_ENDPOINTS",
+    help="Endpoints file that gives again the endpoints whose headers the log does not record, as for eval.",
+)
+@click.option(
+    "--tamper-evident-store",
+    type=str,
+    default=None,
+    help="URL of the tamper-evident store (s3://bucket/prefix, or http(s)://host:port/store with a token in INSPECT_TAMPER_EVIDENT_TOKEN), as for eval. The log doesn't record it, so a retry is told again.",
+)
+# `-M`, `--extra-headers` and `--model-role` take credentials. A retry sends
+# them to the model endpoint recorded in the log, and a log can come from
+# someone else, so they are sent only when passed: none is read from the
+# environment. `allow_from_autoenv=False` turns off the variable names Click
+# derives from the root's `INSPECT` prefix.
+@click.option(
+    "-M",
+    multiple=True,
+    type=str,
+    allow_from_autoenv=False,
+    help="Values for model arguments the log has redacted (e.g. -M auth_token=value). Other arguments are not added or changed.",
+)
+@click.option(
+    "--extra-headers",
+    type=str,
+    allow_from_autoenv=False,
+    help="Values for request headers the log has redacted, as a JSON or YAML mapping. Other headers are not added or changed.",
+)
+@click.option(
+    "--model-role",
+    multiple=True,
+    type=str,
+    allow_from_autoenv=False,
+    help='Values for headers and model arguments the log has redacted in a model role, e.g. --model-role grader="{model: openai/gpt-6-luna, extra_headers: {X-Api-Key: value}}". Nothing else about the role is changed. Not supported for a role with more than one model.',
+)
 @scanner_options
+@log_convert_options
 @common_options
 def eval_retry_command(
     log_files: tuple[str, ...],
@@ -2848,6 +2941,8 @@ def eval_retry_command(
     log_refusals: bool | None,
     log_buffer: int | None,
     log_shared: int | None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None,
+    log_convert_dir: str | None,
     no_score: bool | None,
     no_score_display: bool | None,
     acp_server: bool | int | str | None,
@@ -2864,6 +2959,11 @@ def eval_retry_command(
     incomplete_max: float | None,
     model_cost_config: str | None,
     sentinel_proxy: SentinelProxy | None,
+    sentinel_endpoints: str | None,
+    tamper_evident_store: str | None,
+    m: tuple[str, ...] | None,
+    extra_headers: str | None,
+    model_role: tuple[str, ...] | None,
     scanner: str | None,
     scanner_arg: tuple[str, ...] | None,
     scans: str | None,
@@ -2885,6 +2985,9 @@ def eval_retry_command(
     an `hf/` task the Hugging Face repo it names, whose `eval.yaml` chooses the
     dataset and the solver and scorer arguments) and uses the model endpoint,
     sandbox and other settings recorded in it. Only run it on logs you trust.
+
+    `-M`, `--extra-headers` and `--model-role` are not read from environment
+    variables.
 
     Monitor a running eval from another shell with `inspect ctl`
     (see `inspect ctl --help`).
@@ -3005,6 +3108,8 @@ def eval_retry_command(
                 log_refusals=log_refusals,
                 log_buffer=log_buffer,
                 log_shared=log_shared,
+                log_convert=log_convert,
+                log_convert_dir=log_convert_dir,
                 score=score,
                 score_display=score_display,
                 acp_server=acp_server,
@@ -3021,6 +3126,13 @@ def eval_retry_command(
                 incomplete_max=incomplete_max,
                 model_cost_config=model_cost_config,
                 sentinel_proxy=sentinel_proxy,
+                sentinel_endpoints=sentinel_endpoints,
+                tamper_evident_store=tamper_evident_store,
+                extra_headers=(
+                    parse_extra_headers(extra_headers) if extra_headers else None
+                ),
+                model_args=parse_cli_config(m, None),
+                model_roles=parse_model_role_cli_args(model_role),
             )
 
         if json_output:

@@ -77,12 +77,15 @@ class FakeBatcher(Batcher[str, FakeCompletionInfo]):
         # Track batches for simulation
         self._created_batches: dict[str, list[str]] = {}  # batch_id -> request_ids
         self._batch_creation_times: dict[str, float] = {}
+        # batches already in flight when each batch was created
+        self._inflight_at_creation: list[int] = []
         self._next_batch_id = 0
 
     async def _create_batch(self, batch_requests) -> str:
         """Simulate creating a batch in an external service."""
         batch_id = f"batch-{self._next_batch_id}"
         self._next_batch_id += 1
+        self._inflight_at_creation.append(len(self._inflight_batches))
 
         # Simulate some creation delay
         await anyio.sleep(0.001)
@@ -461,7 +464,6 @@ class TestBatcher:
             num_requests = 20
 
             # All should complete successfully
-            start_time = time.time()
             results = await tg_collect(
                 [
                     lambda i=i: batcher.generate_for_request(
@@ -470,14 +472,13 @@ class TestBatcher:
                     for i in range(num_requests)
                 ]
             )
-            elapsed = time.time() - start_time
 
             assert len(results) == num_requests
             for result in results:
                 assert result.startswith("result-for-")
 
-            # Should be reasonably fast due to batching
-            assert elapsed < 2.0  # Generous upper bound
+            # Batches should be in flight together rather than sent one at a time
+            assert max(batcher._inflight_at_creation) > 0
 
             # Should have created fewer batches than requests for efficiency
             # With size=5 (min) and max_batch_request_count=10, 50 requests should create at most 10 batches
@@ -1065,7 +1066,10 @@ class TestBatcher:
                 config=BatchConfig(
                     size=1,
                     max_size=1000,  # Very large max size
-                    send_delay=1.0,  # Moderate delay
+                    # The batch must be sent because `size` is met, never
+                    # because send_delay elapsed. Kept far above the bound
+                    # below so a stall on a loaded runner cannot fail it.
+                    send_delay=10.0,
                     tick=0.001,  # Very fast tick
                     max_batches=100,  # Many concurrent batches
                 )
@@ -1084,8 +1088,9 @@ class TestBatcher:
 
             assert len(results) == 5
 
-            # Should complete much faster than send_delay since we meet minimum size
-            assert elapsed < 0.5  # Much less than the 1s send_delay
+            # Should complete much faster than send_delay since we meet minimum
+            # size. Nominal is ~20ms; a loaded runner has stalled it to ~2s.
+            assert elapsed < 5.0  # Far less than the 10s send_delay
 
         await self._run_with_task_group(test_logic)
 

@@ -1384,6 +1384,7 @@ def test_eval_logs_freed_after_control_server_stops(short_data_dir: Path) -> Non
     server must not keep the run's context (the run queue and its logs).
     """
     import gc
+    import time
     import weakref
 
     from inspect_ai import Task, eval
@@ -1410,7 +1411,13 @@ def test_eval_logs_freed_after_control_server_stops(short_data_dir: Path) -> Non
     assert published == [1]
     log_ref = weakref.ref(logs[0])
     del logs
-    gc.collect()
+    # anyio's worker thread holds the root task's result (the eval() logs)
+    # until it exits, which can lag on a busy machine
+    for _ in range(100):
+        gc.collect()
+        if log_ref() is None:
+            break
+        time.sleep(0.01)
     assert log_ref() is None
 
 
@@ -1577,8 +1584,9 @@ def test_uvicorn_shutdown_mirror_is_current() -> None:
         inspect.getattr_static(uvicorn.server.Server, "should_exit", None), property
     )
     accepted = {
-        # uvicorn 0.54.0, 0.55.0 (asyncio.timeout in place of wait_for)
-        "shutdown": {"248c7bf71a637115", "2ce3eb89b04d05a7"},
+        # uvicorn 0.54.0, 0.55.0 (asyncio.timeout in place of wait_for),
+        # 0.57.0 (opt-in lame-duck phase; off unless timeout_lame_duck > 0)
+        "shutdown": {"248c7bf71a637115", "2ce3eb89b04d05a7", "7b1754afd5ad610e"},
         "main_loop": {"c50e6ef76aa27676"},
     }
     changed = {

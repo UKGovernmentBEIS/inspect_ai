@@ -47,6 +47,8 @@
 | meta/muse-wonder-1.0 | max |
 | mistral/magistral-medium-2506 | no effort scale |
 | mistral/magistral-small-2506 | no effort scale |
+| mistral/mistral-5-flash | high |
+| mistral/mistral-5-nano | high |
 | mistral/mistral-medium-2604 | none |
 | mistral/mistral-small-2603 | none |
 | moonshotai/kimi-k3 | max |
@@ -76,6 +78,7 @@
 | openai/gpt-6-sol | medium |
 | openai/gpt-6.1-sol | medium |
 | openai/gpt-6.1-terra | medium |
+| openai/gpt-6.3-astra | medium |
 | z-ai/glm-5.3 | max |
 | z-ai/glm-5.3-flash | max |
 | zai-org/GLM-5.3-FP8 | max |

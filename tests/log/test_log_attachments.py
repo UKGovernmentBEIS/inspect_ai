@@ -25,7 +25,7 @@ from inspect_ai._util.content import (
     ContentText,
     ContentVideo,
 )
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key, mm3_hash
 from inspect_ai._util.json import JsonChange
 from inspect_ai.dataset._dataset import Sample
 from inspect_ai.event._event import Event
@@ -41,6 +41,7 @@ from inspect_ai.log import EvalRetryError, EvalSample
 from inspect_ai.log import _condense as condense_module
 from inspect_ai.log._condense import (
     ATTACHMENT_PROTOCOL,
+    AttachmentKeyConflictError,
     attachment_refs_from_object,
     attachment_refs_from_value,
     condense_event,
@@ -558,7 +559,7 @@ def test_recondense_without_images_removes_existing_media_attachments() -> None:
 
 def test_recondense_preserves_attachment_shared_by_messages_and_events() -> None:
     long_text = "shared attachment content " * 8
-    attachment_hash = mm3_hash(long_text)
+    attachment_hash = content_key(long_text)
     attachment_ref = f"{ATTACHMENT_PROTOCOL}{attachment_hash}"
     message = ChatMessageUser(content=attachment_ref)
     event = ModelEvent(
@@ -1380,7 +1381,7 @@ def _strings_scanned_resolving(turns: int, monkeypatch: pytest.MonkeyPatch) -> i
     monkeypatch.setattr(condense_module, "attachment_refs_from_value", counting_scan)
     resolved = resolve_sample_attachments(condensed, "core")
     monkeypatch.undo()
-    assert resolved.attachments == {mm3_hash(payload): payload}
+    assert resolved.attachments == {content_key(payload): payload}
     return scanned
 
 
@@ -1406,7 +1407,7 @@ def log_str(log: str) -> str:
 # -- literal strings that look like attachment references --
 
 _LITERAL_SYSTEM_PROMPT = "You are a careful assistant who answers in full. " * 4
-_LITERAL_KEY = mm3_hash(_LITERAL_SYSTEM_PROMPT)
+_LITERAL_KEY = content_key(_LITERAL_SYSTEM_PROMPT)
 
 
 @tool
@@ -1640,7 +1641,7 @@ def test_summary_input_keeps_literal_reference_text(
     # `named` names the system prompt's attachment; `chained` names the
     # attachment that holds `named` once it is stored as a literal
     named = f"{protocol}{_LITERAL_KEY}"
-    chained = f"attachment://{mm3_hash(named)}"
+    chained = f"attachment://{content_key(named)}"
     texts = [
         _LITERAL_SYSTEM_PROMPT,
         "attachment://ordinary-user-text",
@@ -1670,6 +1671,10 @@ def test_summary_input_keeps_literal_reference_text(
     def input_texts(input: str | list[ChatMessage]) -> list[str]:
         assert isinstance(input, list)
         return [message.text for message in input]
+
+    stored = read_eval_log(log.location)
+    assert stored.samples
+    assert stored.samples[0].attachments[content_key(named)] == named
 
     # the summaries the recorder stored
     [summary] = read_eval_log_sample_summaries(log.location)
@@ -1792,7 +1797,7 @@ def test_rescoring_fully_read_log_keeps_literal_reference_text(
 ) -> None:
     # the earlier reply names the attachment the grader's text is stored in
     grader_text = "tc://ordinary-grader-text"
-    reply = f"attachment://{mm3_hash(grader_text)}"
+    reply = f"attachment://{content_key(grader_text)}"
     log_file = _run_literal_eval(str(tmp_path), log_format, reply)
 
     scored = score(
@@ -1803,6 +1808,9 @@ def test_rescoring_fully_read_log_keeps_literal_reference_text(
     )
     rescored = os.path.join(tmp_path, f"rescored.{log_format}")
     write_eval_log(scored, rescored)
+    stored = read_eval_log(rescored)
+    assert stored.samples
+    assert stored.samples[0].attachments[content_key(grader_text)] == grader_text
 
     reread = read_eval_log(rescored, resolve_attachments=True)
     assert reread.samples
@@ -1842,7 +1850,7 @@ def test_writing_read_log_keeps_literals_and_genuine_references(
 def _resolved_core_sample() -> EvalSample:
     """Sample whose message text names an attachment that its model call references."""
     long_text = "genuine long text " * 10
-    key = mm3_hash(long_text)
+    key = content_key(long_text)
     event = ModelEvent(
         model="test-model",
         input=[ChatMessageUser(content=long_text)],
@@ -2002,9 +2010,9 @@ def _resolved_samples(location: str) -> list[EvalSample]:
 def test_recondense_does_not_wrap_genuine_references() -> None:
     image = "data:image/png;base64," + ("B" * 120)
     long_text = "genuine long text " * 10
-    attachments = {mm3_hash(image): image, mm3_hash(long_text): long_text}
-    image_ref = f"{ATTACHMENT_PROTOCOL}{mm3_hash(image)}"
-    text_ref = f"{ATTACHMENT_PROTOCOL}{mm3_hash(long_text)}"
+    attachments = {content_key(image): image, content_key(long_text): long_text}
+    image_ref = f"{ATTACHMENT_PROTOCOL}{content_key(image)}"
+    text_ref = f"{ATTACHMENT_PROTOCOL}{content_key(long_text)}"
     event = ModelEvent(
         model="test-model",
         input=[ChatMessageUser(content=text_ref)],
@@ -2141,7 +2149,7 @@ def _literal_call_event(literal: str) -> ModelEvent:
 
 def test_transcript_condenses_each_model_call_once() -> None:
     long_text = "genuine long text " * 10
-    text_ref = f"{ATTACHMENT_PROTOCOL}{mm3_hash(long_text)}"
+    text_ref = f"{ATTACHMENT_PROTOCOL}{content_key(long_text)}"
     # names the attachment the long text is pooled in
     literal = text_ref
     raw = ModelCall(
@@ -2294,7 +2302,7 @@ async def test_subscribers_see_the_error_completion_of_a_call_with_literals(
     long_text = "genuine long text " * 10
     # long enough to be pooled as an attachment
     long_error = "The provider failed to answer this request. " * 3
-    literal = f"{ATTACHMENT_PROTOCOL}{mm3_hash(long_text)}"
+    literal = f"{ATTACHMENT_PROTOCOL}{content_key(long_text)}"
     request: dict[str, JsonValue] = {
         "messages": [
             {"role": "user", "content": long_text},
@@ -2510,3 +2518,190 @@ async def test_live_sample_data_keeps_literals_and_genuine_references(
     [summary] = samples.samples
     assert isinstance(summary.input, list)
     assert summary.input[0].text == literal
+
+
+def test_surrogate_and_its_escape_text_are_kept_apart() -> None:
+    """A lone surrogate and the text of its escape get different keys and both are kept."""
+    surrogate = "x" * 120 + "\ud83d"
+    escape = "x" * 120 + "\\ud83d"
+    assert content_key(surrogate) != content_key(escape)
+    sample = EvalSample(
+        id=1,
+        epoch=1,
+        input="",
+        target="",
+        events=[InfoEvent(data=surrogate), InfoEvent(data=escape)],
+    )
+
+    condensed = condense_sample(sample)
+
+    assert sorted(condensed.attachments.values()) == sorted([surrogate, escape])
+    resolved = resolve_sample_attachments(condensed, "full")
+    assert [e.data for e in resolved.events if isinstance(e, InfoEvent)] == [
+        surrogate,
+        escape,
+    ]
+
+
+def test_log_with_mm3_keys_reads_and_condenses_unchanged() -> None:
+    """A log whose attachments are keyed by mm3 hash reads, and condenses again, as before.
+
+    Condensing it again keeps each attachment under its existing key.
+    """
+    log_file = (
+        Path(__file__).parent
+        / "test_list_logs"
+        / "2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
+    )
+    log = read_eval_log(str(log_file))
+    assert log.samples
+    for sample in log.samples:
+        assert sample.attachments
+        assert all(key == mm3_hash(v) for key, v in sample.attachments.items())
+
+        resolved = resolve_sample_attachments(sample, "full")
+        model_events = [e for e in resolved.events if isinstance(e, ModelEvent)]
+        assert model_events
+        for event in model_events:
+            assert not event.output.completion.startswith(ATTACHMENT_PROTOCOL)
+            assert event.output.completion == event.output.choices[0].message.text
+
+        condensed = condense_sample(sample)
+        assert condensed.attachments == sample.attachments
+        rewritten = resolve_sample_attachments(condensed, "full")
+        assert rewritten.model_dump(exclude={"attachments"}) == resolved.model_dump(
+            exclude={"attachments"}
+        )
+
+
+def test_condense_refuses_key_stored_with_other_content() -> None:
+    """Condensing does not replace an existing attachment that shares a new key."""
+    text = "new long text " * 10
+    key = content_key(text)
+    sample = EvalSample(
+        id="sample",
+        epoch=1,
+        input="input",
+        target="target",
+        events=[InfoEvent(data=text)],
+        attachments={key: "existing body"},
+    )
+
+    with pytest.raises(AttachmentKeyConflictError):
+        condense_sample(sample)
+
+
+def test_rewrite_keeps_reference_of_content_with_two_keys(tmp_path: Path) -> None:
+    """A log that holds one content under an mm3 key and a content key rewrites as before.
+
+    Rescoring such a log can add the content key (a retained grader request
+    that repeats an answer). The legacy completion, a copy of the first
+    choice's reference, must still resolve, and a stored literal completion
+    stays as written.
+    """
+    log = read_eval_log(
+        str(
+            Path(__file__).parent
+            / "test_list_logs"
+            / "2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
+        )
+    )
+    assert log.samples
+    sample = log.samples[0]
+    events = [e for e in sample.events if isinstance(e, ModelEvent)]
+    answer = sample.attachments[
+        events[0].output.completion.removeprefix(ATTACHMENT_PROTOCOL)
+    ]
+    sample.attachments[content_key(answer)] = answer
+    events[1].output.completion = "a stored literal completion"
+    expected = [answer, "a stored literal completion"]
+
+    rewritten = str(tmp_path / "rewritten.eval")
+    write_eval_log(log, rewritten)
+
+    for resolve in ("core", "full"):
+        reread = read_eval_log(rewritten, resolve_attachments=resolve)
+        assert reread.samples
+        completions = [
+            e.output.completion
+            for e in reread.samples[0].events
+            if isinstance(e, ModelEvent)
+        ]
+        assert completions == expected
+
+
+def test_rewrite_keeps_attachment_of_legacy_content_reference() -> None:
+    """A `tc://` reference keeps its attachment when the same content also has a content key.
+
+    Covers the model input and the model call, through core and full reads.
+    """
+    text = "legacy pooled text " * 10
+    old_key, new_key = mm3_hash(text), content_key(text)
+
+    def model_event(ref: str) -> ModelEvent:
+        return ModelEvent(
+            model="test-model",
+            input=[ChatMessageUser(content=ref)],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+            output=ModelOutput.from_content("test-model", "reply"),
+            call=ModelCall(
+                request={"messages": [{"role": "user", "content": ref}]},
+                response={},
+            ),
+        )
+
+    sample = EvalSample(
+        id="sample",
+        epoch=1,
+        input="input",
+        target="target",
+        events=[
+            model_event(f"tc://{old_key}"),
+            model_event(f"{ATTACHMENT_PROTOCOL}{old_key}"),
+            model_event(f"{ATTACHMENT_PROTOCOL}{new_key}"),
+        ],
+        attachments={old_key: text, new_key: text},
+    )
+
+    condensed = condense_sample(sample)
+
+    for resolved in (
+        resolve_sample_attachments(condensed, "full"),
+        resolve_sample_attachments(
+            resolve_sample_attachments(condensed, "core"), "full"
+        ),
+    ):
+        for event in resolved.events:
+            assert isinstance(event, ModelEvent)
+            assert event.input[0].text == text
+            assert event.call is not None
+            assert event.call.request["messages"] == [{"role": "user", "content": text}]
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_rescoring_refuses_key_stored_with_other_content(
+    tmp_path: str, conflict: bool
+) -> None:
+    """Rescoring does not replace a sample attachment whose key a new model call uses.
+
+    The same content under the same key is accepted.
+    """
+    log_file = _run_literal_eval(str(tmp_path), "eval", "reply")
+    log = read_eval_log(log_file)
+    assert log.samples
+    key = content_key(_GRADER_PROMPT)
+    stored = "other body " * 20 if conflict else _GRADER_PROMPT
+    log.samples[0].attachments[key] = stored
+
+    def rescore() -> EvalLog:
+        return score(log, _literal_grader("graded"), action="append", display="none")
+
+    if conflict:
+        with pytest.raises(AttachmentKeyConflictError):
+            rescore()
+    else:
+        scored = rescore()
+        assert scored.samples
+        assert scored.samples[0].attachments[key] == _GRADER_PROMPT

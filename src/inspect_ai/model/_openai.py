@@ -1,7 +1,6 @@
 import functools
 import json
 import logging
-import re
 from collections.abc import AsyncIterable, AsyncIterator, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -59,6 +58,7 @@ from inspect_ai._util.constants import BASE_64_DATA_REMOVED, NO_CONTENT
 from inspect_ai._util.content import (
     Content,
     ContentAudio,
+    ContentDocument,
     ContentImage,
     ContentReasoning,
     ContentText,
@@ -110,6 +110,7 @@ from ._model_output import (
     as_stop_reason,
     collect_stop_details,
 )
+from ._openai_models import is_gpt_5_model, is_o_series_model, openai_gpt_version
 from ._stream import (
     NoStreamDataError,
     StreamReasoningEvent,
@@ -132,77 +133,6 @@ class OpenAIResponseError(OpenAIError):
 
     def __str__(self) -> str:
         return f"{self.code}: {self.message}"
-
-
-# single-digit major so Azure's dot-less `gpt-35-turbo` doesn't parse as major 35
-# (a future `gpt-10` would need this widened)
-_GPT_VERSION_RE = re.compile(r"gpt-(\d)(?!\d)(?:\.(\d+))?")
-
-
-def openai_gpt_version(model_name: str) -> tuple[int, int] | None:
-    """(major, minor) of the `gpt-N[.M]` token in a model name, or None.
-
-    Searches rather than anchors so hosting prefixes (`openai.gpt-6-astra`) and
-    Azure deployment names (`my-gpt-6-deployment`) resolve too.
-    """
-    match = _GPT_VERSION_RE.search(model_name.lower())
-    if match is None:
-        return None
-    return (int(match.group(1)), int(match.group(2) or 0))
-
-
-def is_gpt_5_model(model_name: str) -> bool:
-    """gpt-5 or any later major version (frontier request shape and reasoning)."""
-    version = openai_gpt_version(model_name)
-    return version is not None and version >= (5, 0)
-
-
-def is_gpt_5_plus_model(model_name: str) -> bool:
-    """gpt-5.1 or later: reasoning can be turned off with `none` effort (except the models in `always_reasons_model`)."""
-    version = openai_gpt_version(model_name)
-    return version is not None and version >= (5, 1)
-
-
-def is_gpt_6_model(model_name: str) -> bool:
-    """gpt-6 or any later major version (family detection only; see `always_reasons_model` for which members can't disable reasoning)."""
-    version = openai_gpt_version(model_name)
-    return version is not None and version >= (6, 0)
-
-
-def always_reasons_model(model_name: str) -> bool:
-    """Models whose reasoning can't be turned off with `none` effort.
-
-    The API rejects `none` and, since reasoning is always on, rejects sampling
-    params (`temperature`, `top_p`, logprobs) outright: o-series, gpt-5.0,
-    GPT-6 Astra, GPT-6.1 Sol, GPT-6.2 Astra, and GPT-6.2 Sol. GPT-6 Sol, GPT-6
-    Luna, and GPT-6.1 Terra accept `none` like gpt-5.1+ (see
-    https://developers.openai.com/api/docs/guides/latest-model). The GPT-6
-    checks are substring matches so hosting prefixes and Azure deployment names
-    resolve. Codenames don't match, so they keep the gpt-5.x sampling-param
-    behavior.
-    """
-    name = model_name.lower()
-    return (
-        is_o_series_model(model_name)
-        or (is_gpt_5_model(model_name) and not is_gpt_5_plus_model(model_name))
-        or "gpt-6-astra" in name
-        or "gpt-6.1-sol" in name
-        or "gpt-6.2-astra" in name
-        or "gpt-6.2-sol" in name
-    )
-
-
-def is_o_series_model(model_name: str) -> bool:
-    name = model_name.lower()
-    if bool(re.match(r"^o\d+", name)):
-        return True
-    return "gpt" not in name and bool(re.search(r"o\d+", name))
-
-
-def supports_native_max_reasoning_effort(model_name: str) -> bool:
-    """`max` reasoning effort shipped with gpt-5.6; earlier gpt-5.x top out at `xhigh`."""
-    version = openai_gpt_version(model_name)
-    return version is not None and version >= (5, 6)
 
 
 def supports_explicit_prompt_cache(model_name: str) -> bool:
@@ -1087,9 +1017,33 @@ def content_from_openai(
         ]
     elif content["type"] == "refusal":
         return [ContentText(text=content["refusal"], refusal=True)]
+    elif content["type"] == "file":
+        return [_content_document_from_openai_file(content["file"])]
     else:
         content_type = content["type"]
         raise ValueError(f"Unexpected content type '{content_type}' in message.")
+
+
+def _content_document_from_openai_file(file: FileFile) -> ContentDocument:
+    """Read a Chat Completions `file` content part as a `ContentDocument`.
+
+    Only inline `file_data` can be read. A `file_id` refers to a file uploaded
+    to the provider's Files API, which Inspect has no way to resolve, so it is
+    rejected with an error that says so.
+    """
+    file_data = file.get("file_data")
+    if not file_data:
+        if file.get("file_id"):
+            raise ValueError(
+                "A 'file' content part that references an uploaded file "
+                f"(file_id={file['file_id']!r}) is not supported; send the "
+                "file inline as 'file_data' (a base64 'data:' URI) instead."
+            )
+        raise ValueError("A 'file' content part must include 'file_data'.")
+    filename = file.get("filename")
+    if filename:
+        return ContentDocument(document=file_data, filename=filename)
+    return ContentDocument(document=file_data)
 
 
 CompletionsReasoningSource: TypeAlias = Literal[
@@ -1144,11 +1098,15 @@ def chat_message_assistant_from_openai(
         if reasoning is None:
             reasoning = content_reasoning_from_openai_reasoning(reasoning_content)
 
+        # an empty remainder means the reply was only a <think> block: keep
+        # it empty unless there is a refusal string to show instead
+        if remaining_content is None or (not remaining_content and refusal):
+            text = msg_content
+        else:
+            text = remaining_content
         content: str | list[Content] = [
             reasoning,
-            ContentText(
-                text=remaining_content or msg_content, refusal=True if refusal else None
-            ),
+            ContentText(text=text, refusal=True if refusal else None),
         ]
 
     elif refusal is not None:

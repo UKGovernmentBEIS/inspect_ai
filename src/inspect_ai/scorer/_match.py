@@ -22,7 +22,12 @@ def match(
        numeric: Is this a numeric match? When True, currency symbols
           (`$`, `€`, `£`), thousands separators (`,`), and formatting
           markers (`*`, `_`) are stripped before numbers are normalized
-          and compared. The percent sign is not stripped: `60%` is
+          and compared. When both the answer and the target parse as
+          finite numbers with Python's ordinary float syntax and represent
+          integers, they are compared exactly. Other pairs, including any
+          number only the Unicode fallback parses (such as fullwidth
+          digits with a fullwidth decimal point), compare to 5 significant
+          digits. The percent sign is not stripped: `60%` is
           ambiguous (it could mean `60` or `0.6`), so an answer of `60%`
           will not match a numeric target of `60`. To accept a
           percentage-formatted answer, pass both forms as targets, e.g.

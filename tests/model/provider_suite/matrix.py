@@ -8,8 +8,6 @@ this.
 
 from __future__ import annotations
 
-from botocore.exceptions import ConnectionClosedError
-
 from .fixtures import Mode
 from .scenarios import DoesNotApply, Gap, Missing
 
@@ -22,31 +20,17 @@ def _missing(adapter: str, scenario: str, *modes: Mode) -> list[Missing]:
 
 
 GAPS: list[Gap] = [
-    # google-genai retries a failed connection once, after a wait, without
-    # reporting the retry
+    # gRPC retries UNAVAILABLE natively in the xAI SDK, without reporting the
+    # retry: a served UNAVAILABLE status, and a connection dropped before the
+    # response, which the client sees as UNAVAILABLE
     *[
-        Gap(
-            "google",
-            "connection_dropped",
-            mode,
-            f"ok.recorded.{mode}",
-            "sdk",
-            TRACKING,
-            check="retry_reported",
-        )
+        Gap("grok", scenario, mode, fixture, "sdk", TRACKING, check="retry_reported")
         for mode in ("streamed", "non_streamed")
+        for scenario, fixture in [
+            ("transient", "transient.unavailable.both"),
+            ("connection_dropped", f"ok.recorded.{mode}"),
+        ]
     ],
-    # with botocore's retries off, Inspect does not retry a response cut short
-    Gap(
-        "bedrock",
-        "connection_dropped",
-        "non_streamed",
-        "ok.documented.non_streamed",
-        "inspect",
-        TRACKING,
-        raises=ConnectionClosedError,
-        origin="aiobotocore",
-    ),
 ]
 
 # These cells wait on an incident or a documented error shape.
@@ -63,21 +47,11 @@ MISSING: list[Missing] = [
     # google-genai: a mid-stream error and a safety block
     *_missing("google", "mid_stream_error", "streamed"),
     *_missing("google", "content_filter", "streamed", "non_streamed"),
-    # bedrock-converse: no recorded capture yet (it needs AWS credentials), so
-    # no streamed ok, non-streamed max_tokens or model_length; nor a safety block
-    *_missing(
-        "bedrock",
-        "rate_limit",
-        "streamed",
-    ),
-    *_missing("bedrock", "transient", "streamed"),
-    *_missing("bedrock", "mid_stream_error", "streamed"),
-    *_missing("bedrock", "connection_dropped", "streamed"),
-    *_missing("bedrock", "empty_stream", "streamed"),
+    # bedrock-converse: a safety block
     *_missing("bedrock", "content_filter", "streamed", "non_streamed"),
-    *_missing("bedrock", "model_length", "non_streamed"),
-    *_missing("bedrock", "max_tokens", "non_streamed"),
-    *_missing("bedrock", "concurrent", "streamed", "non_streamed"),
+    # xai-grpc: a mid-stream error and a streamed safety block
+    *_missing("grok", "mid_stream_error", "streamed"),
+    *_missing("grok", "content_filter", "streamed"),
 ]
 
 DOES_NOT_APPLY: list[DoesNotApply] = []

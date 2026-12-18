@@ -591,6 +591,61 @@ async def test_approver_inference_exempt_from_limits():
 
 
 @approver
+def long_prompt_approver() -> Approver:
+    """Approver whose generation has a three-message prompt."""
+
+    async def approve(
+        message: str,
+        call: ToolCall,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Approval:
+        await get_model("mockllm/model").generate(
+            [ChatMessageUser(content=text) for text in ["one", "two", "three"]]
+        )
+        return Approval(decision="approve")
+
+    return approve
+
+
+async def test_approver_reaching_a_message_limit_is_the_limit_tool_error() -> None:
+    """An inherited message limit an approver's generation reaches is the call's own.
+
+    The call replies with the `limit` tool error without running the tool.
+    """
+    from inspect_ai.model._chat_message import ChatMessageAssistant, ChatMessageTool
+    from inspect_ai.util._limit import message_limit
+
+    ran = False
+
+    async def execute() -> str:
+        """Record that the tool ran.
+
+        Returns:
+            "ran".
+        """
+        nonlocal ran
+        ran = True
+        return "ran"
+
+    tool_def = ToolDef(execute, name="body", description="Run.", parameters={})
+    call = ToolCall(id="test", function="body", arguments={})
+
+    with message_limit(2):
+        messages, _ = await execute_tools(
+            [ChatMessageAssistant(content=[], tool_calls=[call])],
+            [tool_def],
+            approval=[ApprovalPolicy(approver=long_prompt_approver(), tools="*")],
+        )
+
+    assert isinstance(messages[-1], ChatMessageTool)
+    assert messages[-1].error is not None
+    assert messages[-1].error.type == "limit"
+    assert "message limit of 2" in messages[-1].error.message
+    assert not ran
+
+
+@approver
 def judging_approver() -> Approver:
     """Approver which consults the `judge` model role before approving."""
 

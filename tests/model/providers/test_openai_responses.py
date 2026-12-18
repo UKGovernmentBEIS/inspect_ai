@@ -9,7 +9,7 @@ from test_helpers.utils import skip_if_no_openai
 
 from inspect_ai import Task, eval
 from inspect_ai._util.constants import NO_CONTENT
-from inspect_ai._util.content import ContentReasoning, ContentText
+from inspect_ai._util.content import ContentData, ContentReasoning, ContentText
 from inspect_ai.dataset import Sample
 from inspect_ai.model import GenerateConfig, ModelOutput, get_model
 from inspect_ai.model._chat_message import ChatMessageAssistant, ChatMessageTool
@@ -1036,6 +1036,119 @@ def test_chat_messages_from_compact_response():
     assert metadata["compaction_metadata"]["type"] == "openai_compact"
     assert metadata["compaction_metadata"]["id"] == "comp_123"
     assert metadata["compaction_metadata"]["encrypted_content"] == "encrypted_data_here"
+
+
+_COMPACTION_ITEMS = [
+    pytest.param(
+        {"type": "compaction", "id": "cmp_123", "encrypted_content": "encrypted"},
+        id="with an id",
+    ),
+    pytest.param(
+        {"type": "compaction", "id": None, "encrypted_content": "encrypted"},
+        id="with a null id",
+    ),
+    pytest.param(
+        {"type": "compaction", "encrypted_content": "encrypted"}, id="without an id"
+    ),
+]
+
+
+@pytest.mark.parametrize("compaction", _COMPACTION_ITEMS)
+async def test_a_compaction_item_in_input_is_read_as_the_provider_reads_one(
+    compaction: dict[str, Any],
+) -> None:
+    from openai.types.responses import CompactedResponse, ResponseCompactionItem
+
+    from inspect_ai.model import (
+        messages_from_openai_responses,
+        messages_to_openai_responses,
+    )
+    from inspect_ai.model._openai_responses import chat_messages_from_compact_response
+
+    # assistant items as clients write them, which wait to be grouped
+    items: list[Any] = [
+        {"role": "user", "content": "Earlier"},
+        {"role": "assistant", "content": "Before."},
+        compaction,
+        {"role": "assistant", "content": "After."},
+        {"role": "user", "content": "Go on"},
+    ]
+
+    messages = await messages_from_openai_responses(items, "gpt-5.4-mini")
+
+    assert [m.role for m in messages] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+    ]
+    # held as the provider holds the compaction endpoint's item, which always
+    # has an id
+    given = {"id": None, **compaction}
+    [held] = chat_messages_from_compact_response(
+        CompactedResponse.model_construct(
+            output=[ResponseCompactionItem.model_construct(**given)]
+        )
+    )
+    if "id" in compaction:
+        assert messages[2].content == held.content
+    else:
+        assert messages[2].content == [
+            ContentData(
+                data={
+                    "compaction_metadata": {
+                        "type": "openai_compact",
+                        "encrypted_content": "encrypted",
+                    }
+                }
+            )
+        ]
+    # written back as the item it was read from, in its place
+    written = await messages_to_openai_responses(messages)
+    assert [(item.get("type"), item.get("role")) for item in written] == [
+        ("message", "user"),
+        ("message", "assistant"),
+        ("compaction", None),
+        ("message", "assistant"),
+        ("message", "user"),
+    ]
+    assert dict(written[2]) == compaction
+
+
+@pytest.mark.parametrize(
+    ("compaction", "says"),
+    [
+        ({"type": "compaction", "id": "cmp_123"}, "encrypted_content must be a string"),
+        (
+            {"type": "compaction", "id": 7, "encrypted_content": "encrypted"},
+            "id must be a non-empty string or null",
+        ),
+        (
+            {"type": "compaction", "id": "", "encrypted_content": "encrypted"},
+            "id must be a non-empty string or null",
+        ),
+    ],
+    ids=["no encrypted_content", "an id that isn't a string", "an empty id"],
+)
+async def test_a_compaction_item_that_cannot_be_read_is_refused(
+    compaction: dict[str, Any], says: str
+) -> None:
+    from inspect_ai.model import messages_from_openai_responses
+
+    with pytest.raises(ValueError, match=says):
+        await messages_from_openai_responses([cast(Any, compaction)], "gpt-5.4-mini")
+
+
+def test_the_agent_bridge_still_refuses_a_compaction_item() -> None:
+    # A bridged agent's compaction item could reach a provider that can't
+    # take it, and would bypass the bridge's own compaction.
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+
+    compaction: Any = {"type": "compaction", "encrypted_content": "encrypted"}
+
+    with pytest.raises(RuntimeError, match="not supported by the agent bridge"):
+        messages_from_responses_input([compaction], tools=[])
 
 
 def test_chat_messages_from_compact_response_no_compaction_item():

@@ -23,6 +23,7 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.model._model_info import MODEL_INFO_LOOKUP_API_KEY
+from inspect_ai.tool import ToolInfo, ToolParam, ToolParams
 
 
 @pytest.fixture
@@ -41,23 +42,16 @@ def model():
 
 
 @pytest.fixture
-def model_with_stop_seqs():
-    DEFAULT_CHAT_TEMPLATE = (
-        "{% for message in messages %}{{ message.content }}{% endfor %}"
-    )
-    model = get_model(
+def greedy_model():
+    return get_model(
         "hf/EleutherAI/pythia-70m",
-        config=GenerateConfig(
-            max_tokens=5,
-            seed=42,
-            temperature=0.001,
-            stop_seqs=["w3"],
-        ),
+        config=GenerateConfig(max_tokens=5),
         # this allows us to run base models with the chat message scaffolding:
-        chat_template=DEFAULT_CHAT_TEMPLATE,
+        chat_template="{% for message in messages %}{{ message.content }}{% endfor %}",
         tokenizer_call_args={"truncation": True, "max_length": 10},
+        # greedy decoding, so that two calls generate the same tokens
+        do_sample=False,
     )
-    return model
 
 
 @pytest.mark.anyio
@@ -75,11 +69,43 @@ async def test_hf_api(model) -> None:
 @skip_if_github_action
 @skip_if_no_transformers
 @skip_if_no_accelerate
-async def test_hf_api_with_stop_seqs(model_with_stop_seqs) -> None:
-    # This generates "https://www.w3.org" with pythia-70m greedy decoding
+async def test_hf_api_with_stop_seqs(greedy_model) -> None:
+    """Generation ends on the token that completes a stop sequence.
+
+    The stop sequence is taken from what the model generates without one,
+    because that text differs between transformers versions.
+    """
     message = ChatMessageUser(content="https://")
-    response = await model_with_stop_seqs.generate(input=[message])
-    assert response.completion == "www.w3"
+    full = await greedy_model.generate(
+        input=[message], config=GenerateConfig(logprobs=True)
+    )
+    assert full.choices[0].logprobs is not None
+    # logprob tokens are raw tokenizer pieces (e.g. "Ġ" for a leading space),
+    # so turn each one into the text it stands for
+    from inspect_ai.model._providers.hf import HuggingFaceAPI
+
+    tokenizer = cast(HuggingFaceAPI, greedy_model.api).tokenizer
+    tokens = [
+        tokenizer.convert_tokens_to_string([logprob.token])
+        for logprob in full.choices[0].logprobs.content
+    ]
+    assert "".join(tokens) == full.completion
+
+    # completed by the third token at the latest, which leaves tokens to cut
+    assert len(tokens) > 3
+    stop_seq = "".join(tokens[1:3])
+    if not stop_seq.strip():
+        pytest.skip(f"generated tokens 2-3 are whitespace only: {stop_seq!r}")
+    expected_tokens = next(
+        n for n in range(1, len(tokens) + 1) if stop_seq in "".join(tokens[:n])
+    )
+
+    response = await greedy_model.generate(
+        input=[message], config=GenerateConfig(stop_seqs=[stop_seq])
+    )
+    assert response.completion == "".join(tokens[:expected_tokens])
+    assert response.usage.output_tokens == expected_tokens
+    assert len(response.completion) < len(full.completion)
 
 
 @pytest.mark.anyio
@@ -304,10 +330,6 @@ def test_hf_auto_model_class_selects_alternate_loader(monkeypatch) -> None:
     AutoModelForCausalLM and must be loaded with e.g.
     AutoModelForImageTextToText.
     """
-    # unused-ignore is listed because the ignore is environment-dependent:
-    # it fires only when transformers is not installed.
-    import transformers  # type: ignore[import-not-found,import-untyped,unused-ignore]
-
     from inspect_ai.model._providers.hf import HuggingFaceAPI
 
     causal_calls: list[dict] = []
@@ -323,13 +345,17 @@ def test_hf_auto_model_class_selects_alternate_loader(monkeypatch) -> None:
             alternate_calls.append({"args": args, "kwargs": kwargs})
             return MagicMock()
 
+    # The provider uses the names and the module object it imported. After a
+    # real model load, sys.modules["transformers"] can be a different object,
+    # so patch everything through the provider module.
+    provider = importlib.import_module(HuggingFaceAPI.__module__)
+    monkeypatch.setattr(provider.AutoModelForCausalLM, "from_pretrained", fake_causal)
     monkeypatch.setattr(
-        "transformers.AutoModelForCausalLM.from_pretrained", fake_causal
+        provider.AutoTokenizer, "from_pretrained", lambda *a, **k: MagicMock()
     )
     monkeypatch.setattr(
-        "transformers.AutoTokenizer.from_pretrained", lambda *a, **k: MagicMock()
+        provider.transformers, "FakeAltModel", FakeAltModel, raising=False
     )
-    monkeypatch.setattr(transformers, "FakeAltModel", FakeAltModel, raising=False)
 
     HuggingFaceAPI(model_name="EleutherAI/pythia-70m", auto_model_class="FakeAltModel")
 
@@ -623,12 +649,17 @@ def _generation_settings(kwargs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _hf_generate(api: Any, config: GenerateConfig, prompt: str) -> Any:
+async def _hf_generate(
+    api: Any,
+    config: GenerateConfig,
+    prompt: str,
+    tools: list[ToolInfo] | None = None,
+) -> Any:
     try:
         return await api.generate(
             input=[ChatMessageUser(content=prompt)],
-            tools=[],
-            tool_choice="none",
+            tools=tools or [],
+            tool_choice="auto" if tools else "none",
             config=config,
         )
     except Exception as ex:
@@ -636,7 +667,9 @@ async def _hf_generate(api: Any, config: GenerateConfig, prompt: str) -> Any:
 
 
 async def _generate_drained_together(
-    provider: ModuleType, requests: list[tuple[Any, GenerateConfig, str]]
+    provider: ModuleType,
+    requests: list[tuple[Any, GenerateConfig, str]],
+    tools: list[ToolInfo] | None = None,
 ) -> list[Any]:
     """Queue every request, then drain and generate them as the worker does."""
     # stops batched_generate() from starting the worker thread
@@ -644,7 +677,7 @@ async def _generate_drained_together(
     results: list[Any] = [None] * len(requests)
 
     async def run(i: int, api: Any, config: GenerateConfig, prompt: str) -> None:
-        results[i] = await _hf_generate(api, config, prompt)
+        results[i] = await _hf_generate(api, config, prompt, tools=tools)
 
     async with anyio.create_task_group() as tg:
         for i, (api, config, prompt) in enumerate(requests):
@@ -1064,6 +1097,286 @@ def test_hf_generate_batch_trims_padding(
     assert results[0].logprobs == [float(t) for t in range(expected[0])]
 
 
+class _SequenceModel(_FakeModel):
+    """Generates predetermined token sequences keyed by each prompt's first id."""
+
+    EOS = 2
+
+    def __init__(self, sequences: dict[int, list[int]]) -> None:
+        super().__init__(0)
+        self.sequences = sequences
+        self.generation_config = _EosGenerationConfig(pad_token_id=3, eos=[self.EOS])
+
+    def generate(
+        self, input_ids: _FakeTensor, attention_mask: _FakeTensor, **kwargs: Any
+    ) -> SimpleNamespace:
+        self.calls.append(([row[0] for row in input_ids.rows], kwargs))
+        pad = kwargs.get("pad_token_id", self.generation_config.pad_token_id)
+        generated = [list(self.sequences[row[0]]) for row in input_ids.rows]
+        longest = max(len(seq) for seq in generated)
+        return SimpleNamespace(
+            sequences=_FakeTensor(
+                [
+                    row + seq + [pad] * (longest - len(seq))
+                    for row, seq in zip(input_ids.rows, generated)
+                ]
+            ),
+            logits=None,
+            hidden_states=None,
+        )
+
+
+class _DecodedTokenizer(_FakeTokenizer):
+    """Maps generated token rows to predetermined decoded strings."""
+
+    def __init__(
+        self,
+        name: str,
+        decoded: dict[tuple[int, ...], str],
+        pad_token_id: int | None = _FakeTokenizer.pad_token_id,
+    ) -> None:
+        super().__init__(name)
+        self.decoded = decoded
+        self.pad_token_id = pad_token_id
+
+    def batch_decode(self, sequences: _FakeTensor, **kwargs: Any) -> list[str]:
+        return [
+            self.decoded.get(tuple(row), f"{self.name}:{row}") for row in sequences.rows
+        ]
+
+
+async def test_hf_stop_reason_max_tokens_and_eos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = _SequenceModel(
+            {
+                1: [5, 5, 5, 5],  # fills max_tokens=4 with no EOS -> max_tokens
+                2: [5, 2],  # ends on EOS early, padded to 4 -> stop
+                3: [5, 5, 5, 2],  # EOS as the very last allowed token -> stop
+            }
+        )
+        api = _fake_hf_api(provider, "a", model)
+        config = GenerateConfig(max_tokens=4)
+        results = await _generate_drained_together(
+            provider, [(api, config, "1"), (api, config, "2"), (api, config, "3")]
+        )
+
+    assert [r.stop_reason for r in results] == ["max_tokens", "stop", "stop"]
+    assert [r.choices[0].stop_reason for r in results] == [
+        "max_tokens",
+        "stop",
+        "stop",
+    ]
+    assert [r.usage.output_tokens for r in results] == [4, 2, 4]
+
+
+async def test_hf_stop_reason_stop_sequence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = _SequenceModel(
+            {
+                1: [5, 6],  # stops early on stop sequence (max_tokens=5)
+                # hits stop sequence on the last allowed token (max_tokens=2)
+                2: [5, 6],
+                3: [5, 7],  # fills max_tokens=2 without hitting stop sequence
+                # stops early before max_tokens=5 with stop_seqs set, decoded text
+                # omits the stop string (e.g. a special-token stop sequence)
+                4: [5, 8],
+            }
+        )
+        tokenizer = _DecodedTokenizer(
+            "a",
+            {
+                (5, 6): "hello STOP",
+                (5, 7): "hello world",
+                (5, 8): "hello",
+            },
+        )
+        api = _fake_hf_api_with_tokenizer(
+            provider,
+            "a",
+            model,
+            cast(Any, tokenizer),
+            use_chat_template=False,
+        )
+        early = await _generate_drained_together(
+            provider, [(api, GenerateConfig(max_tokens=5, stop_seqs=["STOP"]), "1")]
+        )
+        last_allowed = await _generate_drained_together(
+            provider, [(api, GenerateConfig(max_tokens=2, stop_seqs=["STOP"]), "2")]
+        )
+        truncated = await _generate_drained_together(
+            provider, [(api, GenerateConfig(max_tokens=2, stop_seqs=["STOP"]), "3")]
+        )
+        early_stripped = await _generate_drained_together(
+            provider, [(api, GenerateConfig(max_tokens=5, stop_seqs=["STOP"]), "4")]
+        )
+
+        # batched (pad != eos, pad_token_id=3): sample 1 stops early on stop
+        # sequence and is padded with 3 (exercising output_tokens < len(tokens)),
+        # sample 2 fills max_tokens=4 without hitting stop sequence or EOS
+        batched_model = _SequenceModel(
+            {
+                1: [5, 6],
+                2: [5, 7, 7, 7],
+            }
+        )
+        batched_tokenizer = _DecodedTokenizer(
+            "a",
+            {
+                (5, 6, 3, 3): "hello STOP",
+                (5, 7, 7, 7): "hello world",
+            },
+            pad_token_id=3,
+        )
+        batched_api = _fake_hf_api_with_tokenizer(
+            provider,
+            "a",
+            batched_model,
+            cast(Any, batched_tokenizer),
+            use_chat_template=False,
+        )
+        batched_config = GenerateConfig(max_tokens=4, stop_seqs=["STOP"])
+        batched = await _generate_drained_together(
+            provider,
+            [(batched_api, batched_config, "1"), (batched_api, batched_config, "2")],
+        )
+
+        # batched (pad == eos, pad_token_id=2): sample 1 stops early on stop
+        # sequence and is padded with 2 (EOS)
+        pad_eos_model = _SequenceModel(
+            {
+                1: [5, 6],
+                2: [5, 7, 7, 7],
+            }
+        )
+        pad_eos_tokenizer = _DecodedTokenizer(
+            "a",
+            {
+                (5, 6, 2, 2): "hello STOP",
+                (5, 7, 7, 7): "hello world",
+            },
+            pad_token_id=2,
+        )
+        pad_eos_api = _fake_hf_api_with_tokenizer(
+            provider,
+            "a",
+            pad_eos_model,
+            cast(Any, pad_eos_tokenizer),
+            use_chat_template=False,
+        )
+        pad_eos = await _generate_drained_together(
+            provider,
+            [(pad_eos_api, batched_config, "1"), (pad_eos_api, batched_config, "2")],
+        )
+
+    assert early[0].completion == "hello STOP"
+    assert early[0].stop_reason == "stop"
+    assert last_allowed[0].completion == "hello STOP"
+    assert last_allowed[0].stop_reason == "stop"
+    assert truncated[0].completion == "hello world"
+    assert truncated[0].stop_reason == "max_tokens"
+    assert early_stripped[0].completion == "hello"
+    assert early_stripped[0].stop_reason == "stop"
+    assert [r.completion for r in batched] == ["hello STOP", "hello world"]
+    assert [r.usage.output_tokens for r in batched] == [2, 4]
+    assert [r.stop_reason for r in batched] == ["stop", "max_tokens"]
+    assert [r.completion for r in pad_eos] == ["hello STOP", "hello world"]
+    assert [r.usage.output_tokens for r in pad_eos] == [3, 4]
+    assert [r.stop_reason for r in pad_eos] == ["stop", "max_tokens"]
+
+
+async def test_hf_stop_reason_tool_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tool = ToolInfo(
+        name="get_weather",
+        description="Get weather",
+        parameters=ToolParams(
+            properties={"city": ToolParam(type="string")},
+            required=["city"],
+        ),
+    )
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = _SequenceModel(
+            {
+                1: [5, 2],
+                2: [6, 2],
+                3: [7, 7, 7, 7],
+            }
+        )
+        tokenizer = _DecodedTokenizer(
+            "a",
+            {
+                (5, 2, 2, 2): (
+                    '<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}'
+                    "</tool_call>"
+                ),
+                (6, 2, 2, 2): "Sunny in Paris",
+                (7, 7, 7, 7): (
+                    '<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}'
+                    '</tool_call><tool_call>{"name": "get_weather"'
+                ),
+            },
+        )
+        api = _fake_hf_api_with_tokenizer(
+            provider,
+            "a",
+            model,
+            cast(Any, tokenizer),
+            use_chat_template=False,
+        )
+        config = GenerateConfig(max_tokens=4)
+        results = await _generate_drained_together(
+            provider,
+            [(api, config, "1"), (api, config, "2"), (api, config, "3")],
+            tools=[tool],
+        )
+
+    assert results[0].stop_reason == "tool_calls"
+    assert results[0].message.tool_calls is not None
+    assert len(results[0].message.tool_calls) == 1
+    assert results[0].message.tool_calls[0].function == "get_weather"
+    assert results[0].message.tool_calls[0].arguments == {"city": "Paris"}
+    assert results[1].stop_reason == "stop"
+    assert results[1].completion == "Sunny in Paris"
+    assert results[1].message.tool_calls is None
+    assert results[2].stop_reason == "max_tokens"
+    assert results[2].message.tool_calls is not None
+    assert len(results[2].message.tool_calls) == 1
+
+
+def test_hf_stop_reason_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        end_tokens = provider.EndTokens(eos_token_ids=frozenset({2}), pad_token_id=3)
+        # max_new_tokens=None, no EOS, full row -> "unknown"
+        assert (
+            provider._stop_reason(
+                tokens=[5, 6, 7],
+                output_tokens=3,
+                end_tokens=end_tokens,
+                max_new_tokens=None,
+                output="hello",
+                stop_seqs=(),
+            )
+            == "unknown"
+        )
+        # trailing non-EOS padding -> "stop" even without stop_seqs or EOS
+        assert (
+            provider._stop_reason(
+                tokens=[5, 6, 3, 3],
+                output_tokens=2,
+                end_tokens=end_tokens,
+                max_new_tokens=4,
+                output="hello",
+                stop_seqs=(),
+            )
+            == "stop"
+        )
+
+
 @pytest.mark.parametrize(
     ("model_pad_id", "tokenizer_pad_id"),
     [(0, 2), (2, 0)],
@@ -1237,7 +1550,13 @@ def _patch_hf_loaders(
 
 
 def _repo_generation_config() -> Any:
-    from transformers import GenerationConfig
+    # unused-ignore is listed because the ignore is environment-dependent:
+    # it fires only when transformers is not installed. mypy reports the
+    # missing module only on the first transformers import in this file, so
+    # the suppression has to stay on this one.
+    from transformers import (  # type: ignore[import-not-found,import-untyped,unused-ignore]
+        GenerationConfig,
+    )
 
     return GenerationConfig(
         eos_token_id=2,

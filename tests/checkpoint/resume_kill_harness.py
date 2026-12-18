@@ -25,14 +25,14 @@ import os
 import signal
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 
 from checkpoint.docker_projects import record_docker_projects
 from checkpoint.transcript_store_cache import redirect_transcript_store_cache_dir
 from inspect_ai import Task, eval, eval_retry, task
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key
 from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
 from inspect_ai.log import read_eval_log
@@ -101,6 +101,15 @@ def snapshot_strategy() -> str:
     return os.environ.get(STRATEGY_ENV, "restic")
 
 
+# Checkpoint retention for the *fresh* attempt ("retain" unless set to
+# "delete"); resumes reconstruct it from the log's recorded task args.
+RETENTION_ENV = "INSPECT_TEST_RESUME_RETENTION"
+
+
+def checkpoint_retention() -> Literal["delete", "retain"]:
+    return "delete" if os.environ.get(RETENTION_ENV) == "delete" else "retain"
+
+
 # Which signal the `crash` tool sends itself: SIGKILL (unanticipated death, no
 # unwind) or SIGINT (what Ctrl-C delivers — graceful cancel, log finalized,
 # sandboxes torn down). Resume must work from either.
@@ -145,7 +154,7 @@ def literal_reply() -> str | None:
     """Text that names the attachment turn 0's bash command is pooled in, when `LITERAL_ENV` is set."""
     if os.environ.get(LITERAL_ENV) != "1":
         return None
-    return f"attachment://{mm3_hash(WRITE_CMD)}"
+    return f"attachment://{content_key(WRITE_CMD)}"
 
 
 def crash_signal() -> signal.Signals:
@@ -328,7 +337,9 @@ def _scripteddecode_provider() -> type[MockLLM]:
 
 
 @task
-def resume_decode_task(strategy: str = "restic") -> Task:
+def resume_decode_task(
+    strategy: str = "restic", retention: Literal["delete", "retain"] = "retain"
+) -> Task:
     return Task(
         dataset=[Sample(id="resume", input="decode the layers", target=LAYER1_CONTENT)],
         solver=react(tools=[bash(timeout=60), remember(), crash()]),
@@ -348,7 +359,7 @@ def resume_decode_task(strategy: str = "restic") -> Task:
                 if strategy == "archive"
                 else None
             ),
-            retention="retain",
+            retention=retention,
         ),
     )
 
@@ -395,7 +406,9 @@ def run_eval(log_dir: str, retry_from: str | None = None) -> None:
             )
         else:
             eval(
-                resume_decode_task(strategy=snapshot_strategy()),
+                resume_decode_task(
+                    strategy=snapshot_strategy(), retention=checkpoint_retention()
+                ),
                 model=SCRIPTED_MODEL,
                 log_dir=log_dir,
                 turn_limit=turn_limit(),
