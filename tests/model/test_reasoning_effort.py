@@ -221,6 +221,7 @@ def test_google_gemini_2_5_reasoning_tokens_wins_over_effort():
         ("gemini-4-carbon", ThinkingLevel.LOW),
         ("gemini-4-hydrogen", ThinkingLevel.LOW),
         ("gemini-4-neon", ThinkingLevel.LOW),
+        ("gemini-helium", ThinkingLevel.MINIMAL),
     ],
 )
 def test_google_gemini_3_minimal_effort(
@@ -229,7 +230,7 @@ def test_google_gemini_3_minimal_effort(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Minimal maps to MINIMAL only where the API accepts it (3.7+ Flash rejects it)."""
+    """Minimal maps to MINIMAL only where the API accepts it (3.7+ Flash, Gemini 4 reject it)."""
     monkeypatch.setattr("inspect_ai._util.logger._warned", [])
     api = _google_api(model_name)
     with caplog.at_level(logging.WARNING):
@@ -270,7 +271,7 @@ def test_google_gemini_3_uses_thinking_level_not_bridge():
     ]
     + [
         (model_name, effort, level)
-        for model_name in ["gemini-4-hydrogen", "gemini-4-neon"]
+        for model_name in ["gemini-4-hydrogen", "gemini-4-neon", "gemini-helium"]
         for effort, level in [
             ("low", ThinkingLevel.LOW),
             ("medium", ThinkingLevel.MEDIUM),
@@ -312,6 +313,11 @@ def test_google_gemini_4_thinking_level(
             "vertex/projects/my-project/locations/us-central1/publishers/google/models/gemini-4-neon",
             True,
         ),
+        ("gemini-helium", True),
+        (
+            "vertex/projects/my-project/locations/us-central1/publishers/google/models/gemini-helium",
+            True,
+        ),
         ("gemini-3.8-flash", False),
         ("gemini-3.1-pro-preview", True),
         ("gemini-4-pro", True),
@@ -323,7 +329,7 @@ def test_google_reasoning_effort_none(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`none` disables thinking except on Pro models, Hydrogen and Neon, which warn instead."""
+    """`none` disables thinking except on Pro models, Hydrogen, Neon and Helium, which warn instead."""
     monkeypatch.setattr("inspect_ai._util.logger._warned", [])
     vertex = model_name.startswith("vertex/")
     api = GoogleGenAIAPI(
