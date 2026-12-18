@@ -91,15 +91,18 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     failed in the task so we'll ultimately just mark it as incorrect
     """
     # Remove wrappers before matching so trailing text still reaches the lenient fallback.
+    # Keep wrappers on one line so a closing marker cannot pair with a later mention.
     # Each run of spaces can match only one way in these patterns, so matching
     # model output stays linear (the inner text cannot end in a space).
     completion = re.sub(
-        r"\x24\s*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\x24",
+        r"\x24[^\S\r\n]*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)[^\S\r\n]*\x24",
         r"\1",
         state.output.completion,
     )
     completion = re.sub(
-        r"\*\*\s*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\*\*", r"\1", completion
+        r"\*\*[^\S\r\n]*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)[^\S\r\n]*\*\*",
+        r"\1",
+        completion,
     )
     completion = re.sub(
         r"(?i)(^|[:,])(\s*)\(([A-Za-z\d])\)(?=\s*(?:,|\.|\n|\Z))",
@@ -123,11 +126,21 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     )
     last_strict = matches[-1] if matches else None
 
-    # A later lenient answer supersedes a strict one, but a strict match wins
-    # at the same position. Avoid rescanning earlier answers with the lenient pattern.
+    # After a strict answer, only a new answer line can revise it. Keep the
+    # original inline fallback when there was no strict answer at all.
+    prefix = ""
+    end = r"(?:[^\w]|$)"
+    start = 0
+    if last_strict:
+        wrapper = r"(?:\*{1,2}|__|`|\${1,2})[ \t]*+"
+        prefix = rf"^[ \t]*+(?:{wrapper})?(?:final[ \t]++(?:{wrapper})?)?"
+        # Unlike other wrappers, closing underscores are word characters.
+        end = r"(?:[^\w]|__(?=[.!?]?[ \t]*+\r?$)|$)"
+        start = last_strict.start() + 1
+
     lenient = list(
-        re.compile(r"(?i)ANSWER\s*:\s*([A-Za-z\d ,]+)(?:[^\w]|\n|$|\.)").finditer(
-            completion, last_strict.start() + 1 if last_strict else 0
+        re.compile(rf"(?im){prefix}ANSWER\s*:\s*([A-Za-z\d ,]+){end}").finditer(
+            completion, start
         )
     )
     match = lenient[-1] if lenient else last_strict
