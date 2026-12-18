@@ -5,9 +5,13 @@ from pathlib import Path
 from typing import Any, Generator, Literal, cast
 
 import pytest
+import test_helpers.utils
 from test_helpers.utils import (
+    changing_named_scorer_failing_once_task,
+    failing_once_solver,
     failing_task,
     failing_task_deterministic,
+    named_scorers_failing_once_task,
     skip_if_no_docker,
     written_text,
 )
@@ -43,6 +47,7 @@ from inspect_ai.scorer import (
     accuracy,
     exact,
     grouped,
+    match,
     scorer,
     stderr,
 )
@@ -1164,6 +1169,204 @@ def test_eval_retry_preserves_scorer_attribution(monkeypatch) -> None:
     assert 1 in by_id and 2 in by_id
     assert by_id[2] == "match", f"fresh sample scorer={by_id[2]!r}"
     assert by_id[1] == "match", f"restored sample scorer={by_id[1]!r}"
+
+
+def test_eval_retry_attributes_reused_named_scores_to_their_scorer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reused score under a chosen name names its scorer, as a rerun sample's does."""
+    import inspect_ai._eval.task.run as run_mod
+
+    captured: list[list[dict[str, Any]]] = []
+    orig = getattr(run_mod, "eval_results")
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        scores = kwargs.get("scores", args[1] if len(args) > 1 else None)
+        captured.append(list(scores or []))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(run_mod, "eval_results", spy)
+
+    log1 = eval(
+        named_scorers_failing_once_task(str(tmp_path / "failed")),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log1.status == "error"
+    captured.clear()
+
+    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
+    assert log2.status == "success"
+
+    attributed = {
+        (ss.sample_id, name): ss.scorer
+        for sample_scores in captured[-1]
+        for name, ss in sample_scores.items()
+    }
+    assert attributed == {
+        (1, "strict"): "match",
+        (1, "loose"): "includes",
+        (2, "strict"): "match",
+        (2, "loose"): "includes",
+    }
+
+
+def test_eval_retry_attributes_reused_named_score_to_the_scorer_that_produced_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reused score names the prior run's scorer when the task's scorer has changed."""
+    import inspect_ai._eval.task.run as run_mod
+
+    captured: list[list[dict[str, Any]]] = []
+    orig = getattr(run_mod, "eval_results")
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        scores = kwargs.get("scores", args[1] if len(args) > 1 else None)
+        captured.append(list(scores or []))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(run_mod, "eval_results", spy)
+
+    log1 = eval(
+        changing_named_scorer_failing_once_task(str(tmp_path / "failed")),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log1.status == "error"
+    captured.clear()
+
+    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
+    assert log2.status == "success"
+
+    attributed = {
+        (ss.sample_id, name): ss.scorer
+        for sample_scores in captured[-1]
+        for name, ss in sample_scores.items()
+    }
+    assert attributed == {(1, "primary"): "match", (2, "primary"): "includes"}
+
+
+def test_eval_retry_keeps_dict_score_names(tmp_path: Path) -> None:
+    """A retry names reused and rerun samples' scores for the task's dict keys."""
+    log1 = eval(
+        named_scorers_failing_once_task(str(tmp_path / "failed")),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log1.status == "error"
+    assert log1.samples is not None
+    assert [(s.id, list(s.scores or {})) for s in log1.samples] == [
+        (1, ["strict", "loose"]),
+        (2, []),
+    ]
+
+    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
+    assert log2.status == "success"
+    assert log2.samples is not None and log2.results is not None
+    assert log2.eval.scorers is not None and log2.reductions is not None
+    assert [(s.id, list(s.scores or {})) for s in log2.samples] == [
+        (1, ["strict", "loose"]),
+        (2, ["strict", "loose"]),
+    ]
+    assert [s.name for s in log2.results.scores] == ["strict", "loose"]
+    assert [(r.scorer, len(r.samples)) for r in log2.reductions] == [
+        ("strict", 2),
+        ("loose", 2),
+    ]
+    assert [(s.name, s.score_name) for s in log2.eval.scorers] == [
+        ("match", "strict"),
+        ("includes", "loose"),
+    ]
+
+
+def test_eval_retry_scores_under_the_tasks_current_names(tmp_path: Path) -> None:
+    """A retry reloads the task and scores the remaining samples under its names.
+
+    Names applied with `task_with()` are not part of the task's definition, so
+    a retry doesn't see them, as it doesn't see other `task_with()` changes.
+    Reused samples keep the scores they have.
+    """
+    log1 = eval(
+        task_with(
+            named_scorers_failing_once_task(str(tmp_path / "failed")),
+            scorer={"only": exact()},
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log1.status == "error"
+
+    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
+    assert log2.status == "success"
+    assert log2.samples is not None and log2.eval.scorers is not None
+    assert [(s.id, list(s.scores or {})) for s in log2.samples] == [
+        (1, ["only"]),
+        (2, ["strict", "loose"]),
+    ]
+    assert [(s.name, s.score_name) for s in log2.eval.scorers] == [
+        ("match", "strict"),
+        ("includes", "loose"),
+    ]
+
+
+@task
+def changing_scorers_task(marker: str) -> Task:
+    """A task whose second sample fails once and whose scorers a test redefines.
+
+    A retry runs this file again, so the definition is kept in a module that
+    stays loaded.
+    """
+    return Task(
+        dataset=[
+            Sample(input="Say hello", target="hello", id=1),
+            Sample(input="Say hello", target="hello", id=2),
+        ],
+        solver=[failing_once_solver(marker, sample_id=2), generate()],
+        **getattr(test_helpers.utils, "changing_scorers_task_args"),
+    )
+
+
+def _run_then_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first: dict[str, Any],
+    retry: dict[str, Any],
+) -> EvalLog:
+    # "hello there" is correct for match(location="any") only
+    monkeypatch.setattr(MockLLM, "default_output", "hello there")
+    monkeypatch.setattr(
+        test_helpers.utils, "changing_scorers_task_args", first, raising=False
+    )
+    log1 = eval(
+        changing_scorers_task(str(tmp_path / "failed")),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log1.status == "error"
+    monkeypatch.setattr(test_helpers.utils, "changing_scorers_task_args", retry)
+    return eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
+
+
+def test_eval_retry_names_follow_scorers_when_dict_is_reordered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two configurations of one scorer keep their own names when the dict is reordered."""
+    log2 = _run_then_retry(
+        tmp_path,
+        monkeypatch,
+        first={"scorer": {"strict": match(), "loose": match(location="any")}},
+        retry={"scorer": {"loose": match(location="any"), "strict": match()}},
+    )
+    assert log2.status == "success"
+    assert log2.results is not None and log2.eval.scorers is not None
+    assert {s.name: s.metrics["accuracy"].value for s in log2.results.scores} == {
+        "strict": 0.0,
+        "loose": 1.0,
+    }
+    assert [(s.score_name, s.options) for s in log2.eval.scorers] == [
+        ("loose", {"location": "any"}),
+        ("strict", {}),
+    ]
 
 
 def test_eval_retry_preserves_token_usage():
