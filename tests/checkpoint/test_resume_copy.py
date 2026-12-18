@@ -123,6 +123,23 @@ async def test_copy_resume_payloads_replicates_every_sample_dir(
     _assert_payload_copied(dest_eval / "s2__1", checkpoint_ids=[1])
 
 
+async def test_copy_resume_payloads_ignores_a_file_beside_sample_dirs(
+    tmp_path: Path,
+) -> None:
+    """An ordinary file in the source eval dir is skipped; the sample dir copies."""
+    source_eval = tmp_path / "old.checkpoints"
+    _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
+    (source_eval / "notes.txt").write_text("x")
+    dest_eval = tmp_path / "new.checkpoints"
+
+    await copy_resume_payloads(
+        source_eval_dir=str(source_eval), destination_eval_dir=str(dest_eval)
+    )
+
+    _assert_payload_copied(dest_eval / "s1__1", checkpoint_ids=[1])
+    assert sorted(p.name for p in dest_eval.iterdir()) == ["s1__1"]
+
+
 async def test_copy_resume_payloads_missing_source_eval_dir(tmp_path: Path) -> None:
     """A prior attempt that never checkpointed leaves no eval dir at all."""
     dest_eval = tmp_path / "new.checkpoints"
@@ -440,18 +457,23 @@ async def test_copy_payload_files_checks_eval_dir_above_trailing_separator(
     assert list((outside / "s1__1").iterdir()) == []
 
 
+@pytest.mark.parametrize("trailing", [False, True], ids=["plain", "trailing_sep"])
 async def test_copy_payload_files_refuses_link_at_source_eval_dir(
-    tmp_path: Path,
+    tmp_path: Path, trailing: bool
 ) -> None:
-    """A direct sample copy checks the source eval dir above the sample dir."""
+    """A direct sample copy checks the source eval dir above the sample dir.
+
+    A trailing separator on the source does not move the check.
+    """
     outside = tmp_path / "outside"
     _build_payload(outside / "s1__1", checkpoint_ids=[1])
     linked = tmp_path / "old.checkpoints"
     _symlink(linked, outside)
     destination = tmp_path / "new.checkpoints" / "s1__1"
+    source = str(linked / "s1__1") + (os.sep if trailing else "")
 
     with pytest.raises(UnsafePathError, match="it is a link"):
-        await resume_copy.copy_payload_files(str(linked / "s1__1"), str(destination))
+        await resume_copy.copy_payload_files(source, str(destination))
     assert not destination.exists()
 
 

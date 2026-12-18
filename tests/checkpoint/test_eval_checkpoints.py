@@ -23,6 +23,7 @@ from inspect_ai import (
 )
 from inspect_ai._control.cancel import drain_task
 from inspect_ai._control.eval_state import get_eval_state
+from inspect_ai._util.file import to_uri
 from inspect_ai.dataset import Sample
 from inspect_ai.event import InfoEvent
 from inspect_ai.log import EvalLog, list_eval_logs, read_eval_log_async
@@ -191,17 +192,27 @@ def test_log_name_with_uri_characters_is_used_as_written(
     )
 
 
-def test_file_uri_log_name_is_decoded() -> None:
-    """A ``file://`` log's name is decoded with its directory.
+def test_file_uri_log_is_decoded_only_as_inspect_spells_it() -> None:
+    """A ``file://`` log is decoded only when percent-encoded as Inspect writes URIs.
 
-    An escaped name (``%20``) names the real log's companion; literal
-    ``%41`` text in a listed URI decodes to ``A`` like any escape.
+    Other spellings, such as the names ``list_eval_logs()`` returns, are
+    taken as written, so ``%41``, ``#`` or ``?`` in them keeps naming the
+    log's own directory.
     """
-    assert eval_checkpoints_dir("file:///logs/my%20log.eval", None) == _local(
-        "/logs", "my log.checkpoints"
+    base = Path(os.path.abspath(os.sep)) / "logs"
+    assert eval_checkpoints_dir((base / "my log.eval").as_uri(), None) == (
+        os.path.join(base, "my log.checkpoints")
     )
-    assert eval_checkpoints_dir("file:///logs/pct%41.eval", None) == _local(
-        "/logs", "pctA.checkpoints"
+    assert eval_checkpoints_dir(to_uri(str(base / "a@b c.eval")), None) == (
+        os.path.join(base, "a@b c.checkpoints")
+    )
+    listed = f"file://{base.as_posix()}"
+    for name in ["pct%41", "a#b", "q?1", "sp ace"]:
+        assert eval_checkpoints_dir(f"{listed}/{name}.eval", None) == (
+            os.path.join(base, f"{name}.checkpoints")
+        )
+    assert eval_checkpoints_dir(f"{listed} %41/x.json", None) == os.path.join(
+        f"{base} %41", "x.json.checkpoints"
     )
 
 
@@ -216,35 +227,16 @@ def test_file_uri_log_name_is_kept_as_written_under_another_parent(
     Earlier versions used the name as written there, so escapes that decode
     to a separator or to S3 delimiters keep naming distinct directories.
     """
-    expected = (
-        _local(override, "a%2Fb.checkpoints")
-        if override.startswith("/")
-        else f"{override}/a%2Fb.checkpoints"
-    )
-    assert eval_checkpoints_dir("file:///logs/a%2Fb.eval", override) == expected
-    assert eval_checkpoints_dir("file:///logs/a%2Fc.eval", override) != expected
-    assert eval_checkpoints_dir("file:///logs/x%3Fy%23z.eval", override).endswith(
-        "/x%3Fy%23z.checkpoints"
-    )
+    log = (Path(os.path.abspath(os.sep)) / "logs" / "a b.eval").as_uri()
 
+    def expected(name: str) -> str:
+        if override.startswith("/"):
+            return _local(override, f"{name}.checkpoints")
+        return f"{override}/{name}.checkpoints"
 
-async def test_prior_location_decoding_to_another_file_is_detected(
-    tmp_path: Path,
-) -> None:
-    """A listed ``file://`` location naming a file as written decodes elsewhere.
-
-    With both spellings present, the written one is the file the reader
-    opened, so a decoded checkpoints dir would be the other log's. Under a
-    plain override the name is not decoded, so nothing is skipped.
-    """
-    (tmp_path / "x%41.json").write_text("{}")
-    (tmp_path / "xA.json").write_text("{}")
-    listed = f"file://{tmp_path.as_posix()}/x%41.json"
-    genuine = (tmp_path / "xA.json").as_uri()
-    assert await task_run_module._decodes_to_another_file(listed, None)
-    assert await task_run_module._decodes_to_another_file(listed, listed[:7] + "/c")
-    assert not await task_run_module._decodes_to_another_file(listed, "/ckpts")
-    assert not await task_run_module._decodes_to_another_file(genuine, None)
+    for name in ["a%2Fb", "a%2Fc", "x%3Fy%23z", "a%20b"]:
+        location = log.replace("a%20b.eval", f"{name}.eval")
+        assert eval_checkpoints_dir(location, override) == expected(name)
 
 
 @pytest.mark.parametrize("uri", [False, True], ids=["path", "uri"])
@@ -1160,18 +1152,23 @@ def test_listed_file_uri_log_resumes(tmp_path: Path) -> None:
     ]
 
 
-async def test_listed_json_log_whose_uri_decodes_elsewhere_starts_fresh(
-    tmp_path: Path,
+@pytest.mark.parametrize("mode", ["beside_log", "file_uri", "moved_log"])
+async def test_listed_json_log_resumes_from_its_own_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """A listed ``file://`` location that decodes to no file copies nothing.
+    """A listed ``file://`` JSON log resumes from its own checkpoints dir.
 
-    The listing keeps ``%41`` in the log dir as written, so decoding names
-    ``logs A``. Checkpoints there belong to another log and are not used.
+    The listing keeps ``%41`` in the log dir as written. Decoding it would
+    name ``logs A``, where another log's checkpoints sit; they are not used.
+    With a ``file://`` checkpoints location the log's name is used as listed.
+    ``moved_log`` retries the loaded log after its file was moved away.
     """
+    override = mode == "file_uri"
     log_dir = str(tmp_path / "logs %41")
+    ckpts = (tmp_path / "ck dir").as_uri() if override else None
     attempts_file = tmp_path / "attempts.txt"
     (log,) = await eval_async(
-        _checkpoint_store_task(str(attempts_file), ["s"], ["s"]),
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], ckpts),
         model="mockllm/model",
         log_dir=log_dir,
         log_format="json",
@@ -1179,14 +1176,32 @@ async def test_listed_json_log_whose_uri_decodes_elsewhere_starts_fresh(
     assert log.status == "error"
     (info,) = list_eval_logs(log_dir)
     written = Path(log.location)
+    parent = tmp_path / "ck dir" if override else written.parent
     shutil.copytree(
-        written.parent / f"{written.name}.checkpoints",
+        parent / f"{written.name}.checkpoints",
         tmp_path / "logs A" / f"{written.name}.checkpoints",
     )
+    sources: list[str] = []
+    from inspect_ai.util._checkpoint._resume_copy import (
+        copy_resume_payloads as real_copy,
+    )
 
-    (retried,) = await eval_retry_async(info, log_dir=log_dir)
-    assert retried.status == "error"
-    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s initial None"]
+    async def record_copy(source_eval_dir: str, destination_eval_dir: str) -> None:
+        sources.append(source_eval_dir)
+        await real_copy(
+            source_eval_dir=source_eval_dir, destination_eval_dir=destination_eval_dir
+        )
+
+    monkeypatch.setattr(task_run_module, "copy_resume_payloads", record_copy)
+    if mode == "moved_log":
+        loaded = await read_eval_log_async(info.name)
+        written.rename(tmp_path / written.name)
+        (retried,) = await eval_retry_async(loaded, log_dir=log_dir)
+    else:
+        (retried,) = await eval_retry_async(info, log_dir=log_dir)
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+    assert sources == [str(parent / f"{written.name}.checkpoints")]
 
 
 async def test_listed_json_log_with_an_override_resumes(tmp_path: Path) -> None:
@@ -1232,6 +1247,55 @@ async def test_returned_json_log_in_an_escaped_file_uri_dir_resumes(
     (retried,) = await eval_retry_async(log, log_dir=plain.as_uri(), log_format="json")
     assert retried.status == "success"
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+
+
+async def test_eval_log_by_escaped_uri_resumes_beside_a_literal_copy(
+    tmp_path: Path,
+) -> None:
+    """An ``.eval`` log retried by its escaped URI resumes from its own checkpoints.
+
+    The ``.eval`` reader decodes the URI, and so does the checkpoints dir,
+    even when a copy of the log sits at the URI's literal spelling.
+    """
+    plain = tmp_path / "logs a"
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"]),
+        model="mockllm/model",
+        log_dir=str(plain),
+    )
+    assert log.status == "error"
+    written = Path(log.location)
+    (tmp_path / "logs%20a").mkdir()
+    shutil.copy(written, tmp_path / "logs%20a" / written.name)
+
+    (retried,) = await eval_retry_async(written.as_uri(), log_dir=str(plain))
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+
+
+async def test_raw_file_uri_log_dir_keeps_each_eval_in_its_own_checkpoints_dir(
+    tmp_path: Path,
+) -> None:
+    """A ``file://`` log dir holding a raw ``#`` gives each eval its own dir.
+
+    Decoding the location would drop everything after ``#`` and share one
+    checkpoints dir between evals; retention would then delete another
+    eval's checkpoints. Here the other dir is left alone.
+    """
+    neighbor = tmp_path / "logs.checkpoints" / "other__1" / "ckpt-00001.json"
+    neighbor.parent.mkdir(parents=True)
+    neighbor.write_text("{}")
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], []),
+        model="mockllm/model",
+        log_dir=f"file://{tmp_path.as_posix()}/logs#1",
+    )
+    assert log.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None"]
+    assert neighbor.read_text() == "{}"
+    assert not list((tmp_path / "logs#1").glob("*.checkpoints"))
 
 
 async def test_file_uri_log_dir_keeps_a_uri_like_sample_id_literal(

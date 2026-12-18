@@ -38,17 +38,8 @@ def eval_checkpoints_dir_from_config(
         return None
     if task is None and eval_ is None:
         return None
-    return eval_checkpoints_dir(
-        log_location, checkpoints_location_from_config(task, eval_), base_dir
-    )
-
-
-def checkpoints_location_from_config(
-    task: CheckpointConfig | None, eval_: CheckpointConfig | None
-) -> str | None:
-    """The ``checkpoints_location`` override in effect: eval layer over task."""
     override: str | None = None
     for layer in (task, eval_):
         if layer is not None and layer.checkpoints_location is not None:
             override = layer.checkpoints_location
-    return override
+    return eval_checkpoints_dir(log_location, override, base_dir)

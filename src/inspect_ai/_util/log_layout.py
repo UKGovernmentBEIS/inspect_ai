@@ -11,6 +11,8 @@ Pure path computation — no filesystem side effects.
 """
 
 import os
+import re
+from pathlib import Path
 from types import ModuleType
 from urllib.parse import urlparse
 
@@ -21,6 +23,7 @@ from inspect_ai._util.file import (
     clean_filename_component,
     dirname,
     local_path,
+    to_uri,
     url_protocol,
 )
 from inspect_ai._util.task import task_display_name
@@ -214,8 +217,8 @@ def _log_dir(log: str) -> str:
 def _plain_local_path(location: str, base_dir: str | None) -> str:
     """``location`` as a plain absolute path.
 
-    A ``file://`` URI is decoded (see ``local_path``), a ``local://``
-    prefix is removed, and a leading ``~`` is expanded. A relative path is
+    A ``file://`` URI becomes the path it names (see
+    :func:`_file_uri_path`), a ``local://`` prefix is removed, and a leading ``~`` is expanded. A relative path is
     made absolute against ``base_dir``, or the current directory. A
     ``file://`` URI naming a host other than ``localhost`` (or, on Windows,
     a drive), and any other ``file:`` or ``local:`` spelling, raise
@@ -231,13 +234,44 @@ def _plain_local_path(location: str, base_dir: str | None) -> str:
                 f"Unsupported file URI {location}: a host ({host}) is not "
                 "supported; use a local path."
             )
-        location = local_path(location)
+        location = _file_uri_path(location)
     elif location.startswith(("file:", "local:")):
         raise ValueError(
             f"Unsupported local URI {location}: use a file:// URI or a plain path."
         )
     base = base_dir or os.getcwd()
     return os.path.abspath(os.path.join(base, os.path.expanduser(location)))
+
+
+_WINDOWS_DRIVE_PATH = re.compile(r"/[A-Za-z]:")
+"""A drive after the empty authority of ``file:///C:/...``."""
+
+
+def _file_uri_path(uri: str) -> str:
+    """The local path a ``file://`` URI names.
+
+    A URI spelled as :func:`to_uri` or ``Path.as_uri()`` writes it (with
+    or without ``localhost``) is decoded (see ``local_path``). Any other
+    spelling, such as a log listing's ``file://`` prefix on a path as
+    written, is taken as written: decoding it could drop a ``#`` or ``?``
+    part or turn ``%41`` into ``A`` and so name another log's directory.
+    """
+    path = uri.removeprefix("file://")
+    if path.startswith("localhost/"):
+        path = path.removeprefix("localhost")
+    decoded = local_path(uri)
+    if f"file://{path}" in (to_uri(decoded), _as_uri(decoded)):
+        return decoded
+    if os.name == "nt" and _WINDOWS_DRIVE_PATH.match(path):
+        path = path.removeprefix("/")
+    return path
+
+
+def _as_uri(path: str) -> str | None:
+    try:
+        return Path(path).as_uri()
+    except ValueError:
+        return None
 
 
 def eval_shards_dir(log_location: str) -> str:

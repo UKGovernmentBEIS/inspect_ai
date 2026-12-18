@@ -1053,6 +1053,23 @@ async def test_delete_refuses_local_uri_before_deleting(
     assert staging.is_dir()
 
 
+@pytest.mark.parametrize("step", ["lookup", "provision"])
+async def test_lookup_and_provisioning_refuse_local_uri(
+    tmp_path: Path, step: str
+) -> None:
+    """The resume lookup and provisioning take a plain path, not a local URI.
+
+    Nothing is created before the refusal.
+    """
+    eval_dir = tmp_path / "a b.checkpoints"
+    with pytest.raises(ValueError, match="local URI"):
+        if step == "lookup":
+            await resolve_resume_checkpoint(eval_dir.as_uri(), "s", 0)
+        else:
+            await ensure_sample_checkpoints_dir(eval_dir.as_uri(), "s", 0)
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize("log_name", ["x.eval", "..eval"])
 async def test_local_delete_leaves_staging_alone(tmp_path: Path, log_name: str) -> None:
     """Deleting a local sample dir neither computes nor clears staging.
