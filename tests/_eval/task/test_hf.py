@@ -1447,14 +1447,23 @@ def test_hf_task_refuses_template_fields_with_steps(
         _hf_tasks(monkeypatch, tmp_path, solvers, scorers)
 
 
-@pytest.mark.parametrize("field", ["{row[name]}", "{a[/b]}"])
-def test_hf_task_refusal_prints_the_field_in_the_cli(monkeypatch, tmp_path, field):
+@pytest.mark.parametrize(
+    "field", ["{row[name]}", "{a[/b]}", "{a[:smile:]}", "{a\\[0]}"]
+)
+def test_hf_task_refusal_prints_the_field_as_written(
+    monkeypatch, tmp_path, capsys, field
+):
     import io
 
     import rich
     from rich.console import Console
 
-    from inspect_ai._util.error import PrerequisiteError, exception_hook
+    from inspect_ai._cli.eval import _json_prerequisite_errors_to_stderr
+    from inspect_ai._util.error import (
+        PrerequisiteError,
+        SilentException,
+        exception_hook,
+    )
 
     with pytest.raises(PrerequisiteError) as ex:
         _hf_tasks(
@@ -1463,11 +1472,44 @@ def test_hf_task_refusal_prints_the_field_in_the_cli(monkeypatch, tmp_path, fiel
             [{"name": "prompt_template", "args": {"template": f"{field} {{prompt}}"}}],
             [{"name": "match"}],
         )
+    expected = f"replacement field '{field}' has an attribute or index step"
+    assert expected in str(ex.value)
+    assert expected in ex.value.message
+
+    # default, plain and log displays
     output = io.StringIO()
     monkeypatch.setattr(rich, "_console", Console(file=output, width=1000))
     exception_hook()(PrerequisiteError, ex.value, None)
-    printed = output.getvalue()
-    assert f"replacement field '{field}' has an attribute or index step" in printed
+    assert expected in output.getvalue()
+
+    # --display none
+    monkeypatch.setattr(rich, "_console", Console(file=output, quiet=True))
+    capsys.readouterr()
+    exception_hook()(PrerequisiteError, ex.value, None)
+    assert expected in capsys.readouterr().err
+
+    # --json
+    with pytest.raises(SilentException):
+        with _json_prerequisite_errors_to_stderr(True):
+            raise ex.value
+    assert expected in capsys.readouterr().err
+
+
+def test_prerequisite_error_markup_still_renders(monkeypatch):
+    import io
+
+    import rich
+    from rich.console import Console
+
+    from inspect_ai._util.error import PrerequisiteError, exception_hook
+
+    output = io.StringIO()
+    monkeypatch.setattr(rich, "_console", Console(file=output, width=1000))
+    exception_hook()(
+        PrerequisiteError, PrerequisiteError("[bold]Install x[/bold]"), None
+    )
+    assert "Install x" in output.getvalue()
+    assert "[bold]" not in output.getvalue()
 
 
 def test_hf_task_refuses_a_template_that_does_not_parse(monkeypatch, tmp_path):
