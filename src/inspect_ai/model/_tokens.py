@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 from typing import Awaitable, Callable
 
 from inspect_ai._util.content import (
@@ -13,8 +15,16 @@ from inspect_ai._util.content import (
     ContentToolUse,
     ContentVideo,
 )
+from inspect_ai._util.logger import warn_once
 from inspect_ai._util.url import is_data_uri
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageAssistant
+
+logger = logging.getLogger(__name__)
+
+# Set once loading the tiktoken encoding has failed (e.g. offline host with
+# an empty cache), so later calls estimate directly instead of retrying a
+# download that times out on every token count.
+_o200k_load_failed = False
 
 # Type alias for media content
 MediaContent = ContentImage | ContentAudio | ContentVideo | ContentDocument
@@ -112,12 +122,34 @@ def count_text_tokens(text: str) -> int:
     100k-150k vocabularies, so o200k_base systematically undercounts by ~10%.
     We add a 10% buffer since undercounting is worse than overcounting when
     this is used as a trigger for context compaction.
-    """
-    import tiktoken
 
-    enc = tiktoken.get_encoding("o200k_base")
-    token_count = len(enc.encode(text, disallowed_special=()))
-    return max(1, int(token_count * 1.1))
+    tiktoken downloads the o200k_base BPE file on first use, so on a host
+    without egress (and an empty tiktoken cache) loading the encoding fails.
+    Token counting is an estimate for compaction and mock-model usage, so
+    fall back to a conservative byte-based estimate instead of failing the
+    evaluation: roughly 3 UTF-8 bytes per token overcounts English text
+    (~4 characters per token) and counts CJK text at about one token per
+    character (3 bytes each).
+    """
+    global _o200k_load_failed
+    if not _o200k_load_failed:
+        try:
+            import tiktoken
+
+            enc = tiktoken.get_encoding("o200k_base")
+        except Exception as ex:
+            _o200k_load_failed = True
+            warn_once(
+                logger,
+                "Could not load the tiktoken o200k_base encoding "
+                f"({type(ex).__name__}); estimating token counts from text "
+                "length instead. Pre-populate the tiktoken cache "
+                "(TIKTOKEN_CACHE_DIR) for exact counts on offline hosts.",
+            )
+        else:
+            token_count = len(enc.encode(text, disallowed_special=()))
+            return max(1, int(token_count * 1.1))
+    return max(1, math.ceil(len(text.encode("utf-8", errors="replace")) / 3))
 
 
 def count_media_tokens(media: MediaContent) -> int:
