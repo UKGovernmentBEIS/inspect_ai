@@ -198,7 +198,10 @@ def _match_text_at_number_boundary(
 
 # Keep the code list explicit. Treating any three letters as currency
 # would reject ordinary answers such as "it was 5 million".
-_CURRENCY_CODE = r"(?:USD|EUR|GBP|JPY|CNY|INR|KRW|CAD|AUD|NZD|SGD|HKD)"
+_CURRENCY_CODE = (
+    r"(?:USD|EUR|GBP|CHF|JPY|CNY|INR|KRW|CAD|AUD|NZD|SGD|HKD|"
+    r"BRL|MXN|SEK|NOK|DKK|ZAR)"
+)
 _CURRENCY_PREFIX = re.compile(
     r"(?P<minus>(?<![A-Za-z\d%°])-)?"
     rf"(?:\b{_CURRENCY_CODE}|[A-Za-z]{{0,3}}\$|(?P<symbol>[^\w\s]))\Z",
@@ -237,6 +240,9 @@ def _starts_with_amount(text: str) -> bool:
 def _strip_punctuation_keep_sign(s: str, keep_currency: bool) -> str:
     """Trim enclosing punctuation without splitting a signed or decimal number."""
     s = s.translate(_MINUS_TO_ASCII)
+    # A closing math delimiter must not consume the next currency prefix
+    # in an answer such as "$-5 million or $5 million".
+    s = re.sub(r"^(\${1,2})(-\.?\d[^$\r\n]*)(?<![\s\\])\1(?!\$|\.?\d)", r"\2", s)
 
     def currency_prefix(m: re.Match[str]) -> str:
         if unicodedata.category(m["symbol"]) != "Sc":
@@ -253,6 +259,14 @@ def _strip_punctuation_keep_sign(s: str, keep_currency: bool) -> str:
         r"(?P<em>\*\*?|__?)?(?P<amount>\.?\d+(?:[.,]\d+)*)(?P=em)?",
         currency_prefix,
         s,
+    )
+    # Emphasis can enclose just the code or the whole amount. Resolve it
+    # before comma removal so the prefix check still sees the minus.
+    s = re.sub(
+        rf"(?<!\w)(\*\*?|__?)(-?{_CURRENCY_CODE})\1?(?=\s*[*_]*\.?\d)",
+        r"\2",
+        s,
+        flags=re.I,
     )
     s = re.sub(r"(?<=-)(?:\*\*?|__?)(?=\.?\d)", "", s)
     s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
