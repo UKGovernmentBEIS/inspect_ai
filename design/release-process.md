@@ -158,10 +158,15 @@ workspace, runs the viewer's checks and `prepublishOnly`, and uploads the
 packed tarball. Each publish job only checks the downloaded files against the
 release tag and uploads them; neither builds anything or installs the
 project's dependencies. A tarball publish runs no npm lifecycle scripts.
-The npm publish job also refuses a tarball with a member outside `package/`,
+The npm publish job refuses an artifact that holds anything besides one
+regular `.tgz` file, copies that file to a fixed path of its own, and checks
+and publishes the copy. It also refuses a tarball with a member outside `package/`,
 a `..` component, a duplicate member or a second `package.json`, and a
-manifest that sets `publishConfig` or `tag`; it always passes the npm
-registry to `npm publish`.
+manifest that sets `publishConfig` or `tag`. Before publishing, it runs the
+same `npm publish` with `--dry-run --json` and stops unless npm reports the
+checked name and version. Both runs pass the npm registry as `--registry` and
+as `--@meridianlabs:registry`, which takes precedence over a scoped registry
+in `publishConfig`.
 
 Trusted publishers: PyPI matches the workflow file that runs the publishing
 job, so `release.yml` and `publish.yml` each need a PyPI publisher. npm matches

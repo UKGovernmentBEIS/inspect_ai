@@ -38,6 +38,11 @@ that work right now. PRs against a deferred issue are closed automatically —
 comment on the issue with new evidence or demand if you think it should be
 revisited.
 
+Issues labeled `maintainer-only` are work we want done but have reserved for
+a maintainer, usually because it touches a design or an area we need to own
+directly. PRs against a `maintainer-only` issue are closed automatically; use
+cases and evidence are still welcome as comments on the issue.
+
 **Why:** like most open-source projects, we now receive a large volume of
 unrequested, often agent-generated PRs. Reviewing a PR is time-consuming;
 agreeing on a direction in an issue first is much easier. This policy spends
@@ -52,9 +57,12 @@ can't merge.
    failing test that ordinary use reaches — makes acceptance much more
    likely.
 3. **Maintainers triage frequently** and aim to decide within 7 days: the issue
-   is labeled `accepted`, labeled `deferred`, closed as "not planned", or
-   redirected to the extension ecosystem (see below). See
-   [What we accept](#what-we-accept) for how we decide.
+   is labeled `accepted`, labeled `maintainer-only`, labeled `deferred`,
+   closed as "not planned", or redirected to the extension ecosystem (see
+   below). See [What we accept](#what-we-accept) for how we decide. If we
+   can't decide without more from you, the issue is labeled `needs-info` with
+   a comment saying what's missing; it goes back into triage when you reply,
+   and may be closed if there is no reply after 30 days.
 4. Once your issue is `accepted`, comment to claim it, then open a PR that
    references it (`Fixes #NNN`).
 

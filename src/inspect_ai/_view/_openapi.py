@@ -57,7 +57,7 @@ def build_openapi_schema(app: FastAPI) -> dict[str, Any]:
     Returns:
         OpenAPI schema dict with post-processing applied.
     """
-    import fastapi._compat as fastapi_compat
+    import fastapi._compat as fastapi_compat  # noqa: PLC2701  # fastapi has no public option for the JSON schema generator; it is patched where fastapi looks it up so the schema uses our required-field rules
     import fastapi.openapi.utils as openapi_utils
     from fastapi.openapi.utils import get_openapi
 

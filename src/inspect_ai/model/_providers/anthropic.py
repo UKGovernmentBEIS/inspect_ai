@@ -484,6 +484,78 @@ class _ContinuationChain:
         )
 
 
+def _copy_metadata_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: _copy_metadata_value(v) for k, v in mapping.items()}
+
+
+def _copy_metadata_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return _copy_metadata_mapping(value)
+    if isinstance(value, list):
+        return [_copy_metadata_value(item) for item in value]
+    return deepcopy(value)
+
+
+def _merge_output_metadata(
+    head: Mapping[str, Any] | None, tail: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """Merge head and tail `ModelOutput.metadata` across a `pause_turn` chain."""
+    if not head:
+        return _copy_metadata_mapping(tail) if tail else None
+    if not tail:
+        return _copy_metadata_mapping(head)
+    return _merge_metadata_mapping(head, tail, merge_extra_body=True)
+
+
+def _merge_metadata_mapping(
+    head: Mapping[str, Any],
+    tail: Mapping[str, Any],
+    *,
+    merge_extra_body: bool = False,
+) -> dict[str, Any]:
+    """Merge two metadata mappings, preserving insertion order and copy isolation."""
+    merged: dict[str, Any] = {}
+    for key in dict.fromkeys((*head, *tail)):
+        if key not in tail:
+            merged[key] = _copy_metadata_value(head[key])
+        elif key not in head:
+            merged[key] = _copy_metadata_value(tail[key])
+        else:
+            head_val = head[key]
+            tail_val = tail[key]
+            if (
+                merge_extra_body
+                and key == EXTRA_BODY
+                and isinstance(head_val, Mapping)
+                and isinstance(tail_val, Mapping)
+            ):
+                merged[key] = _merge_metadata_mapping(head_val, tail_val)
+            else:
+                merged[key] = _merge_metadata_value(key, head_val, tail_val)
+    return merged
+
+
+def _merge_metadata_value(key: str, head_val: Any, tail_val: Any) -> Any:
+    """Resolve a metadata key present in both head and tail turns."""
+    # Preserve non-None head values when the tail explicitly sends null (e.g.
+    # "diagnostics": null), while letting falsy values (False, 0, "", {}) win.
+    if tail_val is None:
+        return _copy_metadata_value(head_val)
+    if head_val is None:
+        return _copy_metadata_value(tail_val)
+    if isinstance(head_val, list) and isinstance(tail_val, list):
+        return [_copy_metadata_value(item) for item in (*head_val, *tail_val)]
+    if (
+        key == "diagnostics"
+        and isinstance(head_val, Mapping)
+        and isinstance(tail_val, Mapping)
+        and head_val.get("cache_miss_reason") is not None
+        and tail_val.get("cache_miss_reason") is None
+    ):
+        return _copy_metadata_value(head_val)
+    return _copy_metadata_value(tail_val)
+
+
 @dataclass
 class _SampleCacheTtlState:
     last_cached_request_start: float
@@ -1540,6 +1612,10 @@ class AnthropicAPI(ModelAPI):
             # re-key the head message's spans under the tail message id
             merge_server_tool_spans(
                 head_model_output.message.id, tail_model_output.message.id
+            )
+
+            tail_model_output.metadata = _merge_output_metadata(
+                head_model_output.metadata, tail_model_output.metadata
             )
 
             # TODO:

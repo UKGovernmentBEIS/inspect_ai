@@ -3572,8 +3572,8 @@ def test_rescore_has_no_findings(
     The matrix runs one rescore without --stream.
 
     Each check lists each rescore and the original results. After append,
-    overwrite, overwrite, the append's marker is left and the first
-    overwrite's is not, so nothing names the append's.
+    overwrite, overwrite, only the last overwrite's marker is left, and the
+    earlier two rescores are still listed.
     """
     for action in actions:
         rescore(
@@ -3633,9 +3633,9 @@ def test_rescore_without_store_has_findings(
 ) -> None:
     """`inspect score` without the store option: the rescore is not stored.
 
-    `inspect score` writes the sample's events again in span order, with the
-    new scorers span in place of the old one, so the events differ. The
-    eval's own scorer (`includes`) gives the same scores and results.
+    `inspect score` replaces the old scorers span with the new one, so the
+    events differ. The eval's own scorer (`includes`) gives the same scores and
+    results.
     """
     rescore(clean_run.location, "overwrite", store=None, scorer=scorer)
     log = read_eval_log(clean_run.location)
@@ -4340,7 +4340,9 @@ def test_newer_record_version_is_finding(
 
 STORE_V1 = Path(__file__).parent / "test_tamper_evident_store_v1"
 """Version 1 store records (under ``store/``) and the .eval file of an
-honest eval with one sample, rescored once (append)."""
+honest eval with one sample, rescored once (append). The records are as
+first saved; in the .eval file, the appended events point at the kept
+``scorers`` span, as an append writes them."""
 
 
 def test_store_version_1_has_no_findings(

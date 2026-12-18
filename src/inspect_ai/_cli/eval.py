@@ -47,7 +47,7 @@ from inspect_ai._util.generate_config_args import (
 )
 from inspect_ai._util.samples import parse_sample_id, parse_samples_limit
 from inspect_ai.approval._policy import ApprovalPolicyConfig
-from inspect_ai.log import IncompleteAction
+from inspect_ai.log import EEEOptions, IncompleteAction
 from inspect_ai.log._file import log_file_info
 from inspect_ai.log._log import EvalConfig, EvalLog
 from inspect_ai.model import GenerateConfig, GenerateConfigArgs, Model
@@ -74,6 +74,7 @@ from .util import (
     int_bool_or_str_flag_callback,
     int_bool_or_str_retry_flag_callback,
     int_or_bool_flag_callback,
+    log_convert_options,
     parse_cli_config,
     parse_model_role_bindings,
     parse_model_role_cli_args,
@@ -145,9 +146,13 @@ ADAPTIVE_CONNECTIONS_HELP = (
 MAX_RETRIES_HELP = (
     "Maximum number of times to retry model API requests (defaults to unlimited)"
 )
+MAX_TRANSIENT_RETRIES_HELP = (
+    "Maximum retries per model request for transient failures, excluding rate limits. "
+    "The overall --max-retries limit still applies."
+)
 TIMEOUT_HELP = "Model API request timeout in seconds (defaults to no timeout)"
-ATTEMPT_TIMEOUT_HELP = "Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries)."
-STREAM_IDLE_TIMEOUT_HELP = "Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries). Setting it requests streaming; it has no effect on calls that do not stream."
+ATTEMPT_TIMEOUT_HELP = "Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries and max_transient_retries)."
+STREAM_IDLE_TIMEOUT_HELP = "Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries and max_transient_retries). Setting it requests streaming; it has no effect on calls that do not stream."
 CACHE_HELP = "Policy for caching of model generations. Specify --cache to cache with 7 day expiration (7D). Specify a duration (e.g. 1h, 3D, 6M) to set the expiration. Supported units are s, m, h, D, W, M, and Y. Alternatively, pass the path to a YAML or JSON file containing a `CachePolicy` configuration."
 BATCH_HELP = "Batch requests together to reduce API calls when using a model that supports batching (by default, no batching). Specify --batch to batch with default configuration,  specify a batch size e.g. `--batch=1000` to configure batches of 1000 requests, or pass the file path to a YAML or JSON config file with batch configuration."
 CHECKPOINT_HELP = "Periodically checkpoint sample state so the eval can be resumed via `inspect eval retry`. Specify --checkpoint for the default (every 500k tokens), --checkpoint=token:N{k,m,b} / time:N{s,m,h,d} / turn:N / manual for a shorthand trigger, or pass a YAML/JSON file path for a full CheckpointConfig."
@@ -642,6 +647,12 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         envvar="INSPECT_EVAL_MAX_RETRIES",
     )
     @click.option(
+        "--max-transient-retries",
+        type=int,
+        help=MAX_TRANSIENT_RETRIES_HELP,
+        envvar="INSPECT_EVAL_MAX_TRANSIENT_RETRIES",
+    )
+    @click.option(
         "--timeout", type=int, help=TIMEOUT_HELP, envvar="INSPECT_EVAL_TIMEOUT"
     )
     @click.option(
@@ -1071,6 +1082,7 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         envvar="INSPECT_LOG_LEVEL_TRANSCRIPT",
         help=f"Set the log level of the transcript (defaults to '{DEFAULT_LOG_LEVEL_TRANSCRIPT}')",
     )
+    @log_convert_options
     @common_options
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> click.Context:
@@ -1270,6 +1282,7 @@ def _eval_command_impl(
     sample_shuffle: int | None,
     generate_config: str | None,
     max_retries: int | None,
+    max_transient_retries: int | None,
     timeout: int | None,
     attempt_timeout: int | None,
     stream_idle_timeout: int | None,
@@ -1333,6 +1346,8 @@ def _eval_command_impl(
     log_refusals: bool | None,
     log_buffer: int | None,
     log_shared: int | None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None,
+    log_convert_dir: str | None,
     no_score: bool | None,
     no_score_display: bool | None,
     log_format: Literal["eval", "json"] | None,
@@ -1434,6 +1449,8 @@ def _eval_command_impl(
         log_refusals=log_refusals,
         log_buffer=log_buffer,
         log_shared=log_shared,
+        log_convert=log_convert,
+        log_convert_dir=log_convert_dir,
         no_score=no_score,
         no_score_display=no_score_display,
         acp_server=acp_server,
@@ -1467,7 +1484,7 @@ def _eval_command_impl(
     "--retry-attempts",
     type=int,
     help="Maximum number of retry attempts before giving up (defaults to 10).",
-    envvar="INSPECT_EVAL_RETRY_ATTEMPS",
+    envvar=["INSPECT_EVAL_RETRY_ATTEMPTS", "INSPECT_EVAL_RETRY_ATTEMPS"],
 )
 @click.option(
     "--retry-immediate/--no-retry-immediate",
@@ -1604,6 +1621,7 @@ def eval_set_command(
     sample_shuffle: int | None,
     generate_config: str | None,
     max_retries: int | None,
+    max_transient_retries: int | None,
     timeout: int | None,
     attempt_timeout: int | None,
     stream_idle_timeout: int | None,
@@ -1667,6 +1685,8 @@ def eval_set_command(
     log_refusals: bool | None,
     log_buffer: int | None,
     log_shared: int | None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None,
+    log_convert_dir: str | None,
     no_score: bool | None,
     no_score_display: bool | None,
     bundle_dir: str | None,
@@ -1787,6 +1807,8 @@ def eval_set_command(
             log_refusals=log_refusals,
             log_buffer=log_buffer,
             log_shared=log_shared,
+            log_convert=log_convert,
+            log_convert_dir=log_convert_dir,
             no_score=no_score,
             no_score_display=no_score_display,
             acp_server=acp_server,
@@ -2210,6 +2232,8 @@ def eval_exec(
     log_refusals: bool | None,
     log_buffer: int | None,
     log_shared: int | None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None,
+    log_convert_dir: str | None,
     no_score: bool | None,
     no_score_display: bool | None,
     is_eval_set: bool = False,
@@ -2389,6 +2413,8 @@ def eval_exec(
             log_refusals=log_refusals,
             log_buffer=log_buffer,
             log_shared=log_shared,
+            log_convert=log_convert,
+            log_convert_dir=log_convert_dir,
             score=score,
             score_display=score_display,
             acp_server=acp_server,
@@ -2805,6 +2831,12 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
 @click.option(
     "--max-retries", type=int, help=MAX_RETRIES_HELP, envvar="INSPECT_EVAL_MAX_RETRIES"
 )
+@click.option(
+    "--max-transient-retries",
+    type=int,
+    help=MAX_TRANSIENT_RETRIES_HELP,
+    envvar="INSPECT_EVAL_MAX_TRANSIENT_RETRIES",
+)
 @click.option("--timeout", type=int, help=TIMEOUT_HELP, envvar="INSPECT_EVAL_TIMEOUT")
 @click.option(
     "--attempt-timeout",
@@ -2902,6 +2934,7 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
     help='Values for headers and model arguments the log has redacted in a model role, e.g. --model-role grader="{model: openai/gpt-6-luna, extra_headers: {X-Api-Key: value}}". Nothing else about the role is changed. Not supported for a role with more than one model.',
 )
 @scanner_options
+@log_convert_options
 @common_options
 def eval_retry_command(
     log_files: tuple[str, ...],
@@ -2926,6 +2959,8 @@ def eval_retry_command(
     log_refusals: bool | None,
     log_buffer: int | None,
     log_shared: int | None,
+    log_convert: list[Literal["atif"] | EEEOptions] | None,
+    log_convert_dir: str | None,
     no_score: bool | None,
     no_score_display: bool | None,
     acp_server: bool | int | str | None,
@@ -2933,6 +2968,7 @@ def eval_retry_command(
     max_connections: int | None,
     adaptive_connections: str | None,
     max_retries: int | None,
+    max_transient_retries: int | None,
     timeout: int | None,
     attempt_timeout: int | None,
     stream_idle_timeout: int | None,
@@ -3091,12 +3127,15 @@ def eval_retry_command(
                 log_refusals=log_refusals,
                 log_buffer=log_buffer,
                 log_shared=log_shared,
+                log_convert=log_convert,
+                log_convert_dir=log_convert_dir,
                 score=score,
                 score_display=score_display,
                 acp_server=acp_server,
                 ctl_server=ctl_server,
                 scanner=eval_scanner,
                 max_retries=max_retries,
+                max_transient_retries=max_transient_retries,
                 timeout=timeout,
                 attempt_timeout=attempt_timeout,
                 stream_idle_timeout=stream_idle_timeout,

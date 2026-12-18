@@ -126,8 +126,8 @@ class TaskScreenApp(App[TR]):
     def _watch_app_focus(self, focus: bool) -> None:
         super()._watch_app_focus(focus)
 
-        if focus and self.app._driver:
-            textual_enable_mouse_support(self.app._driver)
+        if focus and self.app._driver:  # noqa: SLF001  # textual has no public accessor for the app driver; without re-enabling mouse support on it, mouse input is lost in VS Code
+            textual_enable_mouse_support(self.app._driver)  # noqa: SLF001  # textual has no public accessor for the app driver; without re-enabling mouse support on it, mouse input is lost in VS Code
 
     def run_app(self, main: Callable[[], Awaitable[TR]]) -> TaskScreenResult[TR]:
         self._worker = self.run_worker(main(), start=False, exit_on_error=False)
@@ -164,7 +164,7 @@ class TaskScreenApp(App[TR]):
         # initialisation, in that case return early, which will enable delivery of
         # the worker error event and standard exit control flow
         while not self._on_load_app.is_set():
-            if len(self.workers._workers) == 0:
+            if len(self.workers._workers) == 0:  # noqa: SLF001  # dec-17-2026 baseline
                 return
             await anyio.sleep(0.1)
 
@@ -239,8 +239,8 @@ class TaskScreenApp(App[TR]):
 
         # enable mouse support (this broke in textual 2.0 when running in VS Code
         # however is fixed in textual 2.1)
-        assert self.app._driver
-        textual_enable_mouse_support(self.app._driver)
+        assert self.app._driver  # noqa: SLF001  # dec-17-2026 baseline
+        textual_enable_mouse_support(self.app._driver)  # noqa: SLF001  # dec-17-2026 baseline
 
         try:
             yield TextualTaskScreen(self)
