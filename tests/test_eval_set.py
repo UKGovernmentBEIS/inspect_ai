@@ -22,11 +22,13 @@ import anyio
 import pytest
 from test_helpers.buffer import simulate_crashed_buffer_db
 from test_helpers.utils import (
+    changing_named_scorer_failing_once_task,
     failing_solver,
     failing_task,
     failing_task_deterministic,
     identity_solver,
     keyboard_interrupt,
+    named_scorers_failing_once_task,
     skip_if_no_package,
     skip_if_trio,
     sleep_for_solver,
@@ -115,6 +117,7 @@ from inspect_ai.scorer import (
     Scorer,
     Target,
     exact,
+    match,
     mean,
     metric,
     scorer,
@@ -189,6 +192,153 @@ def test_eval_set_leaves_the_callers_model_context_unchanged(tmp_path: Path) -> 
     assert active_model() is before_model
     assert model_roles() is before_roles
     assert active_generate_config() is before_config
+
+
+@pytest.mark.parametrize("retry_immediate", [False, True])
+def test_eval_set_retry_keeps_dict_score_names(
+    tmp_path: Path, retry_immediate: bool
+) -> None:
+    """A retried task names reused and rerun samples' scores for its dict keys."""
+    marker = tmp_path / "failed"
+    success, logs = eval_set(
+        tasks=named_scorers_failing_once_task(str(marker)),
+        log_dir=str(tmp_path / "logs"),
+        retry_attempts=2,
+        retry_wait=0.1,
+        retry_immediate=retry_immediate,
+        model="mockllm/model",
+    )
+    assert success
+    assert marker.exists()
+
+    log = read_eval_log(logs[0].location)
+    assert log.status == "success"
+    assert log.samples is not None and log.results is not None
+    assert log.eval.scorers is not None
+    assert [(s.id, list(s.scores or {})) for s in log.samples] == [
+        (1, ["strict", "loose"]),
+        (2, ["strict", "loose"]),
+    ]
+    assert [s.name for s in log.results.scores] == ["strict", "loose"]
+    assert [(s.name, s.score_name) for s in log.eval.scorers] == [
+        ("match", "strict"),
+        ("includes", "loose"),
+    ]
+
+
+@pytest.mark.parametrize("retry_immediate", [False, True])
+def test_eval_set_retry_attributes_reused_named_scores_to_their_scorer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_immediate: bool
+) -> None:
+    """A reused score under a chosen name names its scorer, as a rerun sample's does."""
+    import inspect_ai._eval.task.run as run_mod
+
+    captured: list[list[dict[str, Any]]] = []
+    orig = getattr(run_mod, "eval_results")
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        scores = kwargs.get("scores", args[1] if len(args) > 1 else None)
+        captured.append(list(scores or []))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(run_mod, "eval_results", spy)
+
+    success, _ = eval_set(
+        tasks=named_scorers_failing_once_task(str(tmp_path / "failed")),
+        log_dir=str(tmp_path / "logs"),
+        retry_attempts=2,
+        retry_wait=0.1,
+        retry_immediate=retry_immediate,
+        model="mockllm/model",
+    )
+    assert success
+
+    attributed = {
+        (ss.sample_id, name): ss.scorer
+        for sample_scores in captured[-1]
+        for name, ss in sample_scores.items()
+    }
+    assert attributed == {
+        (1, "strict"): "match",
+        (1, "loose"): "includes",
+        (2, "strict"): "match",
+        (2, "loose"): "includes",
+    }
+
+
+def test_eval_set_resume_attributes_reused_named_score_to_the_scorer_that_produced_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resumed eval set names the prior run's scorer for a score it reuses."""
+    import inspect_ai._eval.task.run as run_mod
+
+    captured: list[list[dict[str, Any]]] = []
+    orig = getattr(run_mod, "eval_results")
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        scores = kwargs.get("scores", args[1] if len(args) > 1 else None)
+        captured.append(list(scores or []))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(run_mod, "eval_results", spy)
+
+    marker = str(tmp_path / "failed")
+    success, _ = eval_set(
+        tasks=changing_named_scorer_failing_once_task(marker),
+        log_dir=str(tmp_path / "logs"),
+        retry_attempts=0,
+        model="mockllm/model",
+    )
+    assert not success
+    captured.clear()
+
+    # the task is made again, now with `includes()` behind `primary`
+    success, _ = eval_set(
+        tasks=changing_named_scorer_failing_once_task(marker),
+        log_dir=str(tmp_path / "logs"),
+        retry_attempts=0,
+        model="mockllm/model",
+    )
+    assert success
+
+    attributed = {
+        (ss.sample_id, name): ss.scorer
+        for sample_scores in captured[-1]
+        for name, ss in sample_scores.items()
+    }
+    assert attributed == {(1, "primary"): "match", (2, "primary"): "includes"}
+
+
+@pytest.mark.parametrize("retry_immediate", [False, True])
+def test_eval_set_retry_keeps_task_with_score_names(
+    tmp_path: Path, retry_immediate: bool
+) -> None:
+    """A retried task keeps names applied with `task_with()` outside the task function."""
+    success, logs = eval_set(
+        tasks=task_with(
+            named_scorers_failing_once_task(str(tmp_path / "failed")),
+            scorer={"override1": match(), "override2": includes()},
+        ),
+        log_dir=str(tmp_path / "logs"),
+        retry_attempts=2,
+        retry_wait=0.1,
+        retry_immediate=retry_immediate,
+        model="mockllm/model",
+    )
+    assert success
+
+    log = read_eval_log(logs[0].location)
+    assert log.samples is not None and log.results is not None
+    assert log.eval.scorers is not None
+    assert [(s.id, list(s.scores or {})) for s in log.samples] == [
+        (1, ["override1", "override2"]),
+        (2, ["override1", "override2"]),
+    ]
+    assert [s.name for s in log.results.scores] == ["override1", "override2"]
+    assert [(s.name, s.score_name) for s in log.eval.scorers] == [
+        ("match", "override1"),
+        ("includes", "override2"),
+    ]
 
 
 @pytest.mark.slow
