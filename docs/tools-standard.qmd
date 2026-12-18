@@ -14,7 +14,7 @@ The `web_search()` tool provides models the ability to enhance their context win
 
 -   Internal providers: `"openai"`, `"anthropic"`, `"gemini"`, `"grok"`, `"mistral"`, `"perplexity"`, and `"openrouter"` - these use the model's built-in search capability and do not require separate API keys. These work only for their respective model provider (e.g. the "openai" search provider works only for `openai/*` models).
 
--   External providers: `"tavily"`, `"exa"`, and `"google"`. These are external services that work with any model and require separate accounts and API keys. Note that "google" is different from "gemini" - "google" refers to Google's Programmable Search Engine service, while "gemini" refers to Google's built-in search capability for Gemini models.
+-   External providers: `"tavily"` and `"exa"`. These are external services that work with any model and require separate accounts and API keys.
 
 By default, all internal providers are enabled if there are no external providers defined. If an external provider is defined then you need to explicitly enable internal providers that you want to use.
 
@@ -49,7 +49,6 @@ web_search({"tavily": {"max_results": 5}})
 # multiple providers with options
 web_search({
     "openai": True, 
-    "google": {"num_results": 5}, 
     "tavily": {"max_results": 5}
 })
 ```
@@ -60,7 +59,7 @@ The `web_search()` tool can use OpenAI's built-in search capability when running
 
 For more details on OpenAI's web search parameters, see [OpenAI Web Search Documentation](https://platform.openai.com/docs/guides/tools-web-search?api-mode=responses).
 
-Note that when using the "openai" provider, you should also specify a fallback external provider (like "tavily", "exa", or "google") if you are also running the evaluation with non-OpenAI model.
+Note that when using the "openai" provider, you should also specify a fallback external provider (like "tavily" or "exa") if you are also running the evaluation with non-OpenAI model.
 
 ### Anthropic Options
 
@@ -70,20 +69,18 @@ For more details on Anthropic's web search parameters, see [Anthropic Web Search
 
 On Claude 4.6 and later (except on Vertex), Inspect uses the dynamic filtering tool versions (`web_search_20260209` and `web_fetch_20260209`). Set `type` to `"web_search_20250305"` in the `anthropic` options to use the earlier versions. When `tool_choice` forces `web_search`, Inspect adds `"direct"` to `allowed_callers` unless you set `allowed_callers` yourself.
 
-Note that when using the "anthropic" provider, you should also specify a fallback external provider (like "tavily", "exa", or "google") if you are also running the evaluation with non-Anthropic model.
+Note that when using the "anthropic" provider, you should also specify a fallback external provider (like "tavily" or "exa") if you are also running the evaluation with non-Anthropic model.
 
 ### Gemini Options
 
 The `web_search()` tool can use Google's built-in search capability (called grounding) when running on Gemini 2.0 models and later. This provider does not require any API keys beyond what's needed for the model itself.
 
-This is distinct from the "google" provider (described below), which uses Google's external Programmable Search Engine service and requires separate API keys.
-
 For more details, see [Grounding with Google Search](https://ai.google.dev/gemini-api/docs/grounding).
 
-Note that when using the "gemini" provider, you should also specify a fallback external provider (like "tavily", "exa", or "google") if you are also running the evaluation with non-Gemini models.
+Note that when using the "gemini" provider, you should also specify a fallback external provider (like "tavily" or "exa") if you are also running the evaluation with non-Gemini models.
 
 ::: callout-note
-Gemini 3 and later models can use `web_search("gemini")` alongside other tools. For Gemini 2.x models, Google's search grounding does not support use with other function tools, so Inspect will raise an error if you attempt to combine them. Use an external search provider such as "tavily", "exa", or "google" when you need web search alongside other tools on Gemini 2.x.
+Gemini 3 and later models can use `web_search("gemini")` alongside other tools. For Gemini 2.x models, Google's search grounding does not support use with other function tools, so Inspect will raise an error if you attempt to combine them. Use an external search provider such as "tavily" or "exa" when you need web search alongside other tools on Gemini 2.x.
 :::
 
 ### Grok Options
@@ -96,7 +93,7 @@ web_search({"grok": {"allowed_domains": ["arxiv.org"]}})
 
 For more details, see [Web Search](https://docs.x.ai/developers/tools/web-search).
 
-Note that when using the "grok" provider, you should also specify a fallback external provider (like "tavily", "exa", or "google") if you are also running the evaluation with non-Grok models or with Grok models before Grok 4.
+Note that when using the "grok" provider, you should also specify a fallback external provider (like "tavily" or "exa") if you are also running the evaluation with non-Grok models or with Grok models before Grok 4.
 
 ### Perplexity Options
 
@@ -110,7 +107,7 @@ For all the options, see Perplexity's [Web Search](https://docs.perplexity.ai/do
 
 The model decides whether to search. To make it search, set `tool_choice` to `"any"` or `ToolFunction("web_search")`.
 
-Note that when using the "perplexity" provider, you should also specify a fallback external provider (like "tavily", "exa", or "google") if you are also running the evaluation with non-Perplexity models.
+Note that when using the "perplexity" provider, you should also specify a fallback external provider (like "tavily" or "exa") if you are also running the evaluation with non-Perplexity models.
 
 ### OpenRouter Options
 
@@ -128,7 +125,7 @@ Requests with OpenRouter web search use OpenRouter's Responses API, which return
 
 Inspect's cost, and so `cost_limit`, does not include search fees. For responses that report search usage, the number of searches and OpenRouter's reported cost (which does include them) are recorded in the output metadata as `num_search_queries` and `openrouter_cost`.
 
-Note that when using the "openrouter" provider, you should also specify a fallback external provider (like "tavily", "exa", or "google") if you are also running the evaluation with non-OpenRouter models.
+Note that when using the "openrouter" provider, you should also specify a fallback external provider (like "tavily" or "exa") if you are also running the evaluation with non-OpenRouter models.
 
 ### Tavily Options
 
@@ -164,24 +161,6 @@ Exa supports the following options:
 | `max_connections` | Maximum number of concurrent connections |
 
 For more details, see the [Exa API Documentation](https://docs.exa.ai/reference/answer).
-
-### Google Options
-
-The `web_search()` tool can use [Google Programmable Search Engine](https://programmablesearchengine.google.com/about/) as an external provider. This is different from the "gemini" provider (described above), which uses Google's built-in search capability for Gemini models.
-
-To use the "google" provider you will need to set up your own Google Programmable Search Engine and also enable the [Programmable Search Element Paid API](https://developers.google.com/custom-search/docs/paid_element). Then, ensure that the following environment variables are defined:
-
--   `GOOGLE_CSE_ID` — Google Custom Search Engine ID
--   `GOOGLE_CSE_API_KEY` — Google API key used to enable the Search API
-
-Google supports the following options:
-
-| Option | Description |
-|------------------------------------|------------------------------------|
-| `num_results` | The number of relevant webpages whose contents are returned |
-| `max_provider_calls` | Number of times to retrieve more links in case previous ones were irrelevant (defaults to 3) |
-| `max_connections` | Maximum number of concurrent connections (defaults to 10) |
-| `model` | Model to use to determine if search results are relevant (defaults to the model being evaluated) |
 
 ## Bash and Python {#sec-bash-and-python}
 
