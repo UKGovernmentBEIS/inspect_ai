@@ -292,19 +292,32 @@ def test_backslash_log_name_maps_as_on_main() -> None:
     )
 
 
-def test_parent_segment_resolves_through_a_link_as_the_os_does(
+@pytest.mark.skipif(os.name != "posix", reason="POSIX link traversal")
+def test_parent_segment_is_taken_by_name_only_where_the_os_agrees(
     tmp_path: Path,
 ) -> None:
-    """A ``..`` after a link names the link target's parent, as the OS reads it.
+    """A ``..`` is removed by name only where the OS reads the same directory.
 
-    Restic collapses ``..`` by name, so the path is resolved first and every
-    step reaches the same directory.
+    Restic removes ``..`` by name, so a ``..`` after a link to another place
+    or after a missing directory is refused rather than naming two
+    directories. After a real directory it is removed. A link whose target
+    holds ``::`` is used by its own name.
     """
     (tmp_path / "real" / "sub").mkdir(parents=True)
+    (tmp_path / "logs").mkdir()
     _link_or_skip(tmp_path / "link", tmp_path / "real" / "sub")
-    location = os.path.join(tmp_path, "link", os.pardir, "x.eval")
-    assert eval_checkpoints_dir(location, None) == os.path.join(
-        os.path.realpath(tmp_path / "real"), "x.checkpoints"
+    assert eval_checkpoints_dir(
+        os.path.join(tmp_path, "real", "sub", os.pardir, "x.eval"), None
+    ) == os.path.join(tmp_path, "real", "x.checkpoints")
+    for parent in ("link", "missing"):
+        with pytest.raises(ValueError, match="'..' after a link"):
+            eval_checkpoints_dir(
+                os.path.join(tmp_path, parent, os.pardir, "logs", "x.eval"), None
+            )
+    (tmp_path / "a::b").mkdir()
+    _link_or_skip(tmp_path / "alias", tmp_path / "a::b")
+    assert eval_checkpoints_dir("/logs/x.eval", str(tmp_path / "alias")) == (
+        os.path.join(tmp_path, "alias", "x.checkpoints")
     )
 
 
@@ -1284,35 +1297,61 @@ async def test_file_uri_location_cut_by_a_raw_delimiter_leaves_its_parent_alone(
     assert sorted(p.name for p in parent.iterdir()) == ["keep"]
 
 
-async def test_log_dir_with_a_parent_segment_after_a_link_resumes(
+@pytest.mark.skipif(os.name != "posix", reason="POSIX link traversal")
+async def test_log_dir_with_a_parent_segment_after_a_link_fails_before_the_solver(
     tmp_path: Path,
 ) -> None:
-    """A log dir holding ``..`` after a link checkpoints and resumes in one place.
+    """A log dir holding ``..`` after a link fails the task loudly.
 
-    The log, the checkpoint files and restic's data all go beside the link
-    target's parent, where the OS resolves the log dir.
+    The OS and restic would read it as two directories, so nothing is
+    written beside either.
     """
     real = tmp_path / "real"
     (real / "sub").mkdir(parents=True)
     _link_or_skip(tmp_path / "link", real / "sub")
-    log_dir = os.path.join(tmp_path, "link", os.pardir)
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"]),
+        model="mockllm/model",
+        log_dir=os.path.join(tmp_path, "link", os.pardir),
+    )
+    assert log.status == "error"
+    assert log.error is not None and "'..' after a link" in log.error.message
+    assert not attempts_file.exists()
+    assert not list(tmp_path.rglob("*.checkpoints"))
+
+
+async def test_listed_json_log_whose_checkpoints_cannot_be_named_runs_fresh(
+    tmp_path: Path,
+) -> None:
+    """A prior log whose checkpoints dir cannot be named safely runs fresh.
+
+    The listing names a JSON log in ``logs#1`` with a raw ``#``, which
+    would cut its checkpoints dir's name. The retry copies nothing, runs
+    the sample fresh (so it fails again on its first-run path) and leaves
+    the dir the cut name would give alone.
+    """
+    log_dir = str(tmp_path / "logs#1")
+    neighbor = tmp_path / "logs" / "s__1"
+    neighbor.mkdir(parents=True)
+    (neighbor / "kept").write_text("kept")
     attempts_file = tmp_path / "attempts.txt"
     (log,) = await eval_async(
         _checkpoint_store_task(str(attempts_file), ["s"], ["s"]),
         model="mockllm/model",
         log_dir=log_dir,
+        log_format="json",
     )
     assert log.status == "error"
-    (first,) = real.glob("*.checkpoints")
-    assert list(first.glob("s__1/ckpt-*.json"))
-    assert list(first.glob("s__1/restic/*"))
-    assert not list(tmp_path.glob("*.checkpoints"))
+    (info,) = list_eval_logs(log_dir)
+    assert info.name.startswith("file://") and "logs#1" in info.name
 
-    (retried,) = await eval_retry_async(log, log_dir=log_dir)
-    assert retried.status == "success"
-    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
-    assert sorted(real.glob("*.checkpoints")) == [first]
-    assert not list(tmp_path.glob("*.checkpoints"))
+    (retried,) = await eval_retry_async(info, log_dir=log_dir)
+    # fresh, so the sample takes its failing first-run path again
+    assert retried.status == "error"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s initial None"]
+    assert sorted(p.name for p in (tmp_path / "logs").iterdir()) == ["s__1"]
+    assert (neighbor / "kept").read_text() == "kept"
 
 
 async def test_file_uri_log_dir_keeps_a_uri_like_sample_id_literal(
@@ -1446,6 +1485,47 @@ async def test_retry_refuses_link_at_fresh_sample_dir_before_the_solver(
     assert retried.error is not None and "Refusing to" in retried.error.message
     assert _attempt_lines(attempts_file, "s") == ["s run"]
     assert sorted(p.name for p in outside.iterdir()) == ["keep"]
+
+
+async def test_retry_refusal_in_one_task_leaves_its_sibling_resuming(
+    tmp_path: Path,
+) -> None:
+    """A link in one task's prior checkpoints fails only that task's retry.
+
+    The sibling task in the same retry copies its own checkpoints and
+    resumes; the failed task's solver does not run again.
+    """
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept").write_text("kept")
+    attempts_file = tmp_path / "attempts.txt"
+    log_dir = str(tmp_path / "logs")
+    logs = await eval_async(
+        [
+            _checkpoint_store_task(str(attempts_file), ["a"], ["a"]),
+            _checkpoint_store_task(str(attempts_file), ["b"], ["b"]),
+        ],
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert [log.status for log in logs] == ["error", "error"]
+    log_a = next(log for log in logs if log.eval.dataset.sample_ids == ["a"])
+    log_b = next(log for log in logs if log.eval.dataset.sample_ids == ["b"])
+    planted = Path(eval_checkpoints_dir(log_a.location, None)) / "a__1" / "planted"
+    _link_or_skip(planted, outside)
+
+    retried = await eval_retry_async([log_a, log_b], log_dir=log_dir)
+    by_sample = {
+        log.eval.dataset.sample_ids and log.eval.dataset.sample_ids[0]: log
+        for log in retried
+    }
+    assert by_sample["a"].status == "error"
+    assert by_sample["a"].error is not None
+    assert "it is a link" in by_sample["a"].error.message
+    assert by_sample["b"].status == "success"
+    assert _attempt_lines(attempts_file, "a") == ["a initial None"]
+    assert _attempt_lines(attempts_file, "b") == ["b initial None", "b resume stored-b"]
+    assert sorted(p.name for p in outside.iterdir()) == ["kept"]
 
 
 async def test_eval_checkpoints_location_wins_over_the_task_through_retry(
@@ -1673,8 +1753,9 @@ def _plant_link_between_checkpoints(
 ) -> Solver:
     """Checkpoint, put a link in the sample dir, then fire or open a scope.
 
-    ``at`` is ``repo`` (inside the host repo) or ``commit`` (at the next
-    checkpoint file's name). ``then`` is ``fire`` (a second checkpoint) or
+    ``at`` is ``repo`` (inside the host repo), ``commit`` (at the next
+    checkpoint file's name), or ``sample`` or ``eval`` (the sample or eval
+    checkpoints dir moved under ``outside`` and replaced by a link to it). ``then`` is ``fire`` (a second checkpoint) or
     ``scope`` (a checkpoint span opened without firing). The sample
     records ``continued`` in its store when it gets past that step.
     """
@@ -1683,12 +1764,18 @@ def _plant_link_between_checkpoints(
         async with checkpointer() as cp:
             await cp.checkpoint()
             (sample_dir,) = Path(checkpoints).glob("*.checkpoints/s__1")
-            link = (
-                sample_dir / "ckpt-00002.json"
-                if at == "commit"
-                else sample_dir / "restic" / "host" / "keys" / "planted"
-            )
-            link.symlink_to(Path(outside) / "kept")
+            if at in ("sample", "eval"):
+                root = sample_dir if at == "sample" else sample_dir.parent
+                moved = Path(outside) / "moved"
+                root.rename(moved)
+                root.symlink_to(moved, target_is_directory=True)
+            else:
+                link = (
+                    sample_dir / "ckpt-00002.json"
+                    if at == "commit"
+                    else sample_dir / "restic" / "host" / "keys" / "planted"
+                )
+                link.symlink_to(Path(outside) / "kept")
             _METADATA_READS.append("planted")
             if then == "fire":
                 await cp.checkpoint()
@@ -1702,7 +1789,15 @@ def _plant_link_between_checkpoints(
 
 
 @pytest.mark.parametrize(
-    "then", ["fire_strict", "fire_tolerated", "scope", "fire_strict_commit"]
+    "then",
+    [
+        "fire_strict",
+        "fire_tolerated",
+        "scope",
+        "fire_strict_commit",
+        "fire_strict_sample",
+        "fire_strict_eval",
+    ],
 )
 async def test_checkpoint_refuses_link_put_in_place_after_the_last_one(
     tmp_path: Path, then: str
@@ -1713,8 +1808,10 @@ async def test_checkpoint_refuses_link_put_in_place_after_the_last_one(
     ``fire_tolerated``: with the default failure policy it is recorded and
     the sample continues. ``scope``: opening a span fails the sample before
     it reads checkpoint files. ``fire_strict_commit``: as ``fire_strict``,
-    with the link at the next checkpoint file's name. Nothing more is
-    committed and the link's target is unchanged.
+    with the link at the next checkpoint file's name; ``fire_strict_sample``
+    and ``fire_strict_eval``, with the sample or eval checkpoints dir
+    replaced by a link. Nothing more is committed and the link's target is
+    unchanged.
     """
     try:
         (tmp_path / "probe").symlink_to(tmp_path)
@@ -1743,7 +1840,14 @@ async def test_checkpoint_refuses_link_put_in_place_after_the_last_one(
                     str(checkpoints),
                     str(outside),
                     then.split("_")[0],
-                    "commit" if then.endswith("_commit") else "repo",
+                    next(
+                        (
+                            at
+                            for at in ("commit", "sample", "eval")
+                            if then.endswith(f"_{at}")
+                        ),
+                        "repo",
+                    ),
                 ),
                 checkpoint=CheckpointConfig(
                     checkpoints_location=str(checkpoints),
@@ -1787,7 +1891,9 @@ async def test_checkpoint_refuses_link_put_in_place_after_the_last_one(
     committed = [p.name for p in sample_dir.glob("ckpt-*.json") if not p.is_symlink()]
     assert committed == ["ckpt-00001.json"]
     assert (outside / "kept").read_text() == "kept"
-    assert [p.name for p in outside.iterdir()] == ["kept"]
+    assert sorted(p.name for p in outside.iterdir()) == (
+        ["kept", "moved"] if then.endswith(("_sample", "_eval")) else ["kept"]
+    )
 
 
 @solver

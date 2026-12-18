@@ -7,6 +7,7 @@ import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -339,16 +340,22 @@ async def test_staging_does_not_use_link_at_eval_staging_dir(
 
     if operation == "clear":
         looked_up: list[Path] = []
-        real_lstat = os.lstat
 
-        def lstat(path: str, *args: object, **kwargs: object) -> os.stat_result:
-            looked_up.append(Path(path))
-            return real_lstat(path)
+        def recording(real: Any) -> Any:
+            def lookup(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if isinstance(path, (str, os.PathLike)):
+                    looked_up.append(Path(path))
+                return real(path, *args, **kwargs)
 
-        monkeypatch.setattr(os, "lstat", lstat)
+            return lookup
+
+        for name in ("lstat", "stat", "scandir", "listdir"):
+            monkeypatch.setattr(os, name, recording(getattr(os, name)))
         await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
         monkeypatch.undo()
-        assert sample_dir not in looked_up
+        # nothing inside the eval staging dir is looked up, through a link
+        # or otherwise
+        assert not [p for p in looked_up if sample_dir.parent in p.parents]
     else:
         match = "is a link" if parent == "link" else "not a directory"
         with pytest.raises(UnsafePathError, match=match):
@@ -394,14 +401,34 @@ async def test_staging_refuses_log_name_that_is_not_one_component(
 ) -> None:
     """A log name that would not name its own staging dir is refused.
 
-    Provisioning and clearing both refuse it, and nothing is created.
+    Provisioning refuses it. Clearing has nothing to clear and returns, so
+    a requeue's deletion does not fail the task: the sample fails when it
+    provisions staging. Nothing is created.
     """
     log_location = f"s3://test-bucket/logs/{name}"
     with pytest.raises(ValueError, match="single local path component"):
         await ensure_sample_staging_dir(log_location, "s1", 0)
-    with pytest.raises(ValueError, match="single local path component"):
-        await clear_sample_staging_dir(log_location, "s1", 0)
+    await clear_sample_staging_dir(log_location, "s1", 0)
     assert list(cache_dir.iterdir()) == []
+
+
+async def test_staging_refuses_parent_segment_after_a_link(
+    cache_dir: Path, outside: Path
+) -> None:
+    """A ``..`` after a link in the cache path is refused, as restic would read it by name.
+
+    Clearing returns without looking inside.
+    """
+    (outside / "sub").mkdir()
+    _symlink(cache_dir / "link", outside / "sub")
+    with patch(
+        "inspect_ai.util._checkpoint._layout.staging_dir.inspect_cache_dir",
+        lambda *_, **__: cache_dir / "link" / os.pardir / "cache",
+    ):
+        with pytest.raises(ValueError, match="'..' after a link"):
+            await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0)
+        await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
+    assert sorted(p.name for p in outside.iterdir()) == ["kept", "sub"]
 
 
 @pytest.mark.parametrize(

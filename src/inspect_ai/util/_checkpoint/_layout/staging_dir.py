@@ -27,7 +27,11 @@ import anyio.to_thread
 from inspect_ai._util.appdirs import inspect_cache_dir
 from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import local_path
-from inspect_ai._util.log_layout import is_single_component, log_basename
+from inspect_ai._util.log_layout import (
+    is_single_component,
+    log_basename,
+    resolve_parent_segments,
+)
 from inspect_ai._util.nofollow import UnsafePathError, ensure_dir, is_link
 
 from .._async_fs import check_adoptable_dir
@@ -100,12 +104,16 @@ async def clear_sample_staging_dir(
     staging dir above it is a link, not a directory or (on POSIX) owned by
     another user, nothing is cleared: the sample's staging dir is not
     there, and :func:`ensure_sample_staging_dir` refuses that dir when the
-    sample uses staging.
+    sample uses staging. The same holds for a staging dir name that
+    :func:`ensure_sample_staging_dir` refuses.
     """
+    try:
+        eval_staging_dir = _eval_staging_dir(log_location)
+    except ValueError:
+        # no staging dir can exist under a refused name
+        return
     sample_dir = sample_staging_dir(log_location, sample_id, epoch)
-    await anyio.to_thread.run_sync(
-        _remove_dir_tree, _eval_staging_dir(log_location), sample_dir
-    )
+    await anyio.to_thread.run_sync(_remove_dir_tree, eval_staging_dir, sample_dir)
 
 
 def _remove_dir_tree(parent: str, path: str) -> None:
@@ -158,7 +166,9 @@ def _eval_staging_dir(log_location: str) -> str:
         ValueError: The log's name is not one local path component, so it
             would not name its own dir under the cache; or the staging dir
             holds ``::``, which fsspec reads as a chained URL, so staging
-            metadata would be read from outside the dir the link checks scan.
+            metadata would be read from outside the dir the link checks scan;
+            or it has a ``..`` that restic and the OS would read differently
+            (see ``resolve_parent_segments``).
     """
     stem = log_basename(log_location)
     if not is_single_component(stem):
@@ -166,7 +176,9 @@ def _eval_staging_dir(log_location: str) -> str:
             f"Log name {stem!r} is not a single local path component, so it "
             "cannot name a checkpoint staging dir."
         )
-    path = str(inspect_cache_dir("checkpoints", create=False) / stem)
+    path = resolve_parent_segments(
+        str(inspect_cache_dir("checkpoints", create=False) / stem)
+    )
     if "::" in path:
         raise ValueError(
             f"Checkpoint staging dir {path} holds '::', which fsspec reads as a "
