@@ -663,7 +663,8 @@ def _traced_peak(parse: Callable[[str], T], text: str) -> tuple[T, int]:
             "<think><think>x</think>"
             + "<think>" * _DEPTH
             + "</think>tail<think>z</think>",
-            1.25,
+            # The scan records each opening after the first close (8 bytes each).
+            1.5,
             [
                 ReasoningCapsule(reasoning="<think>x"),
                 ReasoningCapsule(reasoning="<think>" * (_DEPTH - 1)),
