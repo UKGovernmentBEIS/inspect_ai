@@ -133,7 +133,8 @@ def eval_checkpoints_dir(
     converted with ``local_path`` (as the startup copy and deletion always
     did; with ``override_root``, only the override is converted, so the log's
     own name is kept as written) and a relative path is joined onto
-    ``base_dir`` (or the current directory). ``~`` and ``local://`` are left
+    ``base_dir`` (or the current directory), its leading ``..`` segments
+    climbing out of that directory. ``~`` and ``local://`` are left
     as written. Checkpoint files, restic, the startup copy and deletion all
     use that one path.
 
@@ -148,10 +149,26 @@ def eval_checkpoints_dir(
     if not is_local_location(path):
         return path
     path = f"{_local(parent)}/{name}" if override_root else _local(path)
-    if url_protocol(path) is None:
-        path = os.path.join(base_dir or os.getcwd(), path)
+    if url_protocol(path) is None and not os.path.isabs(path):
+        path = _join_relative(base_dir or os.getcwd(), path)
     check_checkpoint_path(path, "Checkpoints dir")
     return path
+
+
+def _join_relative(base_dir: str, path: str) -> str:
+    """Join relative ``path`` onto ``base_dir``, climbing for its leading ``..``.
+
+    ``base_dir`` is a working directory, which ``os.getcwd()`` returns with no
+    links in it, so removing a ``..`` that climbs out of it by name gives the
+    directory the OS reaches. A later ``..`` is kept (and refused).
+    """
+    parts = Path(path).parts
+    climb = 0
+    while climb < len(parts) and parts[climb] == os.pardir:
+        climb += 1
+    for _ in range(climb):
+        base_dir = os.path.dirname(base_dir)
+    return os.path.join(base_dir, *parts[climb:])
 
 
 def _local(location: str) -> str:

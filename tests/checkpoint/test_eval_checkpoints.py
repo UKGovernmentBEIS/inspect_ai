@@ -23,6 +23,7 @@ from inspect_ai import (
 )
 from inspect_ai._control.cancel import drain_task
 from inspect_ai._control.eval_state import get_eval_state
+from inspect_ai._util.file import local_path
 from inspect_ai.dataset import Sample
 from inspect_ai.event import InfoEvent
 from inspect_ai.log import EvalLog, list_eval_logs, read_eval_log_async
@@ -174,6 +175,13 @@ def test_relative_location_resolves_against_the_given_base_dir(
     assert eval_checkpoints_dir("/logs/x.eval", "ckpts", str(base)) == os.path.join(
         base, "ckpts", "x.checkpoints"
     )
+    # a leading ``..`` climbs out of the base dir by name
+    assert eval_checkpoints_dir("../logs/x.eval", None, str(base)) == os.path.join(
+        tmp_path, "logs", "x.checkpoints"
+    )
+    assert eval_checkpoints_dir("/logs/x.eval", "../../ckpts", str(base)) == (
+        os.path.join(os.path.dirname(tmp_path), "ckpts", "x.checkpoints")
+    )
 
 
 def test_checkpoints_dir_holding_double_colon_is_refused(tmp_path: Path) -> None:
@@ -305,7 +313,7 @@ def test_backslash_log_name_maps_as_on_main() -> None:
     [
         ("/logs/sub/../x.eval", None, None),
         ("/logs/x.eval", "/ckpts/../other", None),
-        ("../logs/x.eval", None, "/work"),
+        ("logs/../x.eval", None, "/work"),
         ("/logs/x.eval", "file:///ckpts/../other", None),
     ],
     ids=["log_dir", "override", "relative", "file_uri"],
@@ -1315,6 +1323,36 @@ async def test_log_dir_with_a_parent_segment_fails_before_the_solver(
     assert log.error is not None and "has a '..' segment" in log.error.message
     assert not attempts_file.exists()
     assert not list(tmp_path.rglob("*.checkpoints"))
+
+
+async def test_parent_relative_locations_checkpoint_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``../logs`` log dir and a ``../ckpts`` checkpoints location work through retry.
+
+    The leading ``..`` climbs out of the eval's working directory, so the
+    checkpoints go under ``ckpts`` beside it and a retry resumes from them.
+    """
+    wd = tmp_path / "wd"
+    wd.mkdir()
+    monkeypatch.chdir(wd)
+    ckpts = tmp_path / "ckpts"
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], "../ckpts"),
+        model="mockllm/model",
+        log_dir="../logs",
+    )
+    assert log.status == "error"
+    assert Path(local_path(log.location)).parent == tmp_path / "logs"
+    (first,) = ckpts.glob("*.checkpoints")
+    assert list(first.glob("s__1/ckpt-*.json"))
+
+    (retried,) = await eval_retry_async(log, log_dir="../logs")
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+    assert sorted(ckpts.glob("*.checkpoints")) == [first]
+    assert not list(wd.iterdir())
 
 
 async def test_listed_json_log_whose_checkpoints_cannot_be_named_runs_fresh(
