@@ -750,6 +750,29 @@ def test_last_delimited_math_prefers_final_span(
             "correct",
             id="escaped_dollar_before_display",
         ),
+        # Two backslashes are a LaTeX line break, so the `$$` after them still
+        # opens a display; three backslashes escape the first `$` again.
+        pytest.param(
+            r"Working ends \\$$\frac{2}{7}$$ after this.",
+            "2/7",
+            r"\frac{2}{7}",
+            "correct",
+            id="line_break_before_display",
+        ),
+        pytest.param(
+            r"It costs \\\$5 and $42$",
+            "42",
+            "42",
+            "correct",
+            id="escaped_dollar_after_line_break",
+        ),
+        pytest.param(
+            r"Working ends \\$42$",
+            "42",
+            "42",
+            "correct",
+            id="line_break_before_inline",
+        ),
     ],
 )
 def test_last_delimited_math_ignores_unterminated_display(

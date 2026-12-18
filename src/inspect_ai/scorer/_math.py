@@ -274,8 +274,9 @@ def _dollar_tokens(text: str) -> _DollarTokens:
 
     A run of n unescaped `$` yields n // 2 non-overlapping `$$` tokens (so
     `$$a$$$$b$$` has four), or one single `$` when n == 1. The odd leftover of
-    a longer run is not a delimiter and stays in the span text. A run that
-    follows a backslash is skipped entirely.
+    a longer run is not a delimiter and stays in the span text. A run preceded
+    by an odd number of backslashes is escaped and skipped entirely; an even
+    number (e.g. a LaTeX line break) does not escape it.
     """
     singles: list[int] = []
     doubles: list[int] = []
@@ -288,7 +289,10 @@ def _dollar_tokens(text: str) -> _DollarTokens:
         while run_end < len(text) and text[run_end] == "$":
             run_end += 1
         run = run_end - index
-        escaped = index > 0 and text[index - 1] == "\\"
+        backslashes = 0
+        while index - backslashes > 0 and text[index - backslashes - 1] == "\\":
+            backslashes += 1
+        escaped = backslashes % 2 == 1
         if not escaped:
             if run == 1:
                 singles.append(index)
