@@ -293,12 +293,10 @@ def _may_be_one_s3_object(input_file: str, output_file: str) -> bool:
 def _comparable_path(path: str) -> str:
     """A remote path with repeated, leading and trailing slashes removed.
 
-    fsspec keeps an extra slash that inspect's own I/O does not:
-    `s3_bucket_and_key()` drops the slashes at the start of an S3 key, so
-    `s3://bucket//logs/x` and `s3://bucket/logs/x` are one object. Paths that
-    differ only in slashes count as the same file on every backend, even
-    where `//x` is a key of its own (as on Azure or in memory). That can
-    refuse a separate destination but never replaces the input.
+    Paths that differ only in slashes count as the same file on every
+    backend, even where `//x` is a key of its own (as on Azure or in
+    memory). That can refuse a separate destination but never replaces the
+    input.
     """
     return re.sub("/+", "/", path).strip("/")
 
