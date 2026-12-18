@@ -530,6 +530,10 @@ async def score_async(
         # completed_samples exactly rather than falling back to len(scores)
         sample_completed: list[bool] = [False] * total_samples
         sample_held_scores: list[bool] = [False] * total_samples
+        held_score_names: set[str] = set()
+        # whether an earlier scoring pass shows in each sample's events
+        # (None when the sample carries no events to tell from)
+        sample_scoring_ran: list[bool | None] = [None] * total_samples
 
         async def _score_sample(idx_sample: int) -> None:
             nonlocal scorer_names
@@ -537,6 +541,8 @@ async def score_async(
 
             async with samples(idx_sample) as sample:
                 sample_held_scores[idx_sample] = bool(sample.scores)
+                held_score_names.update(sample.scores or {})
+                sample_scoring_ran[idx_sample] = _scoring_ran(sample)
                 # run the task, capturing the resulting sample scores
                 # and sample names for later use. The sample scores
                 # returned here are only the _newly created_ scores
@@ -608,31 +614,46 @@ async def score_async(
         # that subsequent recompute_metrics() (which derives ScorerInfo from
         # this header list) operates on the right entries.
         applied_eval_scorers = (
-            resolve_eval_scorers([as_scorer_spec(s) for s in resolved_scorers]) or []
+            resolve_eval_scorers(
+                [as_scorer_spec(s) for s in resolved_scorers], score_names
+            )
+            or []
         )
-        if score_names is not None:
-            applied_eval_scorers = [
-                _with_score_name(eval_scorer, score_name)
-                for eval_scorer, score_name in zip(
-                    applied_eval_scorers, score_names, strict=True
-                )
-            ]
 
         # Since the metrics calculation above is only be done using the scorers
         # and scores that were generated during this scoring run, we need to process
         # the results carefully, depending upon whether the action was "append" or "overwrite"
-        # A header that records names was written by score(): its scorers may
-        # have run without leaving a score, so an append never replaces it.
+        # Named scores replace the header of a log that held no scores: its
+        # scorers were only planned (an eval run without scoring). A header
+        # that records names may instead be one whose scorers were applied
+        # without leaving a score, and that one is kept. The samples' events
+        # tell the two apart: a scoring pass leaves its mark in every sample
+        # it visits. A sample without events can't say, and then the header
+        # is kept.
         replace_header = (
             bool(score_names)
-            and not records_names
+            and (not records_names or _never_scored(sample_scoring_ran))
             and _held_no_scores(log, sample_held_scores)
         )
-        if action == "overwrite" or log.results is None or replace_header:
+        if action == "overwrite" or replace_header:
             # Completely replace the results (and reductions) with the new ones
             log.reductions = reductions
             log.results = results
             log.eval.scorers = applied_eval_scorers
+        elif log.results is None:
+            # No results to add to (a run that failed part way). Samples may
+            # still hold scores under names the task chose: keep the header
+            # entries behind those, since a chosen name (unlike a generated
+            # one) can't be traced back to its scorer and metrics without them.
+            kept_eval_scorers = [
+                eval_scorer
+                for eval_scorer in log.eval.scorers or []
+                if eval_scorer.score_name is not None
+                and eval_scorer.score_name in held_score_names
+            ]
+            log.reductions = reductions
+            log.results = results
+            log.eval.scorers = kept_eval_scorers + applied_eval_scorers
         else:
             # Only update the results with the new scores, leaving the rest
             # of the results as they were. The reductions computed here cover
@@ -1278,11 +1299,6 @@ def resolve_scorers_info(
     ]
 
 
-def _with_score_name(eval_scorer: EvalScorer, score_name: str) -> EvalScorer:
-    """Record a score name on a log header scorer."""
-    return eval_scorer.model_copy(update={"score_name": score_name})
-
-
 def _score_name(eval_scorer: EvalScorer) -> str | None:
     """Score name recorded on a log header scorer, if any.
 
@@ -1332,6 +1348,36 @@ def _header_score_names(eval_scorers: list[EvalScorer]) -> list[str]:
             f"Log header records duplicate score names: {', '.join(duplicates)}."
         )
     return score_names
+
+
+def _scoring_ran(sample: EvalSample) -> bool | None:
+    """Whether a scoring pass shows in `sample`'s events, or None when it has none.
+
+    A scorer that runs opens a span of its own, as shard merging looks for, even
+    when it returns no score. A pass that applied no scorer to the sample because
+    its monitor state was missing says so in an event instead.
+    """
+    if not sample.events:
+        return None
+    return any(
+        (isinstance(event, SpanBeginEvent) and event.type == SCORER_SPAN_TYPE)
+        or (
+            isinstance(event, InfoEvent)
+            and isinstance(event.data, dict)
+            and "not_scored" in event.data
+        )
+        for event in sample.events
+    )
+
+
+def _never_scored(sample_scoring_ran: list[bool | None]) -> bool:
+    """Whether the samples show that no scoring pass was applied to the log.
+
+    True only when every sample had events to read and none shows a pass. With no
+    samples, or one without events, there is nothing to tell from, and the answer
+    is False so that no scorer definition is dropped on a guess.
+    """
+    return bool(sample_scoring_ran) and all(ran is False for ran in sample_scoring_ran)
 
 
 def _held_no_scores(log: EvalLog, sample_held_scores: list[bool]) -> bool:

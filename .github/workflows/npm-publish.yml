@@ -218,8 +218,25 @@ jobs:
             echo "published=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # npm reads the tarball with its own reader, so publish only if its
+      # dry-run reports the name and version checked above. The scoped
+      # registry flag takes precedence over a scoped registry in publishConfig,
+      # as --registry does over a plain one.
       - name: Publish to NPM
         if: ${{ steps.npm-version.outputs.published != 'true' }}
         env:
           TARBALL: ${{ steps.package.outputs.tarball }}
-        run: npm publish "$TARBALL" --ignore-scripts --access public --registry https://registry.npmjs.org/ ${{ inputs.prerelease && '--tag beta' || '' }}
+          NAME: ${{ steps.package.outputs.name }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          set -o pipefail
+          publish() {
+            npm publish "$TARBALL" --ignore-scripts --access public --registry https://registry.npmjs.org/ \
+              --@meridianlabs:registry=https://registry.npmjs.org/ ${{ inputs.prerelease && '--tag beta' || '' }} "$@"
+          }
+          READ=$(publish --dry-run --json | jq -r 'to_entries | map("\(.value.name)@\(.value.version)") | join(" ")')
+          if [ "$READ" != "$NAME@$VERSION" ]; then
+            echo "::error::npm reads '$READ' from the tarball, expected '$NAME@$VERSION'"
+            exit 1
+          fi
+          publish
