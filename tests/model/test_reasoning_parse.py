@@ -1,4 +1,5 @@
 import base64
+import re
 import time
 from array import array
 from typing import TYPE_CHECKING, Any
@@ -517,13 +518,106 @@ def test_split_content_with_reasoning_after_unbalanced_block():
     ]
 
 
+def test_split_content_with_reasoning_keeps_rejected_unbalanced_block_literal():
+    """A rejected block found by the fallback stays literal; the next one is found."""
+    segments = split_content_with_reasoning(
+        '<think internal="!">a <think>b</think>c<think>d</think>e'
+    )
+    assert segments == [
+        '<think internal="!">a <think>b</think>c',
+        ReasoningCapsule(reasoning="d"),
+        "e",
+    ]
+
+
+def test_reasoning_parse_without_closing_tag_skips_the_tag_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_reasoning, "_THINK_TAG", None)
+    text = "<think>a <think"
+    assert parse_content_with_reasoning(text) == (text, None)
+    assert split_content_with_reasoning(text) == [text]
+
+
+class _CountingPattern:
+    def __init__(self, pattern: "re.Pattern[str]") -> None:
+        self.pattern = pattern
+        self.calls = 0
+
+    def match(self, *args: Any) -> "re.Match[str] | None":
+        self.calls += 1
+        return self.pattern.match(*args)
+
+
+def test_reasoning_parse_close_inside_opening_tag_stays_literal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The only closing tag is inside the opening tag: one anchored attempt, no block."""
+    first_close = _CountingPattern(_reasoning._THINK_BLOCK_FIRST_CLOSE)
+    monkeypatch.setattr(_reasoning, "_THINK_BLOCK_FIRST_CLOSE", first_close)
+    text = "a <think x</think> <think>b"
+    assert parse_content_with_reasoning(text) == (text, None)
+    assert first_close.calls == 1
+    assert split_content_with_reasoning(text) == [text]
+    assert first_close.calls == 2
+
+
+def test_reasoning_parse_extracts_first_complete_summary():
+    _, capsule = parse_content_with_reasoning(
+        "<think>prose <summary>s1</summary> more <summary>s2</summary></think>"
+    )
+    assert capsule == ReasoningCapsule(
+        reasoning="prose more <summary>s2</summary>", summary="s1"
+    )
+
+
+def test_reasoning_parse_keeps_unclosed_summary_literal():
+    _, capsule = parse_content_with_reasoning("<think>x <summary>open</think>")
+    assert capsule == ReasoningCapsule(reasoning="x <summary>open")
+
+
+def test_reasoning_parse_stops_at_first_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+    parse_internal_attr = _reasoning._parse_internal_attr
+
+    def counting_parse_internal_attr(attrs_str: str) -> Any:
+        nonlocal calls
+        calls += 1
+        return parse_internal_attr(attrs_str)
+
+    monkeypatch.setattr(
+        _reasoning, "_parse_internal_attr", counting_parse_internal_attr
+    )
+    _, capsule = parse_content_with_reasoning(
+        "<think>a</think><think>b</think><think>c</think>"
+    )
+    assert capsule == ReasoningCapsule(reasoning="a")
+    assert calls == 1
+
+
+def test_split_content_with_reasoning_slices_linearly() -> None:
+    """Splitting many blocks copies each character of the text a bounded number of times."""
+    sliced = 0
+
+    class CountingStr(str):
+        def __getitem__(self, key: Any) -> "CountingStr":
+            nonlocal sliced
+            part = super().__getitem__(key)
+            sliced += len(part)
+            return CountingStr(part)
+
+    text = "<think>a</think>b" * 1000
+    segments = split_content_with_reasoning(CountingStr(text))
+    assert len(segments) == 2000
+    assert 0 < sliced <= 2 * len(text)
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     "head,unit,tail",
     [
         pytest.param("</think>", "<think>", "", id="openings-after-last-close"),
-        pytest.param(
-            "<think>a</think>", "<think", "", id="unterminated-tags-after-last-close"
-        ),
+        pytest.param("<think x</think>", "<think>", "", id="close-inside-opening-tag"),
         pytest.param("<think>", "<think><think>a</think>", "", id="unbalanced-nesting"),
         pytest.param(
             "<think>",
@@ -535,8 +629,17 @@ def test_split_content_with_reasoning_after_unbalanced_block():
     ],
 )
 def test_reasoning_parse_time_is_linear(head: str, unit: str, tail: str) -> None:
-    """Adversarial marker text parses in linear time (it was quadratic)."""
-    text = head + unit * (512 * 1024 // len(unit)) + tail
+    """Adversarial marker text parses in linear time (it was quadratic).
+
+    Every row ends with "<think" markers that have no ">", so no closing tag
+    follows them.
+    """
+    text = (
+        head
+        + unit * (512 * 1024 // len(unit))
+        + tail
+        + "<think" * (256 * 1024 // len("<think"))
+    )
     start = time.perf_counter()
     parse_content_with_reasoning(text)
     split_content_with_reasoning(text)
@@ -563,4 +666,4 @@ def test_reasoning_parse_unbalanced_lookups_are_linear(
     for repetitions in (256, 4096):
         reads = 0
         split_content_with_reasoning("<think><think>a</think>" * repetitions)
-        assert reads <= 4 * repetitions
+        assert 0 < reads <= 4 * repetitions

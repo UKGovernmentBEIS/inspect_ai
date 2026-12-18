@@ -232,16 +232,24 @@ def _think_matches(content: str) -> Iterator[re.Match[str]]:
             or unbalanced[cursor] != start
         ):
             opens = array("q")
+            # Popping never shrinks an array's buffer, which stays the size of
+            # the deepest nesting.
+            deepest = 0
             for tag in _THINK_TAG.finditer(content, start, tags_end):
                 if tag.group(1) is not None:
                     opens.append(tag.start())
+                    if len(opens) > deepest:
+                        deepest = len(opens)
                     continue
                 opens.pop()
                 if not opens:
                     match = _THINK_BLOCK_BALANCED.match(content, start, tag.end())
                     break
             else:
-                unbalanced = opens
+                # Keep a mostly empty buffer only as a compact copy.
+                unbalanced = opens if 2 * len(opens) >= deepest else array("q", opens)
+            # Free the buffer before the caller copies the block's body.
+            del opens
         if match is None:
             # If this opening has no closing tag after it, neither does a later one.
             match = _THINK_BLOCK_FIRST_CLOSE.match(content, start)
