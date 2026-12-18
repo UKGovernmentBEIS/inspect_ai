@@ -1050,6 +1050,26 @@ def test_publish_refuses_files_the_build_job_did_not_record(
 
 
 @needs_digest_tools
+def test_build_records_no_digests_when_listing_fails(tmp_path: Path) -> None:
+    """A listing that fails part way fails the step rather than record a part."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    find = bin_dir / "find"
+    find.write_text("#!/bin/bash\nprintf './inspect_ai-1.2.3.tar.gz\\0'\nexit 1\n")
+    find.chmod(0o755)
+    build = tmp_path / "build"
+    _write_files(build / "dist", DIST_FILES)
+    steps = _load(".github/workflows/release.yml")["jobs"]["build"]["steps"]
+    result, outputs = _run_workflow_step(
+        steps[_step_index(steps, DIGEST_STEP)],
+        build,
+        {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert outputs == {}
+
+
+@needs_digest_tools
 def test_publish_refuses_without_digests(tmp_path: Path) -> None:
     dist = tmp_path / "dist"
     _write_files(dist, DIST_FILES)
@@ -2328,10 +2348,11 @@ def test_release_builds_only_the_commit_the_viewer_job_read_the_tag_at(
 
 
 def test_jobs_after_the_build_use_the_commit_it_checked() -> None:
-    """Only the viewer and build jobs read the tag; later jobs take the commit.
+    """The PyPI release script and the npm build use the build job's commit.
 
     publish-pypi checks out the build job's commit, and runs publish-dist from
     the run's own commit (test_release_publishes_with_this_runs_publish_steps).
+    No later job checks out the tag; announce and docs still read it by name.
     """
     jobs = _load(".github/workflows/release.yml")["jobs"]
     commit = "${{ needs.build.outputs.commit }}"
@@ -2347,6 +2368,27 @@ def test_jobs_after_the_build_use_the_commit_it_checked() -> None:
     assert [c["with"].get("ref") for c in checkouts] == [commit, None]
     assert "path" not in checkouts[0]["with"]
     assert jobs["publish-npm"]["with"]["commit"] == commit
+
+
+@pytest.mark.parametrize(
+    "commit,ok", [("a" * 40, True), ("", False), ("1.2.3", False), ("main", False)]
+)
+def test_publish_refuses_to_check_out_anything_but_the_build_commit(
+    tmp_path: Path, commit: str, ok: bool
+) -> None:
+    """An empty ref would make the checkout take the run's own commit."""
+    steps = _load(".github/workflows/release.yml")["jobs"]["publish-pypi"]["steps"]
+    check = steps[0]
+    assert check["name"] == "Check the release commit"
+    assert "if" not in check
+    assert steps[1]["uses"].startswith("actions/checkout@")
+    assert check["env"] == {"COMMIT": "${{ needs.build.outputs.commit }}"}
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    result, _ = _run_workflow_step(check, cwd, {"COMMIT": commit})
+    assert (result.returncode == 0) is ok, result.stdout + result.stderr
+    if not ok:
+        assert "::error::No release commit from the build job" in result.stdout
 
 
 @pytest.mark.parametrize("workflow", ["publish.yml", "release-pr-checks.yml"])

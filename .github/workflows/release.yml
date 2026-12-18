@@ -182,8 +182,8 @@ jobs:
 
   # The build and publish jobs match publish.yml's: the build holds no
   # id-token, and both use the shared build-dist and publish-dist actions.
-  # The jobs after this one take the commit it checked and the digests of the
-  # files it uploaded from its outputs; none resolves the tag again.
+  # The PyPI release script and the npm build use the commit this job checked,
+  # and PyPI verifies the distributions against the digests it records.
   build:
     name: Build and verify
     needs: [release-please, viewer]
@@ -261,6 +261,14 @@ jobs:
       name: pypi
       url: https://pypi.org/p/inspect-ai
     steps:
+      # An empty ref would check out the run's own commit instead.
+      - name: Check the release commit
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo "::error::No release commit from the build job (got '$COMMIT')"; exit 1; }
+
       # The commit the build job checked and built, not the tag: a tag moved
       # after the build is never checked out here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

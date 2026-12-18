@@ -186,11 +186,12 @@ def test_called_build_refuses_anything_but_a_commit(
 ) -> None:
     steps = job_steps("build")
     check = next(s for s in steps if s.get("name") == "Check the release commit")
-    # Before the checkout, and only when called (only a call passes a tag).
+    # Before the checkout, and only when called: release events and
+    # dispatches pass neither input.
     assert steps.index(check) < next(
         i for i, s in enumerate(steps) if s.get("name") == "Checkout"
     )
-    assert check["if"] == "${{ inputs.tag }}"
+    assert check["if"] == "${{ inputs.tag || inputs.commit }}"
     assert check["env"] == {"COMMIT": "${{ inputs.commit }}"}
     result = subprocess.run(
         ["bash", "-e", "-c", check["run"]],
@@ -202,6 +203,45 @@ def test_called_build_refuses_anything_but_a_commit(
     assert (result.returncode == 0) is ok, result.stdout + result.stderr
     if not ok:
         assert "::error::Called without the release commit" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("tag", ["0.3.298", ""])
+def test_build_packs_the_version_it_is_passed(tmp_path: pathlib.Path, tag: str) -> None:
+    """A call packs its release tag's version, whatever git describe answers."""
+    step = next(
+        s for s in job_steps("build") if s.get("name") == "Sync version from git tag"
+    )
+    assert step["env"] == {"TAG": "${{ inputs.tag }}"}
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    for tool in ("git", "npm"):
+        fake = bin_dir / tool
+        fake.write_text(
+            f'#!/bin/bash\necho "{tool} $*" >> "{calls}"\n'
+            + ("echo 0.3.297\n" if tool == "git" else "")
+        )
+        fake.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_WORKSPACE": str(tmp_path),
+            "TAG": tag,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    npm_calls = [c for c in calls.read_text().splitlines() if c.startswith("npm ")]
+    expected = tag or "0.3.297"
+    assert npm_calls == [f"npm version {expected} --no-git-tag-version"]
+    assert any(
+        c.startswith("git ") for c in calls.read_text().splitlines()
+    ) is not bool(tag)
 
 
 def test_build_runs_prepublish_before_packing() -> None:

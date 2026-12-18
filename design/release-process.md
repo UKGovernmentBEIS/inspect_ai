@@ -213,11 +213,12 @@ the version for both jobs.
 compare commits. So its `viewer` job also records the commit it read the tag
 at, in a step of the workflow, and `build`'s `Check release tag` step fails
 unless its checkout is at that commit. `build` passes that commit on as its
-`commit` output, and the later jobs check out that commit, never the tag:
-`publish-pypi` for the release script it runs, and `npm-publish.yml`'s
-`build` job, which `release.yml` calls with the commit. Called without a
-commit, that job fails. On a release event or a dispatch it checks out the
-run's own commit, like `publish.yml`. `publish.yml` and
+`commit` output. The PyPI release script and the npm build use that commit:
+`publish-pypi` checks it out for the release script it runs, and
+`npm-publish.yml`'s `build` job, which `release.yml` calls with the commit
+and the tag, checks it out and packs the tag's version. Both fail if the
+commit is missing. On a release event or a dispatch the npm build checks out
+the run's own commit, like `publish.yml`. `publish.yml` and
 `release-pr-checks.yml` need no such step: their checkouts are of the run's
 own commit, which `actions/checkout` pins, and their workflow and `build-dist`
 come from that commit too.
