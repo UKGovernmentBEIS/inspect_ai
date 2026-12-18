@@ -790,6 +790,58 @@ async def test_model_proxy_openai_sdk_streaming(
 
 
 @pytest.mark.asyncio
+async def test_chat_completions_streaming_keeps_tool_call_ids() -> None:
+    """The OpenAI SDK's stream helper rebuilds each tool call id unchanged.
+
+    The helper concatenates string fields across deltas, so, as in the real
+    API, a tool call's id may appear only in its first delta.
+    """
+    tool_calls = [
+        {
+            "id": f"call_{n}",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": f'{{"path": "{n}.txt"}}'},
+        }
+        for n in (1, 2)
+    ]
+
+    async def mock_service(method: str, **params: Any) -> dict[str, Any]:
+        return {
+            "id": "chatcmpl-tools",
+            "object": "chat.completion",
+            "created": 1234567890,
+            "model": "gpt-4o",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": tool_calls,
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
+
+    async with _proxy_with_service(mock_service) as base_url:
+        client = AsyncOpenAI(base_url=f"{base_url}/v1", api_key="test")
+        async with client.chat.completions.stream(
+            model="gpt-4o", messages=[{"role": "user", "content": "read both"}]
+        ) as stream:
+            completion = await stream.get_final_completion()
+
+    message = completion.choices[0].message
+    assert [
+        (call.id, call.function.name, call.function.arguments)
+        for call in message.tool_calls or []
+    ] == [
+        ("call_1", "read_file", '{"path": "1.txt"}'),
+        ("call_2", "read_file", '{"path": "2.txt"}'),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_model_proxy_openai_sdk_error_handling(
     http_server: tuple[AsyncHTTPServer, str],
 ) -> None:

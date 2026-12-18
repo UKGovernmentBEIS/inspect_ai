@@ -1785,7 +1785,8 @@ async def model_proxy_server(
                                 ]
                                 yield _sse_bytes(chunk)
 
-                        # 4) Modern tool_calls streaming (fixed: repeat id/type on every delta)
+                        # 4) Send id and type in each tool call's first delta. The OpenAI
+                        # SDK concatenates repeated ids when reconstructing a call.
                         tool_calls = msg.get("tool_calls") if msg else None
                         if tool_calls:
                             for tc_i, tc in enumerate(tool_calls):
@@ -1816,7 +1817,7 @@ async def model_proxy_server(
                                 ]
                                 yield _sse_bytes(chunk)
 
-                                # Emit arguments in pieces — NOTE: repeat id/type every time
+                                # Emit arguments in pieces
                                 for piece in _iter_chunks(
                                     fn_args, max_len=len(fn_args) or 1
                                 ):
@@ -1828,8 +1829,6 @@ async def model_proxy_server(
                                                 "tool_calls": [
                                                     {
                                                         "index": tc_i,
-                                                        "id": tc_id,  # ← repeat
-                                                        "type": tc_type,  # ← repeat
                                                         "function": {
                                                             "arguments": piece
                                                         },
