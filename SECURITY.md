@@ -65,4 +65,4 @@ We fix most reports with an ordinary pull request and release, usually within da
 
 If you would like credit, tell us the name or handle to use and we will credit you in the pull request that fixes the issue. When the fix has no public pull request, we will credit you in the advisory or in a public follow-up.
 
-Please keep the details private until the fix is available for each affected package (`inspect_ai` on PyPI and `@meridianlabs/log-viewer` on npm). If any part of the fix falls outside those packages, please also wait for us to confirm that part is in place.
+Please keep the details private until the fix is available in a stable release of each affected package (`inspect_ai` on PyPI and `@meridianlabs/log-viewer` on npm). If any part of the fix falls outside those packages, please also wait for us to confirm that part is in place.
