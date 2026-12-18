@@ -388,7 +388,7 @@ def test_resume_detection_when_checkpoint_exists(tmp_path: Path) -> None:
     (sample_dir / "ckpt-00001.json").write_text(_checkpoint_json(1, "turn"))
 
     dataset = MemoryDataset([Sample(id=errored_sample.id, input="hi", target="hi")])
-    source = eval_log_sample_source(log, None, dataset, str(eval_ckpt_dir))
+    source = eval_log_sample_source(log, None, dataset)
 
     class _Resolved(NamedTuple):
         lookup: object
@@ -459,11 +459,8 @@ def test_eval_log_sample_source_no_resume_when_sidecar_absent(tmp_path: Path) ->
     assert log.samples is not None
     errored_sample = log.samples[0]
 
-    eval_ckpt_dir = tmp_path / "eval.checkpoints"
-    # intentionally do not create any sidecar
-
     dataset = MemoryDataset([Sample(id=errored_sample.id, input="hi", target="hi")])
-    source = eval_log_sample_source(log, None, dataset, str(eval_ckpt_dir))
+    source = eval_log_sample_source(log, None, dataset)
 
     async def call() -> object:
         async with AsyncFilesystem():
