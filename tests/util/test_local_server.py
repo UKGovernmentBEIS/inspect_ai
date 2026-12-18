@@ -3,6 +3,7 @@ import itertools
 import json
 import logging
 import secrets
+import socket
 import subprocess
 import time
 from typing import Any, cast
@@ -393,3 +394,56 @@ def test_started_server_is_checked_and_called_where_it_listens(
             },
         )
     ]
+
+
+def test_readiness_check_log_does_not_expose_a_malformed_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=local_server.__name__)
+    # a key read from a file with its trailing newline: the HTTP client
+    # rejects the header, and its error text holds the whole header value
+    key = f"{SECRET}\n"
+
+    class _ExitsAfterOnePoll:
+        polls = 0
+
+        def poll(self) -> int | None:
+            self.polls += 1
+            return None if self.polls == 1 else 1
+
+    # the header is only written, and rejected, once a connection is made
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        with pytest.raises(RuntimeError, match="exited unexpectedly"):
+            local_server.wait_for_server(
+                f"http://127.0.0.1:{port}",
+                cast("subprocess.Popen[str]", _ExitsAfterOnePoll()),
+                api_key=key,
+            )
+
+    assert "Server check failed: LocalProtocolError" in caplog.text
+    assert SECRET not in caplog.text
+
+
+def test_start_failure_masks_a_key_given_as_one_flag_shaped_argument(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=local_server.__name__)
+    flag_shaped = f"--{SECRET}"
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **k: _FakeProcess(returncode=1))
+
+    with pytest.raises(RuntimeError) as excinfo:
+        local_server.start_local_server(
+            ["python", "-m", "sglang.launch_server", f"--api-key={flag_shaped}"],
+            host="127.0.0.1",
+            port=30000,
+            api_key=flag_shaped,
+            server_type="SGLang",
+        )
+
+    assert "Started server with command" in caplog.text
+    assert "--api-key=***" in caplog.text and "--api-key=***" in str(excinfo.value)
+    assert SECRET not in caplog.text
+    assert SECRET not in str(excinfo.value)

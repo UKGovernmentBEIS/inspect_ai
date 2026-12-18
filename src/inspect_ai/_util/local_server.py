@@ -462,7 +462,8 @@ def wait_for_server(
             )
         except httpx.RequestError as e:
             # Log connection errors but don't treat as hard error yet
-            logger.debug(f"Server check failed: {e}, retrying...")
+            # the type only: the message can carry the Authorization header
+            logger.debug(f"Server check failed: {type(e).__name__}, retrying...")
             pass  # Request failed (e.g., connection refused), will retry
 
         # Wait before the next poll attempt

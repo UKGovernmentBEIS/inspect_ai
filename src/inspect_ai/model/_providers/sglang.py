@@ -2,6 +2,7 @@ import atexit
 import contextlib
 import os
 import re
+import sys
 import tempfile
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
@@ -188,6 +189,10 @@ class SGLangAPI(OpenAICompatibleAPI):
         configured = api_key or os.environ.get("SGLANG_API_KEY")
         if configured:
             return override_api_key("SGLANG_API_KEY", configured) or configured
+        # with no key configured, a hook or the INSPECT_API_KEY_OVERRIDE
+        # callback can still supply one
+        if os.environ.get("SGLANG_API_KEY") is None:
+            return override_api_key("SGLANG_API_KEY", "") or server_arg_key
         return server_arg_key
 
     @override
@@ -251,11 +256,14 @@ class SGLangAPI(OpenAICompatibleAPI):
                 "other users of this machine can read it. Upgrade SGLang to "
                 "keep the key private."
             )
-            key_args = ["--api-key", api_key]
+            # one argument, so a key that starts with "--" is still masked
+            # where the command is logged
+            key_args = [f"--api-key={api_key}"]
 
         # Create server command as a list instead of a string
         cmd = [
-            "python", "-m", "sglang.launch_server",
+            # the interpreter whose SGLang version was checked above
+            sys.executable, "-m", "sglang.launch_server",
             *key_args,
             "--model-path", model_path,
             "--host", host,
@@ -376,7 +384,8 @@ class SGLangAPI(OpenAICompatibleAPI):
                 self._context_window_attempts += 1
                 if self._context_window_attempts >= CONTEXT_WINDOW_MAX_ATTEMPTS:
                     self._context_window_registered = True
-                logger.debug(f"Could not reach SGLang /v1/models: {ex}")
+                # the type only: the message can carry the request's headers
+                logger.debug(f"Could not reach SGLang /v1/models: {type(ex).__name__}")
                 return
 
             if generation != self._context_window_generation:
@@ -588,7 +597,11 @@ def _write_api_key_config(api_key: str, user_config: str | None) -> str:
     options: dict[str, Any] = {}
     if user_config:
         with open(user_config, "r") as f:
-            loaded = yaml.safe_load(f) or {}
+            loaded = yaml.safe_load(f)
+        # an empty file loads as None; anything else that is not a mapping
+        # (false, 0, a list) is an error, as it is for SGLang itself
+        if loaded is None:
+            loaded = {}
         if not isinstance(loaded, dict):
             raise ValueError(
                 f"SGLang config file {user_config} must hold a mapping of options."

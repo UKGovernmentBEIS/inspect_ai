@@ -17,7 +17,7 @@ from inspect_ai._util.content import (
     ContentReasoning,
     ContentText,
 )
-from inspect_ai._util.error import pip_dependency_error
+from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
 from inspect_ai._util.local_server import (
     DEFAULT_RETRY_DELAY,
     configure_devices,
@@ -279,11 +279,21 @@ class VLLMAPI(OpenAICompatibleAPI):
             else:
                 # resolve hooks without touching the shared record, which is
                 # written only once the server it describes is running
-                super()._apply_api_key_overrides()
+                self._apply_configured_key_overrides()
                 # one key, in this order: api_key or VLLM_API_KEY (as hooks
                 # resolve it), an api_key among the server args, a new key
                 _, server_arg_key = split_api_key_server_arg(self.server_args)
-                self.api_key = self.api_key or server_arg_key or generate_api_key()
+                self.api_key = self.api_key or server_arg_key
+                # vLLM prefers a key in its config file to VLLM_API_KEY, so
+                # that key is the server's: use it, or stop on a conflict
+                file_key = _config_file_api_key(self.server_args.get("config"))
+                if file_key and self.api_key and file_key != self.api_key:
+                    raise PrerequisiteError(
+                        "The vLLM config file sets an API key that differs from "
+                        "the one configured for Inspect (api_key, VLLM_API_KEY "
+                        "or the server args). Remove one of them."
+                    )
+                self.api_key = self.api_key or file_key or generate_api_key()
                 base_url, process, port = self._start_server(self.base_model, self.port)
                 logger.info(f"vLLM server started at {base_url}")
 
@@ -314,8 +324,25 @@ class VLLMAPI(OpenAICompatibleAPI):
     def _resolve_existing_server_key(self) -> None:
         # Hooks see the key as it was configured, an empty VLLM_API_KEY
         # included, before the fallback for a server with no key fills it in.
-        super()._apply_api_key_overrides()
+        self._apply_configured_key_overrides()
         self.api_key = self.api_key or EXISTING_SERVER_DEFAULT_API_KEY
+
+    def _apply_configured_key_overrides(self) -> None:
+        """Apply key overrides, the `INSPECT_API_KEY_OVERRIDE` callback included.
+
+        With no key configured, the base class asks registered hooks for one
+        but not the legacy callback, which is asked here with the same empty
+        value.
+        """
+        from inspect_ai.hooks._hooks import has_api_key_override, override_api_key
+
+        super()._apply_api_key_overrides()
+        if (
+            not self.api_key
+            and os.environ.get("VLLM_API_KEY") is None
+            and not has_api_key_override()
+        ):
+            self.api_key = override_api_key("VLLM_API_KEY", "") or self.api_key
 
     @override
     def _connects_directly(self) -> bool:
@@ -330,8 +357,14 @@ class VLLMAPI(OpenAICompatibleAPI):
             assert self._server.api_key is not None
             self.api_key = self._server.api_key
         else:
-            super()._apply_api_key_overrides()
-            self._server.api_key = self.api_key
+            self._apply_configured_key_overrides()
+            # a hook can return after another instance has started the
+            # server: that server's key stands, and this result is dropped
+            if self._server.process is not None:
+                assert self._server.api_key is not None
+                self.api_key = self._server.api_key
+            else:
+                self._server.api_key = self.api_key
 
     @override
     async def refresh_credentials(self) -> None:
@@ -429,7 +462,8 @@ class VLLMAPI(OpenAICompatibleAPI):
                 # every call.
                 if self._context_window_attempts >= CONTEXT_WINDOW_MAX_ATTEMPTS:
                     self._context_window_registered = True
-                logger.debug(f"Could not reach vLLM /v1/models: {ex}")
+                # the type only: the message can carry the request's headers
+                logger.debug(f"Could not reach vLLM /v1/models: {type(ex).__name__}")
                 return
 
             if generation != self._context_window_generation:
@@ -760,6 +794,20 @@ class VLLMAPI(OpenAICompatibleAPI):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _config_file_api_key(config_path: Any) -> str | None:
+    """The API key a vLLM `--config` YAML file sets, if it sets one."""
+    if not config_path:
+        return None
+    import yaml
+
+    with open(str(config_path), "r") as f:
+        loaded = yaml.safe_load(f)
+    if not isinstance(loaded, dict):
+        return None
+    _, key = split_api_key_server_arg(loaded)
+    return key
 
 
 def _server_context_length(

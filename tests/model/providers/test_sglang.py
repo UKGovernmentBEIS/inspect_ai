@@ -776,9 +776,11 @@ def test_sglang_before_config_files_gets_the_key_as_an_argument(
 
     started = sglang_launcher.launches[0]
     assert "--config" not in started["cmd"]
-    key = sglang_launcher.flag("--api-key")
+    # one argument, so the key is masked wherever the command is shown
+    key_args = [arg for arg in started["cmd"] if arg.startswith("--api-key")]
+    assert len(key_args) == 1 and key_args[0].startswith("--api-key=")
+    key = key_args[0].removeprefix("--api-key=")
     assert len(key) >= 32 and api.client.api_key == key
-    assert started["cmd"].count("--api-key") == 1
     # a config file they named is still handed to SGLang
     assert started["server_args"]["config"] == "theirs.yaml"
     assert "command line" in caplog.text and key not in caplog.text
@@ -877,3 +879,85 @@ def test_sglang_started_server_is_reached_without_environment_proxies(
     # a server someone named keeps the environment's proxy settings
     named = SGLangAPI(model_name="my/model", base_url="http://gpu1:30000/v1")
     assert named.http_client._mounts
+
+
+def test_sglang_server_runs_under_the_interpreter_that_was_checked(
+    sglang_launcher: _LaunchRecorder,
+) -> None:
+    SGLangAPI(model_name="my/model")
+
+    # the SGLang version is read from this interpreter's packages, so the
+    # server must run under it and not whichever `python` is first on PATH
+    assert sglang_launcher.launches[0]["cmd"][:3] == [
+        sys.executable,
+        "-m",
+        "sglang.launch_server",
+    ]
+
+
+def test_sglang_fallback_key_shaped_like_a_flag_is_masked(
+    sglang_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai._util.local_server import redact_command
+
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.sglang._sglang_reads_config_file", lambda: False
+    )
+    monkeypatch.setenv("SGLANG_API_KEY", "--flag-shaped-secret")
+
+    SGLangAPI(model_name="my/model")
+
+    cmd = sglang_launcher.launches[0]["cmd"]
+    assert "--api-key=--flag-shaped-secret" in cmd
+    shown = " ".join(redact_command(cmd))
+    assert "--api-key=***" in shown
+    assert "flag-shaped-secret" not in shown
+
+
+@pytest.mark.parametrize("content", ["false", "0", "[]", "just text"])
+def test_sglang_named_config_that_is_not_a_mapping_stops_before_launch(
+    sglang_launcher: _LaunchRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    content: str,
+) -> None:
+    user_config = tmp_path / "sglang.yaml"
+    user_config.write_text(content + "\n")
+    monkeypatch.setenv(
+        "SGLANG_DEFAULT_SERVER_ARGS", json.dumps({"config": str(user_config)})
+    )
+
+    with pytest.raises(ValueError, match="must hold a mapping"):
+        SGLangAPI(model_name="my/model")
+
+    assert sglang_launcher.launches == []
+
+
+def test_sglang_empty_named_config_is_accepted(
+    sglang_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    user_config = tmp_path / "sglang.yaml"
+    user_config.write_text("# nothing set\n")
+    monkeypatch.setenv(
+        "SGLANG_DEFAULT_SERVER_ARGS", json.dumps({"config": str(user_config)})
+    )
+
+    SGLangAPI(model_name="my/model")
+
+    key = sglang_launcher.key()
+    assert sglang_launcher.launches[0]["config"] == {"api-key": key}
+
+
+def test_sglang_legacy_key_override_supplies_the_started_server_key(
+    sglang_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # INSPECT_API_KEY_OVERRIDE alone: no registered hook, no SGLANG_API_KEY
+    monkeypatch.setattr(
+        "inspect_ai.hooks._legacy._override_api_key",
+        lambda var, value: "from-callback" if value == "" else None,
+    )
+
+    api = SGLangAPI(model_name="my/model")
+
+    assert sglang_launcher.key() == "from-callback"
+    assert api.client.api_key == "from-callback"
