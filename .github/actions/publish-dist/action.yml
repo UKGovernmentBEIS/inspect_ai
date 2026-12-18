@@ -1,7 +1,8 @@
 name: Publish inspect_ai distributions
 description: >-
-  Download the `dist` artifact from the build job, re-run the version and
-  wheel gate on those exact files, and drop from dist/ the files PyPI already
+  Download the `dist` artifact from the build job, check that it holds
+  exactly the files the build job recorded in `digests`, re-run the version
+  and wheel gate on those files, and drop from dist/ the files PyPI already
   has. A rebuilt file that PyPI has counts as published when its members match
   PyPI's (parity rules); different contents fail the step. Shared by
   publish.yml and release.yml. The calling job uploads what is left with
@@ -18,6 +19,11 @@ inputs:
   version:
     description: Version the distributions must have (the release tag)
     required: true
+  digests:
+    description: >-
+      The build job's `digests` output: `sha256sum` lines for every file it
+      uploaded, as its "Record distribution digests" step writes them
+    required: true
 
 outputs:
   count:
@@ -31,6 +37,21 @@ runs:
       with:
         name: dist
         path: dist/
+
+    # The artifact is found by name, so the files must be the ones the build
+    # job built and verified: none missing, none extra, none changed.
+    - name: Check the files are the build job's
+      shell: bash
+      env:
+        DIGESTS: ${{ inputs.digests }}
+      run: |
+        fail() { echo "::error::$1"; exit 1; }
+        [ -n "$DIGESTS" ] || fail "No digests from the build job"
+        ACTUAL=$(cd dist && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --)
+        if [ "$ACTUAL" != "$DIGESTS" ]; then
+          diff <(echo "$DIGESTS") <(echo "$ACTUAL") || true
+          fail "The downloaded distributions are not the files the build job recorded"
+        fi
 
     - name: Set up Python
       uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
