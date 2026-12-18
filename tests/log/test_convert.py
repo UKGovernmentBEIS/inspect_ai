@@ -1,3 +1,4 @@
+import contextlib
 import importlib
 import json
 import ntpath
@@ -624,14 +625,13 @@ def test_stream_convert_remote_in_place_is_refused(
     ],
     ids=["double-slash", "triple-slash"],
 )
-def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
+def test_stream_convert_s3_onto_a_key_with_a_leading_slash_is_refused(
     mock_s3: None, output_dir: str
 ) -> None:
     import boto3
     import shortuuid
 
-    # inspect's S3 reads and writes drop the slashes at the start of a key,
-    # so each output here replaces the input object
+    # an output key that starts with '/' is refused before anything is written
     root = f"convert-{shortuuid.uuid()}"
     source_file = f"s3://test-bucket/{root}/log.eval"
     _write_four_sample_log(source_file)
@@ -643,7 +643,7 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
 
     original = source_bytes()
 
-    with pytest.raises(PrerequisiteError, match="in place"):
+    with pytest.raises(ValueError, match="cannot be used"):
         convert_eval_logs(
             source_file,
             "eval",
@@ -672,8 +672,17 @@ def _resolves(host: str) -> bool:
 @pytest.mark.skipif(
     not _resolves("ap-123456789012.localhost"), reason="needs *.localhost"
 )
+@pytest.mark.parametrize(
+    "source,output_dir",
+    [
+        ("s3a://{arn}:ap/{root}/log.eval", "s3://{arn}/ap/{root}"),
+        ("s3://ap-123456789012/{root}/log.eval", "s3://{arn}/ap/{root}"),
+        ("s3://{arn}/ap/{root}/log.eval", "s3://ap-123456789012/{root}"),
+    ],
+    ids=["arn-separator", "bucket-to-access-point", "access-point-to-bucket"],
+)
 def test_stream_convert_s3_onto_an_access_point_alias_is_refused(
-    mock_s3: None, monkeypatch: pytest.MonkeyPatch
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch, source: str, output_dir: str
 ) -> None:
     import shortuuid
 
@@ -682,13 +691,14 @@ def test_stream_convert_s3_onto_an_access_point_alias_is_refused(
     s3fs = filesystem("s3://test-bucket").fs
     s3fs.clear_instance_cache()
     s3 = boto3.client("s3")
-    s3.create_bucket(
-        Bucket="ap-123456789012",
-        CreateBucketConfiguration={"LocationConstraint": "us-west-1"},
-    )
+    with contextlib.suppress(s3.exceptions.BucketAlreadyOwnedByYou):
+        s3.create_bucket(
+            Bucket="ap-123456789012",
+            CreateBucketConfiguration={"LocationConstraint": "us-west-1"},
+        )
     arn = "arn:aws:s3:us-west-1:123456789012:accesspoint"
     root = f"convert-{shortuuid.uuid()}"
-    _write_four_sample_log(f"s3://{arn}/ap/{root}/log.eval")
+    _write_four_sample_log(f"s3://ap-123456789012/{root}/log.eval")
 
     def source_bytes() -> bytes:
         response = s3.get_object(Bucket="ap-123456789012", Key=f"{root}/log.eval")
@@ -698,9 +708,9 @@ def test_stream_convert_s3_onto_an_access_point_alias_is_refused(
     try:
         with pytest.raises(PrerequisiteError, match="in place"):
             convert_eval_logs(
-                f"s3a://{arn}:ap/{root}/log.eval",
+                source.format(arn=arn, root=root),
                 "eval",
-                f"s3://{arn}/ap/{root}",
+                output_dir.format(arn=arn, root=root),
                 overwrite=True,
                 stream=1,
             )
@@ -709,61 +719,36 @@ def test_stream_convert_s3_onto_an_access_point_alias_is_refused(
         s3fs.clear_instance_cache()
 
 
+_ARN = "arn:aws:s3:us-west-1:123456789012:accesspoint"
+
+
 @pytest.mark.parametrize(
     "input_file,output_file,same",
     [
         ("s3://bucket/logs/log.eval", "s3a://bucket/logs/log.eval", True),
-        ("s3://bucket/logs/log.eval?versionId=1", "s3://bucket/logs/log.eval", True),
         ("s3://bucket/logs/log.eval", "s3://bucket/logs/other.eval", False),
         ("s3://bucket/logs/log.eval", "s3://other/logs/log.eval", False),
-        ("s3://bucket/logs/log.eval", "s3://bucket//logs/log.eval", True),
         ("s3://bucket/logs/log.eval", "s3://bucket/logs//log.eval", True),
         ("memory://bucket/logs/log.eval", "s3://bucket/logs/log.eval", False),
-        (
-            "s3://arn:aws:s3:us-west-1:123456789012:accesspoint/ap/log.eval",
-            "s3://arn:aws:s3:us-west-1:123456789012:accesspoint:ap/log.eval",
-            True,
-        ),
-        (
-            "s3://arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint/ap/log.eval",
-            "s3://arn:aws:s3-outposts:us-west-2:123456789012:outpost:op-01:accesspoint:ap/log.eval",
-            True,
-        ),
-        (
-            "s3://arn:aws:s3:us-west-1:123456789012:accesspoint/ap/log.eval",
-            "s3://arn:aws:s3:us-west-1:123456789012:accesspoint/other/log.eval",
-            False,
-        ),
-        (
-            "s3a://arn:aws:s3:us-west-1:123456789012:accesspoint:ap/log.eval",
-            "s3://arn:aws:s3:us-west-1:123456789012:accesspoint/ap/log.eval",
-            True,
-        ),
-        (
-            "s3a://arn:aws:s3-outposts:us-west-2:123456789012:outpost:op-01:accesspoint:ap/log.eval",
-            "s3://arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint/ap/log.eval",
-            True,
-        ),
-        (
-            "s3a://arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint:olap/log.eval",
-            "s3://arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint/olap/log.eval",
-            True,
-        ),
+        (f"s3://{_ARN}/ap/log.eval", f"s3://{_ARN}:ap/log.eval", True),
+        (f"s3a://{_ARN}:ap/log.eval", f"s3://{_ARN}/ap/log.eval", True),
+        (f"s3://{_ARN}/ap/log.eval", f"s3://{_ARN}/other/log.eval", True),
+        ("s3://bucket/log.eval", f"s3://{_ARN}/ap/log.eval", True),
+        (f"s3://{_ARN}/ap/log.eval", "s3://bucket/log.eval", True),
+        (f"s3://{_ARN}/ap/log.eval", f"s3://{_ARN}/ap/other.eval", False),
     ],
     ids=[
         "protocol-alias",
-        "version-id",
         "different-key",
         "different-bucket",
-        "leading-key-slash",
         "inner-key-slash",
         "different-store",
         "access-point-separator",
-        "outpost-separator",
-        "different-access-point",
         "s3a-access-point-separator",
-        "s3a-outpost-separator",
-        "s3a-object-lambda-separator",
+        "two-access-points",
+        "bucket-to-access-point",
+        "access-point-to-bucket",
+        "access-point-different-key",
     ],
 )
 def test_is_same_log_file_remote(input_file: str, output_file: str, same: bool) -> None:

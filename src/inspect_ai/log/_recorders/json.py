@@ -455,9 +455,6 @@ class JSONRecorder(FileRecorder):
         reductions cleared so the resulting write is genuinely header-only.
         """
         fs = filesystem(location)
-        if fs.is_s3():
-            # the write replaces the current object, not a `?versionId=` one
-            location = "s3://{}/{}".format(*s3_bucket_and_key(location))
         if not fs.exists(location):
             return log.model_copy(
                 update={"samples": None, "reductions": None}, deep=False
@@ -509,11 +506,11 @@ async def _s3_read_with_etag(
     Returns:
         (content, etag) - etag is guaranteed to match content
     """
-    # the header read streams through s3fs, so read a version where it does
-    bucket, key, version_id = filesystem(location).fs.split_path(location)
+    # read the version the header read reads: fsspec opens the path without
+    # trailing slashes, and s3fs takes the version only when version aware
+    version_id = filesystem(location).fs.split_path(location.rstrip("/"))[2]
     version = {"VersionId": version_id} if version_id else {}
-    if not version_id:
-        bucket, key = s3_bucket_and_key(location)
+    bucket, key = s3_bucket_and_key(location.partition("?versionId=")[0])
 
     async with AsyncFilesystem() as async_fs:
         s3_client = await async_fs.s3_client_async()

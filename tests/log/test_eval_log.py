@@ -3960,14 +3960,16 @@ def s3_two_json_log_versions(
         ("logs/run?1.json", False, "new"),
         ("logs/run#1.json", True, "old"),
         ("logs/run?1.json", True, "old"),
-        ("/logs/run.json", False, "old"),
     ],
     indirect=["s3_two_json_log_versions"],
 )
+# fsspec opens the header read's path without a trailing slash
+@pytest.mark.parametrize("suffix", ["", "/"])
 def test_json_log_reads_the_s3_version_a_url_names(
     s3_two_json_log_versions: tuple[str, list[str]],
     version_aware: bool,
     task: str,
+    suffix: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if version_aware:
@@ -3975,7 +3977,7 @@ def test_json_log_reads_the_s3_version_a_url_names(
         conf = sys.modules["fsspec.config"].conf
         monkeypatch.setitem(conf, "s3", {"version_aware": True})
     location, (old, _) = s3_two_json_log_versions
-    url = f"{location}?versionId={old}"
+    url = f"{location}?versionId={old}{suffix}"
     header = read_eval_log(url, header_only=True, format="json")
     full = read_eval_log(url, format="json")
     assert (header.eval.task, header.etag) == (full.eval.task, full.etag)
@@ -3983,31 +3985,64 @@ def test_json_log_reads_the_s3_version_a_url_names(
     assert full.etag
 
 
-async def test_async_filesystem_reads_the_s3_key_before_a_version_id(
+async def test_async_filesystem_refuses_an_s3_version_id(
     s3_two_json_log_versions: tuple[str, list[str]],
 ) -> None:
     location, (old, _) = s3_two_json_log_versions
     async with AsyncFilesystem() as fs:
-        content = await fs.read_file(f"{location}?versionId={old}")
-    assert json.loads(content)["eval"]["task"] == "new"
+        with pytest.raises(ValueError, match="cannot be used"):
+            await fs.read_file(f"{location}?versionId={old}")
+
+
+def _s3_object_versions(location: str) -> list[tuple[str, str]]:
+    import boto3
+
+    bucket = location.removeprefix("s3://").split("/", 1)[0]
+    response = boto3.client("s3").list_object_versions(Bucket=bucket)
+    return [(v["Key"], v["VersionId"]) for v in response.get("Versions", [])]
 
 
 # the JSON recorder reads S3 with the asyncio-only aiobotocore client, on main too
 @skip_if_trio
-@pytest.mark.parametrize("if_match", [False, True])
-async def test_json_header_only_write_to_an_s3_version_keeps_the_current_samples(
-    s3_two_json_log_versions: tuple[str, list[str]], if_match: bool
+@pytest.mark.parametrize(
+    "s3_two_json_log_versions,target",
+    [
+        ("logs/run.json", "{location}?versionId={old}"),
+        ("/logs/run.json", "{location}"),
+        ("/logs/run.json", "s3a{location_after_scheme}"),
+    ],
+    indirect=["s3_two_json_log_versions"],
+    ids=["version-id", "leading-slash", "s3a-leading-slash"],
+)
+async def test_json_header_only_write_to_an_unsupported_s3_url_is_refused(
+    s3_two_json_log_versions: tuple[str, list[str]], target: str
 ) -> None:
-    """The write replaces the current object, so it keeps that object's samples."""
     location, (old, _) = s3_two_json_log_versions
-    log = await read_eval_log_async(location, format="json")
-    log.samples = None
-    await write_eval_log_async(
-        log,
-        f"{location}?versionId={old}",
-        format="json",
-        if_match_etag=log.etag if if_match else None,
-        header_only=True,
+    url = target.format(
+        location=location, old=old, location_after_scheme=location.removeprefix("s3")
     )
-    current = await read_eval_log_async(location, format="json")
-    assert [sample.id for sample in current.samples or []] == ["new"]
+    log = read_eval_log("tests/log/test_eval_log/log_formats.json")
+    before = _s3_object_versions(location)
+    with pytest.raises(ValueError, match="cannot be used"):
+        await write_eval_log_async(log, url, format="json", header_only=True)
+    assert _s3_object_versions(location) == before
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_eval_refuses_an_s3_log_dir_key_with_a_leading_slash(
+    mock_s3: None, log_format: Literal["eval", "json"]
+) -> None:
+    import boto3
+
+    prefix = f"leading-slash-{uuid.uuid4().hex[:8]}"
+    log = eval(
+        Task(dataset=[Sample(input="hi", target="x")]),
+        model="mockllm/model",
+        log_dir=f"s3://test-bucket//{prefix}",
+        log_format=log_format,
+        display="none",
+    )[0]
+    assert log.status == "error"
+    assert log.error and "cannot be used" in log.error.message
+    listed = boto3.client("s3").list_objects_v2(Bucket="test-bucket")
+    assert not [o["Key"] for o in listed.get("Contents", []) if prefix in o["Key"]]

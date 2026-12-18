@@ -8,7 +8,7 @@ from typing import Any, Literal
 import anyio
 
 from inspect_ai._util._async import run_coroutine
-from inspect_ai._util.asyncfiles import s3_bucket_and_key
+from inspect_ai._util.asyncfiles import is_s3_filename, s3_bucket_and_key
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import (
     chained_url_target,
@@ -257,7 +257,7 @@ def _is_same_log_file(input_file: str, output_file: str) -> bool:
         return False
     if not _remote_paths(input_file, input_fs.fs) & _remote_paths(
         output_file, output_fs.fs
-    ):
+    ) and not _may_be_one_s3_object(input_file, output_file):
         return False
     return _same_remote_store(input_file, input_fs.fs, output_file, output_fs.fs)
 
@@ -266,20 +266,28 @@ def _remote_paths(url: str, fs: Any) -> set[str]:
     """The paths a remote URL may name, compared with `_comparable_path()`.
 
     One is the path fsspec reads and writes. For S3 there is also the bucket
-    and key from `s3_bucket_and_key()`, which inspect's own S3 I/O uses and
-    which leaves out a `?versionId=` suffix that fsspec's path keeps. In it,
-    an ARN bucket's resource is written with `/`, since S3 reads
-    `accesspoint:name` and `accesspoint/name` as one access point. URLs that
-    share any path count as the same file.
+    and key from `s3_bucket_and_key()`, which inspect's own S3 I/O uses.
+    URLs that share any path count as the same file.
     """
     paths = {_comparable_path(fs._strip_protocol(url))}
-    if url.startswith(("s3://", "s3a://")):
-        bucket, key = s3_bucket_and_key(url)
-        if bucket.startswith("arn:"):
-            *arn, resource = bucket.split(":", 5)
-            bucket = ":".join([*arn, resource.replace(":", "/")])
-        paths.add(_comparable_path(f"{bucket}/{key}"))
+    if is_s3_filename(url):
+        paths.add(_comparable_path("/".join(s3_bucket_and_key(url))))
     return paths
+
+
+def _may_be_one_s3_object(input_file: str, output_file: str) -> bool:
+    """Whether two S3 URLs with one key may name one object.
+
+    An access point reaches its bucket under an ARN, so the same key under an
+    ARN and under a bucket, or under two ARNs, may be one object.
+    """
+    urls = (input_file, output_file)
+    if not all(url.startswith(("s3://", "s3a://")) for url in urls):
+        return False
+    (input_bucket, input_key), (output_bucket, output_key) = map(
+        s3_bucket_and_key, urls
+    )
+    return input_key == output_key and "arn:" in (input_bucket[:4], output_bucket[:4])
 
 
 def _comparable_path(path: str) -> str:

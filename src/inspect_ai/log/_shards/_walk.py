@@ -43,7 +43,7 @@ def check_s3_location(location: str, error: type[Exception] = ValueError) -> Non
     """Refuse an S3 URL whose name shard sets and log conversion don't support.
 
     The key may not contain a `#`, `?`, tab, CR or LF, or start with a `/`
-    (which the S3 helpers drop): the listings and path comparisons that shard
+    (which the S3 helpers refuse): the listings and path comparisons that shard
     sets and conversion rely on are not checked with these names. Other
     locations are not checked.
 
@@ -52,8 +52,11 @@ def check_s3_location(location: str, error: type[Exception] = ValueError) -> Non
     """
     if not is_s3_filename(location):
         return
-    bucket, key = s3_bucket_and_key(location)
-    if f"s3://{bucket}/{key}" != location or any(c in location for c in "#?\t\r\n"):
+    try:
+        supported = "s3://{}/{}".format(*s3_bucket_and_key(location)) == location
+    except ValueError:
+        supported = False
+    if not supported or any(c in location for c in "#?\t\r\n"):
         raise error(
             f"{location} cannot be used: an S3 key with a '#', '?', tab or line "
             "break, or a leading '/', is not supported. Rename it."

@@ -4834,12 +4834,9 @@ _OUTPOST = "arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint
         ("s3://bucket/logs/run.eval", ("bucket", "logs/run.eval")),
         ("s3://bucket/logs/run#1.eval", ("bucket", "logs/run#1.eval")),
         ("s3://bucket/logs/run?1.eval", ("bucket", "logs/run?1.eval")),
-        ("s3://bucket//logs/run.eval", ("bucket", "logs/run.eval")),
         ("s3://bucket", ("bucket", "")),
         ("s3://bucket/logs/", ("bucket", "logs/")),
         ("s3:///bucket/logs/run.eval", ("bucket", "logs/run.eval")),
-        ("s3://bucket/run.eval?versionId=1", ("bucket", "run.eval")),
-        ("s3://bucket/run.json?versionId=1/", ("bucket", "run.json/")),
         ("s3a://bucket/logs/run.eval", ("bucket", "logs/run.eval")),
         (f"s3://{_ACCESS_POINT}/logs/run.eval", (_ACCESS_POINT, "logs/run.eval")),
         (f"s3://{_OUTPOST}/logs/run.eval", (_OUTPOST, "logs/run.eval")),
@@ -4847,17 +4844,15 @@ _OUTPOST = "arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint
         (f"s3://{_LAMBDA}/logs/run.eval", (_LAMBDA, "logs/run.eval")),
         (f"s3://{_LAMBDA}:logs/run.eval", (_LAMBDA, "logs/run.eval")),
         (f"s3://{_ACCESS_POINT}", (_ACCESS_POINT, "")),
+        (f"s3://{_ACCESS_POINT}/", (_ACCESS_POINT, "")),
     ],
     ids=[
         "plain",
         "fragment",
         "query",
-        "leading-slash",
         "bucket",
         "directory",
         "bucket-slash",
-        "version-id",
-        "version-id-trailing-slash",
         "s3a",
         "access-point",
         "outpost",
@@ -4865,7 +4860,22 @@ _OUTPOST = "arn:aws:s3-outposts:us-west-2:123456789012:outpost/op-01/accesspoint
         "object-lambda",
         "object-lambda-colon",
         "access-point-no-key",
+        "access-point-slash",
     ],
 )
 def test_s3_bucket_and_key(url: str, expected: tuple[str, str]) -> None:
     assert s3_bucket_and_key(url) == expected
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "s3://bucket//logs/run.eval",
+        "s3://bucket/run.eval?versionId=1",
+        "s3://bucket/logs/?versionId=1",
+    ],
+    ids=["leading-slash", "version-id", "version-id-directory"],
+)
+def test_s3_bucket_and_key_refuses_unsupported_urls(url: str) -> None:
+    with pytest.raises(ValueError, match="cannot be used"):
+        s3_bucket_and_key(url)

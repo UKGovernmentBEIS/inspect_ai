@@ -22,20 +22,9 @@ from typing_extensions import NotRequired, TypedDict, override
 
 from inspect_ai._display.core.display import TaskDisplayMetric
 from inspect_ai._util._async import tg_collect, unwrap_exception_group
-from inspect_ai._util.asyncfiles import (
-    AsyncFilesystem,
-    is_s3_filename,
-    read_with_filesystem,
-)
+from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import DEFAULT_LOG_SHARED, EVAL_LOG_FORMAT
-from inspect_ai._util.file import (
-    FileSystem,
-    basename,
-    default_fs_options,
-    dirname,
-    filesystem,
-    open_file,
-)
+from inspect_ai._util.file import FileSystem, basename, dirname, filesystem, open_file
 from inspect_ai._util.json import to_json_safe, to_json_str_safe
 from inspect_ai._util.nofollow import open_dir, same_entry, write_via_temp
 from inspect_ai._util.zipfile import zipfile_compress_kwargs
@@ -776,26 +765,10 @@ class SampleBufferFilestore(SampleBuffer):
         )
 
     async def _read_file(self, path: str, fs: AsyncFilesystem | None) -> bytes:
-        if self._only_writer_reaches(path):
-            return await read_with_filesystem(self._fs, path)
         if fs is not None:
             return await fs.read_file(path)
         async with AsyncFilesystem() as afs:
             return await afs.read_file(path)
-
-    def _only_writer_reaches(self, path: str) -> bool:
-        """Whether only the writer's s3fs reaches the S3 object it wrote.
-
-        s3fs keeps slashes at the start of a key, which `AsyncFilesystem`
-        drops, and options set beyond inspect's defaults (an endpoint, a
-        profile, requester pays) do not reach `AsyncFilesystem`.
-        """
-        if not is_s3_filename(path):
-            return False
-        s3 = self._fs.fs
-        return s3.split_path(path)[1].startswith("/") or bool(
-            s3.storage_options.keys() - default_fs_options(path).keys()
-        )
 
     def _manifest_file(self) -> str:
         return f"{self._dir}{MANIFEST}"

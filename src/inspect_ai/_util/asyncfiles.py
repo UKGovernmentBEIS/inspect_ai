@@ -2625,30 +2625,31 @@ def s3_exists(s3: Any, bucket: str, key: str) -> bool:
 def s3_bucket_and_key(filename: str) -> tuple[str, str]:
     """The bucket and key of an ``s3://`` or ``s3a://`` URL, as s3fs reads them.
 
-    Takes them from s3fs ``split_path``, so the key keeps ``#`` and ``?``, an
-    access point, Outposts or Object Lambda ARN is the bucket, and a
-    ``?versionId=`` suffix is not part of the key. Unlike s3fs, slashes at
-    the start of the key are dropped, and slashes at its end are kept, which
-    s3fs before 2026.2.0 drops.
+    Takes them from s3fs ``split_path``, so the key keeps ``#`` and ``?``,
+    and an access point, Outposts or Object Lambda ARN is the bucket. The
+    key keeps its trailing slashes, which s3fs before 2026.2.0 drops.
+
+    Raises:
+        ValueError: The URL has a ``?versionId=``, or its key starts with
+            ``/``. Inspect's S3 I/O does not support these.
     """
+    if "?versionId=" in filename:
+        raise ValueError(
+            f"{filename} cannot be used: an S3 URL with '?versionId=' is "
+            "supported only for reading a JSON log."
+        )
     bucket, key, _ = s3_path_parser().split_path(filename)
-    key = key.strip("/")
+    key = key.rstrip("/")
+    if key.startswith("/"):
+        raise ValueError(
+            f"{filename} cannot be used: an S3 key that starts with '/' is "
+            "not supported."
+        )
     return bucket, key and key + filename[len(filename.rstrip("/")) :]
 
 
 def is_s3_filename(filename: str) -> bool:
     return filename.startswith("s3://")
-
-
-async def read_with_filesystem(fsw: FileSystem, filename: str) -> bytes:
-    """Read a whole file through ``fsw``, an async fsspec filesystem, on its loop.
-
-    For a file that only ``fsw``'s own configuration reaches, such as its
-    endpoint, where :class:`AsyncFilesystem` uses its shared clients.
-    """
-    fs = fsw.fs
-    path = fs._strip_protocol(filename)
-    return cast(bytes, await _run_on_fsspec_loop(fs, fs._cat_file(path)))
 
 
 _current_async_fs: ContextVar[AsyncFilesystem | None] = ContextVar(
