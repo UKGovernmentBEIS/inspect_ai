@@ -1,4 +1,5 @@
 import time
+from pathlib import Path
 from random import Random
 from typing import Any, cast
 
@@ -473,6 +474,166 @@ async def test_cot_last_answer_line_wins():
     new_state = await solver(state=state, generate=generate)
 
     assert choices_marked_correct(new_state.choices) == {"choice 2"}
+
+
+@pytest.mark.parametrize(
+    "earlier_answer",
+    ["ANSWER: B", "Answer: this question asks which option is correct", "ANSWER: none"],
+)
+@pytest.mark.parametrize(
+    "final_template",
+    [
+        "**ANSWER: {answer}**",
+        "Final ANSWER: {answer}",
+        "  ANSWER: {answer}",
+        "$ANSWER: {answer}$",
+        "  **Final Answer: {answer}**",
+        "Final $ANSWER: {answer}$",
+        "\t__ANSWER: {answer}__",
+        "`ANSWER: {answer}`",
+        "$$ANSWER: {answer}$$",
+        "*Answer: {answer}*",
+    ],
+)
+@pytest.mark.parametrize("multiple_correct", [False, True])
+async def test_revised_final_answer_wins(
+    earlier_answer: str, final_template: str, multiple_correct: bool
+) -> None:
+    answer = "A, C" if multiple_correct else "C"
+    completion = (
+        f"{earlier_answer}\nLet me reconsider.\n{final_template.format(answer=answer)}"
+    )
+    state = simple_task_state(
+        choices=["Berlin", "Madrid", "Paris", "Rome"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await multiple_choice(cot=True, multiple_correct=multiple_correct)(
+        state=state, generate=generate_for_multiple_correct(completion)
+    )
+
+    assert choices_marked_correct(new_state.choices) == (
+        {"Berlin", "Paris"} if multiple_correct else {"Paris"}
+    )
+    score = await choice()(new_state, Target(answer))
+    assert score is not None and score.value == CORRECT
+    draft_score = await choice()(new_state, Target("B"))
+    assert draft_score is not None and draft_score.value == INCORRECT
+
+
+@pytest.mark.parametrize(
+    ("completion", "expected"),
+    [
+        ("The correct answer: C.", {"Paris"}),  # legacy fallback without a strict line
+        ("**ANSWER: B**\nANSWER: C", {"Paris"}),
+        ("ANSWER: B\n**ANSWER: C**\nANSWER: D", {"Rome"}),
+        ("ANSWER: B\nFinal ANSWER: C\nFinal ANSWER: D", {"Rome"}),
+        ("ANSWER: B\nFinal ANSWER: none", set()),
+        ("ANSWER: B\n**ANSWER: C, D**", set()),
+        ("ANSWER: B\n  ANSWER: C) Paris", {"Paris"}),
+    ],
+)
+async def test_final_answer_preserves_order_and_validation(
+    completion: str, expected: set[str]
+) -> None:
+    state = simple_task_state(
+        choices=["Berlin", "Madrid", "Paris", "Rome"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await multiple_choice(cot=True)(
+        state=state, generate=generate_for_multiple_correct(completion)
+    )
+    assert choices_marked_correct(new_state.choices) == expected
+
+
+@pytest.mark.parametrize("multiple_correct", [False, True])
+@pytest.mark.parametrize(
+    "completion",
+    [
+        "ANSWER: C\nThe other student wrote ANSWER: B.",
+        "ANSWER: C\nRationale: My initial ANSWER: B was wrong.",
+        "ANSWER: C. Another ANSWER: B.",
+        "ANSWER: C\r\nThey wrote **ANSWER: B**",
+        "ANSWER: C\nMy final ANSWER: B.",
+        "ANSWER: C\n> ANSWER: B",
+        "ANSWER: B\n**ANSWER: C**\nThey wrote ANSWER: B.",
+        "ANSWER: B\n**ANSWER: C**\nThey wrote **ANSWER: B**.",
+        "ANSWER: B\n$ANSWER: C$\nThey wrote $ANSWER: B$.",
+        "ANSWER: B\nThey wrote ANSWER: A.\nFinal ANSWER: C",
+    ],
+)
+async def test_inline_mention_does_not_override_answer_line(
+    completion: str, multiple_correct: bool
+) -> None:
+    state = simple_task_state(
+        choices=["Berlin", "Madrid", "Paris"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    result = await multiple_choice(cot=True, multiple_correct=multiple_correct)(
+        state=state, generate=generate_for_multiple_correct(completion)
+    )
+    assert choices_marked_correct(result.choices) == {"Paris"}
+    for target, expected in (("C", CORRECT), ("B", INCORRECT)):
+        score = await choice()(result, Target(target))
+        assert score is not None and score.value == expected
+
+
+@pytest.mark.parametrize("multiple_correct", [False, True])
+@pytest.mark.parametrize("final_answer", ["**ANSWER: A/C**", "$ANSWER: A/C$"])
+@pytest.mark.anyio
+async def test_revised_final_answer_validates_separated_choices(
+    multiple_correct: bool,
+    final_answer: str,
+) -> None:
+    state = simple_task_state(
+        choices=["Berlin", "Madrid", "Paris"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await multiple_choice(cot=True, multiple_correct=multiple_correct)(
+        state=state,
+        generate=generate_for_multiple_correct(f"ANSWER: B\n{final_answer}"),
+    )
+
+    assert choices_marked_correct(new_state.choices) == (
+        {"Berlin", "Paris"} if multiple_correct else set()
+    )
+    for target in ("A", "B"):
+        score = await choice()(new_state, Target(target))
+        assert score is not None and score.value == INCORRECT
+    if multiple_correct:
+        score = await choice()(new_state, Target("A, C"))
+        assert score is not None and score.value == CORRECT
+
+
+def test_revised_final_answer_eval_scores(tmp_path: Path) -> None:
+    completion = "ANSWER: B\nLet me reconsider.\n**ANSWER: C**"
+    task = Task(
+        dataset=[
+            Sample(
+                input="Which city?",
+                choices=["Berlin", "Madrid", "Paris"],
+                target=target,
+            )
+            for target in ["C", "B"]
+        ],
+        solver=multiple_choice(cot=True),
+        scorer=choice(),
+    )
+    log = eval(
+        task,
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=[ModelOutput.from_content("mockllm/model", completion)] * 2,
+        ),
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.status == "success"
+    assert log.samples
+    assert [
+        sample.scores["choice"].value for sample in log.samples if sample.scores
+    ] == [
+        CORRECT,
+        INCORRECT,
+    ]
 
 
 @pytest.mark.anyio
