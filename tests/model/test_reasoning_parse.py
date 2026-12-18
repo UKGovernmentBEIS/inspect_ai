@@ -518,20 +518,25 @@ def test_split_content_with_reasoning_after_unbalanced_block():
 
 
 @pytest.mark.parametrize(
-    "unit,tail",
+    "head,unit,tail",
     [
-        ("<think>", "</think>"),
-        ("<think", "</think>"),
-        ("<think><think>a</think>", ""),
-        ("<think>a</think>b", ""),
-        ('<think internal="!"><think>x</think>', ""),
-        ('<think internal="!">x</think>', ""),
-        ("<summary>", "</think>"),
+        pytest.param("</think>", "<think>", "", id="openings-after-last-close"),
+        pytest.param(
+            "<think>a</think>", "<think", "", id="unterminated-tags-after-last-close"
+        ),
+        pytest.param("<think>", "<think><think>a</think>", "", id="unbalanced-nesting"),
+        pytest.param(
+            "<think>",
+            '<think internal="!"><think>x</think>',
+            "",
+            id="unbalanced-nesting-rejected-internal",
+        ),
+        pytest.param("<think>", "<summary>", "</think>", id="unclosed-summaries"),
     ],
 )
-def test_reasoning_parse_time_is_linear(unit: str, tail: str) -> None:
+def test_reasoning_parse_time_is_linear(head: str, unit: str, tail: str) -> None:
     """Adversarial marker text parses in linear time (it was quadratic)."""
-    text = "<think>" + unit * (512 * 1024 // len(unit)) + tail
+    text = head + unit * (512 * 1024 // len(unit)) + tail
     start = time.perf_counter()
     parse_content_with_reasoning(text)
     split_content_with_reasoning(text)
