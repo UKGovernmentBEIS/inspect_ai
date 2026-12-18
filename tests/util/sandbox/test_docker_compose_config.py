@@ -995,6 +995,67 @@ async def test_docker_sandbox_with_compose_config(request) -> None:
         )
 
 
+@pytest.mark.parametrize("source", ["none", "dockerfile_in_cwd", "dockerfile_config"])
+async def test_generated_compose_sets_resource_limits(
+    source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(config_module, "inspect_data_dir", lambda _: tmp_path)
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    # with no config, the Compose file is resolved from the working directory
+    monkeypatch.chdir(task_dir)
+    dockerfile = task_dir / "Dockerfile"
+    if source != "none":
+        dockerfile.write_text("FROM python:3.12-bookworm\n")
+
+    project = await ComposeProject.create(
+        name="limits",
+        config=dockerfile.as_posix() if source == "dockerfile_config" else None,
+    )
+
+    assert project.config is not None
+    service = yaml.safe_load(Path(project.config).read_text())["services"]["default"]
+    assert ("build" in service) == (source != "none")
+    assert service["cpus"] == 1.0
+    assert service["mem_limit"] == "2g"
+
+
+@skip_if_no_docker
+@pytest.mark.slow
+async def test_docker_default_sandbox_resource_limits(
+    request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Docker applies the generated Compose file's CPU and memory limits."""
+    # with no config, the Compose file is resolved from the working directory
+    monkeypatch.chdir(tmp_path)
+    task_name = f"{__name__}_{request.node.name}"
+
+    await DockerSandboxEnvironment.task_init(task_name=task_name, config=None)
+    environments = await DockerSandboxEnvironment.sample_init(
+        task_name=task_name, config=None, metadata={}
+    )
+
+    try:
+        sandbox = environments["default"].as_type(DockerSandboxEnvironment)
+        (container,) = await _project_containers(sandbox._project.name)
+        result = await anyio.run_process(
+            ["docker", "inspect", "--format", "{{json .HostConfig}}", container]
+        )
+        host_config = json.loads(result.stdout)
+        assert host_config["NanoCpus"] == 1_000_000_000
+        assert host_config["Memory"] == 2 * 1024**3
+    finally:
+        await DockerSandboxEnvironment.sample_cleanup(
+            task_name=task_name,
+            config=None,
+            environments=environments,
+            interrupted=False,
+        )
+        await DockerSandboxEnvironment.task_cleanup(
+            task_name=task_name, config=None, cleanup=True
+        )
+
+
 async def _project_containers(project_name: str) -> list[str]:
     """IDs of a Compose project's containers, found by label rather than name."""
     result = await anyio.run_process(
