@@ -698,6 +698,69 @@ def test_last_delimited_math_prefers_final_span(
 
 
 @pytest.mark.parametrize(
+    "output,target,expected_answer,expected_status",
+    [
+        # `$$` delimiters pair left to right, so the unterminated trailing `$$`
+        # is not a span. The last complete span is the inline `$x = 42$` that
+        # follows the complete display `$$6x=252$$`.
+        pytest.param(
+            "We have\n$$6x=252$$\nSo $x = 42$.\nCheck: $$6 * 7 =",
+            "42",
+            "x = 42",
+            "correct",
+            id="unterminated_display_after_correct_inline",
+        ),
+        # The unterminated `$$6 * 42` must not earn credit for 42.
+        pytest.param(
+            "We have\n$$6x=252$$\nSo $x = 43$.\nCheck: $$6 * 42",
+            "42",
+            "x = 43",
+            "incorrect",
+            id="unterminated_display_does_not_earn_credit",
+        ),
+        # A complete display pair after an inline answer still wins.
+        pytest.param(
+            "We have\n$$6x=252$$\nSo $x = 43$.\nCheck: $$6 * 7 = 42$$",
+            "42",
+            "6 * 7 = 42",
+            "correct",
+            id="complete_display_after_inline",
+        ),
+        # Adjacent display spans are separate pairs, not one `$$$$` closer.
+        pytest.param(
+            "$$a = 1$$$$b = 42$$",
+            "42",
+            "b = 42",
+            "correct",
+            id="adjacent_display_spans",
+        ),
+        # A trailing lone `$` after a closed display pair is ignored.
+        pytest.param(
+            "So $$x = 42$$ and $5",
+            "42",
+            "x = 42",
+            "correct",
+            id="display_then_unclosed_inline",
+        ),
+        # An escaped `\$` before a display pair is literal, not a delimiter.
+        pytest.param(
+            "It costs \\$5, so $$x = 42$$",
+            "42",
+            "x = 42",
+            "correct",
+            id="escaped_dollar_before_display",
+        ),
+    ],
+)
+def test_last_delimited_math_ignores_unterminated_display(
+    output: str, target: str, expected_answer: str, expected_status: str
+) -> None:
+    result = _score_answer(output, (target,))
+    assert result.answer == expected_answer
+    assert result.status == expected_status
+
+
+@pytest.mark.parametrize(
     "answer,target",
     [
         (r"\boxed{\frac{x}{2}}", "x/2"),

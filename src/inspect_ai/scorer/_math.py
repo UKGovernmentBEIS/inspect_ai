@@ -264,28 +264,56 @@ class _DelimitedMatch(NamedTuple):
     content: str
 
 
-def _last_single_dollar_math(text: str) -> _DelimitedMatch | None:
-    positions: list[int] = []
-    for index, char in enumerate(text):
-        if char == "$" and (index == 0 or text[index - 1] != "\\"):
-            if index + 1 < len(text) and text[index + 1] == "$":
-                continue
-            if index > 0 and text[index - 1] == "$":
-                continue
-            positions.append(index)
+class _DollarTokens(NamedTuple):
+    singles: list[int]
+    doubles: list[int]
+
+
+def _dollar_tokens(text: str) -> _DollarTokens:
+    """Locate unescaped `$` and `$$` delimiters.
+
+    A run of n unescaped `$` yields n // 2 non-overlapping `$$` tokens (so
+    `$$a$$$$b$$` has four), or one single `$` when n == 1. The odd leftover of
+    a longer run is not a delimiter and stays in the span text. A run that
+    follows a backslash is skipped entirely.
+    """
+    singles: list[int] = []
+    doubles: list[int] = []
+    index = 0
+    while index < len(text):
+        if text[index] != "$":
+            index += 1
+            continue
+        run_end = index
+        while run_end < len(text) and text[run_end] == "$":
+            run_end += 1
+        run = run_end - index
+        escaped = index > 0 and text[index - 1] == "\\"
+        if not escaped:
+            if run == 1:
+                singles.append(index)
+            else:
+                doubles.extend(index + 2 * n for n in range(run // 2))
+        index = run_end
+    return _DollarTokens(singles=singles, doubles=doubles)
+
+
+def _last_pair(text: str, positions: list[int], width: int) -> _DelimitedMatch | None:
+    """Last complete span when delimiters are paired left to right.
+
+    An unmatched trailing delimiter is ignored rather than paired with the
+    closer of the previous span.
+    """
     last_match: _DelimitedMatch | None = None
     for index in range(0, len(positions) - 1, 2):
-        end = positions[index + 1]
-        last_match = _DelimitedMatch(
-            end=end,
-            content=text[positions[index] + 1 : end],
-        )
+        start, end = positions[index], positions[index + 1]
+        last_match = _DelimitedMatch(end=end, content=text[start + width : end])
     return last_match
 
 
 def _last_delimited_math(text: str) -> str | None:
     matches: list[_DelimitedMatch] = []
-    for opening, closing in (("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)")):
+    for opening, closing in ((r"\[", r"\]"), (r"\(", r"\)")):
         end = text.rfind(closing)
         if end < 0:
             continue
@@ -295,9 +323,11 @@ def _last_delimited_math(text: str) -> str | None:
                 _DelimitedMatch(end=end, content=text[start + len(opening) : end])
             )
 
-    single_dollar = _last_single_dollar_math(text)
-    if single_dollar is not None:
-        matches.append(single_dollar)
+    dollars = _dollar_tokens(text)
+    for positions, width in ((dollars.doubles, 2), (dollars.singles, 1)):
+        dollar_match = _last_pair(text, positions, width)
+        if dollar_match is not None:
+            matches.append(dollar_match)
 
     if not matches:
         return None
