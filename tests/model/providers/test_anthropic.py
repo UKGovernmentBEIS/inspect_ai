@@ -1391,7 +1391,9 @@ async def test_anthropic_continuation_preserves_server_tool_pairing() -> None:
     assert tool_uses[0].id == "toolu_1"
 
 
-def _pause_turn_chain_api(messages: list[Any]) -> tuple[AnthropicAPI, AsyncMock]:
+def _pause_turn_chain_api(
+    messages: list[Any], *, cache_diagnostics: bool = False
+) -> tuple[AnthropicAPI, AsyncMock]:
     """An API whose client returns `messages` in turn, for continuation tests."""
     from anthropic import AsyncAnthropic
 
@@ -1399,7 +1401,7 @@ def _pause_turn_chain_api(messages: list[Any]) -> tuple[AnthropicAPI, AsyncMock]
     api._batcher = None
     api.model_name = "claude-sonnet-4-6"
     api.service_model_name.return_value = "claude-sonnet-4-6"
-    api.cache_diagnostics_enabled.return_value = False
+    api.cache_diagnostics_enabled.return_value = cache_diagnostics
 
     client = create_autospec(AsyncAnthropic, instance=True)
     create = AsyncMock(side_effect=messages)
@@ -1613,9 +1615,7 @@ def _pause_turn_metadata_message(
 async def _run_pause_turn_metadata(
     messages: list[Any], *, cache_diagnostics: bool = False
 ) -> tuple[ModelOutput, AsyncMock]:
-    api, create = _pause_turn_chain_api(messages)
-    if cache_diagnostics:
-        cast(Any, api.cache_diagnostics_enabled).return_value = True
+    api, create = _pause_turn_chain_api(messages, cache_diagnostics=cache_diagnostics)
     _, output = await api._perform_request_and_continuations(
         request={"messages": []}, streaming=False, tools=[], config=GenerateConfig()
     )
