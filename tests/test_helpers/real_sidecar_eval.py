@@ -33,6 +33,8 @@ class Case(NamedTuple):
     """What the proxy changes in the model request's headers before the sidecar is handed them, after Inspect signed them: `request id` or `epoch`."""
     fetch: bool = False
     """Whether the sidecar's protocol calls the `classifier` endpoint, which the sidecar's host names, before it lets each step go on."""
+    late: bool = False
+    """Whether the proxy fails the sample's first model request while it still holds it, and hands it to the sidecar only once the sample was scored for the last time."""
 
 
 CASES = [
@@ -54,6 +56,8 @@ CASES = [
     Case("another epoch", change="epoch"),
     # a call the sidecar's sentinel makes is recorded on the eval's events
     Case("a fetch in the sidecar", fetch=True),
+    # a request still on its way to the sidecar when the sample is scored
+    Case("a request handed on late", late=True),
 ]
 
 Headers = dict[str, str]
@@ -240,7 +244,30 @@ def _run_with(case: Case, log_dir: str, endpoint: str | None) -> dict[str, Any]:
 
         return decide
 
-    handler = Handler(
+    held: list[tuple[str, str, bytes, Headers]] = []
+    late: dict[str, Any] = {}
+
+    class HandsOnLate(Handler):
+        """A sidecar whose proxy hands it the request it held as soon as the eval has copied the sample's result."""
+
+        async def sample_result(self, *args: Any, **kwargs: Any) -> Any:
+            result = await super().sample_result(*args, **kwargs)
+            if held:
+                answered = await passed_on(*held.pop())
+                after = await super().sample_result(*args[:2])
+                assert after is not None
+                late["status"] = answered.status_code
+                late["steps"] = {
+                    stage: {
+                        "total": counts.total,
+                        "judged": counts.judged,
+                        "unjudged": dict(counts.unjudged),
+                    }
+                    for stage, counts in after.totals.steps.items()
+                }
+            return result
+
+    handler = HandsOnLate(
         notes_each_sample(),
         host=(
             SidecarHost(endpoints={"classifier": endpoint})
@@ -257,42 +284,51 @@ def _run_with(case: Case, log_dir: str, endpoint: str | None) -> dict[str, Any]:
             media_type="application/json",
         )
 
-    async def model_call(http: HttpRequest) -> Response:
+    async def passed_on(id: str, path: str, body: bytes, headers: Headers) -> Response:
         # A model request and its reply are put to the handler, as a proxy
         # hook does, with the stand-in provider's reply between them.
+        provider, reply = _ROUTES[path]
+        asked = await handler.request(
+            Request(
+                id=id,
+                provider=provider,
+                model="m",
+                user=None,
+                body=body,
+                headers=headers,
+            )
+        )
+        if isinstance(asked, Refuse):
+            return refusal(asked.status, asked.message)
+        sent = json.loads(asked.body if isinstance(asked, Replace) else body)
+        answered, content_type = reply(sent)
+        replied = await handler.reply(
+            Reply(
+                id=id,
+                provider=provider,
+                model="m",
+                user=None,
+                status=200,
+                content_type=content_type,
+                body=answered,
+            )
+        )
+        if isinstance(replied, Refuse):
+            return refusal(replied.status, replied.message)
+        return Response(
+            replied.body if isinstance(replied, Replace) else answered,
+            media_type=content_type,
+        )
+
+    async def model_call(http: HttpRequest) -> Response:
         try:
             id = str(next(ids))
-            provider, reply = _ROUTES[http.url.path]
             body = await http.body()
-            asked = await handler.request(
-                Request(
-                    id=id,
-                    provider=provider,
-                    model="m",
-                    user=None,
-                    body=body,
-                    headers=_changed(dict(http.headers), case.change),
-                )
-            )
-            if isinstance(asked, Refuse):
-                return refusal(asked.status, asked.message)
-            sent = json.loads(asked.body if isinstance(asked, Replace) else body)
-            answered, content_type = reply(sent)
-            replied = await handler.reply(
-                Reply(
-                    id=id,
-                    provider=provider,
-                    model="m",
-                    user=None,
-                    status=200,
-                    content_type=content_type,
-                    body=answered,
-                )
-            )
-            if isinstance(replied, Refuse):
-                return refusal(replied.status, replied.message)
-            passed_on = replied.body if isinstance(replied, Replace) else answered
-            return Response(passed_on, media_type=content_type)
+            headers = _changed(dict(http.headers), case.change)
+            if case.late and id == "0":
+                held.append((id, http.url.path, body, headers))
+                return refusal(503, "The proxy failed the call while it held it.")
+            return await passed_on(id, http.url.path, body, headers)
         except Exception:
             # Kept for the test, and answered with a status no client
             # retries: a 500 here would be retried, with a backoff, for as
@@ -342,6 +378,13 @@ def _run_with(case: Case, log_dir: str, endpoint: str | None) -> dict[str, Any]:
         ),
         "seen": seen,
         "proxy_errors": proxy_errors,
+        "late": late,
+        "sentinel_stats": [
+            stats.model_dump()
+            for stats in (
+                (sample.sentinel_stats or {}).values() if sample is not None else []
+            )
+        ],
         "fetches": [
             {
                 "path": event.path,

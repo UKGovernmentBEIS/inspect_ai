@@ -38,6 +38,17 @@ def eval_call_message(method: str, eval_id: str, timestamp: int) -> list[object]
     return [method, eval_id, timestamp]
 
 
+def close_message(
+    eval_id: str, timestamp: int, sample_uuid: str, attempt: str
+) -> list[object]:
+    """What a `sample_result` that closes an attempt signs a second time: the call, the sample and the attempt.
+
+    A call's own signature covers none of its params, so one copied from a call
+    that only reads a sample could otherwise close an attempt.
+    """
+    return ["sample_result", eval_id, timestamp, sample_uuid, attempt]
+
+
 def answer_message(
     eval_id: str, timestamp: int, id: str, decision: str, reason: str | None
 ) -> list[object]:

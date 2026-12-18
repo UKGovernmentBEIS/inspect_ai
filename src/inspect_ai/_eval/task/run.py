@@ -3808,7 +3808,7 @@ async def _task_run_sample_attempt(
                                 ):
                                     # once, even when the copy fails the sample
                                     monitor_state_copied = True
-                                    await copy_sidecar_monitor_state(state)
+                                    await copy_sidecar_monitor_state(state, final=True)
                                     async with span(name="scorers"):
                                         for scorer_idx, scorer in enumerate(
                                             scorers or []
