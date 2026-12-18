@@ -225,7 +225,12 @@ def test_common_mime_types(extension, expected_mime):
     """Test common file extensions are mapped to correct MIME types."""
     doc = ContentDocument(document=f"/path/to/file.{extension}")
     assert doc.filename == f"file.{extension}"
-    assert doc.mime_type == expected_mime
+    if extension == "xml":
+        # The host MIME database maps .xml to text/xml on some
+        # distributions and application/xml on others.
+        assert doc.mime_type in {"application/xml", "text/xml"}
+    else:
+        assert doc.mime_type == expected_mime
 
 
 # Test data_uri_mime_type function
