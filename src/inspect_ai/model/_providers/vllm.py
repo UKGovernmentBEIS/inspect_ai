@@ -24,6 +24,7 @@ from inspect_ai._util.local_server import (
     generate_api_key,
     load_server_config_file,
     merge_env_server_args,
+    resolve_launch_api_key,
     split_api_key_server_arg,
     start_local_server,
     terminate_process,
@@ -152,10 +153,10 @@ class VLLMAPI(OpenAICompatibleAPI):
 
             - ``timeout`` (int): Server startup timeout in seconds
               (default: 10 minutes).
-            - ``host`` (str): Host to bind the server to (default:
-              ``"127.0.0.1"``, so only this machine can connect). Set
-              it (e.g. ``"0.0.0.0"``) together with ``VLLM_API_KEY`` to
-              expose the server to other machines.
+            - ``host`` (str): Host to bind the server's HTTP API to
+              (default: ``"127.0.0.1"``, so only this machine can reach
+              the API). Set it (e.g. ``"0.0.0.0"``) together with
+              ``VLLM_API_KEY`` to expose the API to other machines.
             - ``configure_logging`` (bool): Enable fine-grained vLLM
               logging (default: ``False``).
             - ``device`` / ``devices`` (str): GPU device(s) to run the
@@ -286,7 +287,9 @@ class VLLMAPI(OpenAICompatibleAPI):
                 # It is worked out from what was configured and held in a
                 # local: a credential refresh on this instance can write
                 # self.api_key at any point while the server starts.
-                configured_key = self._configured_key_after_overrides()
+                configured_key = resolve_launch_api_key(
+                    "VLLM_API_KEY", self._configured_api_key
+                )
                 _, server_arg_key = split_api_key_server_arg(self.server_args)
                 # vLLM prefers a key in its config file to VLLM_API_KEY, so
                 # a file that sets one would start a server Inspect cannot reach
@@ -346,28 +349,6 @@ class VLLMAPI(OpenAICompatibleAPI):
             and not has_api_key_override()
         ):
             self.api_key = override_api_key("VLLM_API_KEY", "") or self.api_key
-
-    def _configured_key_after_overrides(self) -> str | None:
-        """The configured key as `_apply_configured_key_overrides()` resolves it.
-
-        Reads only what was configured, never `self.api_key`, so the result
-        does not depend on a credential refresh running at the same time.
-        """
-        from inspect_ai.hooks._hooks import override_api_key
-
-        key = self._configured_api_key
-        if key is not None:
-            override = override_api_key("VLLM_API_KEY", key)
-            return key if override is None else override
-        value = os.environ.get("VLLM_API_KEY")
-        if value is not None:
-            # set after this model was created: as in the base class, the
-            # override goes to the environment and is not this model's key
-            override = override_api_key("VLLM_API_KEY", value)
-            if override is not None:
-                os.environ["VLLM_API_KEY"] = override
-            return None
-        return override_api_key("VLLM_API_KEY", "")
 
     @override
     def _connects_directly(self) -> bool:

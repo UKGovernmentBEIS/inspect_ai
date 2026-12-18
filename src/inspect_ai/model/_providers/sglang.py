@@ -22,6 +22,7 @@ from inspect_ai._util.local_server import (
     generate_api_key,
     load_server_config_file,
     merge_env_server_args,
+    resolve_launch_api_key,
     split_api_key_server_arg,
     start_local_server,
     terminate_process,
@@ -79,7 +80,7 @@ class SGLangAPI(OpenAICompatibleAPI):
 
     Additional server_args:
         timeout (int): Timeout for the server (default: 10 minutes)
-        host (str): Host to bind the server to (default: "127.0.0.1", so only this machine can connect). Set it (e.g. "0.0.0.0") together with SGLANG_API_KEY to expose the server to other machines.
+        host (str): Host to bind the server's HTTP API to (default: "127.0.0.1", so only this machine can reach the API). Set it (e.g. "0.0.0.0") together with SGLANG_API_KEY to expose the API to other machines.
         device (str): Devices to run the server on. Can be a single device or a list of devices as used in CUDA_VISIBLE_DEVICES. If tp is not provided, the server will use the number of devices as the tensor parallel size.
 
     Environment variables:
@@ -184,14 +185,12 @@ class SGLangAPI(OpenAICompatibleAPI):
         `override_api_key` hooks first, as it does for the client, so that a
         server is never started with a reference a hook would resolve.
         """
-        from inspect_ai.hooks._hooks import override_api_key
-
         self.server_args, server_arg_key = split_api_key_server_arg(self.server_args)
         # with no key configured (an empty SGLANG_API_KEY counts as none), a
         # hook or the INSPECT_API_KEY_OVERRIDE callback can still supply one
-        configured = api_key or os.environ.get("SGLANG_API_KEY") or ""
-        resolved = override_api_key("SGLANG_API_KEY", configured) or configured
-        return resolved or server_arg_key
+        return (
+            resolve_launch_api_key("SGLANG_API_KEY", api_key or None) or server_arg_key
+        )
 
     @override
     def _apply_api_key_overrides(self) -> None:

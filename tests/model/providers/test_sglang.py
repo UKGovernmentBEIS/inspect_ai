@@ -989,6 +989,48 @@ def test_sglang_empty_env_key_still_asks_for_a_key(
     assert api.client.api_key == "supplied-key"
 
 
+@pytest.mark.parametrize("source", ["registered-hook", "legacy-callback"])
+@pytest.mark.parametrize("channel", ["config-file", "command-line"])
+def test_sglang_hook_that_answers_empty_keeps_a_reference_from_the_server(
+    sglang_launcher: _LaunchRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    channel: str,
+) -> None:
+    # None from a hook keeps the original value; an empty answer means no
+    # key, so the reference it declined to resolve is not the server's key
+    reference = "secret-ref://vault/key"
+    monkeypatch.setenv("SGLANG_API_KEY", reference)
+    if channel == "command-line":
+        monkeypatch.setattr(
+            "inspect_ai.model._providers.sglang._sglang_reads_config_file",
+            lambda: False,
+        )
+
+    def decline(var: str, value: str) -> str | None:
+        return ""
+
+    if source == "registered-hook":
+        monkeypatch.setattr(
+            "inspect_ai.hooks._hooks.has_api_key_override", lambda: True
+        )
+        monkeypatch.setattr("inspect_ai.hooks._hooks.override_api_key", decline)
+    else:
+        monkeypatch.setattr("inspect_ai.hooks._legacy._override_api_key", decline)
+
+    api = SGLangAPI(model_name="my/model")
+
+    launch = sglang_launcher.launches[0]
+    key = launch["api_key"]
+    assert key and key != reference
+    assert not any(reference in str(arg) for arg in launch["cmd"])
+    if channel == "config-file":
+        assert launch["config"]["api-key"] == key
+    else:
+        assert f"--api-key={key}" in launch["cmd"]
+    assert api.client.api_key == key
+
+
 def test_sglang_config_parse_error_does_not_quote_the_file(
     sglang_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

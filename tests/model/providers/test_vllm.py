@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1084,6 +1085,66 @@ async def test_legacy_key_override_supplies_a_key_when_none_is_configured(
     assert api.client.api_key == "from-callback"
     if not model_args:
         assert vllm_launcher.key(0) == "from-callback"
+
+
+@pytest.mark.parametrize("provider", ["chat", "completions", "lora"])
+async def test_key_loaded_after_the_model_was_created_reaches_the_server(
+    vllm_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    from inspect_ai.model._providers.vllm_completions import VLLMCompletionsAPI
+
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.vllm.get_adapter_rank", lambda adapter: None
+    )
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.vllm.ensure_adapter_loaded", lambda *args: None
+    )
+    # a hook that always supplies the same key, as a secrets manager would
+    monkeypatch.setattr("inspect_ai.hooks._hooks.has_api_key_override", lambda: True)
+    monkeypatch.setattr(
+        "inspect_ai.hooks._hooks.override_api_key", lambda var, value: "hook-key"
+    )
+    cls = VLLMCompletionsAPI if provider == "completions" else VLLMAPI
+    api = cls("org/model:org/adapter" if provider == "lora" else "org/model")
+    # eval() loads .env after a lazy get_model() made the model
+    monkeypatch.setenv("VLLM_API_KEY", "late-reference")
+
+    await api._resolve_server_off_loop()
+
+    assert vllm_launcher.key(0) == "hook-key"
+    assert api._server.api_key == "hook-key"
+    assert api.client.api_key == "hook-key"
+    # the launch path leaves the parent environment as it found it
+    assert os.environ["VLLM_API_KEY"] == "late-reference"
+
+
+async def test_key_loaded_after_the_model_was_created_is_used_without_a_hook(
+    vllm_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = VLLMAPI("org/model")
+    monkeypatch.setenv("VLLM_API_KEY", "late-key")
+
+    await api._resolve_server_off_loop()
+
+    assert vllm_launcher.key(0) == "late-key"
+    assert api.client.api_key == "late-key"
+
+
+async def test_hook_that_answers_empty_keeps_a_reference_from_the_server(
+    vllm_launcher: _LaunchRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VLLM_API_KEY", "secret-ref://vault/key")
+    monkeypatch.setattr("inspect_ai.hooks._hooks.has_api_key_override", lambda: True)
+    monkeypatch.setattr(
+        "inspect_ai.hooks._hooks.override_api_key", lambda var, value: ""
+    )
+    api = VLLMAPI("org/model")
+
+    await api._resolve_server_off_loop()
+
+    key = vllm_launcher.key(0)
+    assert key and "secret-ref" not in key
+    assert api.client.api_key == key
 
 
 @pytest.mark.parametrize("provider", ["chat", "completions", "lora"])

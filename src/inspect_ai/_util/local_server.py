@@ -187,6 +187,27 @@ def split_api_key_server_arg(
     return remaining, None
 
 
+def resolve_launch_api_key(env_var: str, configured: str | None) -> str | None:
+    """The key configured for a server Inspect starts, as hooks resolve it.
+
+    `configured` is the key given to the provider; without one, `env_var` is
+    read now, so a value loaded after the model was created still counts.
+    `override_api_key` hooks (and the `INSPECT_API_KEY_OVERRIDE` callback) see
+    that value, or an empty one when there is none. Only None from them keeps
+    the original: an empty answer means no key, so a reference a hook declined
+    to resolve never becomes the server's key. The environment is not changed.
+
+    Returns:
+        The key, or None or an empty string when the caller should use a
+        server-args key or generate one.
+    """
+    from inspect_ai.hooks._hooks import override_api_key
+
+    key = configured if configured is not None else os.environ.get(env_var)
+    override = override_api_key(env_var, key or "")
+    return key if override is None else override
+
+
 def load_server_config_file(path: str, server_type: str) -> Any:
     """Load a server's YAML config file, without quoting it in errors.
 
