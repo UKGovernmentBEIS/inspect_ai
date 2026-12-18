@@ -26,7 +26,13 @@ from .eval_set_pruning import (
     task_construction,
 )
 from .task import Task
-from .task.constants import TASK_ALL_PARAMS_ATTR, TASK_FILE_ATTR, TASK_RUN_DIR_ATTR
+from .task.constants import (
+    TASK_ALL_PARAMS_ATTR,
+    TASK_FILE_ATTR,
+    TASK_MODULE_DIR_ATTR,
+    TASK_RUN_DIR_ATTR,
+    TASK_SANDBOX_FROM_CALLER_ATTR,
+)
 from .task.task_source import TaskSource
 
 MODEL_PARAM = "model"
@@ -220,6 +226,11 @@ def task(*args: Any, name: str | None = None, **attribs: Any) -> Any:
                 **w_kwargs,
             )
 
+            # a sandbox set with task_with() inside the @task body is the
+            # task's own declaration, not a caller override
+            if hasattr(task_instance, TASK_SANDBOX_FROM_CALLER_ATTR):
+                delattr(task_instance, TASK_SANDBOX_FROM_CALLER_ATTR)
+
             # if its not from an installed package then it is a "local"
             # module import, so set its task file and run dir
             if get_installed_package_name(task_type) is None:
@@ -228,6 +239,14 @@ def task(*args: Any, name: str | None = None, **attribs: Any) -> Any:
                     file = Path(getattr(module, "__file__"))
                     setattr(task_instance, TASK_FILE_ATTR, file.as_posix())
                     setattr(task_instance, TASK_RUN_DIR_ATTR, file.parent.as_posix())
+            else:
+                # an installed package task keeps running in the launch
+                # directory, but its sandbox config files live next to the
+                # module that defines it
+                module = inspect.getmodule(task_type)
+                if module and hasattr(module, "__file__") and module.__file__:
+                    file = Path(getattr(module, "__file__"))
+                    setattr(task_instance, TASK_MODULE_DIR_ATTR, file.parent.as_posix())
 
             return task_instance
 

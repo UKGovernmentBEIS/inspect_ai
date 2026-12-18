@@ -288,7 +288,7 @@ from .util import (
     sample_limit_count,
     sample_messages,
     slice_dataset,
-    task_run_dir,
+    task_sandbox_dir,
 )
 
 if TYPE_CHECKING:
@@ -2021,7 +2021,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         sandbox_cleanup=sandbox_cleanup,
                         apply_sandbox_bindings=options.apply_sandbox_bindings,
                         sandbox_setup_error=sandbox_setup_errors.get(sample_index),
-                        task_dir=task_run_dir(task, options.eval_wd),
+                        task_dir=task_sandbox_dir(task, options.eval_wd),
                         plan=plan,
                         scorers=scorers,
                         scorer_names=scorer_names,
