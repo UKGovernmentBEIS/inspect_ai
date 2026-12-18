@@ -27,9 +27,14 @@ import anyio.to_thread
 from inspect_ai._util.appdirs import inspect_cache_dir
 from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import local_path
-from inspect_ai._util.log_layout import log_basename
+from inspect_ai._util.log_layout import (
+    check_checkpoint_path,
+    is_single_component,
+    log_basename,
+)
 from inspect_ai._util.nofollow import UnsafePathError, ensure_dir, is_link
 
+from .._async_fs import check_adoptable_dir
 from ._paths import sample_dir_segment
 
 RESTIC_CONFIG_SUBPATH = "restic/restic-config.json"
@@ -66,11 +71,19 @@ async def ensure_sample_staging_dir(
     Always host-local (under ``inspect_cache_dir``). The sample dir is
     private: created ``0700``, and an existing one that is a link, owned
     by another user or open to group or others is refused with
-    ``UnsafePathError``. Its ancestors are the user's own cache dir and
-    are not checked.
+    ``UnsafePathError``, as is a link at the eval staging dir above it or,
+    on POSIX, an existing one owned by another user. Further ancestors are
+    the user's own cache dir and are not checked.
     """
     sample_dir = sample_staging_dir(log_location, sample_id, epoch)
-    await anyio.to_thread.run_sync(partial(ensure_dir, sample_dir, private=True))
+
+    def ensure() -> None:
+        eval_staging_dir = _eval_staging_dir(log_location)
+        check_adoptable_dir(eval_staging_dir)
+        ensure_dir(eval_staging_dir)
+        ensure_dir(sample_dir, private=True)
+
+    await anyio.to_thread.run_sync(ensure)
     return sample_dir
 
 
@@ -87,14 +100,28 @@ async def clear_sample_staging_dir(
     uncommitted staging data must not become the resumed state.
 
     A link or a non-directory at the staging path raises
-    ``UnsafePathError`` rather than being left in place.
+    ``UnsafePathError`` rather than being left in place. When the eval
+    staging dir above it is a link, not a directory or (on POSIX) owned by
+    another user, nothing is cleared: the sample's staging dir is not
+    there, and :func:`ensure_sample_staging_dir` refuses that dir when the
+    sample uses staging. The same holds for a staging dir name that
+    :func:`ensure_sample_staging_dir` refuses.
     """
-    await anyio.to_thread.run_sync(
-        _remove_dir_tree, sample_staging_dir(log_location, sample_id, epoch)
-    )
+    try:
+        eval_staging_dir = _eval_staging_dir(log_location)
+    except ValueError:
+        # no staging dir can exist under a refused name
+        return
+    sample_dir = sample_staging_dir(log_location, sample_id, epoch)
+    await anyio.to_thread.run_sync(_remove_dir_tree, eval_staging_dir, sample_dir)
 
 
-def _remove_dir_tree(path: str) -> None:
+def _remove_dir_tree(parent: str, path: str) -> None:
+    # the parent is checked first: looking up `path` follows a link there
+    try:
+        check_adoptable_dir(parent)
+    except UnsafePathError:
+        return
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -131,7 +158,25 @@ def context_dir(sample_root: str) -> str:
 
 
 def _eval_staging_dir(log_location: str) -> str:
-    return str(inspect_cache_dir("checkpoints") / log_basename(log_location))
+    """The eval staging dir: the log's basename, under the user cache.
+
+    The cache dir is not created here; ``ensure_dir`` creates it.
+
+    Raises:
+        ValueError: The log's name is not one local path component, so it
+            would not name its own dir under the cache; or the staging dir
+            holds ``::``, which fsspec reads as a chained URL, so staging
+            metadata would be read from outside the dir the link checks scan.
+    """
+    stem = log_basename(log_location)
+    if not is_single_component(stem):
+        raise ValueError(
+            f"Log name {stem!r} is not a single local path component, so it "
+            "cannot name a checkpoint staging dir."
+        )
+    path = str(inspect_cache_dir("checkpoints", create=False) / stem)
+    check_checkpoint_path(path, "Checkpoint staging dir")
+    return path
 
 
 async def ensure_context_dir(sample_root: str, *, private: bool) -> str:

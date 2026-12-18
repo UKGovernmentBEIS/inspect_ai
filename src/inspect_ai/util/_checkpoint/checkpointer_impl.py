@@ -29,6 +29,7 @@ from logging import getLogger
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+import anyio.to_thread
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from inspect_ai._sentinel._stats import restore_sentinel_stats
@@ -62,6 +63,7 @@ from inspect_ai.util._sandbox.context import sandbox
 from inspect_ai.util._span import SpanRotationScope
 from inspect_ai.util._store import Store, store_jsonable
 
+from ._async_fs import check_checkpoint_tree
 from ._host_egress import host_egress
 from ._layout.host_context import (
     AGENT_STATE,
@@ -118,9 +120,11 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
         sample_id: int | str,
         epoch: int,
         resume_checkpoint: ResumeCheckpoint | None = None,
+        eval_checkpoints_dir: str | None = None,
     ) -> None:
         self._config = config
         self._log_location = log_location
+        self._eval_checkpoints_dir = eval_checkpoints_dir
         self._sample_id = sample_id
         self._epoch = epoch
         self._resume_checkpoint = resume_checkpoint
@@ -148,6 +152,7 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
             sample_id=self._sample_id,
             epoch=self._epoch,
             resume_checkpoint=self._resume_checkpoint,
+            eval_checkpoints_dir=self._eval_checkpoints_dir,
         )
         if result.host.assistant_internal is not None:
             init_sample_assistant_internal(result.host.assistant_internal)
@@ -525,6 +530,7 @@ class _EnteredCheckpointer:
             # ``SpanEndEvent`` lands in this checkpoint's ``events.json`` —
             # the persisted snapshot must show the span closing within it.
             await self._span_scope.end_span()
+            committed = False
             try:
                 state = sample_state()
                 if not state:
@@ -587,6 +593,7 @@ class _EnteredCheckpointer:
                     sample_checkpoints_dir=self._sample_root,
                     checkpoint=checkpoint,
                 )
+                committed = True
 
                 # Remote destination: ship the new staging-dir files (restic
                 # repo additions + checkpoint file) to the destination. The
@@ -612,9 +619,15 @@ class _EnteredCheckpointer:
                 # checkpoint span. Skip on the harness-driven final fire —
                 # there is no more agent work to land in another span — and
                 # when no span session is active (fires driven outside
-                # `span_session()`, e.g. in tests).
+                # `span_session()`, e.g. in tests). After a commit the next
+                # id is known, so the tree is not scanned again until the
+                # next fire.
                 if not final and self._span_scope.is_open:
-                    await self._span_scope.begin_span(await self._next_span_name())
+                    await self._span_scope.begin_span(
+                        f"checkpoint {next_checkpoint_id + 1}"
+                        if committed
+                        else await self._next_span_name()
+                    )
 
     async def _write_host_context(
         self,
@@ -773,7 +786,13 @@ async def _scan_next_checkpoint_id(sample_root: str) -> int:
     Uses the latest parseable checkpoint file as the commit point. A
     torn ``ckpt-NNNNN.json`` is not committed, so the next successful
     fire reuses that id instead of skipping ahead.
+
+    The sample tree is first checked for links (see
+    ``check_checkpoint_tree``), so a fire checks it before numbering and
+    before restic and the checkpoint file write use it, and opening a span
+    checks it before reading checkpoint files.
     """
+    await anyio.to_thread.run_sync(check_checkpoint_tree, sample_root)
     latest = await scan_latest_committed_id(sample_root)
     return latest + 1 if latest is not None else 1
 

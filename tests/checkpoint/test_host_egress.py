@@ -262,6 +262,18 @@ async def test_egress_refuses_link_at_staged_file(
     assert list(dest.iterdir()) == []
 
 
+async def test_egress_refuses_link_at_already_shipped_name(
+    staging: Path, dest: Path, outside: Path
+) -> None:
+    """A link swapped in at a name the manifest lists as shipped is still refused."""
+    _write(staging / "restic" / "host" / "keys" / "k1")
+    await host_egress(staging_dir=str(staging), destination_dir=str(dest))
+    (staging / "restic" / "host" / "keys" / "k1").unlink()
+    _symlink(staging / "restic" / "host" / "keys" / "k1", outside / "target")
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        await host_egress(staging_dir=str(staging), destination_dir=str(dest))
+
+
 async def test_egress_refuses_link_at_staged_directory(
     staging: Path, dest: Path, outside: Path
 ) -> None:
@@ -313,6 +325,26 @@ async def test_egress_does_not_ship_temp_files(staging: Path, dest: Path) -> Non
     _write(staging / temp_name(), "partial manifest")
     await host_egress(staging_dir=str(staging), destination_dir=str(dest))
     assert sorted(p.name for p in dest.iterdir()) == ["restic"]
+
+
+async def test_egress_ships_nested_names_excluded_at_top_level(
+    staging: Path, dest: Path
+) -> None:
+    """Only top-level entries are excluded; the same names deeper are shipped."""
+    nested = [
+        "restic/context/payload",
+        f"restic/{MANIFEST_FILENAME}",
+        f"restic/{temp_name()}",
+    ]
+    for rel in nested:
+        _write(staging / rel, rel)
+
+    await host_egress(staging_dir=str(staging), destination_dir=str(dest))
+
+    for rel in nested:
+        assert (dest / rel).read_text() == rel
+    manifest = set((staging / MANIFEST_FILENAME).read_text().splitlines())
+    assert manifest == set(nested)
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")

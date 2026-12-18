@@ -18,23 +18,31 @@ The optional ``_<retry>`` suffix on the dir name is omitted until
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
 import shutil
+import stat
 from logging import getLogger
 from pathlib import Path
-from typing import TypeVar
+from typing import Callable, TypeVar
 
 import anyio.to_thread
 from pydantic import BaseModel, ValidationError
 
 from inspect_ai._util.asyncfiles import get_async_filesystem, is_s3_filename
 from inspect_ai._util.file import local_path
+from inspect_ai._util.nofollow import UnsafePathError, is_link
 
-from .._async_fs import async_mkdir
+from .._async_fs import async_mkdir, check_adoptable_dir
 from ._paths import sample_dir_segment
 from .schemas import Checkpoint, ResticConfig
-from .staging_dir import clear_sample_staging_dir, restic_config_path, restic_dir
+from .staging_dir import (
+    clear_sample_staging_dir,
+    is_remote_destination,
+    restic_config_path,
+    restic_dir,
+)
 
 logger = getLogger(__name__)
 
@@ -86,15 +94,25 @@ def sample_checkpoints_dir(eval_dir: str, sample_id: int | str, epoch: int) -> s
 async def ensure_sample_checkpoints_dir(
     eval_dir: str, sample_id: int | str, epoch: int
 ) -> str:
-    """Create (idempotent) and return the sample checkpoints dir path.
+    """Create and return the sample checkpoints dir path.
 
-    Single mkdir — for local fs, ``async_mkdir`` resolves to
-    ``makedirs`` which creates parents; for S3, it's a no-op (no
-    directory concept).
+    A local eval checkpoints dir or sample dir that already exists (a
+    sample retry or requeue in the same log, or hydration after the retry
+    startup copy) is used only if it is a directory owned by the current
+    user, not a link (see ``check_adoptable_dir``); anything else raises
+    ``UnsafePathError``. Then a single mkdir: for a
+    local fs ``async_mkdir`` resolves to ``makedirs``, which creates
+    parents; for S3 it is a no-op (no directory concept).
     """
     sample_dir = sample_checkpoints_dir(eval_dir, sample_id, epoch)
+    await anyio.to_thread.run_sync(_check_adoptable_dirs, eval_dir, sample_dir)
     await async_mkdir(sample_dir)
     return sample_dir
+
+
+def _check_adoptable_dirs(*locations: str) -> None:
+    for location in locations:
+        check_adoptable_dir(location)
 
 
 async def ensure_restic_config(sample_root: str) -> ResticConfig:
@@ -218,11 +236,14 @@ async def delete_sample_checkpoints_dir(
     first, newest first: they are the dir's commit point, so an
     interrupted delete leaves at most an older checkpoint behind. The
     host-local staging dir a remote destination stages through is
-    cleared too, so fresh provisioning starts from nothing on both sides.
+    cleared too, so fresh provisioning starts from nothing on both sides;
+    a local ``eval_dir`` has no staging dir to clear.
     """
-    await clear_sample_staging_dir(log_location, sample_id, epoch)
+    if is_remote_destination(eval_dir):
+        await clear_sample_staging_dir(log_location, sample_id, epoch)
     await _delete_tree_checkpoints_first(
-        sample_checkpoints_dir(eval_dir, sample_id, epoch)
+        sample_checkpoints_dir(local_path(eval_dir), sample_id, epoch),
+        eval_dir=False,
     )
 
 
@@ -232,22 +253,36 @@ async def delete_eval_checkpoints_dir(eval_dir: str) -> None:
     Checkpoint files go first, as in :func:`delete_sample_checkpoints_dir`.
     Host-local staging dirs are not cleared.
     """
-    await _delete_tree_checkpoints_first(eval_dir)
+    await _delete_tree_checkpoints_first(eval_dir, eval_dir=True)
 
 
-async def _delete_tree_checkpoints_first(target: str) -> None:
+async def _delete_tree_checkpoints_first(target: str, *, eval_dir: bool) -> None:
     """Delete ``target`` and everything under it; a missing dir is a no-op.
 
-    Checkpoint files (matched by base name at any depth) go first, newest
-    first: they are the commit point, so an interrupted delete leaves at
-    most an older checkpoint behind.
+    ``target`` is an eval checkpoints dir (``eval_dir``) or a sample
+    checkpoints dir. Checkpoint files directly in each sample dir go
+    first, newest first: they are the commit point, so an interrupted
+    delete leaves at most an older checkpoint behind. A local ``target``,
+    or the eval dir above a sample ``target``, that is a link or not a
+    directory raises ``UnsafePathError``; links inside ``target`` (Windows
+    junctions included) are removed, not followed. A local URI is deleted
+    at ``local_path`` of it.
     """
     if not is_s3_filename(target):
 
         def rmtree_checkpoints_first() -> None:
             root = Path(local_path(target))
+            checked = [root] if eval_dir else [root.parent, root]
+            for path in checked:
+                st = os.lstat(path)
+                if is_link(st) or not stat.S_ISDIR(st.st_mode):
+                    raise UnsafePathError(
+                        f"Refusing to delete {root}: {path} is a link or not a "
+                        "directory."
+                    )
+            sample_dirs = _real_subdirs(root) if eval_dir else [root]
             for checkpoint_file in sorted(
-                (f for f in root.rglob("ckpt-*.json") if f.is_file()),
+                (f for d in sample_dirs for f in _checkpoint_files_in(d)),
                 key=lambda f: checkpoint_file_id(f.name) or 0,
                 reverse=True,
             ):
@@ -275,6 +310,28 @@ async def _delete_tree_checkpoints_first(target: str) -> None:
     )
     for uri in files:
         await async_fs.delete_file(uri)
+
+
+def _real_subdirs(directory: Path) -> list[Path]:
+    """The directories directly in ``directory``, not counting links."""
+    with os.scandir(directory) as entries:
+        return [Path(entry.path) for entry in entries if _is_real(entry, stat.S_ISDIR)]
+
+
+def _checkpoint_files_in(directory: Path) -> list[Path]:
+    """The checkpoint files directly in ``directory``, not counting links."""
+    with os.scandir(directory) as entries:
+        return [
+            Path(entry.path)
+            for entry in entries
+            if checkpoint_file_id(entry.name) is not None
+            and _is_real(entry, stat.S_ISREG)
+        ]
+
+
+def _is_real(entry: os.DirEntry[str], is_kind: Callable[[int], bool]) -> bool:
+    st = entry.stat(follow_symlinks=False)
+    return not is_link(st) and is_kind(st.st_mode)
 
 
 async def write_checkpoint_file(

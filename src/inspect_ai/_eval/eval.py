@@ -936,7 +936,6 @@ async def _eval_async_inner(
             approval,
             sandbox,
             sample_shuffle,
-            checkpoint,
             notification,
             task_source=task_source,
             input_media_policy="trusted_pre_run",
@@ -1148,7 +1147,6 @@ async def _eval_async_inner(
             config=GenerateConfig(**kwargs),
             sandbox=sandbox,
             sample_shuffle=sample_shuffle,
-            checkpoint=checkpoint,
             cost_limit=cost_limit,
         )
         # every task name the run has seen, so `task:id` sample selectors
@@ -1336,7 +1334,6 @@ def _resolve_enqueued_tasks(
     config: GenerateConfig,
     sandbox: SandboxEnvironmentType | None,
     sample_shuffle: bool | int | None,
-    checkpoint: CheckpointConfig | None,
     cost_limit: float | None,
 ) -> list[ResolvedTask]:
     """Resolve tasks added to a running eval (via ``enqueue_task``).
@@ -1368,7 +1365,6 @@ def _resolve_enqueued_tasks(
                     resolved_roles,
                     sandbox,
                     sample_shuffle,
-                    checkpoint,
                     input_media_policy="inline_only",
                 )
             )
@@ -2406,7 +2402,6 @@ def eval_resolve_tasks(
     approval: str | list[ApprovalPolicy] | ApprovalPolicyConfig | None,
     sandbox: SandboxEnvironmentType | None,
     sample_shuffle: bool | int | None,
-    eval_checkpoint: CheckpointConfig | None = None,
     notification: bool | str | None = None,
     task_source: TaskSource | None = None,
     input_media_policy: InputMediaPolicy = "inline_only",
@@ -2446,7 +2441,6 @@ def eval_resolve_tasks(
                     resolved_model_roles,
                     sandbox,
                     sample_shuffle,
-                    eval_checkpoint,
                     # warn once (not per model) if args can't be applied. A
                     # TaskSource already consumed task_args to build its seed
                     # (resolve_task_source), so don't warn for that path.

@@ -11,9 +11,17 @@ Pure path computation — no filesystem side effects.
 """
 
 import os
+import re
+from types import ModuleType
 
 from inspect_ai._util.constants import MODEL_NONE
-from inspect_ai._util.file import basename, clean_filename_component, dirname
+from inspect_ai._util.file import (
+    basename,
+    clean_filename_component,
+    dirname,
+    local_path,
+    url_protocol,
+)
 from inspect_ai._util.task import task_display_name
 
 _LOG_SUFFIX = ".eval"
@@ -108,7 +116,13 @@ def log_basename(log_location: str) -> str:
     return base
 
 
-def eval_checkpoints_dir(log_location: str, override_root: str | None) -> str:
+_NAMED_FILESYSTEM = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:")
+"""A ``name:`` prefix (two or more characters, so not a Windows drive)."""
+
+
+def eval_checkpoints_dir(
+    log_location: str, override_root: str | None, base_dir: str | None = None
+) -> str:
     """Compute the eval checkpoints dir path.
 
     Strips a trailing ``.eval`` from the log basename and appends
@@ -117,9 +131,66 @@ def eval_checkpoints_dir(log_location: str, override_root: str | None) -> str:
     trailing slash on the parent is stripped so the join never
     produces an empty path segment (which S3 honors literally as an
     extra "directory").
+
+    A ``file://`` result is converted with ``local_path`` (with
+    ``override_root``, the override and the log location are converted
+    separately, as the startup copy did), and a relative path that names
+    no filesystem (no ``name:`` prefix) is joined onto ``base_dir`` (or the
+    current directory). Any other spelling, ``~`` and ``local://``
+    included, is returned as main derives it.
+
+    Raises:
+        ValueError: The local checkpoints dir path holds ``::`` (see
+            :func:`check_checkpoint_path`).
     """
     parent = (override_root if override_root else dirname(log_location)).rstrip("/")
-    return f"{parent}/{log_basename(log_location)}.checkpoints"
+    name = f"{log_basename(log_location)}.checkpoints"
+    path = f"{parent}/{name}"
+    if not is_local_location(path):
+        return path
+    if override_root:
+        name = f"{log_basename(local_path(log_location))}.checkpoints"
+        path = f"{local_path(parent)}/{name}"
+    else:
+        path = local_path(path)
+    if not path.startswith("~") and not _NAMED_FILESYSTEM.match(path):
+        path = os.path.join(base_dir or os.getcwd(), path)
+    check_checkpoint_path(path, "Checkpoints dir")
+    return path
+
+
+def check_checkpoint_path(path: str, what: str) -> None:
+    """Refuse a local checkpoint path holding ``::``, which fsspec reads as a chained URL.
+
+    Raises:
+        ValueError: ``path`` holds ``::``.
+    """
+    if "::" in path:
+        raise ValueError(
+            f"{what} {path} holds '::', which fsspec reads as a chained URL. "
+            "Give the location without '::'."
+        )
+
+
+def is_local_location(location: str) -> bool:
+    """Whether ``location`` is a local path or a ``file://`` or ``local://`` URI.
+
+    Decided from the spelling alone; no filesystem is created.
+    """
+    return url_protocol(location) in (None, "file", "local")
+
+
+def is_single_component(name: str, pathmod: ModuleType = os.path) -> bool:
+    """Whether ``name`` joins onto a directory as one entry (``pathmod`` rules).
+
+    Not empty, ``.`` or ``..``, with no separator and no drive.
+    """
+    separators = [sep for sep in (pathmod.sep, pathmod.altsep) if sep]
+    return (
+        not pathmod.splitdrive(name)[0]
+        and name not in ("", ".", "..")
+        and not any(sep in name for sep in separators)
+    )
 
 
 def eval_shards_dir(log_location: str) -> str:

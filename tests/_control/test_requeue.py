@@ -45,6 +45,7 @@ from inspect_ai._eval.task.scheduler import (
 )
 from inspect_ai._util._async import Wake
 from inspect_ai._util.error import EvalError, is_cancellation_message
+from inspect_ai._util.nofollow import UnsafePathError
 from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog, read_eval_log_async
 from inspect_ai.log._log import EvalSample, EvalSampleSummary, EvalSpec
@@ -103,7 +104,7 @@ class _FakeRequeueHandle:
         open: bool = True,
         pending: set[tuple[str, int]] | None = None,
         accept_outcome: str = "accepted",
-        checkpoint: bool = False,
+        checkpoint: bool | Exception = False,
         cancelled: Literal["parked", "discarded"] | None = None,
     ) -> None:
         self.open = open
@@ -136,6 +137,8 @@ class _FakeRequeueHandle:
         return frozenset()
 
     async def checkpoint_available(self, sample_id: str | int, epoch: int) -> bool:
+        if isinstance(self._checkpoint, Exception):
+            raise self._checkpoint
         return self._checkpoint
 
     def accept(self, prior: EvalSample, prior_status: str) -> str:
@@ -635,6 +638,56 @@ async def test_requeue_dry_run_does_not_accept(
     assert result["changed"] is True and result["dry_run"] is True
     assert result["status"] == "error"
     assert result["resume_from_checkpoint"] is True
+    assert handle.accepts == []
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_requeue_refused_checkpoint_path_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    """A link refused by the resume probe is a requeue rejection.
+
+    Nothing is queued.
+    """
+    _patch_active_samples(monkeypatch, [])
+    error = UnsafePathError("Refusing to use /x/s1__1: it is a link.")
+    handle = _register_requeueable(
+        prior=_errored_sample(), handle=_FakeRequeueHandle(checkpoint=error)
+    )
+
+    result = await requeue_sample("e1", "s1", 1, dry_run=dry_run)
+    assert result is not None
+    assert result["ok"] is False
+    assert "cannot be requeued" in result["error"] and str(error) in result["error"]
+    assert handle.accepts == []
+
+
+class _BackendError(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError(13, "Permission denied", "/x/s1__1/restic"),
+        TimeoutError("read timed out"),
+        ConnectionError("reset"),
+        _BackendError("backend failure"),
+        ValueError("bad value"),
+    ],
+    ids=["unreadable", "timeout", "connection", "backend", "value"],
+)
+async def test_requeue_other_probe_error_is_raised(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """Any other error in the resume probe reaches the caller as before."""
+    _patch_active_samples(monkeypatch, [])
+    handle = _register_requeueable(
+        prior=_errored_sample(), handle=_FakeRequeueHandle(checkpoint=error)
+    )
+
+    with pytest.raises(type(error)):
+        await requeue_sample("e1", "s1", 1)
     assert handle.accepts == []
 
 

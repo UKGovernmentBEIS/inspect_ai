@@ -118,6 +118,15 @@ def test_sample_dir_segment_hashes_over_long_ids(sample_id: str) -> None:
     assert len(f"{segment}__{10**6}".encode()) < 255
 
 
+@pytest.mark.parametrize("sample_id", ["a::b", "x/a::b", "::"])
+def test_sample_dir_segment_hashes_chain_syntax(sample_id: str) -> None:
+    """An id holding ``::`` (read by fsspec as a chain) gets a hashed name without it."""
+    segment = sample_dir_segment(sample_id)
+    assert "::" not in segment
+    assert "~" in segment
+    assert segment != sample_dir_segment(sample_id + "x")
+
+
 @pytest.mark.parametrize("sample_id", [0, 1, 42, 10**12, -1])
 def test_sample_dir_segment_passes_through_int_ids(sample_id: int) -> None:
     assert sample_dir_segment(sample_id) == str(sample_id)
