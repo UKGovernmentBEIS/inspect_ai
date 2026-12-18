@@ -156,7 +156,9 @@ def _eval_staging_dir(log_location: str) -> str:
 
     Raises:
         ValueError: The log's name is not one local path component, so it
-            would not name its own dir under the cache.
+            would not name its own dir under the cache; or the staging dir
+            holds ``::``, which fsspec reads as a chained URL, so staging
+            metadata would be read from outside the dir the link checks scan.
     """
     stem = log_basename(log_location)
     if not is_single_component(stem):
@@ -164,7 +166,13 @@ def _eval_staging_dir(log_location: str) -> str:
             f"Log name {stem!r} is not a single local path component, so it "
             "cannot name a checkpoint staging dir."
         )
-    return str(inspect_cache_dir("checkpoints", create=False) / stem)
+    path = str(inspect_cache_dir("checkpoints", create=False) / stem)
+    if "::" in path:
+        raise ValueError(
+            f"Checkpoint staging dir {path} holds '::', which fsspec reads as a "
+            "chained URL. Use a log name and cache dir without '::'."
+        )
+    return path
 
 
 async def ensure_context_dir(sample_root: str, *, private: bool) -> str:

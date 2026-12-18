@@ -336,6 +336,27 @@ async def test_copy_resume_payloads_refuses_unsafe_destination(
     assert list(outside.iterdir()) == []
 
 
+@pytest.mark.skipif(os.name != "posix", reason="owners are checked on POSIX")
+async def test_owner_is_checked_only_on_adopted_destination_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A source of another owner is read, and dirs the copy creates are used.
+
+    Every dir here reports another owner, as on storage with mapped
+    ownership; none is an existing destination dir, so none is refused.
+    """
+    source_eval = tmp_path / "old.checkpoints"
+    _build_payload(source_eval / "s1__1", checkpoint_ids=[1])
+    dest_eval = tmp_path / "new.checkpoints"
+    monkeypatch.setattr(os, "geteuid", lambda: tmp_path.stat().st_uid + 1)
+
+    await copy_resume_payloads(
+        source_eval_dir=str(source_eval), destination_eval_dir=str(dest_eval)
+    )
+
+    assert (dest_eval / "s1__1" / "ckpt-00001.json").is_file()
+
+
 async def test_copy_resume_payloads_adopts_existing_dirs(tmp_path: Path) -> None:
     """Existing destination dirs of this user are used; an empty source dir adds nothing."""
     source_eval = tmp_path / "old.checkpoints"

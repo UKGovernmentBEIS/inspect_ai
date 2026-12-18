@@ -267,6 +267,19 @@ async def test_lookup_and_clear_leave_a_missing_cache_absent(cache_dir: Path) ->
     assert not (cache_dir / "checkpoints").exists()
 
 
+@pytest.mark.parametrize("where", ["cache", "log"])
+def test_staging_dir_holding_double_colon_is_refused(
+    tmp_path: Path, where: str
+) -> None:
+    """A staging dir holding ``::`` (a chained URL to fsspec) is refused."""
+    if os.name == "nt":
+        pytest.skip("':' is not allowed in Windows file names")
+    cache = tmp_path / ("a::b" if where == "cache" else "cache")
+    log = "s3://bucket/logs/x::y.eval" if where == "log" else "s3://bucket/logs/x.eval"
+    with _patch_cache_dir(cache), pytest.raises(ValueError, match="holds '::'"):
+        sample_staging_dir(log, "s1", 0)
+
+
 async def test_clear_removes_sample_dir(cache_dir: Path) -> None:
     sample_dir = Path(await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0))
     (sample_dir / "file").write_text("x")

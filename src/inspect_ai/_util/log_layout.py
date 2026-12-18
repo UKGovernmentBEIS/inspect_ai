@@ -129,7 +129,9 @@ def eval_checkpoints_dir(
     absolute path first (see :func:`_plain_local_path`; a relative one is
     resolved against ``base_dir``, or the current directory), so checkpoint
     files, restic and every other checkpoint step use the same directory.
-    A ``file://`` log is decoded before its name is taken. Other locations
+    The log's name is taken from ``log_location`` as written and decoded
+    only when the checkpoints dir's parent is a ``file://`` URI too (see
+    :func:`decodes_log_location`), as earlier versions did. Other locations
     are kept as given. Any trailing slash on a remote parent is stripped so
     the join never produces an empty path segment (which S3 honors
     literally as an extra "directory").
@@ -145,7 +147,8 @@ def eval_checkpoints_dir(
         if is_local_location(log_location)
         else log_location
     )
-    name = f"{log_basename(log)}.checkpoints"
+    decoded = decodes_log_location(log_location, override_root)
+    name = f"{log_basename(log if decoded else log_location)}.checkpoints"
     parent = override_root or _log_dir(log)
     if not is_local_location(parent):
         return f"{parent.rstrip('/')}/{name}"
@@ -161,6 +164,18 @@ def eval_checkpoints_dir(
             "URL. Use a log dir or checkpoints_location without '::'."
         )
     return path
+
+
+def decodes_log_location(log_location: str, override_root: str | None) -> bool:
+    """Whether the checkpoints dir decodes the log's ``file://`` name.
+
+    Earlier versions decoded the joined checkpoints path when it was a
+    ``file://`` URI: for a ``file://`` log, with no override or a
+    ``file://`` one. Elsewhere the log's name is kept as written.
+    """
+    return url_protocol(log_location) == "file" and (
+        not override_root or url_protocol(override_root) == "file"
+    )
 
 
 def is_local_location(location: str) -> bool:

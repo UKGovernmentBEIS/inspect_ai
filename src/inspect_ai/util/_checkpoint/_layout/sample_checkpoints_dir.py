@@ -102,8 +102,10 @@ async def ensure_sample_checkpoints_dir(
     user, not a link (see ``check_adoptable_dir``); anything else raises
     ``UnsafePathError``. Then a single mkdir: for a
     local fs ``async_mkdir`` resolves to ``makedirs``, which creates
-    parents; for S3 it is a no-op (no directory concept).
+    parents; for S3 it is a no-op (no directory concept). A local URI
+    raises ``ValueError`` (see ``require_plain_local``).
     """
+    require_plain_local("checkpoint provisioning", eval_dir)
     sample_dir = sample_checkpoints_dir(eval_dir, sample_id, epoch)
     await anyio.to_thread.run_sync(_check_adoptable_dirs, eval_dir, sample_dir)
     await async_mkdir(sample_dir)

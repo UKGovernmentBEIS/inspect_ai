@@ -205,6 +205,48 @@ def test_file_uri_log_name_is_decoded() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "override", ["/ckpts", "s3://bucket/ckpts"], ids=["local", "s3"]
+)
+def test_file_uri_log_name_is_kept_as_written_under_another_parent(
+    override: str,
+) -> None:
+    """Under a plain or S3 override, a ``file://`` log's name is not decoded.
+
+    Earlier versions used the name as written there, so escapes that decode
+    to a separator or to S3 delimiters keep naming distinct directories.
+    """
+    expected = (
+        _local(override, "a%2Fb.checkpoints")
+        if override.startswith("/")
+        else f"{override}/a%2Fb.checkpoints"
+    )
+    assert eval_checkpoints_dir("file:///logs/a%2Fb.eval", override) == expected
+    assert eval_checkpoints_dir("file:///logs/a%2Fc.eval", override) != expected
+    assert eval_checkpoints_dir("file:///logs/x%3Fy%23z.eval", override).endswith(
+        "/x%3Fy%23z.checkpoints"
+    )
+
+
+async def test_prior_location_decoding_to_another_file_is_detected(
+    tmp_path: Path,
+) -> None:
+    """A listed ``file://`` location naming a file as written decodes elsewhere.
+
+    With both spellings present, the written one is the file the reader
+    opened, so a decoded checkpoints dir would be the other log's. Under a
+    plain override the name is not decoded, so nothing is skipped.
+    """
+    (tmp_path / "x%41.json").write_text("{}")
+    (tmp_path / "xA.json").write_text("{}")
+    listed = f"file://{tmp_path.as_posix()}/x%41.json"
+    genuine = (tmp_path / "xA.json").as_uri()
+    assert await task_run_module._decodes_to_another_file(listed, None)
+    assert await task_run_module._decodes_to_another_file(listed, listed[:7] + "/c")
+    assert not await task_run_module._decodes_to_another_file(listed, "/ckpts")
+    assert not await task_run_module._decodes_to_another_file(genuine, None)
+
+
 @pytest.mark.parametrize("uri", [False, True], ids=["path", "uri"])
 def test_log_at_a_filesystem_root_keeps_its_companion_there(uri: bool) -> None:
     """A log at a filesystem root (a drive root on Windows) gets its companion there."""
@@ -755,6 +797,29 @@ def _chdir_task(attempts_file: str, cwd: str) -> Task:
     )
 
 
+async def test_relative_location_under_double_colon_dir_fails_before_the_solver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative location resolved under a ``::`` working dir fails the task.
+
+    The error is in the log, and no sample's solver runs.
+    """
+    if os.name == "nt":
+        pytest.skip("':' is not allowed in Windows file names")
+    launch = tmp_path / "a::b"
+    launch.mkdir()
+    monkeypatch.chdir(launch)
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], [], "ckpts"),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )
+    assert log.status == "error"
+    assert log.error is not None and "holds '::'" in log.error.message
+    assert not attempts_file.exists()
+
+
 async def test_relative_location_stays_put_when_a_solver_changes_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1124,6 +1189,30 @@ async def test_listed_json_log_whose_uri_decodes_elsewhere_starts_fresh(
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s initial None"]
 
 
+async def test_listed_json_log_with_an_override_resumes(tmp_path: Path) -> None:
+    """A listed ``file://`` JSON log resumes from an explicit checkpoints location.
+
+    The listing keeps ``%41`` in the log dir as written. The override, not
+    the log dir, is the parent, so the prior checkpoints are found there.
+    """
+    log_dir = str(tmp_path / "logs %41")
+    ckpts = str(tmp_path / "ckpts")
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], ckpts),
+        model="mockllm/model",
+        log_dir=log_dir,
+        log_format="json",
+    )
+    assert log.status == "error"
+    (info,) = list_eval_logs(log_dir)
+    assert "logs %41" in info.name
+
+    (retried,) = await eval_retry_async(info, log_dir=log_dir)
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+
+
 async def test_returned_json_log_in_an_escaped_file_uri_dir_resumes(
     tmp_path: Path,
 ) -> None:
@@ -1429,22 +1518,26 @@ _METADATA_READS: list[str] = []
 
 @solver
 def _plant_link_between_checkpoints(
-    checkpoints: str, outside: str, then: str
+    checkpoints: str, outside: str, then: str, at: str = "repo"
 ) -> Solver:
-    """Checkpoint, put a link in the sample's host repo, then fire or open a scope.
+    """Checkpoint, put a link in the sample dir, then fire or open a scope.
 
-    ``then`` is ``fire`` (a second checkpoint) or ``scope`` (a checkpoint
-    span opened without firing). The sample records ``continued`` in its
-    store when it gets past that step.
+    ``at`` is ``repo`` (inside the host repo) or ``commit`` (at the next
+    checkpoint file's name). ``then`` is ``fire`` (a second checkpoint) or
+    ``scope`` (a checkpoint span opened without firing). The sample
+    records ``continued`` in its store when it gets past that step.
     """
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         async with checkpointer() as cp:
             await cp.checkpoint()
             (sample_dir,) = Path(checkpoints).glob("*.checkpoints/s__1")
-            (sample_dir / "restic" / "host" / "keys" / "planted").symlink_to(
-                Path(outside) / "kept"
+            link = (
+                sample_dir / "ckpt-00002.json"
+                if at == "commit"
+                else sample_dir / "restic" / "host" / "keys" / "planted"
             )
+            link.symlink_to(Path(outside) / "kept")
             _METADATA_READS.append("planted")
             if then == "fire":
                 await cp.checkpoint()
@@ -1457,7 +1550,9 @@ def _plant_link_between_checkpoints(
     return solve
 
 
-@pytest.mark.parametrize("then", ["fire_strict", "fire_tolerated", "scope"])
+@pytest.mark.parametrize(
+    "then", ["fire_strict", "fire_tolerated", "scope", "fire_strict_commit"]
+)
 async def test_checkpoint_refuses_link_put_in_place_after_the_last_one(
     tmp_path: Path, then: str
 ) -> None:
@@ -1466,8 +1561,9 @@ async def test_checkpoint_refuses_link_put_in_place_after_the_last_one(
     ``fire_strict``: the second checkpoint fails and fails the sample.
     ``fire_tolerated``: with the default failure policy it is recorded and
     the sample continues. ``scope``: opening a span fails the sample before
-    it reads checkpoint files. Nothing more is committed and the link's
-    target is unchanged.
+    it reads checkpoint files. ``fire_strict_commit``: as ``fire_strict``,
+    with the link at the next checkpoint file's name. Nothing more is
+    committed and the link's target is unchanged.
     """
     try:
         (tmp_path / "probe").symlink_to(tmp_path)
@@ -1493,12 +1589,17 @@ async def test_checkpoint_refuses_link_put_in_place_after_the_last_one(
             Task(
                 dataset=[Sample(id="s", input="x", target="x")],
                 solver=_plant_link_between_checkpoints(
-                    str(checkpoints), str(outside), then.split("_")[0]
+                    str(checkpoints),
+                    str(outside),
+                    then.split("_")[0],
+                    "commit" if then.endswith("_commit") else "repo",
                 ),
                 checkpoint=CheckpointConfig(
                     checkpoints_location=str(checkpoints),
                     retention="retain",
-                    max_consecutive_failures=0 if then == "fire_strict" else None,
+                    max_consecutive_failures=0
+                    if then.startswith("fire_strict")
+                    else None,
                 ),
             ),
             model="mockllm/model",
@@ -1522,7 +1623,7 @@ async def test_checkpoint_refuses_link_put_in_place_after_the_last_one(
     else:
         assert log.status == "error"
         assert sample.store.get("continued") is None
-        if then == "fire_strict":
+        if then.startswith("fire_strict"):
             assert len(failed) == 1 and "it is a link" in failed[0]
         else:
             assert failed == []
@@ -1532,7 +1633,8 @@ async def test_checkpoint_refuses_link_put_in_place_after_the_last_one(
     assert _METADATA_READS.index("planted") > 0
     assert _METADATA_READS[-1] == "planted"
     (sample_dir,) = checkpoints.glob("*.checkpoints/s__1")
-    assert [p.name for p in sample_dir.glob("ckpt-*.json")] == ["ckpt-00001.json"]
+    committed = [p.name for p in sample_dir.glob("ckpt-*.json") if not p.is_symlink()]
+    assert committed == ["ckpt-00001.json"]
     assert (outside / "kept").read_text() == "kept"
     assert [p.name for p in outside.iterdir()] == ["kept"]
 

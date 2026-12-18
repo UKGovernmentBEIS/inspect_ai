@@ -21,6 +21,7 @@ from typing import (
     Sequence,
     TypeAlias,
 )
+from urllib.parse import urlparse
 
 import anyio
 import anyio.to_thread
@@ -88,8 +89,9 @@ from inspect_ai._util.exception import (
     TerminateSampleError,
     TerminateTaskError,
 )
-from inspect_ai._util.file import local_path, url_protocol
+from inspect_ai._util.file import local_path
 from inspect_ai._util.json import to_json_str_safe
+from inspect_ai._util.log_layout import decodes_log_location
 from inspect_ai._util.notgiven import NOT_GIVEN
 from inspect_ai._util.registry import (
     has_registry_params,
@@ -199,6 +201,9 @@ from inspect_ai.util._checkpoint._layout import (
     delete_eval_checkpoints_dir,
     delete_sample_checkpoints_dir,
     eval_checkpoints_dir_from_config,
+)
+from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
+    checkpoints_location_from_config,
 )
 from inspect_ai.util._checkpoint._resume_copy import copy_resume_payloads
 from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
@@ -1372,16 +1377,19 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                 sample_source.prior_log_location, checkpoint, eval_checkpoint, eval_wd
             )
             assert prior_checkpoints_dir is not None
-            if await _names_existing_log(sample_source.prior_log_location):
+            if await _decodes_to_another_file(
+                sample_source.prior_log_location,
+                checkpoints_location_from_config(checkpoint, eval_checkpoint),
+            ):
+                py_logger.info(
+                    "Not resuming checkpoints: prior log location "
+                    f"{sample_source.prior_log_location} names a file as written, "
+                    "and decoding it names another."
+                )
+            else:
                 await copy_resume_payloads(
                     source_eval_dir=prior_checkpoints_dir,
                     destination_eval_dir=eval_checkpoints_dir,
-                )
-            else:
-                py_logger.info(
-                    "Not resuming checkpoints: prior log location "
-                    f"{sample_source.prior_log_location} does not name an "
-                    "existing file."
                 )
         except Exception as ex:
             raise RuntimeError(
@@ -4966,13 +4974,17 @@ async def _finish_task_log(
     )
 
 
-async def _names_existing_log(location: str) -> bool:
-    """Whether a ``file://`` prior log location names an existing file.
+async def _decodes_to_another_file(location: str, override: str | None) -> bool:
+    """Whether the prior checkpoints dir would come from a misread location.
 
-    A listed log's ``file://`` location can hold its path undecoded, so
-    decoding it can name another directory and, with it, another log's
-    checkpoints. Other locations are taken as given.
+    A listed log's ``file://`` location holds its path as written, and the
+    log was read from that path. Where the checkpoints dir decodes the
+    location (see ``decodes_log_location``) and decoding names another
+    path, the dir found would be another log's.
     """
-    if url_protocol(location) != "file":
-        return True
-    return await anyio.to_thread.run_sync(os.path.isfile, local_path(location))
+    if not decodes_log_location(location, override):
+        return False
+    written = urlparse(location).path
+    if written == local_path(location):
+        return False
+    return await anyio.to_thread.run_sync(os.path.isfile, written)

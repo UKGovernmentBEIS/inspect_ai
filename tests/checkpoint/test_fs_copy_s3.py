@@ -24,9 +24,11 @@ from inspect_ai.util._checkpoint._host_egress import (
     host_egress,
     seed_manifest,
 )
+from inspect_ai.util._checkpoint._layout import staging_dir as staging_dir_module
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
     delete_eval_checkpoints_dir,
+    delete_sample_checkpoints_dir,
     ensure_sample_checkpoints_dir,
     sample_checkpoints_dir,
     write_checkpoint_file,
@@ -545,6 +547,35 @@ async def test_delete_eval_checkpoints_dir_on_s3(mock_s3: None) -> None:
         f"{eval_dir}/s1__1/ckpt-00001.json",
         f"{eval_dir}/s2__1/ckpt-00001.json",
     ]
+
+
+async def test_delete_sample_checkpoints_dir_on_s3_clears_staging(
+    tmp_path: Path, mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An S3 sample delete removes its remote keys and its local staging dir."""
+    monkeypatch.setattr(
+        staging_dir_module,
+        "inspect_cache_dir",
+        lambda subdir, create=True: tmp_path / (subdir or ""),
+    )
+    root = f"{S3_BUCKET}/{uuid4().hex}"
+    eval_dir = f"{root}/a.checkpoints"
+    log_location = f"{root}/a.eval"
+    sibling = f"{eval_dir}/s2__1/ckpt-00001.json"
+    staging = Path(staging_dir_module.sample_staging_dir(log_location, "s1", 1))
+    staging.mkdir(parents=True)
+    (staging / "ckpt-00001.json").write_text("{}")
+
+    async with AsyncFilesystem() as fs:
+        for uri in (f"{eval_dir}/s1__1/ckpt-00001.json", sibling):
+            await _put(fs, uri, b"x")
+        await delete_sample_checkpoints_dir(
+            eval_dir, "s1", 1, log_location=log_location
+        )
+        remaining = [uri async for uri in fs.iter_files(eval_dir, recursive=True)]
+
+    assert remaining == [sibling]
+    assert not staging.exists()
 
 
 async def test_copy_resume_payloads_local_to_s3(tmp_path: Path, mock_s3: None) -> None:
