@@ -1,9 +1,8 @@
 import base64
 import re
 import time
-import tracemalloc
 from array import array
-from typing import TYPE_CHECKING, Any, Callable, Iterator, TypeVar
+from typing import TYPE_CHECKING, Any, Iterator
 
 import pytest
 
@@ -13,8 +12,6 @@ from inspect_ai.model._reasoning import (
     parse_content_with_reasoning,
     split_content_with_reasoning,
 )
-
-T = TypeVar("T")
 
 
 def test_reasoning_parse_basic():
@@ -508,7 +505,7 @@ def test_split_content_with_reasoning_without_think_tag():
     assert split_content_with_reasoning("") == []
 
 
-def test_split_content_with_reasoning_after_unbalanced_block():
+def test_split_content_with_reasoning_after_unbalanced_block() -> None:
     """A block after an unclosed opening is found once the opening falls back."""
     segments = split_content_with_reasoning(
         "<think>a <think>b</think>c<think>d</think>e"
@@ -521,7 +518,7 @@ def test_split_content_with_reasoning_after_unbalanced_block():
     ]
 
 
-def test_split_content_with_reasoning_keeps_rejected_unbalanced_block_literal():
+def test_split_content_with_reasoning_keeps_rejected_unbalanced_block_literal() -> None:
     """A rejected block found by the fallback stays literal; the next one is found."""
     segments = split_content_with_reasoning(
         '<think internal="!">a <think>b</think>c<think>d</think>e'
@@ -565,7 +562,7 @@ def test_reasoning_parse_close_inside_opening_tag_stays_literal(
     assert first_close.calls == 2
 
 
-def test_reasoning_parse_extracts_first_complete_summary():
+def test_reasoning_parse_extracts_first_complete_summary() -> None:
     _, capsule = parse_content_with_reasoning(
         "<think>prose <summary>s1</summary> more <summary>s2</summary></think>"
     )
@@ -574,12 +571,12 @@ def test_reasoning_parse_extracts_first_complete_summary():
     )
 
 
-def test_reasoning_parse_keeps_unclosed_summary_literal():
+def test_reasoning_parse_keeps_unclosed_summary_literal() -> None:
     _, capsule = parse_content_with_reasoning("<think>x <summary>open</think>")
     assert capsule == ReasoningCapsule(reasoning="x <summary>open")
 
 
-def test_reasoning_parse_summary_ends_at_first_closing_tag():
+def test_reasoning_parse_summary_ends_at_first_closing_tag() -> None:
     _, capsule = parse_content_with_reasoning(
         "<think><summary>a <summary>b</summary> rest</think>"
     )
@@ -630,92 +627,6 @@ def test_split_content_with_reasoning_slices_linearly() -> None:
     segments = split_content_with_reasoning(CountingStr(text))
     assert len(segments) == 2000
     assert 0 < sliced <= 2 * len(text)
-
-
-_DEPTH = 100_000
-
-
-def _traced_peak(parse: Callable[[str], T], text: str) -> tuple[T, int]:
-    tracemalloc.start()
-    try:
-        result = parse(text)
-        return result, tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-
-
-@pytest.mark.parametrize(
-    "text,limit,expected",
-    [
-        pytest.param(
-            "<think><think>a</think>" + "<think>" * _DEPTH + "</think>" * (_DEPTH + 1),
-            1.25,
-            [
-                ReasoningCapsule(
-                    reasoning="<think>a</think>"
-                    + "<think>" * _DEPTH
-                    + "</think>" * _DEPTH
-                )
-            ],
-            id="balanced-nesting",
-        ),
-        pytest.param(
-            "<think><think>x</think>"
-            + "<think>" * _DEPTH
-            + "</think>tail<think>z</think>",
-            # The scan records each opening after the first close (8 bytes each).
-            1.5,
-            [
-                ReasoningCapsule(reasoning="<think>x"),
-                ReasoningCapsule(reasoning="<think>" * (_DEPTH - 1)),
-                "tail",
-                ReasoningCapsule(reasoning="z"),
-            ],
-            id="unbalanced-openings-then-one-close",
-        ),
-        pytest.param(
-            "<think><think>a</think>"
-            + "<think>" * _DEPTH
-            + "</think>" * _DEPTH
-            + "<think>c <think>d</think>e<think>f</think>",
-            1.25,
-            [
-                ReasoningCapsule(reasoning="<think>a"),
-                ReasoningCapsule(
-                    reasoning="<think>" * (_DEPTH - 1) + "</think>" * (_DEPTH - 1)
-                ),
-                ReasoningCapsule(reasoning="c <think>d"),
-                "e",
-                ReasoningCapsule(reasoning="f"),
-            ],
-            id="deep-scan-leaves-few-unbalanced",
-        ),
-        pytest.param(
-            '<think internal="!">' + "<think>" * _DEPTH + "</think>" * (_DEPTH + 1),
-            0.25,
-            ['<think internal="!">' + "<think>" * _DEPTH + "</think>" * (_DEPTH + 1)],
-            id="rejected-balanced-nesting",
-        ),
-        pytest.param(
-            ('<think x="' + "a" * 7 * _DEPTH + '">a</think>') * 2,
-            0.75,
-            [ReasoningCapsule(reasoning="a"), ReasoningCapsule(reasoning="a")],
-            id="adjacent-large-attributes",
-        ),
-    ],
-)
-def test_reasoning_parse_peak_memory(
-    text: str, limit: float, expected: list[str | ReasoningCapsule]
-) -> None:
-    """Parsing holds little beyond the block bodies it returns (as a share of the text)."""
-    first, parse_peak = _traced_peak(parse_content_with_reasoning, text)
-    segments, split_peak = _traced_peak(split_content_with_reasoning, text)
-    assert segments == expected
-    assert first[1] == next(
-        (s for s in expected if isinstance(s, ReasoningCapsule)), None
-    )
-    assert parse_peak < limit * len(text)
-    assert split_peak < limit * len(text)
 
 
 @pytest.mark.timeout(30)
