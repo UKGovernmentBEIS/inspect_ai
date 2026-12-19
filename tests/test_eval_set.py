@@ -10,6 +10,7 @@ import signal
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 from collections import Counter
 from collections.abc import Iterator
@@ -465,22 +466,27 @@ def test_retry_cleanup_keeps_owned_started_log_while_its_buffer_is_in_use(
 def test_retry_cleanup_removes_only_the_older_s3_key(mock_s3: None) -> None:
     import boto3
 
+    run = uuid.uuid4().hex
     s3 = boto3.client("s3")
-    keys = ["rt?1/earlier.eval", "rt?1/later.eval", "rtA1/earlier.eval"]
+    keys = [
+        f"{run}/rt?1/earlier.eval",
+        f"{run}/rt?1/later.eval",
+        f"{run}/rtA1/earlier.eval",
+    ]
     for key in keys:
         s3.put_object(Bucket="test-bucket", Key=key, Body=b"log")
 
     latest_completed_task_eval_logs(
         logs=[
             _sweep_log(
-                "s3://test-bucket/rt?1/earlier.eval",
+                f"s3://test-bucket/{keys[0]}",
                 "a1",
                 mtime=1.0,
                 status="success",
                 run_id="mine",
             ),
             _sweep_log(
-                "s3://test-bucket/rt?1/later.eval",
+                f"s3://test-bucket/{keys[1]}",
                 "a2",
                 mtime=2.0,
                 status="success",
@@ -490,8 +496,11 @@ def test_retry_cleanup_removes_only_the_older_s3_key(mock_s3: None) -> None:
         cleanup_older=True,
     )
 
-    listed = s3.list_objects_v2(Bucket="test-bucket")
+    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=f"{run}/")
     assert [o["Key"] for o in listed["Contents"]] == keys[1:]
+    s3.delete_objects(
+        Bucket="test-bucket", Delete={"Objects": [{"Key": key} for key in keys[1:]]}
+    )
 
 
 def test_validate_eval_set_prerequisites_ok() -> None:
