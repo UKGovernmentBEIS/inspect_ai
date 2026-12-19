@@ -4061,6 +4061,35 @@ async def test_json_header_only_write_with_a_leading_slash_keeps_the_samples(
     assert all(k != f"/{key}" for k, _ in _s3_object_versions(location))
 
 
+# the header is read at the literal key but would be written without its '/'
+def test_json_header_only_write_at_a_literal_leading_slash_key_is_refused(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    import boto3
+
+    log = eval(
+        Task(dataset=[Sample(input="hi", target="x")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        log_format="json",
+        display="none",
+    )[0]
+    prefix = f"literal-only-{uuid.uuid4().hex[:8]}"
+    s3 = boto3.client("s3")
+    s3.put_object(
+        Bucket="test-bucket",
+        Key=f"/{prefix}/run.json",
+        Body=Path(log.location).read_bytes(),
+    )
+    location = f"s3://test-bucket//{prefix}/run.json"
+    header = read_eval_log(location, header_only=True)
+    header.eval.metadata = {"edited": "header"}
+    with pytest.raises(ValueError, match="starts with '/'"):
+        write_eval_log(header, location, header_only=True)
+    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=prefix)
+    assert listed.get("Contents", []) == []
+
+
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 def test_eval_with_a_leading_slash_s3_log_dir_writes_and_reads_back(
     mock_s3: None, log_format: Literal["eval", "json"]

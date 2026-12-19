@@ -851,8 +851,18 @@ def cleanup_sample_buffer_filestore(
                 )
                 return False
             # s3fs `rm` expands `?` and `*` in the literal buffer path
-            for key in fs.fs.find(buffer_dir):
-                fs.fs.rm_file(key)
+            bucket = fs.fs.split_path(buffer_dir)[0]
+            keys = [fs.fs.split_path(path)[1] for path in fs.fs.find(buffer_dir)]
+            for i in range(0, len(keys), 1000):
+                objects = [{"Key": key} for key in keys[i : i + 1000]]
+                out = fs.fs.call_s3(
+                    "delete_objects",
+                    Bucket=bucket,
+                    Delete={"Objects": objects, "Quiet": True},
+                )
+                if out.get("Errors"):
+                    raise OSError(f"S3 delete failed: {out['Errors'][0]}")
+            fs.fs.invalidate_cache(buffer_dir)
         else:
             fs.rm(buffer_dir, recursive=True)
     except Exception as ex:

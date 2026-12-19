@@ -26,6 +26,7 @@ from test_helpers.utils import skip_if_trio
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import LOG_SCHEMA_VERSION
+from inspect_ai._util.file import filesystem
 from inspect_ai._util.json import JsonChange
 from inspect_ai.dataset._dataset import Sample
 from inspect_ai.event._model import ModelEvent
@@ -54,6 +55,7 @@ from inspect_ai.log._recorders.buffer.filestore import (
     SampleBufferFilestore,
     SampleManifest,
     Segment,
+    cleanup_sample_buffer_filestore,
     cleanup_sample_buffer_filestores,
     segment_file_name,
     segment_name,
@@ -2263,6 +2265,40 @@ async def test_recover_s3_buffer_cleanup_keeps_a_neighbor_matching_a_question_ma
 
     assert _s3_keys(s3, "jobs?1/.buffer/") == []
     assert _s3_keys(s3, "jobsA1/") == neighbor
+
+
+# one DeleteObjects per listed batch, as s3fs `rm` sent, not a DeleteObject per key
+def test_s3_buffer_cleanup_batches_deletes_and_keeps_a_neighbor(
+    mock_s3: None,
+) -> None:
+    import boto3
+    import shortuuid
+
+    s3 = boto3.client("s3")
+    root = f"batch-{shortuuid.uuid()}"
+    names = [segment_name(i) for i in range(20)] + ["manifest.json", ".keep"]
+    for prefix in (f"{root}/.buffer/run?1", f"{root}/.buffer/runA1"):
+        for name in names:
+            s3.put_object(Bucket="test-bucket", Key=f"{prefix}/{name}", Body=b"x")
+    neighbor = _s3_keys(s3, f"{root}/.buffer/runA1/")
+
+    buffer_dir = f"s3://test-bucket/{root}/.buffer/run?1"
+    fs = filesystem(buffer_dir)
+    fs.fs.find(buffer_dir)
+    calls: list[str] = []
+
+    def handler(model: Any, **_: Any) -> None:
+        calls.append(model.name)
+
+    fs.fs.s3.meta.events.register("before-call.s3", handler)
+    try:
+        assert cleanup_sample_buffer_filestore(buffer_dir, fs)
+    finally:
+        fs.fs.s3.meta.events.unregister("before-call.s3", handler)
+
+    assert calls == ["ListObjectsV2", "DeleteObjects"]
+    assert _s3_keys(s3, f"{root}/.buffer/run?1/") == []
+    assert _s3_keys(s3, f"{root}/.buffer/runA1/") == neighbor
 
 
 # s3fs `find` drops the leading '/', so cleanup removed `<root>/.buffer/run?1/`

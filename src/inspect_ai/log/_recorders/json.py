@@ -402,7 +402,15 @@ class JSONRecorder(FileRecorder):
         if is_s3_filename(location):
             # look up, merge and upload the key the S3 write goes to: s3fs
             # keeps slashes at the start of a key that it drops
+            literal = location
             location = "s3://{}/{}".format(*s3_bucket_and_key(location))
+            fs = filesystem(location)
+            if header_only and fs.fs.split_path(literal)[1].startswith("/"):
+                if not fs.exists(location):
+                    # the header was read at the literal key, which is not written
+                    raise ValueError(
+                        f"{literal} cannot be edited: its S3 key starts with '/'."
+                    )
 
         if header_only:
             # header_only contract: do not let sample-level state from the
