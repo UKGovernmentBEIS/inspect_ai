@@ -735,7 +735,7 @@ def test_stream_convert_s3_onto_an_access_point_alias_is_refused(
 def test_convert_a_directory_from_an_s3_root_with_a_trailing_slash(
     s3_access_point: tuple[str, str], tmp_path: pathlib.Path, root: str, chunked: bool
 ) -> None:
-    """Each log is joined to the root with `/`, which gives `s3://bucket//x`."""
+    """A root with a trailing slash converts each listed log once."""
     from inspect_ai.log._recorders.chunked import convert_eval_logs_to_chunked
 
     access_point, bucket = s3_access_point
@@ -751,6 +751,39 @@ def test_convert_a_directory_from_an_s3_root_with_a_trailing_slash(
         convert_eval_logs(source, "json", str(output_dir))
     outputs = [p for p in output_dir.rglob("*") if p.is_file()]
     assert [p.stem for p in outputs] == ["run"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "2024-11-05T13-32-37-05-00_task_x.json",
+        "2024-11-05T13-32-37-05-00_task#1_x.json",
+    ],
+)
+@pytest.mark.parametrize("root", ["bucket", "access-point"])
+def test_stream_convert_a_json_log_from_an_s3_root(
+    s3_access_point: tuple[str, str], tmp_path: pathlib.Path, root: str, name: str
+) -> None:
+    """The header and the samples come from the listed key, not from `/<key>`."""
+    access_point, bucket = s3_access_point
+    s3 = boto3.client("s3")
+    for item in s3.list_objects_v2(Bucket=bucket).get("Contents", []):
+        s3.delete_object(Bucket=bucket, Key=item["Key"])
+    _write_four_sample_log(f"s3://{bucket}/{name}")
+    other = tmp_path / "other.json"
+    _write_four_sample_log(str(other))
+    log = read_eval_log(str(other))
+    log.eval.task = "other"
+    write_eval_log(log, str(other))
+    s3.upload_file(str(other), bucket, f"/{name}")
+    source = f"s3://{bucket if root == 'bucket' else access_point}/"
+    output_dir = tmp_path / "out"
+
+    convert_eval_logs(source, "eval", str(output_dir), stream=1)
+
+    outputs = [p for p in output_dir.rglob("*") if p.is_file()]
+    assert len(outputs) == 1
+    assert read_eval_log(str(outputs[0]), header_only=True).eval.task != "other"
 
 
 _ARN = "arn:aws:s3:us-west-1:123456789012:accesspoint"
@@ -2524,7 +2557,7 @@ def test_convert_without_overwrite_refuses_the_s3_key_it_would_write(
     assert s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() == b"existing"
 
 
-@pytest.mark.parametrize("suffix", ["-s3alias", "--xa-s3", "--op-s3"])
+@pytest.mark.parametrize("suffix", ["-s3alias", "--xa-s3", "--op-s3", "--ol-s3"])
 @pytest.mark.parametrize("to_alias", [True, False], ids=["to-alias", "from-alias"])
 def test_stream_convert_s3_between_a_bucket_and_an_access_point_alias_is_refused(
     mock_s3: None, monkeypatch: pytest.MonkeyPatch, to_alias: bool, suffix: str

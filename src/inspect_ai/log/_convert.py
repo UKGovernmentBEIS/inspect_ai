@@ -109,7 +109,7 @@ def convert_eval_logs(
         path_is_dir = fs.info(path).type == "directory"
         if path_is_dir:
             target_dir = f"{output_dir}{output_fs.sep}{input_dir}"
-            input_file = f"{path}{fs.sep}{input_file}"
+            input_file = f"{path.rstrip(fs.sep)}{fs.sep}{input_file}"
             output_file_basename = input_name
         else:
             target_dir = output_dir
@@ -284,9 +284,9 @@ def _may_be_one_s3_object(input_file: str, output_file: str) -> bool:
     """Whether two S3 URLs with one key may name one object.
 
     An access point reaches its bucket under an ARN, a `-s3alias` alias, an
-    S3 Express access point name (`--xa-s3`) or an Outposts alias (`--op-s3`),
-    so the same key under one of these and under a bucket, or under two access
-    points, may be one object.
+    S3 Express access point name (`--xa-s3`), an Outposts alias (`--op-s3`)
+    or an Object Lambda alias (`--ol-s3`), so the same key under one of these
+    and under a bucket, or under two access points, may be one object.
     """
     urls = (input_file, output_file)
     if not all(url.startswith(("s3://", "s3a://")) for url in urls):
@@ -295,7 +295,8 @@ def _may_be_one_s3_object(input_file: str, output_file: str) -> bool:
         s3_bucket_and_key, urls
     )
     return input_key == output_key and any(
-        bucket.startswith("arn:") or bucket.endswith(("-s3alias", "--xa-s3", "--op-s3"))
+        bucket.startswith("arn:")
+        or bucket.endswith(("-s3alias", "--xa-s3", "--op-s3", "--ol-s3"))
         for bucket in (input_bucket, output_bucket)
     )
 
