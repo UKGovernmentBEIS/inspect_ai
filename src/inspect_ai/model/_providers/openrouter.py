@@ -1,7 +1,15 @@
 import json
+import re
 from logging import getLogger
-from typing import Any, cast, get_args
+from typing import Any, NamedTuple, cast, get_args
 
+from openai import (
+    APIConnectionError,
+    APIError,
+    APIResponseValidationError,
+    APIStatusError,
+    PermissionDeniedError,
+)
 from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.chat import (
     ChatCompletion,
@@ -29,13 +37,16 @@ from inspect_ai.model._model_output import (
     ChatCompletionChoice,
     ModelOutput,
     ServedModelUsage,
+    StopDetails,
 )
 from inspect_ai.model._openai import (
     CompletionsReasoningContent,
     CompletionsReasoningSource,
     OpenAIResponseError,
     chat_choices_from_openai,
+    http_status_from_error_code,
     openai_chat_message,
+    openai_classify_retry,
 )
 from inspect_ai.model._openai_responses import RESPONSES_VERBATIM
 from inspect_ai.tool import ToolChoice, ToolFunction
@@ -85,7 +96,7 @@ class OpenRouterError(Exception):
 
     @property
     def message(self) -> str:
-        return f"Error {self.response['code']} - {self.response['message']}"
+        return f"Error {self.response.get('code')} - {self.response.get('message')}"
 
     def __str__(self) -> str:
         return self.message + (
@@ -382,7 +393,7 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         ]
 
     @override
-    def on_response(self, response: dict[str, Any]) -> None:
+    def on_response(self, response: dict[str, Any]) -> ModelOutput | None:
         """Handle documented OpenRouter error conditions.
 
         https://openrouter.ai/docs/api-reference/errors
@@ -394,12 +405,29 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         if error is None:
             error = _choice_error(choices or [])
         if error is not None:
-            if error["code"] == 429:
-                raise OpenAIResponseError("rate_limit_exceeded", error["message"])
-            elif error["code"] in [408, 500, 502, 504]:
-                raise OpenAIResponseError("server_error", error["message"])
-            else:
-                raise OpenRouterError(error)
+            error_code = error.get("code")
+            error_message = error.get("message")
+            message_str = error_message if isinstance(error_message, str) else ""
+            if error_code == 429:
+                raise OpenAIResponseError("rate_limit_exceeded", message_str)
+            elif error_code in [408, 500, 502, 504]:
+                raise OpenAIResponseError("server_error", message_str)
+            elif error_code in (400, 403):
+                raw_model = response.get("model")
+                model_name = (
+                    raw_model
+                    if isinstance(raw_model, str) and raw_model
+                    else self.service_model_name()
+                )
+                output = _openrouter_content_filter_output(
+                    model_name,
+                    error_message,
+                    error.get("metadata"),
+                    status_code=error_code,
+                )
+                if output is not None:
+                    return output
+            raise OpenRouterError(error)
 
         # check for an empty response (which they document can occur on
         # startup). for this we'll return a "server_error" which will
@@ -416,6 +444,33 @@ class OpenRouterAPI(OpenAICompatibleAPI):
                 "server_error",
                 'OpenRouter ended a choice with finish_reason "error" and no error code.',
             )
+
+        return None
+
+    @override
+    def handle_bad_request(self, ex: APIStatusError) -> ModelOutput | Exception:
+        if ex.status_code in (400, 403):
+            output = _openrouter_content_filter_from_error(
+                self.service_model_name(), ex, status_override=ex.status_code
+            )
+            if output is not None:
+                return output
+        return super().handle_bad_request(ex)
+
+    @override
+    def handle_stream_error(
+        self, ex: APIError | OpenAIResponseError
+    ) -> ModelOutput | None:
+        if isinstance(ex, PermissionDeniedError) or not isinstance(
+            ex, APIStatusError | APIResponseValidationError | APIConnectionError
+        ):
+            status_override = 403 if isinstance(ex, PermissionDeniedError) else None
+            output = _openrouter_content_filter_from_error(
+                self.service_model_name(), ex, status_override=status_override
+            )
+            if output is not None:
+                return output
+        return super().handle_stream_error(ex)
 
     @override
     async def generate(
@@ -545,6 +600,148 @@ class OpenRouterAPI(OpenAICompatibleAPI):
                 params[EXTRA_BODY]["reasoning"] = reasoning
 
         return params
+
+
+# Matches upstream Gemini safety/content block messages surfaced through
+# OpenRouter (excludes non-safety reasons such as MALFORMED_FUNCTION_CALL and
+# ambiguous OTHER, which native google.py maps to "unknown" as a finish reason).
+_GEMINI_BLOCK_RE = re.compile(
+    r"\bgemini blocked the request:\s*"
+    r"(?:PROHIBITED_CONTENT|IMAGE_PROHIBITED_CONTENT|SAFETY|IMAGE_SAFETY|"
+    r"RECITATION|IMAGE_RECITATION|BLOCKLIST|SPII|JAILBREAK|MODEL_ARMOR)\b",
+    re.IGNORECASE,
+)
+
+
+class _OpenRouterErrorDetails(NamedTuple):
+    """Normalized error fields extracted from an OpenAI SDK or Responses error."""
+
+    message: str | None
+    metadata: dict[str, Any] | None
+    status_code: int | None
+
+
+def _openrouter_error_details(
+    ex: APIError | OpenAIResponseError,
+) -> _OpenRouterErrorDetails:
+    """Extract message, metadata, and HTTP status code from an OpenRouter error."""
+    if isinstance(ex, OpenAIResponseError):
+        return _OpenRouterErrorDetails(
+            message=ex.message,
+            metadata=None,
+            status_code=http_status_from_error_code(ex.code),
+        )
+    status_code = http_status_from_error_code(ex.code)
+    body = ex.body
+    if isinstance(body, dict):
+        nested = body.get("error")
+        source = nested if isinstance(nested, dict) else body
+        raw_message = source.get("message")
+        message = raw_message if isinstance(raw_message, str) else ex.message
+        raw_metadata = source.get("metadata")
+        metadata = raw_metadata if isinstance(raw_metadata, dict) else None
+        if status_code is None:
+            status_code = http_status_from_error_code(source.get("code"))
+        return _OpenRouterErrorDetails(
+            message=message, metadata=metadata, status_code=status_code
+        )
+    if isinstance(body, str) and body.strip():
+        return _OpenRouterErrorDetails(
+            message=body.strip(), metadata=None, status_code=status_code
+        )
+    return _OpenRouterErrorDetails(
+        message=ex.message, metadata=None, status_code=status_code
+    )
+
+
+def _extract_raw_message(raw: Any, *, _depth: int = 0) -> str | None:
+    """Return the readable error message from OpenRouter's `metadata.raw` field."""
+    if _depth > 8:
+        return None
+    if isinstance(raw, dict):
+        nested = raw.get("error")
+        if isinstance(nested, str) and nested.strip():
+            return _extract_raw_message(nested, _depth=_depth + 1)
+        if isinstance(nested, (dict, list)):
+            return _extract_raw_message(nested, _depth=_depth + 1)
+        msg = raw.get("message")
+        if isinstance(msg, str) and msg.strip():
+            return _extract_raw_message(msg, _depth=_depth + 1)
+        return None
+    if isinstance(raw, list):
+        for item in raw:
+            extracted = _extract_raw_message(item, _depth=_depth + 1)
+            if extracted is not None:
+                return extracted
+        return None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            parsed: Any = json.loads(stripped)
+        except json.JSONDecodeError:
+            return stripped
+        if isinstance(parsed, (dict, list, str)):
+            return _extract_raw_message(parsed, _depth=_depth + 1) or stripped
+        return stripped
+    return None
+
+
+def _openrouter_content_filter_from_error(
+    model_name: str,
+    ex: APIError | OpenAIResponseError,
+    *,
+    status_override: int | None = None,
+) -> ModelOutput | None:
+    """Convert an OpenRouter SDK error into a content_filter ModelOutput if eligible."""
+    if status_override is None and openai_classify_retry(ex) is not None:
+        return None
+    details = _openrouter_error_details(ex)
+    status_code = (
+        status_override if status_override is not None else details.status_code
+    )
+    if status_code is not None and status_code not in (400, 403):
+        return None
+    return _openrouter_content_filter_output(
+        model_name, details.message, details.metadata, status_code=status_code
+    )
+
+
+def _openrouter_content_filter_output(
+    model_name: str,
+    message: str | None,
+    metadata: dict[str, Any] | None = None,
+    *,
+    status_code: int | None = None,
+) -> ModelOutput | None:
+    """Convert explicit OpenRouter content-block errors to a scorable ModelOutput."""
+    content: str | None = None
+    if isinstance(message, str) and _GEMINI_BLOCK_RE.search(message):
+        content = message
+    elif isinstance(metadata, dict):
+        raw_message = _extract_raw_message(metadata.get("raw"))
+        if raw_message is not None and _GEMINI_BLOCK_RE.search(raw_message):
+            content = raw_message
+        elif (
+            status_code == 403
+            and isinstance(metadata.get("reasons"), list)
+            and len(metadata["reasons"]) > 0
+            and "flagged_input" in metadata
+        ):
+            content = (
+                message
+                if isinstance(message, str) and message.strip()
+                else f"Moderation flagged input: {', '.join(str(r) for r in metadata['reasons'])}"
+            )
+    if content is None:
+        return None
+    return ModelOutput.from_content(
+        model=model_name,
+        content=content,
+        stop_reason="content_filter",
+        stop_details=StopDetails(type="refusal", explanation=content),
+    )
 
 
 def _choice_error(choices: list[dict[str, Any]]) -> ErrorResponse | None:
