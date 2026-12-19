@@ -1009,7 +1009,7 @@ def _ctl(log_dir: Path | str, *args: str) -> Any:
     return cli_runner().invoke(ctl_command, [*args, "--log-dir", str(log_dir)])
 
 
-def test_cli_a_shard_name_s3_would_read_as_another_key_is_a_storage_error(
+def test_cli_an_unsupported_s3_shard_name_is_a_storage_error(
     mock_s3: None, finished_log: EvalLog
 ) -> None:
     import json
@@ -1018,8 +1018,8 @@ def test_cli_a_shard_name_s3_would_read_as_another_key_is_a_storage_error(
     _upload(finished_log.location, f"{prefix}/run.shards/1#tag/worker.eval")
     root = f"s3://test-bucket/{prefix}"
     message = (
-        f"{root}/run.shards/1#tag cannot be used: S3 would read it as "
-        f"{root}/run.shards/1."
+        f"{root}/run.shards/1#tag cannot be used: an S3 key with a '#', '?', "
+        "tab or line break, or a leading '/', is not supported."
     )
     listed = _ctl(root, "task", "list", "--json")
     assert listed.exit_code == 1
@@ -1084,6 +1084,20 @@ async def test_walk_of_a_qualified_webhdfs_url(
     assert shard_set.merged is not None
     assert shard_set.merged.location == f"{root}/{name}.eval"
     assert [f.location for f in listing.eval_files] == [f"{root}/other.eval"]
+
+
+@pytest.mark.parametrize("scheme", ["s3", "s3a"])
+def test_cli_an_s3_shard_set_target_is_relative_to_the_log_dir(
+    mock_s3: None, finished_log: EvalLog, scheme: str
+) -> None:
+    import json
+
+    prefix = f"log-dir-shard-target-{scheme}"
+    _upload(finished_log.location, f"{prefix}/run.shards/0/worker.eval")
+    listed = _ctl(f"{scheme}://test-bucket/{prefix}", "task", "list", "--json")
+    assert listed.exit_code == 0, listed.output
+    [row] = json.loads(listed.stdout)["tasks"]
+    assert row["log_target"] == "shards:run.shards"
 
 
 def test_cli_a_shard_key_with_an_empty_component_is_a_storage_error(

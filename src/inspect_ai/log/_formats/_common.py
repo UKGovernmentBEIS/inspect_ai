@@ -7,7 +7,11 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from inspect_ai._util.async_zip import AsyncZipReader
-from inspect_ai._util.asyncfiles import AsyncFilesystem, is_s3_filename
+from inspect_ai._util.asyncfiles import (
+    AsyncFilesystem,
+    is_s3_filename,
+    s3_bucket_and_key,
+)
 from inspect_ai._util.file import local_path, url_protocol
 from inspect_ai._util.path import native_path
 from inspect_ai.log._file import (
@@ -36,7 +40,7 @@ def source_path(log: str) -> str:
 
     Raises:
         ValueError: The URI names two existing files, or `log` is an S3 URL
-            that S3 would read as another key (see `check_s3_location()`).
+            with an unsupported name (see `check_s3_location()`).
     """
     path = local_path(log)
     if log.startswith("file://"):
@@ -50,7 +54,11 @@ def source_path(log: str) -> str:
                 f"Log {log} names two files, {literal} and {path}: "
                 "pass the native path of the one to convert."
             )
-    if is_s3_filename(path) and "/" not in path.removeprefix("s3://"):
+    if (
+        is_s3_filename(path)
+        and not path.endswith("/")
+        and not s3_bucket_and_key(path)[1]
+    ):
         # a bucket root: S3 reads `s3://bucket` as `s3://bucket/`
         path = f"{path}/"
     check_s3_location(path)
@@ -64,8 +72,8 @@ def output_path(output_dir: str, path: str) -> str:
     of its name); a URL is joined with `/`.
 
     Raises:
-        ValueError: The result is an S3 URL whose key S3 would read as another
-            (see `check_s3_location()`).
+        ValueError: The result is an S3 URL with an unsupported name (see
+            `check_s3_location()`).
     """
     output_dir = resolve_local_path(output_dir)
     if url_protocol(output_dir) is None:

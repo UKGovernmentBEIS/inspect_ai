@@ -3854,17 +3854,15 @@ def _s3_objects(prefix: str) -> dict[str, bytes]:
     ],
     ids=["name", "shards", "parent", "query", "leading-slash"],
 )
-def test_s3_locations_s3_would_read_as_another_key_are_refused(
+def test_s3_locations_with_unsupported_names_are_refused(
     s3_shards: tuple[str, str], s3_root: str, target: str, delete: bool
 ) -> None:
-    from inspect_ai._util.asyncfiles import s3_bucket_and_key
-
     location = target.format(root=s3_root, name=NAME)
     companion = location.removesuffix(".eval").removesuffix(".shards") + ".shards"
     _s3_copy(f"{s3_root}/{NAME}.shards/", f"{companion}/")
     # what S3 would read instead (for the leading slash, the ordinary
     # companion): another shard set, with an unrelated object that must survive
-    _, read_as = s3_bucket_and_key(f"s3://test-bucket/{companion}")
+    read_as = companion.lstrip("/")
     if read_as != f"{s3_root}/{NAME}.shards":
         _s3_copy(f"{s3_root}/{NAME}.shards/", f"{read_as}/")
     boto3.client("s3").put_object(
@@ -3872,11 +3870,26 @@ def test_s3_locations_s3_would_read_as_another_key_are_refused(
     )
     roots = [f"{s3_root}/", f"/{s3_root}/"]
     before = [_s3_objects(root) for root in roots]
-    with pytest.raises(ValueError, match="S3 would read it as"):
+    with pytest.raises(ValueError, match="cannot be used"):
         merge_eval_log_shards(
             f"s3://test-bucket/{location}", _task(), delete_shards=delete
         )
     assert [_s3_objects(root) for root in roots] == before
+
+
+@pytest.mark.parametrize("char", ["\t", "\r", "\n"], ids=["tab", "cr", "newline"])
+def test_s3_locations_with_control_characters_are_refused(
+    s3_shards: tuple[str, str], s3_root: str, char: str
+) -> None:
+    # moto cannot store these keys, so check only that nothing is touched
+    before = _s3_objects(f"{s3_root}/")
+    with pytest.raises(ValueError, match="cannot be used"):
+        merge_eval_log_shards(
+            f"s3://test-bucket/{s3_root}/{NAME}{char}tag.eval",
+            _task(),
+            delete_shards=True,
+        )
+    assert _s3_objects(f"{s3_root}/") == before
 
 
 def test_a_literal_percent_sign_in_an_s3_name_merges(
@@ -3893,7 +3906,7 @@ def test_a_literal_percent_sign_in_an_s3_name_merges(
 @pytest.mark.parametrize(
     "child", ["0#tag", "0/worker#tag.eval"], ids=["dir", "attempt"]
 )
-async def test_s3_shard_paths_s3_would_read_as_another_key_are_refused(
+async def test_s3_shard_paths_with_unsupported_names_are_refused(
     s3_shards: tuple[str, str], s3_root: str, child: str
 ) -> None:
     from inspect_ai.log import merge_eval_log_shards_async
@@ -3916,7 +3929,7 @@ async def test_s3_shard_paths_s3_would_read_as_another_key_are_refused(
             Bucket="test-bucket", Key=f"{shards}/0/worker", CopySource=source
         )
     before = _s3_objects(f"{s3_root}/")
-    with pytest.raises(ShardSetError, match="S3 would read it as"):
+    with pytest.raises(ShardSetError, match="cannot be used"):
         await merge_eval_log_shards_async(merged, _task())
     assert _s3_objects(f"{s3_root}/") == before
 
@@ -3928,8 +3941,8 @@ _NOT_DIRECTLY = "is not a file or directory directly in it"
 @pytest.mark.parametrize(
     "hidden,match",
     [
-        ("1#tag/worker.eval", "S3 would read it as"),
-        ("1?tag/worker.eval", "S3 would read it as"),
+        ("1#tag/worker.eval", "cannot be used"),
+        ("1?tag/worker.eval", "cannot be used"),
         ("/worker.eval", _NOT_DIRECTLY),
         ("//worker.eval", _NOT_DIRECTLY),
         ("0//worker.eval", _NOT_DIRECTLY),
@@ -4051,7 +4064,7 @@ def test_a_literal_percent_sign_in_an_s3_attempt_name_merges(
     "name,match",
     [
         ("a", "not named with digits only"),
-        ("1#tag", "S3 would read it as"),
+        ("1#tag", "cannot be used"),
         ("prefix\\0", "not named with digits only"),
     ],
 )
@@ -6192,7 +6205,7 @@ def test_delete_shards_refuses_unsafe_s3_name(
     # deeper than the merge lists, so only deletion's listing sees it
     _put(f"{shards}/0/scans/rows#1.parquet")
     before = _s3_objects(f"{s3_root}/")
-    with pytest.raises(ShardSetError, match="S3 would read it as.*Rename it"):
+    with pytest.raises(ShardSetError, match="cannot be used.*Rename it"):
         merge_eval_log_shards(merged, _task(), delete_shards=True)
     assert _s3_objects(f"{s3_root}/") == before
 

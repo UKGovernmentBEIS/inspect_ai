@@ -143,9 +143,9 @@ def merge_eval_log_shards(
             when they hold samples outside the selection), `task` is not
             the task they ran, or a local merged log is a symbolic link.
             With `delete_shards`: a local shards directory is a symbolic
-            link, a name in an S3 shards directory is one S3 would read as
-            another key, or something was left in the shards directory
-            after deletion.
+            link, a name in an S3 shards directory is not supported (see
+            `check_s3_location()`), or something was left in the shards
+            directory after deletion.
         ShardSetIncomplete: The set is incomplete and `allow_incomplete` is
             not set. Nothing is written or deleted.
         WriteConflictError: Another merge holds the lock or published first.
@@ -164,8 +164,7 @@ def merge_eval_log_shards(
             `sample_count` below 1, or both `allow_incomplete` and
             `delete_shards`; or `log` is not a local path, `file://`
             URI or `s3://` URL, is not named `<name>.eval` or
-            `<name>.shards`, or is an S3 location that S3 would read as
-            another key.
+            `<name>.shards`, or is an S3 location with an unsupported name.
     """
     return run_coroutine(
         merge_eval_log_shards_async(
@@ -315,7 +314,7 @@ def check_merge_arguments(
 
     Raises:
         ValueError: An unsupported location, an invalid
-            selection, an S3 location that S3 would read as another key, or
+            selection, an S3 location with an unsupported name, or
             both `allow_incomplete` and `delete_shards`.
     """
     if allow_incomplete and delete_shards:

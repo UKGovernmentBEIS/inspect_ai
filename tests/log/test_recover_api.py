@@ -12,7 +12,8 @@ from zipfile import ZipFile
 import anyio
 import pytest
 from pydantic_core import to_jsonable_python
-from test_helpers.buffer import simulate_crashed_buffer_db
+from test_helpers.buffer import DEAD_PID, simulate_crashed_buffer_db
+from test_helpers.utils import skip_if_trio
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import LOG_SCHEMA_VERSION
@@ -1337,3 +1338,129 @@ def test_sync_recoverable_eval_logs_raises_under_trio() -> None:
                     recoverable_eval_logs(log_dir=temp_dir)
 
     anyio.run(check, backend="trio")
+
+
+@skip_if_trio
+@pytest.mark.parametrize("own_buffer", [False, True])
+async def test_recover_takes_only_its_own_buffer_db_for_a_question_mark_name(
+    mock_s3: None, tmp_path: Path, own_buffer: bool
+) -> None:
+    """The log's file name is not a pattern: `run?1` must not take `runA1`'s buffer."""
+    import boto3
+
+    local = (tmp_path / "run.eval").as_posix()
+    _write_crashed_eval(local, samples=[_make_sample(1)])
+    boto3.client("s3").upload_file(local, "test-bucket", "buffers/run?1.eval")
+    log = "s3://test-bucket/buffers/run?1.eval"
+    db_dir = (tmp_path / "bufferdb").as_posix()
+    if own_buffer:
+        own = _create_buffer_db(log, [2], [], db_dir=db_dir)
+        older = own.db_path.with_name(f"run?1.eval.{DEAD_PID}.db")
+        os.utime(older, (0, 0))
+    neighbor = _create_buffer_db(
+        "s3://test-bucket/buffers/runA1.eval", [99], [], db_dir=db_dir
+    )
+    neighbor_db = neighbor.db_path.with_name(f"runA1.eval.{DEAD_PID}.db")
+
+    async with AsyncFilesystem():
+        recovered = await recover_eval_log_async(
+            log,
+            output=(tmp_path / "out.eval").as_posix(),
+            _db_dir=db_dir,
+            allow_no_buffer=True,
+        )
+
+    assert recovered.samples is not None
+    assert sorted(s.id for s in recovered.samples) == ([1, 2] if own_buffer else [1])
+    assert neighbor_db.exists()
+
+
+# s3a:// reads the literal key through s3fs alone, so recovery to a local file
+# works there as on main
+@skip_if_trio
+async def test_recover_s3a_log_at_a_leading_slash_key_with_a_hash(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    import boto3
+    import shortuuid
+
+    local = (tmp_path / "run.eval").as_posix()
+    _write_crashed_eval(local, samples=[_make_sample(1)])
+    root = f"s3a-{shortuuid.uuid()}"
+    boto3.client("s3").upload_file(local, "test-bucket", f"/{root}/run#1.eval")
+    log = f"s3a://test-bucket//{root}/run#1.eval"
+    db_dir = (tmp_path / "bufferdb").as_posix()
+    _create_buffer_db(log, [2], [], db_dir=db_dir)
+    output = (tmp_path / "recovered.eval").as_posix()
+
+    async with AsyncFilesystem():
+        await recover_eval_log_async(log, output=output, _db_dir=db_dir)
+        recovered = await read_eval_log_async(output)
+
+    assert recovered.samples is not None
+    assert sorted(s.id for s in recovered.samples) == [1, 2]
+
+
+@skip_if_trio
+async def test_recover_overwrite_at_a_leading_slash_s3_key_keeps_the_recovered_log(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    """The overwrite copies the key recovery wrote, not a literal '/' object."""
+    import boto3
+    import shortuuid
+
+    local = (tmp_path / "run.eval").as_posix()
+    _write_crashed_eval(local, samples=[_make_sample(1)])
+    root = f"overwrite-{shortuuid.uuid()}"
+    s3 = boto3.client("s3")
+    s3.upload_file(local, "test-bucket", f"{root}/run.eval")
+    s3.put_object(Bucket="test-bucket", Key=f"/{root}/run-recovered.eval", Body=b"x")
+    log = f"s3://test-bucket//{root}/run.eval"
+    db_dir = (tmp_path / "bufferdb").as_posix()
+    _create_buffer_db(log, [2], [], db_dir=db_dir)
+
+    async with AsyncFilesystem():
+        await recover_eval_log_async(log, overwrite=True, _db_dir=db_dir)
+        recovered = await read_eval_log_async(log)
+
+    assert recovered.samples is not None
+    assert sorted(s.id for s in recovered.samples) == [1, 2]
+    unrelated = s3.get_object(Bucket="test-bucket", Key=f"/{root}/run-recovered.eval")
+    assert unrelated["Body"].read() == b"x"
+
+
+@skip_if_trio
+async def test_recover_no_buffer_at_a_leading_slash_s3_key_keeps_an_earlier_recovery(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    """Without a buffer, an overwrite at a '//' URL keeps the earlier recovery."""
+    import boto3
+    import shortuuid
+
+    local = (tmp_path / "run.eval").as_posix()
+    _write_crashed_eval(local, samples=[_make_sample(1)])
+    root = f"no-buffer-{shortuuid.uuid()}"
+    s3 = boto3.client("s3")
+    s3.upload_file(local, "test-bucket", f"{root}/run.eval")
+    log = f"s3://test-bucket//{root}/run.eval"
+    db_dir = (tmp_path / "bufferdb").as_posix()
+    _create_buffer_db(log, [2], [], db_dir=db_dir)
+
+    def objects() -> dict[str, bytes]:
+        return {
+            key: s3.get_object(Bucket="test-bucket", Key=key)["Body"].read()
+            for key in (f"{root}/run.eval", f"{root}/run-recovered.eval")
+        }
+
+    async with AsyncFilesystem():
+        # the first recovery uses the buffer and then removes it
+        await recover_eval_log_async(
+            log, output=log.replace("run.eval", "run-recovered.eval"), _db_dir=db_dir
+        )
+        before = objects()
+        with pytest.raises(RecoveryNotAvailable, match="not replacing"):
+            await recover_eval_log_async(
+                log, overwrite=True, allow_no_buffer=True, _db_dir=db_dir
+            )
+
+    assert objects() == before

@@ -57,7 +57,7 @@ async def list_companion(fs: AsyncFilesystem, shards_dir: str) -> Companion:
 
     Raises:
         ShardSetError: A local `shards_dir` is a symbolic link, or an S3 name
-            is one that S3 would read as another key.
+            is not supported (see `check_s3_location()`).
     """
     if is_s3_filename(shards_dir):
         keys = await fs.list_s3_keys(shards_dir)

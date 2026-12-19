@@ -1013,7 +1013,7 @@ def test_sync_recover_eval_log() -> None:
         # Patch resolve_db_dir so recovery finds the buffer DB in our temp dir
         real_resolve = resolve_db_dir
         with patch(
-            "inspect_ai.log._recover._buffer.resolve_db_dir",
+            "inspect_ai.log._recorders.buffer.database.resolve_db_dir",
             lambda db_dir=None: real_resolve(
                 Path(db_dir) if db_dir else Path(temp_dir) / "bufferdb"
             ),

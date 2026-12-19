@@ -40,24 +40,27 @@ _JSON_LOG = "json log in a shard directory; shards must be eval logs"
 
 
 def check_s3_location(location: str, error: type[Exception] = ValueError) -> None:
-    """Refuse an S3 URL that the S3 helpers would read as another key.
+    """Refuse an S3 URL whose name shard sets and log conversion don't support.
 
-    They take the bucket and key with `urlparse`, which drops a `#` or `?`
-    and the text after it, removes tab, CR and LF characters, and strips
-    leading slashes from the key: `s3://bucket/logs/run#tag.eval` would
-    read, write and delete `logs/run`. Other locations are not checked.
+    The key may not contain a `#`, `?`, tab, CR or LF, or start with a `/`
+    (which the S3 helpers drop): the listings and path comparisons that shard
+    sets and conversion rely on are not checked with these names. Other
+    locations are not checked.
 
     Raises:
         Exception: `error`, when `location` is such an S3 URL.
     """
     if not is_s3_filename(location):
         return
-    bucket, key = s3_bucket_and_key(location)
-    if f"s3://{bucket}/{key}" != location:
+    try:
+        bucket_and_key = "{}/{}".format(*s3_bucket_and_key(location))
+        supported = bucket_and_key == location.split("://", 1)[1]
+    except ValueError:
+        supported = False
+    if not supported or any(c in location for c in "#?\t\r\n"):
         raise error(
-            f"{location} cannot be used: S3 would read it as s3://{bucket}/{key}. "
-            "A '#' or '?' (and the text after it), a tab or line break, or a "
-            "leading '/' in the key is lost. Rename it."
+            f"{location} cannot be used: an S3 key with a '#', '?', tab or line "
+            "break, or a leading '/', is not supported. Rename it."
         )
 
 
@@ -142,8 +145,8 @@ async def list_shard_set(
 
     ``shards_dir`` and every name a listing returns are checked before
     anything listed is filtered or listed further: with
-    :func:`check_s3_location`, so a name S3 would read as another key is
-    never dropped as empty or read in place of another, and as a non-empty
+    :func:`check_s3_location`, so an unsupported S3 name is never dropped
+    as empty or read in place of another, and as a non-empty
     name directly in the directory listed. S3 and other remote backends list
     a key with an empty path component (``run.shards//x.eval``) as the
     directory listed, which would otherwise hide it.
@@ -156,9 +159,9 @@ async def list_shard_set(
             walking several companions can keep one cap across them.
 
     Raises:
-        ShardSetError: ``shards_dir`` or a listed name is an S3 URL that S3
-            would read as another key, or a listed name is not directly in
-            the directory listed.
+        ShardSetError: ``shards_dir`` or a listed name is an S3 URL with an
+            unsupported name (see :func:`check_s3_location`), or a listed
+            name is not directly in the directory listed.
     """
     if limiter is None:
         limiter = anyio.CapacityLimiter(_MAX_CONCURRENT_LISTINGS)

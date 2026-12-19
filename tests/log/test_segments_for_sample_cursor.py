@@ -498,11 +498,48 @@ async def test_async_sample_data_empty_segments(tmp_path: Path) -> None:
 async def test_async_manifest_preserves_s3_access_point() -> None:
     bucket = "arn:aws:s3:us-west-1:123456789012:accesspoint/logs"
     store = SampleBufferFilestore(f"s3://{bucket}/run.eval", create=False)
+    requests: list[dict[str, str]] = []
+
+    class Body:
+        def read(self) -> bytes:
+            return b"{}"
+
+        def close(self) -> None:
+            pass
+
+    class AsyncBody:
+        async def read(self) -> bytes:
+            return b"{}"
+
+        def close(self) -> None:
+            pass
+
+    class Client:
+        def get_object(self, **kwargs: str) -> dict[str, Body]:
+            requests.append(kwargs)
+            return {"Body": Body()}
+
+    class AsyncClient:
+        async def get_object(self, **kwargs: str) -> dict[str, AsyncBody]:
+            requests.append(kwargs)
+            return {"Body": AsyncBody()}
+
+    async def async_client(self: AsyncFilesystem) -> AsyncClient:
+        return AsyncClient()
+
     with (
-        patch.object(store._fs.fs, "_cat_file", return_value=b"{}") as read,
-        patch.object(
-            AsyncFilesystem, "read_file", side_effect=AssertionError("truncated ARN")
-        ),
+        patch.object(AsyncFilesystem, "s3_client", lambda self: Client()),
+        patch.object(AsyncFilesystem, "s3_client_async", async_client),
     ):
         assert await store.read_manifest_async() == Manifest()
-    read.assert_awaited_once_with(f"s3://{bucket}/.buffer/run/manifest.json")
+    assert requests == [{"Bucket": bucket, "Key": ".buffer/run/manifest.json"}]
+
+
+@pytest.mark.parametrize("name", ["run#1", "run?1", "/slash/run", "//slash/run"])
+async def test_async_manifest_reads_the_s3_key_it_wrote(
+    mock_s3: None, name: str
+) -> None:
+    store = SampleBufferFilestore(f"s3://test-bucket/{name}.eval")
+    manifest = _manifest([Segment(id=1, last_event_id=1, last_attachment_id=0)], [1])
+    store.write_manifest(manifest)
+    assert await store.read_manifest_async() == manifest

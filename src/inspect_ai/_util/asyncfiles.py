@@ -30,7 +30,6 @@ from typing import (
     cast,
     overload,
 )
-from urllib.parse import urlparse
 
 import anyio
 import anyio.to_thread
@@ -65,6 +64,7 @@ from inspect_ai._util.file import (
     file,
     filesystem,
     local_path,
+    s3_path_parser,
     to_uri,
 )
 from inspect_ai._util.nofollow import temp_name
@@ -2623,10 +2623,25 @@ def s3_exists(s3: Any, bucket: str, key: str) -> bool:
 
 
 def s3_bucket_and_key(filename: str) -> tuple[str, str]:
-    parsed = urlparse(filename)
-    bucket = parsed.netloc
-    key = parsed.path.lstrip("/")
-    return bucket, key
+    """The bucket and key of an ``s3://`` or ``s3a://`` URL, as s3fs reads them.
+
+    Takes them from s3fs ``split_path``, so the key keeps ``#`` and ``?``,
+    and an access point, Outposts or Object Lambda ARN is the bucket. The
+    key keeps its trailing slashes, which s3fs before 2026.2.0 drops. Unlike
+    s3fs, slashes at the start of the key are dropped.
+
+    Raises:
+        ValueError: The URL has a ``?versionId=``, which Inspect's S3 I/O does
+            not support.
+    """
+    if "?versionId=" in filename:
+        raise ValueError(
+            f"{filename} cannot be used: an S3 URL with '?versionId=' is "
+            "supported only for reading a JSON log."
+        )
+    bucket, key, _ = s3_path_parser().split_path(filename)
+    key = key.strip("/")
+    return bucket, key and key + filename[len(filename.rstrip("/")) :]
 
 
 def is_s3_filename(filename: str) -> bool:

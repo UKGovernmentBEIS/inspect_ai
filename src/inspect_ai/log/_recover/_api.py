@@ -4,10 +4,18 @@ import logging
 import os
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Iterator, Literal
 
+import anyio
+
 from inspect_ai._util._async import run_coroutine
+from inspect_ai._util.asyncfiles import (
+    AsyncFilesystem,
+    is_s3_filename,
+    s3_bucket_and_key,
+)
 from inspect_ai._util.dateutil import datetime_from_iso_format_safe
 from inspect_ai._util.file import dirname, filesystem
 from inspect_ai._util.registry import DisallowedRegistryArg, RegistryNameNotFound
@@ -294,6 +302,20 @@ async def recover_eval_log_async(
         final_output = None
         write_output = output or default_output_path(log)
 
+    # for s3:// the recorder drops a key's leading slashes and s3fs keeps them,
+    # so with `#` or `?` in the key the two would write and read different
+    # objects (s3a:// goes through s3fs alone)
+    for url in (log, write_output):
+        if (
+            is_s3_filename(url)
+            and filesystem(url).fs.split_path(url)[1].startswith("/")
+            and ("#" in url or "?" in url)
+        ):
+            raise RecoveryNotAvailable(
+                f"{url} cannot be recovered: an S3 key with a leading slash "
+                "and '#' or '?' is not supported."
+            )
+
     # Guard: if a successful log for this task already exists in the
     # output directory, recovery would create a newer file that interferes
     # with eval set state (mtime-based log selection). This naturally
@@ -324,7 +346,9 @@ async def recover_eval_log_async(
             raise RecoveryNotAvailable(f"The eval for {log} is still running")
         # a finished log here may be an earlier recovery from a buffer since
         # removed; an interrupted recovery's partial log reads as "started"
-        if filesystem(write_output).exists(write_output):
+        async with AsyncFilesystem() as afs:
+            output_exists = await afs.exists(write_output)
+        if output_exists:
             existing_output = await read_eval_log_async(
                 write_output, header_only=True, format="eval"
             )
@@ -434,8 +458,24 @@ async def recover_eval_log_async(
     # re-read so lazy sample data points to the correct location.
     if final_output is not None:
         fs = filesystem(final_output)
-        fs.rm(final_output)
-        fs.mv(write_output, final_output)
+        if is_s3_filename(final_output):
+            # exact keys (rm/mv glob-expand `?`); boto3's managed copy goes
+            # multipart past 5 GB and names an access point source correctly
+            src_bucket, src_key = s3_bucket_and_key(write_output)
+            dst_bucket, dst_key = s3_bucket_and_key(final_output)
+            async with AsyncFilesystem() as afs:
+                await anyio.to_thread.run_sync(
+                    partial(
+                        afs.s3_client().copy,
+                        {"Bucket": src_bucket, "Key": src_key},
+                        dst_bucket,
+                        dst_key,
+                    )
+                )
+                await afs.delete_file(write_output)
+        else:
+            fs.rm(final_output)
+            fs.mv(write_output, final_output)
         recovered_log = await read_eval_log_async(final_output)
 
     # Cleanup buffer DB (only after successful write)

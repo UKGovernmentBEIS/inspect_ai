@@ -1,11 +1,20 @@
 """Tests for filestore-based eval log recovery."""
 
+import contextlib
+import functools
+import importlib
 import json
 import os
+import socket
+import subprocess
+import sys
 import tempfile
+import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote
 from zipfile import ZipFile
 
 import anyio
@@ -13,9 +22,11 @@ import pytest
 from pydantic import JsonValue
 from pydantic_core import to_jsonable_python
 from test_helpers.buffer import simulate_crashed_buffer_db
+from test_helpers.utils import skip_if_trio
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import LOG_SCHEMA_VERSION
+from inspect_ai._util.file import filesystem
 from inspect_ai._util.json import JsonChange
 from inspect_ai.dataset._dataset import Sample
 from inspect_ai.event._model import ModelEvent
@@ -44,6 +55,7 @@ from inspect_ai.log._recorders.buffer.filestore import (
     SampleBufferFilestore,
     SampleManifest,
     Segment,
+    cleanup_sample_buffer_filestore,
     cleanup_sample_buffer_filestores,
     segment_file_name,
     segment_name,
@@ -56,6 +68,7 @@ from inspect_ai.log._recorders.buffer.types import (
 from inspect_ai.log._recorders.eval import LogStart
 from inspect_ai.log._recorders.types import SampleEvent
 from inspect_ai.log._recover import (
+    RecoveryNotAvailable,
     recover_eval_log_async,
     recoverable_eval_logs,
 )
@@ -720,6 +733,74 @@ def test_cleanup_sample_buffer_filestores_trio() -> None:
     CI (see the NOTE above the trio tests in test_eval_log.py).
     """
     anyio.run(_cleanup_filestores_scenario, backend="trio")
+
+
+@contextlib.contextmanager
+def _separate_moto_server() -> Iterator[str]:
+    """A moto server in its own process, so it shares no state with `mock_s3`."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = subprocess.Popen(
+        [sys.executable, "-m", "moto.server", "-p", str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        endpoint = f"http://127.0.0.1:{port}"
+        for _ in range(100):
+            with contextlib.suppress(OSError):
+                socket.create_connection(("127.0.0.1", port), timeout=0.1).close()
+                break
+            time.sleep(0.1)
+        yield endpoint
+    finally:
+        server.terminate()
+        server.wait()
+
+
+# s3a:// reads the log from fsspec's configured store, which owns the buffer
+@skip_if_trio
+async def test_cleanup_keeps_an_s3a_buffer_when_another_endpoint_lacks_the_log(
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import boto3
+
+    S3FileSystem = importlib.import_module("s3fs").S3FileSystem
+    with _separate_moto_server() as endpoint:
+        conf = importlib.import_module("fsspec.config").conf
+        monkeypatch.setitem(conf, "s3", {"endpoint_url": endpoint})
+        S3FileSystem.clear_instance_cache()
+        s3 = boto3.client("s3", endpoint_url=endpoint)
+        s3.create_bucket(
+            Bucket="test-bucket",
+            CreateBucketConfiguration={"LocationConstraint": "us-west-1"},
+        )
+        log = EvalLog(
+            eval=EvalSpec(
+                created=datetime.now(timezone.utc).isoformat(),
+                task="test_task",
+                model="mockllm/model",
+                dataset=EvalDataset(name="test", samples=1),
+                config=EvalConfig(),
+            ),
+            status="started",
+        )
+        await write_eval_log_async(log, str(tmp_path / "run.eval"))
+        body = (tmp_path / "run.eval").read_bytes()
+        s3.put_object(Bucket="test-bucket", Key="logs/run.eval", Body=body)
+        buffer = ["logs/.buffer/run/.keep", "logs/.buffer/run/manifest.json"]
+        for key in buffer:
+            s3.put_object(Bucket="test-bucket", Key=key, Body=b"{}")
+
+        try:
+            async with AsyncFilesystem():
+                await cleanup_sample_buffer_filestores("s3a://test-bucket/logs")
+        finally:
+            S3FileSystem.clear_instance_cache()
+
+        listed = s3.list_objects_v2(Bucket="test-bucket", Prefix="logs/.buffer/")
+        assert sorted(o["Key"] for o in listed.get("Contents", [])) == buffer
 
 
 def _create_multi_sample_fixture(temp_dir: str) -> tuple[str, Manifest]:
@@ -2144,3 +2225,282 @@ async def test_streaming_recovery_empty_pools_emits_null_events_data() -> None:
 
             assert "events_data" in raw
             assert raw["events_data"] is None
+
+
+def _upload_tree(s3: Any, local_dir: str, prefix: str) -> list[str]:
+    keys = []
+    for root, _, files in os.walk(local_dir):
+        for name in files:
+            path = os.path.join(root, name)
+            key = f"{prefix}/{os.path.relpath(path, local_dir)}"
+            s3.upload_file(path, "test-bucket", key)
+            keys.append(key)
+    return sorted(keys)
+
+
+def _s3_keys(s3: Any, prefix: str) -> list[str]:
+    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=prefix)
+    return sorted(o["Key"] for o in listed.get("Contents", []))
+
+
+# s3fs's `rm` and `mv` expand `?` in a literal key, so `jobs?1` matched `jobsA1`
+@skip_if_trio
+async def test_recover_s3_buffer_cleanup_keeps_a_neighbor_matching_a_question_mark(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    import boto3
+
+    s3 = boto3.client("s3")
+    eval_path, _ = _create_filestore_fixture(str(tmp_path), num_segments=2)
+    _write_crashed_eval(eval_path)
+    _upload_tree(s3, str(tmp_path), "jobs?1")
+    neighbor = _upload_tree(s3, str(tmp_path), "jobsA1")
+
+    async with AsyncFilesystem():
+        await recover_eval_log_async(
+            "s3://test-bucket/jobs?1/test.eval",
+            cleanup=True,
+            _db_dir=tmp_path / "empty_db_dir",
+        )
+
+    assert _s3_keys(s3, "jobs?1/.buffer/") == []
+    assert _s3_keys(s3, "jobsA1/") == neighbor
+
+
+# one DeleteObjects per listed batch, as s3fs `rm` sent, not a DeleteObject per key
+def test_s3_buffer_cleanup_batches_deletes_and_keeps_a_neighbor(
+    mock_s3: None,
+) -> None:
+    import boto3
+    import shortuuid
+
+    s3 = boto3.client("s3")
+    root = f"batch-{shortuuid.uuid()}"
+    names = [segment_name(i) for i in range(20)] + ["manifest.json", ".keep"]
+    for prefix in (f"{root}/.buffer/run?1", f"{root}/.buffer/runA1"):
+        for name in names:
+            s3.put_object(Bucket="test-bucket", Key=f"{prefix}/{name}", Body=b"x")
+    neighbor = _s3_keys(s3, f"{root}/.buffer/runA1/")
+
+    buffer_dir = f"s3://test-bucket/{root}/.buffer/run?1"
+    fs = filesystem(buffer_dir)
+    fs.fs.find(buffer_dir)
+    calls: list[str] = []
+
+    def handler(model: Any, **_: Any) -> None:
+        calls.append(model.name)
+
+    fs.fs.s3.meta.events.register("before-call.s3", handler)
+    try:
+        assert cleanup_sample_buffer_filestore(buffer_dir, fs)
+    finally:
+        fs.fs.s3.meta.events.unregister("before-call.s3", handler)
+
+    assert calls == ["ListObjectsV2", "DeleteObjects"]
+    assert _s3_keys(s3, f"{root}/.buffer/run?1/") == []
+    assert _s3_keys(s3, f"{root}/.buffer/runA1/") == neighbor
+
+
+# s3fs `find` drops the leading '/', so cleanup removed `<root>/.buffer/run?1/`
+@skip_if_trio
+async def test_recover_s3a_leading_slash_key_keeps_another_runs_buffer(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    import boto3
+    import shortuuid
+
+    s3 = boto3.client("s3")
+    root = f"slash-{shortuuid.uuid()}"
+    _create_filestore_fixture(str(tmp_path / "src"), num_segments=2)
+    _write_crashed_eval(str(tmp_path / "src" / "test.eval"))
+    buffers: dict[str, list[str]] = {}
+    for prefix in (f"/{root}", root):
+        for path in sorted((tmp_path / "src").rglob("*")):
+            if path.is_file():
+                rel = path.relative_to(tmp_path / "src").as_posix()
+                key = f"{prefix}/{rel.replace('test', 'run?1')}"
+                s3.upload_file(str(path), "test-bucket", key)
+        buffers[prefix] = _s3_keys(s3, f"{prefix}/.buffer/")
+
+    async with AsyncFilesystem():
+        recovered = await recover_eval_log_async(
+            f"s3a://test-bucket//{root}/run?1.eval",
+            output=str(tmp_path / "recovered.eval"),
+            cleanup=True,
+            _db_dir=tmp_path / "empty_db_dir",
+        )
+
+    assert recovered.samples is not None and len(recovered.samples) == 1
+    for prefix, keys in buffers.items():
+        assert keys and _s3_keys(s3, f"{prefix}/.buffer/") == keys
+
+
+@skip_if_trio
+async def test_recover_s3_overwrite_replaces_only_a_key_with_a_question_mark(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    import boto3
+
+    s3 = boto3.client("s3")
+    eval_path = str(tmp_path / "run.eval")
+    _write_crashed_eval(eval_path)
+    for key in ["logs/run?1.eval", "logs/runA1.eval"]:
+        s3.upload_file(eval_path, "test-bucket", key)
+
+    log = "s3://test-bucket/logs/run?1.eval"
+    async with AsyncFilesystem():
+        recovered = await recover_eval_log_async(
+            log, overwrite=True, allow_no_buffer=True, _db_dir=tmp_path / "db"
+        )
+        assert recovered.location == log
+        assert (await read_eval_log_async(log)).status == "error"
+
+    assert _s3_keys(s3, "logs/") == ["logs/run?1.eval", "logs/runA1.eval"]
+    neighbor = s3.get_object(Bucket="test-bucket", Key="logs/runA1.eval")
+    assert neighbor["Body"].read() == Path(eval_path).read_bytes()
+
+
+# the temporary log is written and copied by the native client; removing it
+# through s3fs, configured for another endpoint, erased an unrelated object there
+@skip_if_trio
+async def test_recover_s3_overwrite_removes_the_temporary_log_where_it_was_written(
+    mock_s3: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import boto3
+
+    S3FileSystem = importlib.import_module("s3fs").S3FileSystem
+    native = boto3.client("s3")
+    eval_path = str(tmp_path / "run.eval")
+    _write_crashed_eval(eval_path)
+    native.upload_file(eval_path, "test-bucket", "endpoints/plain.eval")
+    with _separate_moto_server() as endpoint:
+        conf = importlib.import_module("fsspec.config").conf
+        monkeypatch.setitem(conf, "s3", {"endpoint_url": endpoint})
+        S3FileSystem.clear_instance_cache()
+        other = boto3.client("s3", endpoint_url=endpoint)
+        other.create_bucket(
+            Bucket="test-bucket",
+            CreateBucketConfiguration={"LocationConstraint": "us-west-1"},
+        )
+        other.upload_file(eval_path, "test-bucket", "endpoints/plain.eval")
+        unrelated = "endpoints/plain-recovered.eval"
+        other.put_object(Bucket="test-bucket", Key=unrelated, Body=b"unrelated")
+        log = "s3://test-bucket/endpoints/plain.eval"
+        simulate_crashed_buffer_db(
+            SampleBufferDatabase(log, create=True, db_dir=tmp_path / "db")
+        )
+
+        try:
+            async with AsyncFilesystem():
+                await recover_eval_log_async(
+                    log, overwrite=True, cleanup=False, _db_dir=tmp_path / "db"
+                )
+        finally:
+            S3FileSystem.clear_instance_cache()
+
+        assert _s3_keys(native, "endpoints/") == ["endpoints/plain.eval"]
+        kept = other.get_object(Bucket="test-bucket", Key=unrelated)
+        assert kept["Body"].read() == b"unrelated"
+
+
+@skip_if_trio
+@pytest.mark.parametrize("access_point", [False, True], ids=["bucket", "access-point"])
+async def test_recover_s3_overwrite_copies_a_large_log_in_parts(
+    mock_s3: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    access_point: bool,
+) -> None:
+    import boto3
+    import boto3.s3.inject
+    from boto3.s3.transfer import TransferConfig
+    from moto.s3.exceptions import S3ClientError
+    from moto.s3.responses import S3Response
+    from werkzeug.datastructures import Headers
+
+    store = bucket = "test-bucket"
+    if access_point:
+        store, bucket = request.getfixturevalue("s3_access_point")
+
+    def reject_copy_object(self: S3Response) -> None:
+        raise S3ClientError("InvalidRequest", "object is larger than 5 GB")
+
+    sources: list[str] = []
+    upload_part_copy = S3Response.upload_part_copy
+
+    def record_upload_part_copy(self: S3Response) -> Any:
+        source = unquote(self.headers["x-amz-copy-source"])
+        sources.append(source)
+        # moto reads the source's bucket up to the first '/'
+        self.headers = Headers(self.headers)
+        self.headers["x-amz-copy-source"] = source.replace(
+            f"{store}/object/", f"{bucket}/"
+        )
+        return upload_part_copy(self)
+
+    # stand in for a log over S3's 5 GB single-CopyObject limit
+    monkeypatch.setattr("s3fs.core.MANAGED_COPY_THRESHOLD", 0)
+    monkeypatch.setattr(
+        boto3.s3.inject,
+        "TransferConfig",
+        functools.partial(TransferConfig, multipart_threshold=1),
+    )
+    monkeypatch.setattr(S3Response, "copy_object", reject_copy_object)
+    monkeypatch.setattr(S3Response, "upload_part_copy", record_upload_part_copy)
+
+    s3 = boto3.client("s3")
+    eval_path = str(tmp_path / "run.eval")
+    _write_crashed_eval(eval_path)
+    s3.upload_file(eval_path, bucket, "large/run.eval")
+
+    log = f"s3://{store}/large/run.eval"
+    async with AsyncFilesystem():
+        await recover_eval_log_async(
+            log, overwrite=True, allow_no_buffer=True, _db_dir=tmp_path / "db"
+        )
+        assert (await read_eval_log_async(log)).status == "error"
+
+    # S3 names an access point's copy source `<arn>/object/<key>`
+    prefix = f"{store}/object/large/" if access_point else f"{bucket}/large/"
+    assert sources and all(source.startswith(prefix) for source in sources)
+    listed = s3.list_objects_v2(Bucket=bucket, Prefix="large/")
+    assert [obj["Key"] for obj in listed["Contents"]] == ["large/run.eval"]
+
+
+# the recorder writes `logs/...` while s3fs copies, checks and removes `/logs/...`
+@skip_if_trio
+@pytest.mark.parametrize("name", ["run?1", "run#1"])
+@pytest.mark.parametrize("overwrite", [False, True])
+async def test_recover_s3_refuses_a_leading_slash_key_with_a_selector_character(
+    mock_s3: None, tmp_path: Path, name: str, overwrite: bool
+) -> None:
+    import boto3
+    import shortuuid
+
+    s3 = boto3.client("s3")
+    root = f"slash-{shortuuid.uuid()}"
+    eval_path = str(tmp_path / "run.eval")
+    _write_crashed_eval(eval_path)
+    keys = [f"{root}/{name}.eval", f"/{root}/{name}.eval"]
+    for key in keys:
+        s3.upload_file(eval_path, "test-bucket", key)
+    # an unrelated object at the slash-prefixed temporary name
+    keys.append(f"/{root}/{name}-recovered.eval")
+    s3.put_object(Bucket="test-bucket", Key=keys[-1], Body=b"unrelated")
+    before = {
+        key: s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() for key in keys
+    }
+
+    async with AsyncFilesystem():
+        with pytest.raises(RecoveryNotAvailable, match="leading slash"):
+            await recover_eval_log_async(
+                f"s3://test-bucket//{root}/{name}.eval",
+                overwrite=overwrite,
+                allow_no_buffer=True,
+                _db_dir=tmp_path / "db",
+            )
+
+    assert sorted(_s3_keys(s3, f"{root}/") + _s3_keys(s3, f"/{root}/")) == sorted(keys)
+    for key, body in before.items():
+        assert s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() == body

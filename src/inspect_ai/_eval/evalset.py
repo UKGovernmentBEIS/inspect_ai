@@ -2456,7 +2456,10 @@ def latest_completed_task_eval_logs(
                             )
                             continue
                         cleanup_sample_buffers_for_log(id_log.info.name)
-                    fs.rm(id_log.info.name)
+                    if fs.is_s3():
+                        fs.fs.rm_file(id_log.info.name)
+                    else:
+                        fs.rm(id_log.info.name)
                     # the attempt's EvalState may have memoized this log's
                     # sample summaries; the memo must not outlive the file
                     invalidate_log_sample_summaries(id_log.header.eval.eval_id)

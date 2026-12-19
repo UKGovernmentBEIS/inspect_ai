@@ -12,7 +12,7 @@ from functools import partial
 from io import BytesIO
 from logging import getLogger
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, cast
+from typing import IO, TYPE_CHECKING, Annotated, Any, Literal, TypeAlias
 from urllib.parse import urlparse
 from zipfile import ZipFile
 
@@ -24,7 +24,6 @@ from inspect_ai._display.core.display import TaskDisplayMetric
 from inspect_ai._util._async import tg_collect, unwrap_exception_group
 from inspect_ai._util.asyncfiles import (
     AsyncFilesystem,
-    _run_on_fsspec_loop,
     is_s3_filename,
     s3_bucket_and_key,
 )
@@ -770,12 +769,6 @@ class SampleBufferFilestore(SampleBuffer):
         )
 
     async def _read_file(self, path: str, fs: AsyncFilesystem | None) -> bytes:
-        if is_s3_filename(path):
-            # Preserve s3fs's bucket and key for access point ARNs and
-            # literal '#' or '?' characters that URL parsing would drop.
-            s3 = self._fs.fs
-            if s3.split_path(path)[:2] != s3_bucket_and_key(path):
-                return cast(bytes, await _run_on_fsspec_loop(s3, s3._cat_file(path)))
         if fs is not None:
             return await fs.read_file(path)
         async with AsyncFilesystem() as afs:
@@ -849,6 +842,27 @@ def cleanup_sample_buffer_filestore(
                         Path(fs.fs._strip_protocol(buffer_dir)), create=False
                     )
                 directory.cleanup()
+        elif fs.is_s3():
+            if fs.fs.split_path(buffer_dir)[1].startswith("/"):
+                # s3fs `find` drops the '/' and would list another run's buffer
+                logger.warning(
+                    "Shared buffer at %s was not removed: its S3 key starts with '/'.",
+                    buffer_dir,
+                )
+                return False
+            # s3fs `rm` expands `?` and `*` in the literal buffer path
+            bucket = fs.fs.split_path(buffer_dir)[0]
+            keys = [fs.fs.split_path(path)[1] for path in fs.fs.find(buffer_dir)]
+            for i in range(0, len(keys), 1000):
+                objects = [{"Key": key} for key in keys[i : i + 1000]]
+                out = fs.fs.call_s3(
+                    "delete_objects",
+                    Bucket=bucket,
+                    Delete={"Objects": objects, "Quiet": True},
+                )
+                if out.get("Errors"):
+                    raise OSError(f"S3 delete failed: {out['Errors'][0]}")
+            fs.fs.invalidate_cache(buffer_dir)
         else:
             fs.rm(buffer_dir, recursive=True)
     except Exception as ex:
@@ -894,6 +908,10 @@ def sample_buffer_dir(log_dir: str, fs: FileSystem | None = None) -> str:
     fs = fs or filesystem(log_dir)
     if uses_pinned_buffer_directory(fs):
         return str(Path(fs.fs._strip_protocol(log_dir)) / ".buffer")
+    if is_s3_filename(log_dir):
+        # s3fs writes the buffer and AsyncFilesystem reads it, so give them
+        # one key: s3fs keeps slashes at the start of a key that it drops
+        log_dir = "s3://{}/{}".format(*s3_bucket_and_key(log_dir))
     log_dir = log_dir.rstrip("/\\")
     return f"{log_dir}{fs.sep}.buffer"
 
