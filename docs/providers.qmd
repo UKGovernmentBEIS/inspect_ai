@@ -1245,6 +1245,8 @@ The following environment variables are supported by the vLLM provider:
 
 By default, Inspect binds the HTTP API of a vLLM or SGLang server it starts to `127.0.0.1`. The server's worker processes can still listen on other interfaces, so restrict network access to the host. To reach the API from another machine, pass `-M host=0.0.0.0` and a key of your own (`VLLM_API_KEY`, or `-M api_key=...` for either provider); note that [some vLLM routes do not require the key](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/entrypoints/common/cli_args.py#L350-L360).
 
+A generated key is known only to the process that started the server. If another process needs to use that server (for example, the worker processes of a multi-process Inspect Scout scan), set `VLLM_API_KEY` before creating the model so that every process uses the same key, or run the scan with `max_processes=1`.
+
 You can also access models from ModelScope rather than Hugging Face, see the [vLLM documentation](https://docs.vllm.ai/en/stable/getting_started/quickstart.html) for details on this.
 
 vLLM is generally much faster than the Hugging Face provider as the library is designed entirely for inference speed whereas the Hugging Face library is more general purpose.
