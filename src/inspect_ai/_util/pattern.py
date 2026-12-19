@@ -30,6 +30,7 @@
 # read by callers as `group(1)`. It is only consumed when the lookahead before
 # it (`_wrapped_ahead`) sees a closed pair, or `$` and one letter, so an
 # unclosed or mismatched wrapper (`**A`, `**A__`) keeps its previous result.
+# Single and double underscores only wrap single letters, not identifiers.
 # Once the opener is consumed, the capture starts right after a wrapper
 # character, which tells the wrapped form from a plain answer.
 _LETTER_SEPARATOR = r"(?:[/&;+|]|,(?:[ \t]*+(?:or|and)\b)?|(?:or|and)\b)"
@@ -38,10 +39,12 @@ _LETTER_SEPARATOR = r"(?:[/&;+|]|,(?:[ \t]*+(?:or|and)\b)?|(?:or|and)\b)"
 # `**` or `__`, so `***A***` is not read as wrapped.
 _WRAPPER_PAIRS = [
     (r"\*\*", r"\*\*"),
-    (r"__", r"__"),
     (r"\x60", r"\x60"),
     (r"\$", r"\$"),
     (r"(?<!\*)\*(?!\*)", r"(?<!\*)\*(?!\*)"),
+]
+_UNDERSCORE_WRAPPER_PAIRS = [
+    (r"__", r"__"),
     (r"(?<!_)_(?!_)", r"(?<!_)_(?!_)"),
 ]
 _OPEN_WRAPPER = r"(?:\*\*|__|\x60|\$|(?<!\*)\*(?!\*)|(?<!_)_(?!_))"
@@ -56,8 +59,10 @@ _CLOSE_WRAPPER = r"(?:(?<=[^*_\x60$])(?:\*\*|__|[*_\x60$]))?"
 
 def _wrapped_ahead(content: str, end: str) -> str:
     """Lookahead: a closed wrapper around `content`, or `$` and one letter."""
-    pairs = "|".join(o + content + c for o, c in _WRAPPER_PAIRS)
-    return r"(?:(?:" + pairs + r"|\$[A-Za-z](?![A-Za-z]))" + end + r")"
+    pairs = [o + content + c for o, c in _WRAPPER_PAIRS]
+    pairs.extend(o + r"[A-Za-z]" + c for o, c in _UNDERSCORE_WRAPPER_PAIRS)
+    pairs.append(r"\$[A-Za-z](?![A-Za-z])")
+    return r"(?:(?:" + "|".join(pairs) + r")" + end + r")"
 
 
 def _optional_open_wrapper(content: str, end: str) -> str:
@@ -102,14 +107,16 @@ ANSWER_PATTERN_WORD = (
     + r"(?!.*ANSWER\s*:)"
 )
 
-# LINE: the rest of the last line.
+# LINE: the rest of the last line. The wrapped body excludes every closing
+# delimiter, so it can be possessive without consuming the closing delimiter.
+# Keep whitespace inside the wrapper; consume whitespace after it separately.
 _LINE_END = r"(?=\s*+\Z)"
 ANSWER_PATTERN_LINE = (
     r"(?i)ANSWER\s*+:\s*+"
-    + _optional_open_wrapper(r"[^\s*_\x60$][^\n*_\x60$]*?", _LINE_END)
+    + _optional_open_wrapper(r"[^\s*_\x60$][^\n*_\x60$]*+", _LINE_END)
     + r"((?:"
     + _AFTER_OPEN_WRAPPER
-    + r"[^\s*_\x60$][^\n*_\x60$]*?|"
+    + r"[^\s*_\x60$][^\n*_\x60$]*+|"
     + _NOT_AFTER_OPEN_WRAPPER
     + r"\S[^\n]*+(?=\s*+\Z)))"
     + _CLOSE_WRAPPER

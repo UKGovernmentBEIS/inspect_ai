@@ -451,7 +451,6 @@ async def test_answer_scores_wrapped_answer(
         ("ANSWER: $3.14$", "3.14"),
         ("ANSWER: `N/A`", "N/A"),
         ("ANSWER: **yes**.", "yes"),
-        ("some reasoning\nANSWER: __Paris__", "Paris"),
     ],
 )
 @pytest.mark.anyio
@@ -472,7 +471,9 @@ async def test_word_scores_wrapped_word(model_output: str, target: str):
         ("ANSWER: $x^2 + 1$", "x^2 + 1"),
         ("ANSWER: `two words`", "two words"),
         ("ANSWER: **42**\n", "42"),
-        ("first line\nANSWER: _some answer_", "some answer"),
+        ("first line\nANSWER: _some answer_", "_some answer_"),
+        ("ANSWER: **hello world **", "hello world "),
+        ("ANSWER: **hello world** \t\n", "hello world"),
     ],
 )
 @pytest.mark.anyio
@@ -484,6 +485,43 @@ async def test_line_scores_wrapped_line(model_output: str, expected: str):
     assert result is not None
     assert result.answer == expected
     assert result.text == CORRECT
+
+
+@pytest.mark.parametrize("kind", ["word", "line"])
+@pytest.mark.parametrize(
+    "completion,target,expected",
+    [
+        ("ANSWER: __init__", "__init__", CORRECT),
+        ("ANSWER: __init__", "init", INCORRECT),
+        ("ANSWER: _value_", "_value_", CORRECT),
+        ("ANSWER: _value_", "value", INCORRECT),
+        ("ANSWER: __Paris__", "__Paris__", CORRECT),
+    ],
+)
+@pytest.mark.anyio
+async def test_underscored_identifiers_are_literal(
+    kind: Literal["word", "line"], completion: str, target: str, expected: str
+):
+    scorer = answer(kind)
+    result = await scorer(simple_task_state(model_output=completion), Target([target]))
+
+    assert result is not None
+    assert result.answer == completion.removeprefix("ANSWER: ")
+    assert result.text == expected
+
+
+@pytest.mark.anyio
+async def test_wrapped_line_stays_fast_with_long_inner_whitespace():
+    expected = "answer" + " " * 64_000
+    scorer = answer("line")
+    state = simple_task_state(model_output=f"ANSWER: **{expected}**")
+    start = time.perf_counter()
+    result = await scorer(state, Target(["answer"]))
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 1.0, f"LINE matching took {elapsed:.3f}s"
+    assert result is not None
+    assert result.answer == expected
 
 
 @pytest.mark.parametrize(

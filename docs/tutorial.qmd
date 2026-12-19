@@ -245,6 +245,14 @@ def expression_equivalence():
 
 3.  `get_model()` returns the active model, so the scorer can make its own model call to judge equivalence.
 
+The built-in answer patterns strip recognized Markdown or LaTeX delimiters
+around an entire answer. Single and double underscores are stripped only
+around a single letter, so `_A_` matches `A` while `__init__` stays literal for
+`AnswerPattern.WORD` and `AnswerPattern.LINE`. A target that expects other
+delimiters literally (for example, `**yes**`) may no longer match the captured
+answer (`yes`). With `AnswerPattern.LINE`, whitespace inside a recognized
+wrapper is kept in the capture; whitespace after the closing wrapper is not.
+
 To run the scorer, pair it with a `prompt_template()` that asks the model to end its answer on a line the scorer can match with `AnswerPattern.LINE`:
 
 ``` python
