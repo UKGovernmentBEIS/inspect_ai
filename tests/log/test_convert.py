@@ -786,6 +786,62 @@ def test_stream_convert_a_json_log_from_an_s3_root(
     assert read_eval_log(str(outputs[0]), header_only=True).eval.task != "other"
 
 
+@pytest.mark.parametrize("stream", [False, 1])
+@pytest.mark.parametrize("root", ["ftp://", "ftp:///"])
+def test_convert_a_directory_from_a_configured_ftp_root(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, root: str, stream: int
+) -> None:
+    """An FTP root whose host comes from fsspec config keeps its `ftp://`."""
+    import shortuuid
+
+    name = "2024-11-05T13-32-37-05-00_task_x.json"
+    source = tmp_path / name
+    _write_four_sample_log(str(source))
+    data = source.read_bytes()
+
+    class FTP:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def connect(self, host: str, port: int) -> None:
+            pass
+
+        def login(self, *args: Any) -> None:
+            pass
+
+        def mlsd(self, path: str) -> Iterator[tuple[str, dict[str, str]]]:
+            yield name, {"type": "file", "size": str(len(data))}
+
+        def retrbinary(
+            self,
+            cmd: str,
+            blocksize: int,
+            callback: Callable[[bytes], None],
+            rest: int | None = None,
+        ) -> None:
+            assert cmd == f"RETR /{name}"
+            callback(data[rest or 0 :])
+
+        def voidcmd(self, cmd: str) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("fsspec.implementations.ftp.FTP", FTP)
+    monkeypatch.setitem(
+        importlib.import_module("fsspec.config").conf,
+        "ftp",
+        {"host": f"ftp-{shortuuid.uuid().lower()}.invalid"},
+    )
+    output_dir = tmp_path / "out"
+
+    convert_eval_logs(root, "eval", str(output_dir), stream=stream)
+
+    converted = read_eval_log(str(output_dir / name.replace(".json", ".eval")))
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+
+
 _ARN = "arn:aws:s3:us-west-1:123456789012:accesspoint"
 
 
