@@ -4093,6 +4093,38 @@ def test_json_header_only_write_at_a_literal_leading_slash_key_is_refused(
     assert read_eval_log(f"s3://test-bucket/{prefix}/new/run.json").samples is None
 
 
+# the header would be read at the literal key and merged into the other log
+@pytest.mark.parametrize("char", ["?", "#"])
+def test_json_header_only_write_with_both_leading_slash_keys_is_refused(
+    mock_s3: None, tmp_path: Path, char: str
+) -> None:
+    import boto3
+
+    def run(name: str) -> bytes:
+        log = eval(
+            Task(name=name, dataset=[Sample(input="hi", target="x")]),
+            model="mockllm/model",
+            log_dir=str(tmp_path / name),
+            log_format="json",
+            display="none",
+        )[0]
+        return Path(log.location).read_bytes()
+
+    prefix = f"both-keys-{uuid.uuid4().hex[:8]}"
+    keys = {f"/{prefix}/run{char}1.json": run("first")}
+    keys[f"{prefix}/run{char}1.json"] = run("second")
+    s3 = boto3.client("s3")
+    for key, body in keys.items():
+        s3.put_object(Bucket="test-bucket", Key=key, Body=body)
+    location = f"s3://test-bucket//{prefix}/run{char}1.json"
+    header = read_eval_log(location, header_only=True)
+    header.eval.metadata = {"edited": "header"}
+    with pytest.raises(ValueError, match="starts with '/'"):
+        write_eval_log(header, location, header_only=True)
+    for key, body in keys.items():
+        assert s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() == body
+
+
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 def test_eval_with_a_leading_slash_s3_log_dir_writes_and_reads_back(
     mock_s3: None, log_format: Literal["eval", "json"]

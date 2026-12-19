@@ -1399,3 +1399,31 @@ async def test_recover_s3a_log_at_a_leading_slash_key_with_a_hash(
 
     assert recovered.samples is not None
     assert sorted(s.id for s in recovered.samples) == [1, 2]
+
+
+@skip_if_trio
+async def test_recover_overwrite_at_a_leading_slash_s3_key_keeps_the_recovered_log(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    """The overwrite copies the key recovery wrote, not a literal '/' object."""
+    import boto3
+    import shortuuid
+
+    local = (tmp_path / "run.eval").as_posix()
+    _write_crashed_eval(local, samples=[_make_sample(1)])
+    root = f"overwrite-{shortuuid.uuid()}"
+    s3 = boto3.client("s3")
+    s3.upload_file(local, "test-bucket", f"{root}/run.eval")
+    s3.put_object(Bucket="test-bucket", Key=f"/{root}/run-recovered.eval", Body=b"x")
+    log = f"s3://test-bucket//{root}/run.eval"
+    db_dir = (tmp_path / "bufferdb").as_posix()
+    _create_buffer_db(log, [2], [], db_dir=db_dir)
+
+    async with AsyncFilesystem():
+        await recover_eval_log_async(log, overwrite=True, _db_dir=db_dir)
+        recovered = await read_eval_log_async(log)
+
+    assert recovered.samples is not None
+    assert sorted(s.id for s in recovered.samples) == [1, 2]
+    unrelated = s3.get_object(Bucket="test-bucket", Key=f"/{root}/run-recovered.eval")
+    assert unrelated["Body"].read() == b"x"

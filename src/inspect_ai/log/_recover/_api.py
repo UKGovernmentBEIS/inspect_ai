@@ -11,7 +11,11 @@ from typing import Iterator, Literal
 import anyio
 
 from inspect_ai._util._async import run_coroutine
-from inspect_ai._util.asyncfiles import AsyncFilesystem, is_s3_filename
+from inspect_ai._util.asyncfiles import (
+    AsyncFilesystem,
+    is_s3_filename,
+    s3_bucket_and_key,
+)
 from inspect_ai._util.dateutil import datetime_from_iso_format_safe
 from inspect_ai._util.file import dirname, filesystem
 from inspect_ai._util.registry import DisallowedRegistryArg, RegistryNameNotFound
@@ -455,8 +459,8 @@ async def recover_eval_log_async(
         if is_s3_filename(final_output):
             # exact keys (rm/mv glob-expand `?`); boto3's managed copy goes
             # multipart past 5 GB and names an access point source correctly
-            src_bucket, src_key, _ = fs.fs.split_path(write_output)
-            dst_bucket, dst_key, _ = fs.fs.split_path(final_output)
+            src_bucket, src_key = s3_bucket_and_key(write_output)
+            dst_bucket, dst_key = s3_bucket_and_key(final_output)
             async with AsyncFilesystem() as afs:
                 await anyio.to_thread.run_sync(
                     partial(
