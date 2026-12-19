@@ -5443,3 +5443,35 @@ def test_task_retry_attempts_after_failed_write_has_no_findings(
     assert report.stopped == [f"{first}/s0.1/1"], report
     assert report.inconclusive_evals == [], report
     assert report.inconclusive_samples == [], report
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="https://github.com/UKGovernmentBEIS/inspect_ai/issues/7485: the "
+    "transcript skips a subscriber that is mid-callback, so the record reaches "
+    "the .eval file but not the store",
+)
+def test_log_record_during_buffer_write_reaches_store(
+    evalhost_env: MotoStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A log record emitted while an event is buffered (eg. by a finalizer the garbage collector runs) is in the store as in the .eval file."""
+    log_sample_event = TaskLogger.log_sample_event
+    calls = 0
+
+    def log_during_write(self: TaskLogger, *args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            logging.getLogger("asyncio").error("Unclosed client session")
+        log_sample_event(self, *args, **kwargs)
+
+    monkeypatch.setattr(TaskLogger, "log_sample_event", log_during_write)
+    log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
+    assert log.status == "success", log.error
+    assert log.samples and any(
+        isinstance(e, LoggerEvent)
+        and e.message.message.endswith("Unclosed client session")
+        for e in log.samples[0].events
+    )
+    assert tamper_check(evalhost_env, tmp_path).findings == []
