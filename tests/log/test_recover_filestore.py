@@ -66,6 +66,7 @@ from inspect_ai.log._recorders.buffer.types import (
 from inspect_ai.log._recorders.eval import LogStart
 from inspect_ai.log._recorders.types import SampleEvent
 from inspect_ai.log._recover import (
+    RecoveryNotAvailable,
     recover_eval_log_async,
     recoverable_eval_logs,
 )
@@ -2352,3 +2353,41 @@ async def test_recover_s3_overwrite_copies_a_large_log_in_parts(
     assert sources and all(source.startswith(prefix) for source in sources)
     listed = s3.list_objects_v2(Bucket=bucket, Prefix="large/")
     assert [obj["Key"] for obj in listed["Contents"]] == ["large/run.eval"]
+
+
+# the recorder writes `logs/...` while s3fs copies, checks and removes `/logs/...`
+@skip_if_trio
+@pytest.mark.parametrize("name", ["run?1", "run#1"])
+@pytest.mark.parametrize("overwrite", [False, True])
+async def test_recover_s3_refuses_a_leading_slash_key_with_a_selector_character(
+    mock_s3: None, tmp_path: Path, name: str, overwrite: bool
+) -> None:
+    import boto3
+    import shortuuid
+
+    s3 = boto3.client("s3")
+    root = f"slash-{shortuuid.uuid()}"
+    eval_path = str(tmp_path / "run.eval")
+    _write_crashed_eval(eval_path)
+    keys = [f"{root}/{name}.eval", f"/{root}/{name}.eval"]
+    for key in keys:
+        s3.upload_file(eval_path, "test-bucket", key)
+    # an unrelated object at the slash-prefixed temporary name
+    keys.append(f"/{root}/{name}-recovered.eval")
+    s3.put_object(Bucket="test-bucket", Key=keys[-1], Body=b"unrelated")
+    before = {
+        key: s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() for key in keys
+    }
+
+    async with AsyncFilesystem():
+        with pytest.raises(RecoveryNotAvailable, match="leading slash"):
+            await recover_eval_log_async(
+                f"s3://test-bucket//{root}/{name}.eval",
+                overwrite=overwrite,
+                allow_no_buffer=True,
+                _db_dir=tmp_path / "db",
+            )
+
+    assert sorted(_s3_keys(s3, f"{root}/") + _s3_keys(s3, f"/{root}/")) == sorted(keys)
+    for key, body in before.items():
+        assert s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() == body

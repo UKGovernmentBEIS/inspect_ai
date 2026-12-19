@@ -525,6 +525,9 @@ async def get_log_info(
 async def delete_log(log_file: str) -> None:
     fs = filesystem(log_file)
     if fs.is_s3():
+        if "?versionId=" in log_file:
+            # rm_file drops the version and would put a delete marker on the log
+            raise ValueError(f"{log_file} cannot be deleted: it names an S3 version.")
         # s3fs `rm` expands `?` and `*` in the key
         fs.fs.rm_file(log_file)
     else:

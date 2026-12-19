@@ -12,7 +12,8 @@ from zipfile import ZipFile
 import anyio
 import pytest
 from pydantic_core import to_jsonable_python
-from test_helpers.buffer import simulate_crashed_buffer_db
+from test_helpers.buffer import DEAD_PID, simulate_crashed_buffer_db
+from test_helpers.utils import skip_if_trio
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import LOG_SCHEMA_VERSION
@@ -1337,3 +1338,38 @@ def test_sync_recoverable_eval_logs_raises_under_trio() -> None:
                     recoverable_eval_logs(log_dir=temp_dir)
 
     anyio.run(check, backend="trio")
+
+
+@skip_if_trio
+@pytest.mark.parametrize("own_buffer", [False, True])
+async def test_recover_takes_only_its_own_buffer_db_for_a_question_mark_name(
+    mock_s3: None, tmp_path: Path, own_buffer: bool
+) -> None:
+    """The log's file name is not a pattern: `run?1` must not take `runA1`'s buffer."""
+    import boto3
+
+    local = (tmp_path / "run.eval").as_posix()
+    _write_crashed_eval(local, samples=[_make_sample(1)])
+    boto3.client("s3").upload_file(local, "test-bucket", "buffers/run?1.eval")
+    log = "s3://test-bucket/buffers/run?1.eval"
+    db_dir = (tmp_path / "bufferdb").as_posix()
+    if own_buffer:
+        own = _create_buffer_db(log, [2], [], db_dir=db_dir)
+        older = own.db_path.with_name(f"run?1.eval.{DEAD_PID}.db")
+        os.utime(older, (0, 0))
+    neighbor = _create_buffer_db(
+        "s3://test-bucket/buffers/runA1.eval", [99], [], db_dir=db_dir
+    )
+    neighbor_db = neighbor.db_path.with_name(f"runA1.eval.{DEAD_PID}.db")
+
+    async with AsyncFilesystem():
+        recovered = await recover_eval_log_async(
+            log,
+            output=(tmp_path / "out.eval").as_posix(),
+            _db_dir=db_dir,
+            allow_no_buffer=True,
+        )
+
+    assert recovered.samples is not None
+    assert sorted(s.id for s in recovered.samples) == ([1, 2] if own_buffer else [1])
+    assert neighbor_db.exists()

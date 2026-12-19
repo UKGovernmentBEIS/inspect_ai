@@ -298,6 +298,20 @@ async def recover_eval_log_async(
         final_output = None
         write_output = output or default_output_path(log)
 
+    # the recorder drops a key's leading slashes and s3fs keeps them, so with
+    # `#` or `?` in the key the two would write and read different objects
+    for url in (log, write_output):
+        fs = filesystem(url)
+        if (
+            fs.is_s3()
+            and fs.fs.split_path(url)[1].startswith("/")
+            and ("#" in url or "?" in url)
+        ):
+            raise RecoveryNotAvailable(
+                f"{url} cannot be recovered: an S3 key with a leading slash "
+                "and '#' or '?' is not supported."
+            )
+
     # Guard: if a successful log for this task already exists in the
     # output directory, recovery would create a newer file that interferes
     # with eval set state (mtime-based log selection). This naturally

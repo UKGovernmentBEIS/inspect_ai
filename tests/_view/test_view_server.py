@@ -3984,3 +3984,56 @@ async def test_log_edit_refuses_an_s3_json_key_with_a_leading_slash(
         assert keys == ([key] if prefix.startswith("/") else [])
     body = s3.get_object(Bucket="test-bucket", Key=key)["Body"].read()
     assert body == local.read_bytes()
+
+
+# rm_file drops the version id and puts a delete marker over the current log
+@pytest.mark.parametrize(
+    "scheme,name",
+    [("s3", "run.json"), ("s3", "run.eval"), ("s3", "run#1.json"), ("s3a", "run.json")],
+)
+def test_log_delete_refuses_an_s3_version(
+    mock_s3: None, scheme: str, name: str
+) -> None:
+    import boto3
+    import shortuuid
+
+    bucket = f"versioned-{shortuuid.uuid().lower()[:8]}"
+    s3 = boto3.client("s3")
+    s3.create_bucket(
+        Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": "us-west-1"}
+    )
+    s3.put_bucket_versioning(
+        Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}
+    )
+    key = f"logs/{name}"
+    versions = [
+        s3.put_object(Bucket=bucket, Key=key, Body=body)["VersionId"]
+        for body in (b"old", b"new")
+    ]
+
+    class mapping_policy(FileMappingPolicy):
+        async def map(self, request: Request, file: str) -> str:
+            return f"{scheme}://{bucket}/{file}"
+
+        async def unmap(self, request: Request, file: str) -> str:
+            return file.removeprefix(f"{scheme}://{bucket}/")
+
+    try:
+        with fastapi.testclient.TestClient(
+            fastapi_server.view_server_app(mapping_policy=mapping_policy())
+        ) as client:
+            path = urllib.parse.quote(f"{key}?versionId={versions[0]}", safe="/=")
+            response = client.request(
+                "DELETE", f"/log-delete/{path}", headers=FRONTEND_REQUEST_HEADERS
+            )
+
+        assert response.status_code == 400
+        listed = s3.list_object_versions(Bucket=bucket)
+        assert "DeleteMarkers" not in listed
+        for version, body in zip(versions, (b"old", b"new")):
+            got = s3.get_object(Bucket=bucket, Key=key, VersionId=version)
+            assert got["Body"].read() == body
+        assert s3.get_object(Bucket=bucket, Key=key)["Body"].read() == b"new"
+    finally:
+        boto3.resource("s3").Bucket(bucket).object_versions.delete()
+        s3.delete_bucket(Bucket=bucket)
