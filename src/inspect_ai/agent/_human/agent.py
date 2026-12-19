@@ -51,6 +51,20 @@ def human_cli(
     Returns:
        Agent: Human CLI agent.
     """
+    if isinstance(on_ready, str):
+        raise ValueError(
+            "human_cli() cannot restore an `on_ready` callback from a string: "
+            "a solver override records a plain callable by name, so the callback "
+            "cannot be recreated on retry. Build the callback in a registered "
+            "`@agent` factory and pass that factory to eval instead:\n\n"
+            "    @agent\n"
+            "    def my_human(...) -> Agent:\n"
+            "        async def on_ready() -> None:\n"
+            "            ...\n\n"
+            "        return human_cli(on_ready=on_ready)\n\n"
+            "    eval(my_task(), solver=my_human(...))"
+        )
+
     # we can only run one human agent interaction at a time (use lock to enforce)
     agent_lock = anyio.Lock()
 
@@ -86,10 +100,11 @@ def human_cli(
                     # hookup the view ui
                     view.connect(connection)
 
-                    # run sandbox service
-                    return await run_human_agent_service(
-                        user, state, commands, view, on_ready=on_ready
-                    )
+                # run sandbox service (the on_ready callback records sandbox
+                # events normally, so run it outside the agent's event suppression)
+                return await run_human_agent_service(
+                    user, state, commands, view, on_ready=on_ready
+                )
 
             # support both fullscreen ui and fallback
             if display_type() == "full":

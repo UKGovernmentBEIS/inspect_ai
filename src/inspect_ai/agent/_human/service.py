@@ -2,9 +2,11 @@ from collections.abc import Awaitable, Callable
 
 import anyio
 
+from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai.agent._human.commands.clock import clock_action_event
 from inspect_ai.model import ModelOutput
 from inspect_ai.util._sandbox import sandbox
+from inspect_ai.util._sandbox.events import without_sandbox_events
 from inspect_ai.util._sandbox.service import sandbox_service
 
 from .._agent import AgentState
@@ -43,42 +45,33 @@ async def run_human_agent_service(
 
     # run the service
     async def run_service(started: anyio.Event | None) -> None:
-        await sandbox_service(
-            name="human_agent",
-            methods=methods,
-            until=task_is_completed,
-            sandbox=sandbox(),
-            user=user,
-            started=started,
-        )
+        sb = sandbox()
+        with without_sandbox_events(sb):
+            await sandbox_service(
+                name="human_agent",
+                methods=methods,
+                until=task_is_completed,
+                sandbox=sb,
+                user=user,
+                started=started,
+            )
 
     if on_ready is None:
         await run_service(None)
     else:
         started = anyio.Event()
-        error: Exception | None = None
-        async with anyio.create_task_group() as tg:
+
+        # unwrap_exception_group keeps a single failure bare (rather than
+        # wrapping it in a group) while preserving concurrent failures, such as
+        # a callback cleanup error raised while the service is failing
+        async with unwrap_exception_group(), anyio.create_task_group() as tg:
 
             async def start() -> None:
-                nonlocal error
-                try:
-                    await run_service(started)
-                except Exception as ex:
-                    error = ex
-                    tg.cancel_scope.cancel()
+                await run_service(started)
 
             tg.start_soon(start)
             await started.wait()
-            try:
-                await on_ready()
-            except Exception as ex:
-                # raised below rather than out of the group, which would
-                # wrap it in an ExceptionGroup
-                error = ex
-                tg.cancel_scope.cancel()
-
-        if error is not None:
-            raise error
+            await on_ready()
 
     # set the answer if we have one
     if agent_state.answer is not None:
