@@ -4,11 +4,14 @@ import logging
 import os
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Iterator, Literal
 
+import anyio
+
 from inspect_ai._util._async import run_coroutine
-from inspect_ai._util.asyncfiles import is_s3_filename
+from inspect_ai._util.asyncfiles import AsyncFilesystem, is_s3_filename
 from inspect_ai._util.dateutil import datetime_from_iso_format_safe
 from inspect_ai._util.file import dirname, filesystem
 from inspect_ai._util.registry import DisallowedRegistryArg, RegistryNameNotFound
@@ -436,8 +439,19 @@ async def recover_eval_log_async(
     if final_output is not None:
         fs = filesystem(final_output)
         if is_s3_filename(final_output):
-            # exact keys (rm/mv glob-expand `?`); multipart copy past 5 GB
-            fs.fs.cp_file(write_output, final_output)
+            # exact keys (rm/mv glob-expand `?`); boto3's managed copy goes
+            # multipart past 5 GB and names an access point source correctly
+            src_bucket, src_key, _ = fs.fs.split_path(write_output)
+            dst_bucket, dst_key, _ = fs.fs.split_path(final_output)
+            async with AsyncFilesystem() as afs:
+                await anyio.to_thread.run_sync(
+                    partial(
+                        afs.s3_client().copy,
+                        {"Bucket": src_bucket, "Key": src_key},
+                        dst_bucket,
+                        dst_key,
+                    )
+                )
             fs.fs.rm_file(write_output)
         else:
             fs.rm(final_output)

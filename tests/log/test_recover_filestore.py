@@ -1,6 +1,7 @@
 """Tests for filestore-based eval log recovery."""
 
 import contextlib
+import functools
 import importlib
 import json
 import os
@@ -13,6 +14,7 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote
 from zipfile import ZipFile
 
 import anyio
@@ -2288,30 +2290,65 @@ async def test_recover_s3_overwrite_replaces_only_a_key_with_a_question_mark(
 
 
 @skip_if_trio
+@pytest.mark.parametrize("access_point", [False, True], ids=["bucket", "access-point"])
 async def test_recover_s3_overwrite_copies_a_large_log_in_parts(
-    mock_s3: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    mock_s3: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    access_point: bool,
 ) -> None:
     import boto3
+    import boto3.s3.inject
+    from boto3.s3.transfer import TransferConfig
     from moto.s3.exceptions import S3ClientError
     from moto.s3.responses import S3Response
+    from werkzeug.datastructures import Headers
+
+    store = bucket = "test-bucket"
+    if access_point:
+        store, bucket = request.getfixturevalue("s3_access_point")
 
     def reject_copy_object(self: S3Response) -> None:
         raise S3ClientError("InvalidRequest", "object is larger than 5 GB")
 
+    sources: list[str] = []
+    upload_part_copy = S3Response.upload_part_copy
+
+    def record_upload_part_copy(self: S3Response) -> Any:
+        source = unquote(self.headers["x-amz-copy-source"])
+        sources.append(source)
+        # moto reads the source's bucket up to the first '/'
+        self.headers = Headers(self.headers)
+        self.headers["x-amz-copy-source"] = source.replace(
+            f"{store}/object/", f"{bucket}/"
+        )
+        return upload_part_copy(self)
+
     # stand in for a log over S3's 5 GB single-CopyObject limit
     monkeypatch.setattr("s3fs.core.MANAGED_COPY_THRESHOLD", 0)
+    monkeypatch.setattr(
+        boto3.s3.inject,
+        "TransferConfig",
+        functools.partial(TransferConfig, multipart_threshold=1),
+    )
     monkeypatch.setattr(S3Response, "copy_object", reject_copy_object)
+    monkeypatch.setattr(S3Response, "upload_part_copy", record_upload_part_copy)
 
     s3 = boto3.client("s3")
     eval_path = str(tmp_path / "run.eval")
     _write_crashed_eval(eval_path)
-    s3.upload_file(eval_path, "test-bucket", "large/run.eval")
+    s3.upload_file(eval_path, bucket, "large/run.eval")
 
-    log = "s3://test-bucket/large/run.eval"
+    log = f"s3://{store}/large/run.eval"
     async with AsyncFilesystem():
         await recover_eval_log_async(
             log, overwrite=True, allow_no_buffer=True, _db_dir=tmp_path / "db"
         )
         assert (await read_eval_log_async(log)).status == "error"
 
-    assert _s3_keys(s3, "large/") == ["large/run.eval"]
+    # S3 names an access point's copy source `<arn>/object/<key>`
+    prefix = f"{store}/object/large/" if access_point else f"{bucket}/large/"
+    assert sources and all(source.startswith(prefix) for source in sources)
+    listed = s3.list_objects_v2(Bucket=bucket, Prefix="large/")
+    assert [obj["Key"] for obj in listed["Contents"]] == ["large/run.eval"]

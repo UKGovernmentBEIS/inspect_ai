@@ -288,12 +288,10 @@ class JSONRecorder(FileRecorder):
         # `written` only becomes true via this process's own flush, and
         # TaskLogger.init() never passes a pre-existing location to log_init,
         # so the rm below can only remove a file this attempt itself wrote.
-        # TODO: sync fsspec rm blocks the event loop on remote log dirs; route
-        # through AsyncFilesystem if it ever grows an rm helper (to_thread
-        # over remote fsspec can deadlock — see AGENTS.md).
         if log is not None and log.written and not keep_destination:
             try:
-                self.fs.rm(log.file)
+                async with AsyncFilesystem() as afs:
+                    await afs.delete_file(log.file)
             except FileNotFoundError:
                 pass
 

@@ -376,6 +376,11 @@ async def apply_log_edits(
         LogInProgressError: If the log's status is "started" (the recorder
             is still running). The caller should surface this as a 409.
     """
+    fs = filesystem(file)
+    if fs.is_s3() and file.endswith(".json"):
+        if fs.fs.split_path(file)[1].startswith("/"):
+            # the JSON header is read at this key, but written without its '/'
+            raise ValueError(f"{file} cannot be edited: its S3 key starts with '/'.")
     log = await read_eval_log_async(file, header_only=True)
     # Refuse to write while the recorder is still appending — any header
     # we write would race the recorder's own header flush at end-of-eval.
@@ -519,7 +524,11 @@ async def get_log_info(
 
 async def delete_log(log_file: str) -> None:
     fs = filesystem(log_file)
-    fs.rm(log_file)
+    if fs.is_s3():
+        # s3fs `rm` expands `?` and `*` in the key
+        fs.fs.rm_file(log_file)
+    else:
+        fs.rm(log_file)
 
 
 async def get_log_bytes(

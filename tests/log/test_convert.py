@@ -1,4 +1,3 @@
-import contextlib
 import importlib
 import json
 import ntpath
@@ -6,7 +5,6 @@ import os
 import pathlib
 import re
 import shutil
-import socket
 import sys
 import zipfile
 from types import SimpleNamespace
@@ -660,40 +658,7 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
     ]
 
 
-def _resolves(host: str) -> bool:
-    try:
-        socket.getaddrinfo(host, None)
-    except OSError:
-        return False
-    return True
-
-
 _ACCESS_POINT = "arn:aws:s3:us-west-1:123456789012:accesspoint"
-
-
-@pytest.fixture
-def s3_access_point(
-    mock_s3: None, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[tuple[str, str]]:
-    """The access point ARN `<_ACCESS_POINT>/ap` and the moto bucket it reaches.
-
-    botocore sends an access point's requests to `<name>-<account>.<endpoint
-    host>`, which moto serves as the bucket `<name>-<account>`.
-    """
-    if not _resolves("ap-123456789012.localhost"):
-        pytest.skip("needs *.localhost")
-    port = urlsplit(os.environ["AWS_ENDPOINT_URL"]).port
-    monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://localhost:{port}")
-    s3fs = filesystem("s3://test-bucket").fs
-    s3fs.clear_instance_cache()
-    s3 = boto3.client("s3")
-    with contextlib.suppress(s3.exceptions.BucketAlreadyOwnedByYou):
-        s3.create_bucket(
-            Bucket="ap-123456789012",
-            CreateBucketConfiguration={"LocationConstraint": "us-west-1"},
-        )
-    yield f"{_ACCESS_POINT}/ap", "ap-123456789012"
-    s3fs.clear_instance_cache()
 
 
 @pytest.mark.parametrize(
