@@ -1193,6 +1193,7 @@ def test_cli_sentinel_args_without_sentinel_fail(tmp_path: Path) -> None:
                 "model_roles",
                 "tamper_evident_store",
                 "sentinel_endpoints",
+                "max_transient_retries",
             ],
         ),
         (
@@ -1204,6 +1205,7 @@ def test_cli_sentinel_args_without_sentinel_fail(tmp_path: Path) -> None:
                 "model_roles",
                 "tamper_evident_store",
                 "sentinel_endpoints",
+                "max_transient_retries",
             ],
         ),
     ],
@@ -1213,8 +1215,8 @@ def test_newest_parameters_are_last(
 ) -> None:
     # the newest parameters stay last, in the order they were added, so they
     # do not shift the positions of the others: the sentinel, the sidecar
-    # client's setting, the retry credentials (for `eval_retry`), then the
-    # tamper-evident store
+    # client's setting, the retry credentials, the tamper-evident store,
+    # the sentinel endpoints, then the transient retry limit (for `eval_retry`)
     names = [
         p.name
         for p in inspect.signature(fn).parameters.values()

@@ -45,6 +45,8 @@ A bare noun implies `list`: `inspect ctl task` ≡ `inspect ctl task list`, and 
 
 The endpoint is a Unix domain socket under the current user's Inspect data directory. It is not reachable over the network or by other users on the same machine, and it requires no configuration. To follow a run from its logs instead, for example from another machine, see [Reading a Log Directory](#reading-a-log-directory).
 
+The control channel is not available on native Windows, because Python there has no Unix domain sockets. Evals run as usual without it, and `--detach` exits with an error. `inspect ctl task list` and the `sample` reads still work with [`--log-dir`](#reading-a-log-directory).
+
 ## Launch Handoff
 
 Right after launching an eval, an empty `inspect ctl task list` is ambiguous: the control endpoint may simply not be bound yet. A script or agent that launches an eval and then drives it with `inspect ctl` should launch with `--json`:

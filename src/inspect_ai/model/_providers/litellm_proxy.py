@@ -172,7 +172,7 @@ _cache_write_ttl: ContextVar[Literal["5m", "1h"] | None] = ContextVar(
 )
 """TTL of the current request's cache writes, from its usage (for cost)."""
 
-_EXTERNAL_SEARCH_PROVIDERS = ("tavily", "exa", "google")
+_EXTERNAL_SEARCH_PROVIDERS = ("tavily", "exa")
 
 _PREFILL_REJECTED = re.compile(
     r"assistant (message )?prefill|prefill(ing)? (the )?assistant", re.IGNORECASE
@@ -778,7 +778,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
             return
         fixes = [
             'add an external provider, e.g. web_search("tavily") or '
-            'web_search(["anthropic", "tavily"]) ("exa" and "google" also work).'
+            'web_search(["anthropic", "tavily"]) ("exa" also works).'
         ]
         if self._vendor == "openai" and not self.responses_api:
             fixes.append(

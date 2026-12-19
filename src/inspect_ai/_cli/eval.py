@@ -146,9 +146,13 @@ ADAPTIVE_CONNECTIONS_HELP = (
 MAX_RETRIES_HELP = (
     "Maximum number of times to retry model API requests (defaults to unlimited)"
 )
+MAX_TRANSIENT_RETRIES_HELP = (
+    "Maximum retries per model request for transient failures, excluding rate limits. "
+    "The overall --max-retries limit still applies."
+)
 TIMEOUT_HELP = "Model API request timeout in seconds (defaults to no timeout)"
-ATTEMPT_TIMEOUT_HELP = "Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries)."
-STREAM_IDLE_TIMEOUT_HELP = "Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries). Setting it requests streaming; it has no effect on calls that do not stream."
+ATTEMPT_TIMEOUT_HELP = "Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries and max_transient_retries)."
+STREAM_IDLE_TIMEOUT_HELP = "Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries and max_transient_retries). Setting it requests streaming; it has no effect on calls that do not stream."
 CACHE_HELP = "Policy for caching of model generations. Specify --cache to cache with 7 day expiration (7D). Specify a duration (e.g. 1h, 3D, 6M) to set the expiration. Supported units are s, m, h, D, W, M, and Y. Alternatively, pass the path to a YAML or JSON file containing a `CachePolicy` configuration."
 BATCH_HELP = "Batch requests together to reduce API calls when using a model that supports batching (by default, no batching). Specify --batch to batch with default configuration,  specify a batch size e.g. `--batch=1000` to configure batches of 1000 requests, or pass the file path to a YAML or JSON config file with batch configuration."
 CHECKPOINT_HELP = "Periodically checkpoint sample state so the eval can be resumed via `inspect eval retry`. Specify --checkpoint for the default (every 500k tokens), --checkpoint=token:N{k,m,b} / time:N{s,m,h,d} / turn:N / manual for a shorthand trigger, or pass a YAML/JSON file path for a full CheckpointConfig."
@@ -641,6 +645,12 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         type=int,
         help=MAX_RETRIES_HELP,
         envvar="INSPECT_EVAL_MAX_RETRIES",
+    )
+    @click.option(
+        "--max-transient-retries",
+        type=int,
+        help=MAX_TRANSIENT_RETRIES_HELP,
+        envvar="INSPECT_EVAL_MAX_TRANSIENT_RETRIES",
     )
     @click.option(
         "--timeout", type=int, help=TIMEOUT_HELP, envvar="INSPECT_EVAL_TIMEOUT"
@@ -1272,6 +1282,7 @@ def _eval_command_impl(
     sample_shuffle: int | None,
     generate_config: str | None,
     max_retries: int | None,
+    max_transient_retries: int | None,
     timeout: int | None,
     attempt_timeout: int | None,
     stream_idle_timeout: int | None,
@@ -1473,7 +1484,7 @@ def _eval_command_impl(
     "--retry-attempts",
     type=int,
     help="Maximum number of retry attempts before giving up (defaults to 10).",
-    envvar="INSPECT_EVAL_RETRY_ATTEMPS",
+    envvar=["INSPECT_EVAL_RETRY_ATTEMPTS", "INSPECT_EVAL_RETRY_ATTEMPS"],
 )
 @click.option(
     "--retry-immediate/--no-retry-immediate",
@@ -1610,6 +1621,7 @@ def eval_set_command(
     sample_shuffle: int | None,
     generate_config: str | None,
     max_retries: int | None,
+    max_transient_retries: int | None,
     timeout: int | None,
     attempt_timeout: int | None,
     stream_idle_timeout: int | None,
@@ -2819,6 +2831,12 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
 @click.option(
     "--max-retries", type=int, help=MAX_RETRIES_HELP, envvar="INSPECT_EVAL_MAX_RETRIES"
 )
+@click.option(
+    "--max-transient-retries",
+    type=int,
+    help=MAX_TRANSIENT_RETRIES_HELP,
+    envvar="INSPECT_EVAL_MAX_TRANSIENT_RETRIES",
+)
 @click.option("--timeout", type=int, help=TIMEOUT_HELP, envvar="INSPECT_EVAL_TIMEOUT")
 @click.option(
     "--attempt-timeout",
@@ -2950,6 +2968,7 @@ def eval_retry_command(
     max_connections: int | None,
     adaptive_connections: str | None,
     max_retries: int | None,
+    max_transient_retries: int | None,
     timeout: int | None,
     attempt_timeout: int | None,
     stream_idle_timeout: int | None,
@@ -3116,6 +3135,7 @@ def eval_retry_command(
                 ctl_server=ctl_server,
                 scanner=eval_scanner,
                 max_retries=max_retries,
+                max_transient_retries=max_transient_retries,
                 timeout=timeout,
                 attempt_timeout=attempt_timeout,
                 stream_idle_timeout=stream_idle_timeout,

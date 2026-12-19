@@ -108,8 +108,9 @@ def peer_uid(sock: socket.socket) -> int | None:
 def has_unix_sockets() -> bool:
     """Whether the current platform supports AF_UNIX sockets.
 
-    POSIX always supports them. Windows 10/11 do; older Windows
-    versions don't expose :func:`asyncio.start_unix_server`.
+    POSIX always supports them. On Windows this depends on Python exposing
+    :func:`asyncio.start_unix_server`, which CPython does not do, even on
+    Windows 10/11.
     """
     if sys.platform != "win32":
         return True
