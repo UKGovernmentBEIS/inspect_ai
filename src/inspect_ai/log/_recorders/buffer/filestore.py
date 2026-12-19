@@ -843,6 +843,13 @@ def cleanup_sample_buffer_filestore(
                     )
                 directory.cleanup()
         elif fs.is_s3():
+            if fs.fs.split_path(buffer_dir)[1].startswith("/"):
+                # s3fs `find` drops the '/' and would list another run's buffer
+                logger.warning(
+                    "Shared buffer at %s was not removed: its S3 key starts with '/'.",
+                    buffer_dir,
+                )
+                return False
             # s3fs `rm` expands `?` and `*` in the literal buffer path
             for key in fs.fs.find(buffer_dir):
                 fs.fs.rm_file(key)

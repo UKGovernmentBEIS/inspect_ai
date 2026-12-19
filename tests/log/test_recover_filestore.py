@@ -2265,6 +2265,40 @@ async def test_recover_s3_buffer_cleanup_keeps_a_neighbor_matching_a_question_ma
     assert _s3_keys(s3, "jobsA1/") == neighbor
 
 
+# s3fs `find` drops the leading '/', so cleanup removed `<root>/.buffer/run?1/`
+@skip_if_trio
+async def test_recover_s3a_leading_slash_key_keeps_another_runs_buffer(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    import boto3
+    import shortuuid
+
+    s3 = boto3.client("s3")
+    root = f"slash-{shortuuid.uuid()}"
+    _create_filestore_fixture(str(tmp_path / "src"), num_segments=2)
+    _write_crashed_eval(str(tmp_path / "src" / "test.eval"))
+    buffers: dict[str, list[str]] = {}
+    for prefix in (f"/{root}", root):
+        for path in sorted((tmp_path / "src").rglob("*")):
+            if path.is_file():
+                rel = path.relative_to(tmp_path / "src").as_posix()
+                key = f"{prefix}/{rel.replace('test', 'run?1')}"
+                s3.upload_file(str(path), "test-bucket", key)
+        buffers[prefix] = _s3_keys(s3, f"{prefix}/.buffer/")
+
+    async with AsyncFilesystem():
+        recovered = await recover_eval_log_async(
+            f"s3a://test-bucket//{root}/run?1.eval",
+            output=str(tmp_path / "recovered.eval"),
+            cleanup=True,
+            _db_dir=tmp_path / "empty_db_dir",
+        )
+
+    assert recovered.samples is not None and len(recovered.samples) == 1
+    for prefix, keys in buffers.items():
+        assert keys and _s3_keys(s3, f"{prefix}/.buffer/") == keys
+
+
 @skip_if_trio
 async def test_recover_s3_overwrite_replaces_only_a_key_with_a_question_mark(
     mock_s3: None, tmp_path: Path
@@ -2288,6 +2322,49 @@ async def test_recover_s3_overwrite_replaces_only_a_key_with_a_question_mark(
     assert _s3_keys(s3, "logs/") == ["logs/run?1.eval", "logs/runA1.eval"]
     neighbor = s3.get_object(Bucket="test-bucket", Key="logs/runA1.eval")
     assert neighbor["Body"].read() == Path(eval_path).read_bytes()
+
+
+# the temporary log is written and copied by the native client; removing it
+# through s3fs, configured for another endpoint, erased an unrelated object there
+@skip_if_trio
+async def test_recover_s3_overwrite_removes_the_temporary_log_where_it_was_written(
+    mock_s3: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import boto3
+
+    S3FileSystem = importlib.import_module("s3fs").S3FileSystem
+    native = boto3.client("s3")
+    eval_path = str(tmp_path / "run.eval")
+    _write_crashed_eval(eval_path)
+    native.upload_file(eval_path, "test-bucket", "endpoints/plain.eval")
+    with _separate_moto_server() as endpoint:
+        conf = importlib.import_module("fsspec.config").conf
+        monkeypatch.setitem(conf, "s3", {"endpoint_url": endpoint})
+        S3FileSystem.clear_instance_cache()
+        other = boto3.client("s3", endpoint_url=endpoint)
+        other.create_bucket(
+            Bucket="test-bucket",
+            CreateBucketConfiguration={"LocationConstraint": "us-west-1"},
+        )
+        other.upload_file(eval_path, "test-bucket", "endpoints/plain.eval")
+        unrelated = "endpoints/plain-recovered.eval"
+        other.put_object(Bucket="test-bucket", Key=unrelated, Body=b"unrelated")
+        log = "s3://test-bucket/endpoints/plain.eval"
+        simulate_crashed_buffer_db(
+            SampleBufferDatabase(log, create=True, db_dir=tmp_path / "db")
+        )
+
+        try:
+            async with AsyncFilesystem():
+                await recover_eval_log_async(
+                    log, overwrite=True, cleanup=False, _db_dir=tmp_path / "db"
+                )
+        finally:
+            S3FileSystem.clear_instance_cache()
+
+        assert _s3_keys(native, "endpoints/") == ["endpoints/plain.eval"]
+        kept = other.get_object(Bucket="test-bucket", Key=unrelated)
+        assert kept["Body"].read() == b"unrelated"
 
 
 @skip_if_trio

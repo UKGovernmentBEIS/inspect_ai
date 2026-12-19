@@ -466,7 +466,7 @@ async def recover_eval_log_async(
                         dst_key,
                     )
                 )
-            fs.fs.rm_file(write_output)
+                await afs.delete_file(write_output)
         else:
             fs.rm(final_output)
             fs.mv(write_output, final_output)
