@@ -1373,3 +1373,29 @@ async def test_recover_takes_only_its_own_buffer_db_for_a_question_mark_name(
     assert recovered.samples is not None
     assert sorted(s.id for s in recovered.samples) == ([1, 2] if own_buffer else [1])
     assert neighbor_db.exists()
+
+
+# s3a:// reads the literal key through s3fs alone, so recovery to a local file
+# works there as on main
+@skip_if_trio
+async def test_recover_s3a_log_at_a_leading_slash_key_with_a_hash(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    import boto3
+    import shortuuid
+
+    local = (tmp_path / "run.eval").as_posix()
+    _write_crashed_eval(local, samples=[_make_sample(1)])
+    root = f"s3a-{shortuuid.uuid()}"
+    boto3.client("s3").upload_file(local, "test-bucket", f"/{root}/run#1.eval")
+    log = f"s3a://test-bucket//{root}/run#1.eval"
+    db_dir = (tmp_path / "bufferdb").as_posix()
+    _create_buffer_db(log, [2], [], db_dir=db_dir)
+    output = (tmp_path / "recovered.eval").as_posix()
+
+    async with AsyncFilesystem():
+        await recover_eval_log_async(log, output=output, _db_dir=db_dir)
+        recovered = await read_eval_log_async(output)
+
+    assert recovered.samples is not None
+    assert sorted(s.id for s in recovered.samples) == [1, 2]

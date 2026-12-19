@@ -298,13 +298,13 @@ async def recover_eval_log_async(
         final_output = None
         write_output = output or default_output_path(log)
 
-    # the recorder drops a key's leading slashes and s3fs keeps them, so with
-    # `#` or `?` in the key the two would write and read different objects
+    # for s3:// the recorder drops a key's leading slashes and s3fs keeps them,
+    # so with `#` or `?` in the key the two would write and read different
+    # objects (s3a:// goes through s3fs alone)
     for url in (log, write_output):
-        fs = filesystem(url)
         if (
-            fs.is_s3()
-            and fs.fs.split_path(url)[1].startswith("/")
+            is_s3_filename(url)
+            and filesystem(url).fs.split_path(url)[1].startswith("/")
             and ("#" in url or "?" in url)
         ):
             raise RecoveryNotAvailable(
