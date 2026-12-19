@@ -2285,3 +2285,33 @@ async def test_recover_s3_overwrite_replaces_only_a_key_with_a_question_mark(
     assert _s3_keys(s3, "logs/") == ["logs/run?1.eval", "logs/runA1.eval"]
     neighbor = s3.get_object(Bucket="test-bucket", Key="logs/runA1.eval")
     assert neighbor["Body"].read() == Path(eval_path).read_bytes()
+
+
+@skip_if_trio
+async def test_recover_s3_overwrite_copies_a_large_log_in_parts(
+    mock_s3: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import boto3
+    from moto.s3.exceptions import S3ClientError
+    from moto.s3.responses import S3Response
+
+    def reject_copy_object(self: S3Response) -> None:
+        raise S3ClientError("InvalidRequest", "object is larger than 5 GB")
+
+    # stand in for a log over S3's 5 GB single-CopyObject limit
+    monkeypatch.setattr("s3fs.core.MANAGED_COPY_THRESHOLD", 0)
+    monkeypatch.setattr(S3Response, "copy_object", reject_copy_object)
+
+    s3 = boto3.client("s3")
+    eval_path = str(tmp_path / "run.eval")
+    _write_crashed_eval(eval_path)
+    s3.upload_file(eval_path, "test-bucket", "large/run.eval")
+
+    log = "s3://test-bucket/large/run.eval"
+    async with AsyncFilesystem():
+        await recover_eval_log_async(
+            log, overwrite=True, allow_no_buffer=True, _db_dir=tmp_path / "db"
+        )
+        assert (await read_eval_log_async(log)).status == "error"
+
+    assert _s3_keys(s3, "large/") == ["large/run.eval"]

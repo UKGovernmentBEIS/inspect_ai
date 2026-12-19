@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Iterator, Literal
 
 from inspect_ai._util._async import run_coroutine
-from inspect_ai._util.asyncfiles import AsyncFilesystem, is_s3_filename
+from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.dateutil import datetime_from_iso_format_safe
 from inspect_ai._util.file import dirname, filesystem
 from inspect_ai._util.registry import DisallowedRegistryArg, RegistryNameNotFound
@@ -434,12 +434,12 @@ async def recover_eval_log_async(
     # For overwrite mode, move the temp file over the original and
     # re-read so lazy sample data points to the correct location.
     if final_output is not None:
+        fs = filesystem(final_output)
         if is_s3_filename(final_output):
-            async with AsyncFilesystem() as afs:
-                await afs.copy_file(write_output, final_output)
-                await afs.delete_file(write_output)
+            # exact keys (rm/mv glob-expand `?`); multipart copy past 5 GB
+            fs.fs.cp_file(write_output, final_output)
+            fs.fs.rm_file(write_output)
         else:
-            fs = filesystem(final_output)
             fs.rm(final_output)
             fs.mv(write_output, final_output)
         recovered_log = await read_eval_log_async(final_output)
