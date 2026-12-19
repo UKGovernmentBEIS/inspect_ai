@@ -321,12 +321,15 @@ class VLLMAPI(OpenAICompatibleAPI):
         input: list[ChatMessage] | None = None,
         *,
         attempt_timeout: int | None = None,
-    ) -> None:
+    ) -> float:
+        started = anyio.current_time()
         with anyio.move_on_after(attempt_timeout) as startup:
             await self._ensure_server_started()
         if startup.cancel_called:
             raise AttemptTimeoutError(attempt_timeout)
+        elapsed = anyio.current_time() - started
         await self._register_context_window()
+        return elapsed
 
     async def _resolve_server_off_loop(self) -> None:
         """Resolve the server in a worker thread, under the server's lock.

@@ -440,8 +440,9 @@ class ModelAPI(abc.ABC):
         input: list[ChatMessage] | None = None,
         *,
         attempt_timeout: int | None = None,
-    ) -> None:
-        """Let providers discover their context window before compaction or dispatch."""
+    ) -> float:
+        """Discover the context window and return startup time charged to the attempt."""
+        return 0.0
 
     qualified_model_name: str | None = None
     """Full `provider/model` name (the string `Model.__str__` renders).
@@ -2282,10 +2283,10 @@ class Model:
                     _observer.track_model_event(event),
                     model_stream_observer(stream_observer),
                 ):
-                    # A provider's metadata probe has its own timeout. The generation
-                    # attempt must still have its entire budget when the probe returns.
+                    # Count startup against the attempt, excluding metadata discovery.
+                    startup_elapsed = 0.0
                     if not fetching:
-                        await self.api._prepare_context_window(
+                        startup_elapsed = await self.api._prepare_context_window(
                             input, attempt_timeout=attempt_timeout
                         )
 
@@ -2294,9 +2295,9 @@ class Model:
                     # that stopped it, and the attempt's timeout stops while
                     # the request registers its sample with the sidecar
                     # move_on_after sets its deadline on creation. Give each
-                    # send its full timeout after credential refresh.
+                    # send its remaining budget after startup.
                     timeout_cm = (
-                        anyio.move_on_after(attempt_timeout)
+                        anyio.move_on_after(attempt_timeout - startup_elapsed)
                         if attempt_timeout is not None
                         else contextlib.nullcontext()
                     )

@@ -1,7 +1,7 @@
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
-from typing import Any, cast
+from typing import Any
 
 import anyio
 import pytest
@@ -402,7 +402,8 @@ async def test_context_window_overrides_explicit_input_tokens(
         api_key="stub",
         memoize=False,
     )
-    api = cast(VLLMAPI, model.api)
+    assert isinstance(model.api, VLLMAPI)
+    api = model.api
     api.http_client = client
     await api._register_context_window()
 
@@ -537,7 +538,8 @@ async def test_preloaded_adapter_keeps_qualified_context_override(
     async with get_model(
         name, base_url="http://localhost:8000/v1", api_key="stub", memoize=False
     ) as model:
-        api = cast(VLLMAPI, model.api)
+        assert isinstance(model.api, VLLMAPI)
+        api = model.api
         assert api.adapter is not None
         api._server.loaded_adapters.add(api.adapter)
         await api._resolve_server_off_loop()
@@ -580,7 +582,8 @@ async def test_vllm_startup_wait_obeys_attempt_timeout(
     async with get_model(
         "vllm/acme/locked", base_url="http://localhost:8001/v1", memoize=False
     ) as model:
-        api = cast(VLLMAPI, model.api)
+        assert isinstance(model.api, VLLMAPI)
+        api = model.api
         async with anyio.create_task_group() as group:
 
             async def hold_lock(*, task_status: TaskStatus[None]) -> None:
@@ -594,4 +597,72 @@ async def test_vllm_startup_wait_obeys_attempt_timeout(
                     "hello", config=GenerateConfig(attempt_timeout=1, max_retries=0)
                 )
             group.cancel_scope.cancel()
+        assert isinstance(error.value.last_attempt.exception(), AttemptTimeoutError)
+
+
+async def test_compaction_waits_for_slow_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.trim import CompactionTrim
+
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    monkeypatch.delenv("VLLM_BASE_URL", raising=False)
+    async with get_model(
+        "vllm/acme/slow",
+        config=GenerateConfig(attempt_timeout=1, max_retries=2),
+        memoize=False,
+    ) as model:
+        assert isinstance(model.api, VLLMAPI)
+
+        async def startup() -> None:
+            await anyio.sleep(1.2)
+
+        async def discover() -> None:
+            model.api._served_context_window = 8192
+
+        monkeypatch.setattr(model.api, "_ensure_server_started", startup)
+        monkeypatch.setattr(model.api, "_register_context_window", discover)
+
+        async def compact() -> None:
+            handler = compaction(
+                CompactionTrim(threshold=0.9), prefix=[], tools=None, model=model
+            )
+            await handler.compact_input([ChatMessageUser(content="hello")])
+
+        async with anyio.create_task_group() as group:
+            for _ in range(3):
+                group.start_soon(compact)
+        assert model.api._served_context_window == 8192
+
+
+async def test_startup_and_generation_share_attempt_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tenacity
+
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.model._model import AttemptTimeoutError
+
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    async with get_model("vllm/acme/slow", memoize=False) as model:
+        assert isinstance(model.api, VLLMAPI)
+
+        async def startup() -> None:
+            await anyio.sleep(0.65)
+
+        async def discover() -> None:
+            pass
+
+        async def generate(**kwargs: Any) -> ModelOutput:
+            await anyio.sleep(0.65)
+            return ModelOutput.from_content(model="slow", content="ok")
+
+        monkeypatch.setattr(model.api, "_ensure_server_started", startup)
+        monkeypatch.setattr(model.api, "_register_context_window", discover)
+        monkeypatch.setattr(model.api, "generate", generate)
+        with pytest.raises(tenacity.RetryError) as error:
+            await model.generate(
+                "hello", config=GenerateConfig(attempt_timeout=1, max_retries=0)
+            )
         assert isinstance(error.value.last_attempt.exception(), AttemptTimeoutError)

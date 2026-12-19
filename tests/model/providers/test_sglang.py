@@ -429,7 +429,8 @@ async def test_sglang_context_window_overrides_explicit_input_tokens(
         api_key="stub",
         memoize=False,
     )
-    api = cast(SGLangAPI, model.api)
+    assert isinstance(model.api, SGLangAPI)
+    api = model.api
     api.http_client = client
     await api._register_context_window()
 
@@ -656,7 +657,8 @@ async def test_slow_discovery_does_not_consume_attempt_timeout(
         async with get_model(
             f"sglang/{name}", base_url=url, api_key="stub", memoize=False
         ) as model:
-            api = cast(SGLangAPI, model.api)
+            assert isinstance(model.api, SGLangAPI)
+            api = model.api
             original = api.http_client.get
 
             async def slow_get(*args: Any, **kwargs: Any) -> httpx2.Response:

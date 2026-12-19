@@ -168,9 +168,7 @@ def compaction(
             ):
                 config = target_model._resolve_config(None)
                 target_model._refuse_redacted_credentials(config)
-                await target_model.api._prepare_context_window(
-                    attempt_timeout=config.attempt_timeout
-                )
+                await target_model.api._prepare_context_window()
             threshold = _resolve_threshold(target_model, strategy.threshold)
             memory_warning_threshold = int(0.9 * threshold)
 

@@ -315,8 +315,9 @@ class SGLangAPI(OpenAICompatibleAPI):
         input: list[ChatMessage] | None = None,
         *,
         attempt_timeout: int | None = None,
-    ) -> None:
+    ) -> float:
         await self._register_context_window()
+        return 0.0
 
     @override
     async def refresh_credentials(self) -> None:
